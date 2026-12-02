@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$PROJECT_DIR/.." && pwd)"
+export PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/local/go/bin:$PATH"
+
+mkdir -p "$HOME/.local/bin" \
+         "$HOME/.local/share/applications" \
+         "$HOME/.local/share/icons/hicolor/64x64/apps" \
+         "$HOME/.local/share/icons/hicolor/128x128/apps" \
+         "$HOME/.local/share/icons/hicolor/256x256/apps" \
+         "$HOME/.local/share/icons/hicolor/512x512/apps" \
+         "$HOME/.config/systemd/user"
+
+echo "==> [1/5] Building & installing milod + milo Go daemon binaries..."
+if command -v go >/dev/null 2>&1 && [ -d "$REPO_ROOT/daemon" ]; then
+    (
+        cd "$REPO_ROOT/daemon"
+        go build -trimpath -o "$HOME/.local/bin/milod" ./cmd/milod
+        go build -trimpath -o "$HOME/.local/bin/milo" ./cmd/milo
+    )
+    chmod 0755 "$HOME/.local/bin/milod" "$HOME/.local/bin/milo"
+elif [ -f "$REPO_ROOT/daemon/bin-linux-amd64/milod" ]; then
+    install -m 0755 "$REPO_ROOT/daemon/bin-linux-amd64/milod" "$HOME/.local/bin/milod"
+    [ -f "$REPO_ROOT/daemon/bin-linux-amd64/milo" ] && install -m 0755 "$REPO_ROOT/daemon/bin-linux-amd64/milo" "$HOME/.local/bin/milo"
+elif [ -f "$REPO_ROOT/daemon/bin/milod" ]; then
+    install -m 0755 "$REPO_ROOT/daemon/bin/milod" "$HOME/.local/bin/milod"
+    [ -f "$REPO_ROOT/daemon/bin/milo" ] && install -m 0755 "$REPO_ROOT/daemon/bin/milo" "$HOME/.local/bin/milo"
+else
+    echo "ERROR: Go toolchain or prebuilt milod binary not found under $REPO_ROOT/daemon" >&2
+    exit 1
+fi
+
+echo "==> [2/5] Building milo-desktop (Rust release native)..."
+cd "$PROJECT_DIR"
+cargo test --release
+cargo build --release
+
+echo "==> [3/5] Installing native binary & exporting Milo Grokbot PNG icons..."
+install -m 0755 "$PROJECT_DIR/target/release/milo-desktop" "$HOME/.local/bin/milo-desktop"
+
+ICON_TMP="$(mktemp -d)"
+"$HOME/.local/bin/milo-desktop" --export-icons "$ICON_TMP"
+for sz in 64 128 256 512; do
+    install -m 0644 "$ICON_TMP/milo-${sz}.png" \
+        "$HOME/.local/share/icons/hicolor/${sz}x${sz}/apps/com.nexusai.milo.desktop.png"
+done
+rm -rf "$ICON_TMP"
+gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
+
+echo "==> [4/5] Installing systemd user service for milod..."
+cat > "$HOME/.config/systemd/user/milod.service" <<EOF
+[Unit]
+Description=Milo Local AI Orchestration Daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart="%h/.local/bin/milod" -addr 0.0.0.0:8787
+Environment="PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+EOF
+
+systemctl --user daemon-reload || true
+systemctl --user enable --now milod.service || true
+
+echo "==> [5/5] Installing desktop entry and milo:// URI handler..."
+cat > "$HOME/.local/share/applications/com.nexusai.milo.desktop.desktop" <<EOF
+[Desktop Entry]
+Name=Milo
+GenericName=Milo AI Workspace
+Comment=Milo Native AI Desktop Client (Rust + GTK4)
+Exec="$HOME/.local/bin/milo-desktop" %u
+Icon=com.nexusai.milo.desktop
+Terminal=false
+Type=Application
+Categories=Development;Utility;Network;
+StartupWMClass=com.nexusai.milo.desktop
+MimeType=x-scheme-handler/milo;
+Keywords=AI;Milo;Chat;Agent;Codex;Claude;
+EOF
+
+update-desktop-database "$HOME/.local/share/applications" 2>/dev/null || true
+xdg-mime default com.nexusai.milo.desktop.desktop x-scheme-handler/milo 2>/dev/null || true
+
+echo "==> Milo Desktop installed successfully!"
+echo "    Binary : $HOME/.local/bin/milo-desktop"
+echo "    Daemon : $HOME/.local/bin/milod (systemd --user milod.service)"
+echo "    CLI    : $HOME/.local/bin/milo"
+echo "    Desktop: $HOME/.local/share/applications/com.nexusai.milo.desktop.desktop"

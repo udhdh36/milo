@@ -1,0 +1,1354 @@
+package providers
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"milo.nexusai/daemon/internal/proto"
+)
+
+type usageProbeCacheEntry struct {
+	updatedAt time.Time
+	subs      []proto.ProviderSubscription
+	catalog   []proto.ModelOption
+}
+
+var (
+	usageCacheMu sync.Mutex
+	usageCache   usageProbeCacheEntry
+)
+
+const usageCacheTTL = 20 * time.Second
+
+// InvalidateSubscriptionCache clears cached CLI usage & model probes so the next refresh queries live state.
+func InvalidateSubscriptionCache() {
+	usageCacheMu.Lock()
+	usageCache = usageProbeCacheEntry{}
+	usageCacheMu.Unlock()
+}
+
+func formatResetCountdown(resetAt time.Time, now time.Time) string {
+	if resetAt.IsZero() {
+		return "待刷新"
+	}
+	diff := resetAt.Sub(now)
+	if diff <= 0 {
+		return "即将重置"
+	}
+	mins := int(diff.Minutes())
+	if mins < 60 {
+		if mins < 1 {
+			mins = 1
+		}
+		return fmt.Sprintf("%d 分钟后重置", mins)
+	}
+	hours := mins / 60
+	remMins := mins % 60
+	if hours < 24 {
+		if remMins == 0 {
+			return fmt.Sprintf("%d 小时后重置", hours)
+		}
+		return fmt.Sprintf("%d 小时 %d 分后重置", hours, remMins)
+	}
+	days := hours / 24
+	remHours := hours % 24
+	if remHours == 0 {
+		return fmt.Sprintf("%d 天后重置", days)
+	}
+	return fmt.Sprintf("%d 天 %d 小时后重置", days, remHours)
+}
+
+func clampPercent(v float64) int {
+	p := int(math.Round(v))
+	if p < 0 {
+		return 0
+	}
+	if p > 100 {
+		return 100
+	}
+	return p
+}
+
+func formatTokenCompact(tokens int64) string {
+	switch {
+	case tokens >= 1_000_000:
+		return fmt.Sprintf("%.2fM", float64(tokens)/1_000_000.0)
+	case tokens >= 1_000:
+		return fmt.Sprintf("%.1fK", float64(tokens)/1_000.0)
+	default:
+		return fmt.Sprintf("%d", tokens)
+	}
+}
+
+func primaryWindowResetLabel(sub proto.ProviderSubscription) string {
+	bestReset := ""
+	bestPct := 101
+	for _, w := range sub.QuotaWindows {
+		label := strings.TrimSpace(w.ResetLabel)
+		if label == "" || label == "待刷新" {
+			continue
+		}
+		if w.RemainingPercent < bestPct || bestReset == "" {
+			bestPct = w.RemainingPercent
+			bestReset = label
+		}
+	}
+	if bestReset != "" {
+		return bestReset
+	}
+	return "实时窗口计量"
+}
+
+// ComputeAggregateQuota derives the summary QuotaSnapshot directly from probed provider states and recorded local usage counters.
+func ComputeAggregateQuota(subs []proto.ProviderSubscription, prev proto.QuotaSnapshot) proto.QuotaSnapshot {
+	enabledReady := 0
+	authenticatedCount := 0
+	var windowed []proto.ProviderSubscription
+	for _, s := range subs {
+		if s.Authenticated {
+			authenticatedCount++
+		}
+		if s.IsEnabled && s.Authenticated {
+			enabledReady++
+			if s.HasQuotaWindow {
+				windowed = append(windowed, s)
+			}
+		}
+	}
+
+	out := proto.QuotaSnapshot{
+		FastRequestsRemaining: enabledReady,
+		FastRequestsTotal:     authenticatedCount,
+		TokensUsed:            prev.TokensUsed,
+		TokenBalanceLabel:     formatTokenCompact(prev.TokensUsed),
+		DrawingCredits:        prev.DrawingCredits,
+	}
+
+	switch {
+	case len(windowed) == 1:
+		w := windowed[0]
+		out.RemainingPercent = clampPercent(float64(w.WindowRemainingPercent))
+		out.PlanName = strings.TrimSpace(w.PlanLabel)
+		if out.PlanName == "" {
+			out.PlanName = strings.TrimSpace(w.Provider)
+		}
+		if out.PlanName == "" {
+			out.PlanName = "本机订阅通道"
+		}
+		out.ResetCountdown = primaryWindowResetLabel(w)
+	case len(windowed) > 1:
+		sumPct := 0
+		for _, w := range windowed {
+			sumPct += w.WindowRemainingPercent
+		}
+		out.RemainingPercent = int(math.Round(float64(sumPct) / float64(len(windowed))))
+		out.PlanName = fmt.Sprintf("%d 个订阅", len(windowed))
+		out.ResetCountdown = "多订阅综合均值"
+	case enabledReady > 0:
+		out.RemainingPercent = 100
+		out.PlanName = "按需通道"
+		out.ResetCountdown = "无固定时间窗上限"
+	default:
+		out.RemainingPercent = 0
+		out.PlanName = "未登录订阅"
+		out.ResetCountdown = "请先登录 CLI 或配置 API Key"
+	}
+	return out
+}
+
+type codexUsageResult struct {
+	HasQuota     bool
+	PlanLabel    string
+	RemainingPct int
+	ResetLabel   string
+	Detail       string
+	Windows      []proto.QuotaWindow
+}
+
+func startProcessGroupCmdWithStdin(ctx context.Context, bin string, args []string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, error) {
+	cmd := exec.Command(bin, args...)
+	cmd.Env = EnrichedEnv()
+	configureProcAttr(&cmd.SysProcAttr)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		return nil, nil, nil, err
+	}
+	if ctx.Done() != nil {
+		go func(p *os.Process) {
+			<-ctx.Done()
+			terminateProcessGroup(p)
+		}(cmd.Process)
+	}
+	return cmd, stdin, stdout, nil
+}
+
+func parseCodexPlanLabel(planType string) string {
+	switch strings.ToLower(strings.TrimSpace(planType)) {
+	case "plus":
+		return "ChatGPT Plus"
+	case "pro":
+		return "ChatGPT Pro"
+	case "team":
+		return "ChatGPT Team"
+	case "enterprise":
+		return "Enterprise"
+	case "free":
+		return "ChatGPT Free"
+	default:
+		if strings.TrimSpace(planType) == "" {
+			return "Codex CLI"
+		}
+		return "ChatGPT " + planType
+	}
+}
+
+func parseCodexUsagePayloads(accountJSON, rateLimitsJSON []byte, now time.Time) codexUsageResult {
+	var res codexUsageResult
+	var planType string
+	if len(accountJSON) > 0 {
+		var acc struct {
+			Account struct {
+				PlanType string `json:"planType"`
+			} `json:"account"`
+		}
+		if json.Unmarshal(accountJSON, &acc) == nil && acc.Account.PlanType != "" {
+			planType = acc.Account.PlanType
+		}
+	}
+	if len(rateLimitsJSON) == 0 {
+		if planType != "" {
+			res.PlanLabel = parseCodexPlanLabel(planType)
+		}
+		return res
+	}
+	var rl struct {
+		RateLimits struct {
+			PlanType string `json:"planType"`
+			Primary  *struct {
+				UsedPercent float64 `json:"usedPercent"`
+				ResetsAt    int64   `json:"resetsAt"`
+			} `json:"primary"`
+			Secondary *struct {
+				UsedPercent float64 `json:"usedPercent"`
+				ResetsAt    int64   `json:"resetsAt"`
+			} `json:"secondary"`
+		} `json:"rateLimits"`
+	}
+	if json.Unmarshal(rateLimitsJSON, &rl) != nil {
+		return res
+	}
+	if rl.RateLimits.PlanType != "" {
+		planType = rl.RateLimits.PlanType
+	}
+	res.PlanLabel = parseCodexPlanLabel(planType)
+
+	hasPrimary := rl.RateLimits.Primary != nil
+	hasSecondary := rl.RateLimits.Secondary != nil
+	if !hasPrimary && !hasSecondary {
+		return res
+	}
+	res.HasQuota = true
+	rem5h := 100
+	var reset5h time.Time
+	if hasPrimary {
+		rem5h = clampPercent(100.0 - rl.RateLimits.Primary.UsedPercent)
+		if rl.RateLimits.Primary.ResetsAt > 0 {
+			reset5h = time.Unix(rl.RateLimits.Primary.ResetsAt, 0)
+		}
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "5h",
+			Label:            "5 小时余量",
+			ShortLabel:       "5h",
+			RemainingPercent: rem5h,
+			ResetLabel:       formatResetCountdown(reset5h, now),
+		})
+	}
+	remWeek := 100
+	var resetWeek time.Time
+	if hasSecondary {
+		remWeek = clampPercent(100.0 - rl.RateLimits.Secondary.UsedPercent)
+		if rl.RateLimits.Secondary.ResetsAt > 0 {
+			resetWeek = time.Unix(rl.RateLimits.Secondary.ResetsAt, 0)
+		}
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "weekly",
+			Label:            "周余量",
+			ShortLabel:       "周",
+			RemainingPercent: remWeek,
+			ResetLabel:       formatResetCountdown(resetWeek, now),
+		})
+	}
+	res.RemainingPct = rem5h
+	if hasSecondary && (!hasPrimary || remWeek < rem5h) {
+		res.RemainingPct = remWeek
+	}
+	switch {
+	case hasPrimary && hasSecondary:
+		res.ResetLabel = fmt.Sprintf("5h 余 %d%% (%s) · 周余 %d%%", rem5h, formatResetCountdown(reset5h, now), remWeek)
+	case hasPrimary:
+		res.ResetLabel = fmt.Sprintf("5h 余 %d%% (%s)", rem5h, formatResetCountdown(reset5h, now))
+	default:
+		res.ResetLabel = fmt.Sprintf("周余 %d%% (%s)", remWeek, formatResetCountdown(resetWeek, now))
+	}
+	res.Detail = "Codex CLI 实时用量"
+	return res
+}
+
+func probeCodexUsage(ctx context.Context, bin string) codexUsageResult {
+	if bin == "" {
+		return codexUsageResult{}
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd, stdin, stdout, err := startProcessGroupCmdWithStdin(pctx, bin, []string{"app-server"})
+	if err != nil {
+		return codexUsageResult{}
+	}
+	defer func() {
+		_ = stdin.Close()
+		terminateProcessGroup(cmd.Process)
+		_ = cmd.Wait()
+	}()
+
+	reqs := []string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"milo","version":"2.35.2"}}}`,
+		`{"jsonrpc":"2.0","method":"initialized","params":{}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}}`,
+		`{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}`,
+	}
+	for _, r := range reqs {
+		_, _ = io.WriteString(stdin, r+"\n")
+	}
+
+	var mu sync.Mutex
+	var accRaw, rlRaw json.RawMessage
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 32*1024), 512*1024)
+		for sc.Scan() {
+			var env struct {
+				ID     int             `json:"id"`
+				Result json.RawMessage `json:"result"`
+			}
+			if json.Unmarshal(sc.Bytes(), &env) == nil {
+				mu.Lock()
+				if env.ID == 2 && len(env.Result) > 0 {
+					accRaw = append([]byte(nil), env.Result...)
+				} else if env.ID == 3 && len(env.Result) > 0 {
+					rlRaw = append([]byte(nil), env.Result...)
+				}
+				bothReady := len(accRaw) > 0 && len(rlRaw) > 0
+				mu.Unlock()
+				if bothReady {
+					return
+				}
+			}
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-pctx.Done():
+	}
+	mu.Lock()
+	accCopy := append([]byte(nil), accRaw...)
+	rlCopy := append([]byte(nil), rlRaw...)
+	mu.Unlock()
+	return parseCodexUsagePayloads(accCopy, rlCopy, time.Now())
+}
+
+type agyUsageResult struct {
+	HasQuota           bool
+	RemainingPct       int
+	ThirdPartyWeekPct  int
+	HasThirdPartyQuota bool
+	ResetLabel         string
+	Windows            []proto.QuotaWindow
+}
+
+func buildAgyUsageResult(
+	gemini5h int,
+	hasGemini5h bool,
+	gemini5hReset time.Time,
+	geminiWeek int,
+	hasGeminiWeek bool,
+	geminiWeekReset time.Time,
+	tpWeek int,
+	hasTPWeek bool,
+	tpWeekReset time.Time,
+	now time.Time,
+) agyUsageResult {
+	res := agyUsageResult{
+		HasQuota:           true,
+		ThirdPartyWeekPct:  tpWeek,
+		HasThirdPartyQuota: hasTPWeek,
+	}
+	if hasGemini5h {
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "gemini_5h",
+			Label:            "Gemini 5 小时",
+			ShortLabel:       "5h",
+			RemainingPercent: gemini5h,
+			ResetLabel:       formatResetCountdown(gemini5hReset, now),
+		})
+	}
+	if hasGeminiWeek {
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "gemini_weekly",
+			Label:            "Gemini 周余量",
+			ShortLabel:       "周",
+			RemainingPercent: geminiWeek,
+			ResetLabel:       formatResetCountdown(geminiWeekReset, now),
+		})
+	}
+	if hasTPWeek {
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "3p_weekly",
+			Label:            "Claude/GPT 周余量",
+			ShortLabel:       "3P 周",
+			RemainingPercent: tpWeek,
+			ResetLabel:       formatResetCountdown(tpWeekReset, now),
+		})
+	}
+	if hasGeminiWeek && hasGemini5h {
+		res.RemainingPct = geminiWeek
+		if gemini5h < geminiWeek {
+			res.RemainingPct = gemini5h
+		}
+		resetRef := geminiWeekReset
+		if gemini5h < geminiWeek && !gemini5hReset.IsZero() {
+			resetRef = gemini5hReset
+		}
+		base := fmt.Sprintf("Gemini 周余 %d%% (%s) · 5h 余 %d%%", geminiWeek, formatResetCountdown(resetRef, now), gemini5h)
+		if hasTPWeek {
+			base += fmt.Sprintf(" · Claude/GPT 周余 %d%%", tpWeek)
+		}
+		res.ResetLabel = base
+	} else if hasGeminiWeek {
+		res.RemainingPct = geminiWeek
+		res.ResetLabel = fmt.Sprintf("Gemini 周余 %d%% (%s)", geminiWeek, formatResetCountdown(geminiWeekReset, now))
+		if hasTPWeek {
+			res.ResetLabel += fmt.Sprintf(" · Claude/GPT 周余 %d%%", tpWeek)
+		}
+	} else {
+		res.RemainingPct = gemini5h
+		res.ResetLabel = fmt.Sprintf("Gemini 5h 余 %d%% (%s)", gemini5h, formatResetCountdown(gemini5hReset, now))
+	}
+	return res
+}
+
+func parseAgyUsageJSON(raw []byte, now time.Time) (agyUsageResult, bool) {
+	var top struct {
+		Response string `json:"response"`
+		Command  *struct {
+			Data *struct {
+				Groups []struct {
+					Name    string `json:"name"`
+					Buckets []struct {
+						Window            string  `json:"window"`
+						RemainingFraction float64 `json:"remaining_fraction"`
+						ResetTime         string  `json:"reset_time"`
+						Disabled          bool    `json:"disabled"`
+					} `json:"buckets"`
+				} `json:"groups"`
+			} `json:"data"`
+		} `json:"command"`
+	}
+	// Strip any non-JSON preamble like "Fetching..." if stdout mixed lines
+	idx := strings.IndexByte(string(raw), '{')
+	if idx < 0 {
+		return agyUsageResult{}, false
+	}
+	if json.Unmarshal(raw[idx:], &top) != nil {
+		return agyUsageResult{}, false
+	}
+	if top.Command == nil || top.Command.Data == nil || len(top.Command.Data.Groups) == 0 {
+		if strings.TrimSpace(top.Response) != "" {
+			return parseAgyUsageTSV(top.Response, now)
+		}
+		return agyUsageResult{}, false
+	}
+
+	var gemini5h, geminiWeek int
+	var hasGemini5h, hasGeminiWeek bool
+	var geminiWeekReset, gemini5hReset, tpWeekReset time.Time
+	var tpWeek int
+	var hasTPWeek bool
+
+	for _, g := range top.Command.Data.Groups {
+		gn := strings.ToLower(g.Name)
+		isGemini := strings.Contains(gn, "gemini")
+		isTP := strings.Contains(gn, "claude") || strings.Contains(gn, "gpt")
+		for _, b := range g.Buckets {
+			if b.Disabled {
+				continue
+			}
+			pct := clampPercent(b.RemainingFraction * 100.0)
+			rt, _ := time.Parse(time.RFC3339, strings.TrimSpace(b.ResetTime))
+			switch {
+			case isGemini && b.Window == "weekly":
+				geminiWeek = pct
+				hasGeminiWeek = true
+				geminiWeekReset = rt
+			case isGemini && b.Window == "5h":
+				gemini5h = pct
+				hasGemini5h = true
+				gemini5hReset = rt
+			case isTP && b.Window == "weekly":
+				tpWeek = pct
+				hasTPWeek = true
+				tpWeekReset = rt
+			}
+		}
+	}
+
+	if !hasGemini5h && !hasGeminiWeek {
+		return agyUsageResult{}, false
+	}
+	return buildAgyUsageResult(
+		gemini5h, hasGemini5h, gemini5hReset,
+		geminiWeek, hasGeminiWeek, geminiWeekReset,
+		tpWeek, hasTPWeek, tpWeekReset,
+		now,
+	), true
+}
+
+func parseAgyUsageTSV(raw string, now time.Time) (agyUsageResult, bool) {
+	var gemini5h, geminiWeek, tpWeek int
+	var hasGemini5h, hasGeminiWeek, hasTPWeek bool
+	var gemini5hReset, geminiWeekReset, tpWeekReset time.Time
+
+	for _, line := range strings.Split(raw, "\n") {
+		cols := strings.Split(line, "\t")
+		if len(cols) < 3 {
+			continue
+		}
+		grp := strings.ToLower(strings.TrimSpace(cols[0]))
+		bucket := strings.ToLower(strings.TrimSpace(cols[1]))
+		val := strings.TrimSuffix(strings.TrimSpace(cols[2]), "%")
+		if strings.EqualFold(val, "disabled") {
+			continue
+		}
+		pct, err := strconv.Atoi(val)
+		if err != nil {
+			continue
+		}
+		var rt time.Time
+		if len(cols) >= 4 {
+			rt, _ = time.Parse(time.RFC3339, strings.TrimSpace(cols[3]))
+		}
+		if strings.Contains(grp, "gemini") {
+			if strings.Contains(bucket, "week") {
+				geminiWeek, hasGeminiWeek, geminiWeekReset = clampPercent(float64(pct)), true, rt
+			} else if strings.Contains(bucket, "five") || strings.Contains(bucket, "5") {
+				gemini5h, hasGemini5h, gemini5hReset = clampPercent(float64(pct)), true, rt
+			}
+		} else if strings.Contains(grp, "claude") || strings.Contains(grp, "gpt") {
+			if strings.Contains(bucket, "week") {
+				tpWeek, hasTPWeek, tpWeekReset = clampPercent(float64(pct)), true, rt
+			}
+		}
+	}
+	if !hasGemini5h && !hasGeminiWeek {
+		return agyUsageResult{}, false
+	}
+	return buildAgyUsageResult(
+		gemini5h, hasGemini5h, gemini5hReset,
+		geminiWeek, hasGeminiWeek, geminiWeekReset,
+		tpWeek, hasTPWeek, tpWeekReset,
+		now,
+	), true
+}
+
+func probeAgyUsage(ctx context.Context, agyBin string) (agyUsageResult, bool) {
+	if agyBin == "" {
+		return agyUsageResult{}, false
+	}
+	pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	cmd, stdout, stderr, finishWatch, err := startProcessGroupCmd(pctx, "Antigravity", agyBin, []string{"-p", "/usage", "--output-format", "json", "--print-timeout", "10s"}, "")
+	if err != nil {
+		return agyUsageResult{}, false
+	}
+	go func() { _, _ = io.Copy(io.Discard, stderr) }()
+	defer func() {
+		finishWatch()
+		terminateProcessGroup(cmd.Process)
+		_ = cmd.Wait()
+	}()
+	raw, _ := io.ReadAll(io.LimitReader(stdout, 512*1024))
+	if res, ok := parseAgyUsageJSON(raw, time.Now()); ok {
+		return res, true
+	}
+	return parseAgyUsageTSV(string(raw), time.Now())
+}
+
+type agyACPInfo struct {
+	TierName string
+	Models   []proto.ModelOption
+}
+
+type acpConfigOptionValue struct {
+	Value string `json:"value"`
+	Name  string `json:"name"`
+}
+
+type acpConfigOption struct {
+	ID           string                 `json:"id"`
+	Name         string                 `json:"name"`
+	Category     string                 `json:"category"`
+	Type         string                 `json:"type"`
+	CurrentValue string                 `json:"currentValue"`
+	Options      []acpConfigOptionValue `json:"options"`
+}
+
+type acpAvailableModel struct {
+	ModelID string `json:"modelId"`
+	Name    string `json:"name"`
+}
+
+type acpSessionNewResult struct {
+	SessionID string `json:"sessionId"`
+	Models    *struct {
+		CurrentModelID  string              `json:"currentModelId"`
+		AvailableModels []acpAvailableModel `json:"availableModels"`
+	} `json:"models"`
+	ConfigOptions []acpConfigOption `json:"configOptions"`
+	Meta          *struct {
+		Antigravity *struct {
+			Tier *struct {
+				Name string `json:"name"`
+			} `json:"tier"`
+		} `json:"antigravity"`
+	} `json:"_meta"`
+}
+
+type acpThoughtLevelSpec struct {
+	Found        bool
+	Options      []string
+	CurrentValue string
+}
+
+func extractThoughtLevelSpec(configOpts []acpConfigOption) acpThoughtLevelSpec {
+	for _, co := range configOpts {
+		if co.ID != "thought_level" {
+			continue
+		}
+		seen := map[string]bool{}
+		opts := make([]string, 0, len(co.Options))
+		for _, o := range co.Options {
+			tok := mapReasoningEffortToken(o.Value)
+			if tok != "" && !seen[tok] {
+				seen[tok] = true
+				opts = append(opts, tok)
+			}
+		}
+		cur := ""
+		if strings.TrimSpace(co.CurrentValue) != "" {
+			cur = mapReasoningEffortToken(co.CurrentValue)
+		}
+		return acpThoughtLevelSpec{Found: true, Options: opts, CurrentValue: cur}
+	}
+	return acpThoughtLevelSpec{Found: true, Options: make([]string, 0)}
+}
+
+func normalizeAgyEfforts(spec acpThoughtLevelSpec) ([]string, string) {
+	if len(spec.Options) == 0 {
+		return make([]string, 0), "NONE"
+	}
+	efforts := make([]string, 0, len(spec.Options))
+	seen := map[string]bool{}
+	for _, raw := range spec.Options {
+		tok := mapReasoningEffortToken(raw)
+		if !seen[tok] {
+			seen[tok] = true
+			efforts = append(efforts, tok)
+		}
+	}
+	defEff := spec.CurrentValue
+	if defEff == "" || !seen[defEff] {
+		defEff = efforts[len(efforts)-1]
+	}
+	return efforts, defEff
+}
+
+func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThoughtLevelSpec) agyACPInfo {
+	var info agyACPInfo
+	if res.Meta != nil && res.Meta.Antigravity != nil && res.Meta.Antigravity.Tier != nil {
+		info.TierName = strings.TrimSpace(res.Meta.Antigravity.Tier.Name)
+	}
+
+	availEffortsByBase := map[string][]string{}
+	availSeenByBase := map[string]map[string]bool{}
+	if res.Models != nil {
+		for _, am := range res.Models.AvailableModels {
+			baseSlug, extEff := NormalizeLegacyAgyModel(am.ModelID)
+			if baseSlug == "" || extEff == "" {
+				continue
+			}
+			key := strings.ToLower(baseSlug)
+			if availSeenByBase[key] == nil {
+				availSeenByBase[key] = map[string]bool{}
+			}
+			if !availSeenByBase[key][extEff] {
+				availSeenByBase[key][extEff] = true
+				availEffortsByBase[key] = append(availEffortsByBase[key], extEff)
+			}
+		}
+	}
+
+	var modelOpt *acpConfigOption
+	var initTL *acpThoughtLevelSpec
+	for i := range res.ConfigOptions {
+		switch res.ConfigOptions[i].ID {
+		case "model":
+			modelOpt = &res.ConfigOptions[i]
+		case "thought_level":
+			spec := extractThoughtLevelSpec(res.ConfigOptions)
+			initTL = &spec
+		}
+	}
+
+	if modelOpt != nil && len(modelOpt.Options) > 0 {
+		seen := map[string]bool{}
+		for _, m := range modelOpt.Options {
+			slug := strings.TrimSpace(m.Value)
+			name := strings.TrimSpace(m.Name)
+			if slug == "" || name == "" || seen[slug] {
+				continue
+			}
+			seen[slug] = true
+
+			var efforts []string
+			var defEff string
+			if spec, ok := perModelTL[slug]; ok && spec.Found {
+				efforts, defEff = normalizeAgyEfforts(spec)
+			} else if slug == modelOpt.CurrentValue && initTL != nil {
+				efforts, defEff = normalizeAgyEfforts(*initTL)
+			} else if fb := availEffortsByBase[strings.ToLower(slug)]; len(fb) > 0 {
+				efforts = append([]string(nil), fb...)
+				defEff = efforts[len(efforts)-1]
+			} else {
+				efforts = make([]string, 0)
+				defEff = "NONE"
+			}
+
+			info.Models = append(info.Models, proto.ModelOption{
+				Provider:            "Antigravity",
+				Slug:                slug,
+				Name:                name,
+				Tag:                 agyTagForSlug(slug, slug == modelOpt.CurrentValue),
+				ContextWindowTokens: 1_000_000,
+				SupportedEfforts:    efforts,
+				DefaultEffort:       defEff,
+			})
+		}
+		return info
+	}
+
+	if res.Models == nil {
+		return info
+	}
+	curBase, curDefEff := NormalizeLegacyAgyModel(res.Models.CurrentModelID)
+	type legacyGroup struct {
+		slug    string
+		name    string
+		efforts []string
+		seenEff map[string]bool
+	}
+	var order []string
+	groups := map[string]*legacyGroup{}
+	for _, m := range res.Models.AvailableModels {
+		rawSlug := strings.TrimSpace(m.ModelID)
+		rawName := strings.TrimSpace(m.Name)
+		if rawSlug == "" || rawName == "" {
+			continue
+		}
+		baseSlug, extEff := NormalizeLegacyAgyModel(rawSlug)
+		baseName, _ := NormalizeLegacyAgyModel(rawName)
+		if baseSlug == "" {
+			baseSlug = rawSlug
+		}
+		if baseName == "" {
+			baseName = rawName
+		}
+		g, ok := groups[baseSlug]
+		if !ok {
+			g = &legacyGroup{slug: baseSlug, name: baseName, seenEff: map[string]bool{}}
+			groups[baseSlug] = g
+			order = append(order, baseSlug)
+		}
+		if extEff != "" && !g.seenEff[extEff] {
+			g.seenEff[extEff] = true
+			g.efforts = append(g.efforts, extEff)
+		}
+	}
+	for _, baseSlug := range order {
+		g := groups[baseSlug]
+		efforts := make([]string, 0)
+		defEff := "NONE"
+		if len(g.efforts) > 0 {
+			efforts = append(efforts, g.efforts...)
+			defEff = efforts[len(efforts)-1]
+			if strings.EqualFold(baseSlug, curBase) && curDefEff != "" && g.seenEff[curDefEff] {
+				defEff = curDefEff
+			}
+		}
+		info.Models = append(info.Models, proto.ModelOption{
+			Provider:            "Antigravity",
+			Slug:                g.slug,
+			Name:                g.name,
+			Tag:                 agyTagForSlug(g.slug, strings.EqualFold(g.slug, curBase)),
+			ContextWindowTokens: 1_000_000,
+			SupportedEfforts:    efforts,
+			DefaultEffort:       defEff,
+		})
+	}
+	return info
+}
+
+func probeAgyACP(ctx context.Context, agyBin string) agyACPInfo {
+	if agyBin == "" {
+		return agyACPInfo{}
+	}
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd, stdin, stdout, err := startProcessGroupCmdWithStdin(pctx, agyBin, []string{"acp"})
+	if err != nil {
+		return agyACPInfo{}
+	}
+	defer func() {
+		_ = stdin.Close()
+		terminateProcessGroup(cmd.Process)
+		_ = cmd.Wait()
+	}()
+
+	cwd, _ := os.Getwd()
+	if cwd == "" {
+		cwd = "/tmp"
+	}
+	_, _ = io.WriteString(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"milo","version":"2.35.2"}}}`+"\n")
+	req2, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "session/new",
+		"params":  map[string]any{"cwd": cwd, "mcpServers": []any{}},
+	})
+	_, _ = io.WriteString(stdin, string(req2)+"\n")
+
+	linesCh := make(chan []byte, 64)
+	go func() {
+		defer close(linesCh)
+		sc := bufio.NewScanner(stdout)
+		sc.Buffer(make([]byte, 64*1024), 2*1024*1024)
+		for sc.Scan() {
+			cp := append([]byte(nil), sc.Bytes()...)
+			select {
+			case linesCh <- cp:
+			case <-pctx.Done():
+				return
+			}
+		}
+	}()
+
+	var newRes *acpSessionNewResult
+	pendingSlugs := map[int]string{}
+	perModelTL := map[string]acpThoughtLevelSpec{}
+
+	for {
+		select {
+		case <-pctx.Done():
+			if newRes == nil {
+				return agyACPInfo{}
+			}
+			return parseAgyACPModels(*newRes, perModelTL)
+		case raw, ok := <-linesCh:
+			if !ok {
+				if newRes == nil {
+					return agyACPInfo{}
+				}
+				return parseAgyACPModels(*newRes, perModelTL)
+			}
+			var env struct {
+				ID     int             `json:"id"`
+				Result json.RawMessage `json:"result"`
+			}
+			if json.Unmarshal(raw, &env) != nil || len(env.Result) == 0 {
+				continue
+			}
+			if env.ID == 2 && newRes == nil {
+				var parsed acpSessionNewResult
+				if json.Unmarshal(env.Result, &parsed) != nil {
+					return agyACPInfo{}
+				}
+				newRes = &parsed
+				var modelOpt *acpConfigOption
+				for i := range parsed.ConfigOptions {
+					if parsed.ConfigOptions[i].ID == "model" {
+						modelOpt = &parsed.ConfigOptions[i]
+						break
+					}
+				}
+				if modelOpt != nil && len(modelOpt.Options) > 0 {
+					initSpec := extractThoughtLevelSpec(parsed.ConfigOptions)
+					if modelOpt.CurrentValue != "" {
+						perModelTL[modelOpt.CurrentValue] = initSpec
+					}
+					nextID := 100
+					for _, opt := range modelOpt.Options {
+						slug := strings.TrimSpace(opt.Value)
+						if slug == "" || slug == modelOpt.CurrentValue {
+							continue
+						}
+						req, _ := json.Marshal(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      nextID,
+							"method":  "session/set_config_option",
+							"params": map[string]any{
+								"sessionId": parsed.SessionID,
+								"configId":  "model",
+								"value":     slug,
+							},
+						})
+						pendingSlugs[nextID] = slug
+						nextID++
+						_, _ = io.WriteString(stdin, string(req)+"\n")
+					}
+				}
+				if len(pendingSlugs) == 0 {
+					if parsed.SessionID != "" {
+						closeReq, _ := json.Marshal(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      999,
+							"method":  "session/close",
+							"params":  map[string]any{"sessionId": parsed.SessionID},
+						})
+						_, _ = io.WriteString(stdin, string(closeReq)+"\n")
+					}
+					return parseAgyACPModels(parsed, perModelTL)
+				}
+			} else if slug, waiting := pendingSlugs[env.ID]; waiting {
+				delete(pendingSlugs, env.ID)
+				var cfgRes struct {
+					ConfigOptions []acpConfigOption `json:"configOptions"`
+				}
+				if json.Unmarshal(env.Result, &cfgRes) == nil {
+					perModelTL[slug] = extractThoughtLevelSpec(cfgRes.ConfigOptions)
+				}
+				if len(pendingSlugs) == 0 && newRes != nil {
+					if newRes.SessionID != "" {
+						closeReq, _ := json.Marshal(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      999,
+							"method":  "session/close",
+							"params":  map[string]any{"sessionId": newRes.SessionID},
+						})
+						_, _ = io.WriteString(stdin, string(closeReq)+"\n")
+					}
+					return parseAgyACPModels(*newRes, perModelTL)
+				}
+			}
+		}
+	}
+}
+
+type claudeAuthProbe struct {
+	LoggedIn         bool
+	SubscriptionType string
+	AuthMethod       string
+}
+
+func probeClaudeAuthStatus(ctx context.Context, bin string) claudeAuthProbe {
+	if bin == "" {
+		return claudeAuthProbe{}
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, bin, "auth", "status")
+	cmd.Env = EnrichedEnv()
+	cmd.Stdin = nil
+	out, _ := cmd.CombinedOutput()
+	s := string(out)
+	idx := strings.IndexByte(s, '{')
+	if idx < 0 {
+		return claudeAuthProbe{}
+	}
+	var st struct {
+		LoggedIn         bool   `json:"loggedIn"`
+		SubscriptionType string `json:"subscriptionType"`
+		AuthMethod       string `json:"authMethod"`
+	}
+	if json.Unmarshal([]byte(s[idx:]), &st) != nil {
+		return claudeAuthProbe{}
+	}
+	return claudeAuthProbe{
+		LoggedIn:         st.LoggedIn,
+		SubscriptionType: strings.TrimSpace(st.SubscriptionType),
+		AuthMethod:       strings.TrimSpace(st.AuthMethod),
+	}
+}
+
+type claudeUsageResult struct {
+	HasQuota     bool
+	RemainingPct int
+	ResetLabel   string
+	PlanLabel    string
+	Detail       string
+	Windows      []proto.QuotaWindow
+}
+
+type claudeOAuthCreds struct {
+	AccessToken      string
+	SubscriptionType string
+	RateLimitTier    string
+	ExpiresAtMs      int64
+}
+
+func formatClaudePlanLabel(subType, rateLimitTier string) string {
+	s := strings.ToLower(strings.TrimSpace(subType))
+	tier := strings.ToLower(strings.TrimSpace(rateLimitTier))
+	switch {
+	case strings.Contains(tier, "20x"):
+		return "Claude Max 20x"
+	case strings.Contains(tier, "5x"):
+		return "Claude Max 5x"
+	case s == "max" || strings.Contains(s, "max"):
+		return "Claude Max"
+	case s == "pro" || strings.Contains(s, "pro"):
+		return "Claude Pro"
+	case s == "team" || strings.Contains(s, "team"):
+		return "Claude Team"
+	case s == "enterprise" || strings.Contains(s, "enterprise"):
+		return "Claude Enterprise"
+	case s != "":
+		return "Claude " + strings.ToUpper(s[:1]) + s[1:]
+	default:
+		return ""
+	}
+}
+
+func parseClaudeCredentialsJSON(raw []byte) claudeOAuthCreds {
+	var wrapper struct {
+		ClaudeAiOauth struct {
+			AccessToken      string `json:"accessToken"`
+			SubscriptionType string `json:"subscriptionType"`
+			RateLimitTier    string `json:"rateLimitTier"`
+			ExpiresAt        int64  `json:"expiresAt"`
+		} `json:"claudeAiOauth"`
+	}
+	if json.Unmarshal(raw, &wrapper) != nil {
+		return claudeOAuthCreds{}
+	}
+	return claudeOAuthCreds{
+		AccessToken:      strings.TrimSpace(wrapper.ClaudeAiOauth.AccessToken),
+		SubscriptionType: strings.TrimSpace(wrapper.ClaudeAiOauth.SubscriptionType),
+		RateLimitTier:    strings.TrimSpace(wrapper.ClaudeAiOauth.RateLimitTier),
+		ExpiresAtMs:      wrapper.ClaudeAiOauth.ExpiresAt,
+	}
+}
+
+func readClaudeOAuthCredentials(ctx context.Context, home string) claudeOAuthCreds {
+	for _, rel := range []string{
+		filepath.Join(".claude", ".credentials.json"),
+		filepath.Join(".claude", "credentials.json"),
+	} {
+		b, err := os.ReadFile(filepath.Join(home, rel))
+		if err != nil || len(b) == 0 {
+			continue
+		}
+		if creds := parseClaudeCredentialsJSON(b); creds.AccessToken != "" || creds.SubscriptionType != "" {
+			return creds
+		}
+	}
+	if runtime.GOOS == "darwin" {
+		if secBin, err := exec.LookPath("security"); err == nil {
+			kctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+			defer cancel()
+			cmd := exec.CommandContext(kctx, secBin, "find-generic-password", "-s", "Claude Code-credentials", "-w")
+			if out, kErr := cmd.Output(); kErr == nil && len(out) > 0 {
+				if creds := parseClaudeCredentialsJSON(out); creds.AccessToken != "" || creds.SubscriptionType != "" {
+					return creds
+				}
+			}
+		}
+	}
+	return claudeOAuthCreds{}
+}
+
+func parseClaudeResetTime(raw string) time.Time {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t
+	}
+	return time.Time{}
+}
+
+func parseClaudeUsagePayload(raw []byte, now time.Time, fromCache bool) claudeUsageResult {
+	type windowObj struct {
+		Utilization *float64 `json:"utilization"`
+		ResetsAt    string   `json:"resets_at"`
+	}
+	var payload struct {
+		FiveHour        *windowObj `json:"five_hour"`
+		SevenDay        *windowObj `json:"seven_day"`
+		SevenDayOpus    *windowObj `json:"seven_day_opus"`
+		SevenDaySonnet  *windowObj `json:"seven_day_sonnet"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return claudeUsageResult{}
+	}
+	var res claudeUsageResult
+	calcWindow := func(w *windowObj) (int, time.Time, bool) {
+		if w == nil || w.Utilization == nil {
+			return 100, time.Time{}, false
+		}
+		resetAt := parseClaudeResetTime(w.ResetsAt)
+		used := *w.Utilization
+		if fromCache && !resetAt.IsZero() && !resetAt.After(now) {
+			// Cached window already rolled over; treat as refreshed.
+			used = 0
+		}
+		return clampPercent(100.0 - used), resetAt, true
+	}
+
+	rem5h, reset5h, has5h := calcWindow(payload.FiveHour)
+	if has5h {
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "5h",
+			Label:            "5 小时余量",
+			ShortLabel:       "5h",
+			RemainingPercent: rem5h,
+			ResetLabel:       formatResetCountdown(reset5h, now),
+		})
+	}
+	remWeek, resetWeek, hasWeek := calcWindow(payload.SevenDay)
+	if hasWeek {
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "weekly",
+			Label:            "周余量",
+			ShortLabel:       "周",
+			RemainingPercent: remWeek,
+			ResetLabel:       formatResetCountdown(resetWeek, now),
+		})
+	}
+	if remOpus, resetOpus, hasOpus := calcWindow(payload.SevenDayOpus); hasOpus {
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "opus_weekly",
+			Label:            "Opus 周余量",
+			ShortLabel:       "Opus",
+			RemainingPercent: remOpus,
+			ResetLabel:       formatResetCountdown(resetOpus, now),
+		})
+	}
+	if remSonnet, resetSonnet, hasSonnet := calcWindow(payload.SevenDaySonnet); hasSonnet {
+		res.Windows = append(res.Windows, proto.QuotaWindow{
+			ID:               "sonnet_weekly",
+			Label:            "Sonnet 周余量",
+			ShortLabel:       "Sonnet",
+			RemainingPercent: remSonnet,
+			ResetLabel:       formatResetCountdown(resetSonnet, now),
+		})
+	}
+	if len(res.Windows) == 0 {
+		return claudeUsageResult{}
+	}
+	res.HasQuota = true
+	minPct := res.Windows[0].RemainingPercent
+	for _, w := range res.Windows[1:] {
+		if w.RemainingPercent < minPct {
+			minPct = w.RemainingPercent
+		}
+	}
+	res.RemainingPct = minPct
+	switch {
+	case has5h && hasWeek:
+		res.ResetLabel = fmt.Sprintf("5h 余 %d%% (%s) · 周余 %d%%", rem5h, formatResetCountdown(reset5h, now), remWeek)
+	case has5h:
+		res.ResetLabel = fmt.Sprintf("5h 余 %d%% (%s)", rem5h, formatResetCountdown(reset5h, now))
+	case hasWeek:
+		res.ResetLabel = fmt.Sprintf("周余 %d%% (%s)", remWeek, formatResetCountdown(resetWeek, now))
+	default:
+		res.ResetLabel = fmt.Sprintf("%s 余 %d%% (%s)", res.Windows[0].ShortLabel, res.Windows[0].RemainingPercent, res.Windows[0].ResetLabel)
+	}
+	if fromCache {
+		res.Detail = "Claude CLI 缓存用量"
+	} else {
+		res.Detail = "Claude CLI 实时用量"
+	}
+	return res
+}
+
+func probeClaudeCachedUsage(home string, now time.Time) claudeUsageResult {
+	b, err := os.ReadFile(filepath.Join(home, ".claude.json"))
+	if err != nil || len(b) == 0 {
+		return claudeUsageResult{}
+	}
+	var root struct {
+		CachedUsageUtilization struct {
+			FetchedAtMs int64           `json:"fetchedAtMs"`
+			Utilization json.RawMessage `json:"utilization"`
+		} `json:"cachedUsageUtilization"`
+	}
+	if json.Unmarshal(b, &root) != nil || len(root.CachedUsageUtilization.Utilization) == 0 {
+		return claudeUsageResult{}
+	}
+	if root.CachedUsageUtilization.FetchedAtMs > 0 {
+		age := now.Sub(time.UnixMilli(root.CachedUsageUtilization.FetchedAtMs))
+		if age > 48*time.Hour {
+			return claudeUsageResult{}
+		}
+	}
+	return parseClaudeUsagePayload(root.CachedUsageUtilization.Utilization, now, true)
+}
+
+func probeClaudeUsage(ctx context.Context, home, version string) claudeUsageResult {
+	creds := readClaudeOAuthCredentials(ctx, home)
+	plan := formatClaudePlanLabel(creds.SubscriptionType, creds.RateLimitTier)
+	now := time.Now()
+	if creds.AccessToken != "" {
+		uctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(uctx, http.MethodGet, "https://api.anthropic.com/api/oauth/usage", nil)
+		if err == nil {
+			uaVer := strings.TrimSpace(version)
+			if uaVer == "" || uaVer == "installed" {
+				uaVer = "2.1.0"
+			}
+			req.Header.Set("Authorization", "Bearer "+creds.AccessToken)
+			req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+			req.Header.Set("User-Agent", "claude-code/"+uaVer)
+			req.Header.Set("Accept", "application/json")
+			client := &http.Client{Timeout: 5 * time.Second}
+			if resp, rErr := client.Do(req); rErr == nil {
+				defer resp.Body.Close()
+				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+					body, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+					if parsed := parseClaudeUsagePayload(body, now, false); parsed.HasQuota {
+						parsed.PlanLabel = plan
+						return parsed
+					}
+				}
+			}
+		}
+	}
+	if cached := probeClaudeCachedUsage(home, now); cached.HasQuota {
+		cached.PlanLabel = plan
+		return cached
+	}
+	return claudeUsageResult{PlanLabel: plan}
+}
+
+func probeDeepSeekBalance(ctx context.Context, apiKey string) (bool, string) {
+	if strings.TrimSpace(apiKey) == "" {
+		return false, ""
+	}
+	sec := getRuntimeSecret("DeepSeek")
+	base := strings.TrimRight(strings.TrimSpace(sec.BaseURL), "/")
+	if base == "" {
+		base = "https://api.deepseek.com"
+	}
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, reqErr := http.NewRequestWithContext(cctx, http.MethodGet, base+"/user/balance", nil)
+	if reqErr != nil {
+		return false, ""
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		return false, ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return false, ""
+	}
+	var payload struct {
+		IsAvailable  bool `json:"is_available"`
+		BalanceInfos []struct {
+			Currency     string `json:"currency"`
+			TotalBalance string `json:"total_balance"`
+		} `json:"balance_infos"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&payload) != nil {
+		return false, ""
+	}
+	if len(payload.BalanceInfos) > 0 {
+		bi := payload.BalanceInfos[0]
+		sym := "¥"
+		if strings.EqualFold(bi.Currency, "USD") {
+			sym = "$"
+		}
+		return payload.IsAvailable, fmt.Sprintf("账户余额 %s%s", sym, bi.TotalBalance)
+	}
+	return payload.IsAvailable, "API 余额可用"
+}
+
+var (
+	ocInputRe  = regexp.MustCompile(`(?m)Input\s+([0-9.,A-Za-z]+)`)
+	ocOutputRe = regexp.MustCompile(`(?m)Output\s+([0-9.,A-Za-z]+)`)
+)
+
+func probeOpenCodeStats(ctx context.Context, bin string) string {
+	if bin == "" {
+		return ""
+	}
+	home, _ := os.UserHomeDir()
+	dbPath := filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	if !pathExists(dbPath) {
+		return ""
+	}
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, bin, "stats")
+	cmd.Env = EnrichedEnv()
+	cmd.Stdin = nil
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	s := string(out)
+	inM := ocInputRe.FindStringSubmatch(s)
+	outM := ocOutputRe.FindStringSubmatch(s)
+	if len(inM) > 1 || len(outM) > 1 {
+		inVal := "0"
+		outVal := "0"
+		if len(inM) > 1 {
+			inVal = inM[1]
+		}
+		if len(outM) > 1 {
+			outVal = outM[1]
+		}
+		return fmt.Sprintf("OpenCode 免费按需 · 输入 %s / 输出 %s", inVal, outVal)
+	}
+	return ""
+}

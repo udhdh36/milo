@@ -1,0 +1,3593 @@
+import CMiloNative
+import CryptoKit
+import Foundation
+import os
+import Security
+
+public enum NativeComputeKernel {
+    public static var neonEnabled: Bool {
+        milo_neon_enabled() != 0
+    }
+
+    public static func estimateTokens(_ text: String) -> Int {
+        guard !text.isEmpty else { return 0 }
+        let bytes = Array(text.utf8)
+        return bytes.withUnsafeBufferPointer { ptr in
+            guard let base = ptr.baseAddress else { return 0 }
+            return Int(milo_estimate_tokens_utf8(base, ptr.count))
+        }
+    }
+
+    public static func fnv1a64(_ data: Data) -> UInt64 {
+        data.withUnsafeBytes { raw in
+            let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+            return milo_fnv1a64(ptr, raw.count)
+        }
+    }
+
+    public static func parseDiffStats(_ diffText: String) -> (files: Int, additions: Int, deletions: Int) {
+        let bytes = Array(diffText.utf8)
+        var f: UInt32 = 0
+        var a: UInt32 = 0
+        var d: UInt32 = 0
+        bytes.withUnsafeBufferPointer { ptr in
+            milo_parse_diff_stats(ptr.baseAddress, ptr.count, &f, &a, &d)
+        }
+        return (Int(f), Int(a), Int(d))
+    }
+
+    public static func hkdfSha256(ikm: Data, salt: Data, info: Data) -> Data {
+        var out = Data(count: 32)
+        out.withUnsafeMutableBytes { outRaw in
+            ikm.withUnsafeBytes { ikmRaw in
+                salt.withUnsafeBytes { saltRaw in
+                    info.withUnsafeBytes { infoRaw in
+                        milo_hkdf_sha256(
+                            ikmRaw.bindMemory(to: UInt8.self).baseAddress, ikm.count,
+                            saltRaw.bindMemory(to: UInt8.self).baseAddress, salt.count,
+                            infoRaw.bindMemory(to: UInt8.self).baseAddress, info.count,
+                            outRaw.bindMemory(to: UInt8.self).baseAddress
+                        )
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    public static func x25519PublicKey(privateKey32: Data) -> Data? {
+        guard privateKey32.count == 32 else { return nil }
+        var pub = Data(count: 32)
+        privateKey32.withUnsafeBytes { privRaw in
+            pub.withUnsafeMutableBytes { pubRaw in
+                milo_x25519_public_key(
+                    privRaw.bindMemory(to: UInt8.self).baseAddress,
+                    pubRaw.bindMemory(to: UInt8.self).baseAddress
+                )
+            }
+        }
+        return pub
+    }
+
+    public static func x25519SharedSecret(privateKey32: Data, peerPublicKey32: Data) -> Data? {
+        guard privateKey32.count == 32, peerPublicKey32.count == 32 else { return nil }
+        var shared = Data(count: 32)
+        let ok = privateKey32.withUnsafeBytes { privRaw in
+            peerPublicKey32.withUnsafeBytes { peerRaw in
+                shared.withUnsafeMutableBytes { outRaw in
+                    milo_x25519_shared_secret(
+                        privRaw.bindMemory(to: UInt8.self).baseAddress,
+                        peerRaw.bindMemory(to: UInt8.self).baseAddress,
+                        outRaw.bindMemory(to: UInt8.self).baseAddress
+                    )
+                }
+            }
+        }
+        return ok ? shared : nil
+    }
+
+    public static func sealChaCha20Poly1305(key: Data, nonce: Data, aad: Data = Data(), plaintext: Data) -> Data? {
+        guard key.count == 32, nonce.count == 12 else { return nil }
+        var out = Data(count: plaintext.count + 28)
+        let written: Int = out.withUnsafeMutableBytes { outRaw in
+            key.withUnsafeBytes { keyRaw in
+                nonce.withUnsafeBytes { nonceRaw in
+                    aad.withUnsafeBytes { aadRaw in
+                        plaintext.withUnsafeBytes { ptRaw in
+                            Int(milo_chacha20_poly1305_seal(
+                                keyRaw.bindMemory(to: UInt8.self).baseAddress,
+                                nonceRaw.bindMemory(to: UInt8.self).baseAddress,
+                                aad.isEmpty ? nil : aadRaw.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                                plaintext.isEmpty ? nil : ptRaw.bindMemory(to: UInt8.self).baseAddress, plaintext.count,
+                                outRaw.bindMemory(to: UInt8.self).baseAddress
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+        guard written > 0 else { return nil }
+        return out.prefix(written)
+    }
+
+    public static func openChaCha20Poly1305(key: Data, aad: Data = Data(), packet: Data) -> Data? {
+        guard key.count == 32, packet.count >= 28 else { return nil }
+        var out = Data(count: packet.count - 28)
+        let decLen: Int64 = out.withUnsafeMutableBytes { outRaw in
+            key.withUnsafeBytes { keyRaw in
+                aad.withUnsafeBytes { aadRaw in
+                    packet.withUnsafeBytes { pktRaw in
+                        milo_chacha20_poly1305_open(
+                            keyRaw.bindMemory(to: UInt8.self).baseAddress,
+                            aad.isEmpty ? nil : aadRaw.bindMemory(to: UInt8.self).baseAddress, aad.count,
+                            pktRaw.bindMemory(to: UInt8.self).baseAddress, packet.count,
+                            outRaw.bindMemory(to: UInt8.self).baseAddress
+                        )
+                    }
+                }
+            }
+        }
+        guard decLen >= 0 else { return nil }
+        return out.prefix(Int(decLen))
+    }
+
+    public static func deriveDirectionalSession(
+        rawShared32: Data,
+        clientPub32: Data,
+        hostPub32: Data,
+        serverId: String
+    ) -> (c2s: Data, s2c: Data, safetyCode: UInt32)? {
+        guard rawShared32.count == 32, clientPub32.count == 32, hostPub32.count == 32 else { return nil }
+        let sidBytes = Array(serverId.utf8)
+        var c2s = Data(count: 32)
+        var s2c = Data(count: 32)
+        var safety: UInt32 = 0
+        rawShared32.withUnsafeBytes { shRaw in
+            clientPub32.withUnsafeBytes { cliRaw in
+                hostPub32.withUnsafeBytes { hostRaw in
+                    sidBytes.withUnsafeBufferPointer { sidPtr in
+                        c2s.withUnsafeMutableBytes { c2sRaw in
+                            s2c.withUnsafeMutableBytes { s2cRaw in
+                                milo_derive_directional_session(
+                                    shRaw.bindMemory(to: UInt8.self).baseAddress,
+                                    cliRaw.bindMemory(to: UInt8.self).baseAddress,
+                                    hostRaw.bindMemory(to: UInt8.self).baseAddress,
+                                    sidPtr.baseAddress, sidPtr.count,
+                                    c2sRaw.bindMemory(to: UInt8.self).baseAddress,
+                                    s2cRaw.bindMemory(to: UInt8.self).baseAddress,
+                                    &safety
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return (c2s, s2c, safety)
+    }
+
+    public static func sealSessionCounter(
+        key: Data,
+        direction: UInt8,
+        seq: UInt64,
+        plaintext: Data
+    ) -> Data? {
+        guard key.count == 32, seq > 0 else { return nil }
+        var out = Data(count: plaintext.count + 24)
+        let written: Int = out.withUnsafeMutableBytes { outRaw in
+            key.withUnsafeBytes { keyRaw in
+                plaintext.withUnsafeBytes { ptRaw in
+                    Int(milo_session_seal_counter(
+                        keyRaw.bindMemory(to: UInt8.self).baseAddress,
+                        direction,
+                        seq,
+                        plaintext.isEmpty ? nil : ptRaw.bindMemory(to: UInt8.self).baseAddress, plaintext.count,
+                        outRaw.bindMemory(to: UInt8.self).baseAddress
+                    ))
+                }
+            }
+        }
+        guard written > 0 else { return nil }
+        return out.prefix(written)
+    }
+
+    public static func openSessionCounter(
+        key: Data,
+        direction: UInt8,
+        maxSeq: inout UInt64,
+        bitmap: inout UInt64,
+        packet: Data
+    ) -> Data? {
+        guard key.count == 32, packet.count >= 24 else { return nil }
+        var out = Data(count: packet.count - 24)
+        var localMax = maxSeq
+        var localBitmap = bitmap
+        let decLen: Int64 = out.withUnsafeMutableBytes { outRaw in
+            key.withUnsafeBytes { keyRaw in
+                packet.withUnsafeBytes { pktRaw in
+                    milo_session_open_counter(
+                        keyRaw.bindMemory(to: UInt8.self).baseAddress,
+                        direction,
+                        &localMax,
+                        &localBitmap,
+                        pktRaw.bindMemory(to: UInt8.self).baseAddress, packet.count,
+                        outRaw.bindMemory(to: UInt8.self).baseAddress
+                    )
+                }
+            }
+        }
+        guard decLen >= 0 else { return nil }
+        maxSeq = localMax
+        bitmap = localBitmap
+        return out.prefix(Int(decLen))
+    }
+
+    public static func encodeQRMatrix(_ text: String) -> (size: Int, modules: [UInt8])? {
+        let bytes = Array(text.utf8)
+        guard !bytes.isEmpty, bytes.count <= 858 else { return nil }
+        var modules = [UInt8](repeating: 0, count: 9409)
+        let sz: Int32 = bytes.withUnsafeBufferPointer { inPtr in
+            modules.withUnsafeMutableBufferPointer { outPtr in
+                milo_qr_encode(inPtr.baseAddress, inPtr.count, outPtr.baseAddress, outPtr.count)
+            }
+        }
+        guard sz > 0 else { return nil }
+        let side = Int(sz)
+        return (side, Array(modules.prefix(side * side)))
+    }
+}
+
+// MARK: - Wire DTOs (strict null-array tolerant Codable mirror of daemon proto)
+
+public struct WirePairedDevice: Codable, Sendable, Identifiable, Equatable {
+    public var id: String { deviceId }
+    public var deviceId: String
+    public var deviceName: String
+    public var platform: String?
+    public var osKind: String?
+    public var clientPubKey: String?
+    public var safetyFingerprint: String?
+    public var transport: String?
+    public var remoteAddr: String?
+    public var status: String
+    public var approvalCode: String?
+    public var pairedAtMs: Int64
+    public var lastSeenAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case deviceId, deviceName, platform, osKind, clientPubKey, safetyFingerprint, transport, remoteAddr, status, approvalCode, pairedAtMs, lastSeenAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceId = try c.decodeIfPresent(String.self, forKey: .deviceId) ?? ""
+        deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName) ?? "Mobile"
+        platform = try c.decodeIfPresent(String.self, forKey: .platform)
+        osKind = try c.decodeIfPresent(String.self, forKey: .osKind)
+        clientPubKey = try c.decodeIfPresent(String.self, forKey: .clientPubKey)
+        safetyFingerprint = try c.decodeIfPresent(String.self, forKey: .safetyFingerprint)
+        transport = try c.decodeIfPresent(String.self, forKey: .transport)
+        remoteAddr = try c.decodeIfPresent(String.self, forKey: .remoteAddr)
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? "APPROVED"
+        approvalCode = try c.decodeIfPresent(String.self, forKey: .approvalCode)
+        pairedAtMs = try c.decodeIfPresent(Int64.self, forKey: .pairedAtMs) ?? 0
+        lastSeenAtMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenAtMs) ?? 0
+    }
+}
+
+public struct WireHostInfo: Codable, Sendable {
+    public var serverId: String
+    public var name: String
+    public var platform: String
+    public var osKind: String
+    public var listenAddr: String
+    public var port: Int
+    public var endpoints: [String]
+    public var relayUrl: String?
+    public var relayPublicKey: String?
+    public var hostPublicKey: String?
+    public var pairingOfferUri: String?
+    public var tailscaleEndpoints: [String]
+    public var tunnelUrl: String?
+    public var tunnelStatus: String?
+    public var requireDeviceApproval: Bool
+    public var pairedDevices: [WirePairedDevice]
+    public var version: String
+
+    enum CodingKeys: String, CodingKey {
+        case serverId, name, platform, osKind, listenAddr, port, endpoints, relayUrl, relayPublicKey
+        case hostPublicKey, pairingOfferUri, tailscaleEndpoints, tunnelUrl, tunnelStatus, requireDeviceApproval, pairedDevices, version
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serverId = try c.decodeIfPresent(String.self, forKey: .serverId) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        platform = try c.decodeIfPresent(String.self, forKey: .platform) ?? ""
+        osKind = try c.decodeIfPresent(String.self, forKey: .osKind) ?? "MACOS"
+        listenAddr = try c.decodeIfPresent(String.self, forKey: .listenAddr) ?? ""
+        port = try c.decodeIfPresent(Int.self, forKey: .port) ?? 8787
+        endpoints = try c.decodeIfPresent([String].self, forKey: .endpoints) ?? []
+        relayUrl = try c.decodeIfPresent(String.self, forKey: .relayUrl)
+        relayPublicKey = try c.decodeIfPresent(String.self, forKey: .relayPublicKey)
+        hostPublicKey = try c.decodeIfPresent(String.self, forKey: .hostPublicKey)
+        pairingOfferUri = try c.decodeIfPresent(String.self, forKey: .pairingOfferUri)
+        tailscaleEndpoints = try c.decodeIfPresent([String].self, forKey: .tailscaleEndpoints) ?? []
+        tunnelUrl = try c.decodeIfPresent(String.self, forKey: .tunnelUrl)
+        tunnelStatus = try c.decodeIfPresent(String.self, forKey: .tunnelStatus)
+        requireDeviceApproval = try c.decodeIfPresent(Bool.self, forKey: .requireDeviceApproval) ?? false
+        pairedDevices = try c.decodeIfPresent([WirePairedDevice].self, forKey: .pairedDevices) ?? []
+        version = try c.decodeIfPresent(String.self, forKey: .version) ?? ""
+    }
+}
+
+public struct WireConnectedHost: Codable, Sendable {
+    public var id: String
+    public var name: String
+    public var platform: String
+    public var statusLabel: String
+    public var isCurrent: Bool
+    public var osKind: String
+    public var endpoint: String?
+    public var serverId: String?
+
+    public func toDomain() -> ConnectedDevice {
+        ConnectedDevice(
+            id: id,
+            name: name,
+            platform: platform,
+            statusLabel: statusLabel,
+            isCurrent: isCurrent,
+            osKind: HostOsKind(rawValue: osKind) ?? .MACOS
+        )
+    }
+
+    public static func fromDomain(_ d: ConnectedDevice) -> WireConnectedHost {
+        WireConnectedHost(id: d.id, name: d.name, platform: d.platform, statusLabel: d.statusLabel, isCurrent: d.isCurrent, osKind: d.osKind.rawValue, endpoint: nil, serverId: nil)
+    }
+
+    public init(id: String, name: String, platform: String, statusLabel: String, isCurrent: Bool, osKind: String, endpoint: String?, serverId: String?) {
+        self.id = id; self.name = name; self.platform = platform; self.statusLabel = statusLabel; self.isCurrent = isCurrent; self.osKind = osKind; self.endpoint = endpoint; self.serverId = serverId
+    }
+}
+
+public struct WireAttachment: Codable, Sendable {
+    public var id: String
+    public var kind: String
+    public var name: String
+    public var uriString: String?
+    public var remotePath: String?
+    public var mimeType: String?
+    public var sizeBytes: Int64?
+
+    public init(
+        id: String,
+        kind: String,
+        name: String,
+        uriString: String? = nil,
+        remotePath: String? = nil,
+        mimeType: String? = nil,
+        sizeBytes: Int64? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.uriString = uriString
+        self.remotePath = remotePath
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "FILE"
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        uriString = try c.decodeIfPresent(String.self, forKey: .uriString)
+        remotePath = try c.decodeIfPresent(String.self, forKey: .remotePath)
+        mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
+        sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+    }
+
+    public func toDomain() -> ComposerAttachment {
+        ComposerAttachment(
+            id: id,
+            kind: AttachmentKind(rawValue: kind) ?? .FILE,
+            name: name,
+            uriString: uriString,
+            remotePath: remotePath,
+            mimeType: mimeType,
+            sizeBytes: sizeBytes
+        )
+    }
+
+    public static func fromDomain(_ a: ComposerAttachment) -> WireAttachment {
+        WireAttachment(
+            id: a.id,
+            kind: a.kind.rawValue,
+            name: a.name,
+            uriString: a.uriString,
+            remotePath: a.remotePath,
+            mimeType: a.mimeType,
+            sizeBytes: a.sizeBytes
+        )
+    }
+}
+
+public struct WireProjectDiffFile: Codable, Sendable {
+    public var uid: String?
+    public var path: String
+    public var status: String
+    public var additions: Int
+    public var deletions: Int
+    public var turnScope: String
+    public var hunk: String
+
+    public func toDomain() -> ProjectDiffFile {
+        ProjectDiffFile(
+            path: path,
+            status: ProjectDiffStatus(rawValue: status.lowercased()) ?? .modified,
+            additions: additions,
+            deletions: deletions,
+            turnScope: ProjectDiffTurnScope(rawValue: turnScope.lowercased()) ?? .last_turn,
+            hunk: hunk,
+            uid: uid
+        )
+    }
+}
+
+public struct WireProject: Codable, Sendable {
+    public var id: String
+    public var name: String
+    public var branch: String
+    public var subtitle: String
+    public var accentColor: String
+    public var isPinned: Bool
+    public var workspacePath: String
+    public var diffFiles: [WireProjectDiffFile]
+    public var sectionName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, branch, subtitle, accentColor, isPinned, workspacePath, diffFiles, sectionName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        branch = try c.decodeIfPresent(String.self, forKey: .branch) ?? "main"
+        subtitle = try c.decodeIfPresent(String.self, forKey: .subtitle) ?? ""
+        accentColor = try c.decodeIfPresent(String.self, forKey: .accentColor) ?? "#1F6F58"
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath) ?? ""
+        diffFiles = try c.decodeIfPresent([WireProjectDiffFile].self, forKey: .diffFiles) ?? []
+        sectionName = try c.decodeIfPresent(String.self, forKey: .sectionName)
+    }
+
+    public init(domain p: ProjectItem) {
+        id = p.id; name = p.name; branch = p.branch; subtitle = p.subtitle; accentColor = p.accentColor
+        isPinned = p.isPinned; workspacePath = p.workspacePath
+        diffFiles = p.diffFiles.map {
+            WireProjectDiffFile(uid: $0.uid, path: $0.path, status: $0.status.rawValue, additions: $0.additions, deletions: $0.deletions, turnScope: $0.turnScope == .branch ? "branch" : "last_turn", hunk: $0.hunk)
+        }
+        sectionName = p.sectionName
+    }
+
+    public func toDomain() -> ProjectItem {
+        ProjectItem(
+            id: id,
+            name: name,
+            branch: branch,
+            subtitle: subtitle,
+            accentColor: accentColor,
+            isPinned: isPinned,
+            workspacePath: workspacePath,
+            diffFiles: diffFiles.map { $0.toDomain() },
+            sectionName: sectionName
+        )
+    }
+}
+
+public struct WireChatMessage: Codable, Sendable {
+    public var id: String
+    public var isUser: Bool
+    public var text: String
+    public var timestamp: String
+    public var codeSnippet: String?
+    public var codeLanguage: String?
+    public var modelTag: String?
+    public var attachments: [WireAttachment]
+    public var providerName: String?
+    public var modelName: String?
+    public var effortLabel: String?
+    public var thinkingText: String?
+    public var processSteps: [BotProcessStep]
+    public var approvalCard: BotApprovalCard?
+    public var runDiffCard: BotRunDiffCard?
+
+    enum CodingKeys: String, CodingKey {
+        case id, isUser, text, timestamp, codeSnippet, codeLanguage, modelTag, attachments, providerName, modelName, effortLabel
+        case thinkingText, processSteps, approvalCard, runDiffCard
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        isUser = try c.decodeIfPresent(Bool.self, forKey: .isUser) ?? false
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        timestamp = try c.decodeIfPresent(String.self, forKey: .timestamp) ?? "刚刚"
+        codeSnippet = try c.decodeIfPresent(String.self, forKey: .codeSnippet)
+        codeLanguage = try c.decodeIfPresent(String.self, forKey: .codeLanguage)
+        modelTag = try c.decodeIfPresent(String.self, forKey: .modelTag)
+        attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
+        providerName = try c.decodeIfPresent(String.self, forKey: .providerName)
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName)
+        effortLabel = try c.decodeIfPresent(String.self, forKey: .effortLabel)
+        thinkingText = try c.decodeIfPresent(String.self, forKey: .thinkingText)
+        processSteps = try c.decodeIfPresent([BotProcessStep].self, forKey: .processSteps) ?? []
+        approvalCard = try c.decodeIfPresent(BotApprovalCard.self, forKey: .approvalCard)
+        runDiffCard = try c.decodeIfPresent(BotRunDiffCard.self, forKey: .runDiffCard)
+    }
+
+    public init(domain m: ChatMessage) {
+        id = m.id; isUser = m.isUser; text = m.text; timestamp = m.timestamp
+        codeSnippet = m.codeSnippet; codeLanguage = m.codeLanguage; modelTag = m.modelTag
+        attachments = m.attachments.map(WireAttachment.fromDomain)
+        providerName = m.providerName; modelName = m.modelName; effortLabel = m.effortLabel
+        thinkingText = m.thinkingText; processSteps = m.processSteps
+        approvalCard = m.approvalCard; runDiffCard = m.runDiffCard
+    }
+
+    public func toDomain() -> ChatMessage {
+        ChatMessage(
+            id: id,
+            isUser: isUser,
+            text: text,
+            timestamp: timestamp,
+            codeSnippet: codeSnippet,
+            codeLanguage: codeLanguage,
+            modelTag: modelTag,
+            attachments: attachments.map { $0.toDomain() },
+            providerName: providerName,
+            modelName: modelName,
+            effortLabel: effortLabel,
+            thinkingText: thinkingText,
+            processSteps: processSteps,
+            approvalCard: approvalCard,
+            runDiffCard: runDiffCard
+        )
+    }
+}
+
+public struct WireChatSession: Codable, Sendable {
+    public var id: String
+    public var title: String
+    public var projectId: String?
+    public var groupLabel: String
+    public var modelName: String
+    public var updatedAt: String
+    public var messages: [WireChatMessage]
+    public var providerName: String
+    public var reasoningEffort: String
+    public var permission: String
+    public var fastMode: Bool
+    public var planMode: Bool
+    public var multiAgentMode: Bool
+    public var forkedFromLabel: String?
+    public var compactedTokensSaved: Int
+    public var isPinned: Bool
+    public var isArchived: Bool
+    public var isLocked: Bool
+    public var isRunning: Bool
+    public var hasUnreadCompletion: Bool
+    public var parentSessionId: String?
+    public var subagentStatus: String
+    public var subagentRoleBadge: String?
+    public var isolationBadge: String?
+    public var diffAdded: Int
+    public var diffRemoved: Int
+    public var durationLabel: String?
+    public var draftText: String
+    public var stagedAttachments: [WireAttachment]
+    public var hasCustomTitle: Bool
+    public var messageSeq: Int
+    public var sectionName: String?
+    public var worktreeStrategy: String?
+    public var queuedPrompts: [WireBotQueuedPrompt]
+    public var diffFiles: [WireProjectDiffFile]
+    public var providerSessionId: String?
+    public var updatedAtMs: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, projectId, groupLabel, modelName, updatedAt, messages, providerName, reasoningEffort, permission
+        case fastMode, planMode, multiAgentMode, forkedFromLabel, compactedTokensSaved, isPinned, isArchived, isLocked
+        case isRunning, hasUnreadCompletion, parentSessionId, subagentStatus, subagentRoleBadge, isolationBadge
+        case diffAdded, diffRemoved, durationLabel, draftText, stagedAttachments, hasCustomTitle, messageSeq, sectionName
+        case worktreeStrategy, queuedPrompts, diffFiles, providerSessionId, updatedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? "新对话"
+        projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        groupLabel = try c.decodeIfPresent(String.self, forKey: .groupLabel) ?? "今天"
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName) ?? "Claude 4.6 Sonnet"
+        updatedAt = try c.decodeIfPresent(String.self, forKey: .updatedAt) ?? "刚刚"
+        messages = try c.decodeIfPresent([WireChatMessage].self, forKey: .messages) ?? []
+        providerName = try c.decodeIfPresent(String.self, forKey: .providerName) ?? "Claude"
+        reasoningEffort = try c.decodeIfPresent(String.self, forKey: .reasoningEffort) ?? "HIGH"
+        permission = try c.decodeIfPresent(String.self, forKey: .permission) ?? "AUTO_EDIT"
+        fastMode = try c.decodeIfPresent(Bool.self, forKey: .fastMode) ?? false
+        planMode = try c.decodeIfPresent(Bool.self, forKey: .planMode) ?? false
+        multiAgentMode = try c.decodeIfPresent(Bool.self, forKey: .multiAgentMode) ?? false
+        forkedFromLabel = try c.decodeIfPresent(String.self, forKey: .forkedFromLabel)
+        compactedTokensSaved = try c.decodeIfPresent(Int.self, forKey: .compactedTokensSaved) ?? 0
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
+        isLocked = try c.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
+        isRunning = try c.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false
+        hasUnreadCompletion = try c.decodeIfPresent(Bool.self, forKey: .hasUnreadCompletion) ?? false
+        parentSessionId = try c.decodeIfPresent(String.self, forKey: .parentSessionId)
+        subagentStatus = try c.decodeIfPresent(String.self, forKey: .subagentStatus) ?? "COMPLETED"
+        subagentRoleBadge = try c.decodeIfPresent(String.self, forKey: .subagentRoleBadge)
+        isolationBadge = try c.decodeIfPresent(String.self, forKey: .isolationBadge)
+        diffAdded = try c.decodeIfPresent(Int.self, forKey: .diffAdded) ?? 0
+        diffRemoved = try c.decodeIfPresent(Int.self, forKey: .diffRemoved) ?? 0
+        durationLabel = try c.decodeIfPresent(String.self, forKey: .durationLabel)
+        draftText = try c.decodeIfPresent(String.self, forKey: .draftText) ?? ""
+        stagedAttachments = try c.decodeIfPresent([WireAttachment].self, forKey: .stagedAttachments) ?? []
+        hasCustomTitle = try c.decodeIfPresent(Bool.self, forKey: .hasCustomTitle) ?? false
+        messageSeq = try c.decodeIfPresent(Int.self, forKey: .messageSeq) ?? 0
+        sectionName = try c.decodeIfPresent(String.self, forKey: .sectionName)
+        worktreeStrategy = try c.decodeIfPresent(String.self, forKey: .worktreeStrategy)
+        queuedPrompts = try c.decodeIfPresent([WireBotQueuedPrompt].self, forKey: .queuedPrompts) ?? []
+        diffFiles = try c.decodeIfPresent([WireProjectDiffFile].self, forKey: .diffFiles) ?? []
+        providerSessionId = try c.decodeIfPresent(String.self, forKey: .providerSessionId)
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
+    }
+
+    public init(domain s: ChatSession) {
+        id = s.id; title = s.title; projectId = s.projectId; groupLabel = s.groupLabel; modelName = s.modelName
+        updatedAt = s.updatedAt; messages = s.messages.map(WireChatMessage.init(domain:))
+        providerName = s.providerName; reasoningEffort = s.reasoningEffort.rawValue; permission = s.permission.rawValue
+        fastMode = s.fastMode; planMode = s.planMode; multiAgentMode = s.multiAgentMode; forkedFromLabel = s.forkedFromLabel
+        compactedTokensSaved = s.compactedTokensSaved; isPinned = s.isPinned; isArchived = s.isArchived; isLocked = s.isLocked
+        isRunning = s.isRunning; hasUnreadCompletion = s.hasUnreadCompletion; parentSessionId = s.parentSessionId
+        subagentStatus = s.subagentStatus.rawValue; subagentRoleBadge = s.subagentRoleBadge; isolationBadge = s.isolationBadge
+        diffAdded = s.diffAdded; diffRemoved = s.diffRemoved; durationLabel = s.durationLabel; draftText = ""
+        stagedAttachments = s.stagedAttachments.map(WireAttachment.fromDomain); hasCustomTitle = s.hasCustomTitle
+        messageSeq = s.messageSeq; sectionName = s.sectionName
+        worktreeStrategy = s.worktreeStrategy
+        queuedPrompts = s.queuedPrompts.map(WireBotQueuedPrompt.init(domain:))
+        diffFiles = s.diffFiles.map {
+            WireProjectDiffFile(uid: $0.uid, path: $0.path, status: $0.status.rawValue, additions: $0.additions, deletions: $0.deletions, turnScope: $0.turnScope == .branch ? "branch" : "last_turn", hunk: $0.hunk)
+        }
+        providerSessionId = s.providerSessionId
+        updatedAtMs = s.updatedAtMs
+    }
+
+    public func toDomain() -> ChatSession {
+        ChatSession(
+            id: id,
+            title: title,
+            projectId: projectId,
+            groupLabel: groupLabel,
+            modelName: modelName,
+            updatedAt: updatedAt,
+            messages: messages.map { $0.toDomain() },
+            providerName: providerName,
+            reasoningEffort: ReasoningEffort(rawValue: reasoningEffort.uppercased()) ?? .HIGH,
+            permission: ModelPermission(rawValue: permission) ?? .AUTO_EDIT,
+            fastMode: fastMode,
+            planMode: planMode,
+            multiAgentMode: multiAgentMode,
+            forkedFromLabel: forkedFromLabel,
+            compactedTokensSaved: compactedTokensSaved,
+            isPinned: isPinned,
+            isArchived: isArchived,
+            isLocked: isLocked,
+            isRunning: isRunning,
+            hasUnreadCompletion: hasUnreadCompletion,
+            parentSessionId: parentSessionId,
+            subagentStatus: SubAgentStatus(rawValue: subagentStatus) ?? .COMPLETED,
+            subagentRoleBadge: subagentRoleBadge,
+            isolationBadge: isolationBadge,
+            diffAdded: diffAdded,
+            diffRemoved: diffRemoved,
+            durationLabel: durationLabel,
+            draftText: draftText,
+            stagedAttachments: stagedAttachments.map { $0.toDomain() },
+            hasCustomTitle: hasCustomTitle,
+            messageSeq: messageSeq,
+            sectionName: sectionName,
+            worktreeStrategy: worktreeStrategy,
+            queuedPrompts: queuedPrompts.map { $0.toDomain() },
+            diffFiles: diffFiles.map { $0.toDomain() },
+            providerSessionId: providerSessionId,
+            updatedAtMs: updatedAtMs
+        )
+    }
+}
+
+public struct WireBotChatBubble: Codable, Sendable {
+    public var id: String
+    public var isFromUser: Bool
+    public var text: String
+    public var timestamp: String
+    public var miniProgramTag: String?
+    public var speakerBotId: String?
+    public var engineBadge: String?
+    public var deliveryStatus: String
+    public var thinkingText: String?
+    public var activityLabel: String?
+    public var reactions: [BotBubbleReaction]
+    public var processSteps: [BotProcessStep]
+    public var isProcessExpanded: Bool
+    public var approvalCard: BotApprovalCard?
+    public var questionCard: BotQuestionCard?
+    public var runDiffCard: BotRunDiffCard?
+    public var takeoverCard: BotTakeoverCard?
+    public var isContextResetMarker: Bool
+    public var attachments: [WireAttachment]
+    public var replyQuote: BotReplyQuote?
+    public var forwardRecord: BotForwardRecord?
+    public var createdAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, isFromUser, text, timestamp, miniProgramTag, speakerBotId, engineBadge, deliveryStatus
+        case thinkingText, activityLabel, reactions, processSteps, isProcessExpanded, approvalCard, questionCard, runDiffCard, takeoverCard
+        case isContextResetMarker, attachments, replyQuote, forwardRecord, createdAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        isFromUser = try c.decodeIfPresent(Bool.self, forKey: .isFromUser) ?? false
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        timestamp = try c.decodeIfPresent(String.self, forKey: .timestamp) ?? "刚刚"
+        miniProgramTag = try c.decodeIfPresent(String.self, forKey: .miniProgramTag)
+        speakerBotId = try c.decodeIfPresent(String.self, forKey: .speakerBotId)
+        engineBadge = try c.decodeIfPresent(String.self, forKey: .engineBadge)
+        deliveryStatus = try c.decodeIfPresent(String.self, forKey: .deliveryStatus) ?? "REPLIED"
+        thinkingText = try c.decodeIfPresent(String.self, forKey: .thinkingText)
+        activityLabel = try c.decodeIfPresent(String.self, forKey: .activityLabel)
+        reactions = try c.decodeIfPresent([BotBubbleReaction].self, forKey: .reactions) ?? []
+        processSteps = try c.decodeIfPresent([BotProcessStep].self, forKey: .processSteps) ?? []
+        isProcessExpanded = try c.decodeIfPresent(Bool.self, forKey: .isProcessExpanded) ?? false
+        approvalCard = try c.decodeIfPresent(BotApprovalCard.self, forKey: .approvalCard)
+        questionCard = try c.decodeIfPresent(BotQuestionCard.self, forKey: .questionCard)
+        runDiffCard = try c.decodeIfPresent(BotRunDiffCard.self, forKey: .runDiffCard)
+        takeoverCard = try c.decodeIfPresent(BotTakeoverCard.self, forKey: .takeoverCard)
+        isContextResetMarker = try c.decodeIfPresent(Bool.self, forKey: .isContextResetMarker) ?? false
+        attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
+        replyQuote = try c.decodeIfPresent(BotReplyQuote.self, forKey: .replyQuote)
+        forwardRecord = try c.decodeIfPresent(BotForwardRecord.self, forKey: .forwardRecord)
+        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+    }
+
+    public init(domain b: BotChatBubble) {
+        id = b.id; isFromUser = b.isFromUser; text = b.text; timestamp = b.timestamp
+        miniProgramTag = b.miniProgramTag; speakerBotId = b.speakerBotId; engineBadge = b.engineBadge
+        deliveryStatus = b.deliveryStatus.rawValue
+        thinkingText = b.thinkingText; activityLabel = b.activityLabel; reactions = b.reactions
+        processSteps = b.processSteps; isProcessExpanded = b.isProcessExpanded
+        approvalCard = b.approvalCard; questionCard = b.questionCard; runDiffCard = b.runDiffCard
+        takeoverCard = b.takeoverCard; isContextResetMarker = b.isContextResetMarker
+        attachments = b.attachments.map(WireAttachment.fromDomain); replyQuote = b.replyQuote
+        forwardRecord = b.forwardRecord; createdAtMs = b.createdAtMs
+    }
+
+    public func toDomain() -> BotChatBubble {
+        BotChatBubble(
+            id: id,
+            isFromUser: isFromUser,
+            text: text,
+            timestamp: timestamp,
+            miniProgramTag: miniProgramTag,
+            speakerBotId: speakerBotId,
+            engineBadge: engineBadge,
+            deliveryStatus: BotDeliveryStatus(rawValue: deliveryStatus) ?? .REPLIED,
+            thinkingText: thinkingText,
+            activityLabel: activityLabel,
+            reactions: reactions,
+            processSteps: processSteps,
+            isProcessExpanded: isProcessExpanded,
+            approvalCard: approvalCard,
+            questionCard: questionCard,
+            runDiffCard: runDiffCard,
+            takeoverCard: takeoverCard,
+            isContextResetMarker: isContextResetMarker,
+            attachments: attachments.map { $0.toDomain() },
+            replyQuote: replyQuote,
+            forwardRecord: forwardRecord,
+            createdAtMs: createdAtMs
+        )
+    }
+}
+
+public struct WireBotGroupTopic: Codable, Sendable {
+    public var id: String
+    public var title: String
+    public var messages: [WireBotChatBubble]
+    public var draftText: String
+    public var hasUnread: Bool
+
+    enum CodingKeys: String, CodingKey { case id, title, messages, draftText, hasUnread }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        messages = try c.decodeIfPresent([WireBotChatBubble].self, forKey: .messages) ?? []
+        draftText = try c.decodeIfPresent(String.self, forKey: .draftText) ?? ""
+        hasUnread = try c.decodeIfPresent(Bool.self, forKey: .hasUnread) ?? false
+    }
+    public init(domain t: BotGroupTopic) {
+        id = t.id; title = t.title; messages = t.messages.map(WireBotChatBubble.init(domain:)); draftText = ""; hasUnread = t.hasUnread
+    }
+    public func toDomain() -> BotGroupTopic {
+        BotGroupTopic(id: id, title: title, messages: messages.map { $0.toDomain() }, draftText: draftText, hasUnread: hasUnread)
+    }
+}
+
+public struct WireBotSideChat: Codable, Sendable {
+    public var id: String
+    public var title: String
+    public var messages: [WireBotChatBubble]
+    public var draftText: String
+    public var soulPrompt: String
+    public var hasUnread: Bool
+
+    enum CodingKeys: String, CodingKey { case id, title, messages, draftText, soulPrompt, hasUnread }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        messages = try c.decodeIfPresent([WireBotChatBubble].self, forKey: .messages) ?? []
+        draftText = try c.decodeIfPresent(String.self, forKey: .draftText) ?? ""
+        soulPrompt = try c.decodeIfPresent(String.self, forKey: .soulPrompt) ?? ""
+        hasUnread = try c.decodeIfPresent(Bool.self, forKey: .hasUnread) ?? false
+    }
+    public init(domain s: BotSideChat) {
+        id = s.id; title = s.title; messages = s.messages.map(WireBotChatBubble.init(domain:)); draftText = ""; soulPrompt = s.soulPrompt; hasUnread = s.hasUnread
+    }
+    public func toDomain() -> BotSideChat {
+        BotSideChat(id: id, title: title, messages: messages.map { $0.toDomain() }, draftText: draftText, soulPrompt: soulPrompt, hasUnread: hasUnread)
+    }
+}
+
+public struct WireBotQueuedPrompt: Codable, Sendable {
+    public var id: String
+    public var text: String
+    public var createdAt: String
+    public var isLockedDispatched: Bool
+    public var bubbleId: String?
+    public var topicId: String?
+    public var sideChatId: String?
+    public var attachments: [WireAttachment]
+    public var replyQuote: BotReplyQuote?
+
+    enum CodingKeys: String, CodingKey { case id, text, createdAt, isLockedDispatched, bubbleId, topicId, sideChatId, attachments, replyQuote }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? "刚刚"
+        isLockedDispatched = try c.decodeIfPresent(Bool.self, forKey: .isLockedDispatched) ?? false
+        bubbleId = try c.decodeIfPresent(String.self, forKey: .bubbleId)
+        topicId = try c.decodeIfPresent(String.self, forKey: .topicId)
+        sideChatId = try c.decodeIfPresent(String.self, forKey: .sideChatId)
+        attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
+        replyQuote = try c.decodeIfPresent(BotReplyQuote.self, forKey: .replyQuote)
+    }
+    public init(domain q: BotQueuedPrompt) {
+        id = q.id; text = q.text; createdAt = q.createdAt; isLockedDispatched = q.isLockedDispatched
+        bubbleId = q.bubbleId; topicId = q.topicId; sideChatId = q.sideChatId; attachments = q.attachments.map(WireAttachment.fromDomain); replyQuote = q.replyQuote
+    }
+    public func toDomain() -> BotQueuedPrompt {
+        BotQueuedPrompt(id: id, text: text, createdAt: createdAt, isLockedDispatched: isLockedDispatched, bubbleId: bubbleId, topicId: topicId, sideChatId: sideChatId, attachments: attachments.map { $0.toDomain() }, replyQuote: replyQuote)
+    }
+}
+
+public struct WireBotContact: Codable, Sendable {
+    public var id: String
+    public var name: String
+    public var roleTag: String
+    public var category: String
+    public var model: String
+    public var avatarColor: String
+    public var avatarGlyph: String
+    public var isStarred: Bool
+    public var statusText: String
+    public var handle: String
+    public var hostId: String
+    public var providerName: String
+    public var fallbackModel: String
+    public var effort: String
+    public var permission: String
+    public var roleKind: String
+    public var workspacePath: String
+    public var runState: String
+    public var skills: [String]
+    public var memories: [String]
+    public var cronLabel: String?
+    public var authorizedPeerIds: [String]
+    public var avatarStyle: String
+    public var soulPrompt: String
+    public var fastMode: Bool
+    public var memoryMarkdown: String
+    public var autoUpdateMemory: Bool
+    public var memoryUpdatedAt: String
+    public var replyRhythm: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, roleTag, category, model, avatarColor, avatarGlyph, isStarred, statusText, handle, hostId
+        case providerName, fallbackModel, effort, permission, roleKind, workspacePath, runState, skills, memories
+        case cronLabel, authorizedPeerIds, avatarStyle, soulPrompt, fastMode, memoryMarkdown, autoUpdateMemory, memoryUpdatedAt, replyRhythm
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        roleTag = try c.decodeIfPresent(String.self, forKey: .roleTag) ?? ""
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? "Claude 4.6 Opus"
+        avatarColor = try c.decodeIfPresent(String.self, forKey: .avatarColor) ?? "#171922"
+        avatarGlyph = try c.decodeIfPresent(String.self, forKey: .avatarGlyph) ?? "M"
+        isStarred = try c.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
+        statusText = try c.decodeIfPresent(String.self, forKey: .statusText) ?? "在线"
+        handle = try c.decodeIfPresent(String.self, forKey: .handle) ?? "@bot"
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId) ?? "dev_macbook_host"
+        providerName = try c.decodeIfPresent(String.self, forKey: .providerName) ?? "Claude"
+        fallbackModel = try c.decodeIfPresent(String.self, forKey: .fallbackModel) ?? "GPT-5.4 Pro"
+        effort = try c.decodeIfPresent(String.self, forKey: .effort) ?? "HIGH"
+        permission = try c.decodeIfPresent(String.self, forKey: .permission) ?? "AUTO_EDIT"
+        roleKind = try c.decodeIfPresent(String.self, forKey: .roleKind) ?? "SPECIALIST"
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath) ?? "~/Workspace"
+        runState = try c.decodeIfPresent(String.self, forKey: .runState) ?? "IDLE"
+        skills = try c.decodeIfPresent([String].self, forKey: .skills) ?? []
+        memories = try c.decodeIfPresent([String].self, forKey: .memories) ?? []
+        cronLabel = try c.decodeIfPresent(String.self, forKey: .cronLabel)
+        authorizedPeerIds = try c.decodeIfPresent([String].self, forKey: .authorizedPeerIds) ?? []
+        avatarStyle = try c.decodeIfPresent(String.self, forKey: .avatarStyle) ?? "WISE_OWL"
+        soulPrompt = try c.decodeIfPresent(String.self, forKey: .soulPrompt) ?? ""
+        fastMode = try c.decodeIfPresent(Bool.self, forKey: .fastMode) ?? false
+        memoryMarkdown = try c.decodeIfPresent(String.self, forKey: .memoryMarkdown) ?? ""
+        autoUpdateMemory = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateMemory) ?? true
+        memoryUpdatedAt = try c.decodeIfPresent(String.self, forKey: .memoryUpdatedAt) ?? ""
+        replyRhythm = try c.decodeIfPresent(String.self, forKey: .replyRhythm)
+    }
+
+    public init(domain b: BotContact) {
+        id = b.id; name = b.name; roleTag = b.roleTag; category = b.category; model = b.model
+        avatarColor = b.avatarColor; avatarGlyph = b.avatarGlyph; isStarred = b.isStarred; statusText = b.statusText
+        handle = b.handle; hostId = b.hostId; providerName = b.providerName; fallbackModel = b.fallbackModel
+        effort = b.effort.rawValue; permission = b.permission.rawValue; roleKind = b.roleKind.rawValue
+        workspacePath = b.workspacePath; runState = b.runState.rawValue; skills = b.skills; memories = b.memories
+        cronLabel = b.cronLabel; authorizedPeerIds = b.authorizedPeerIds; avatarStyle = b.avatarStyle.rawValue
+        soulPrompt = b.soulPrompt; fastMode = b.fastMode; memoryMarkdown = b.memoryMarkdown
+        autoUpdateMemory = b.autoUpdateMemory; memoryUpdatedAt = b.memoryUpdatedAt
+        replyRhythm = b.replyRhythm.rawValue
+    }
+
+    public func toDomain() -> BotContact {
+        BotContact(
+            id: id, name: name, roleTag: roleTag, category: category, model: model, avatarColor: avatarColor,
+            avatarGlyph: avatarGlyph, isStarred: isStarred, statusText: statusText, handle: handle, hostId: hostId,
+            providerName: providerName, fallbackModel: fallbackModel,
+            effort: ReasoningEffort(rawValue: effort.uppercased()) ?? .HIGH,
+            permission: ModelPermission(rawValue: permission) ?? .AUTO_EDIT,
+            roleKind: BotRoleKind(rawValue: roleKind) ?? .SPECIALIST,
+            workspacePath: workspacePath,
+            runState: BotRunState(rawValue: runState) ?? .IDLE,
+            skills: skills, memories: memories, cronLabel: cronLabel, authorizedPeerIds: authorizedPeerIds,
+            avatarStyle: BotAvatarStyle(rawValue: avatarStyle) ?? .WISE_OWL,
+            soulPrompt: soulPrompt, fastMode: fastMode, memoryMarkdown: memoryMarkdown,
+            autoUpdateMemory: autoUpdateMemory, memoryUpdatedAt: memoryUpdatedAt,
+            replyRhythm: replyRhythm.flatMap { BotReplyRhythm(rawValue: $0.uppercased()) } ?? .EFFICIENT
+        )
+    }
+}
+
+public struct WireBotConversation: Codable, Sendable {
+    public var botId: String
+    public var unreadCount: Int
+    public var lastTime: String
+    public var messages: [WireBotChatBubble]
+    public var id: String
+    public var title: String
+    public var kind: String
+    public var memberBotIds: [String]
+    public var hostId: String
+    public var projectId: String?
+    public var isPinned: Bool
+    public var isMuted: Bool
+    public var runState: String
+    public var liveStatusText: String?
+    public var liveEmoji: String?
+    public var liveAction: String?
+    public var liveEye: String?
+    public var discussionMode: String
+    public var topics: [WireBotGroupTopic]
+    public var activeTopicId: String?
+    public var tickets: [BotTicketItem]
+    public var queuedPrompts: [WireBotQueuedPrompt]
+    public var draftText: String
+    public var sessionModelOverride: String?
+    public var sessionEffortOverride: String?
+    public var orderSeq: Int
+    public var soulPrompt: String
+    public var hasCustomTitle: Bool
+    public var sideChats: [WireBotSideChat]
+    public var activeSideChatId: String?
+    public var sessionProviderOverride: String?
+    public var sessionPermissionOverride: String?
+    public var sessionFastModeOverride: Bool?
+    public var readSeq: Int64
+    public var lastReadBubbleId: String
+    public var messageSeq: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case botId, unreadCount, lastTime, messages, id, title, kind, memberBotIds, hostId, projectId
+        case isPinned, isMuted, runState, liveStatusText, liveEmoji, liveAction, liveEye, discussionMode, topics, activeTopicId, tickets, queuedPrompts
+        case draftText, sessionModelOverride, sessionEffortOverride, orderSeq, soulPrompt, hasCustomTitle
+        case sideChats, activeSideChatId, sessionProviderOverride, sessionPermissionOverride, sessionFastModeOverride
+        case readSeq, lastReadBubbleId, messageSeq
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        botId = try c.decodeIfPresent(String.self, forKey: .botId) ?? ""
+        unreadCount = try c.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0
+        lastTime = try c.decodeIfPresent(String.self, forKey: .lastTime) ?? "刚刚"
+        messages = try c.decodeIfPresent([WireBotChatBubble].self, forKey: .messages) ?? []
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "DIRECT"
+        memberBotIds = try c.decodeIfPresent([String].self, forKey: .memberBotIds) ?? []
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId) ?? "dev_macbook_host"
+        projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        runState = try c.decodeIfPresent(String.self, forKey: .runState) ?? "IDLE"
+        liveStatusText = try c.decodeIfPresent(String.self, forKey: .liveStatusText)
+        liveEmoji = try c.decodeIfPresent(String.self, forKey: .liveEmoji)
+        liveAction = try c.decodeIfPresent(String.self, forKey: .liveAction)
+        liveEye = try c.decodeIfPresent(String.self, forKey: .liveEye)
+        discussionMode = try c.decodeIfPresent(String.self, forKey: .discussionMode) ?? "MENTION_ONLY"
+        topics = try c.decodeIfPresent([WireBotGroupTopic].self, forKey: .topics) ?? []
+        activeTopicId = try c.decodeIfPresent(String.self, forKey: .activeTopicId)
+        tickets = try c.decodeIfPresent([BotTicketItem].self, forKey: .tickets) ?? []
+        queuedPrompts = try c.decodeIfPresent([WireBotQueuedPrompt].self, forKey: .queuedPrompts) ?? []
+        draftText = try c.decodeIfPresent(String.self, forKey: .draftText) ?? ""
+        sessionModelOverride = try c.decodeIfPresent(String.self, forKey: .sessionModelOverride)
+        sessionEffortOverride = try c.decodeIfPresent(String.self, forKey: .sessionEffortOverride)
+        orderSeq = try c.decodeIfPresent(Int.self, forKey: .orderSeq) ?? 0
+        soulPrompt = try c.decodeIfPresent(String.self, forKey: .soulPrompt) ?? ""
+        hasCustomTitle = try c.decodeIfPresent(Bool.self, forKey: .hasCustomTitle) ?? false
+        sideChats = try c.decodeIfPresent([WireBotSideChat].self, forKey: .sideChats) ?? []
+        activeSideChatId = try c.decodeIfPresent(String.self, forKey: .activeSideChatId)
+        sessionProviderOverride = try c.decodeIfPresent(String.self, forKey: .sessionProviderOverride)
+        sessionPermissionOverride = try c.decodeIfPresent(String.self, forKey: .sessionPermissionOverride)
+        sessionFastModeOverride = try c.decodeIfPresent(Bool.self, forKey: .sessionFastModeOverride)
+        readSeq = try c.decodeIfPresent(Int64.self, forKey: .readSeq) ?? 0
+        lastReadBubbleId = try c.decodeIfPresent(String.self, forKey: .lastReadBubbleId) ?? ""
+        messageSeq = try c.decodeIfPresent(Int64.self, forKey: .messageSeq) ?? 0
+    }
+
+    public init(domain b: BotConversation) {
+        botId = b.botId; unreadCount = b.unreadCount; lastTime = b.lastTime; messages = b.messages.map(WireBotChatBubble.init(domain:))
+        id = b.id; title = b.title; kind = b.kind.rawValue; memberBotIds = b.memberBotIds; hostId = b.hostId
+        projectId = b.projectId; isPinned = b.isPinned; isMuted = b.isMuted; runState = b.runState.rawValue
+        liveStatusText = b.liveStatusText
+        liveEmoji = b.liveEmoji
+        liveAction = b.liveAction
+        liveEye = b.liveEye
+        discussionMode = b.discussionMode.rawValue; topics = b.topics.map(WireBotGroupTopic.init(domain:)); activeTopicId = b.activeTopicId
+        tickets = b.tickets; queuedPrompts = b.queuedPrompts.map(WireBotQueuedPrompt.init(domain:)); draftText = ""
+        sessionModelOverride = b.sessionModelOverride; sessionEffortOverride = b.sessionEffortOverride?.rawValue
+        orderSeq = b.orderSeq; soulPrompt = b.soulPrompt; hasCustomTitle = b.hasCustomTitle
+        sideChats = b.sideChats.map(WireBotSideChat.init(domain:)); activeSideChatId = b.activeSideChatId
+        sessionProviderOverride = b.sessionProviderOverride; sessionPermissionOverride = b.sessionPermissionOverride?.rawValue
+        sessionFastModeOverride = b.sessionFastModeOverride
+        readSeq = b.readSeq
+        lastReadBubbleId = b.lastReadBubbleId
+        messageSeq = b.messageSeq
+    }
+
+    public func toDomain() -> BotConversation {
+        BotConversation(
+            botId: botId, unreadCount: unreadCount, lastTime: lastTime, messages: messages.map { $0.toDomain() },
+            id: id, title: title, kind: BotConvKind(rawValue: kind) ?? .DIRECT, memberBotIds: memberBotIds,
+            hostId: hostId, projectId: projectId, isPinned: isPinned, isMuted: isMuted,
+            runState: BotRunState(rawValue: runState) ?? .IDLE,
+            liveStatusText: liveStatusText,
+            liveEmoji: liveEmoji,
+            liveAction: liveAction,
+            liveEye: liveEye,
+            discussionMode: GroupDiscussionMode(rawValue: discussionMode) ?? .MENTION_ONLY,
+            topics: topics.map { $0.toDomain() }, activeTopicId: activeTopicId, tickets: tickets,
+            queuedPrompts: queuedPrompts.map { $0.toDomain() }, draftText: draftText,
+            sessionModelOverride: sessionModelOverride,
+            sessionEffortOverride: sessionEffortOverride.flatMap { ReasoningEffort(rawValue: $0.uppercased()) },
+            orderSeq: orderSeq, soulPrompt: soulPrompt, hasCustomTitle: hasCustomTitle,
+            sideChats: sideChats.map { $0.toDomain() }, activeSideChatId: activeSideChatId,
+            sessionProviderOverride: sessionProviderOverride,
+            sessionPermissionOverride: sessionPermissionOverride.flatMap(ModelPermission.init(rawValue:)),
+            sessionFastModeOverride: sessionFastModeOverride,
+            readSeq: readSeq,
+            lastReadBubbleId: lastReadBubbleId,
+            messageSeq: messageSeq
+        )
+    }
+}
+
+public struct WireScheduledTask: Codable, Sendable {
+    public var id: String
+    public var sessionId: String
+    public var title: String
+    public var prompt: String
+    public var cadence: String
+    public var timeLabel: String
+    public var modelName: String
+    public var isEnabled: Bool
+    public var nextRunLabel: String
+    public var lastRunLabel: String?
+
+    public init(domain t: ScheduledTaskItem) {
+        id = t.id; sessionId = t.sessionId; title = t.title; prompt = t.prompt; cadence = t.cadence.rawValue
+        timeLabel = t.timeLabel; modelName = t.modelName; isEnabled = t.isEnabled; nextRunLabel = t.nextRunLabel; lastRunLabel = t.lastRunLabel
+    }
+
+    public func toDomain() -> ScheduledTaskItem {
+        ScheduledTaskItem(
+            id: id, sessionId: sessionId, title: title, prompt: prompt,
+            cadence: TaskRepeatCadence(rawValue: cadence) ?? .DAILY,
+            timeLabel: timeLabel, modelName: modelName, isEnabled: isEnabled,
+            nextRunLabel: nextRunLabel, lastRunLabel: lastRunLabel
+        )
+    }
+}
+
+public struct WireModelOption: Codable, Sendable {
+    public var provider: String
+    public var slug: String?
+    public var name: String
+    public var tag: String
+    public var contextWindowTokens: Int
+    public var supportedEfforts: [String]
+    public var defaultEffort: String
+    public var supportsFastMode: Bool
+    public var fastModeHint: String?
+
+    enum CodingKeys: String, CodingKey {
+        case provider, slug, name, tag, contextWindowTokens, supportedEfforts, defaultEffort, supportsFastMode, fastModeHint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? "ChatGPT"
+        slug = try c.decodeIfPresent(String.self, forKey: .slug)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? ""
+        contextWindowTokens = try c.decodeIfPresent(Int.self, forKey: .contextWindowTokens) ?? 200_000
+        let decodedEfforts = try c.decodeIfPresent([String].self, forKey: .supportedEfforts)
+        supportedEfforts = decodedEfforts ?? ["LOW", "MEDIUM", "HIGH"]
+        let fallbackDefault = (decodedEfforts?.isEmpty == true) ? "NONE" : "HIGH"
+        defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort) ?? fallbackDefault
+        supportsFastMode = try c.decodeIfPresent(Bool.self, forKey: .supportsFastMode) ?? false
+        fastModeHint = try c.decodeIfPresent(String.self, forKey: .fastModeHint)
+    }
+
+    public func toDomain() -> ModelOption {
+        let efforts = supportedEfforts.compactMap {
+            ReasoningEffort(rawValue: $0.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+        }
+        let resolvedEfforts: [ReasoningEffort] = supportedEfforts.isEmpty
+            ? []
+            : (efforts.isEmpty ? [ReasoningEffort.LOW, .MEDIUM, .HIGH] : efforts)
+        let parsedDef = ReasoningEffort(rawValue: defaultEffort.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
+        let defEff: ReasoningEffort = resolvedEfforts.isEmpty
+            ? (parsedDef ?? .NONE)
+            : (parsedDef.flatMap { resolvedEfforts.contains($0) ? $0 : nil } ?? resolvedEfforts.first ?? .HIGH)
+        return ModelOption(
+            provider: provider,
+            slug: slug,
+            name: name,
+            tag: tag,
+            contextWindowTokens: contextWindowTokens,
+            supportedEfforts: resolvedEfforts,
+            defaultEffort: defEff,
+            supportsFastMode: supportsFastMode,
+            fastModeHint: fastModeHint
+        )
+    }
+}
+
+public struct WireProviderSubscription: Codable, Sendable {
+    public var provider: String
+    public var cliLabel: String
+    public var planLabel: String
+    public var windowRemainingPercent: Int
+    public var windowResetLabel: String
+    public var quotaWindows: [QuotaWindowItem]
+    public var isEnabled: Bool
+    public var installed: Bool
+    public var authenticated: Bool
+    public var hasQuotaWindow: Bool
+    public var versionLabel: String
+    public var authDetail: String
+
+    enum CodingKeys: String, CodingKey {
+        case provider, cliLabel, planLabel, windowRemainingPercent, windowResetLabel, quotaWindows, isEnabled
+        case installed, authenticated, hasQuotaWindow, versionLabel, authDetail
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        cliLabel = try c.decodeIfPresent(String.self, forKey: .cliLabel) ?? ""
+        planLabel = try c.decodeIfPresent(String.self, forKey: .planLabel) ?? ""
+        windowRemainingPercent = try c.decodeIfPresent(Int.self, forKey: .windowRemainingPercent) ?? 100
+        windowResetLabel = try c.decodeIfPresent(String.self, forKey: .windowResetLabel) ?? ""
+        quotaWindows = try c.decodeIfPresent([QuotaWindowItem].self, forKey: .quotaWindows) ?? []
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        installed = try c.decodeIfPresent(Bool.self, forKey: .installed) ?? false
+        authenticated = try c.decodeIfPresent(Bool.self, forKey: .authenticated) ?? installed
+        hasQuotaWindow = try c.decodeIfPresent(Bool.self, forKey: .hasQuotaWindow) ?? false
+        versionLabel = try c.decodeIfPresent(String.self, forKey: .versionLabel) ?? ""
+        authDetail = try c.decodeIfPresent(String.self, forKey: .authDetail) ?? ""
+    }
+
+    public func toDomain() -> ProviderSubscriptionState {
+        ProviderSubscriptionState(
+            provider: provider,
+            cliLabel: cliLabel,
+            planLabel: planLabel,
+            windowRemainingPercent: windowRemainingPercent,
+            windowResetLabel: windowResetLabel,
+            isEnabled: isEnabled,
+            authenticated: authenticated,
+            hasQuotaWindow: hasQuotaWindow,
+            versionLabel: versionLabel,
+            authDetail: authDetail,
+            quotaWindows: quotaWindows
+        )
+    }
+}
+
+public struct WireExecutionSettings: Codable, Sendable {
+    public var defaultWorkspaceIsolation: String
+    public var defaultProjectsRootPath: String
+    public var worktreeLocationMode: String
+    public var defaultBranchPrefix: String
+    public var autoInitGitOnCreate: Bool
+    public var autoPullBeforeWorktree: Bool
+    public var midTurnSendMode: String?
+    public var defaultProviderName: String?
+    public var defaultModelName: String?
+    public var defaultReasoningEffort: String?
+    public var defaultModelPermission: String?
+    public var defaultFastMode: Bool?
+    public var appLanguage: String?
+
+    public init(
+        defaultWorkspaceIsolation: String,
+        defaultProjectsRootPath: String,
+        worktreeLocationMode: String,
+        defaultBranchPrefix: String,
+        autoInitGitOnCreate: Bool,
+        autoPullBeforeWorktree: Bool,
+        midTurnSendMode: String? = "QUEUE",
+        defaultProviderName: String? = nil,
+        defaultModelName: String? = nil,
+        defaultReasoningEffort: String? = nil,
+        defaultModelPermission: String? = nil,
+        defaultFastMode: Bool? = nil,
+        appLanguage: String? = nil
+    ) {
+        self.defaultWorkspaceIsolation = defaultWorkspaceIsolation
+        self.defaultProjectsRootPath = defaultProjectsRootPath
+        self.worktreeLocationMode = worktreeLocationMode
+        self.defaultBranchPrefix = defaultBranchPrefix
+        self.autoInitGitOnCreate = autoInitGitOnCreate
+        self.autoPullBeforeWorktree = autoPullBeforeWorktree
+        self.midTurnSendMode = midTurnSendMode
+        self.defaultProviderName = defaultProviderName
+        self.defaultModelName = defaultModelName
+        self.defaultReasoningEffort = defaultReasoningEffort
+        self.defaultModelPermission = defaultModelPermission
+        self.defaultFastMode = defaultFastMode
+        self.appLanguage = appLanguage
+    }
+}
+
+public struct WireWorkspaceSnapshot: Codable, Sendable {
+    public var rev: UInt64
+    public var stateHash: String
+    public var hostInfo: WireHostInfo
+    public var projects: [WireProject]
+    public var sessions: [WireChatSession]
+    public var bots: [WireBotContact]
+    public var botConversations: [WireBotConversation]
+    public var scheduledTasks: [WireScheduledTask]
+    public var providerSubscriptions: [WireProviderSubscription]
+    public var modelCatalog: [WireModelOption]
+    public var quota: QuotaSnapshot
+    public var connectedHosts: [WireConnectedHost]
+    public var settings: WireExecutionSettings
+    public var plugins: [PluginExtension]?
+    public var providerConfigs: [String: ProviderUserConfig]?
+
+    enum CodingKeys: String, CodingKey {
+        case rev, stateHash, hostInfo, projects, sessions, bots, botConversations, scheduledTasks
+        case providerSubscriptions, modelCatalog, quota, connectedHosts, settings, plugins, providerConfigs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rev = try c.decodeIfPresent(UInt64.self, forKey: .rev) ?? 0
+        stateHash = try c.decodeIfPresent(String.self, forKey: .stateHash) ?? ""
+        hostInfo = try c.decode(WireHostInfo.self, forKey: .hostInfo)
+        projects = try c.decodeIfPresent([WireProject].self, forKey: .projects) ?? []
+        sessions = try c.decodeIfPresent([WireChatSession].self, forKey: .sessions) ?? []
+        bots = try c.decodeIfPresent([WireBotContact].self, forKey: .bots) ?? []
+        botConversations = try c.decodeIfPresent([WireBotConversation].self, forKey: .botConversations) ?? []
+        scheduledTasks = try c.decodeIfPresent([WireScheduledTask].self, forKey: .scheduledTasks) ?? []
+        providerSubscriptions = try c.decodeIfPresent([WireProviderSubscription].self, forKey: .providerSubscriptions) ?? []
+        modelCatalog = try c.decodeIfPresent([WireModelOption].self, forKey: .modelCatalog) ?? []
+        quota = try c.decode(QuotaSnapshot.self, forKey: .quota)
+        connectedHosts = try c.decodeIfPresent([WireConnectedHost].self, forKey: .connectedHosts) ?? []
+        settings = try c.decode(WireExecutionSettings.self, forKey: .settings)
+        plugins = try c.decodeIfPresent([PluginExtension].self, forKey: .plugins)
+        providerConfigs = try c.decodeIfPresent([String: ProviderUserConfig].self, forKey: .providerConfigs)
+    }
+
+    public init(
+        rev: UInt64, stateHash: String, hostInfo: WireHostInfo, projects: [WireProject], sessions: [WireChatSession],
+        bots: [WireBotContact], botConversations: [WireBotConversation], scheduledTasks: [WireScheduledTask],
+        providerSubscriptions: [WireProviderSubscription], modelCatalog: [WireModelOption] = [], quota: QuotaSnapshot,
+        connectedHosts: [WireConnectedHost], settings: WireExecutionSettings, plugins: [PluginExtension]? = nil,
+        providerConfigs: [String: ProviderUserConfig]? = nil
+    ) {
+        self.rev = rev; self.stateHash = stateHash; self.hostInfo = hostInfo; self.projects = projects
+        self.sessions = sessions; self.bots = bots; self.botConversations = botConversations
+        self.scheduledTasks = scheduledTasks; self.providerSubscriptions = providerSubscriptions
+        self.modelCatalog = modelCatalog; self.quota = quota; self.connectedHosts = connectedHosts
+        self.settings = settings; self.plugins = plugins; self.providerConfigs = providerConfigs
+    }
+}
+
+public struct WireDeltaPatch: Codable, Sendable {
+    public var rev: UInt64
+    public var kind: String
+    public var session: WireChatSession?
+    public var sessions: [WireChatSession]?
+    public var deletedSessionId: String?
+    public var sessionId: String?
+    public var messageId: String?
+    public var textAppend: String?
+    public var textReplace: String?
+    public var isRunning: Bool?
+    public var project: WireProject?
+    public var deletedProjectId: String?
+    public var bot: WireBotContact?
+    public var deletedBotId: String?
+    public var botConv: WireBotConversation?
+    public var deletedBotConvId: String?
+    public var botConvId: String?
+    public var topicId: String?
+    public var sideChatId: String?
+    public var bubbleId: String?
+    public var activityLabel: String?
+    public var liveStatusText: String?
+    public var liveEmoji: String?
+    public var liveAction: String?
+    public var liveEye: String?
+    public var processStep: BotProcessStep?
+    public var attachment: WireAttachment?
+    public var scheduledTask: WireScheduledTask?
+    public var deletedTaskId: String?
+    public var providerSubscriptions: [WireProviderSubscription]?
+    public var modelCatalog: [WireModelOption]?
+    public var connectedHosts: [WireConnectedHost]?
+    public var quota: QuotaSnapshot?
+    public var plugins: [PluginExtension]?
+    public var providerConfigs: [String: ProviderUserConfig]?
+    public var settings: WireExecutionSettings?
+    public var hostInfo: WireHostInfo?
+
+    public init(
+        rev: UInt64 = 0,
+        kind: String = "",
+        session: WireChatSession? = nil,
+        sessions: [WireChatSession]? = nil,
+        deletedSessionId: String? = nil,
+        sessionId: String? = nil,
+        messageId: String? = nil,
+        textAppend: String? = nil,
+        textReplace: String? = nil,
+        isRunning: Bool? = nil,
+        project: WireProject? = nil,
+        deletedProjectId: String? = nil,
+        bot: WireBotContact? = nil,
+        deletedBotId: String? = nil,
+        botConv: WireBotConversation? = nil,
+        deletedBotConvId: String? = nil,
+        botConvId: String? = nil,
+        topicId: String? = nil,
+        sideChatId: String? = nil,
+        bubbleId: String? = nil,
+        activityLabel: String? = nil,
+        liveStatusText: String? = nil,
+        liveEmoji: String? = nil,
+        liveAction: String? = nil,
+        liveEye: String? = nil,
+        processStep: BotProcessStep? = nil,
+        attachment: WireAttachment? = nil,
+        scheduledTask: WireScheduledTask? = nil,
+        deletedTaskId: String? = nil,
+        providerSubscriptions: [WireProviderSubscription]? = nil,
+        modelCatalog: [WireModelOption]? = nil,
+        connectedHosts: [WireConnectedHost]? = nil,
+        quota: QuotaSnapshot? = nil,
+        plugins: [PluginExtension]? = nil,
+        providerConfigs: [String: ProviderUserConfig]? = nil,
+        settings: WireExecutionSettings? = nil,
+        hostInfo: WireHostInfo? = nil
+    ) {
+        self.rev = rev
+        self.kind = kind
+        self.session = session
+        self.sessions = sessions
+        self.deletedSessionId = deletedSessionId
+        self.sessionId = sessionId
+        self.messageId = messageId
+        self.textAppend = textAppend
+        self.textReplace = textReplace
+        self.isRunning = isRunning
+        self.project = project
+        self.deletedProjectId = deletedProjectId
+        self.bot = bot
+        self.deletedBotId = deletedBotId
+        self.botConv = botConv
+        self.deletedBotConvId = deletedBotConvId
+        self.botConvId = botConvId
+        self.topicId = topicId
+        self.sideChatId = sideChatId
+        self.bubbleId = bubbleId
+        self.activityLabel = activityLabel
+        self.liveStatusText = liveStatusText
+        self.liveEmoji = liveEmoji
+        self.liveAction = liveAction
+        self.liveEye = liveEye
+        self.processStep = processStep
+        self.attachment = attachment
+        self.scheduledTask = scheduledTask
+        self.deletedTaskId = deletedTaskId
+        self.providerSubscriptions = providerSubscriptions
+        self.modelCatalog = modelCatalog
+        self.connectedHosts = connectedHosts
+        self.quota = quota
+        self.plugins = plugins
+        self.providerConfigs = providerConfigs
+        self.settings = settings
+        self.hostInfo = hostInfo
+    }
+}
+
+public struct WireNotifyEvent: Codable, Sendable {
+    public var kind: String
+    public var title: String
+    public var body: String
+    public var targetId: String
+}
+
+public struct WirePairInfo: Codable, Sendable {
+    public var serverId: String
+    public var endpoints: [String]
+    public var pubKey: String
+    public var offerUri: String?
+    public var tailscaleEndpoints: [String]?
+    public var tunnelUrl: String?
+    public var relayUrl: String?
+    public var expiresAtUnix: Int64?
+}
+
+public struct WirePairingOfferPayload: Codable, Sendable {
+    public var v: Int?
+    public var sid: String
+    public var n: String?
+    public var os: String?
+    public var pk: String
+    public var ot: String?
+    public var exp: Int64?
+    public var ep: [String]?
+    public var ts: [String]?
+    public var tu: String?
+    public var ru: String?
+    public var isExpired: Bool {
+        guard let exp, exp > 0 else { return false }
+        return Int64(Date().timeIntervalSince1970) > exp
+    }
+}
+
+public struct WireRpcEnvelope: Codable, Sendable {
+    public var id: String?
+    public var type: String?
+    public var method: String?
+    public var params: WireAnyJSON?
+    public var ok: Bool?
+    public var error: String?
+    public var result: WireAnyJSON?
+    public var delta: WireDeltaPatch?
+    public var deltas: [WireDeltaPatch]?
+    public var notify: WireNotifyEvent?
+    public var snapshot: WireWorkspaceSnapshot?
+    public var timestampMs: Int64?
+}
+
+public enum WireAnyJSON: Codable, Sendable {
+    case object([String: WireAnyJSON])
+    case array([WireAnyJSON])
+    case string(String)
+    case number(Double)
+    case bool(Bool)
+    case null
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+        else if let n = try? c.decode(Double.self) { self = .number(n) }
+        else if let s = try? c.decode(String.self) { self = .string(s) }
+        else if let a = try? c.decode([WireAnyJSON].self) { self = .array(a) }
+        else if let o = try? c.decode([String: WireAnyJSON].self) { self = .object(o) }
+        else { self = .null }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .object(let o): try c.encode(o)
+        case .array(let a): try c.encode(a)
+        case .string(let s): try c.encode(s)
+        case .number(let n): try c.encode(n)
+        case .bool(let b): try c.encode(b)
+        case .null: try c.encodeNil()
+        }
+    }
+}
+
+private struct AnyEncodable: Encodable {
+    let encodeFn: (Encoder) throws -> Void
+    init<T: Encodable>(_ value: T) { encodeFn = value.encode }
+    func encode(to encoder: Encoder) throws { try encodeFn(encoder) }
+}
+
+private struct OutgoingRPCRequest<P: Encodable>: Encodable {
+    let id: String
+    let method: String
+    let params: P
+}
+
+private struct E2EEBox: Codable {
+    let e2ee: String?
+    let e2ee2: String?
+}
+
+// MARK: - Live WebSocket + E2EE Client
+
+public final class MiloDaemonClient: @unchecked Sendable {
+    public static let shared = MiloDaemonClient()
+
+    private var onSnapshotHandler: (@Sendable (WireWorkspaceSnapshot) -> Void)?
+    private var onDeltaHandler: (@Sendable (WireDeltaPatch) -> Void)?
+    private var onNotifyHandler: (@Sendable (WireNotifyEvent) -> Void)?
+    private var onConnectionChangedHandler: (@Sendable (Bool, WireHostInfo?) -> Void)?
+    private var seedProvider: (@Sendable () -> WireWorkspaceSnapshot?)?
+    private var pendingCallbacks: [String: @Sendable (Result<Data, Error>) -> Void] = [:]
+
+    private struct SessionChunkKey: Hashable {
+        let sessionId: String
+        let messageId: String
+    }
+
+    private struct BotChunkKey: Hashable {
+        let botConvId: String
+        let topicId: String
+        let sideChatId: String
+        let bubbleId: String
+    }
+
+    private let lock = NSLock()
+    private let sendQueue = DispatchQueue(label: "com.milo.daemon.ws.send", qos: .userInitiated)
+    private let session: URLSession
+    private var task: URLSessionWebSocketTask?
+    private var activeWSURL: URL?
+    private var activeHTTPURL: URL?
+    private var started = false
+    private var connected = false
+    private var lastRev: UInt64 = 0
+    private var reqCounter: UInt64 = 0
+    private var e2eeKey: Data?
+    private var nkV2 = false
+    private var c2sKey: Data?
+    private var s2cKey: Data?
+    private var sendSeq: UInt64 = 0
+    private var recvMaxSeq: UInt64 = 0
+    private var recvBitmap: UInt64 = 0
+    private var safetyCode: String?
+    private var authToken: String?
+    private var expectedHostPubKey: String?
+    private var localDataDir: URL?
+    private var hostInfoCache: WireHostInfo?
+    private var sessionThinkingChunks: [SessionChunkKey: String] = [:]
+    private var sessionThinkingOrder: [SessionChunkKey] = []
+    private var sessionMessageChunks: [SessionChunkKey: String] = [:]
+    private var sessionMessageOrder: [SessionChunkKey] = []
+    private var botThinkingChunks: [BotChunkKey: String] = [:]
+    private var botThinkingOrder: [BotChunkKey] = []
+    private var botBubbleChunks: [BotChunkKey: String] = [:]
+    private var botBubbleOrder: [BotChunkKey] = []
+    private var chunkFlushTimer: DispatchSourceTimer?
+    private var resyncInFlight = false
+    private let uploadProgressDelegate = MiloAttachmentUploadDelegate()
+    private let uploadSession: URLSession
+    private var activeHTTPUploadTasks: [String: URLSessionUploadTask] = [:]
+    private var cancelledUploadIDs: Set<String> = []
+
+    public func setAuthToken(_ token: String?) {
+        lock.withLock {
+            let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines)
+            authToken = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+    }
+
+    public func setExpectedHostPubKey(_ pubKey: String?) {
+        lock.withLock {
+            let trimmed = pubKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            expectedHostPubKey = (trimmed?.isEmpty == false) ? trimmed : nil
+        }
+    }
+
+    public func setLocalDataDir(_ dir: URL?) {
+        lock.withLock {
+            localDataDir = dir
+        }
+    }
+
+    private static func isLoopbackHost(_ host: String?) -> Bool {
+        guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
+            return false
+        }
+        let clean = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return clean == "127.0.0.1" || clean == "localhost" || clean == "::1"
+    }
+
+    private func loadLoopbackAuthTokenLocked() -> String? {
+        let dir = localDataDir ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".milo", isDirectory: true)
+        let tokenFile = dir.appendingPathComponent("local_auth_token")
+        guard let raw = try? String(contentsOf: tokenFile, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func effectiveBearerToken(for url: URL) -> String? {
+        lock.withLock {
+            if let tok = authToken, !tok.isEmpty {
+                return tok
+            }
+            if Self.isLoopbackHost(url.host) {
+                return loadLoopbackAuthTokenLocked()
+            }
+            return nil
+        }
+    }
+
+    private static func randomNonceBase64URL(byteCount: Int = 32) -> String? {
+        var buf = Data(count: byteCount)
+        let status = buf.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, byteCount, base)
+        }
+        guard status == errSecSuccess else { return nil }
+        return buf.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    public init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 10
+        self.session = URLSession(configuration: cfg)
+        let upCfg = URLSessionConfiguration.default
+        upCfg.waitsForConnectivity = false
+        upCfg.timeoutIntervalForRequest = 120
+        upCfg.timeoutIntervalForResource = 600
+        self.uploadSession = URLSession(configuration: upCfg, delegate: uploadProgressDelegate, delegateQueue: nil)
+    }
+
+    public var isConnectedToLoopbackHost: Bool {
+        lock.withLock {
+            guard let base = activeHTTPURL else { return true }
+            return Self.isLoopbackHost(base.host)
+        }
+    }
+
+    public var currentCacheNamespace: String {
+        lock.withLock {
+            let base = activeHTTPURL ?? URL(string: "http://127.0.0.1:8787")!
+            let isLocal = (activeHTTPURL == nil) || Self.isLoopbackHost(base.host)
+            let raw = (hostInfoCache?.serverId.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (isLocal ? "local" : (base.host ?? "remote"))
+            return raw
+                .replacingOccurrences(of: "/", with: "_")
+                .replacingOccurrences(of: "\\", with: "_")
+                .replacingOccurrences(of: "..", with: "_")
+                .replacingOccurrences(of: ":", with: "_")
+        }
+    }
+
+    public var isConnected: Bool {
+        lock.withLock { connected }
+    }
+
+    public var currentHostInfo: WireHostInfo? {
+        lock.withLock { hostInfoCache }
+    }
+
+    public var currentSafetyCode: String? {
+        lock.withLock { safetyCode }
+    }
+
+    public func configure(
+        onSnapshot: @escaping @Sendable (WireWorkspaceSnapshot) -> Void,
+        onDelta: @escaping @Sendable (WireDeltaPatch) -> Void,
+        onNotify: @escaping @Sendable (WireNotifyEvent) -> Void,
+        onConnectionChanged: @escaping @Sendable (Bool, WireHostInfo?) -> Void,
+        seedProvider: @escaping @Sendable () -> WireWorkspaceSnapshot?
+    ) {
+        lock.withLock {
+            self.onSnapshotHandler = onSnapshot
+            self.onDeltaHandler = onDelta
+            self.onNotifyHandler = onNotify
+            self.onConnectionChangedHandler = onConnectionChanged
+            self.seedProvider = seedProvider
+        }
+    }
+
+    public func start(wsURL: URL) {
+        let (alreadyRunning, dropTimer): (Bool, DispatchSourceTimer?) = lock.withLock {
+            if started && activeWSURL == wsURL { return (true, nil) }
+            if activeWSURL != wsURL {
+                lastRev = 0
+                hostInfoCache = nil
+            }
+            started = true
+            activeWSURL = wsURL
+            activeHTTPURL = deriveHTTPBase(from: wsURL)
+            resyncInFlight = false
+            return (false, clearChunkBuffersLocked())
+        }
+        dropTimer?.cancel()
+        if alreadyRunning { return }
+        connectOnce(url: wsURL)
+    }
+
+    public func stop() {
+        let (t, cb, cbs, timer): (URLSessionWebSocketTask?, (@Sendable (Bool, WireHostInfo?) -> Void)?, [String: @Sendable (Result<Data, Error>) -> Void], DispatchSourceTimer?) = lock.withLock {
+            started = false
+            connected = false
+            lastRev = 0
+            hostInfoCache = nil
+            e2eeKey = nil
+            nkV2 = false
+            c2sKey = nil
+            s2cKey = nil
+            sendSeq = 0
+            recvMaxSeq = 0
+            recvBitmap = 0
+            safetyCode = nil
+            resyncInFlight = false
+            let tm = clearChunkBuffersLocked()
+            let t = task
+            task = nil
+            let cb = onConnectionChangedHandler
+            let cbs = pendingCallbacks
+            pendingCallbacks.removeAll()
+            return (t, cb, cbs, tm)
+        }
+        timer?.cancel()
+        t?.cancel(with: .goingAway, reason: nil)
+        cbs.values.forEach { $0(.failure(NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Disconnected"]))) }
+        cb?(false, nil)
+    }
+
+    private func clearChunkBuffersLocked() -> DispatchSourceTimer? {
+        sessionThinkingChunks.removeAll()
+        sessionThinkingOrder.removeAll()
+        sessionMessageChunks.removeAll()
+        sessionMessageOrder.removeAll()
+        botThinkingChunks.removeAll()
+        botThinkingOrder.removeAll()
+        botBubbleChunks.removeAll()
+        botBubbleOrder.removeAll()
+        let tm = chunkFlushTimer
+        chunkFlushTimer = nil
+        return tm
+    }
+
+    private func scheduleChunkFlushLocked() {
+        guard chunkFlushTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
+        timer.schedule(deadline: .now() + .milliseconds(16), leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            self?.flushBufferedChunksNow()
+        }
+        chunkFlushTimer = timer
+        timer.resume()
+    }
+
+    private func flushBufferedChunksNow() {
+        let drained: (
+            [(SessionChunkKey, String)],
+            [(SessionChunkKey, String)],
+            [(BotChunkKey, String)],
+            [(BotChunkKey, String)],
+            (@Sendable (WireDeltaPatch) -> Void)?,
+            DispatchSourceTimer?
+        ) = lock.withLock {
+            let tm = chunkFlushTimer
+            chunkFlushTimer = nil
+            guard !sessionThinkingOrder.isEmpty || !sessionMessageOrder.isEmpty || !botThinkingOrder.isEmpty || !botBubbleOrder.isEmpty else {
+                return ([], [], [], [], onDeltaHandler, tm)
+            }
+            let tOut = sessionThinkingOrder.compactMap { k in sessionThinkingChunks[k].map { (k, $0) } }
+            let mOut = sessionMessageOrder.compactMap { k in sessionMessageChunks[k].map { (k, $0) } }
+            let btOut = botThinkingOrder.compactMap { k in botThinkingChunks[k].map { (k, $0) } }
+            let bOut = botBubbleOrder.compactMap { k in botBubbleChunks[k].map { (k, $0) } }
+            sessionThinkingChunks.removeAll()
+            sessionThinkingOrder.removeAll()
+            sessionMessageChunks.removeAll()
+            sessionMessageOrder.removeAll()
+            botThinkingChunks.removeAll()
+            botThinkingOrder.removeAll()
+            botBubbleChunks.removeAll()
+            botBubbleOrder.removeAll()
+            return (tOut, mOut, btOut, bOut, onDeltaHandler, tm)
+        }
+        drained.5?.cancel()
+        guard let cb = drained.4 else { return }
+        // Causal flush order: thinkingChunk -> messageChunk -> botThinkingChunk -> botBubbleChunk
+        for (k, text) in drained.0 where !text.isEmpty {
+            cb(WireDeltaPatch(rev: 0, kind: "thinkingChunk", sessionId: k.sessionId, messageId: k.messageId, textAppend: text))
+        }
+        for (k, text) in drained.1 where !text.isEmpty {
+            cb(WireDeltaPatch(rev: 0, kind: "messageChunk", sessionId: k.sessionId, messageId: k.messageId, textAppend: text))
+        }
+        for (k, text) in drained.2 where !text.isEmpty {
+            cb(WireDeltaPatch(
+                rev: 0,
+                kind: "botThinkingChunk",
+                textAppend: text,
+                botConvId: k.botConvId,
+                topicId: k.topicId.isEmpty ? nil : k.topicId,
+                sideChatId: k.sideChatId.isEmpty ? nil : k.sideChatId,
+                bubbleId: k.bubbleId
+            ))
+        }
+        for (k, text) in drained.3 where !text.isEmpty {
+            cb(WireDeltaPatch(
+                rev: 0,
+                kind: "botBubbleChunk",
+                textAppend: text,
+                botConvId: k.botConvId,
+                topicId: k.topicId.isEmpty ? nil : k.topicId,
+                sideChatId: k.sideChatId.isEmpty ? nil : k.sideChatId,
+                bubbleId: k.bubbleId
+            ))
+        }
+    }
+
+    private func deriveHTTPBase(from wsURL: URL) -> URL {
+        var comp = URLComponents(url: wsURL, resolvingAgainstBaseURL: false) ?? URLComponents()
+        comp.scheme = (wsURL.scheme == "wss") ? "https" : "http"
+        comp.path = ""
+        comp.query = nil
+        return comp.url ?? URL(string: "http://127.0.0.1:8787")!
+    }
+
+    private func connectOnce(url: URL) {
+        let (shouldContinue, old, timer): (Bool, URLSessionWebSocketTask?, DispatchSourceTimer?) = lock.withLock {
+            guard started, activeWSURL == url else { return (false, nil, nil) }
+            let old = task
+            e2eeKey = nil
+            nkV2 = false
+            c2sKey = nil
+            s2cKey = nil
+            sendSeq = 0
+            recvMaxSeq = 0
+            recvBitmap = 0
+            safetyCode = nil
+            resyncInFlight = false
+            let tm = clearChunkBuffersLocked()
+            return (true, old, tm)
+        }
+        timer?.cancel()
+        old?.cancel(with: .normalClosure, reason: nil)
+        guard shouldContinue else { return }
+
+        var dialURL = url
+        if (url.path == "/ws" || url.path.hasSuffix("/ws")) && !(url.query ?? "").contains("e2ee=") {
+            var comp = URLComponents(url: url, resolvingAgainstBaseURL: false)
+            var items = comp?.queryItems ?? []
+            items.append(URLQueryItem(name: "e2ee", value: "1"))
+            comp?.queryItems = items
+            if let u = comp?.url {
+                dialURL = u
+            }
+        }
+
+        let tok = effectiveBearerToken(for: dialURL)
+        let isTLSOrLoopback = (dialURL.scheme?.lowercased() == "wss") || Self.isLoopbackHost(dialURL.host)
+        var req = URLRequest(url: dialURL)
+        if isTLSOrLoopback, let tok, !tok.isEmpty {
+            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        }
+        let deferredAuthToken = isTLSOrLoopback ? nil : tok
+        let newTask = session.webSocketTask(with: req)
+        newTask.maximumMessageSize = 64 * 1024 * 1024
+        let accepted = lock.withLock {
+            guard started, activeWSURL == url, task === old else { return false }
+            task = newTask
+            return true
+        }
+        guard accepted else { return }
+        newTask.resume()
+        receiveLoop(for: newTask, url: url)
+
+        Task.detached { [weak self] in
+            guard let self else { return }
+            await self.performHandshakeAndHello(task: newTask, deferredAuthToken: deferredAuthToken)
+        }
+    }
+
+    private func performHandshakeAndHello(task: URLSessionWebSocketTask, deferredAuthToken: String?) async {
+        // Paseo Noise_NK-inspired directional X25519 + bilateral nonces + ChaCha20-Poly1305 E2EE upgrade (fail-closed).
+        let priv = Curve25519.KeyAgreement.PrivateKey()
+        let cliPubData = priv.publicKey.rawRepresentation
+        let cliPubB64 = cliPubData.base64EncodedString()
+        guard let clientNonce = Self.randomNonceBase64URL(byteCount: 32) else {
+            let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
+            task.cancel(with: .policyViolation, reason: nil)
+            if let wsURLOpt { handleDisconnect(wsTask: task, url: wsURLOpt) }
+            return
+        }
+        struct UpgradeParams: Encodable, Sendable {
+            let clientPubKey: String
+            let protocolName: String
+            let clientNonce: String
+            enum CodingKeys: String, CodingKey {
+                case clientPubKey
+                case protocolName = "protocol"
+                case clientNonce
+            }
+        }
+        let pinnedPubKey: String? = lock.withLock { expectedHostPubKey }
+        var upgraded = false
+        if let raw = try? await callRawRPC(method: "e2ee.upgrade", params: UpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce), timeoutSeconds: 2.5, on: task),
+           let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw),
+           env.ok == true,
+           case let .object(resObj)? = env.result,
+           case let .string(hostPubB64)? = resObj["hostPubKey"],
+           case let .string(serverId)? = resObj["serverId"],
+           case let .string(protoVer)? = resObj["protocol"],
+           protoVer == "nk-v2",
+           let hostPubData = Data(base64Encoded: hostPubB64),
+           let peerPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: hostPubData),
+           let sharedSecret = try? priv.sharedSecretFromKeyAgreement(with: peerPub) {
+            // Fail-closed Host Public Key Pinning: reject MITM/key substitution immediately.
+            let pinOK: Bool
+            if let pinnedPubKey, !pinnedPubKey.isEmpty {
+                pinOK = (hostPubB64 == pinnedPubKey)
+            } else {
+                pinOK = true
+            }
+            let serverNonce: String
+            if case let .string(sn)? = resObj["serverNonce"] {
+                serverNonce = sn.trimmingCharacters(in: .whitespacesAndNewlines)
+            } else {
+                serverNonce = ""
+            }
+            if pinOK && !serverNonce.isEmpty {
+                let ikm = sharedSecret.withUnsafeBytes { Data($0) }
+                let sessionCtx = "\(serverId)|\(clientNonce)|\(serverNonce)"
+                if let derived = NativeComputeKernel.deriveDirectionalSession(rawShared32: ikm, clientPub32: cliPubData, hostPub32: hostPubData, serverId: sessionCtx) {
+                    let sStr = String(format: "%03d-%03d", (derived.safetyCode % 1_000_000) / 1000, derived.safetyCode % 1000)
+                    lock.withLock {
+                        if self.task === task {
+                            if let prevSid = self.hostInfoCache?.serverId, !prevSid.isEmpty, prevSid != serverId {
+                                self.lastRev = 0
+                            }
+                            self.c2sKey = derived.c2s
+                            self.s2cKey = derived.s2c
+                            self.nkV2 = true
+                            self.sendSeq = 0
+                            self.recvMaxSeq = 0
+                            self.recvBitmap = 0
+                            self.safetyCode = sStr
+                            upgraded = true
+                        }
+                    }
+                }
+            }
+        }
+        guard upgraded else {
+            let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
+            task.cancel(with: .policyViolation, reason: nil)
+            if let wsURLOpt {
+                handleDisconnect(wsTask: task, url: wsURLOpt)
+            }
+            return
+        }
+
+        if let deferredAuthToken, !deferredAuthToken.isEmpty {
+            struct PairAuthParams: Encodable, Sendable { let deviceToken: String }
+            guard let authRaw = try? await callRawRPC(method: "pair.auth", params: PairAuthParams(deviceToken: deferredAuthToken), timeoutSeconds: 3.0, on: task),
+                  let authEnv = try? JSONDecoder().decode(WireRpcEnvelope.self, from: authRaw),
+                  authEnv.ok == true else {
+                let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
+                task.cancel(with: .policyViolation, reason: nil)
+                if let wsURLOpt {
+                    handleDisconnect(wsTask: task, url: wsURLOpt)
+                }
+                return
+            }
+        }
+
+        let curRev: UInt64 = lock.withLock { lastRev }
+
+        struct HelloParams: Encodable, Sendable {
+            let lastRev: UInt64
+            let seedImport: WireWorkspaceSnapshot?
+        }
+        do {
+            let raw = try await callRawRPC(method: "hello", params: HelloParams(lastRev: curRev, seedImport: nil), timeoutSeconds: 4.0, on: task)
+            // receiveLoop already passed this frame through handleDecodedEnvelope (applying snapshot/delta once).
+            // Only validate that hello succeeded; if server returned ok == false, tear down and reconnect.
+            if let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw), env.ok == false {
+                let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
+                task.cancel(with: .goingAway, reason: nil)
+                if let wsURLOpt {
+                    handleDisconnect(wsTask: task, url: wsURLOpt)
+                }
+            }
+        } catch {
+            let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
+            task.cancel(with: .goingAway, reason: nil)
+            if let wsURLOpt {
+                handleDisconnect(wsTask: task, url: wsURLOpt)
+            }
+        }
+    }
+
+    private func receiveLoop(for wsTask: URLSessionWebSocketTask, url: URL) {
+        wsTask.receive { [weak self] result in
+            guard let self, self.lock.withLock({ self.task === wsTask }) else { return }
+            switch result {
+            case .failure:
+                self.handleDisconnect(wsTask: wsTask, url: url)
+            case .success(let message):
+                switch message {
+                case .string(let txt):
+                    if let d = txt.data(using: .utf8) {
+                        self.handleIncomingPayload(d)
+                    }
+                case .data(let d):
+                    self.handleIncomingPayload(d)
+                @unknown default:
+                    break
+                }
+                self.receiveLoop(for: wsTask, url: url)
+            }
+        }
+    }
+
+    private func handleDisconnect(wsTask: URLSessionWebSocketTask, url: URL) {
+        flushBufferedChunksNow()
+        let (matched, stillStarted, cb, cbs, timer): (
+            Bool,
+            Bool,
+            (@Sendable (Bool, WireHostInfo?) -> Void)?,
+            [String: @Sendable (Result<Data, Error>) -> Void],
+            DispatchSourceTimer?
+        ) = lock.withLock {
+            guard self.task === wsTask else { return (false, false, nil, [:], nil) }
+            self.task = nil
+            connected = false
+            e2eeKey = nil
+            nkV2 = false
+            c2sKey = nil
+            s2cKey = nil
+            sendSeq = 0
+            recvMaxSeq = 0
+            recvBitmap = 0
+            safetyCode = nil
+            resyncInFlight = false
+            let tm = clearChunkBuffersLocked()
+            let pending = pendingCallbacks
+            pendingCallbacks.removeAll()
+            return (true, started && activeWSURL == url, onConnectionChangedHandler, pending, tm)
+        }
+        timer?.cancel()
+        guard matched else { return }
+        let disconnectErr = NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "守护进程连接已断开"])
+        cbs.values.forEach { $0(.failure(disconnectErr)) }
+        cb?(false, nil)
+
+        if stillStarted {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                guard let self else { return }
+                let go = self.lock.withLock { self.started && self.activeWSURL == url }
+                if go {
+                    Task.detached { [weak self] in
+                        await MiloDaemonSupervisor.shared.ensureRunningIfSupervised(for: url)
+                        guard let self else { return }
+                        let stillGo = self.lock.withLock { self.started && self.activeWSURL == url }
+                        if stillGo {
+                            self.connectOnce(url: url)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func handleIncomingPayload(_ raw: Data) {
+        var jsonData = raw
+        let (isV2, s2c, v1Key, wsTaskOpt, wsURLOpt): (Bool, Data?, Data?, URLSessionWebSocketTask?, URL?) = lock.withLock {
+            (nkV2, s2cKey, e2eeKey, task, activeWSURL)
+        }
+        let decoder = JSONDecoder()
+
+        if isV2, let s2c {
+            let b64Data: Data?
+            // Fast path for canonical {"e2ee2":"<base64>"} wire envelope
+            if raw.count > 12,
+               raw.starts(with: [0x7B, 0x22, 0x65, 0x32, 0x65, 0x65, 0x32, 0x22, 0x3A, 0x22]),
+               raw[raw.index(raw.endIndex, offsetBy: -2)] == 0x22,
+               raw[raw.index(raw.endIndex, offsetBy: -1)] == 0x7D {
+                let slice = raw[raw.index(raw.startIndex, offsetBy: 10)..<raw.index(raw.endIndex, offsetBy: -2)]
+                b64Data = Data(base64Encoded: slice)
+            } else if let box = try? decoder.decode(E2EEBox.self, from: raw), let e2 = box.e2ee2 {
+                b64Data = Data(base64Encoded: e2)
+            } else {
+                b64Data = nil
+            }
+            if let pkt = b64Data {
+                let plainOpt: Data? = lock.withLock {
+                    var mx = self.recvMaxSeq
+                    var bm = self.recvBitmap
+                    let plain = NativeComputeKernel.openSessionCounter(key: s2c, direction: 2, maxSeq: &mx, bitmap: &bm, packet: pkt)
+                    if plain != nil {
+                        self.recvMaxSeq = mx
+                        self.recvBitmap = bm
+                    }
+                    return plain
+                }
+                if let plain = plainOpt {
+                    jsonData = plain
+                } else {
+                    // Fail-closed: bad AEAD tag or replay attack tears down socket immediately.
+                    wsTaskOpt?.cancel(with: .policyViolation, reason: nil)
+                    if let wsTaskOpt, let wsURLOpt {
+                        handleDisconnect(wsTask: wsTaskOpt, url: wsURLOpt)
+                    }
+                    return
+                }
+            } else {
+                // Fail-closed: plaintext or malformed frame received after nk-v2 upgrade.
+                wsTaskOpt?.cancel(with: .policyViolation, reason: nil)
+                if let wsTaskOpt, let wsURLOpt {
+                    handleDisconnect(wsTask: wsTaskOpt, url: wsURLOpt)
+                }
+                return
+            }
+        } else if let key = v1Key {
+            let b64Data: Data?
+            // Fast path for canonical {"e2ee":"<base64>"} wire envelope emitted by milod SendBytes
+            if raw.count > 11,
+               raw.starts(with: [0x7B, 0x22, 0x65, 0x32, 0x65, 0x65, 0x22, 0x3A, 0x22]),
+               raw[raw.index(raw.endIndex, offsetBy: -2)] == 0x22,
+               raw[raw.index(raw.endIndex, offsetBy: -1)] == 0x7D {
+                let slice = raw[raw.index(raw.startIndex, offsetBy: 9)..<raw.index(raw.endIndex, offsetBy: -2)]
+                b64Data = Data(base64Encoded: slice)
+            } else if let box = try? decoder.decode(E2EEBox.self, from: raw), let e1 = box.e2ee {
+                b64Data = Data(base64Encoded: e1)
+            } else {
+                b64Data = nil
+            }
+            if let pkt = b64Data,
+               let plain = NativeComputeKernel.openChaCha20Poly1305(key: key, packet: pkt) {
+                jsonData = plain
+            } else {
+                // Fail-closed: never fall through to plaintext processing once v1 E2EE is enabled.
+                wsTaskOpt?.cancel(with: .policyViolation, reason: nil)
+                if let wsTaskOpt, let wsURLOpt {
+                    handleDisconnect(wsTask: wsTaskOpt, url: wsURLOpt)
+                }
+                return
+            }
+        }
+        handleDecodedEnvelope(rawData: jsonData)
+    }
+
+    private func triggerSnapshotResync() {
+        let shouldLaunch: Bool = lock.withLock {
+            guard connected, !resyncInFlight else { return false }
+            resyncInFlight = true
+            return true
+        }
+        guard shouldLaunch else { return }
+        Task.detached { [weak self] in
+            guard let self else { return }
+            defer { self.lock.withLock { self.resyncInFlight = false } }
+            struct ResyncHello: Encodable, Sendable { let lastRev: UInt64 }
+            // receiveLoop applies the returned sync.snapshot frame once inside handleDecodedEnvelope.
+            _ = try? await self.callRawRPC(method: "hello", params: ResyncHello(lastRev: 0), timeoutSeconds: 5.0)
+        }
+    }
+
+    private func handleDecodedEnvelope(rawData: Data) {
+        guard let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: rawData) else {
+            return
+        }
+        let pendingCb: (@Sendable (Result<Data, Error>) -> Void)?
+        if let rid = env.id, !rid.isEmpty {
+            pendingCb = lock.withLock { pendingCallbacks.removeValue(forKey: rid) }
+        } else {
+            pendingCb = nil
+        }
+        defer {
+            pendingCb?(.success(rawData))
+        }
+
+        switch env.type {
+        case "sync.snapshot":
+            let dropTm: DispatchSourceTimer? = lock.withLock {
+                clearChunkBuffersLocked()
+            }
+            dropTm?.cancel()
+            if let snap = env.snapshot {
+                let (wasConnected, snapCb, connCb): (Bool, (@Sendable (WireWorkspaceSnapshot) -> Void)?, (@Sendable (Bool, WireHostInfo?) -> Void)?) = lock.withLock {
+                    lastRev = snap.rev
+                    hostInfoCache = snap.hostInfo
+                    let was = connected
+                    connected = true
+                    return (was, onSnapshotHandler, onConnectionChangedHandler)
+                }
+                snapCb?(snap)
+                if !wasConnected {
+                    connCb?(true, snap.hostInfo)
+                }
+            }
+        case "sync.delta":
+            if let delta = env.delta {
+                if delta.kind == "thinkingChunk",
+                   let sid = delta.sessionId,
+                   let mid = delta.messageId,
+                   let appendText = delta.textAppend,
+                   !appendText.isEmpty {
+                    let key = SessionChunkKey(sessionId: sid, messageId: mid)
+                    let (gapDetected, stale): (Bool, Bool) = lock.withLock {
+                        if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
+                            return (false, true)
+                        }
+                        let gap = lastRev > 0 && delta.rev > lastRev + 1
+                        if delta.rev > lastRev { lastRev = delta.rev }
+                        if sessionThinkingChunks[key] == nil {
+                            sessionThinkingOrder.append(key)
+                        }
+                        sessionThinkingChunks[key, default: ""] += appendText
+                        scheduleChunkFlushLocked()
+                        return (gap, false)
+                    }
+                    if stale { return }
+                    if gapDetected { triggerSnapshotResync() }
+                    return
+                }
+                if delta.kind == "messageChunk",
+                   let sid = delta.sessionId,
+                   let mid = delta.messageId,
+                   let appendText = delta.textAppend,
+                   !appendText.isEmpty {
+                    let key = SessionChunkKey(sessionId: sid, messageId: mid)
+                    let (gapDetected, stale): (Bool, Bool) = lock.withLock {
+                        if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
+                            return (false, true)
+                        }
+                        let gap = lastRev > 0 && delta.rev > lastRev + 1
+                        if delta.rev > lastRev { lastRev = delta.rev }
+                        if sessionMessageChunks[key] == nil {
+                            sessionMessageOrder.append(key)
+                        }
+                        sessionMessageChunks[key, default: ""] += appendText
+                        scheduleChunkFlushLocked()
+                        return (gap, false)
+                    }
+                    if stale { return }
+                    if gapDetected { triggerSnapshotResync() }
+                    return
+                }
+                if delta.kind == "botThinkingChunk",
+                   let cid = delta.botConvId,
+                   let bid = delta.bubbleId,
+                   let appendText = delta.textAppend,
+                   !appendText.isEmpty {
+                    let key = BotChunkKey(
+                        botConvId: cid,
+                        topicId: delta.topicId ?? "",
+                        sideChatId: delta.sideChatId ?? "",
+                        bubbleId: bid
+                    )
+                    let (gapDetected, stale): (Bool, Bool) = lock.withLock {
+                        if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
+                            return (false, true)
+                        }
+                        let gap = lastRev > 0 && delta.rev > lastRev + 1
+                        if delta.rev > lastRev { lastRev = delta.rev }
+                        if botThinkingChunks[key] == nil {
+                            botThinkingOrder.append(key)
+                        }
+                        botThinkingChunks[key, default: ""] += appendText
+                        scheduleChunkFlushLocked()
+                        return (gap, false)
+                    }
+                    if stale { return }
+                    if gapDetected { triggerSnapshotResync() }
+                    return
+                }
+                if delta.kind == "botBubbleChunk",
+                   let cid = delta.botConvId,
+                   let bid = delta.bubbleId,
+                   let appendText = delta.textAppend,
+                   !appendText.isEmpty {
+                    let key = BotChunkKey(
+                        botConvId: cid,
+                        topicId: delta.topicId ?? "",
+                        sideChatId: delta.sideChatId ?? "",
+                        bubbleId: bid
+                    )
+                    let (gapDetected, stale): (Bool, Bool) = lock.withLock {
+                        if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
+                            return (false, true)
+                        }
+                        let gap = lastRev > 0 && delta.rev > lastRev + 1
+                        if delta.rev > lastRev { lastRev = delta.rev }
+                        if botBubbleChunks[key] == nil {
+                            botBubbleOrder.append(key)
+                        }
+                        botBubbleChunks[key, default: ""] += appendText
+                        scheduleChunkFlushLocked()
+                        return (gap, false)
+                    }
+                    if stale { return }
+                    if gapDetected { triggerSnapshotResync() }
+                    return
+                }
+
+                let isStale: Bool = lock.withLock {
+                    delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev
+                }
+                if isStale { return }
+                flushBufferedChunksNow()
+                let (cb, gapDetected): ((@Sendable (WireDeltaPatch) -> Void)?, Bool) = lock.withLock {
+                    if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
+                        return (nil, false)
+                    }
+                    let gap = lastRev > 0 && delta.rev > lastRev + 1
+                    if delta.rev > lastRev { lastRev = delta.rev }
+                    return (onDeltaHandler, gap)
+                }
+                cb?(delta)
+                if gapDetected { triggerSnapshotResync() }
+            }
+        case "sync.delta_batch":
+            flushBufferedChunksNow()
+            if let deltas = env.deltas {
+                let (wasConnected, cb, connCb, hi): (Bool, (@Sendable (WireDeltaPatch) -> Void)?, (@Sendable (Bool, WireHostInfo?) -> Void)?, WireHostInfo?) = lock.withLock {
+                    let was = connected
+                    connected = true
+                    return (was, onDeltaHandler, onConnectionChangedHandler, hostInfoCache)
+                }
+                var batchGap = false
+                for d in deltas {
+                    let shouldDrop: Bool = lock.withLock {
+                        if d.rev > 0 && lastRev > 0 && d.rev <= lastRev {
+                            return true
+                        }
+                        if lastRev > 0 && d.rev > lastRev + 1 {
+                            batchGap = true
+                        }
+                        if d.rev > lastRev { lastRev = d.rev }
+                        return false
+                    }
+                    if shouldDrop { continue }
+                    cb?(d)
+                }
+                if !wasConnected { connCb?(true, hi) }
+                if batchGap { triggerSnapshotResync() }
+            }
+        case "notify":
+            flushBufferedChunksNow()
+            if let n = env.notify {
+                let cb: (@Sendable (WireNotifyEvent) -> Void)? = lock.withLock { onNotifyHandler }
+                cb?(n)
+            }
+        default:
+            break
+        }
+    }
+
+    @discardableResult
+    public func callRawRPC<P: Encodable & Sendable>(method: String, params: P, timeoutSeconds: TimeInterval = 5.0) async throws -> Data {
+        let wsTask = lock.withLock { task }
+        return try await callRawRPC(method: method, params: params, timeoutSeconds: timeoutSeconds, on: wsTask)
+    }
+
+    private func callRawRPC<P: Encodable & Sendable>(
+        method: String, params: P, timeoutSeconds: TimeInterval, on requestedTask: URLSessionWebSocketTask?
+    ) async throws -> Data {
+        let reqID: String = lock.withLock {
+            reqCounter += 1
+            return "rpc_\(reqCounter)"
+        }
+        let bodyData = try JSONEncoder().encode(OutgoingRPCRequest(id: reqID, method: method, params: params))
+
+        return try await withCheckedThrowingContinuation { cont in
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            let client = self
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                let pending = client.removePendingCallback(reqID)
+                pending?(.failure(NSError(domain: "MiloDaemonClient", code: 408, userInfo: [NSLocalizedDescriptionKey: "RPC \(method) timeout"])))
+                timer.cancel()
+            }
+            timer.resume()
+
+            setPendingCallback(reqID) { res in
+                timer.cancel()
+                cont.resume(with: res)
+            }
+
+            // Serialize counter increment + AEAD seal + wsTask.send on sendQueue so counter frames remain strictly monotonic.
+            sendQueue.async {
+                let (wsTaskOpt, isV2, c2s, seq, v1Key): (URLSessionWebSocketTask?, Bool, Data?, UInt64, Data?) = client.lock.withLock {
+                    guard let requestedTask, client.task === requestedTask else { return (nil, false, nil, 0, nil) }
+                    var nextSeq: UInt64 = 0
+                    if client.nkV2 {
+                        client.sendSeq += 1
+                        nextSeq = client.sendSeq
+                    }
+                    return (client.task, client.nkV2, client.c2sKey, nextSeq, client.e2eeKey)
+                }
+                guard let wsTask = wsTaskOpt else {
+                    let pending = client.removePendingCallback(reqID)
+                    timer.cancel()
+                    pending?(.failure(NSError(domain: "MiloDaemonClient", code: 503, userInfo: [NSLocalizedDescriptionKey: "WebSocket not connected"])))
+                    return
+                }
+
+                let wireText: String
+                if isV2 {
+                    guard let c2s, seq > 0,
+                          let pkt = NativeComputeKernel.sealSessionCounter(key: c2s, direction: 1, seq: seq, plaintext: bodyData) else {
+                        let pending = client.removePendingCallback(reqID)
+                        timer.cancel()
+                        pending?(.failure(NSError(domain: "MiloDaemonClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "E2EE v2 seal failed"])))
+                        return
+                    }
+                    wireText = "{\"e2ee2\":\"" + pkt.base64EncodedString() + "\"}"
+                } else if let key = v1Key {
+                    var nonce = Data(count: 12)
+                    let rngStatus = nonce.withUnsafeMutableBytes { ptr -> OSStatus in
+                        guard let base = ptr.baseAddress else { return errSecParam }
+                        return SecRandomCopyBytes(kSecRandomDefault, 12, base)
+                    }
+                    guard rngStatus == errSecSuccess,
+                          let pkt = NativeComputeKernel.sealChaCha20Poly1305(key: key, nonce: nonce, plaintext: bodyData) else {
+                        let pending = client.removePendingCallback(reqID)
+                        timer.cancel()
+                        pending?(.failure(NSError(domain: "MiloDaemonClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "E2EE v1 seal failed"])))
+                        return
+                    }
+                    wireText = "{\"e2ee\":\"" + pkt.base64EncodedString() + "\"}"
+                } else {
+                    guard method == "e2ee.upgrade" else {
+                        let pending = client.removePendingCallback(reqID)
+                        timer.cancel()
+                        pending?(.failure(NSError(domain: "MiloDaemonClient", code: 426, userInfo: [NSLocalizedDescriptionKey: "E2EE handshake required before RPC \(method)"])))
+                        return
+                    }
+                    wireText = String(data: bodyData, encoding: .utf8) ?? ""
+                }
+
+                wsTask.send(.string(wireText)) { err in
+                    if let err {
+                        let pending = client.removePendingCallback(reqID)
+                        timer.cancel()
+                        pending?(.failure(err))
+                    }
+                }
+            }
+        }
+    }
+
+    private func setPendingCallback(_ id: String, cb: @escaping @Sendable (Result<Data, Error>) -> Void) {
+        lock.withLock {
+            pendingCallbacks[id] = cb
+        }
+    }
+
+    private func removePendingCallback(_ id: String) -> (@Sendable (Result<Data, Error>) -> Void)? {
+        lock.withLock {
+            pendingCallbacks.removeValue(forKey: id)
+        }
+    }
+
+    public func fireRPC<P: Encodable & Sendable>(method: String, params: P) {
+        let wsTask = lock.withLock { task }
+        Task.detached { [weak self] in
+            _ = try? await self?.callRawRPC(method: method, params: params, timeoutSeconds: 4.0, on: wsTask)
+        }
+    }
+
+    public func fetchPairInfo(rotate: Bool = false) async -> WirePairInfo? {
+        let base = lock.withLock { activeHTTPURL ?? URL(string: "http://127.0.0.1:8787")! }
+        let tok = effectiveBearerToken(for: base)
+        var req = URLRequest(url: base.appendingPathComponent("v1/pair/offer"))
+        req.httpMethod = rotate ? "POST" : "GET"
+        if let tok, !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+        req.timeoutInterval = 2.5
+        guard let (data, _) = try? await session.data(for: req) else { return nil }
+        return try? JSONDecoder().decode(WirePairInfo.self, from: data)
+    }
+
+    public static func decodePairingOfferURI(_ input: String, rejectExpired: Bool = true) -> WirePairingOfferPayload? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        var encoded = trimmed
+        if let range = trimmed.range(of: "#offer=") {
+            encoded = String(trimmed[range.upperBound...])
+        } else if let range = trimmed.range(of: "offer=") {
+            encoded = String(trimmed[range.upperBound...])
+        }
+        if let amp = encoded.firstIndex(of: "&") {
+            encoded = String(encoded[..<amp])
+        }
+        encoded = encoded
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let rem = encoded.count % 4
+        if rem != 0 {
+            encoded += String(repeating: "=", count: 4 - rem)
+        }
+        guard let raw = Data(base64Encoded: encoded),
+              let payload = try? JSONDecoder().decode(WirePairingOfferPayload.self, from: raw) else {
+            return nil
+        }
+        if rejectExpired && payload.isExpired {
+            return nil
+        }
+        return payload
+    }
+
+    public struct PairExchangeResult: Decodable, Sendable {
+        public let ok: Bool?
+        public let status: String?
+        public let pendingApproval: Bool?
+        public let approvalCode: String?
+        public let deviceId: String?
+        public let deviceToken: String?
+        public let serverId: String?
+        public let hostName: String?
+        public let osKind: String?
+        public let endpoints: [String]?
+        public let tailscaleEndpoints: [String]?
+        public let tunnelUrl: String?
+        public let relayUrl: String?
+        public let hostPubKey: String?
+        public let safetyFingerprint: String?
+        public let error: String?
+    }
+
+    public func exchangePairOffer(baseHTTP: URL, offerToken: String = "", deviceName: String) async -> PairExchangeResult? {
+        struct Req: Encodable {
+            let offerToken: String
+            let deviceName: String
+            let osKind: String
+            let clientPubKey: String
+        }
+        let clientPubKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        var req = URLRequest(url: baseHTTP.appendingPathComponent("v1/pair/exchange"))
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 5.0
+        req.httpBody = try? JSONEncoder().encode(Req(offerToken: offerToken, deviceName: deviceName, osKind: "MACOS", clientPubKey: clientPubKey))
+        guard let (data, _) = try? await session.data(for: req) else { return nil }
+        return try? JSONDecoder().decode(PairExchangeResult.self, from: data)
+    }
+
+    public func pollPairApprovalStatus(baseHTTP: URL, deviceId: String, approvalCode: String) async -> PairExchangeResult? {
+        var comp = URLComponents(url: baseHTTP.appendingPathComponent("v1/pair/status"), resolvingAgainstBaseURL: false)
+        comp?.queryItems = [
+            URLQueryItem(name: "deviceId", value: deviceId),
+            URLQueryItem(name: "approvalCode", value: approvalCode),
+        ]
+        guard let url = comp?.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        guard let (data, _) = try? await session.data(for: req) else { return nil }
+        return try? JSONDecoder().decode(PairExchangeResult.self, from: data)
+    }
+
+    public func approvePairedDevice(idOrCode: String) async -> Bool {
+        struct Params: Encodable, Sendable { let deviceIdOrCode: String }
+        struct Res: Decodable { let ok: Bool? }
+        return await decodeRPCResult(method: "device.approve", params: Params(deviceIdOrCode: idOrCode), as: Res.self, timeoutSeconds: 5.0)?.ok ?? false
+    }
+
+    public func revokePairedDevice(deviceId: String) async -> Bool {
+        struct Params: Encodable, Sendable { let deviceId: String }
+        struct Res: Decodable { let ok: Bool? }
+        return await decodeRPCResult(method: "device.revoke", params: Params(deviceId: deviceId), as: Res.self, timeoutSeconds: 5.0)?.ok ?? false
+    }
+
+    public func setRequireDeviceApproval(_ require: Bool) async -> Bool {
+        struct Params: Encodable, Sendable { let require: Bool }
+        struct Res: Decodable { let ok: Bool? }
+        return await decodeRPCResult(method: "device.setApprovalPolicy", params: Params(require: require), as: Res.self, timeoutSeconds: 5.0)?.ok ?? false
+    }
+
+    public struct TunnelStatusPayload: Decodable, Sendable {
+        public let status: String?
+        public let provider: String?
+        public let publicWsUrl: String?
+        public let cloudflaredInstalled: Bool?
+        public let error: String?
+    }
+
+    public func startQuickTunnel() async -> (ok: Bool, status: String, publicWsUrl: String, error: String) {
+        struct EmptyParams: Encodable, Sendable {}
+        guard let raw = try? await callRawRPC(method: "tunnel.start", params: EmptyParams(), timeoutSeconds: 10.0),
+              let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
+            return (false, "error", "", "守护进程未连接")
+        }
+        if let resVal = env.result,
+           let resData = try? JSONEncoder().encode(resVal),
+           let st = try? JSONDecoder().decode(TunnelStatusPayload.self, from: resData) {
+            return (env.ok == true, st.status ?? "error", st.publicWsUrl ?? "", env.error ?? st.error ?? "")
+        }
+        return (false, "error", "", env.error ?? "启动失败")
+    }
+
+    public func stopTunnel() async -> Bool {
+        struct EmptyParams: Encodable, Sendable {}
+        return await decodeRPCResult(method: "tunnel.stop", params: EmptyParams(), as: TunnelStatusPayload.self, timeoutSeconds: 6.0) != nil
+    }
+
+    public func configureCustomTunnel(tunnelUrl: String) async -> (ok: Bool, publicWsUrl: String, error: String) {
+        struct Params: Encodable, Sendable { let tunnelUrl: String }
+        guard let raw = try? await callRawRPC(method: "tunnel.configure", params: Params(tunnelUrl: tunnelUrl), timeoutSeconds: 6.0),
+              let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
+            return (false, "", "守护进程未连接")
+        }
+        if env.ok == true,
+           let resVal = env.result,
+           let resData = try? JSONEncoder().encode(resVal),
+           let st = try? JSONDecoder().decode(TunnelStatusPayload.self, from: resData) {
+            return (true, st.publicWsUrl ?? "", "")
+        }
+        return (false, "", env.error ?? "隧道地址无效")
+    }
+
+    public static let maxAttachmentBytes: Int64 = 512 * 1024 * 1024
+
+    public struct UploadedAttachmentResult: Sendable {
+        public let fileName: String
+        public let localPath: String
+        public let downloadPath: String
+        public let sizeBytes: Int64
+        public let mimeType: String
+    }
+
+    public enum AttachmentUploadOutcome: Sendable {
+        case success(UploadedAttachmentResult)
+        case cancelled
+        case failure(String)
+    }
+
+    /// Cancels an in-flight upload (HTTP task or WS chunk stream) and asks the daemon to discard partial chunks.
+    public func cancelAttachmentUpload(uploadID: String) {
+        let trimmed = uploadID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let httpTask: URLSessionUploadTask? = lock.withLock {
+            cancelledUploadIDs.insert(trimmed)
+            return activeHTTPUploadTasks.removeValue(forKey: trimmed)
+        }
+        httpTask?.cancel()
+        struct AbortParams: Encodable, Sendable { let uploadId: String }
+        if isConnected {
+            fireRPC(method: "attachment.uploadAbort", params: AbortParams(uploadId: trimmed))
+        }
+    }
+
+    private func isUploadCancelled(_ uploadID: String) -> Bool {
+        lock.withLock { cancelledUploadIDs.contains(uploadID) }
+    }
+
+    private func clearUploadTracking(_ uploadID: String) {
+        lock.withLock {
+            activeHTTPUploadTasks.removeValue(forKey: uploadID)
+            cancelledUploadIDs.remove(uploadID)
+        }
+    }
+
+    /// Reads one chunk of a local file synchronously so file handles close immediately per chunk.
+    private static func readFileChunk(url: URL, offset: Int64, maxLength: Int) -> Data? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+        do {
+            try fh.seek(toOffset: UInt64(max(0, offset)))
+            return try fh.read(upToCount: maxLength) ?? Data()
+        } catch {
+            return nil
+        }
+    }
+
+    /// Writes a chunk at the specified byte offset into a temporary file synchronously.
+    private static func writeFileChunk(url: URL, offset: Int64, data: Data) -> Bool {
+        if !FileManager.default.fileExists(atPath: url.path) {
+            guard FileManager.default.createFile(atPath: url.path, contents: nil) else { return false }
+        }
+        guard let fh = try? FileHandle(forWritingTo: url) else { return false }
+        defer { try? fh.close() }
+        do {
+            try fh.seek(toOffset: UInt64(max(0, offset)))
+            try fh.write(contentsOf: data)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Uploads a local attachment via streaming HTTP POST, falling back to chunked WebSocket RPC when HTTP is unavailable.
+    public func uploadAttachment(fileURL: URL, name: String, kind: String) async -> UploadedAttachmentResult? {
+        let uid = "up_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+        switch await uploadAttachmentWithProgress(fileURL: fileURL, name: name, kind: kind, uploadID: uid, onProgress: { _, _ in }) {
+        case .success(let res): return res
+        case .cancelled, .failure: return nil
+        }
+    }
+
+    public func uploadAttachmentWithProgress(
+        fileURL: URL,
+        name: String,
+        kind: String,
+        uploadID: String,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async -> AttachmentUploadOutcome {
+        defer { clearUploadTracking(uploadID) }
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
+              let sizeNum = attrs[.size] as? NSNumber else {
+            return .failure("文件不存在或无法读取")
+        }
+        let fileSize = sizeNum.int64Value
+        if fileSize <= 0 {
+            return .failure("文件内容为空")
+        }
+        if fileSize > Self.maxAttachmentBytes {
+            return .failure("文件超过 512 MB 上限")
+        }
+        if isUploadCancelled(uploadID) || Task.isCancelled {
+            return .cancelled
+        }
+
+        struct UploadResp: Decodable {
+            let ok: Bool?
+            let done: Bool?
+            let error: String?
+            let fileName: String?
+            let localPath: String?
+            let downloadPath: String?
+            let sizeBytes: Int64?
+            let mimeType: String?
+        }
+
+        let (baseOpt, isWSConnected) = lock.withLock { (activeHTTPURL, connected) }
+        let base = baseOpt ?? URL(string: "http://127.0.0.1:8787")!
+        let tok = effectiveBearerToken(for: base)
+        let allowHTTP = (base.scheme?.lowercased() == "https") || Self.isLoopbackHost(base.host)
+        var lastError: String? = nil
+
+        if allowHTTP, var comp = URLComponents(url: base.appendingPathComponent("v1/attachments"), resolvingAgainstBaseURL: false) {
+            comp.queryItems = [
+                URLQueryItem(name: "name", value: name),
+                URLQueryItem(name: "kind", value: kind),
+            ]
+            if let targetURL = comp.url {
+                var req = URLRequest(url: targetURL)
+                req.httpMethod = "POST"
+                req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+                req.setValue("raw", forHTTPHeaderField: "X-Milo-Upload-Mode")
+                req.setValue(String(fileSize), forHTTPHeaderField: "Content-Length")
+                if let tok, !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+                req.timeoutInterval = max(120.0, min(600.0, Double(fileSize) / (256.0 * 1024.0)))
+
+                onProgress(0, fileSize)
+                let httpResult: Result<(Data, HTTPURLResponse), Error> = await withCheckedContinuation { cont in
+                    let task = uploadSession.uploadTask(with: req, fromFile: fileURL)
+                    self.lock.withLock { self.activeHTTPUploadTasks[uploadID] = task }
+                    self.uploadProgressDelegate.register(
+                        taskID: task.taskIdentifier,
+                        totalBytes: fileSize,
+                        onProgress: onProgress
+                    ) { data, resp, err in
+                        if let err {
+                            cont.resume(returning: .failure(err))
+                            return
+                        }
+                        guard let httpResp = resp as? HTTPURLResponse else {
+                            cont.resume(returning: .failure(NSError(domain: "MiloUpload", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效 HTTP 响应"])))
+                            return
+                        }
+                        cont.resume(returning: .success((data, httpResp)))
+                    }
+                    task.resume()
+                }
+                self.lock.withLock { _ = self.activeHTTPUploadTasks.removeValue(forKey: uploadID) }
+
+                if isUploadCancelled(uploadID) || Task.isCancelled {
+                    return .cancelled
+                }
+                switch httpResult {
+                case .success(let (data, httpResp)):
+                    if (200..<300).contains(httpResp.statusCode),
+                       let dec = try? JSONDecoder().decode(UploadResp.self, from: data),
+                       dec.ok == true,
+                       let lp = dec.localPath,
+                       let fn = dec.fileName,
+                       let dp = dec.downloadPath {
+                        onProgress(fileSize, fileSize)
+                        return .success(UploadedAttachmentResult(
+                            fileName: fn,
+                            localPath: lp,
+                            downloadPath: dp,
+                            sizeBytes: dec.sizeBytes ?? fileSize,
+                            mimeType: dec.mimeType ?? ""
+                        ))
+                    }
+                    if let dec = try? JSONDecoder().decode(UploadResp.self, from: data),
+                       let errMsg = dec.error, !errMsg.isEmpty {
+                        lastError = errMsg
+                    } else if httpResp.statusCode == 401 || httpResp.statusCode == 403 {
+                        return .failure("鉴权失败，请重新连接宿主机")
+                    } else {
+                        lastError = "HTTP \(httpResp.statusCode)"
+                    }
+                case .failure(let err):
+                    if (err as NSError).code == NSURLErrorCancelled || isUploadCancelled(uploadID) {
+                        return .cancelled
+                    }
+                    lastError = err.localizedDescription
+                }
+            }
+        }
+
+        guard isWSConnected else {
+            return .failure(lastError ?? "未连接到宿主机")
+        }
+        return await uploadAttachmentViaWSChunks(
+            fileURL: fileURL,
+            name: name,
+            kind: kind,
+            fileSize: fileSize,
+            uploadID: uploadID,
+            onProgress: onProgress
+        )
+    }
+
+    private func uploadAttachmentViaWSChunks(
+        fileURL: URL,
+        name: String,
+        kind: String,
+        fileSize: Int64,
+        uploadID: String,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void
+    ) async -> AttachmentUploadOutcome {
+        struct UploadChunkParams: Encodable, Sendable {
+            let uploadId: String
+            let name: String
+            let kind: String
+            let offset: Int64
+            let dataBase64: String
+            let eof: Bool
+        }
+        struct UploadChunkResp: Decodable {
+            let ok: Bool?
+            let done: Bool?
+            let error: String?
+            let fileName: String?
+            let localPath: String?
+            let downloadPath: String?
+            let sizeBytes: Int64?
+            let mimeType: String?
+        }
+
+        let chunkSize = 512 * 1024
+        var offset: Int64 = 0
+        onProgress(0, fileSize)
+
+        while true {
+            if isUploadCancelled(uploadID) || Task.isCancelled {
+                cancelAttachmentUpload(uploadID: uploadID)
+                return .cancelled
+            }
+            guard let chunk = Self.readFileChunk(url: fileURL, offset: offset, maxLength: chunkSize) else {
+                return .failure("读取本地文件失败")
+            }
+            let eof = (offset + Int64(chunk.count)) >= fileSize
+            let params = UploadChunkParams(
+                uploadId: uploadID,
+                name: name,
+                kind: kind,
+                offset: offset,
+                dataBase64: chunk.base64EncodedString(),
+                eof: eof
+            )
+            let outcome = await callRPCOutcome(method: "attachment.uploadChunk", params: params, as: UploadChunkResp.self, timeoutSeconds: 45.0)
+            if isUploadCancelled(uploadID) || Task.isCancelled {
+                cancelAttachmentUpload(uploadID: uploadID)
+                return .cancelled
+            }
+            switch outcome {
+            case .disconnected(let msg):
+                return .failure(msg.isEmpty ? "与宿主机连接已断开" : msg)
+            case .rpcError(let msg, _):
+                return .failure(msg.isEmpty ? "分片上传失败" : msg)
+            case .success(let res):
+                guard res.ok == true else {
+                    return .failure(res.error ?? "分片上传被拒绝")
+                }
+                offset += Int64(chunk.count)
+                onProgress(min(offset, fileSize), fileSize)
+                if eof || res.done == true {
+                    guard let fn = res.fileName, let lp = res.localPath, let dp = res.downloadPath else {
+                        return .failure("服务端未返回附件路径")
+                    }
+                    onProgress(fileSize, fileSize)
+                    return .success(UploadedAttachmentResult(
+                        fileName: fn,
+                        localPath: lp,
+                        downloadPath: dp,
+                        sizeBytes: res.sizeBytes ?? fileSize,
+                        mimeType: res.mimeType ?? ""
+                    ))
+                }
+                if chunk.isEmpty {
+                    return .failure("读取文件意外结束")
+                }
+            }
+        }
+    }
+
+    /// Fetches a lightweight JPEG thumbnail + optional video duration from the daemon (HTTP or WS RPC).
+    public func fetchAttachmentThumb(remotePathOrName: String, maxDim: Int = 480) async -> (imageData: Data, durationMs: Int64)? {
+        let trimmed = remotePathOrName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let noQuery = trimmed.split(separator: "?").first.map(String.init) ?? trimmed
+        let fileName: String = {
+            if noQuery.contains("://"), let u = URL(string: noQuery) { return u.lastPathComponent }
+            return URL(fileURLWithPath: noQuery).lastPathComponent
+        }()
+        guard !fileName.isEmpty, fileName != ".", fileName != "..", !fileName.hasPrefix(".part_") else { return nil }
+
+        let fm = FileManager.default
+        let safeNamespace = currentCacheNamespace
+        if let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let thumbDir = cachesDir
+                .appendingPathComponent("Milo", isDirectory: true)
+                .appendingPathComponent("RemoteAttachments", isDirectory: true)
+                .appendingPathComponent(safeNamespace, isDirectory: true)
+                .appendingPathComponent(".thumbs", isDirectory: true)
+            try? fm.createDirectory(at: thumbDir, withIntermediateDirectories: true)
+            let cachedThumb = thumbDir.appendingPathComponent("\(fileName)_\(maxDim).jpg")
+            if let data = try? Data(contentsOf: cachedThumb), !data.isEmpty {
+                let durFile = thumbDir.appendingPathComponent("\(fileName)_\(maxDim).dur")
+                let dur = (try? String(contentsOf: durFile, encoding: .utf8)).flatMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
+                return (data, dur)
+            }
+
+            let (baseOpt, isWSConnected) = lock.withLock { (activeHTTPURL, connected) }
+            let base = baseOpt ?? URL(string: "http://127.0.0.1:8787")!
+            let tok = effectiveBearerToken(for: base)
+            let allowHTTP = (base.scheme?.lowercased() == "https") || Self.isLoopbackHost(base.host)
+            if allowHTTP,
+               var comp = URLComponents(
+                   url: base.appendingPathComponent("v1").appendingPathComponent("attachments").appendingPathComponent(fileName).appendingPathComponent("thumb"),
+                   resolvingAgainstBaseURL: false
+               ) {
+                comp.queryItems = [URLQueryItem(name: "maxDim", value: String(maxDim))]
+                if let url = comp.url {
+                    var req = URLRequest(url: url)
+                    req.httpMethod = "GET"
+                    req.timeoutInterval = 12
+                    if let tok, !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+                    if let (data, resp) = try? await session.data(for: req),
+                       let httpResp = resp as? HTTPURLResponse,
+                       (200..<300).contains(httpResp.statusCode),
+                       !data.isEmpty {
+                        let dur = httpResp.value(forHTTPHeaderField: "X-Milo-Duration-Ms").flatMap { Int64($0) } ?? 0
+                        try? data.write(to: cachedThumb, options: .atomic)
+                        if dur > 0 {
+                            try? String(dur).write(to: thumbDir.appendingPathComponent("\(fileName)_\(maxDim).dur"), atomically: true, encoding: .utf8)
+                        }
+                        return (data, dur)
+                    }
+                }
+            }
+
+            if isWSConnected {
+                struct ThumbParams: Encodable, Sendable {
+                    let fileName: String
+                    let path: String
+                    let maxDim: Int
+                }
+                struct ThumbResp: Decodable {
+                    let ok: Bool?
+                    let durationMs: Int64?
+                    let dataBase64: String?
+                }
+                if let res = await decodeRPCResult(
+                    method: "attachment.thumb",
+                    params: ThumbParams(fileName: fileName, path: trimmed, maxDim: maxDim),
+                    as: ThumbResp.self,
+                    timeoutSeconds: 15.0
+                ), res.ok == true, let b64 = res.dataBase64, let data = Data(base64Encoded: b64), !data.isEmpty {
+                    let dur = res.durationMs ?? 0
+                    try? data.write(to: cachedThumb, options: .atomic)
+                    if dur > 0 {
+                        try? String(dur).write(to: thumbDir.appendingPathComponent("\(fileName)_\(maxDim).dur"), atomically: true, encoding: .utf8)
+                    }
+                    return (data, dur)
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Resolves an attachment to `~/.milo/uploads`, local cache, HTTP GET, or chunked WS RPC, with optional byte progress reporting.
+    public func downloadAttachmentToCache(
+        remotePathOrName: String,
+        preferredName: String? = nil,
+        onProgress: (@Sendable (Int64, Int64) -> Void)? = nil
+    ) async -> URL? {
+        let trimmed = remotePathOrName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        let strippedQuery = trimmed.split(separator: "?").first.map(String.init) ?? trimmed
+        let extractedName: String = {
+            if strippedQuery.contains("://"), let url = URL(string: strippedQuery) {
+                return url.lastPathComponent
+            }
+            return URL(fileURLWithPath: strippedQuery).lastPathComponent
+        }()
+        let fileName = extractedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fileName.isEmpty,
+              fileName != ".",
+              fileName != "..",
+              !fileName.hasPrefix(".part_") else {
+            return nil
+        }
+
+        let fm = FileManager.default
+        let (baseOpt, isWSConnected) = lock.withLock { (activeHTTPURL, connected) }
+        let base = baseOpt ?? URL(string: "http://127.0.0.1:8787")!
+        let isLocalHostTarget = (baseOpt == nil) || Self.isLoopbackHost(base.host)
+        if isLocalHostTarget {
+            let localUploads = fm.homeDirectoryForCurrentUser
+                .appendingPathComponent(".milo", isDirectory: true)
+                .appendingPathComponent("uploads", isDirectory: true)
+                .appendingPathComponent(fileName)
+            if fm.fileExists(atPath: localUploads.path) {
+                let sz = ((try? fm.attributesOfItem(atPath: localUploads.path))?[.size] as? NSNumber)?.int64Value ?? 0
+                if sz > 0 { onProgress?(sz, sz) }
+                return localUploads
+            }
+        }
+
+        let safeNamespace = currentCacheNamespace
+        guard let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let cacheFolder = cachesDir
+            .appendingPathComponent("Milo", isDirectory: true)
+            .appendingPathComponent("RemoteAttachments", isDirectory: true)
+            .appendingPathComponent(safeNamespace, isDirectory: true)
+        try? fm.createDirectory(at: cacheFolder, withIntermediateDirectories: true)
+        let cachedURL = cacheFolder.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: cachedURL.path),
+           let attrs = try? fm.attributesOfItem(atPath: cachedURL.path),
+           let sz = (attrs[.size] as? NSNumber)?.int64Value, sz > 0 {
+            onProgress?(sz, sz)
+            return cachedURL
+        }
+
+        let tok = effectiveBearerToken(for: base)
+        let allowHTTP = (base.scheme?.lowercased() == "https") || Self.isLoopbackHost(base.host)
+        if allowHTTP {
+            let httpTarget = base
+                .appendingPathComponent("v1")
+                .appendingPathComponent("attachments")
+                .appendingPathComponent(fileName)
+            var req = URLRequest(url: httpTarget)
+            req.httpMethod = "GET"
+            if let tok, !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
+            req.timeoutInterval = 180.0
+            if let (byteStream, resp) = try? await session.bytes(for: req),
+               let httpResp = resp as? HTTPURLResponse,
+               (200..<300).contains(httpResp.statusCode) {
+                let expected = httpResp.expectedContentLength > 0 ? httpResp.expectedContentLength : 0
+                let partURL = cacheFolder.appendingPathComponent(".dl_\(UUID().uuidString)_\(fileName)")
+                defer { try? fm.removeItem(at: partURL) }
+                fm.createFile(atPath: partURL.path, contents: nil)
+                if let fh = try? FileHandle(forWritingTo: partURL) {
+                    var received: Int64 = 0
+                    var buf = Data()
+                    buf.reserveCapacity(64 * 1024)
+                    var failed = false
+                    do {
+                        for try await byte in byteStream {
+                            if Task.isCancelled { failed = true; break }
+                            buf.append(byte)
+                            if buf.count >= 64 * 1024 {
+                                try fh.write(contentsOf: buf)
+                                received += Int64(buf.count)
+                                buf.removeAll(keepingCapacity: true)
+                                onProgress?(received, expected)
+                            }
+                        }
+                        if !failed && !buf.isEmpty {
+                            try fh.write(contentsOf: buf)
+                            received += Int64(buf.count)
+                            onProgress?(received, max(expected, received))
+                        }
+                    } catch {
+                        failed = true
+                    }
+                    try? fh.close()
+                    if !failed && received > 0 {
+                        if fm.fileExists(atPath: cachedURL.path) {
+                            return cachedURL
+                        }
+                        do {
+                            try fm.moveItem(at: partURL, to: cachedURL)
+                            return cachedURL
+                        } catch {
+                            if fm.fileExists(atPath: cachedURL.path) { return cachedURL }
+                        }
+                    }
+                }
+            }
+        }
+
+        guard isWSConnected else { return nil }
+        struct FetchChunkParams: Encodable, Sendable {
+            let fileName: String
+            let path: String
+            let offset: Int64
+            let length: Int64
+        }
+        struct FetchChunkResp: Decodable {
+            let ok: Bool?
+            let eof: Bool?
+            let dataBase64: String?
+            let totalBytes: Int64?
+        }
+
+        let partURL = cacheFolder.appendingPathComponent(".part_\(UUID().uuidString)_\(fileName)")
+        defer { try? fm.removeItem(at: partURL) }
+        var offset: Int64 = 0
+        let chunkLen: Int64 = 512 * 1024
+        while true {
+            if Task.isCancelled { return nil }
+            let params = FetchChunkParams(fileName: fileName, path: strippedQuery, offset: offset, length: chunkLen)
+            guard let res = await decodeRPCResult(method: "attachment.fetchChunk", params: params, as: FetchChunkResp.self, timeoutSeconds: 45.0),
+                  res.ok == true,
+                  let b64 = res.dataBase64,
+                  let data = Data(base64Encoded: b64) else {
+                return nil
+            }
+            if !Self.writeFileChunk(url: partURL, offset: offset, data: data) {
+                return nil
+            }
+            offset += Int64(data.count)
+            onProgress?(offset, res.totalBytes ?? offset)
+            if res.eof == true || (data.isEmpty && (res.totalBytes ?? 0) <= offset) {
+                if fm.fileExists(atPath: cachedURL.path) {
+                    return cachedURL
+                }
+                do {
+                    try fm.moveItem(at: partURL, to: cachedURL)
+                    return cachedURL
+                } catch {
+                    if fm.fileExists(atPath: cachedURL.path) {
+                        return cachedURL
+                    }
+                    return nil
+                }
+            }
+            if data.isEmpty { return nil }
+        }
+    }
+
+    public enum MiloRPCOutcome<R> {
+        case success(R)
+        case rpcError(String, payload: R?)
+        case disconnected(String)
+    }
+
+    public static func parseRPCEnvelope<R: Decodable>(_ raw: Data, as type: R.Type) -> MiloRPCOutcome<R> {
+        guard let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
+            return .rpcError("守护进程返回了无效响应", payload: nil)
+        }
+        var decoded: R? = nil
+        if let resVal = env.result, let resData = try? JSONEncoder().encode(resVal) {
+            decoded = try? JSONDecoder().decode(R.self, from: resData)
+        }
+        if env.ok == true {
+            if let decoded {
+                return .success(decoded)
+            }
+            return .rpcError(env.error ?? "响应数据格式异常", payload: nil)
+        }
+        let msg = (env.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return .rpcError(msg.isEmpty ? "操作失败" : msg, payload: decoded)
+    }
+
+    private func callRPCOutcome<P: Encodable & Sendable, R: Decodable>(
+        method: String,
+        params: P,
+        as type: R.Type,
+        timeoutSeconds: TimeInterval = 20.0
+    ) async -> MiloRPCOutcome<R> {
+        let raw: Data
+        do {
+            raw = try await callRawRPC(method: method, params: params, timeoutSeconds: timeoutSeconds)
+        } catch {
+            return .disconnected(error.localizedDescription)
+        }
+        return Self.parseRPCEnvelope(raw, as: type)
+    }
+
+    private func decodeRPCResult<P: Encodable & Sendable, R: Decodable>(method: String, params: P, as type: R.Type, timeoutSeconds: TimeInterval = 20.0) async -> R? {
+        switch await callRPCOutcome(method: method, params: params, as: type, timeoutSeconds: timeoutSeconds) {
+        case .success(let value):
+            return value
+        case .rpcError, .disconnected:
+            return nil
+        }
+    }
+
+    public func configureProvider(provider: String, apiKey: String?, baseUrl: String?, defaultModel: String?, customModels: [String], clearApiKey: Bool = false) async -> Bool {
+        let res = await configureProviderDetailed(provider: provider, apiKey: apiKey, baseUrl: baseUrl, defaultModel: defaultModel, customModels: customModels, clearApiKey: clearApiKey)
+        return res.ok
+    }
+
+    public func configureProviderDetailed(provider: String, apiKey: String?, baseUrl: String?, defaultModel: String?, customModels: [String], clearApiKey: Bool = false) async -> (ok: Bool, error: String?) {
+        struct Params: Encodable, Sendable {
+            let provider: String
+            let apiKey: String?
+            let baseUrl: String?
+            let defaultModel: String?
+            let customModels: [String]
+            let clearApiKey: Bool?
+        }
+        struct Res: Decodable { let ok: Bool?; let error: String? }
+        switch await callRPCOutcome(
+            method: "provider.configure",
+            params: Params(
+                provider: provider,
+                apiKey: apiKey,
+                baseUrl: baseUrl,
+                defaultModel: defaultModel,
+                customModels: customModels,
+                clearApiKey: clearApiKey ? true : nil
+            ),
+            as: Res.self,
+            timeoutSeconds: 8.0
+        ) {
+        case .success(let r):
+            let ok = r.ok ?? true
+            return (ok, ok ? nil : (r.error ?? "配置失败"))
+        case .rpcError(let err, _):
+            return (false, err)
+        case .disconnected:
+            return (false, "守护进程未连接")
+        }
+    }
+
+    public func configureRelay(relayUrl: String) async -> Bool {
+        struct Params: Encodable, Sendable { let relayUrl: String }
+        struct Res: Decodable { let ok: Bool? }
+        return await decodeRPCResult(method: "relay.configure", params: Params(relayUrl: relayUrl), as: Res.self, timeoutSeconds: 6.0)?.ok ?? false
+    }
+
+    public func execTerminal(projectId: String?, sessionId: String?, workdir: String? = nil, command: String) async -> (output: String, elapsedMs: Int64, exitCode: Int, error: String)? {
+        struct Params: Encodable, Sendable { let projectId: String?; let sessionId: String?; let workdir: String?; let command: String }
+        struct Res: Decodable { let output: String?; let elapsedMs: Int64?; let exitCode: Int?; let error: String? }
+        switch await callRPCOutcome(method: "terminal.exec", params: Params(projectId: projectId, sessionId: sessionId, workdir: workdir, command: command), as: Res.self, timeoutSeconds: 30.0) {
+        case .success(let r):
+            return (r.output ?? "", r.elapsedMs ?? 0, r.exitCode ?? 0, r.error ?? "")
+        case .rpcError(let err, let r):
+            return (r?.output ?? "", r?.elapsedMs ?? 0, r?.exitCode ?? -1, err)
+        case .disconnected:
+            return nil
+        }
+    }
+
+    public func listWorkspaceScripts(projectId: String, workdir: String? = nil) async -> [WorkspaceScript] {
+        struct Params: Encodable, Sendable { let projectId: String; let workdir: String? }
+        struct WrapperRes: Decodable { let scripts: [WorkspaceScript]? }
+        if let arr = await decodeRPCResult(method: "workspace.scripts.list", params: Params(projectId: projectId, workdir: workdir), as: [WorkspaceScript].self, timeoutSeconds: 6.0) {
+            return arr
+        }
+        return await decodeRPCResult(method: "workspace.scripts.list", params: Params(projectId: projectId, workdir: workdir), as: WrapperRes.self, timeoutSeconds: 6.0)?.scripts ?? []
+    }
+
+    public func startWorkspaceScript(projectId: String, scriptId: String, command: String? = nil) async -> (ok: Bool, pid: Int, error: String?) {
+        struct Params: Encodable, Sendable { let projectId: String; let scriptId: String; let command: String? }
+        struct Res: Decodable { let ok: Bool?; let pid: Int?; let error: String? }
+        switch await callRPCOutcome(method: "workspace.scripts.start", params: Params(projectId: projectId, scriptId: scriptId, command: command), as: Res.self, timeoutSeconds: 6.0) {
+        case .success(let r):
+            let ok = r.ok ?? true
+            return (ok, r.pid ?? 0, ok ? nil : (r.error ?? "脚本启动失败"))
+        case .rpcError(let err, let r):
+            return (false, r?.pid ?? 0, err)
+        case .disconnected:
+            return (false, 0, "守护进程未连接")
+        }
+    }
+
+    public func stopWorkspaceScript(projectId: String, scriptId: String) async -> Bool {
+        struct Params: Encodable, Sendable { let projectId: String; let scriptId: String }
+        struct Res: Decodable { let ok: Bool?; let stopped: Bool? }
+        switch await callRPCOutcome(method: "workspace.scripts.stop", params: Params(projectId: projectId, scriptId: scriptId), as: Res.self, timeoutSeconds: 6.0) {
+        case .success(let r):
+            return r.ok ?? r.stopped ?? true
+        case .rpcError, .disconnected:
+            return false
+        }
+    }
+
+    public func fetchGitStatus(projectId: String, workdir: String? = nil) async -> GitStatusSummary? {
+        struct Params: Encodable, Sendable { let projectId: String; let workdir: String? }
+        return await decodeRPCResult(method: "git.status", params: Params(projectId: projectId, workdir: workdir), as: GitStatusSummary.self, timeoutSeconds: 8.0)
+    }
+
+    public func checkoutGitBranch(projectId: String, branch: String, create: Bool, workdir: String? = nil) async -> (ok: Bool, branch: String, error: String?) {
+        struct Params: Encodable, Sendable { let projectId: String; let branch: String; let create: Bool; let workdir: String? }
+        struct Res: Decodable { let ok: Bool?; let branch: String?; let error: String? }
+        switch await callRPCOutcome(method: "git.checkout", params: Params(projectId: projectId, branch: branch, create: create, workdir: workdir), as: Res.self, timeoutSeconds: 10.0) {
+        case .success(let r):
+            let ok = r.ok ?? true
+            return (ok, r.branch ?? branch, ok ? nil : (r.error ?? "切换分支失败"))
+        case .rpcError(let err, let r):
+            return (false, r?.branch ?? branch, err)
+        case .disconnected:
+            return (false, branch, "守护进程未连接")
+        }
+    }
+
+    public func commitGitChanges(projectId: String, message: String, push: Bool, workdir: String? = nil) async -> (ok: Bool, output: String, error: String?) {
+        struct Params: Encodable, Sendable { let projectId: String; let message: String; let push: Bool; let workdir: String? }
+        struct Res: Decodable { let ok: Bool?; let output: String?; let error: String? }
+        switch await callRPCOutcome(method: "git.commit", params: Params(projectId: projectId, message: message, push: push, workdir: workdir), as: Res.self, timeoutSeconds: 20.0) {
+        case .success(let r):
+            let ok = r.ok ?? true
+            return (ok, r.output ?? "", ok ? nil : (r.error ?? "提交失败"))
+        case .rpcError(let err, let r):
+            return (false, r?.output ?? "", err)
+        case .disconnected:
+            return (false, "", "守护进程未连接")
+        }
+    }
+
+    public func listPullRequests(projectId: String) async -> [PullRequestSummary] {
+        struct Params: Encodable, Sendable { let projectId: String }
+        struct WrapperRes: Decodable { let pullRequests: [PullRequestSummary]? }
+        guard let raw = try? await callRawRPC(method: "git.pr.list", params: Params(projectId: projectId), timeoutSeconds: 12.0),
+              let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw),
+              env.ok == true,
+              let resVal = env.result,
+              let resData = try? JSONEncoder().encode(resVal) else { return [] }
+        if let arr = try? JSONDecoder().decode([PullRequestSummary].self, from: resData) {
+            return arr
+        }
+        return (try? JSONDecoder().decode(WrapperRes.self, from: resData))?.pullRequests ?? []
+    }
+
+    public func createPullRequest(projectId: String, title: String, body: String, base: String) async -> (ok: Bool, url: String, error: String?) {
+        struct Params: Encodable, Sendable { let projectId: String; let title: String; let body: String; let base: String }
+        struct Res: Decodable { let ok: Bool?; let url: String?; let error: String? }
+        switch await callRPCOutcome(method: "git.pr.create", params: Params(projectId: projectId, title: title, body: body, base: base), as: Res.self, timeoutSeconds: 20.0) {
+        case .success(let r):
+            let ok = r.ok ?? true
+            return (ok, r.url ?? "", ok ? nil : (r.error ?? "创建 PR 失败"))
+        case .rpcError(let err, let r):
+            return (false, r?.url ?? "", err)
+        case .disconnected:
+            return (false, "", "守护进程未连接")
+        }
+    }
+
+    public func listIssues(projectId: String) async -> [IssueSummary] {
+        struct Params: Encodable, Sendable { let projectId: String }
+        struct WrapperRes: Decodable { let issues: [IssueSummary]? }
+        guard let raw = try? await callRawRPC(method: "git.issues.list", params: Params(projectId: projectId), timeoutSeconds: 12.0),
+              let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw),
+              env.ok == true,
+              let resVal = env.result,
+              let resData = try? JSONEncoder().encode(resVal) else { return [] }
+        if let arr = try? JSONDecoder().decode([IssueSummary].self, from: resData) {
+            return arr
+        }
+        return (try? JSONDecoder().decode(WrapperRes.self, from: resData))?.issues ?? []
+    }
+
+    public func mergeSubagentWorktree(subagentSessionId: String) async -> (ok: Bool, summary: String, error: String?) {
+        struct Params: Encodable, Sendable { let sessionId: String; let subagentId: String }
+        struct Res: Decodable { let ok: Bool?; let summary: String?; let output: String?; let error: String? }
+        switch await callRPCOutcome(method: "session.mergeSubagent", params: Params(sessionId: subagentSessionId, subagentId: subagentSessionId), as: Res.self, timeoutSeconds: 15.0) {
+        case .success(let r):
+            let ok = r.ok ?? true
+            return (ok, r.summary ?? r.output ?? "", ok ? nil : (r.error ?? "合并失败"))
+        case .rpcError(let err, let r):
+            return (false, r?.summary ?? r?.output ?? "", err)
+        case .disconnected:
+            return (false, "", "守护进程未连接")
+        }
+    }
+
+    public func compactChatSession(sessionId: String) async -> (savedTokens: Int, summary: String)? {
+        struct Params: Encodable, Sendable { let sessionId: String }
+        struct Res: Decodable { let ok: Bool?; let savedTokens: Int?; let summary: String? }
+        guard let r = await decodeRPCResult(method: "chat.compact", params: Params(sessionId: sessionId), as: Res.self, timeoutSeconds: 25.0) else { return nil }
+        return (r.savedTokens ?? 0, r.summary ?? "")
+    }
+
+    public func generateStudioImage(prompt: String, style: String, ratio: String, providerName: String) async -> (localPath: String, downloadPath: String, providerUsed: String, error: String)? {
+        struct Params: Encodable, Sendable { let prompt: String; let style: String; let ratio: String; let providerName: String }
+        struct Res: Decodable { let ok: Bool?; let localPath: String?; let downloadPath: String?; let providerUsed: String?; let error: String? }
+        switch await callRPCOutcome(method: "studio.generateImage", params: Params(prompt: prompt, style: style, ratio: ratio, providerName: providerName), as: Res.self, timeoutSeconds: 45.0) {
+        case .success(let r):
+            return (r.localPath ?? "", r.downloadPath ?? "", r.providerUsed ?? "", r.error ?? "")
+        case .rpcError(let err, let r):
+            return (r?.localPath ?? "", r?.downloadPath ?? "", r?.providerUsed ?? "", err)
+        case .disconnected:
+            return nil
+        }
+    }
+
+    public func runQuickLLM(task: String, input: String, targetLang: String = "", providerName: String = "", modelName: String = "") async -> (text: String, providerUsed: String, error: String)? {
+        struct Params: Encodable, Sendable { let task: String; let input: String; let targetLang: String; let providerName: String; let modelName: String }
+        struct Res: Decodable { let ok: Bool?; let text: String?; let providerUsed: String?; let error: String? }
+        switch await callRPCOutcome(method: "llm.quick", params: Params(task: task, input: input, targetLang: targetLang, providerName: providerName, modelName: modelName), as: Res.self, timeoutSeconds: 45.0) {
+        case .success(let r):
+            return (r.text ?? "", r.providerUsed ?? "", r.error ?? "")
+        case .rpcError(let err, let r):
+            return (r?.text ?? "", r?.providerUsed ?? "", err)
+        case .disconnected:
+            return nil
+        }
+    }
+
+    public func executeHTTPProxy(method: String, url: String, headers: [String: String], body: String) async -> (status: Int, body: String, elapsedMs: Int64, error: String)? {
+        struct Params: Encodable, Sendable { let method: String; let url: String; let headers: [String: String]; let body: String }
+        enum FlexibleStatus: Decodable {
+            case int(Int)
+            case string(String)
+            init(from decoder: Decoder) throws {
+                let c = try decoder.singleValueContainer()
+                if let i = try? c.decode(Int.self) { self = .int(i); return }
+                if let s = try? c.decode(String.self) { self = .string(s); return }
+                self = .int(0)
+            }
+            var code: Int? {
+                switch self {
+                case .int(let i): return i
+                case .string(let s): return Int(s.split(separator: " ").first ?? "")
+                }
+            }
+        }
+        struct Res: Decodable { let ok: Bool?; let statusCode: Int?; let status: FlexibleStatus?; let body: String?; let elapsedMs: Int64?; let error: String? }
+        switch await callRPCOutcome(method: "http.proxy", params: Params(method: method, url: url, headers: headers, body: body), as: Res.self, timeoutSeconds: 20.0) {
+        case .success(let r):
+            let code = r.statusCode ?? r.status?.code ?? 0
+            return (code, r.body ?? "", r.elapsedMs ?? 0, r.error ?? "")
+        case .rpcError(let err, let r):
+            let code = r?.statusCode ?? r?.status?.code ?? 0
+            return (code, r?.body ?? "", r?.elapsedMs ?? 0, err)
+        case .disconnected:
+            return nil
+        }
+    }
+
+    public func evalSandbox(language: String, code: String) async -> (output: String, elapsedMs: Int64, error: String)? {
+        struct SandboxParams: Encodable { let language: String; let code: String }
+        struct SandboxRes: Decodable { let output: String?; let elapsedMs: Int64?; let error: String? }
+        switch await callRPCOutcome(method: "sandbox.eval", params: SandboxParams(language: language, code: code), as: SandboxRes.self, timeoutSeconds: 15.0) {
+        case .success(let r):
+            return (r.output ?? "", r.elapsedMs ?? 0, r.error ?? "")
+        case .rpcError(let err, let r):
+            return (r?.output ?? "", r?.elapsedMs ?? 0, err)
+        case .disconnected:
+            return nil
+        }
+    }
+}
+
+private final class MiloAttachmentUploadDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct Entry {
+        let totalBytes: Int64
+        let onProgress: @Sendable (Int64, Int64) -> Void
+        let onComplete: (Data, URLResponse?, Error?) -> Void
+        var buffer: Data = Data()
+    }
+
+    private let lock = NSLock()
+    private var entries: [Int: Entry] = [:]
+
+    func register(
+        taskID: Int,
+        totalBytes: Int64,
+        onProgress: @escaping @Sendable (Int64, Int64) -> Void,
+        onComplete: @escaping (Data, URLResponse?, Error?) -> Void
+    ) {
+        lock.withLock {
+            entries[taskID] = Entry(totalBytes: totalBytes, onProgress: onProgress, onComplete: onComplete)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didSendBodyData bytesSent: Int64,
+        totalBytesSent: Int64,
+        totalBytesExpectedToSend: Int64
+    ) {
+        let cb: (@Sendable (Int64, Int64) -> Void, Int64)? = lock.withLock {
+            guard let entry = entries[task.taskIdentifier] else { return nil }
+            let expected = totalBytesExpectedToSend > 0 ? totalBytesExpectedToSend : entry.totalBytes
+            return (entry.onProgress, expected)
+        }
+        if let (onProgress, expected) = cb {
+            onProgress(totalBytesSent, expected)
+        }
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.withLock {
+            entries[dataTask.taskIdentifier]?.buffer.append(data)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let entry: Entry? = lock.withLock {
+            entries.removeValue(forKey: task.taskIdentifier)
+        }
+        entry?.onComplete(entry?.buffer ?? Data(), task.response, error)
+    }
+}

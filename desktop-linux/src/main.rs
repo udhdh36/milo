@@ -1,0 +1,173 @@
+mod avatars;
+mod crypto;
+mod daemon;
+mod icons;
+mod markdown;
+mod models;
+mod state;
+mod theme;
+mod ui;
+
+use gtk4::gio::ApplicationFlags;
+use gtk4::prelude::*;
+use gtk4::Application;
+use std::path::PathBuf;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Headless icon exporter mode: `milo-desktop --export-icons <dir>`
+    if args.len() >= 3 && args[1] == "--export-icons" {
+        let dir = PathBuf::from(&args[2]);
+        for sz in [64, 128, 256, 512] {
+            let p = dir.join(format!("milo-{sz}.png"));
+            if let Err(e) = icons::export_app_icon_png(&p, sz) {
+                eprintln!("Failed to export {}: {e}", p.display());
+                std::process::exit(1);
+            }
+        }
+        println!("Exported Milo PNG icons to {}", dir.display());
+        return;
+    }
+
+    // Headless live E2EE integration verifier: `milo-desktop --verify-e2ee`
+    if args.len() >= 2 && args[1] == "--verify-e2ee" {
+        if let Err(e) = run_live_e2ee_verification() {
+            eprintln!("E2EE verification FAILED: {e}");
+            std::process::exit(1);
+        }
+        println!("ALL LIVE E2EE VERIFICATIONS PASSED");
+        return;
+    }
+
+    let mut cli_daemon_url: Option<String> = None;
+    let mut cli_pair_uri: Option<String> = None;
+    let mut i = 1;
+    while i < args.len() {
+        if args[i] == "--daemon" && i + 1 < args.len() {
+            cli_daemon_url = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        if args[i].starts_with("milo://") {
+            cli_pair_uri = Some(args[i].clone());
+        }
+        i += 1;
+    }
+
+    let app = Application::builder()
+        .application_id("com.nexusai.milo.desktop")
+        .flags(ApplicationFlags::HANDLES_OPEN | ApplicationFlags::NON_UNIQUE)
+        .build();
+
+    let daemon_opt = cli_daemon_url.clone();
+    let pair_opt = cli_pair_uri.clone();
+    app.connect_activate(move |app| {
+        let ctrl = ui::AppController::build(app, daemon_opt.clone(), pair_opt.clone());
+        ctrl.window.present();
+        // Keep Rc<AppController> alive for the lifetime of the window
+        let holder = ctrl.clone();
+        ctrl.window.connect_destroy(move |_| {
+            let _ = &holder;
+        });
+    });
+
+    app.connect_open(move |app, files, _| {
+        let uri = files.first().map(|f| f.uri().to_string());
+        let ctrl = ui::AppController::build(app, cli_daemon_url.clone(), uri);
+        ctrl.window.present();
+        let holder = ctrl.clone();
+        ctrl.window.connect_destroy(move |_| {
+            let _ = &holder;
+        });
+    });
+
+    // Pass only argv[0] so GTK doesn't reject our custom flags
+    let gtk_args = vec![args[0].clone()];
+    app.run_with_args(&gtk_args);
+}
+
+fn run_live_e2ee_verification() -> Result<(), String> {
+    use daemon::{ConnectionConfig, DaemonClient, DaemonEvent};
+    use serde_json::json;
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+
+    let (tx, rx) = mpsc::channel::<DaemonEvent>();
+    let client = DaemonClient::start(ConnectionConfig::default(), tx, Arc::new(|| {}));
+
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut got_snapshot = false;
+    let mut safety_code = String::new();
+    while Instant::now() < deadline {
+        match rx.recv_timeout(Duration::from_millis(200)) {
+            Ok(DaemonEvent::ConnectionChanged {
+                connected: true,
+                safety_code: sc,
+                ..
+            }) => {
+                if let Some(s) = sc {
+                    safety_code = s;
+                }
+                if got_snapshot {
+                    break;
+                }
+            }
+            Ok(DaemonEvent::Snapshot(snap)) => {
+                println!(
+                    "[OK] Noise_NK-v2 E2EE Snapshot: host={} os={} rev={} bots={} sessions={} subs={}",
+                    snap.host_info.name,
+                    snap.host_info.os_kind,
+                    snap.rev,
+                    snap.bots.len(),
+                    snap.sessions.len(),
+                    snap.provider_subscriptions.len()
+                );
+                got_snapshot = true;
+                if !safety_code.is_empty() {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !got_snapshot {
+        return Err("timeout waiting for E2EE sync.snapshot".into());
+    }
+    println!("[OK] E2EE Safety Code: {safety_code}");
+
+    // Test encrypted sandbox.eval
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| e.to_string())?;
+    let sb = rt
+        .block_on(client.call_rpc_future(
+            "sandbox.eval",
+            json!({ "language": "python", "code": "print(6 * 7)" }),
+            10,
+        ))
+        .map_err(|_| "sandbox channel closed".to_string())??;
+    let out = sb.get("output").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if out != "42" {
+        return Err(format!("unexpected sandbox.eval output: {out:?}"));
+    }
+    println!("[OK] Encrypted RPC sandbox.eval -> {out}");
+
+    // Test encrypted terminal.exec
+    let tm = rt
+        .block_on(client.call_rpc_future(
+            "terminal.exec",
+            json!({ "command": "uname -s -m" }),
+            10,
+        ))
+        .map_err(|_| "terminal channel closed".to_string())??;
+    let t_out = tm.get("output").and_then(|v| v.as_str()).unwrap_or("").trim();
+    if !t_out.contains("Linux") {
+        return Err(format!("unexpected terminal.exec output: {t_out:?}"));
+    }
+    println!("[OK] Encrypted RPC terminal.exec -> {t_out}");
+
+    client.shutdown();
+    Ok(())
+}

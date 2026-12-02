@@ -1,0 +1,56 @@
+# IDE & OS
+.DS_Store
+*.iml
+/.idea/
+.vscode/
+*.swp
+*.swo
+
+# Local config & secrets
+/local.properties
+.env
+.env.*
+/.milo/
+/app/keystore/
+*.p12
+*.jks
+*.keystore
+*.pem
+*.key
+
+# Android / Gradle / C++
+.gradle
+.kotlin/
+/build
+/app/build
+/captures
+.cxx
+.externalNativeBuild
+*.apk
+*.aab
+
+# macOS / Swift / Release bundles
+/desktop/.build/
+/desktop/build/
+/desktop/.swiftpm/
+*.xcuserdata
+DerivedData/
+*.app/
+*.dmg
+*.zip
+
+# Linux / Rust
+/desktop-linux/target/
+
+# Go Daemon binaries
+/daemon/bin/
+/daemon/bin-linux-amd64/
+/daemon/milod
+/daemon/milo
+
+# Python & QA local artifacts
+__pycache__/
+*.pyc
+/references/
+/qa/runtime/
+/qa/screenshots/

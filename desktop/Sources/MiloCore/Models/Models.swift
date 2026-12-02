@@ -1,0 +1,2667 @@
+import Foundation
+
+public enum DockItemKind: String, Codable, Sendable, CaseIterable {
+    case CORE_CHAT
+    case CORE_BOT
+    case CORE_PANEL
+    case PINNED_FEATURE
+    case PINNED_PROJECT
+    case PINNED_PANEL_SECTION
+}
+
+public enum AppIconName: String, Codable, Sendable, CaseIterable {
+    case CHAT, BOT, PANEL, DRAWING, FOLDER, VOICE, CODE, GLOBE
+    case SPARKLE, ZAP, EDIT, SEARCH, PLUGIN, CHECK, PLAN, USERS
+    case NEW_CHAT, SETTINGS, CLOCK, FORK, TRASH, USAGE, MINI_PROGRAM
+}
+
+public struct DockBarItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var icon: AppIconName
+    public var kind: DockItemKind
+    public var accentColor: String
+    public var targetId: String
+    public var badgeCount: Int?
+
+    public init(
+        id: String,
+        title: String,
+        icon: AppIconName,
+        kind: DockItemKind,
+        accentColor: String,
+        targetId: String,
+        badgeCount: Int? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.icon = icon
+        self.kind = kind
+        self.accentColor = accentColor
+        self.targetId = targetId
+        self.badgeCount = badgeCount
+    }
+}
+
+public enum BotSubTab: String, Codable, Sendable, CaseIterable {
+    case MESSAGES, CONTACTS
+}
+
+public enum BotRoleKind: String, Codable, Sendable, CaseIterable {
+    case SPECIALIST, DISPATCHER
+}
+
+public enum BotRunState: String, Codable, Sendable, CaseIterable {
+    case IDLE
+    case SCHEDULED_WATCH
+    case RUNNING
+    case QUESTION_PENDING
+    case APPROVAL_PAUSED
+    case TAKEOVER_REQUIRED
+}
+
+public enum BotListFilter: String, Codable, Sendable, CaseIterable {
+    case ALL, BY_HOST, ACTION_NEEDED, GROUPS
+}
+
+public enum BotConvKind: String, Codable, Sendable, CaseIterable {
+    case DIRECT, DISPATCHER, GROUP
+}
+
+public enum GroupDiscussionMode: String, Codable, Sendable, CaseIterable {
+    case MENTION_ONLY, PARALLEL, ROUNDTABLE, BLIND_REVIEW
+}
+
+public enum BotDeliveryStatus: String, Codable, Sendable, CaseIterable {
+    case SENDING, SENT, READ, QUEUED, REPLYING, REPLIED, INTERRUPTED, FAILED
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        self = BotDeliveryStatus(rawValue: raw) ?? .REPLIED
+    }
+}
+
+public enum BotReplyRhythm: String, Codable, Sendable, CaseIterable {
+    case EFFICIENT, NATURAL
+
+    public var label: String {
+        switch self {
+        case .EFFICIENT: return L("高效直出", "Efficient")
+        case .NATURAL: return L("自然队友", "Natural Teammate")
+        }
+    }
+
+    public var hint: String {
+        switch self {
+        case .EFFICIENT: return L("依赖实时在场状态与轻量表情反馈，正文直截了当给出结果", "Rely on live presence & light reactions, keeping replies direct and concise")
+        case .NATURAL: return L("复杂任务先给一句自然短承接，段落更轻盈，贴近真人队友沟通节奏", "Start complex tasks with a brief acknowledgment and write in lighter, conversational paragraphs")
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        self = BotReplyRhythm(rawValue: raw) ?? .EFFICIENT
+    }
+}
+
+public struct BotBubbleReaction: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { "\(actorId)_\(emoji)" }
+    public var emoji: String
+    public var actorId: String
+    public var isFromUser: Bool
+    public var createdAtMs: Int64
+
+    public init(emoji: String, actorId: String, isFromUser: Bool, createdAtMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) {
+        self.emoji = emoji
+        self.actorId = actorId
+        self.isFromUser = isFromUser
+        self.createdAtMs = createdAtMs
+    }
+
+    enum CodingKeys: String, CodingKey { case emoji, actorId, isFromUser, createdAtMs }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        emoji = try c.decodeIfPresent(String.self, forKey: .emoji) ?? ""
+        actorId = try c.decodeIfPresent(String.self, forKey: .actorId) ?? ""
+        isFromUser = try c.decodeIfPresent(Bool.self, forKey: .isFromUser) ?? false
+        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+    }
+}
+
+public enum ApprovalDecision: String, Codable, Sendable, CaseIterable {
+    case PENDING, APPROVED, REJECTED
+}
+
+public enum BotTicketStatus: String, Codable, Sendable, CaseIterable {
+    case QUEUED, RUNNING, WAITING_ACCEPTANCE, DONE, FAILED
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self))?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() ?? ""
+        self = BotTicketStatus(rawValue: raw) ?? .QUEUED
+    }
+}
+
+public struct BotProcessStep: Identifiable, Codable, Equatable, Sendable {
+    public var uid: String?
+    public var id: String { uid ?? "\(title)_\(command)_\(durationLabel)" }
+    public var title: String
+    public var command: String
+    public var durationLabel: String
+    public var outputLog: String
+    public var isWarning: Bool
+
+    public init(
+        title: String,
+        command: String,
+        durationLabel: String,
+        outputLog: String,
+        isWarning: Bool = false,
+        uid: String? = UUID().uuidString
+    ) {
+        self.uid = uid
+        self.title = title
+        self.command = command
+        self.durationLabel = durationLabel
+        self.outputLog = outputLog
+        self.isWarning = isWarning
+    }
+
+    public static func == (lhs: BotProcessStep, rhs: BotProcessStep) -> Bool {
+        lhs.title == rhs.title &&
+        lhs.command == rhs.command &&
+        lhs.durationLabel == rhs.durationLabel &&
+        lhs.outputLog == rhs.outputLog &&
+        lhs.isWarning == rhs.isWarning
+    }
+}
+
+public struct BotApprovalCard: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var hostName: String
+    public var commandPreview: String
+    public var riskLabel: String
+    public var decision: ApprovalDecision
+
+    public init(
+        id: String,
+        title: String,
+        hostName: String,
+        commandPreview: String,
+        riskLabel: String,
+        decision: ApprovalDecision
+    ) {
+        self.id = id
+        self.title = title
+        self.hostName = hostName
+        self.commandPreview = commandPreview
+        self.riskLabel = riskLabel
+        self.decision = decision
+    }
+}
+
+public struct BotQuestionCard: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var question: String
+    public var options: [String]
+    public var selectedOption: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, question, options, selectedOption
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        question = try c.decodeIfPresent(String.self, forKey: .question) ?? ""
+        options = try c.decodeIfPresent([String].self, forKey: .options) ?? []
+        selectedOption = try c.decodeIfPresent(String.self, forKey: .selectedOption)
+    }
+
+    public init(
+        id: String,
+        question: String,
+        options: [String],
+        selectedOption: String? = nil
+    ) {
+        self.id = id
+        self.question = question
+        self.options = options
+        self.selectedOption = selectedOption
+    }
+}
+
+public struct BotDiffFile: Identifiable, Codable, Equatable, Sendable {
+    public var uid: String?
+    public var id: String { uid ?? path }
+    public var path: String
+    public var additions: Int
+    public var deletions: Int
+    public var diffSnippet: String
+
+    public init(path: String, additions: Int, deletions: Int, diffSnippet: String, uid: String? = UUID().uuidString) {
+        self.uid = uid
+        self.path = path
+        self.additions = additions
+        self.deletions = deletions
+        self.diffSnippet = diffSnippet
+    }
+
+    public static func == (lhs: BotDiffFile, rhs: BotDiffFile) -> Bool {
+        lhs.path == rhs.path &&
+        lhs.additions == rhs.additions &&
+        lhs.deletions == rhs.deletions &&
+        lhs.diffSnippet == rhs.diffSnippet
+    }
+}
+
+public struct BotRunDiffCard: Codable, Equatable, Sendable {
+    public var summary: String
+    public var files: [BotDiffFile]
+
+    enum CodingKeys: String, CodingKey {
+        case summary, files
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+        files = try c.decodeIfPresent([BotDiffFile].self, forKey: .files) ?? []
+    }
+
+    public init(summary: String, files: [BotDiffFile]) {
+        self.summary = summary
+        self.files = files
+    }
+}
+
+public struct BotTakeoverCard: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var hostName: String
+    public var detail: String
+    public var isResolved: Bool
+    public var kind: String?
+    public var sessionId: String?
+    public var pageUrl: String?
+    public var pageTitle: String?
+    public var viewportMode: String?
+    public var viewportWidth: Int?
+    public var viewportHeight: Int?
+    public var previewBase64: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, hostName, detail, isResolved
+        case kind, sessionId, pageUrl, pageTitle, viewportMode, viewportWidth, viewportHeight, previewBase64
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        hostName = try c.decodeIfPresent(String.self, forKey: .hostName) ?? ""
+        detail = try c.decodeIfPresent(String.self, forKey: .detail) ?? ""
+        isResolved = try c.decodeIfPresent(Bool.self, forKey: .isResolved) ?? false
+        kind = try c.decodeIfPresent(String.self, forKey: .kind)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId)
+        pageUrl = try c.decodeIfPresent(String.self, forKey: .pageUrl)
+        pageTitle = try c.decodeIfPresent(String.self, forKey: .pageTitle)
+        viewportMode = try c.decodeIfPresent(String.self, forKey: .viewportMode)
+        viewportWidth = try c.decodeIfPresent(Int.self, forKey: .viewportWidth)
+        viewportHeight = try c.decodeIfPresent(Int.self, forKey: .viewportHeight)
+        previewBase64 = try c.decodeIfPresent(String.self, forKey: .previewBase64)
+    }
+
+    public init(
+        id: String,
+        title: String,
+        hostName: String,
+        detail: String,
+        isResolved: Bool,
+        kind: String? = nil,
+        sessionId: String? = nil,
+        pageUrl: String? = nil,
+        pageTitle: String? = nil,
+        viewportMode: String? = nil,
+        viewportWidth: Int? = nil,
+        viewportHeight: Int? = nil,
+        previewBase64: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.hostName = hostName
+        self.detail = detail
+        self.isResolved = isResolved
+        self.kind = kind
+        self.sessionId = sessionId
+        self.pageUrl = pageUrl
+        self.pageTitle = pageTitle
+        self.viewportMode = viewportMode
+        self.viewportWidth = viewportWidth
+        self.viewportHeight = viewportHeight
+        self.previewBase64 = previewBase64
+    }
+}
+
+public struct BotReplyQuote: Codable, Equatable, Sendable {
+    public var bubbleId: String
+    public var senderName: String
+    public var excerpt: String
+
+    public init(bubbleId: String, senderName: String, excerpt: String) {
+        self.bubbleId = bubbleId
+        self.senderName = senderName
+        self.excerpt = excerpt
+    }
+}
+
+public struct BotForwardRecord: Codable, Equatable, Sendable {
+    public var title: String
+    public var lines: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case title, lines
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        lines = try c.decodeIfPresent([String].self, forKey: .lines) ?? []
+    }
+
+    public init(title: String, lines: [String]) {
+        self.title = title
+        self.lines = lines
+    }
+}
+
+public enum AttachmentKind: String, Codable, Sendable, CaseIterable {
+    case IMAGE, FILE, VIDEO, CAMERA_PHOTO
+
+    public var localizedLabel: String {
+        switch self {
+        case .IMAGE: return L("图片", "Image")
+        case .FILE: return L("文件", "File")
+        case .VIDEO: return L("视频", "Video")
+        case .CAMERA_PHOTO: return L("拍照", "Photo")
+        }
+    }
+}
+
+public enum AttachmentUploadStatus: String, Codable, Sendable, Equatable {
+    case idle
+    case preparing
+    case uploading
+    case uploaded
+    case failed
+}
+
+public struct ComposerAttachment: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var kind: AttachmentKind
+    public var name: String
+    public var uriString: String?
+    public var remotePath: String?
+    public var mimeType: String?
+    public var sizeBytes: Int64?
+
+    // Local-only runtime upload progress state (excluded from wire CodingKeys so JSON stays 100% compatible).
+    public var uploadStatus: AttachmentUploadStatus = .idle
+    public var uploadProgress: Double = 0
+    public var uploadedBytes: Int64 = 0
+    public var uploadError: String? = nil
+    public var uploadId: String? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, name, uriString, remotePath, mimeType, sizeBytes
+    }
+
+    public init(
+        id: String,
+        kind: AttachmentKind,
+        name: String,
+        uriString: String? = nil,
+        remotePath: String? = nil,
+        mimeType: String? = nil,
+        sizeBytes: Int64? = nil,
+        uploadStatus: AttachmentUploadStatus = .idle,
+        uploadProgress: Double = 0,
+        uploadedBytes: Int64 = 0,
+        uploadError: String? = nil,
+        uploadId: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.name = name
+        self.uriString = uriString
+        self.remotePath = remotePath
+        self.mimeType = mimeType
+        self.sizeBytes = sizeBytes
+        self.uploadStatus = uploadStatus
+        self.uploadProgress = uploadProgress
+        self.uploadedBytes = uploadedBytes
+        self.uploadError = uploadError
+        self.uploadId = uploadId
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.kind = try c.decode(AttachmentKind.self, forKey: .kind)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.uriString = try c.decodeIfPresent(String.self, forKey: .uriString)
+        self.remotePath = try c.decodeIfPresent(String.self, forKey: .remotePath)
+        self.mimeType = try c.decodeIfPresent(String.self, forKey: .mimeType)
+        self.sizeBytes = try c.decodeIfPresent(Int64.self, forKey: .sizeBytes)
+        let hasRemote = (self.remotePath?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+        self.uploadStatus = hasRemote ? .uploaded : .idle
+        self.uploadProgress = hasRemote ? 1.0 : 0.0
+        self.uploadedBytes = hasRemote ? (self.sizeBytes ?? 0) : 0
+        self.uploadError = nil
+        self.uploadId = nil
+    }
+
+    public var formattedSizeLabel: String? {
+        guard let sizeBytes, sizeBytes > 0 else { return nil }
+        return ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
+    }
+
+    public var formattedUploadProgressLabel: String? {
+        switch uploadStatus {
+        case .preparing:
+            return L("准备中…", "Preparing…")
+        case .uploading:
+            let pct = Int((min(max(uploadProgress, 0), 1) * 100).rounded())
+            if let total = sizeBytes, total > 0, uploadedBytes > 0 {
+                let sentStr = ByteCountFormatter.string(fromByteCount: min(uploadedBytes, total), countStyle: .file)
+                let totStr = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
+                return "\(pct)% · \(sentStr)/\(totStr)"
+            }
+            return L("上传中 \(pct)%", "Uploading \(pct)%")
+        case .uploaded:
+            return L("已上传", "Uploaded")
+        case .failed:
+            return uploadError.map(MiloL10n.localize) ?? L("上传失败", "Upload failed")
+        case .idle:
+            return nil
+        }
+    }
+
+    public var inferredFileExtension: String {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = (trimmedName as NSString).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !ext.isEmpty && ext.count <= 8 && ext.allSatisfy({ $0.isLetter || $0.isNumber }) {
+            return ext.uppercased()
+        }
+        for candidate in [remotePath, uriString].compactMap({ $0 }) {
+            let clean = candidate.split(separator: "?").first.map(String.init) ?? candidate
+            let uExt = (clean as NSString).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !uExt.isEmpty && uExt.count <= 8 && uExt.allSatisfy({ $0.isLetter || $0.isNumber }) {
+                return uExt.uppercased()
+            }
+        }
+        if let mime = mimeType?.lowercased() {
+            if mime.contains("pdf") { return "PDF" }
+            if mime.contains("png") { return "PNG" }
+            if mime.contains("jpeg") || mime.contains("jpg") { return "JPG" }
+            if mime.contains("mp4") { return "MP4" }
+            if mime.contains("quicktime") { return "MOV" }
+            if mime.contains("zip") { return "ZIP" }
+        }
+        return kind == .VIDEO ? "VIDEO" : (kind == .IMAGE || kind == .CAMERA_PHOTO ? "IMG" : "FILE")
+    }
+}
+
+public struct BotQueuedPrompt: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var text: String
+    public var createdAt: String
+    public var isLockedDispatched: Bool
+    public var bubbleId: String?
+    public var topicId: String?
+    public var sideChatId: String?
+    public var attachments: [ComposerAttachment]
+    public var replyQuote: BotReplyQuote?
+
+    enum CodingKeys: String, CodingKey {
+        case id, text, createdAt, isLockedDispatched, bubbleId, topicId, sideChatId, attachments, replyQuote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        createdAt = try c.decodeIfPresent(String.self, forKey: .createdAt) ?? "刚刚"
+        isLockedDispatched = try c.decodeIfPresent(Bool.self, forKey: .isLockedDispatched) ?? false
+        bubbleId = try c.decodeIfPresent(String.self, forKey: .bubbleId)
+        topicId = try c.decodeIfPresent(String.self, forKey: .topicId)
+        sideChatId = try c.decodeIfPresent(String.self, forKey: .sideChatId)
+        attachments = try c.decodeIfPresent([ComposerAttachment].self, forKey: .attachments) ?? []
+        replyQuote = try c.decodeIfPresent(BotReplyQuote.self, forKey: .replyQuote)
+    }
+
+    public init(
+        id: String,
+        text: String,
+        createdAt: String,
+        isLockedDispatched: Bool = false,
+        bubbleId: String? = nil,
+        topicId: String? = nil,
+        sideChatId: String? = nil,
+        attachments: [ComposerAttachment] = [],
+        replyQuote: BotReplyQuote? = nil
+    ) {
+        self.id = id
+        self.text = text
+        self.createdAt = createdAt
+        self.isLockedDispatched = isLockedDispatched
+        self.bubbleId = bubbleId
+        self.topicId = topicId
+        self.sideChatId = sideChatId
+        self.attachments = attachments
+        self.replyQuote = replyQuote
+    }
+}
+
+public struct BotTicketItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var engineName: String
+    public var status: BotTicketStatus
+    public var summary: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, engineName, status, summary
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        engineName = try c.decodeIfPresent(String.self, forKey: .engineName) ?? ""
+        status = try c.decodeIfPresent(BotTicketStatus.self, forKey: .status) ?? .QUEUED
+        summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
+    }
+
+    public init(id: String, title: String, engineName: String, status: BotTicketStatus, summary: String) {
+        self.id = id
+        self.title = title
+        self.engineName = engineName
+        self.status = status
+        self.summary = summary
+    }
+}
+
+public enum BotTimeFormat {
+    private static let weekdayMap: [String: Int] = [
+        "周日": 1, "星期日": 1,
+        "周一": 2, "星期一": 2,
+        "周二": 3, "星期二": 3,
+        "周三": 4, "星期三": 4,
+        "周四": 5, "星期四": 5,
+        "周五": 6, "星期五": 6,
+        "周六": 7, "星期六": 7
+    ]
+
+    private static let weekdayNamesZh = ["", "周日", "周一", "周二", "周三", "周四", "周五", "周六"]
+    private static let weekdayNamesEn = ["", "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+    private static let monthNamesEn = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+    public static func parseLabelToMillis(_ label: String, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Int64 {
+        let trimmed = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "刚刚" || trimmed == "进行中" {
+            return nowMs
+        }
+        let cal = Calendar.current
+        let nowDate = Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000.0)
+
+        func parseTimePart(_ s: String) -> (Int, Int)? {
+            let parts = s.split(separator: ":")
+            guard parts.count == 2, let h = Int(parts[0]), let m = Int(parts[1]),
+                  (0...23).contains(h), (0...59).contains(m) else { return nil }
+            return (h, m)
+        }
+
+        if let (h, m) = parseTimePart(trimmed) {
+            var comps = cal.dateComponents([.year, .month, .day], from: nowDate)
+            comps.hour = h
+            comps.minute = m
+            comps.second = 0
+            if let dt = cal.date(from: comps) {
+                return Int64(dt.timeIntervalSince1970 * 1000)
+            }
+        }
+
+        if trimmed.hasPrefix("昨天") {
+            let rest = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            let (h, m) = parseTimePart(rest) ?? (15, 0)
+            if let yesterday = cal.date(byAdding: .day, value: -1, to: nowDate) {
+                var comps = cal.dateComponents([.year, .month, .day], from: yesterday)
+                comps.hour = h
+                comps.minute = m
+                comps.second = 0
+                if let dt = cal.date(from: comps) {
+                    return Int64(dt.timeIntervalSince1970 * 1000)
+                }
+            }
+        }
+
+        if trimmed.hasPrefix("前天") {
+            let rest = trimmed.dropFirst(2).trimmingCharacters(in: .whitespaces)
+            let (h, m) = parseTimePart(rest) ?? (15, 0)
+            if let dayBefore = cal.date(byAdding: .day, value: -2, to: nowDate) {
+                var comps = cal.dateComponents([.year, .month, .day], from: dayBefore)
+                comps.hour = h
+                comps.minute = m
+                comps.second = 0
+                if let dt = cal.date(from: comps) {
+                    return Int64(dt.timeIntervalSince1970 * 1000)
+                }
+            }
+        }
+
+        if trimmed.hasSuffix("天前"),
+           let days = Int(trimmed.dropLast(2).trimmingCharacters(in: .whitespaces)),
+           days >= 0, days <= 365_000 {
+            if let target = cal.date(byAdding: .day, value: -days, to: nowDate) {
+                return Int64(target.timeIntervalSince1970 * 1000)
+            }
+        }
+
+        for (prefix, targetWd) in weekdayMap where trimmed.hasPrefix(prefix) {
+            let rest = trimmed.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            let (h, m) = parseTimePart(rest) ?? (14, 0)
+            let curWd = cal.component(.weekday, from: nowDate)
+            var diff = curWd - targetWd
+            if diff <= 0 { diff += 7 }
+            if let target = cal.date(byAdding: .day, value: -diff, to: nowDate) {
+                var comps = cal.dateComponents([.year, .month, .day], from: target)
+                comps.hour = h
+                comps.minute = m
+                comps.second = 0
+                if let dt = cal.date(from: comps) {
+                    return Int64(dt.timeIntervalSince1970 * 1000)
+                }
+            }
+        }
+
+        return nowMs
+    }
+
+    public static func needsSeparator(prevMs: Int64, currMs: Int64) -> Bool {
+        if prevMs <= 0 || currMs <= 0 { return true }
+        if currMs - prevMs >= 300_000 { return true }
+        let cal = Calendar.current
+        let d1 = Date(timeIntervalSince1970: TimeInterval(prevMs) / 1000.0)
+        let d2 = Date(timeIntervalSince1970: TimeInterval(currMs) / 1000.0)
+        return !cal.isDate(d1, inSameDayAs: d2)
+    }
+
+    public static func separatorLabel(timestampMs: Int64, fallback: String, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> String {
+        guard timestampMs > 0 else { return MiloL10n.localize(fallback) }
+        let cal = Calendar.current
+        let date = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
+        let now = Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000.0)
+
+        let h = cal.component(.hour, from: date)
+        let m = cal.component(.minute, from: date)
+        let hm = String(format: "%02d:%02d", h, m)
+
+        if cal.isDate(date, inSameDayAs: now) {
+            return hm
+        }
+        if let yesterday = cal.date(byAdding: .day, value: -1, to: now),
+           cal.isDate(date, inSameDayAs: yesterday) {
+            return L("昨天 \(hm)", "Yesterday \(hm)")
+        }
+        let startOfDate = cal.startOfDay(for: date)
+        let startOfNow = cal.startOfDay(for: now)
+        let dayDiff = cal.dateComponents([.day], from: startOfDate, to: startOfNow).day ?? 999
+        if dayDiff > 1 && dayDiff < 7 {
+            let wd = cal.component(.weekday, from: date)
+            let names = MiloL10n.isEnglish ? weekdayNamesEn : weekdayNamesZh
+            let name = (1...7).contains(wd) ? names[wd] : ""
+            if !name.isEmpty { return "\(name) \(hm)" }
+        }
+        let yDate = cal.component(.year, from: date)
+        let yNow = cal.component(.year, from: now)
+        let mo = cal.component(.month, from: date)
+        let d = cal.component(.day, from: date)
+        if MiloL10n.isEnglish {
+            let moName = (1...12).contains(mo) ? monthNamesEn[mo] : "\(mo)"
+            if yDate == yNow {
+                return "\(moName) \(d), \(hm)"
+            }
+            return "\(moName) \(d), \(yDate) \(hm)"
+        }
+        if yDate == yNow {
+            return "\(mo)月\(d)日 \(hm)"
+        }
+        return "\(yDate)年\(mo)月\(d)日 \(hm)"
+    }
+}
+
+public struct BotChatBubble: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var isFromUser: Bool
+    public var text: String
+    public var timestamp: String
+    public var miniProgramTag: String?
+    public var speakerBotId: String?
+    public var engineBadge: String?
+    public var deliveryStatus: BotDeliveryStatus
+    public var thinkingText: String?
+    public var activityLabel: String?
+    public var reactions: [BotBubbleReaction]
+    public var processSteps: [BotProcessStep]
+    public var isProcessExpanded: Bool
+    public var approvalCard: BotApprovalCard?
+    public var questionCard: BotQuestionCard?
+    public var runDiffCard: BotRunDiffCard?
+    public var takeoverCard: BotTakeoverCard?
+    public var isContextResetMarker: Bool
+    public var attachments: [ComposerAttachment]
+    public var replyQuote: BotReplyQuote?
+    public var forwardRecord: BotForwardRecord?
+    public var createdAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, isFromUser, text, timestamp, miniProgramTag, speakerBotId, engineBadge, deliveryStatus
+        case thinkingText, activityLabel, reactions, processSteps, isProcessExpanded
+        case approvalCard, questionCard, runDiffCard, takeoverCard
+        case isContextResetMarker, attachments, replyQuote, forwardRecord, createdAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        isFromUser = try c.decodeIfPresent(Bool.self, forKey: .isFromUser) ?? false
+        text = try c.decodeIfPresent(String.self, forKey: .text) ?? ""
+        timestamp = try c.decodeIfPresent(String.self, forKey: .timestamp) ?? "刚刚"
+        miniProgramTag = try c.decodeIfPresent(String.self, forKey: .miniProgramTag)
+        speakerBotId = try c.decodeIfPresent(String.self, forKey: .speakerBotId)
+        engineBadge = try c.decodeIfPresent(String.self, forKey: .engineBadge)
+        deliveryStatus = try c.decodeIfPresent(BotDeliveryStatus.self, forKey: .deliveryStatus) ?? .REPLIED
+        thinkingText = try c.decodeIfPresent(String.self, forKey: .thinkingText)
+        activityLabel = try c.decodeIfPresent(String.self, forKey: .activityLabel)
+        reactions = try c.decodeIfPresent([BotBubbleReaction].self, forKey: .reactions) ?? []
+        processSteps = try c.decodeIfPresent([BotProcessStep].self, forKey: .processSteps) ?? []
+        isProcessExpanded = try c.decodeIfPresent(Bool.self, forKey: .isProcessExpanded) ?? false
+        approvalCard = try c.decodeIfPresent(BotApprovalCard.self, forKey: .approvalCard)
+        questionCard = try c.decodeIfPresent(BotQuestionCard.self, forKey: .questionCard)
+        runDiffCard = try c.decodeIfPresent(BotRunDiffCard.self, forKey: .runDiffCard)
+        takeoverCard = try c.decodeIfPresent(BotTakeoverCard.self, forKey: .takeoverCard)
+        isContextResetMarker = try c.decodeIfPresent(Bool.self, forKey: .isContextResetMarker) ?? false
+        attachments = try c.decodeIfPresent([ComposerAttachment].self, forKey: .attachments) ?? []
+        replyQuote = try c.decodeIfPresent(BotReplyQuote.self, forKey: .replyQuote)
+        forwardRecord = try c.decodeIfPresent(BotForwardRecord.self, forKey: .forwardRecord)
+        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? BotTimeFormat.parseLabelToMillis(timestamp)
+    }
+
+    public init(
+        id: String,
+        isFromUser: Bool,
+        text: String,
+        timestamp: String,
+        miniProgramTag: String? = nil,
+        speakerBotId: String? = nil,
+        engineBadge: String? = nil,
+        deliveryStatus: BotDeliveryStatus = .REPLIED,
+        thinkingText: String? = nil,
+        activityLabel: String? = nil,
+        reactions: [BotBubbleReaction] = [],
+        processSteps: [BotProcessStep] = [],
+        isProcessExpanded: Bool = false,
+        approvalCard: BotApprovalCard? = nil,
+        questionCard: BotQuestionCard? = nil,
+        runDiffCard: BotRunDiffCard? = nil,
+        takeoverCard: BotTakeoverCard? = nil,
+        isContextResetMarker: Bool = false,
+        attachments: [ComposerAttachment] = [],
+        replyQuote: BotReplyQuote? = nil,
+        forwardRecord: BotForwardRecord? = nil,
+        createdAtMs: Int64? = nil
+    ) {
+        self.id = id
+        self.isFromUser = isFromUser
+        self.text = text
+        self.timestamp = timestamp
+        self.miniProgramTag = miniProgramTag
+        self.speakerBotId = speakerBotId
+        self.engineBadge = engineBadge
+        self.deliveryStatus = deliveryStatus
+        self.thinkingText = thinkingText
+        self.activityLabel = activityLabel
+        self.reactions = reactions
+        self.processSteps = processSteps
+        self.isProcessExpanded = isProcessExpanded
+        self.approvalCard = approvalCard
+        self.questionCard = questionCard
+        self.runDiffCard = runDiffCard
+        self.takeoverCard = takeoverCard
+        self.isContextResetMarker = isContextResetMarker
+        self.attachments = attachments
+        self.replyQuote = replyQuote
+        self.forwardRecord = forwardRecord
+        self.createdAtMs = createdAtMs ?? BotTimeFormat.parseLabelToMillis(timestamp)
+    }
+}
+
+public struct BotGroupTopic: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var messages: [BotChatBubble]
+    public var draftText: String
+    public var hasUnread: Bool
+
+    public init(
+        id: String,
+        title: String,
+        messages: [BotChatBubble],
+        draftText: String = "",
+        hasUnread: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.messages = messages
+        self.draftText = draftText
+        self.hasUnread = hasUnread
+    }
+}
+
+public struct BotSideChat: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var messages: [BotChatBubble]
+    public var draftText: String
+    public var soulPrompt: String
+    public var hasUnread: Bool
+
+    public init(
+        id: String,
+        title: String,
+        messages: [BotChatBubble],
+        draftText: String = "",
+        soulPrompt: String = "",
+        hasUnread: Bool = false
+    ) {
+        self.id = id
+        self.title = title
+        self.messages = messages
+        self.draftText = draftText
+        self.soulPrompt = soulPrompt
+        self.hasUnread = hasUnread
+    }
+}
+
+public enum MiniProgramScheme: String, Codable, Sendable, CaseIterable {
+    case DUAL_ACTIVE, SCHEME_1_BOT_PULL, SCHEME_2_PANEL_FIXED
+}
+
+public enum MidTurnSendMode: String, Codable, Sendable, CaseIterable {
+    case QUEUE, STEER
+
+    public var label: String {
+        switch self {
+        case .QUEUE: return L("加入队列", "Queue")
+        case .STEER: return L("实时引导", "Steer")
+        }
+    }
+
+    public var hint: String {
+        switch self {
+        case .QUEUE: return L("等待当前回复完成后，按顺序自动执行下一条消息", "Wait for the current turn to finish, then run queued messages in order")
+        case .STEER: return L("立即介入当前执行中的任务，结合新指令调整推进方向", "Interject immediately into the running task to steer its direction")
+        }
+    }
+}
+
+public enum ReasoningEffort: String, Codable, Sendable, CaseIterable {
+    case NONE, MINIMAL, LOW, MEDIUM, HIGH, XHIGH, MAX, ULTRA
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .uppercased()
+        guard let matched = ReasoningEffort(rawValue: raw) else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: decoder.codingPath, debugDescription: "Unsupported ReasoningEffort: \(raw)")
+            )
+        }
+        self = matched
+    }
+}
+
+public enum ModelPermission: String, Codable, Sendable, CaseIterable {
+    case READ_ONLY, APPROVAL, AUTO_EDIT, FULL_ACCESS
+}
+
+public struct SessionModelConfig: Codable, Equatable, Sendable {
+    public var providerName: String
+    public var modelName: String
+    public var reasoningEffort: ReasoningEffort
+    public var permission: ModelPermission
+    public var fastMode: Bool
+    public var planMode: Bool
+    public var multiAgentMode: Bool
+
+    public init(
+        providerName: String,
+        modelName: String,
+        reasoningEffort: ReasoningEffort,
+        permission: ModelPermission,
+        fastMode: Bool,
+        planMode: Bool,
+        multiAgentMode: Bool
+    ) {
+        self.providerName = providerName
+        self.modelName = modelName
+        self.reasoningEffort = reasoningEffort
+        self.permission = permission
+        self.fastMode = fastMode
+        self.planMode = planMode
+        self.multiAgentMode = multiAgentMode
+    }
+}
+
+public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { "\(provider)::\(slug ?? name)" }
+    public var provider: String
+    public var slug: String?
+    public var name: String
+    public var tag: String
+    public var contextWindowTokens: Int
+    public var supportedEfforts: [ReasoningEffort]
+    public var defaultEffort: ReasoningEffort
+    public var supportsFastMode: Bool
+    public var fastModeHint: String?
+
+    public init(
+        provider: String,
+        slug: String? = nil,
+        name: String,
+        tag: String,
+        contextWindowTokens: Int,
+        supportedEfforts: [ReasoningEffort],
+        defaultEffort: ReasoningEffort,
+        supportsFastMode: Bool,
+        fastModeHint: String? = nil
+    ) {
+        self.provider = provider
+        self.slug = slug
+        self.name = name
+        self.tag = tag
+        self.contextWindowTokens = contextWindowTokens
+        self.supportedEfforts = supportedEfforts
+        self.defaultEffort = defaultEffort
+        self.supportsFastMode = supportsFastMode
+        self.fastModeHint = fastModeHint
+    }
+}
+
+public struct ContextWindowBreakdown: Codable, Equatable, Sendable {
+    public var systemAndProjectTokens: Int
+    public var historyTokens: Int
+    public var draftTokens: Int
+    public var usedTokens: Int
+    public var maxTokens: Int
+
+    public var remainingTokens: Int { max(0, maxTokens - usedTokens) }
+    public var usageFraction: Double {
+        guard maxTokens > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(usedTokens) / Double(maxTokens)))
+    }
+    public var usagePercent: Int { Int(round(usageFraction * 100.0)) }
+
+    public init(
+        systemAndProjectTokens: Int,
+        historyTokens: Int,
+        draftTokens: Int,
+        usedTokens: Int,
+        maxTokens: Int
+    ) {
+        self.systemAndProjectTokens = systemAndProjectTokens
+        self.historyTokens = historyTokens
+        self.draftTokens = draftTokens
+        self.usedTokens = usedTokens
+        self.maxTokens = maxTokens
+    }
+}
+
+public enum ProjectDiffStatus: String, Codable, Sendable, CaseIterable {
+    case modified, added, deleted
+}
+
+public enum ProjectDiffTurnScope: String, Codable, Sendable, CaseIterable {
+    case last_turn, branch
+}
+
+public struct ProjectDiffFile: Identifiable, Codable, Equatable, Sendable {
+    public var uid: String?
+    public var id: String { uid ?? "\(path)_\(turnScope.rawValue)" }
+    public var path: String
+    public var status: ProjectDiffStatus
+    public var additions: Int
+    public var deletions: Int
+    public var turnScope: ProjectDiffTurnScope
+    public var hunk: String
+
+    public init(
+        path: String,
+        status: ProjectDiffStatus,
+        additions: Int,
+        deletions: Int,
+        turnScope: ProjectDiffTurnScope,
+        hunk: String,
+        uid: String? = UUID().uuidString
+    ) {
+        self.uid = uid
+        self.path = path
+        self.status = status
+        self.additions = additions
+        self.deletions = deletions
+        self.turnScope = turnScope
+        self.hunk = hunk
+    }
+
+    public static func == (lhs: ProjectDiffFile, rhs: ProjectDiffFile) -> Bool {
+        lhs.path == rhs.path &&
+        lhs.status == rhs.status &&
+        lhs.additions == rhs.additions &&
+        lhs.deletions == rhs.deletions &&
+        lhs.turnScope == rhs.turnScope &&
+        lhs.hunk == rhs.hunk
+    }
+}
+
+public struct ProjectItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var branch: String
+    public var subtitle: String
+    public var accentColor: String
+    public var isPinned: Bool
+    public var workspacePath: String
+    public var diffFiles: [ProjectDiffFile]
+    public var sectionName: String?
+
+    public init(
+        id: String,
+        name: String,
+        branch: String,
+        subtitle: String,
+        accentColor: String,
+        isPinned: Bool,
+        workspacePath: String,
+        diffFiles: [ProjectDiffFile] = [],
+        sectionName: String? = nil
+    ) {
+        self.id = id
+        self.name = name
+        self.branch = branch
+        self.subtitle = subtitle
+        self.accentColor = accentColor
+        self.isPinned = isPinned
+        self.workspacePath = workspacePath
+        self.diffFiles = diffFiles
+        self.sectionName = sectionName
+    }
+}
+
+public enum WorktreeLocationMode: String, Codable, Sendable, CaseIterable {
+    case CENTRAL_CACHE, SIBLING_DIR, REPO_HIDDEN
+}
+
+public enum ChatSubPage: String, Codable, Sendable, CaseIterable {
+    case CHAT, PROJECTS_HUB, PROJECT_OVERVIEW, SCHEDULED_TASKS
+}
+
+public enum SettingsCategory: String, Codable, Sendable, CaseIterable {
+    case APPEARANCE, EXECUTION, HOSTS, SUBSCRIPTIONS, PROJECT_MANAGEMENT
+    case NOTIFICATIONS, INTERACTION, DATA_STORAGE, ABOUT
+}
+
+public enum ThemeMode: String, Codable, Sendable, CaseIterable {
+    case SYSTEM, LIGHT, DARK
+}
+
+public enum ThemeColorPreset: String, Codable, Sendable, CaseIterable {
+    case OBSIDIAN
+    case OCEAN_BLUE
+    case EMERALD
+    case TWILIGHT_PURPLE
+    case WARM_AMBER
+    case CRIMSON_ROSE
+    case MIST_SLATE
+    case CUSTOM
+
+    public var label: String {
+        switch self {
+        case .OBSIDIAN: return L("曜石黑", "Obsidian")
+        case .OCEAN_BLUE: return L("深海蓝", "Ocean Blue")
+        case .EMERALD: return L("松石绿", "Emerald")
+        case .TWILIGHT_PURPLE: return L("暮光紫", "Twilight")
+        case .WARM_AMBER: return L("琥珀橙", "Amber")
+        case .CRIMSON_ROSE: return L("绯红", "Crimson")
+        case .MIST_SLATE: return L("雾岩灰", "Mist Slate")
+        case .CUSTOM: return L("自定义", "Custom")
+        }
+    }
+
+    public func swatchHex(isDark: Bool, customHex: String) -> String {
+        switch self {
+        case .OBSIDIAN: return isDark ? "#282A36" : "#16171D"
+        case .OCEAN_BLUE: return isDark ? "#2563EB" : "#1A56DB"
+        case .EMERALD: return isDark ? "#109872" : "#0F8A68"
+        case .TWILIGHT_PURPLE: return isDark ? "#6350EC" : "#5B46E5"
+        case .WARM_AMBER: return isDark ? "#C25E0E" : "#B45309"
+        case .CRIMSON_ROSE: return isDark ? "#CA1B46" : "#BE123C"
+        case .MIST_SLATE: return isDark ? "#343746" : "#E4E6EC"
+        case .CUSTOM: return MiloColorMath.normalizeHex(customHex) ?? "#2563EB"
+        }
+    }
+}
+
+public enum MiloColorMath {
+    public static func parseHexRGB(_ raw: String) -> (r: Int, g: Int, b: Int)? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "#", with: "")
+        guard clean.count == 6, let value = Int(clean, radix: 16) else { return nil }
+        return ((value >> 16) & 0xFF, (value >> 8) & 0xFF, value & 0xFF)
+    }
+
+    public static func normalizeHex(_ raw: String) -> String? {
+        guard let rgb = parseHexRGB(raw) else { return nil }
+        return String(format: "#%02X%02X%02X", rgb.r, rgb.g, rgb.b)
+    }
+
+    public static func relativeLuminance(hex: String) -> Double {
+        guard let rgb = parseHexRGB(hex) else { return 0.5 }
+        func linearize(_ channel: Int) -> Double {
+            let v = Double(channel) / 255.0
+            return v <= 0.03928 ? (v / 12.92) : pow((v + 0.055) / 1.055, 2.4)
+        }
+        return 0.2126 * linearize(rgb.r) + 0.7152 * linearize(rgb.g) + 0.0722 * linearize(rgb.b)
+    }
+
+    public static func contrastingInkHex(fillHex: String) -> String {
+        relativeLuminance(hex: fillHex) > 0.42 ? "#0D0D0F" : "#F9FAFB"
+    }
+
+    public static func bubbleNeedsContrastOutline(bubbleHex: String, canvasHex: String) -> Bool {
+        abs(relativeLuminance(hex: bubbleHex) - relativeLuminance(hex: canvasHex)) < 0.045
+    }
+
+    public static func ensureReadableAccentHex(rawHex: String, isDark: Bool) -> String {
+        let normalized = normalizeHex(rawHex) ?? (isDark ? "#E4E7EF" : "#181920")
+        guard let rgb = parseHexRGB(normalized) else {
+            return isDark ? "#E4E7EF" : "#181920"
+        }
+        let lum = relativeLuminance(hex: normalized)
+        if isDark {
+            if lum >= 0.22 { return normalized }
+            for step in 1...20 {
+                let t = Double(step) / 20.0
+                let nr = Int((Double(rgb.r) + (244.0 - Double(rgb.r)) * t).rounded()).clamped(to: 0...255)
+                let ng = Int((Double(rgb.g) + (246.0 - Double(rgb.g)) * t).rounded()).clamped(to: 0...255)
+                let nb = Int((Double(rgb.b) + (250.0 - Double(rgb.b)) * t).rounded()).clamped(to: 0...255)
+                let cand = String(format: "#%02X%02X%02X", nr, ng, nb)
+                if relativeLuminance(hex: cand) >= 0.24 { return cand }
+            }
+            return "#E4E7EF"
+        } else {
+            if lum <= 0.36 { return normalized }
+            for step in 1...20 {
+                let t = Double(step) / 20.0
+                let nr = Int((Double(rgb.r) + (24.0 - Double(rgb.r)) * t).rounded()).clamped(to: 0...255)
+                let ng = Int((Double(rgb.g) + (25.0 - Double(rgb.g)) * t).rounded()).clamped(to: 0...255)
+                let nb = Int((Double(rgb.b) + (32.0 - Double(rgb.b)) * t).rounded()).clamped(to: 0...255)
+                let cand = String(format: "#%02X%02X%02X", nr, ng, nb)
+                if relativeLuminance(hex: cand) <= 0.34 { return cand }
+            }
+            return "#181920"
+        }
+    }
+}
+
+private extension Comparable {
+    func clamped(to range: ClosedRange<Self>) -> Self {
+        min(max(self, range.lowerBound), range.upperBound)
+    }
+}
+
+public enum ChatFontScale: String, Codable, Sendable, CaseIterable {
+    case COMPACT, STANDARD, LARGE
+}
+
+public enum WorkspaceIsolationMode: String, Codable, Sendable, CaseIterable {
+    case LOCAL, WORKTREE
+}
+
+public struct QuotaWindowItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var label: String
+    public var shortLabel: String
+    public var remainingPercent: Int
+    public var resetLabel: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, shortLabel, remainingPercent, resetLabel
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString
+        label = try c.decodeIfPresent(String.self, forKey: .label) ?? ""
+        shortLabel = try c.decodeIfPresent(String.self, forKey: .shortLabel) ?? ""
+        remainingPercent = try c.decodeIfPresent(Int.self, forKey: .remainingPercent) ?? 100
+        resetLabel = try c.decodeIfPresent(String.self, forKey: .resetLabel) ?? ""
+    }
+
+    public init(
+        id: String,
+        label: String,
+        shortLabel: String = "",
+        remainingPercent: Int,
+        resetLabel: String = ""
+    ) {
+        self.id = id
+        self.label = label
+        self.shortLabel = shortLabel
+        self.remainingPercent = remainingPercent
+        self.resetLabel = resetLabel
+    }
+}
+
+public struct ProviderSubscriptionState: Identifiable, Codable, Equatable, Sendable {
+    public var id: String { provider }
+    public var provider: String
+    public var cliLabel: String
+    public var planLabel: String
+    public var windowRemainingPercent: Int
+    public var windowResetLabel: String
+    public var quotaWindows: [QuotaWindowItem]
+    public var isEnabled: Bool
+    public var authenticated: Bool
+    public var hasQuotaWindow: Bool
+    public var versionLabel: String
+    public var authDetail: String
+
+    enum CodingKeys: String, CodingKey {
+        case provider, cliLabel, planLabel, windowRemainingPercent, windowResetLabel, quotaWindows, isEnabled
+        case authenticated, hasQuotaWindow, versionLabel, authDetail
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decode(String.self, forKey: .provider)
+        cliLabel = try c.decode(String.self, forKey: .cliLabel)
+        planLabel = try c.decode(String.self, forKey: .planLabel)
+        windowRemainingPercent = try c.decode(Int.self, forKey: .windowRemainingPercent)
+        windowResetLabel = try c.decode(String.self, forKey: .windowResetLabel)
+        quotaWindows = try c.decodeIfPresent([QuotaWindowItem].self, forKey: .quotaWindows) ?? []
+        isEnabled = try c.decode(Bool.self, forKey: .isEnabled)
+        authenticated = try c.decodeIfPresent(Bool.self, forKey: .authenticated) ?? true
+        hasQuotaWindow = try c.decodeIfPresent(Bool.self, forKey: .hasQuotaWindow) ?? false
+        versionLabel = try c.decodeIfPresent(String.self, forKey: .versionLabel) ?? ""
+        authDetail = try c.decodeIfPresent(String.self, forKey: .authDetail) ?? ""
+    }
+
+    public init(
+        provider: String,
+        cliLabel: String,
+        planLabel: String,
+        windowRemainingPercent: Int,
+        windowResetLabel: String,
+        isEnabled: Bool,
+        authenticated: Bool = true,
+        hasQuotaWindow: Bool = false,
+        versionLabel: String = "",
+        authDetail: String = "",
+        quotaWindows: [QuotaWindowItem] = []
+    ) {
+        self.provider = provider
+        self.cliLabel = cliLabel
+        self.planLabel = planLabel
+        self.windowRemainingPercent = windowRemainingPercent
+        self.windowResetLabel = windowResetLabel
+        self.isEnabled = isEnabled
+        self.authenticated = authenticated
+        self.hasQuotaWindow = hasQuotaWindow
+        self.versionLabel = versionLabel
+        self.authDetail = authDetail
+        self.quotaWindows = quotaWindows
+    }
+}
+
+public enum SearchCategory: String, Codable, Sendable, CaseIterable {
+    case ALL, PROJECTS, SCHEDULED_TASKS, SESSIONS, BOTS
+}
+
+public enum TaskRepeatCadence: String, Codable, Sendable, CaseIterable {
+    case DAILY, WEEKDAYS, WEEKLY, FOUR_HOURS, ONCE
+}
+
+public struct ScheduledTaskItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var sessionId: String
+    public var title: String
+    public var prompt: String
+    public var cadence: TaskRepeatCadence
+    public var timeLabel: String
+    public var modelName: String
+    public var isEnabled: Bool
+    public var nextRunLabel: String
+    public var lastRunLabel: String?
+
+    public init(
+        id: String,
+        sessionId: String,
+        title: String,
+        prompt: String,
+        cadence: TaskRepeatCadence,
+        timeLabel: String,
+        modelName: String,
+        isEnabled: Bool,
+        nextRunLabel: String,
+        lastRunLabel: String? = nil
+    ) {
+        self.id = id
+        self.sessionId = sessionId
+        self.title = title
+        self.prompt = prompt
+        self.cadence = cadence
+        self.timeLabel = timeLabel
+        self.modelName = modelName
+        self.isEnabled = isEnabled
+        self.nextRunLabel = nextRunLabel
+        self.lastRunLabel = lastRunLabel
+    }
+}
+
+public enum SlashCommandId: String, Codable, Sendable, CaseIterable {
+    case PLAN, AGENTS, COMPACT, NEW, MODEL, FAST, SCHEDULE, FORK, CLEAR
+}
+
+public struct SlashCommandMeta: Identifiable, Codable, Equatable, Sendable {
+    public var id: SlashCommandId
+    public var command: String
+    public var title: String
+    public var icon: AppIconName
+    public var keywords: String
+
+    public init(id: SlashCommandId, command: String, title: String, icon: AppIconName, keywords: String) {
+        self.id = id
+        self.command = command
+        self.title = title
+        self.icon = icon
+        self.keywords = keywords
+    }
+}
+
+public enum ActivityIndicatorState: String, Codable, Sendable, CaseIterable {
+    case NONE, COMPLETED_DOT, NEEDS_INPUT, FAILED, RUNNING
+}
+
+public enum SubAgentStatus: String, Codable, Sendable, CaseIterable {
+    case RUNNING, NEEDS_INPUT, NEEDS_REVIEW, COMPLETED, FAILED
+
+    public var isFinished: Bool {
+        self == .COMPLETED || self == .FAILED
+    }
+
+    public func toActivityState() -> ActivityIndicatorState {
+        switch self {
+        case .RUNNING: return .RUNNING
+        case .NEEDS_INPUT: return .NEEDS_INPUT
+        case .NEEDS_REVIEW: return .COMPLETED_DOT
+        case .FAILED: return .FAILED
+        case .COMPLETED: return .NONE
+        }
+    }
+}
+
+public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var isUser: Bool
+    public var text: String
+    public var timestamp: String
+    public var codeSnippet: String?
+    public var codeLanguage: String?
+    public var modelTag: String?
+    public var attachments: [ComposerAttachment]
+    public var providerName: String?
+    public var modelName: String?
+    public var effortLabel: String?
+    public var thinkingText: String?
+    public var processSteps: [BotProcessStep]
+    public var approvalCard: BotApprovalCard?
+    public var runDiffCard: BotRunDiffCard?
+
+    enum CodingKeys: String, CodingKey {
+        case id, isUser, text, timestamp, codeSnippet, codeLanguage, modelTag, attachments, providerName, modelName, effortLabel
+        case thinkingText, processSteps, approvalCard, runDiffCard
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        isUser = try c.decode(Bool.self, forKey: .isUser)
+        text = try c.decode(String.self, forKey: .text)
+        timestamp = try c.decode(String.self, forKey: .timestamp)
+        codeSnippet = try c.decodeIfPresent(String.self, forKey: .codeSnippet)
+        codeLanguage = try c.decodeIfPresent(String.self, forKey: .codeLanguage)
+        modelTag = try c.decodeIfPresent(String.self, forKey: .modelTag)
+        attachments = try c.decodeIfPresent([ComposerAttachment].self, forKey: .attachments) ?? []
+        providerName = try c.decodeIfPresent(String.self, forKey: .providerName)
+        modelName = try c.decodeIfPresent(String.self, forKey: .modelName)
+        effortLabel = try c.decodeIfPresent(String.self, forKey: .effortLabel)
+        thinkingText = try c.decodeIfPresent(String.self, forKey: .thinkingText)
+        processSteps = try c.decodeIfPresent([BotProcessStep].self, forKey: .processSteps) ?? []
+        approvalCard = try c.decodeIfPresent(BotApprovalCard.self, forKey: .approvalCard)
+        runDiffCard = try c.decodeIfPresent(BotRunDiffCard.self, forKey: .runDiffCard)
+    }
+
+    public init(
+        id: String,
+        isUser: Bool,
+        text: String,
+        timestamp: String,
+        codeSnippet: String? = nil,
+        codeLanguage: String? = nil,
+        modelTag: String? = nil,
+        attachments: [ComposerAttachment] = [],
+        providerName: String? = nil,
+        modelName: String? = nil,
+        effortLabel: String? = nil,
+        thinkingText: String? = nil,
+        processSteps: [BotProcessStep] = [],
+        approvalCard: BotApprovalCard? = nil,
+        runDiffCard: BotRunDiffCard? = nil
+    ) {
+        self.id = id
+        self.isUser = isUser
+        self.text = text
+        self.timestamp = timestamp
+        self.codeSnippet = codeSnippet
+        self.codeLanguage = codeLanguage
+        self.modelTag = modelTag
+        self.attachments = attachments
+        self.providerName = providerName
+        self.modelName = modelName
+        self.effortLabel = effortLabel
+        self.thinkingText = thinkingText
+        self.processSteps = processSteps
+        self.approvalCard = approvalCard
+        self.runDiffCard = runDiffCard
+    }
+}
+
+public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var projectId: String?
+    public var groupLabel: String
+    public var modelName: String
+    public var updatedAt: String
+    public var messages: [ChatMessage]
+    public var providerName: String
+    public var reasoningEffort: ReasoningEffort
+    public var permission: ModelPermission
+    public var fastMode: Bool
+    public var planMode: Bool
+    public var multiAgentMode: Bool
+    public var forkedFromLabel: String?
+    public var compactedTokensSaved: Int
+    public var isPinned: Bool
+    public var isArchived: Bool
+    public var isLocked: Bool
+    public var isRunning: Bool
+    public var hasUnreadCompletion: Bool
+    public var parentSessionId: String?
+    public var subagentStatus: SubAgentStatus
+    public var subagentRoleBadge: String?
+    public var isolationBadge: String?
+    public var diffAdded: Int
+    public var diffRemoved: Int
+    public var durationLabel: String?
+    public var draftText: String
+    public var stagedAttachments: [ComposerAttachment]
+    public var hasCustomTitle: Bool
+    public var messageSeq: Int
+    public var sectionName: String?
+    public var worktreeStrategy: String?
+    public var queuedPrompts: [BotQueuedPrompt]
+    public var diffFiles: [ProjectDiffFile]
+    public var providerSessionId: String?
+    public var updatedAtMs: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, projectId, groupLabel, modelName, updatedAt, messages, providerName, reasoningEffort, permission
+        case fastMode, planMode, multiAgentMode, forkedFromLabel, compactedTokensSaved, isPinned, isArchived, isLocked
+        case isRunning, hasUnreadCompletion, parentSessionId, subagentStatus, subagentRoleBadge, isolationBadge
+        case diffAdded, diffRemoved, durationLabel, draftText, stagedAttachments, hasCustomTitle, messageSeq, sectionName
+        case worktreeStrategy, queuedPrompts, diffFiles, providerSessionId, updatedAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decode(String.self, forKey: .title)
+        projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        groupLabel = try c.decode(String.self, forKey: .groupLabel)
+        modelName = try c.decode(String.self, forKey: .modelName)
+        updatedAt = try c.decode(String.self, forKey: .updatedAt)
+        messages = try c.decodeIfPresent([ChatMessage].self, forKey: .messages) ?? []
+        providerName = try c.decode(String.self, forKey: .providerName)
+        reasoningEffort = try c.decode(ReasoningEffort.self, forKey: .reasoningEffort)
+        permission = try c.decode(ModelPermission.self, forKey: .permission)
+        fastMode = try c.decode(Bool.self, forKey: .fastMode)
+        planMode = try c.decode(Bool.self, forKey: .planMode)
+        multiAgentMode = try c.decode(Bool.self, forKey: .multiAgentMode)
+        forkedFromLabel = try c.decodeIfPresent(String.self, forKey: .forkedFromLabel)
+        compactedTokensSaved = try c.decode(Int.self, forKey: .compactedTokensSaved)
+        isPinned = try c.decode(Bool.self, forKey: .isPinned)
+        isArchived = try c.decode(Bool.self, forKey: .isArchived)
+        isLocked = try c.decode(Bool.self, forKey: .isLocked)
+        isRunning = try c.decode(Bool.self, forKey: .isRunning)
+        hasUnreadCompletion = try c.decode(Bool.self, forKey: .hasUnreadCompletion)
+        parentSessionId = try c.decodeIfPresent(String.self, forKey: .parentSessionId)
+        subagentStatus = try c.decode(SubAgentStatus.self, forKey: .subagentStatus)
+        subagentRoleBadge = try c.decodeIfPresent(String.self, forKey: .subagentRoleBadge)
+        isolationBadge = try c.decodeIfPresent(String.self, forKey: .isolationBadge)
+        diffAdded = try c.decode(Int.self, forKey: .diffAdded)
+        diffRemoved = try c.decode(Int.self, forKey: .diffRemoved)
+        durationLabel = try c.decodeIfPresent(String.self, forKey: .durationLabel)
+        draftText = try c.decode(String.self, forKey: .draftText)
+        stagedAttachments = try c.decodeIfPresent([ComposerAttachment].self, forKey: .stagedAttachments) ?? []
+        hasCustomTitle = try c.decode(Bool.self, forKey: .hasCustomTitle)
+        messageSeq = try c.decode(Int.self, forKey: .messageSeq)
+        sectionName = try c.decodeIfPresent(String.self, forKey: .sectionName)
+        worktreeStrategy = try c.decodeIfPresent(String.self, forKey: .worktreeStrategy)
+        queuedPrompts = try c.decodeIfPresent([BotQueuedPrompt].self, forKey: .queuedPrompts) ?? []
+        diffFiles = try c.decodeIfPresent([ProjectDiffFile].self, forKey: .diffFiles) ?? []
+        providerSessionId = try c.decodeIfPresent(String.self, forKey: .providerSessionId)
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
+    }
+
+    public init(
+        id: String,
+        title: String,
+        projectId: String?,
+        groupLabel: String,
+        modelName: String,
+        updatedAt: String,
+        messages: [ChatMessage],
+        providerName: String,
+        reasoningEffort: ReasoningEffort,
+        permission: ModelPermission,
+        fastMode: Bool,
+        planMode: Bool,
+        multiAgentMode: Bool,
+        forkedFromLabel: String? = nil,
+        compactedTokensSaved: Int = 0,
+        isPinned: Bool = false,
+        isArchived: Bool = false,
+        isLocked: Bool = false,
+        isRunning: Bool = false,
+        hasUnreadCompletion: Bool = false,
+        parentSessionId: String? = nil,
+        subagentStatus: SubAgentStatus = .COMPLETED,
+        subagentRoleBadge: String? = nil,
+        isolationBadge: String? = nil,
+        diffAdded: Int = 0,
+        diffRemoved: Int = 0,
+        durationLabel: String? = nil,
+        draftText: String = "",
+        stagedAttachments: [ComposerAttachment] = [],
+        hasCustomTitle: Bool = false,
+        messageSeq: Int = 0,
+        sectionName: String? = nil,
+        worktreeStrategy: String? = nil,
+        queuedPrompts: [BotQueuedPrompt] = [],
+        diffFiles: [ProjectDiffFile] = [],
+        providerSessionId: String? = nil,
+        updatedAtMs: Int64? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.projectId = projectId
+        self.groupLabel = groupLabel
+        self.modelName = modelName
+        self.updatedAt = updatedAt
+        self.messages = messages
+        self.providerName = providerName
+        self.reasoningEffort = reasoningEffort
+        self.permission = permission
+        self.fastMode = fastMode
+        self.planMode = planMode
+        self.multiAgentMode = multiAgentMode
+        self.forkedFromLabel = forkedFromLabel
+        self.compactedTokensSaved = compactedTokensSaved
+        self.isPinned = isPinned
+        self.isArchived = isArchived
+        self.isLocked = isLocked
+        self.isRunning = isRunning
+        self.hasUnreadCompletion = hasUnreadCompletion
+        self.parentSessionId = parentSessionId
+        self.subagentStatus = subagentStatus
+        self.subagentRoleBadge = subagentRoleBadge
+        self.isolationBadge = isolationBadge
+        self.diffAdded = diffAdded
+        self.diffRemoved = diffRemoved
+        self.durationLabel = durationLabel
+        self.draftText = draftText
+        self.stagedAttachments = stagedAttachments
+        self.hasCustomTitle = hasCustomTitle
+        self.messageSeq = messageSeq
+        self.sectionName = sectionName
+        self.worktreeStrategy = worktreeStrategy
+        self.queuedPrompts = queuedPrompts
+        self.diffFiles = diffFiles
+        self.providerSessionId = providerSessionId
+        self.updatedAtMs = updatedAtMs
+    }
+}
+
+public enum BotAvatarCategory: String, Codable, Sendable, CaseIterable {
+    case WOODLAND, OCEAN, SKY, SAVANNA, CRITTER
+}
+
+public enum BotAvatarStyle: String, Codable, Sendable, CaseIterable {
+    case KITSUNE_FOX, MOCHI_BUNNY, SHIBA_INU, NEKO_CAT, BAMBOO_PANDA
+    case RED_PANDA, RACCOON_BANDIT, TEDDY_BEAR, KOALA_NAP, CHIPMUNK_PUFF
+    case PENGUIN_PIP, BABY_SEAL, SEA_OTTER, ORCA_WHALE, NARWHAL_STAR
+    case AXOLOTL_GILL, PUFFER_ROUND, OCTO_TAKOYAKI, JELLY_FLOAT, DOLPHIN_WAVE
+    case WISE_OWL, DUCKLING_QUACK, COCKATIEL_CREST, SWAN_CROWN, TOUCAN_TROPIC
+    case KIWI_BERRY, BAT_ECHO, HUMMING_ZIP, FLAMINGO_PINK, CROW_SHADOW
+    case CAPYBARA_ZEN, CORGI_LOAF, LOP_LAMB, HIGHLAND_CALF, PIGLET_BOOP
+    case GIRAFFE_SPOT, LION_MANE, ELEPHANT_TRUNK, FENNEC_RADAR, DEER_FAWN
+    case FROG_RIBBIT, CHAMELEON_CURL, TURTLE_SHELL, HONEY_BEE, LADYBUG_DOT
+    case SNAIL_COZY, BABY_DINO, TRICERA_HORN, BABY_DRAGON, UNICORN_PUFF
+}
+
+public struct BotAvatarMeta: Identifiable, Codable, Equatable, Sendable {
+    public var id: BotAvatarStyle { style }
+    public var style: BotAvatarStyle
+    public var label: String
+    public var category: BotAvatarCategory
+    public var defaultColor: String
+
+    public init(style: BotAvatarStyle, label: String, category: BotAvatarCategory, defaultColor: String) {
+        self.style = style
+        self.label = label
+        self.category = category
+        self.defaultColor = defaultColor
+    }
+}
+
+public struct BotContact: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var roleTag: String
+    public var category: String
+    public var model: String
+    public var avatarColor: String
+    public var avatarGlyph: String
+    public var isStarred: Bool
+    public var statusText: String
+    public var handle: String
+    public var hostId: String
+    public var providerName: String
+    public var fallbackModel: String
+    public var effort: ReasoningEffort
+    public var permission: ModelPermission
+    public var roleKind: BotRoleKind
+    public var workspacePath: String
+    public var runState: BotRunState
+    public var skills: [String]
+    public var memories: [String]
+    public var cronLabel: String?
+    public var authorizedPeerIds: [String]
+    public var avatarStyle: BotAvatarStyle
+    public var soulPrompt: String
+    public var fastMode: Bool
+    public var memoryMarkdown: String
+    public var autoUpdateMemory: Bool
+    public var memoryUpdatedAt: String
+    public var replyRhythm: BotReplyRhythm
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, roleTag, category, model, avatarColor, avatarGlyph, isStarred, statusText, handle, hostId
+        case providerName, fallbackModel, effort, permission, roleKind, workspacePath, runState, skills, memories
+        case cronLabel, authorizedPeerIds, avatarStyle, soulPrompt, fastMode, memoryMarkdown, autoUpdateMemory
+        case memoryUpdatedAt, replyRhythm
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        roleTag = try c.decodeIfPresent(String.self, forKey: .roleTag) ?? ""
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? "Claude 4.6 Opus"
+        avatarColor = try c.decodeIfPresent(String.self, forKey: .avatarColor) ?? "#171922"
+        avatarGlyph = try c.decodeIfPresent(String.self, forKey: .avatarGlyph) ?? "M"
+        isStarred = try c.decodeIfPresent(Bool.self, forKey: .isStarred) ?? false
+        statusText = try c.decodeIfPresent(String.self, forKey: .statusText) ?? "在线"
+        handle = try c.decodeIfPresent(String.self, forKey: .handle) ?? "@bot"
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId) ?? "dev_macbook_host"
+        providerName = try c.decodeIfPresent(String.self, forKey: .providerName) ?? "Claude"
+        fallbackModel = try c.decodeIfPresent(String.self, forKey: .fallbackModel) ?? "GPT-5.4 Pro"
+        effort = try c.decodeIfPresent(ReasoningEffort.self, forKey: .effort) ?? .HIGH
+        permission = try c.decodeIfPresent(ModelPermission.self, forKey: .permission) ?? .AUTO_EDIT
+        roleKind = try c.decodeIfPresent(BotRoleKind.self, forKey: .roleKind) ?? .SPECIALIST
+        workspacePath = try c.decodeIfPresent(String.self, forKey: .workspacePath) ?? "~/Workspace"
+        runState = try c.decodeIfPresent(BotRunState.self, forKey: .runState) ?? .IDLE
+        skills = try c.decodeIfPresent([String].self, forKey: .skills) ?? []
+        memories = try c.decodeIfPresent([String].self, forKey: .memories) ?? []
+        cronLabel = try c.decodeIfPresent(String.self, forKey: .cronLabel)
+        authorizedPeerIds = try c.decodeIfPresent([String].self, forKey: .authorizedPeerIds) ?? []
+        avatarStyle = try c.decodeIfPresent(BotAvatarStyle.self, forKey: .avatarStyle) ?? .WISE_OWL
+        soulPrompt = try c.decodeIfPresent(String.self, forKey: .soulPrompt) ?? ""
+        fastMode = try c.decodeIfPresent(Bool.self, forKey: .fastMode) ?? false
+        memoryMarkdown = try c.decodeIfPresent(String.self, forKey: .memoryMarkdown) ?? ""
+        autoUpdateMemory = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateMemory) ?? true
+        memoryUpdatedAt = try c.decodeIfPresent(String.self, forKey: .memoryUpdatedAt) ?? "对话自动同步"
+        replyRhythm = try c.decodeIfPresent(BotReplyRhythm.self, forKey: .replyRhythm) ?? .EFFICIENT
+    }
+
+    public init(
+        id: String,
+        name: String,
+        roleTag: String,
+        category: String,
+        model: String,
+        avatarColor: String,
+        avatarGlyph: String,
+        isStarred: Bool,
+        statusText: String,
+        handle: String,
+        hostId: String,
+        providerName: String,
+        fallbackModel: String,
+        effort: ReasoningEffort,
+        permission: ModelPermission,
+        roleKind: BotRoleKind,
+        workspacePath: String,
+        runState: BotRunState,
+        skills: [String],
+        memories: [String],
+        cronLabel: String? = nil,
+        authorizedPeerIds: [String] = [],
+        avatarStyle: BotAvatarStyle,
+        soulPrompt: String,
+        fastMode: Bool = false,
+        memoryMarkdown: String,
+        autoUpdateMemory: Bool = true,
+        memoryUpdatedAt: String = "对话自动同步",
+        replyRhythm: BotReplyRhythm = .EFFICIENT
+    ) {
+        self.id = id
+        self.name = name
+        self.roleTag = roleTag
+        self.category = category
+        self.model = model
+        self.avatarColor = avatarColor
+        self.avatarGlyph = avatarGlyph
+        self.isStarred = isStarred
+        self.statusText = statusText
+        self.handle = handle
+        self.hostId = hostId
+        self.providerName = providerName
+        self.fallbackModel = fallbackModel
+        self.effort = effort
+        self.permission = permission
+        self.roleKind = roleKind
+        self.workspacePath = workspacePath
+        self.runState = runState
+        self.skills = skills
+        self.memories = memories
+        self.cronLabel = cronLabel
+        self.authorizedPeerIds = authorizedPeerIds
+        self.avatarStyle = avatarStyle
+        self.soulPrompt = soulPrompt
+        self.fastMode = fastMode
+        self.memoryMarkdown = memoryMarkdown
+        self.autoUpdateMemory = autoUpdateMemory
+        self.memoryUpdatedAt = memoryUpdatedAt
+        self.replyRhythm = replyRhythm
+    }
+}
+
+public enum BotHistoryFilter: String, Codable, Sendable, CaseIterable {
+    case ALL, MEDIA, FILES, CODE
+}
+
+public struct BotChatHistoryItem: Identifiable, Equatable, Sendable {
+    public var id: String { "\(conversationId)_\(topicId ?? "main")_\(bubble.id)" }
+    public var conversationId: String
+    public var conversationTitle: String
+    public var isGroupConversation: Bool
+    public var topicId: String?
+    public var topicTitle: String?
+    public var bubble: BotChatBubble
+    public var senderName: String
+    public var speakerBot: BotContact?
+    public var previewText: String
+
+    public init(
+        conversationId: String,
+        conversationTitle: String,
+        isGroupConversation: Bool,
+        topicId: String? = nil,
+        topicTitle: String? = nil,
+        bubble: BotChatBubble,
+        senderName: String,
+        speakerBot: BotContact? = nil,
+        previewText: String
+    ) {
+        self.conversationId = conversationId
+        self.conversationTitle = conversationTitle
+        self.isGroupConversation = isGroupConversation
+        self.topicId = topicId
+        self.topicTitle = topicTitle
+        self.bubble = bubble
+        self.senderName = senderName
+        self.speakerBot = speakerBot
+        self.previewText = previewText
+    }
+}
+
+public struct BotConversation: Identifiable, Codable, Equatable, Sendable {
+    public var botId: String
+    public var unreadCount: Int
+    public var lastTime: String
+    public var messages: [BotChatBubble]
+    public var id: String
+    public var title: String
+    public var kind: BotConvKind
+    public var memberBotIds: [String]
+    public var hostId: String
+    public var projectId: String?
+    public var isPinned: Bool
+    public var isMuted: Bool
+    public var runState: BotRunState
+    public var liveStatusText: String?
+    public var liveEmoji: String?
+    public var liveAction: String?
+    public var liveEye: String?
+    public var discussionMode: GroupDiscussionMode
+    public var topics: [BotGroupTopic]
+    public var activeTopicId: String?
+    public var tickets: [BotTicketItem]
+    public var queuedPrompts: [BotQueuedPrompt]
+    public var draftText: String
+    public var sessionModelOverride: String?
+    public var sessionEffortOverride: ReasoningEffort?
+    public var orderSeq: Int
+    public var soulPrompt: String
+    public var hasCustomTitle: Bool
+    public var sideChats: [BotSideChat]
+    public var activeSideChatId: String?
+    public var sessionProviderOverride: String?
+    public var sessionPermissionOverride: ModelPermission?
+    public var sessionFastModeOverride: Bool?
+    public var readSeq: Int64
+    public var lastReadBubbleId: String
+    public var messageSeq: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case botId, unreadCount, lastTime, messages, id, title, kind, memberBotIds, hostId, projectId
+        case isPinned, isMuted, runState, liveStatusText, liveEmoji, liveAction, liveEye, discussionMode, topics, activeTopicId, tickets
+        case queuedPrompts, draftText, sessionModelOverride, sessionEffortOverride, orderSeq, soulPrompt
+        case hasCustomTitle, sideChats, activeSideChatId, sessionProviderOverride, sessionPermissionOverride
+        case sessionFastModeOverride, readSeq, lastReadBubbleId, messageSeq
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        botId = try c.decodeIfPresent(String.self, forKey: .botId) ?? ""
+        unreadCount = try c.decodeIfPresent(Int.self, forKey: .unreadCount) ?? 0
+        lastTime = try c.decodeIfPresent(String.self, forKey: .lastTime) ?? "刚刚"
+        messages = try c.decodeIfPresent([BotChatBubble].self, forKey: .messages) ?? []
+        id = try c.decode(String.self, forKey: .id)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        kind = try c.decodeIfPresent(BotConvKind.self, forKey: .kind) ?? .DIRECT
+        memberBotIds = try c.decodeIfPresent([String].self, forKey: .memberBotIds) ?? []
+        hostId = try c.decodeIfPresent(String.self, forKey: .hostId) ?? "dev_macbook_host"
+        projectId = try c.decodeIfPresent(String.self, forKey: .projectId)
+        isPinned = try c.decodeIfPresent(Bool.self, forKey: .isPinned) ?? false
+        isMuted = try c.decodeIfPresent(Bool.self, forKey: .isMuted) ?? false
+        runState = try c.decodeIfPresent(BotRunState.self, forKey: .runState) ?? .IDLE
+        liveStatusText = try c.decodeIfPresent(String.self, forKey: .liveStatusText)
+        liveEmoji = try c.decodeIfPresent(String.self, forKey: .liveEmoji)
+        liveAction = try c.decodeIfPresent(String.self, forKey: .liveAction)
+        liveEye = try c.decodeIfPresent(String.self, forKey: .liveEye)
+        discussionMode = try c.decodeIfPresent(GroupDiscussionMode.self, forKey: .discussionMode) ?? .MENTION_ONLY
+        topics = try c.decodeIfPresent([BotGroupTopic].self, forKey: .topics) ?? []
+        activeTopicId = try c.decodeIfPresent(String.self, forKey: .activeTopicId)
+        tickets = try c.decodeIfPresent([BotTicketItem].self, forKey: .tickets) ?? []
+        queuedPrompts = try c.decodeIfPresent([BotQueuedPrompt].self, forKey: .queuedPrompts) ?? []
+        draftText = try c.decodeIfPresent(String.self, forKey: .draftText) ?? ""
+        sessionModelOverride = try c.decodeIfPresent(String.self, forKey: .sessionModelOverride)
+        sessionEffortOverride = try c.decodeIfPresent(ReasoningEffort.self, forKey: .sessionEffortOverride)
+        orderSeq = try c.decodeIfPresent(Int.self, forKey: .orderSeq) ?? 500
+        soulPrompt = try c.decodeIfPresent(String.self, forKey: .soulPrompt) ?? ""
+        hasCustomTitle = try c.decodeIfPresent(Bool.self, forKey: .hasCustomTitle) ?? false
+        sideChats = try c.decodeIfPresent([BotSideChat].self, forKey: .sideChats) ?? []
+        activeSideChatId = try c.decodeIfPresent(String.self, forKey: .activeSideChatId)
+        sessionProviderOverride = try c.decodeIfPresent(String.self, forKey: .sessionProviderOverride)
+        sessionPermissionOverride = try c.decodeIfPresent(ModelPermission.self, forKey: .sessionPermissionOverride)
+        sessionFastModeOverride = try c.decodeIfPresent(Bool.self, forKey: .sessionFastModeOverride)
+        readSeq = try c.decodeIfPresent(Int64.self, forKey: .readSeq) ?? 0
+        lastReadBubbleId = try c.decodeIfPresent(String.self, forKey: .lastReadBubbleId) ?? ""
+        messageSeq = try c.decodeIfPresent(Int64.self, forKey: .messageSeq) ?? 0
+    }
+
+    public init(
+        botId: String,
+        unreadCount: Int,
+        lastTime: String,
+        messages: [BotChatBubble],
+        id: String,
+        title: String,
+        kind: BotConvKind,
+        memberBotIds: [String],
+        hostId: String,
+        projectId: String? = nil,
+        isPinned: Bool = false,
+        isMuted: Bool = false,
+        runState: BotRunState = .IDLE,
+        liveStatusText: String? = nil,
+        liveEmoji: String? = nil,
+        liveAction: String? = nil,
+        liveEye: String? = nil,
+        discussionMode: GroupDiscussionMode = .MENTION_ONLY,
+        topics: [BotGroupTopic] = [],
+        activeTopicId: String? = nil,
+        tickets: [BotTicketItem] = [],
+        queuedPrompts: [BotQueuedPrompt] = [],
+        draftText: String = "",
+        sessionModelOverride: String? = nil,
+        sessionEffortOverride: ReasoningEffort? = nil,
+        orderSeq: Int = 500,
+        soulPrompt: String = "",
+        hasCustomTitle: Bool = false,
+        sideChats: [BotSideChat] = [],
+        activeSideChatId: String? = nil,
+        sessionProviderOverride: String? = nil,
+        sessionPermissionOverride: ModelPermission? = nil,
+        sessionFastModeOverride: Bool? = nil,
+        readSeq: Int64 = 0,
+        lastReadBubbleId: String = "",
+        messageSeq: Int64 = 0
+    ) {
+        self.botId = botId
+        self.unreadCount = unreadCount
+        self.lastTime = lastTime
+        self.messages = messages
+        self.id = id
+        self.title = title
+        self.kind = kind
+        self.memberBotIds = memberBotIds
+        self.hostId = hostId
+        self.projectId = projectId
+        self.isPinned = isPinned
+        self.isMuted = isMuted
+        self.runState = runState
+        self.liveStatusText = liveStatusText
+        self.liveEmoji = liveEmoji
+        self.liveAction = liveAction
+        self.liveEye = liveEye
+        self.discussionMode = discussionMode
+        self.topics = topics
+        self.activeTopicId = activeTopicId
+        self.tickets = tickets
+        self.queuedPrompts = queuedPrompts
+        self.draftText = draftText
+        self.sessionModelOverride = sessionModelOverride
+        self.sessionEffortOverride = sessionEffortOverride
+        self.orderSeq = orderSeq
+        self.soulPrompt = soulPrompt
+        self.hasCustomTitle = hasCustomTitle
+        self.sideChats = sideChats
+        self.activeSideChatId = activeSideChatId
+        self.sessionProviderOverride = sessionProviderOverride
+        self.sessionPermissionOverride = sessionPermissionOverride
+        self.sessionFastModeOverride = sessionFastModeOverride
+        self.readSeq = readSeq
+        self.lastReadBubbleId = lastReadBubbleId
+        self.messageSeq = messageSeq
+    }
+}
+
+public struct QuotaSnapshot: Codable, Equatable, Sendable {
+    public var planName: String
+    public var remainingPercent: Int
+    public var fastRequestsRemaining: Int
+    public var fastRequestsTotal: Int
+    public var tokenBalanceLabel: String
+    public var drawingCredits: Int
+    public var resetCountdown: String
+    public var tokensUsed: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case planName, remainingPercent, fastRequestsRemaining, fastRequestsTotal
+        case tokenBalanceLabel, drawingCredits, resetCountdown, tokensUsed
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        planName = try c.decode(String.self, forKey: .planName)
+        remainingPercent = try c.decode(Int.self, forKey: .remainingPercent)
+        fastRequestsRemaining = try c.decode(Int.self, forKey: .fastRequestsRemaining)
+        fastRequestsTotal = try c.decode(Int.self, forKey: .fastRequestsTotal)
+        tokenBalanceLabel = try c.decode(String.self, forKey: .tokenBalanceLabel)
+        drawingCredits = try c.decode(Int.self, forKey: .drawingCredits)
+        resetCountdown = try c.decode(String.self, forKey: .resetCountdown)
+        tokensUsed = try c.decodeIfPresent(Int64.self, forKey: .tokensUsed) ?? 0
+    }
+
+    public init(
+        planName: String,
+        remainingPercent: Int,
+        fastRequestsRemaining: Int,
+        fastRequestsTotal: Int,
+        tokenBalanceLabel: String,
+        drawingCredits: Int,
+        resetCountdown: String,
+        tokensUsed: Int64 = 0
+    ) {
+        self.planName = planName
+        self.remainingPercent = remainingPercent
+        self.fastRequestsRemaining = fastRequestsRemaining
+        self.fastRequestsTotal = fastRequestsTotal
+        self.tokenBalanceLabel = tokenBalanceLabel
+        self.drawingCredits = drawingCredits
+        self.resetCountdown = resetCountdown
+        self.tokensUsed = tokensUsed
+    }
+}
+
+public struct ProviderUserConfig: Codable, Equatable, Sendable {
+    public var provider: String
+    public var baseUrl: String
+    public var defaultModel: String
+    public var customModels: [String]
+    public var hasApiKey: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case provider, baseUrl, defaultModel, customModels, hasApiKey
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        provider = try c.decodeIfPresent(String.self, forKey: .provider) ?? ""
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
+        customModels = try c.decodeIfPresent([String].self, forKey: .customModels) ?? []
+        hasApiKey = try c.decodeIfPresent(Bool.self, forKey: .hasApiKey) ?? false
+    }
+
+    public init(provider: String, baseUrl: String = "", defaultModel: String = "", customModels: [String] = [], hasApiKey: Bool = false) {
+        self.provider = provider
+        self.baseUrl = baseUrl
+        self.defaultModel = defaultModel
+        self.customModels = customModels
+        self.hasApiKey = hasApiKey
+    }
+}
+
+public struct WorkspaceScript: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var command: String
+    public var category: String
+    public var isRunning: Bool
+    public var pid: Int
+    public var lastOutput: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, command, category, icon, isRunning, status, pid, lastOutput, recentLogs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        command = try c.decodeIfPresent(String.self, forKey: .command) ?? ""
+        let cat = try c.decodeIfPresent(String.self, forKey: .category)
+        let ico = try c.decodeIfPresent(String.self, forKey: .icon)
+        category = (cat?.isEmpty == false ? cat : ico) ?? "dev"
+        let runningFlag = try c.decodeIfPresent(Bool.self, forKey: .isRunning)
+        let statusStr = (try c.decodeIfPresent(String.self, forKey: .status) ?? "").lowercased()
+        isRunning = runningFlag ?? (statusStr == "running")
+        pid = try c.decodeIfPresent(Int.self, forKey: .pid) ?? 0
+        let outStr = try c.decodeIfPresent(String.self, forKey: .lastOutput)
+        let logs = try c.decodeIfPresent([String].self, forKey: .recentLogs) ?? []
+        lastOutput = (outStr?.isEmpty == false ? outStr : (logs.isEmpty ? "" : logs.joined(separator: "\n"))) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(command, forKey: .command)
+        try c.encode(category, forKey: .category)
+        try c.encode(isRunning, forKey: .isRunning)
+        try c.encode(pid, forKey: .pid)
+        try c.encode(lastOutput, forKey: .lastOutput)
+    }
+
+    public init(id: String, name: String, command: String, category: String = "dev", isRunning: Bool = false, pid: Int = 0, lastOutput: String = "") {
+        self.id = id
+        self.name = name
+        self.command = command
+        self.category = category
+        self.isRunning = isRunning
+        self.pid = pid
+        self.lastOutput = lastOutput
+    }
+}
+
+public struct GitStatusSummary: Codable, Equatable, Sendable {
+    public var branch: String
+    public var ahead: Int
+    public var behind: Int
+    public var dirtyCount: Int
+    public var branches: [String]
+    public var hasGhCli: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case branch, ahead, behind, dirtyCount, branches, hasGhCli
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        branch = try c.decodeIfPresent(String.self, forKey: .branch) ?? "main"
+        ahead = try c.decodeIfPresent(Int.self, forKey: .ahead) ?? 0
+        behind = try c.decodeIfPresent(Int.self, forKey: .behind) ?? 0
+        dirtyCount = try c.decodeIfPresent(Int.self, forKey: .dirtyCount) ?? 0
+        branches = try c.decodeIfPresent([String].self, forKey: .branches) ?? []
+        hasGhCli = try c.decodeIfPresent(Bool.self, forKey: .hasGhCli) ?? false
+    }
+
+    public init(branch: String = "main", ahead: Int = 0, behind: Int = 0, dirtyCount: Int = 0, branches: [String] = [], hasGhCli: Bool = false) {
+        self.branch = branch
+        self.ahead = ahead
+        self.behind = behind
+        self.dirtyCount = dirtyCount
+        self.branches = branches
+        self.hasGhCli = hasGhCli
+    }
+}
+
+public struct PullRequestSummary: Identifiable, Codable, Equatable, Sendable {
+    public var id: Int { number }
+    public var number: Int
+    public var title: String
+    public var state: String
+    public var headRefName: String
+    public var url: String
+    public var author: String
+
+    enum CodingKeys: String, CodingKey {
+        case number, title, state, headRefName, branch, url, author
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        number = try c.decodeIfPresent(Int.self, forKey: .number) ?? 0
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "OPEN"
+        let head = try c.decodeIfPresent(String.self, forKey: .headRefName)
+        let br = try c.decodeIfPresent(String.self, forKey: .branch)
+        headRefName = (head?.isEmpty == false ? head : br) ?? ""
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+        author = try c.decodeIfPresent(String.self, forKey: .author) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(number, forKey: .number)
+        try c.encode(title, forKey: .title)
+        try c.encode(state, forKey: .state)
+        try c.encode(headRefName, forKey: .headRefName)
+        try c.encode(url, forKey: .url)
+        try c.encode(author, forKey: .author)
+    }
+}
+
+public struct IssueSummary: Identifiable, Codable, Equatable, Sendable {
+    public var id: Int { number }
+    public var number: Int
+    public var title: String
+    public var state: String
+    public var url: String
+
+    enum CodingKeys: String, CodingKey {
+        case number, title, state, url
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        number = try c.decodeIfPresent(Int.self, forKey: .number) ?? 0
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "OPEN"
+        url = try c.decodeIfPresent(String.self, forKey: .url) ?? ""
+    }
+}
+
+public enum HostOsKind: String, Codable, Sendable, CaseIterable {
+    case MACOS, LINUX, WINDOWS
+}
+
+public struct ConnectedDevice: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var platform: String
+    public var statusLabel: String
+    public var isCurrent: Bool
+    public var osKind: HostOsKind
+
+    public init(id: String, name: String, platform: String, statusLabel: String, isCurrent: Bool, osKind: HostOsKind) {
+        self.id = id
+        self.name = name
+        self.platform = platform
+        self.statusLabel = statusLabel
+        self.isCurrent = isCurrent
+        self.osKind = osKind
+    }
+}
+
+public enum PinnableKind: String, Codable, Sendable, CaseIterable {
+    case FEATURE, PROJECT
+}
+
+public struct PinnableTile: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var subtitle: String
+    public var badge: String
+    public var icon: AppIconName
+    public var accentColor: String
+    public var kind: PinnableKind
+    public var targetId: String
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        badge: String,
+        icon: AppIconName,
+        accentColor: String,
+        kind: PinnableKind,
+        targetId: String
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.badge = badge
+        self.icon = icon
+        self.accentColor = accentColor
+        self.kind = kind
+        self.targetId = targetId
+    }
+}
+
+public struct MiniProgramItem: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var category: String
+    public var summary: String
+    public var icon: AppIconName
+    public var accentColor: String
+
+    public init(id: String, name: String, category: String, summary: String, icon: AppIconName, accentColor: String) {
+        self.id = id
+        self.name = name
+        self.category = category
+        self.summary = summary
+        self.icon = icon
+        self.accentColor = accentColor
+    }
+}
+
+public struct PluginExtension: Identifiable, Codable, Equatable, Sendable {
+    public var id: String
+    public var name: String
+    public var description: String
+    public var category: String
+    public var isEnabled: Bool
+    public var accentColor: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, description, category, isEnabled, accentColor
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        description = try c.decodeIfPresent(String.self, forKey: .description) ?? ""
+        category = try c.decodeIfPresent(String.self, forKey: .category) ?? "通用"
+        isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? false
+        accentColor = try c.decodeIfPresent(String.self, forKey: .accentColor) ?? "#4F46E5"
+    }
+
+    public init(id: String, name: String, description: String, category: String, isEnabled: Bool, accentColor: String) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.category = category
+        self.isEnabled = isEnabled
+        self.accentColor = accentColor
+    }
+}
+
+public struct WorkspaceSearchResult: Equatable, Sendable {
+    public var projects: [ProjectItem]
+    public var scheduledTasks: [ScheduledTaskItem]
+    public var sessions: [ChatSession]
+    public var bots: [BotContact]
+
+    public init(
+        projects: [ProjectItem],
+        scheduledTasks: [ScheduledTaskItem],
+        sessions: [ChatSession],
+        bots: [BotContact]
+    ) {
+        self.projects = projects
+        self.scheduledTasks = scheduledTasks
+        self.sessions = sessions
+        self.bots = bots
+    }
+}
+
+public enum RightInspectorTab: String, Codable, Sendable, CaseIterable {
+    case DIFF, AGENTS, INFO
+}
+
+public enum BotViewMode: String, Codable, Sendable, CaseIterable {
+    case CHAT, PROFILE, GROUP_PROFILE, CREATE_BOT, CREATE_GROUP
+}
+
+public enum BotNavEntry: Equatable, Sendable {
+    case chat(conversationId: String)
+    case botProfile(botId: String)
+    case groupProfile(conversationId: String)
+    case createBot
+    case createGroup
+    case contacts
+}
+
+public struct ToastItem: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var message: String
+
+    public init(id: String, message: String) {
+        self.id = id
+        self.message = message
+    }
+}
+
+public enum QuoteTarget: String, Codable, Sendable {
+    case CHAT, BOT
+}
+
+public struct ComposerQuoteInject: Equatable, Sendable {
+    public var seq: Int
+    public var target: QuoteTarget
+    public var text: String
+
+    public init(seq: Int, target: QuoteTarget, text: String) {
+        self.seq = seq
+        self.target = target
+        self.text = text
+    }
+}
+
+public struct AppState: Codable, Equatable, Sendable {
+    public var activeDockId: String
+    public var chatSubPage: ChatSubPage
+    public var activeSessionId: String
+    public var lastStandaloneSessionId: String
+    public var viewingProjectId: String?
+    public var returnToProjectsHubOnBack: Bool
+
+    public var activeBotSubTab: BotSubTab
+    public var activeBotConversationId: String?
+    public var botViewMode: BotViewMode
+    public var viewingBotProfileId: String?
+    public var viewingGroupProfileConvId: String?
+    public var botListFilter: BotListFilter
+    public var botSearchQuery: String
+    public var showOtherDevices: Bool
+    public var pendingBotJumpBubbleId: String?
+
+    public var themeMode: ThemeMode
+    public var chatFontScale: ChatFontScale
+    public var codeWordWrap: Bool
+    public var defaultWorkspaceIsolation: WorkspaceIsolationMode
+    public var sessionIsolationOverrides: [String: WorkspaceIsolationMode]
+    public var defaultProjectsRootPath: String
+    public var worktreeLocationMode: WorktreeLocationMode
+    public var defaultBranchPrefix: String
+    public var autoInitGitOnCreate: Bool
+    public var autoPullBeforeWorktree: Bool
+    public var hapticsEnabled: Bool
+    public var notifyOnApprovalRequired: Bool
+    public var notifyOnTaskComplete: Bool
+    public var keepBackgroundStreamAlive: Bool
+    public var localCacheBytes: Int
+
+    public var defaultProviderName: String
+    public var defaultModelName: String
+    public var defaultReasoningEffort: ReasoningEffort
+    public var defaultModelPermission: ModelPermission
+    public var defaultFastMode: Bool
+    public var defaultPlanMode: Bool
+    public var defaultMultiAgentMode: Bool
+
+    public var miniProgramScheme: MiniProgramScheme
+    public var activeMiniProgram: MiniProgramItem?
+
+    public var dockItems: [DockBarItem]
+    public var projects: [ProjectItem]
+    public var sessions: [ChatSession]
+    public var bots: [BotContact]
+    public var botConversations: [BotConversation]
+    public var quota: QuotaSnapshot
+    public var connectedDevices: [ConnectedDevice]
+    public var providerSubscriptions: [ProviderSubscriptionState]
+    public var pinnableTiles: [PinnableTile]
+    public var miniPrograms: [MiniProgramItem]
+    public var plugins: [PluginExtension]
+    public var scheduledTasks: [ScheduledTaskItem]
+    public var projectDrafts: [String: String]
+    public var projectAttachments: [String: [ComposerAttachment]]
+
+    public var sidebarOpen: Bool
+    public var rightPaneOpen: Bool
+    public var rightInspectorTab: RightInspectorTab
+    public var settingsOpen: Bool
+    public var settingsCategory: SettingsCategory
+    public var settingsEditingProjectId: String?
+    public var searchModalOpen: Bool
+    public var pairHostModalOpen: Bool
+    public var activePanelSection: String
+    public var customProjectSections: [String]?
+    public var customSessionSections: [String]?
+    public var midTurnSendModeStorage: MidTurnSendMode?
+    public var midTurnSendMode: MidTurnSendMode {
+        get { midTurnSendModeStorage ?? .QUEUE }
+        set { midTurnSendModeStorage = newValue }
+    }
+    public var hasUserExplicitDefaultModelStorage: Bool?
+    public var hasUserExplicitDefaultModel: Bool {
+        get {
+            hasUserExplicitDefaultModelStorage
+                ?? (defaultProviderName != "Claude" || (defaultModelName != "Claude 4.6 Opus" && defaultModelName != "Claude 4.6 Sonnet"))
+        }
+        set { hasUserExplicitDefaultModelStorage = newValue }
+    }
+    public var hasUserExplicitDefaultPermissionStorage: Bool?
+    public var hasUserExplicitDefaultPermission: Bool {
+        get { hasUserExplicitDefaultPermissionStorage ?? (defaultModelPermission != .AUTO_EDIT) }
+        set { hasUserExplicitDefaultPermissionStorage = newValue }
+    }
+    public var themeColorPresetStorage: ThemeColorPreset?
+    public var themeColorPreset: ThemeColorPreset {
+        get { themeColorPresetStorage ?? .OBSIDIAN }
+        set { themeColorPresetStorage = newValue }
+    }
+    public var customThemeColorHexStorage: String?
+    public var customThemeColorHex: String {
+        get { customThemeColorHexStorage ?? "#2563EB" }
+        set { customThemeColorHexStorage = newValue }
+    }
+    public var appLanguageStorage: AppLanguage?
+    public var appLanguage: AppLanguage {
+        get { appLanguageStorage ?? .ZH_CN }
+        set { appLanguageStorage = newValue }
+    }
+
+    public init(
+        activeDockId: String,
+        chatSubPage: ChatSubPage,
+        activeSessionId: String,
+        lastStandaloneSessionId: String,
+        viewingProjectId: String? = nil,
+        returnToProjectsHubOnBack: Bool = false,
+        activeBotSubTab: BotSubTab = .MESSAGES,
+        activeBotConversationId: String? = nil,
+        botViewMode: BotViewMode = .CHAT,
+        viewingBotProfileId: String? = nil,
+        viewingGroupProfileConvId: String? = nil,
+        botListFilter: BotListFilter = .ALL,
+        botSearchQuery: String = "",
+        showOtherDevices: Bool = false,
+        pendingBotJumpBubbleId: String? = nil,
+        themeMode: ThemeMode = .LIGHT,
+        chatFontScale: ChatFontScale = .STANDARD,
+        codeWordWrap: Bool = true,
+        defaultWorkspaceIsolation: WorkspaceIsolationMode = .WORKTREE,
+        sessionIsolationOverrides: [String: WorkspaceIsolationMode] = [:],
+        defaultProjectsRootPath: String = "~/Workspace",
+        worktreeLocationMode: WorktreeLocationMode = .CENTRAL_CACHE,
+        defaultBranchPrefix: String = "feat/",
+        autoInitGitOnCreate: Bool = true,
+        autoPullBeforeWorktree: Bool = true,
+        hapticsEnabled: Bool = true,
+        notifyOnApprovalRequired: Bool = true,
+        notifyOnTaskComplete: Bool = true,
+        keepBackgroundStreamAlive: Bool = true,
+        localCacheBytes: Int = 17_616_076,
+        defaultProviderName: String = "Claude",
+        defaultModelName: String = "Claude 4.6 Opus",
+        defaultReasoningEffort: ReasoningEffort = .HIGH,
+        defaultModelPermission: ModelPermission = .AUTO_EDIT,
+        defaultFastMode: Bool = false,
+        defaultPlanMode: Bool = false,
+        defaultMultiAgentMode: Bool = false,
+        miniProgramScheme: MiniProgramScheme = .DUAL_ACTIVE,
+        activeMiniProgram: MiniProgramItem? = nil,
+        dockItems: [DockBarItem],
+        projects: [ProjectItem],
+        sessions: [ChatSession],
+        bots: [BotContact],
+        botConversations: [BotConversation],
+        quota: QuotaSnapshot,
+        connectedDevices: [ConnectedDevice],
+        providerSubscriptions: [ProviderSubscriptionState],
+        pinnableTiles: [PinnableTile],
+        miniPrograms: [MiniProgramItem],
+        plugins: [PluginExtension],
+        scheduledTasks: [ScheduledTaskItem],
+        projectDrafts: [String: String] = [:],
+        projectAttachments: [String: [ComposerAttachment]] = [:],
+        sidebarOpen: Bool = true,
+        rightPaneOpen: Bool = false,
+        rightInspectorTab: RightInspectorTab = .DIFF,
+        settingsOpen: Bool = false,
+        settingsCategory: SettingsCategory = .APPEARANCE,
+        settingsEditingProjectId: String? = nil,
+        searchModalOpen: Bool = false,
+        pairHostModalOpen: Bool = false,
+        activePanelSection: String = "ALL",
+        customProjectSections: [String]? = nil,
+        customSessionSections: [String]? = nil,
+        midTurnSendMode: MidTurnSendMode = .QUEUE,
+        appLanguage: AppLanguage? = nil
+    ) {
+        self.activeDockId = activeDockId
+        self.chatSubPage = chatSubPage
+        self.activeSessionId = activeSessionId
+        self.lastStandaloneSessionId = lastStandaloneSessionId
+        self.viewingProjectId = viewingProjectId
+        self.returnToProjectsHubOnBack = returnToProjectsHubOnBack
+        self.activeBotSubTab = activeBotSubTab
+        self.activeBotConversationId = activeBotConversationId
+        self.botViewMode = botViewMode
+        self.viewingBotProfileId = viewingBotProfileId
+        self.viewingGroupProfileConvId = viewingGroupProfileConvId
+        self.botListFilter = botListFilter
+        self.botSearchQuery = botSearchQuery
+        self.showOtherDevices = showOtherDevices
+        self.pendingBotJumpBubbleId = pendingBotJumpBubbleId
+        self.themeMode = themeMode
+        self.chatFontScale = chatFontScale
+        self.codeWordWrap = codeWordWrap
+        self.defaultWorkspaceIsolation = defaultWorkspaceIsolation
+        self.sessionIsolationOverrides = sessionIsolationOverrides
+        self.defaultProjectsRootPath = defaultProjectsRootPath
+        self.worktreeLocationMode = worktreeLocationMode
+        self.defaultBranchPrefix = defaultBranchPrefix
+        self.autoInitGitOnCreate = autoInitGitOnCreate
+        self.autoPullBeforeWorktree = autoPullBeforeWorktree
+        self.hapticsEnabled = hapticsEnabled
+        self.notifyOnApprovalRequired = notifyOnApprovalRequired
+        self.notifyOnTaskComplete = notifyOnTaskComplete
+        self.keepBackgroundStreamAlive = keepBackgroundStreamAlive
+        self.localCacheBytes = localCacheBytes
+        self.defaultProviderName = defaultProviderName
+        self.defaultModelName = defaultModelName
+        self.defaultReasoningEffort = defaultReasoningEffort
+        self.defaultModelPermission = defaultModelPermission
+        self.defaultFastMode = defaultFastMode
+        self.defaultPlanMode = defaultPlanMode
+        self.defaultMultiAgentMode = defaultMultiAgentMode
+        self.miniProgramScheme = miniProgramScheme
+        self.activeMiniProgram = activeMiniProgram
+        self.dockItems = dockItems
+        self.projects = projects
+        self.sessions = sessions
+        self.bots = bots
+        self.botConversations = botConversations
+        self.quota = quota
+        self.connectedDevices = connectedDevices
+        self.providerSubscriptions = providerSubscriptions
+        self.pinnableTiles = pinnableTiles
+        self.miniPrograms = miniPrograms
+        self.plugins = plugins
+        self.scheduledTasks = scheduledTasks
+        self.projectDrafts = projectDrafts
+        self.projectAttachments = projectAttachments
+        self.sidebarOpen = sidebarOpen
+        self.rightPaneOpen = rightPaneOpen
+        self.rightInspectorTab = rightInspectorTab
+        self.settingsOpen = settingsOpen
+        self.settingsCategory = settingsCategory
+        self.settingsEditingProjectId = settingsEditingProjectId
+        self.searchModalOpen = searchModalOpen
+        self.pairHostModalOpen = pairHostModalOpen
+        self.activePanelSection = activePanelSection
+        self.customProjectSections = customProjectSections
+        self.customSessionSections = customSessionSections
+        self.midTurnSendModeStorage = midTurnSendMode
+        self.appLanguageStorage = appLanguage
+    }
+}

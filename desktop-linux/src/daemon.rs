@@ -1,0 +1,2197 @@
+use crate::crypto::{ClientKeyPair, NkV2Session, PairingOffer, random_nonce_b64url};
+use crate::models::*;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
+use tokio_tungstenite::tungstenite::Message;
+
+// ============================================================================
+// Events emitted from DaemonClient -> GTK UI Main Loop
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub enum DaemonEvent {
+    ConnectionChanged {
+        connected: bool,
+        safety_code: Option<String>,
+        host_info: Option<HostInfo>,
+        status_message: String,
+    },
+    Snapshot(WorkspaceSyncSnapshot),
+    Delta(DeltaPatch),
+    Notify(NotifyEvent),
+}
+
+// ============================================================================
+// Local `milod` Daemon Supervisor
+// ============================================================================
+
+pub struct DaemonSupervisor {
+    owned_child: Mutex<Option<Child>>,
+    active_port: AtomicU64,
+}
+
+#[allow(dead_code)]
+impl DaemonSupervisor {
+    pub fn new(port: u16) -> Self {
+        Self {
+            owned_child: Mutex::new(None),
+            active_port: AtomicU64::new(port as u64),
+        }
+    }
+
+    pub fn current_port(&self) -> u16 {
+        self.active_port.load(Ordering::Relaxed) as u16
+    }
+
+    pub fn locate_binary() -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("milod"));
+            }
+        }
+        if let Ok(env_bin) = std::env::var("MILO_DAEMON_BIN") {
+            if !env_bin.trim().is_empty() {
+                candidates.push(PathBuf::from(env_bin.trim()));
+            }
+        }
+        if let Some(home) = dirs::home_dir() {
+            candidates.push(home.join(".local/bin/milod"));
+        }
+        candidates.push(PathBuf::from("/usr/local/bin/milod"));
+        candidates.push(PathBuf::from("/usr/bin/milod"));
+        if let Ok(cwd) = std::env::current_dir() {
+            candidates.push(cwd.join("daemon/bin-linux-amd64/milod"));
+            candidates.push(cwd.join("../daemon/bin-linux-amd64/milod"));
+            candidates.push(cwd.join("daemon/bin/milod"));
+        }
+
+        for c in candidates {
+            if c.is_file() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(md) = fs::metadata(&c) {
+                        if md.permissions().mode() & 0o111 != 0 {
+                            return Some(c);
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                return Some(c);
+            }
+        }
+        None
+    }
+
+    pub async fn is_healthy(&self, http: &reqwest::Client, port: u16) -> bool {
+        let url = format!("http://127.0.0.1:{port}/v1/health");
+        match http.get(&url).timeout(Duration::from_millis(800)).send().await {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        }
+    }
+
+    pub async fn ensure_running(&self, http: &reqwest::Client, port: u16) -> bool {
+        self.active_port.store(port as u64, Ordering::Relaxed);
+        if self.is_healthy(http, port).await {
+            return true;
+        }
+        let Some(bin) = Self::locate_binary() else {
+            return false;
+        };
+        {
+            let mut guard = self.owned_child.lock().unwrap();
+            let already_alive = guard
+                .as_mut()
+                .map(|c| matches!(c.try_wait(), Ok(None)))
+                .unwrap_or(false);
+            if !already_alive {
+                let mut cmd = Command::new(&bin);
+                cmd.args(["-addr", &format!("0.0.0.0:{port}")]);
+                let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
+                let existing_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+                let enriched_path = format!(
+                    "{}/.local/bin:{}/.cargo/bin:{}/.bun/bin:/usr/local/bin:{}",
+                    home.display(),
+                    home.display(),
+                    home.display(),
+                    existing_path
+                );
+                cmd.env("PATH", enriched_path);
+
+                let log_dir = home.join(".milo");
+                let _ = fs::create_dir_all(&log_dir);
+                let log_path = log_dir.join("milod.log");
+                if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                    if let Ok(err_file) = file.try_clone() {
+                        cmd.stdout(Stdio::from(file));
+                        cmd.stderr(Stdio::from(err_file));
+                    } else {
+                        cmd.stdout(Stdio::null());
+                        cmd.stderr(Stdio::null());
+                    }
+                } else {
+                    cmd.stdout(Stdio::null());
+                    cmd.stderr(Stdio::null());
+                }
+                cmd.stdin(Stdio::null());
+
+                if let Ok(child) = cmd.spawn() {
+                    *guard = Some(child);
+                }
+            }
+        }
+
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            if self.is_healthy(http, port).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn terminate_if_owned(&self) {
+        if let Ok(mut guard) = self.owned_child.lock() {
+            if let Some(mut child) = guard.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Connection Target & Auth Helpers
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct ConnectionConfig {
+    pub ws_url: String,
+    pub device_token: Option<String>,
+    pub pinned_host_pub_key: Option<String>,
+}
+
+impl Default for ConnectionConfig {
+    fn default() -> Self {
+        Self {
+            ws_url: "ws://127.0.0.1:8787/ws".into(),
+            device_token: None,
+            pinned_host_pub_key: None,
+        }
+    }
+}
+
+pub fn is_loopback_host(host: Option<&str>) -> bool {
+    match host.map(|h| h.to_lowercase()) {
+        Some(h) if h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "[::1]" => true,
+        _ => false,
+    }
+}
+
+pub fn read_local_auth_token() -> Option<String> {
+    let home = dirs::home_dir()?;
+    let path = home.join(".milo/local_auth_token");
+    let raw = fs::read_to_string(path).ok()?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+pub fn derive_http_base(ws_url: &str) -> String {
+    if let Ok(mut u) = url::Url::parse(ws_url) {
+        let scheme = if u.scheme() == "wss" { "https" } else { "http" };
+        let _ = u.set_scheme(scheme);
+        u.set_path("");
+        u.set_query(None);
+        u.set_fragment(None);
+        return u.to_string().trim_end_matches('/').to_string();
+    }
+    "http://127.0.0.1:8787".to_string()
+}
+
+pub fn can_use_direct_http_transport(ws_url: &str) -> bool {
+    if let Ok(u) = url::Url::parse(ws_url) {
+        if u.scheme() == "wss" || u.scheme() == "https" {
+            return true;
+        }
+        return is_loopback_host(u.host_str());
+    }
+    false
+}
+
+pub fn effective_bearer_token(ws_url: &str, remote_token: Option<&str>) -> Option<String> {
+    if !can_use_direct_http_transport(ws_url) {
+        return None;
+    }
+    if let Ok(u) = url::Url::parse(ws_url) {
+        if is_loopback_host(u.host_str()) {
+            if let Some(local) = read_local_auth_token() {
+                return Some(local);
+            }
+        }
+    }
+    remote_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+// ============================================================================
+// 24ms Causal Streaming Chunk Coalescer
+// ============================================================================
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct SessionChunkKey {
+    session_id: String,
+    message_id: String,
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
+struct BotChunkKey {
+    bot_conv_id: String,
+    topic_id: String,
+    side_chat_id: String,
+    bubble_id: String,
+}
+
+#[derive(Default)]
+struct ChunkBuffers {
+    session_thinking: HashMap<SessionChunkKey, String>,
+    session_thinking_order: VecDeque<SessionChunkKey>,
+    session_message: HashMap<SessionChunkKey, String>,
+    session_message_order: VecDeque<SessionChunkKey>,
+    bot_thinking: HashMap<BotChunkKey, String>,
+    bot_thinking_order: VecDeque<BotChunkKey>,
+    bot_bubble: HashMap<BotChunkKey, String>,
+    bot_bubble_order: VecDeque<BotChunkKey>,
+}
+
+impl ChunkBuffers {
+    fn is_empty(&self) -> bool {
+        self.session_thinking_order.is_empty()
+            && self.session_message_order.is_empty()
+            && self.bot_thinking_order.is_empty()
+            && self.bot_bubble_order.is_empty()
+    }
+
+    fn push_delta(&mut self, delta: &DeltaPatch) -> bool {
+        if delta.text_replace.is_some() {
+            return false;
+        }
+        let Some(ref append) = delta.text_append else {
+            return false;
+        };
+        if append.is_empty() {
+            return false;
+        }
+        match delta.kind.as_str() {
+            "thinkingChunk" => {
+                if let (Some(sid), Some(mid)) = (&delta.session_id, &delta.message_id) {
+                    let key = SessionChunkKey {
+                        session_id: sid.clone(),
+                        message_id: mid.clone(),
+                    };
+                    if !self.session_thinking.contains_key(&key) {
+                        self.session_thinking_order.push_back(key.clone());
+                    }
+                    self.session_thinking.entry(key).or_default().push_str(append);
+                    return true;
+                }
+            }
+            "messageChunk" => {
+                if let (Some(sid), Some(mid)) = (&delta.session_id, &delta.message_id) {
+                    let key = SessionChunkKey {
+                        session_id: sid.clone(),
+                        message_id: mid.clone(),
+                    };
+                    if !self.session_message.contains_key(&key) {
+                        self.session_message_order.push_back(key.clone());
+                    }
+                    self.session_message.entry(key).or_default().push_str(append);
+                    return true;
+                }
+            }
+            "botThinkingChunk" => {
+                if let (Some(cid), Some(bid)) = (&delta.bot_conv_id, &delta.bubble_id) {
+                    let key = BotChunkKey {
+                        bot_conv_id: cid.clone(),
+                        topic_id: delta.topic_id.clone().unwrap_or_default(),
+                        side_chat_id: delta.side_chat_id.clone().unwrap_or_default(),
+                        bubble_id: bid.clone(),
+                    };
+                    if !self.bot_thinking.contains_key(&key) {
+                        self.bot_thinking_order.push_back(key.clone());
+                    }
+                    self.bot_thinking.entry(key).or_default().push_str(append);
+                    return true;
+                }
+            }
+            "botBubbleChunk" => {
+                if let (Some(cid), Some(bid)) = (&delta.bot_conv_id, &delta.bubble_id) {
+                    let key = BotChunkKey {
+                        bot_conv_id: cid.clone(),
+                        topic_id: delta.topic_id.clone().unwrap_or_default(),
+                        side_chat_id: delta.side_chat_id.clone().unwrap_or_default(),
+                        bubble_id: bid.clone(),
+                    };
+                    if !self.bot_bubble.contains_key(&key) {
+                        self.bot_bubble_order.push_back(key.clone());
+                    }
+                    self.bot_bubble.entry(key).or_default().push_str(append);
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    /// Drains in causal order: thinkingChunk -> messageChunk -> botThinkingChunk -> botBubbleChunk.
+    fn drain_causal(&mut self) -> Vec<DeltaPatch> {
+        let mut out = Vec::new();
+        while let Some(k) = self.session_thinking_order.pop_front() {
+            if let Some(txt) = self.session_thinking.remove(&k) {
+                if !txt.is_empty() {
+                    out.push(DeltaPatch {
+                        kind: "thinkingChunk".into(),
+                        session_id: Some(k.session_id),
+                        message_id: Some(k.message_id),
+                        text_append: Some(txt),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        while let Some(k) = self.session_message_order.pop_front() {
+            if let Some(txt) = self.session_message.remove(&k) {
+                if !txt.is_empty() {
+                    out.push(DeltaPatch {
+                        kind: "messageChunk".into(),
+                        session_id: Some(k.session_id),
+                        message_id: Some(k.message_id),
+                        text_append: Some(txt),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        while let Some(k) = self.bot_thinking_order.pop_front() {
+            if let Some(txt) = self.bot_thinking.remove(&k) {
+                if !txt.is_empty() {
+                    out.push(DeltaPatch {
+                        kind: "botThinkingChunk".into(),
+                        bot_conv_id: Some(k.bot_conv_id),
+                        topic_id: if k.topic_id.is_empty() { None } else { Some(k.topic_id) },
+                        side_chat_id: if k.side_chat_id.is_empty() { None } else { Some(k.side_chat_id) },
+                        bubble_id: Some(k.bubble_id),
+                        text_append: Some(txt),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        while let Some(k) = self.bot_bubble_order.pop_front() {
+            if let Some(txt) = self.bot_bubble.remove(&k) {
+                if !txt.is_empty() {
+                    out.push(DeltaPatch {
+                        kind: "botBubbleChunk".into(),
+                        bot_conv_id: Some(k.bot_conv_id),
+                        topic_id: if k.topic_id.is_empty() { None } else { Some(k.topic_id) },
+                        side_chat_id: if k.side_chat_id.is_empty() { None } else { Some(k.side_chat_id) },
+                        bubble_id: Some(k.bubble_id),
+                        text_append: Some(txt),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+        out
+    }
+}
+
+// ============================================================================
+// RPC Commands & Responses
+// ============================================================================
+
+enum ClientCommand {
+    Rpc {
+        method: String,
+        params: Value,
+        timeout: Duration,
+        reply: oneshot::Sender<Result<Value, String>>,
+    },
+    Reconnect(ConnectionConfig),
+    Shutdown,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairOfferInfo {
+    #[serde(default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub host_name: String,
+    #[serde(default)]
+    pub host_public_key: String,
+    #[serde(default)]
+    pub offer_uri: String,
+    #[serde(default)]
+    pub pairing_offer_uri: String,
+    #[serde(default)]
+    pub expires_at_unix: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PairExchangeResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub pending_approval: bool,
+    #[serde(default)]
+    pub approval_code: Option<String>,
+    #[serde(default)]
+    pub device_id: Option<String>,
+    #[serde(default)]
+    pub device_token: Option<String>,
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
+    pub host_name: Option<String>,
+    #[serde(default)]
+    pub host_pub_key: Option<String>,
+    #[serde(default)]
+    pub safety_fingerprint: Option<String>,
+    #[serde(default)]
+    pub endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    pub tailscale_endpoints: Option<Vec<String>>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UploadedAttachment {
+    pub file_name: String,
+    pub local_path: String,
+    pub download_path: String,
+    pub size_bytes: i64,
+    pub mime_type: String,
+}
+
+// ============================================================================
+// DaemonClient Handle (thread-safe, cloneable, drives Tokio background runtime)
+// ============================================================================
+
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct DaemonClient {
+    runtime: Arc<tokio::runtime::Runtime>,
+    cmd_tx: mpsc::UnboundedSender<ClientCommand>,
+    config: Arc<Mutex<ConnectionConfig>>,
+    supervisor: Arc<DaemonSupervisor>,
+    http: reqwest::Client,
+    connected: Arc<AtomicBool>,
+}
+
+#[allow(dead_code)]
+impl DaemonClient {
+    pub fn start(
+        initial_cfg: ConnectionConfig,
+        event_tx: std::sync::mpsc::Sender<DaemonEvent>,
+        wake_ui: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let runtime = Arc::new(
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(3)
+                .enable_all()
+                .build()
+                .expect("failed to start Tokio runtime"),
+        );
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .build()
+            .expect("failed to build reqwest client");
+        let supervisor = Arc::new(DaemonSupervisor::new(8787));
+        let config = Arc::new(Mutex::new(initial_cfg.clone()));
+        let connected = Arc::new(AtomicBool::new(false));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+
+        let sup_clone = supervisor.clone();
+        let http_clone = http.clone();
+        let cfg_clone = config.clone();
+        let conn_clone = connected.clone();
+
+        runtime.spawn(async move {
+            run_connection_loop(
+                initial_cfg,
+                cmd_rx,
+                event_tx,
+                wake_ui,
+                sup_clone,
+                http_clone,
+                cfg_clone,
+                conn_clone,
+            )
+            .await;
+        });
+
+        Self {
+            runtime,
+            cmd_tx,
+            config,
+            supervisor,
+            http,
+            connected,
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
+    pub fn current_config(&self) -> ConnectionConfig {
+        self.config.lock().unwrap().clone()
+    }
+
+    pub fn reconnect(&self, cfg: ConnectionConfig) {
+        *self.config.lock().unwrap() = cfg.clone();
+        let _ = self.cmd_tx.send(ClientCommand::Reconnect(cfg));
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.cmd_tx.send(ClientCommand::Shutdown);
+        // Do NOT kill milod if we want background Tailscale availability, OR only leave systemd running.
+        // Wait: if we spawned milod directly without systemd, keep it alive if detached or leave clean?
+        // Per QUALITY_STANDARD, clean subprocess lifecycle: if systemd runs milod, owned_child is None so nothing is killed.
+        let _ = &self.supervisor;
+    }
+
+    pub fn fire_rpc(&self, method: impl Into<String>, params: Value) {
+        let (tx, _rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ClientCommand::Rpc {
+            method: method.into(),
+            params,
+            timeout: Duration::from_secs(12),
+            reply: tx,
+        });
+    }
+
+    pub fn call_rpc_future(
+        &self,
+        method: impl Into<String>,
+        params: Value,
+        timeout_secs: u64,
+    ) -> oneshot::Receiver<Result<Value, String>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = self.cmd_tx.send(ClientCommand::Rpc {
+            method: method.into(),
+            params,
+            timeout: Duration::from_secs(timeout_secs),
+            reply: tx,
+        });
+        rx
+    }
+
+    pub fn fetch_pair_offer_future(&self, rotate: bool) -> oneshot::Receiver<Result<PairOfferInfo, String>> {
+        let (tx, rx) = oneshot::channel();
+        let cfg = self.current_config();
+        let http = self.http.clone();
+        self.runtime.spawn(async move {
+            let base = derive_http_base(&cfg.ws_url);
+            let url = format!("{base}/v1/pair/offer");
+            let mut req = if rotate {
+                http.post(&url)
+            } else {
+                http.get(&url)
+            }
+            .timeout(Duration::from_secs(5));
+            if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
+                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            let res = match req.send().await {
+                Ok(resp) => {
+                    if resp.status().is_success() {
+                        resp.json::<PairOfferInfo>()
+                            .await
+                            .map_err(|e| format!("解析配对信息失败: {e}"))
+                    } else {
+                        Err(format!("获取配对信息失败: HTTP {}", resp.status()))
+                    }
+                }
+                Err(e) => Err(format!("无法连接守护进程: {e}")),
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    pub fn exchange_remote_pair_future(
+        &self,
+        offer_or_endpoint: String,
+        device_name: String,
+    ) -> oneshot::Receiver<Result<(PairExchangeResult, String, Option<String>), String>> {
+        let (tx, rx) = oneshot::channel();
+        let http = self.http.clone();
+        self.runtime.spawn(async move {
+            let trimmed = offer_or_endpoint.trim().to_string();
+            let (base_http, ws_url, offer_token, pinned_pk) =
+                if trimmed.contains("offer=") || trimmed.starts_with("milo://") {
+                    match PairingOffer::decode_uri(&trimmed, true) {
+                        Ok(offer) => {
+                            let ws = offer
+                                .ts
+                                .as_ref()
+                                .and_then(|v| v.first().cloned())
+                                .or_else(|| offer.ep.as_ref().and_then(|v| v.first().cloned()))
+                                .or_else(|| offer.tu.clone())
+                                .unwrap_or_default();
+                            if ws.is_empty() {
+                                let _ = tx.send(Err("配对链接中没有可用地址".into()));
+                                return;
+                            }
+                            let norm_ws = normalize_ws_url(&ws);
+                            let http_base = derive_http_base(&norm_ws);
+                            (
+                                http_base,
+                                norm_ws,
+                                offer.ot.unwrap_or_default(),
+                                Some(offer.pk),
+                            )
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                } else {
+                    let ws = normalize_ws_url(&trimmed);
+                    let http_base = derive_http_base(&ws);
+                    (http_base, ws, String::new(), None)
+                };
+
+            let client_kp = ClientKeyPair::generate();
+            let body = json!({
+                "offerToken": offer_token,
+                "deviceName": device_name,
+                "osKind": "LINUX",
+                "platform": "Linux",
+                "clientPubKey": client_kp.pub_b64,
+            });
+
+            let parsed_res: Result<PairExchangeResult, String> =
+                if can_use_direct_http_transport(&ws_url) {
+                    let url = format!("{base_http}/v1/pair/exchange");
+                    let mut req = http
+                        .post(&url)
+                        .json(&body)
+                        .timeout(Duration::from_secs(8));
+                    if let Some(tok) = effective_bearer_token(&ws_url, None) {
+                        req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+                    }
+                    match req.send().await {
+                        Ok(resp) => resp
+                            .json::<PairExchangeResult>()
+                            .await
+                            .map_err(|e| format!("解析配对响应失败: {e}")),
+                        Err(e) => Err(format!("连接目标主机失败: {e}")),
+                    }
+                } else {
+                    exchange_pair_over_encrypted_ws(&ws_url, pinned_pk.as_deref(), &body).await
+                };
+
+            let res = match parsed_res {
+                Ok(parsed) => {
+                    if let Some(ref pinned) = pinned_pk {
+                        let p_trim = pinned.trim();
+                        if !p_trim.is_empty() {
+                            if let Some(ref got) = parsed.host_pub_key {
+                                let g_trim = got.trim();
+                                if !g_trim.is_empty() && g_trim != p_trim {
+                                    let _ = tx.send(Err(
+                                        "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）".into(),
+                                    ));
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    let pk = pinned_pk
+                        .filter(|s| !s.trim().is_empty())
+                        .or_else(|| parsed.host_pub_key.clone().filter(|s| !s.trim().is_empty()));
+                    Ok((parsed, ws_url, pk))
+                }
+                Err(e) => Err(e),
+            };
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    pub fn is_loopback_connection(&self) -> bool {
+        let cfg = self.current_config();
+        url::Url::parse(&cfg.ws_url)
+            .ok()
+            .map(|u| is_loopback_host(u.host_str()))
+            .unwrap_or(false)
+    }
+
+    pub fn current_cache_namespace(&self) -> String {
+        let cfg = self.current_config();
+        let raw = url::Url::parse(&cfg.ws_url)
+            .ok()
+            .and_then(|u| {
+                u.host_str()
+                    .map(|h| format!("{}_{}", h, u.port_or_known_default().unwrap_or(0)))
+            })
+            .unwrap_or_else(|| "default".into());
+        let safe: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(48)
+            .collect();
+        if safe.is_empty() {
+            "default".into()
+        } else {
+            safe
+        }
+    }
+
+    pub fn upload_attachment_with_progress(
+        &self,
+        path: PathBuf,
+        kind: String,
+        upload_id: String,
+        cancel: Arc<AtomicBool>,
+        on_progress: Arc<dyn Fn(i64, i64) + Send + Sync>,
+    ) -> oneshot::Receiver<Result<UploadedAttachment, String>> {
+        let (tx, rx) = oneshot::channel();
+        let cfg = self.current_config();
+        let http = self.http.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        self.runtime.spawn(async move {
+            let res = upload_attachment_impl(
+                &http,
+                &cfg,
+                &cmd_tx,
+                &path,
+                &kind,
+                &upload_id,
+                cancel,
+                on_progress,
+            )
+            .await;
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    #[allow(dead_code)]
+    pub fn upload_attachment_future(
+        &self,
+        path: PathBuf,
+        kind: String,
+    ) -> oneshot::Receiver<Result<UploadedAttachment, String>> {
+        let upload_id = format!("up_{}", uuid::Uuid::new_v4().simple());
+        self.upload_attachment_with_progress(
+            path,
+            kind,
+            upload_id,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(|_, _| {}),
+        )
+    }
+
+    pub fn abort_attachment_upload(&self, upload_id: String) {
+        let clean = upload_id.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        let cfg = self.current_config();
+        let http = self.http.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        self.runtime.spawn(async move {
+            abort_attachment_upload_impl(&http, &cfg, &cmd_tx, &clean).await;
+        });
+    }
+
+    pub fn fetch_attachment_thumb_future(
+        &self,
+        download_path_or_name: String,
+        dest_path: PathBuf,
+        max_dim: u32,
+    ) -> oneshot::Receiver<Result<PathBuf, String>> {
+        let (tx, rx) = oneshot::channel();
+        let cfg = self.current_config();
+        let http = self.http.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        self.runtime.spawn(async move {
+            let res = fetch_attachment_thumb_impl(
+                &http,
+                &cfg,
+                &cmd_tx,
+                &download_path_or_name,
+                &dest_path,
+                max_dim,
+            )
+            .await;
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    pub fn download_attachment_future(
+        &self,
+        download_path_or_name: String,
+        dest_path: PathBuf,
+    ) -> oneshot::Receiver<Result<PathBuf, String>> {
+        let (tx, rx) = oneshot::channel();
+        let cfg = self.current_config();
+        let http = self.http.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        self.runtime.spawn(async move {
+            let res =
+                download_attachment_impl(&http, &cfg, &cmd_tx, &download_path_or_name, &dest_path)
+                    .await;
+            let _ = tx.send(res);
+        });
+        rx
+    }
+}
+
+fn urlencoding_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn normalize_ws_url(raw: &str) -> String {
+    let t = raw.trim().replace("/v1/relay/host", "/v1/relay/client");
+    if t.is_empty() {
+        return "ws://127.0.0.1:8787/ws".to_string();
+    }
+    if t.starts_with("ws://")
+        || t.starts_with("wss://")
+        || t.starts_with("http://")
+        || t.starts_with("https://")
+    {
+        if let Ok(mut u) = url::Url::parse(&t) {
+            match u.scheme() {
+                "http" => {
+                    let _ = u.set_scheme("ws");
+                }
+                "https" => {
+                    let _ = u.set_scheme("wss");
+                }
+                _ => {}
+            }
+            let p = u.path().to_string();
+            if p.is_empty() || p == "/" {
+                u.set_path("/ws");
+            } else if p != "/ws" && !p.contains("/v1/relay/") && p.ends_with('/') {
+                u.set_path(&format!("{}/ws", p.trim_end_matches('/')));
+            }
+            return u.to_string();
+        }
+    }
+
+    let trimmed = t.trim_end_matches('/');
+    let host_port = if trimmed.starts_with('[') {
+        if trimmed.contains("]:") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}:8787")
+        }
+    } else if trimmed.matches(':').count() >= 2 {
+        format!("[{trimmed}]:8787")
+    } else if trimmed.contains(':') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}:8787")
+    };
+    format!("ws://{host_port}/ws")
+}
+
+async fn exchange_pair_over_encrypted_ws(
+    ws_url: &str,
+    pinned_pk: Option<&str>,
+    body: &Value,
+) -> Result<PairExchangeResult, String> {
+    let dial_url = match url::Url::parse(ws_url) {
+        Ok(mut u) => {
+            if (u.path() == "/ws" || u.path().contains("/v1/relay/"))
+                && !u.query().unwrap_or("").contains("e2ee=")
+            {
+                u.query_pairs_mut().append_pair("e2ee", "1");
+            }
+            u.to_string()
+        }
+        Err(_) => ws_url.to_string(),
+    };
+    let req = dial_url
+        .into_client_request()
+        .map_err(|e| format!("无效配对地址: {e}"))?;
+    let (ws_stream, _) = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| "配对握手超时".to_string())?
+    .map_err(|e| format!("无法连接目标主机: {e}"))?;
+
+    let (mut ws_sink, mut ws_read) = ws_stream.split();
+    let client_kp = ClientKeyPair::generate();
+    let client_nonce = random_nonce_b64url(32);
+    let upg_params = json!({
+        "clientPubKey": client_kp.pub_b64,
+        "protocol": "nk-v2",
+        "clientNonce": client_nonce,
+    });
+    let upg_payload = serde_json::to_string(&OutgoingRpc {
+        id: "pair_upg_1",
+        method: "e2ee.upgrade",
+        params: &upg_params,
+    })
+    .unwrap();
+    ws_sink
+        .send(Message::Text(upg_payload.into()))
+        .await
+        .map_err(|e| format!("发送加密握手失败: {e}"))?;
+
+    let msg = tokio::time::timeout(Duration::from_secs(4), ws_read.next())
+        .await
+        .map_err(|_| "E2EE 配对握手超时".to_string())?
+        .ok_or_else(|| "配对握手连接提前关闭".to_string())?
+        .map_err(|e| format!("配对握手读取错误: {e}"))?;
+    let txt = match msg {
+        Message::Text(s) => s.to_string(),
+        Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
+        _ => return Err("非文本 E2EE 握手响应".into()),
+    };
+    let env: RpcEnvelope =
+        serde_json::from_str(&txt).map_err(|e| format!("E2EE 响应解析失败: {e}"))?;
+    if env.ok != Some(true) {
+        let _ = ws_sink.close().await;
+        return Err(env.error.unwrap_or_else(|| "E2EE 握手被拒绝".into()));
+    }
+    let res = env.result.ok_or_else(|| "缺少 E2EE 握手结果".to_string())?;
+    if res.get("protocol").and_then(|v| v.as_str()).unwrap_or("") != "nk-v2" {
+        let _ = ws_sink.close().await;
+        return Err("目标主机不支持 nk-v2 端到端加密".into());
+    }
+    let host_pub = res
+        .get("hostPubKey")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "缺少宿主机公钥".to_string())?;
+    if let Some(p) = pinned_pk {
+        if !p.trim().is_empty() && p.trim() != host_pub.trim() {
+            let _ = ws_sink.close().await;
+            return Err("宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）".into());
+        }
+    }
+    let server_id = res.get("serverId").and_then(|v| v.as_str()).unwrap_or("");
+    let server_nonce = res
+        .get("serverNonce")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if server_nonce.trim().is_empty() {
+        let _ = ws_sink.close().await;
+        return Err("缺少服务端随机挑战数 serverNonce".into());
+    }
+    let mut e2ee =
+        NkV2Session::from_handshake(&client_kp, host_pub, server_id, &client_nonce, server_nonce)?;
+
+    let ex_raw = serde_json::to_vec(&OutgoingRpc {
+        id: "pair_ex_1",
+        method: "pair.exchange",
+        params: body,
+    })
+    .unwrap();
+    let sealed = e2ee.seal_frame(&ex_raw)?;
+    ws_sink
+        .send(Message::Text(sealed.into()))
+        .await
+        .map_err(|e| format!("发送加密配对请求失败: {e}"))?;
+
+    let reply_res = loop {
+        let next_msg = tokio::time::timeout(Duration::from_secs(6), ws_read.next())
+            .await
+            .map_err(|_| "等待加密配对响应超时".to_string())?
+            .ok_or_else(|| "配对通道已关闭".to_string())?
+            .map_err(|e| format!("读取加密配对响应失败: {e}"))?;
+        let wire = match next_msg {
+            Message::Text(s) => s.to_string(),
+            Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
+            Message::Ping(p) => {
+                let _ = ws_sink.send(Message::Pong(p)).await;
+                continue;
+            }
+            Message::Pong(_) => continue,
+            _ => return Err("配对通道关闭".into()),
+        };
+        let plain = e2ee.open_frame(&wire)?;
+        let rep_env: RpcEnvelope =
+            serde_json::from_slice(&plain).map_err(|e| format!("解析加密配对响应失败: {e}"))?;
+        if rep_env.id.as_deref() != Some("pair_ex_1") {
+            continue;
+        }
+        if rep_env.ok != Some(true) {
+            break Err(rep_env.error.unwrap_or_else(|| "配对被拒绝".into()));
+        }
+        let val = rep_env.result.unwrap_or(Value::Null);
+        let mut parsed: PairExchangeResult =
+            serde_json::from_value(val).map_err(|e| format!("解析配对结果失败: {e}"))?;
+        if parsed.host_pub_key.as_deref().unwrap_or("").trim().is_empty() {
+            parsed.host_pub_key = Some(host_pub.trim().to_string());
+        }
+        break Ok(parsed);
+    };
+    let _ = ws_sink.close().await;
+    reply_res
+}
+
+async fn abort_attachment_upload_impl(
+    http: &reqwest::Client,
+    cfg: &ConnectionConfig,
+    cmd_tx: &mpsc::UnboundedSender<ClientCommand>,
+    upload_id: &str,
+) {
+    if can_use_direct_http_transport(&cfg.ws_url) {
+        let base = derive_http_base(&cfg.ws_url);
+        let url = format!(
+            "{base}/v1/attachments?uploadId={}",
+            urlencoding_simple(upload_id)
+        );
+        let mut req = http.delete(&url).timeout(Duration::from_secs(8));
+        if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                return;
+            }
+        }
+    }
+    let (tx, rx) = oneshot::channel();
+    let _ = cmd_tx.send(ClientCommand::Rpc {
+        method: "attachment.uploadAbort".into(),
+        params: json!({ "uploadId": upload_id }),
+        timeout: Duration::from_secs(8),
+        reply: tx,
+    });
+    let _ = rx.await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_attachment_impl(
+    http: &reqwest::Client,
+    cfg: &ConnectionConfig,
+    cmd_tx: &mpsc::UnboundedSender<ClientCommand>,
+    path: &Path,
+    kind: &str,
+    upload_id: &str,
+    cancel: Arc<AtomicBool>,
+    on_progress: Arc<dyn Fn(i64, i64) + Send + Sync>,
+) -> Result<UploadedAttachment, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("CANCELLED".into());
+    }
+    let meta = tokio::fs::metadata(path)
+        .await
+        .map_err(|e| format!("读取文件属性失败: {e}"))?;
+    let file_size = meta.len() as i64;
+    if file_size > 512 * 1024 * 1024 {
+        return Err("附件超过 512 MiB 上限".into());
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct UploadResp {
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+        #[serde(default)]
+        file_name: Option<String>,
+        #[serde(default)]
+        local_path: Option<String>,
+        #[serde(default)]
+        download_path: Option<String>,
+        #[serde(default)]
+        size_bytes: Option<i64>,
+        #[serde(default)]
+        mime_type: Option<String>,
+    }
+
+    let base = derive_http_base(&cfg.ws_url);
+    let allow_http = can_use_direct_http_transport(&cfg.ws_url);
+
+    if allow_http {
+        if let Ok(file) = tokio::fs::File::open(path).await {
+            let cancel_c = cancel.clone();
+            let progress_c = on_progress.clone();
+            let total_c = file_size;
+            let state = (file, 0i64, Instant::now());
+            let stream = futures_util::stream::unfold(state, move |(mut f, mut sent, mut last_emit)| {
+                let cancel_inner = cancel_c.clone();
+                let progress_inner = progress_c.clone();
+                async move {
+                    if cancel_inner.load(Ordering::Relaxed) {
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "CANCELLED",
+                            )),
+                            (f, sent, last_emit),
+                        ));
+                    }
+                    let mut buf = vec![0u8; 64 * 1024];
+                    match f.read(&mut buf).await {
+                        Ok(0) => None,
+                        Ok(n) => {
+                            buf.truncate(n);
+                            sent += n as i64;
+                            if sent >= total_c || last_emit.elapsed() >= Duration::from_millis(80) {
+                                last_emit = Instant::now();
+                                progress_inner(sent, total_c.max(sent));
+                            }
+                            Some((Ok::<Vec<u8>, std::io::Error>(buf), (f, sent, last_emit)))
+                        }
+                        Err(e) => Some((Err(e), (f, sent, last_emit))),
+                    }
+                }
+            });
+            let url = format!(
+                "{base}/v1/attachments?name={}&kind={}",
+                urlencoding_simple(&name),
+                urlencoding_simple(kind)
+            );
+            let mut req = http
+                .post(&url)
+                .header("Content-Type", "application/octet-stream")
+                .header("X-Milo-Upload-Mode", "raw")
+                .header("Content-Length", file_size.to_string())
+                .timeout(Duration::from_secs(180))
+                .body(reqwest::Body::wrap_stream(stream));
+            if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
+                req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            match req.send().await {
+                Ok(resp) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("CANCELLED".into());
+                    }
+                    let status = resp.status();
+                    if status.is_success() {
+                        if let Ok(parsed) = resp.json::<UploadResp>().await {
+                            if parsed.ok {
+                                if let (Some(fn_), Some(lp), Some(dp)) =
+                                    (parsed.file_name, parsed.local_path, parsed.download_path)
+                                {
+                                    let final_sz = parsed.size_bytes.unwrap_or(file_size);
+                                    on_progress(final_sz, final_sz);
+                                    return Ok(UploadedAttachment {
+                                        file_name: fn_,
+                                        local_path: lp,
+                                        download_path: dp,
+                                        size_bytes: final_sz,
+                                        mime_type: parsed.mime_type.unwrap_or_default(),
+                                    });
+                                }
+                            } else if let Some(err) = parsed.error.filter(|s| !s.trim().is_empty()) {
+                                return Err(err);
+                            }
+                        }
+                    } else if status.as_u16() == 401 || status.as_u16() == 403 {
+                        return Err(format!("设备鉴权失效（HTTP {}），请重新配对", status.as_u16()));
+                    } else if status.as_u16() == 413 {
+                        return Err("附件体积超过宿主机 512 MiB 上限".into());
+                    }
+                }
+                Err(_) => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err("CANCELLED".into());
+                    }
+                }
+            }
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        return Err("CANCELLED".into());
+    }
+
+    // Fallback: streamed 512 KiB chunked E2EE WebSocket RPC (bounded O(1) RAM)
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("打开附件失败: {e}"))?;
+    let chunk_size = 512 * 1024;
+    let mut buf = vec![0u8; chunk_size];
+    let mut offset: i64 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            abort_attachment_upload_impl(http, cfg, cmd_tx, upload_id).await;
+            return Err("CANCELLED".into());
+        }
+        let mut read_len = 0usize;
+        while read_len < chunk_size {
+            let n = file
+                .read(&mut buf[read_len..])
+                .await
+                .map_err(|e| format!("读取附件分片失败: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            read_len += n;
+        }
+        let eof = read_len < chunk_size || (offset + read_len as i64) >= file_size;
+        let (tx, rx) = oneshot::channel();
+        let _ = cmd_tx.send(ClientCommand::Rpc {
+            method: "attachment.uploadChunk".into(),
+            params: json!({
+                "uploadId": upload_id,
+                "name": name,
+                "kind": kind,
+                "offset": offset,
+                "dataBase64": STANDARD.encode(&buf[..read_len]),
+                "eof": eof,
+            }),
+            timeout: Duration::from_secs(45),
+            reply: tx,
+        });
+        let val = match rx.await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                abort_attachment_upload_impl(http, cfg, cmd_tx, upload_id).await;
+                return Err(e);
+            }
+            Err(_) => {
+                abort_attachment_upload_impl(http, cfg, cmd_tx, upload_id).await;
+                return Err("上传通道断开".into());
+            }
+        };
+        if cancel.load(Ordering::Relaxed) {
+            abort_attachment_upload_impl(http, cfg, cmd_tx, upload_id).await;
+            return Err("CANCELLED".into());
+        }
+        offset += read_len as i64;
+        on_progress(offset, file_size.max(offset));
+        if eof {
+            let parsed: UploadResp =
+                serde_json::from_value(val).map_err(|e| format!("上传响应无效: {e}"))?;
+            if parsed.ok {
+                let final_sz = parsed.size_bytes.unwrap_or(file_size);
+                on_progress(final_sz, final_sz);
+                return Ok(UploadedAttachment {
+                    file_name: parsed.file_name.unwrap_or(name),
+                    local_path: parsed.local_path.unwrap_or_default(),
+                    download_path: parsed.download_path.unwrap_or_default(),
+                    size_bytes: final_sz,
+                    mime_type: parsed.mime_type.unwrap_or_default(),
+                });
+            }
+            return Err(parsed.error.unwrap_or_else(|| "附件分片上传失败".into()));
+        }
+    }
+}
+
+fn clean_attachment_file_name(download_path_or_name: &str) -> Option<String> {
+    let clean = download_path_or_name
+        .split('?')
+        .next()
+        .unwrap_or(download_path_or_name)
+        .trim();
+    let name = clean.rsplit('/').next().unwrap_or(clean).trim();
+    if name.is_empty() || name == "." || name == ".." || name.starts_with(".part_") {
+        return None;
+    }
+    Some(name.to_string())
+}
+
+async fn fetch_attachment_thumb_impl(
+    http: &reqwest::Client,
+    cfg: &ConnectionConfig,
+    cmd_tx: &mpsc::UnboundedSender<ClientCommand>,
+    download_path_or_name: &str,
+    dest_path: &Path,
+    max_dim: u32,
+) -> Result<PathBuf, String> {
+    if dest_path.is_file()
+        && fs::metadata(dest_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    {
+        return Ok(dest_path.to_path_buf());
+    }
+    let file_name = clean_attachment_file_name(download_path_or_name)
+        .ok_or_else(|| "无效的附件名称".to_string())?;
+    if let Some(parent) = dest_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let clamped = max_dim.clamp(64, 1024);
+    let part_path = dest_path.with_extension(format!("part_{}", uuid::Uuid::new_v4().simple()));
+
+    if can_use_direct_http_transport(&cfg.ws_url) {
+        let base = derive_http_base(&cfg.ws_url);
+        let url = format!(
+            "{base}/v1/attachments/{}/thumb?w={clamped}",
+            urlencoding_simple(&file_name)
+        );
+        let mut req = http.get(&url).timeout(Duration::from_secs(20));
+        if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Ok(resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if !bytes.is_empty() && tokio::fs::write(&part_path, &bytes).await.is_ok() {
+                        if tokio::fs::rename(&part_path, dest_path).await.is_ok() {
+                            return Ok(dest_path.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    let (tx, rx) = oneshot::channel();
+    let _ = cmd_tx.send(ClientCommand::Rpc {
+        method: "attachment.thumb".into(),
+        params: json!({
+            "fileName": file_name,
+            "path": download_path_or_name.trim(),
+            "maxDim": clamped,
+        }),
+        timeout: Duration::from_secs(20),
+        reply: tx,
+    });
+    let val = rx
+        .await
+        .map_err(|_| "缩略图拉取通道断开".to_string())??;
+    let b64 = val
+        .get("dataBase64")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "无缩略图数据".to_string())?;
+    let bytes = STANDARD
+        .decode(b64)
+        .map_err(|e| format!("缩略图解码失败: {e}"))?;
+    if bytes.is_empty() {
+        return Err("缩略图为空".into());
+    }
+    tokio::fs::write(&part_path, &bytes)
+        .await
+        .map_err(|e| format!("写入缩略图失败: {e}"))?;
+    tokio::fs::rename(&part_path, dest_path)
+        .await
+        .map_err(|e| format!("保存缩略图失败: {e}"))?;
+    Ok(dest_path.to_path_buf())
+}
+
+async fn download_attachment_impl(
+    http: &reqwest::Client,
+    cfg: &ConnectionConfig,
+    cmd_tx: &mpsc::UnboundedSender<ClientCommand>,
+    download_path_or_name: &str,
+    dest_path: &Path,
+) -> Result<PathBuf, String> {
+    if dest_path.is_file()
+        && fs::metadata(dest_path)
+            .map(|m| m.len() > 0)
+            .unwrap_or(false)
+    {
+        return Ok(dest_path.to_path_buf());
+    }
+    let file_name = clean_attachment_file_name(download_path_or_name)
+        .ok_or_else(|| "无效的附件名称".to_string())?;
+    if let Some(parent) = dest_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let part_path = dest_path.with_extension(format!("part_{}", uuid::Uuid::new_v4().simple()));
+
+    if can_use_direct_http_transport(&cfg.ws_url) {
+        let base = derive_http_base(&cfg.ws_url);
+        let url = format!("{base}/v1/attachments/{}", urlencoding_simple(&file_name));
+        let mut req = http.get(&url).timeout(Duration::from_secs(180));
+        if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Ok(mut resp) = req.send().await {
+            if resp.status().is_success() {
+                if let Ok(mut out) = tokio::fs::File::create(&part_path).await {
+                    let mut total: u64 = 0;
+                    let mut ok_stream = true;
+                    while let Ok(Some(chunk)) = resp.chunk().await {
+                        total += chunk.len() as u64;
+                        if total > 512 * 1024 * 1024 || out.write_all(&chunk).await.is_err() {
+                            ok_stream = false;
+                            break;
+                        }
+                    }
+                    if ok_stream && out.flush().await.is_ok() {
+                        drop(out);
+                        if tokio::fs::rename(&part_path, dest_path).await.is_ok() {
+                            return Ok(dest_path.to_path_buf());
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tokio::fs::remove_file(&part_path).await;
+    }
+
+    // Fallback: E2EE WebSocket chunked fetch
+    let mut out = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|e| format!("创建缓存文件失败: {e}"))?;
+    let mut offset: i64 = 0;
+    let chunk_len: i64 = 512 * 1024;
+    loop {
+        let (tx, rx) = oneshot::channel();
+        let _ = cmd_tx.send(ClientCommand::Rpc {
+            method: "attachment.fetchChunk".into(),
+            params: json!({
+                "fileName": file_name,
+                "path": download_path_or_name.trim(),
+                "offset": offset,
+                "length": chunk_len,
+            }),
+            timeout: Duration::from_secs(45),
+            reply: tx,
+        });
+        let val = match rx.await {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err("下载通道断开".into());
+            }
+        };
+        let b64 = val
+            .get("dataBase64")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let chunk = STANDARD
+            .decode(b64)
+            .map_err(|e| format!("附件分片解码失败: {e}"))?;
+        if offset + chunk.len() as i64 > 512 * 1024 * 1024 {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("附件超过 512 MiB 上限".into());
+        }
+        if !chunk.is_empty() {
+            out.write_all(&chunk)
+                .await
+                .map_err(|e| format!("写入附件缓存失败: {e}"))?;
+            offset += chunk.len() as i64;
+        }
+        let total = val.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0);
+        let eof = val.get("eof").and_then(|v| v.as_bool()).unwrap_or(false);
+        if eof || (chunk.is_empty() && total <= offset) {
+            out.flush()
+                .await
+                .map_err(|e| format!("刷盘失败: {e}"))?;
+            break;
+        }
+        if chunk.is_empty() {
+            let _ = tokio::fs::remove_file(&part_path).await;
+            return Err("附件下载提前中断".into());
+        }
+    }
+    drop(out);
+    tokio::fs::rename(&part_path, dest_path)
+        .await
+        .map_err(|e| format!("保存下载文件失败: {e}"))?;
+    Ok(dest_path.to_path_buf())
+}
+
+// ============================================================================
+// Persistent WebSocket Connection Loop with Fail-Closed E2EE & 24ms Coalescing
+// ============================================================================
+
+#[derive(Serialize)]
+struct OutgoingRpc<'a> {
+    id: &'a str,
+    method: &'a str,
+    params: &'a Value,
+}
+
+async fn run_connection_loop(
+    mut cfg: ConnectionConfig,
+    mut cmd_rx: mpsc::UnboundedReceiver<ClientCommand>,
+    event_tx: std::sync::mpsc::Sender<DaemonEvent>,
+    wake_ui: Arc<dyn Fn() + Send + Sync>,
+    supervisor: Arc<DaemonSupervisor>,
+    http: reqwest::Client,
+    shared_cfg: Arc<Mutex<ConnectionConfig>>,
+    connected_flag: Arc<AtomicBool>,
+) {
+    let emit = |ev: DaemonEvent| {
+        let _ = event_tx.send(ev);
+        wake_ui();
+    };
+
+    let mut req_counter: u64 = 0;
+    let mut last_rev: u64 = 0;
+    let mut last_server_id = String::new();
+
+    loop {
+        // Auto-start local milod if targeting loopback
+        if let Ok(u) = url::Url::parse(&cfg.ws_url) {
+            if is_loopback_host(u.host_str()) {
+                let port = u.port().unwrap_or(8787);
+                let _ = supervisor.ensure_running(&http, port).await;
+            }
+        }
+
+        // Build dial URL with ?e2ee=1
+        let dial_url = match url::Url::parse(&cfg.ws_url) {
+            Ok(mut u) => {
+                if (u.path() == "/ws" || u.path().contains("/v1/relay/"))
+                    && !u.query().unwrap_or("").contains("e2ee=")
+                {
+                    u.query_pairs_mut().append_pair("e2ee", "1");
+                }
+                u.to_string()
+            }
+            Err(_) => cfg.ws_url.clone(),
+        };
+
+        let mut request = match dial_url.clone().into_client_request() {
+            Ok(r) => r,
+            Err(e) => {
+                emit(DaemonEvent::ConnectionChanged {
+                    connected: false,
+                    safety_code: None,
+                    host_info: None,
+                    status_message: format!("无效地址: {e}"),
+                });
+                if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
+            if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
+                request.headers_mut().insert(AUTHORIZATION, hv);
+            }
+        }
+
+        let ws_stream = match tokio::time::timeout(
+            Duration::from_secs(6),
+            tokio_tungstenite::connect_async(request),
+        )
+        .await
+        {
+            Ok(Ok((stream, _resp))) => stream,
+            Ok(Err(e)) => {
+                connected_flag.store(false, Ordering::Relaxed);
+                emit(DaemonEvent::ConnectionChanged {
+                    connected: false,
+                    safety_code: None,
+                    host_info: None,
+                    status_message: format!("等待守护进程 ({e})"),
+                });
+                if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                    return;
+                }
+                continue;
+            }
+            Err(_) => {
+                connected_flag.store(false, Ordering::Relaxed);
+                emit(DaemonEvent::ConnectionChanged {
+                    connected: false,
+                    safety_code: None,
+                    host_info: None,
+                    status_message: "连接超时，正在重试…".into(),
+                });
+                if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let (mut ws_sink, mut ws_read) = ws_stream.split();
+
+        // Step 1: Fail-Closed Noise_NK-v2 E2EE Upgrade
+        let client_kp = ClientKeyPair::generate();
+        let client_nonce = random_nonce_b64url(32);
+        req_counter += 1;
+        let upg_id = format!("rpc_{req_counter}");
+        let upg_params = json!({
+            "clientPubKey": client_kp.pub_b64,
+            "protocol": "nk-v2",
+            "clientNonce": client_nonce,
+        });
+        let upg_payload = serde_json::to_string(&OutgoingRpc {
+            id: &upg_id,
+            method: "e2ee.upgrade",
+            params: &upg_params,
+        })
+        .unwrap();
+
+        if ws_sink.send(Message::Text(upg_payload.into())).await.is_err() {
+            if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                return;
+            }
+            continue;
+        }
+
+        let nk_result: Result<(NkV2Session, String), String> = async {
+            let msg = tokio::time::timeout(Duration::from_secs(3), ws_read.next())
+                .await
+                .map_err(|_| "E2EE 握手超时".to_string())?
+                .ok_or_else(|| "E2EE 握手时连接关闭".to_string())?
+                .map_err(|e| format!("E2EE 读取错误: {e}"))?;
+            let txt = match msg {
+                Message::Text(s) => s.to_string(),
+                Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
+                _ => return Err("非文本 E2EE 响应".into()),
+            };
+            let env: RpcEnvelope =
+                serde_json::from_str(&txt).map_err(|e| format!("E2EE 响应解析失败: {e}"))?;
+            if env.ok != Some(true) {
+                return Err(env.error.unwrap_or_else(|| "E2EE 握手被拒绝".into()));
+            }
+            let res = env.result.ok_or_else(|| "缺少 E2EE 握手结果".to_string())?;
+            let proto_ver = res.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+            if proto_ver != "nk-v2" {
+                return Err(format!("不支持的 E2EE 协议: {proto_ver}"));
+            }
+            let host_pub = res
+                .get("hostPubKey")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| "缺少宿主机公钥".to_string())?;
+            if let Some(ref pinned) = cfg.pinned_host_pub_key {
+                if !pinned.trim().is_empty() && pinned.trim() != host_pub.trim() {
+                    return Err("宿主机公钥指纹不匹配，已拒绝连接（Fail-Closed）".into());
+                }
+            }
+            let server_id = res
+                .get("serverId")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let server_nonce = res
+                .get("serverNonce")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if server_nonce.trim().is_empty() {
+                return Err("缺少服务端随机挑战数 serverNonce（Fail-Closed）".into());
+            }
+            let session = NkV2Session::from_handshake(
+                &client_kp,
+                host_pub,
+                &server_id,
+                &client_nonce,
+                server_nonce,
+            )?;
+            Ok((session, server_id))
+        }
+        .await;
+
+        let (mut e2ee, server_id) = match nk_result {
+            Ok(pair) => pair,
+            Err(err_msg) => {
+                let _ = ws_sink.close().await;
+                connected_flag.store(false, Ordering::Relaxed);
+                emit(DaemonEvent::ConnectionChanged {
+                    connected: false,
+                    safety_code: None,
+                    host_info: None,
+                    status_message: err_msg,
+                });
+                if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        if !last_server_id.is_empty() && !server_id.is_empty() && last_server_id != server_id {
+            last_rev = 0;
+        }
+        if !server_id.is_empty() {
+            last_server_id = server_id;
+        }
+        let safety_code = e2ee.safety_code.clone();
+
+        // Step 1.5: On non-loopback ws://, authenticate deviceToken exclusively inside nk-v2 E2EE!
+        if !can_use_direct_http_transport(&cfg.ws_url) {
+            if let Some(tok) = cfg
+                .device_token
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                req_counter += 1;
+                let auth_id = format!("rpc_{req_counter}");
+                let auth_params = json!({ "deviceToken": tok });
+                let auth_raw = serde_json::to_vec(&OutgoingRpc {
+                    id: &auth_id,
+                    method: "pair.auth",
+                    params: &auth_params,
+                })
+                .unwrap();
+                let Ok(sealed_auth) = e2ee.seal_frame(&auth_raw) else {
+                    let _ = ws_sink.close().await;
+                    continue;
+                };
+                if ws_sink.send(Message::Text(sealed_auth.into())).await.is_err() {
+                    continue;
+                }
+                let auth_check: Result<(), String> = async {
+                    loop {
+                        let msg = tokio::time::timeout(Duration::from_secs(4), ws_read.next())
+                            .await
+                            .map_err(|_| "加密身份认证超时".to_string())?
+                            .ok_or_else(|| "加密身份认证时连接关闭".to_string())?
+                            .map_err(|e| format!("加密身份认证读取错误: {e}"))?;
+                        let wire = match msg {
+                            Message::Text(s) => s.to_string(),
+                            Message::Binary(b) => {
+                                String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?
+                            }
+                            Message::Ping(p) => {
+                                let _ = ws_sink.send(Message::Pong(p)).await;
+                                continue;
+                            }
+                            Message::Pong(_) => continue,
+                            _ => return Err("加密身份认证通道关闭".into()),
+                        };
+                        let plain = e2ee.open_frame(&wire)?;
+                        let env: RpcEnvelope = serde_json::from_slice(&plain)
+                            .map_err(|e| format!("认证响应解析失败: {e}"))?;
+                        if env.id.as_deref() != Some(auth_id.as_str()) {
+                            continue;
+                        }
+                        if env.ok != Some(true) {
+                            let reason = env.error.unwrap_or_else(|| "设备令牌无效或已被撤销".into());
+                            return Err(format!("设备认证失败：{reason}"));
+                        }
+                        return Ok(());
+                    }
+                }
+                .await;
+
+                if let Err(auth_err) = auth_check {
+                    let _ = ws_sink.close().await;
+                    connected_flag.store(false, Ordering::Relaxed);
+                    emit(DaemonEvent::ConnectionChanged {
+                        connected: false,
+                        safety_code: None,
+                        host_info: None,
+                        status_message: auth_err,
+                    });
+                    if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Step 2: Send encrypted `hello`
+        req_counter += 1;
+        let hello_id = format!("rpc_{req_counter}");
+        let hello_params = json!({ "lastRev": last_rev });
+        let hello_raw = serde_json::to_vec(&OutgoingRpc {
+            id: &hello_id,
+            method: "hello",
+            params: &hello_params,
+        })
+        .unwrap();
+        let Ok(sealed_hello) = e2ee.seal_frame(&hello_raw) else {
+            let _ = ws_sink.close().await;
+            continue;
+        };
+        if ws_sink.send(Message::Text(sealed_hello.into())).await.is_err() {
+            continue;
+        }
+
+        // Active encrypted session loop
+        let mut pending: HashMap<String, (oneshot::Sender<Result<Value, String>>, tokio::time::Instant)> =
+            HashMap::new();
+        let mut chunks = ChunkBuffers::default();
+        let mut chunk_tick = tokio::time::interval(Duration::from_millis(24));
+        chunk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut ping_tick = tokio::time::interval(Duration::from_secs(20));
+        ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut resync_in_flight = false;
+        let mut should_exit = false;
+        let mut need_reconnect_now = false;
+        let mut disconnect_reason: Option<String> = None;
+
+        loop {
+            tokio::select! {
+                incoming = ws_read.next() => {
+                    let Some(frame_res) = incoming else {
+                        break;
+                    };
+                    let raw_text = match frame_res {
+                        Ok(Message::Text(t)) => t.to_string(),
+                        Ok(Message::Binary(b)) => match String::from_utf8(b.to_vec()) {
+                            Ok(s) => s,
+                            Err(_) => break,
+                        },
+                        Ok(Message::Ping(p)) => {
+                            let _ = ws_sink.send(Message::Pong(p)).await;
+                            continue;
+                        }
+                        Ok(Message::Pong(_)) => continue,
+                        Ok(Message::Close(_)) | Err(_) => break,
+                        _ => continue,
+                    };
+
+                    // Fail-closed E2EE decryption
+                    let plain = match e2ee.open_frame(&raw_text) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            let _ = ws_sink.close().await;
+                            break;
+                        }
+                    };
+                    let Ok(env) = serde_json::from_slice::<RpcEnvelope>(&plain) else {
+                        continue;
+                    };
+
+                    if env.id.as_deref() == Some(hello_id.as_str()) && env.ok == Some(false) {
+                        let reason = env
+                            .error
+                            .clone()
+                            .unwrap_or_else(|| "设备未授权或令牌已失效".into());
+                        disconnect_reason = Some(format!("同步握手被拒绝：{reason}"));
+                        let _ = ws_sink.close().await;
+                        break;
+                    }
+
+                    if let Some(ref rid) = env.id {
+                        if let Some((tx, _)) = pending.remove(rid) {
+                            if env.ok == Some(true) {
+                                let _ = tx.send(Ok(env.result.clone().unwrap_or(Value::Null)));
+                            } else {
+                                let msg = env.error.clone().unwrap_or_else(|| "操作失败".into());
+                                let _ = tx.send(Err(msg));
+                            }
+                        }
+                    }
+
+                    match env.kind.as_deref().unwrap_or("") {
+                        "sync.snapshot" => {
+                            chunks = ChunkBuffers::default();
+                            resync_in_flight = false;
+                            if let Some(snap) = env.snapshot {
+                                last_rev = snap.rev;
+                                let hi = snap.host_info.clone();
+                                let was = connected_flag.swap(true, Ordering::Relaxed);
+                                emit(DaemonEvent::Snapshot(snap));
+                                if !was {
+                                    emit(DaemonEvent::ConnectionChanged {
+                                        connected: true,
+                                        safety_code: Some(safety_code.clone()),
+                                        host_info: Some(hi),
+                                        status_message: "已连接".into(),
+                                    });
+                                }
+                            }
+                        }
+                        "sync.delta" => {
+                            if let Some(delta) = env.delta {
+                                if delta.rev > 0 && last_rev > 0 && delta.rev <= last_rev {
+                                    continue;
+                                }
+                                let gap = last_rev > 0 && delta.rev > last_rev + 1;
+                                if !gap && !resync_in_flight && delta.rev > last_rev {
+                                    last_rev = delta.rev;
+                                }
+                                if !gap && !resync_in_flight {
+                                    if chunks.push_delta(&delta) {
+                                        // Coalesced into 24ms buffer
+                                    } else {
+                                        for flushed in chunks.drain_causal() {
+                                            emit(DaemonEvent::Delta(flushed));
+                                        }
+                                        emit(DaemonEvent::Delta(delta));
+                                    }
+                                }
+                                if gap && !resync_in_flight {
+                                    resync_in_flight = true;
+                                    req_counter += 1;
+                                    let rid = format!("rpc_{req_counter}");
+                                    let raw = serde_json::to_vec(&OutgoingRpc {
+                                        id: &rid,
+                                        method: "hello",
+                                        params: &json!({"lastRev": 0}),
+                                    }).unwrap();
+                                    if let Ok(sealed) = e2ee.seal_frame(&raw) {
+                                        let _ = ws_sink.send(Message::Text(sealed.into())).await;
+                                    }
+                                }
+                            }
+                        }
+                        "sync.delta_batch" => {
+                            for flushed in chunks.drain_causal() {
+                                emit(DaemonEvent::Delta(flushed));
+                            }
+                            let was = connected_flag.swap(true, Ordering::Relaxed);
+                            if !was {
+                                emit(DaemonEvent::ConnectionChanged {
+                                    connected: true,
+                                    safety_code: Some(safety_code.clone()),
+                                    host_info: None,
+                                    status_message: "已连接".into(),
+                                });
+                            }
+                            let mut batch_gap = false;
+                            if let Some(deltas) = env.deltas {
+                                for d in deltas {
+                                    if d.rev > 0 && last_rev > 0 && d.rev <= last_rev {
+                                        continue;
+                                    }
+                                    if last_rev > 0 && d.rev > last_rev + 1 {
+                                        batch_gap = true;
+                                        break;
+                                    }
+                                    if !resync_in_flight && d.rev > last_rev {
+                                        last_rev = d.rev;
+                                    }
+                                    if !resync_in_flight {
+                                        emit(DaemonEvent::Delta(d));
+                                    }
+                                }
+                            }
+                            if batch_gap && !resync_in_flight {
+                                resync_in_flight = true;
+                                req_counter += 1;
+                                let rid = format!("rpc_{req_counter}");
+                                let raw = serde_json::to_vec(&OutgoingRpc {
+                                    id: &rid,
+                                    method: "hello",
+                                    params: &json!({"lastRev": 0}),
+                                }).unwrap();
+                                if let Ok(sealed) = e2ee.seal_frame(&raw) {
+                                    let _ = ws_sink.send(Message::Text(sealed.into())).await;
+                                }
+                            }
+                        }
+                        "notify" => {
+                            for flushed in chunks.drain_causal() {
+                                emit(DaemonEvent::Delta(flushed));
+                            }
+                            if let Some(n) = env.notify {
+                                emit(DaemonEvent::Notify(n));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(ClientCommand::Rpc { method, params, timeout, reply }) => {
+                            req_counter += 1;
+                            let rid = format!("rpc_{req_counter}");
+                            let raw = match serde_json::to_vec(&OutgoingRpc {
+                                id: &rid,
+                                method: &method,
+                                params: &params,
+                            }) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    let _ = reply.send(Err(e.to_string()));
+                                    continue;
+                                }
+                            };
+                            let sealed = match e2ee.seal_frame(&raw) {
+                                Ok(s) => s,
+                                Err(e) => {
+                                    let _ = reply.send(Err(e));
+                                    continue;
+                                }
+                            };
+                            pending.insert(rid.clone(), (reply, tokio::time::Instant::now() + timeout));
+                            if ws_sink.send(Message::Text(sealed.into())).await.is_err() {
+                                if let Some((tx, _)) = pending.remove(&rid) {
+                                    let _ = tx.send(Err("连接已断开".into()));
+                                }
+                                break;
+                            }
+                        }
+                        Some(ClientCommand::Reconnect(new_cfg)) => {
+                            cfg = new_cfg;
+                            *shared_cfg.lock().unwrap() = cfg.clone();
+                            last_rev = 0;
+                            need_reconnect_now = true;
+                            let _ = ws_sink.close().await;
+                            break;
+                        }
+                        Some(ClientCommand::Shutdown) | None => {
+                            should_exit = true;
+                            let _ = ws_sink.close().await;
+                            break;
+                        }
+                    }
+                }
+                _ = chunk_tick.tick() => {
+                    if !chunks.is_empty() {
+                        for flushed in chunks.drain_causal() {
+                            emit(DaemonEvent::Delta(flushed));
+                        }
+                    }
+                    // Expire timed-out RPC requests
+                    let now = tokio::time::Instant::now();
+                    let expired: Vec<String> = pending
+                        .iter()
+                        .filter(|(_, (_, deadline))| *deadline <= now)
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for k in expired {
+                        if let Some((tx, _)) = pending.remove(&k) {
+                            let _ = tx.send(Err("RPC 请求超时".into()));
+                        }
+                    }
+                }
+                _ = ping_tick.tick() => {
+                    req_counter += 1;
+                    let rid = format!("ping_{req_counter}");
+                    let raw = serde_json::to_vec(&OutgoingRpc {
+                        id: &rid,
+                        method: "ping",
+                        params: &json!({}),
+                    }).unwrap();
+                    if let Ok(sealed) = e2ee.seal_frame(&raw) {
+                        if ws_sink.send(Message::Text(sealed.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Flush remaining chunks & fail pending requests on disconnect
+        for flushed in chunks.drain_causal() {
+            emit(DaemonEvent::Delta(flushed));
+        }
+        for (_, (tx, _)) in pending.drain() {
+            let _ = tx.send(Err("守护进程连接已断开".into()));
+        }
+        connected_flag.store(false, Ordering::Relaxed);
+        emit(DaemonEvent::ConnectionChanged {
+            connected: false,
+            safety_code: None,
+            host_info: None,
+            status_message: disconnect_reason
+                .unwrap_or_else(|| "守护进程连接已断开，正在重连…".into()),
+        });
+
+        if should_exit {
+            return;
+        }
+        if !need_reconnect_now {
+            if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                return;
+            }
+        }
+    }
+}
+
+async fn wait_or_handle_idle(
+    cmd_rx: &mut mpsc::UnboundedReceiver<ClientCommand>,
+    cfg: &mut ConnectionConfig,
+    shared_cfg: &Arc<Mutex<ConnectionConfig>>,
+) -> bool {
+    let sleep = tokio::time::sleep(Duration::from_millis(1500));
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return true,
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(ClientCommand::Rpc { reply, .. }) => {
+                        let _ = reply.send(Err("守护进程未连接".into()));
+                    }
+                    Some(ClientCommand::Reconnect(new_cfg)) => {
+                        *cfg = new_cfg;
+                        *shared_cfg.lock().unwrap() = cfg.clone();
+                        return true;
+                    }
+                    Some(ClientCommand::Shutdown) | None => return false,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_normalize_ws_url_ipv6_relay_and_query() {
+        assert_eq!(normalize_ws_url("::1"), "ws://[::1]:8787/ws");
+        assert_eq!(normalize_ws_url("[::1]"), "ws://[::1]:8787/ws");
+        assert_eq!(normalize_ws_url("[::1]:9999"), "ws://[::1]:9999/ws");
+        assert_eq!(normalize_ws_url("100.64.0.22"), "ws://100.64.0.22:8787/ws");
+        assert_eq!(
+            normalize_ws_url("ws://relay.example.com/v1/relay/host?serverId=srv_1"),
+            "ws://relay.example.com/v1/relay/client?serverId=srv_1"
+        );
+        assert_eq!(
+            normalize_ws_url("https://demo.trycloudflare.com"),
+            "wss://demo.trycloudflare.com/ws"
+        );
+    }
+
+    #[test]
+    fn test_effective_bearer_token_blocks_cleartext_remote_ws() {
+        assert_eq!(
+            effective_bearer_token("ws://192.168.1.50:8787/ws", Some("secret_tok")),
+            None
+        );
+        assert_eq!(
+            effective_bearer_token("wss://demo.trycloudflare.com/ws", Some("secret_tok")),
+            Some("secret_tok".to_string())
+        );
+    }
+}

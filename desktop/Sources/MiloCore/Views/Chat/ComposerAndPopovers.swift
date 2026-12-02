@@ -1,0 +1,912 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Shared Menu Row & Unified Model Trigger Pill
+
+public struct MiloPopoverMenuRow<Leading: View>: View {
+    @Environment(\.miloPalette) private var palette
+    public let title: String
+    public var subtitle: String?
+    public var isSelected: Bool
+    public let leading: () -> Leading
+    public let action: () -> Void
+
+    @State private var isHovered = false
+
+    public init(
+        title: String,
+        subtitle: String? = nil,
+        isSelected: Bool = false,
+        @ViewBuilder leading: @escaping () -> Leading,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.isSelected = isSelected
+        self.leading = leading
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                leading()
+                    .frame(width: 18, height: 18)
+                Text(title)
+                    .font(.system(size: MiloTypography.base, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: MiloTypography.xs))
+                        .foregroundStyle(palette.textMuted)
+                }
+                if isSelected {
+                    MiloIconView(.CHECK, size: 14, lineWidth: 2.0)
+                        .foregroundStyle(palette.accent)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(height: 34)
+            .background(
+                isHovered ? palette.bgHover : (isSelected ? palette.bgActive.opacity(0.6) : Color.clear),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.miloRow)
+        .onHover { isHovered = $0 }
+    }
+}
+
+/// Unified composer trigger combining Model, Reasoning Effort, Fast mode, and Execution Permission.
+public struct MiloModelTriggerPill: View {
+    @Environment(\.miloPalette) private var palette
+    public let config: SessionModelConfig
+    public var showPermission: Bool
+    public let action: () -> Void
+
+    @State private var isHovered = false
+
+    public init(config: SessionModelConfig, showPermission: Bool = true, action: @escaping () -> Void) {
+        self.config = config
+        self.showPermission = showPermission
+        self.action = action
+    }
+
+    private var permissionColor: Color {
+        switch config.permission {
+        case .FULL_ACCESS:
+            return palette.isDark ? Color(hex: "#FB923C") : Color(hex: "#EA580C")
+        case .AUTO_EDIT:
+            return palette.accent
+        case .APPROVAL, .READ_ONLY:
+            return palette.textSecondary
+        }
+    }
+
+    public var body: some View {
+        let matchedOpt = SeedData.modelCatalog.first {
+            $0.provider == config.providerName && ($0.name == config.modelName || $0.slug == config.modelName)
+        } ?? SeedData.modelCatalog.first {
+            $0.name == config.modelName || $0.slug == config.modelName
+        }
+        let showEffortBadge = matchedOpt.map { !$0.supportedEfforts.isEmpty } ?? (config.reasoningEffort != .NONE)
+        let effortText = SeedData.effortLabel(for: config.reasoningEffort, provider: config.providerName)
+        let permText = SeedData.permissionShortLabel(config.permission)
+
+        Button(action: action) {
+            HStack(spacing: 6) {
+                ProviderLogoView(provider: config.providerName, size: 14)
+
+                Text(config.modelName)
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+
+                if config.fastMode {
+                    MiloIconView(.ZAP, size: 13)
+                        .foregroundStyle(palette.warning)
+                }
+
+                if showEffortBadge {
+                    Text("·")
+                        .font(.system(size: MiloTypography.sm))
+                        .foregroundStyle(palette.textMuted)
+
+                    Text(effortText)
+                        .font(.system(size: MiloTypography.sm))
+                        .foregroundStyle(palette.textSecondary)
+                }
+
+                if showPermission {
+                    Text("·")
+                        .font(.system(size: MiloTypography.sm))
+                        .foregroundStyle(palette.textMuted)
+
+                    Text(permText)
+                        .font(.system(size: MiloTypography.sm, weight: config.permission == .FULL_ACCESS ? .medium : .regular))
+                        .foregroundStyle(permissionColor)
+                }
+
+                MiloIconView(.CHEVRON_DOWN, size: 13)
+                    .foregroundStyle(palette.textMuted)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 30)
+            .background(
+                isHovered ? palette.bgElevated : Color.clear,
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.miloPlain)
+        .onHover { isHovered = $0 }
+        .help("切换模型、推理强度与执行权限")
+    }
+}
+
+// MARK: - Sleek Instant-Apply Model & Execution Popover
+
+public struct ModelSelectorPopoverView: View {
+    @Environment(\.miloPalette) private var palette
+    public let config: SessionModelConfig
+    public let store: AppStore
+    public let onApply: (String, String, ReasoningEffort, ModelPermission, Bool) -> Void
+    public let onClose: () -> Void
+
+    @State private var provider: String
+    @State private var modelName: String
+    @State private var effort: ReasoningEffort
+    @State private var permission: ModelPermission
+    @State private var fastMode: Bool
+
+    public init(
+        config: SessionModelConfig,
+        store: AppStore,
+        onApply: @escaping (String, String, ReasoningEffort, ModelPermission, Bool) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.config = config
+        self.store = store
+        self.onApply = onApply
+        self.onClose = onClose
+        _provider = State(initialValue: config.providerName)
+        _modelName = State(initialValue: config.modelName)
+        _effort = State(initialValue: config.reasoningEffort)
+        _permission = State(initialValue: config.permission)
+        _fastMode = State(initialValue: config.fastMode)
+    }
+
+    private var modelsForProvider: [ModelOption] {
+        store.modelCatalog.filter { $0.provider == provider }
+    }
+
+    private var selectedOption: ModelOption? {
+        modelsForProvider.first { $0.name == modelName || $0.slug == modelName }
+            ?? store.modelCatalog.first { $0.name == modelName || $0.slug == modelName }
+            ?? modelsForProvider.first
+    }
+
+    private func emitLiveChange() {
+        onApply(provider, modelName, effort, permission, fastMode)
+    }
+
+    private var availableProviders: [String] {
+        var list = store.availableProviders
+        for p in store.state.providerSubscriptions.map(\.provider) where !list.contains(p) {
+            list.append(p)
+        }
+        return list
+    }
+
+    @ViewBuilder
+    private var modelListRows: some View {
+        VStack(spacing: 2) {
+            ForEach(modelsForProvider) { opt in
+                ModelOptionRow(
+                    option: opt,
+                    isSelected: opt.name == modelName
+                ) {
+                    let prevProvider = provider
+                    let prevModel = modelName
+                    modelName = opt.name
+                    effort = store.resolveEffortForModelSwitch(
+                        providerName: provider,
+                        modelName: opt.name,
+                        fromProvider: prevProvider,
+                        fromModel: prevModel,
+                        currentEffort: effort
+                    )
+                    fastMode = fastMode && opt.supportsFastMode
+                    emitLiveChange()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func effortPillButton(_ ef: ReasoningEffort, fullWidth: Bool) -> some View {
+        let active = effort == ef
+        Button {
+            effort = ef
+            emitLiveChange()
+        } label: {
+            Text(SeedData.effortLabel(for: ef, provider: provider))
+                .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                .lineLimit(1)
+                .padding(.horizontal, fullWidth ? 6 : 11)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+                .frame(height: 25)
+                .background(
+                    active ? palette.segmentedActive : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.25 : 0.06) : .clear, radius: 1.5, y: 1)
+        }
+        .buttonStyle(.miloPlain)
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. Provider Segmented Bar
+            ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 3) {
+                ForEach(availableProviders, id: \.self) { p in
+                    let active = provider == p
+                    let enabled = store.isProviderEnabled(p)
+                    Button {
+                        let prevProvider = provider
+                        let prevModel = modelName
+                        provider = p
+                        if let next = store.modelCatalog.first(where: { $0.provider == p }) {
+                            modelName = next.name
+                            effort = store.resolveEffortForModelSwitch(
+                                providerName: p,
+                                modelName: next.name,
+                                fromProvider: prevProvider,
+                                fromModel: prevModel,
+                                currentEffort: effort
+                            )
+                            fastMode = fastMode && next.supportsFastMode
+                        }
+                        emitLiveChange()
+                    } label: {
+                        HStack(spacing: 4) {
+                            ProviderLogoView(provider: p, size: 13)
+                            Text(p)
+                                .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                        .opacity(enabled ? 1 : 0.45)
+                        .padding(.horizontal, 9)
+                        .frame(height: 30)
+                        .background(
+                            active ? palette.segmentedActive : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        )
+                        .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.28 : 0.07) : .clear, radius: 2, y: 1)
+                    }
+                    .buttonStyle(.miloPlain)
+                }
+            }
+            }
+            .padding(3)
+            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            // 2. Clean Model List (instant select, neutral highlight)
+            if modelsForProvider.count > 6 {
+                ScrollView(.vertical, showsIndicators: true) {
+                    modelListRows
+                }
+                .frame(maxHeight: 256)
+            } else {
+                modelListRows
+            }
+
+            Rectangle()
+                .fill(palette.border)
+                .frame(height: 1)
+
+            // 3. Unified Reasoning Effort + Execution Permission + Fast Mode
+            VStack(alignment: .leading, spacing: 11) {
+                if let opt = selectedOption {
+                    if opt.supportedEfforts.isEmpty {
+                        HStack(spacing: 10) {
+                            Text("推理强度")
+                                .font(.system(size: MiloTypography.sm, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+
+                            Spacer(minLength: 6)
+
+                            Text("内置自适应推理")
+                                .font(.system(size: MiloTypography.xs, weight: .medium))
+                                .foregroundStyle(palette.textMuted)
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(palette.segmentedTrack, in: Capsule())
+                        }
+                    } else if opt.supportedEfforts.count > 4 {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("推理强度")
+                                .font(.system(size: MiloTypography.sm, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+
+                            HStack(spacing: 2) {
+                                ForEach(opt.supportedEfforts, id: \.self) { ef in
+                                    effortPillButton(ef, fullWidth: true)
+                                }
+                            }
+                            .padding(2.5)
+                            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    } else {
+                        HStack(spacing: 10) {
+                            Text("推理强度")
+                                .font(.system(size: MiloTypography.sm, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+
+                            Spacer(minLength: 6)
+
+                            HStack(spacing: 2) {
+                                ForEach(opt.supportedEfforts, id: \.self) { ef in
+                                    effortPillButton(ef, fullWidth: false)
+                                }
+                            }
+                            .padding(2.5)
+                            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("执行权限")
+                            .font(.system(size: MiloTypography.sm, weight: .medium))
+                            .foregroundStyle(palette.textSecondary)
+                        Spacer()
+                        Text(SeedData.permissionMeta(permission).hint)
+                            .font(.system(size: MiloTypography.xs))
+                            .foregroundStyle(palette.textMuted)
+                    }
+
+                    HStack(spacing: 2) {
+                        ForEach(ModelPermission.allCases, id: \.self) { perm in
+                            let active = permission == perm
+                            let isFull = perm == .FULL_ACCESS
+                            let activeFg: Color = isFull
+                                ? (palette.isDark ? Color(hex: "#FB923C") : Color(hex: "#EA580C"))
+                                : palette.textPrimary
+                            Button {
+                                permission = perm
+                                emitLiveChange()
+                            } label: {
+                                Text(SeedData.permissionMeta(perm).label)
+                                    .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? activeFg : palette.textSecondary)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 27)
+                                    .background(
+                                        active ? palette.segmentedActive : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                    )
+                                    .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.25 : 0.06) : .clear, radius: 1.5, y: 1)
+                            }
+                            .buttonStyle(.miloPlain)
+                        }
+                    }
+                    .padding(2.5)
+                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                }
+
+                if selectedOption?.supportsFastMode == true {
+                    HStack {
+                        HStack(spacing: 6) {
+                            MiloIconView(.ZAP, size: 14)
+                                .foregroundStyle(palette.warning)
+                            Text("Fast 极速通道")
+                                .font(.system(size: MiloTypography.sm, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                        Spacer()
+                        MiloSwitch(isOn: fastMode) {
+                            fastMode.toggle()
+                            emitLiveChange()
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(13)
+        .frame(width: 396)
+        .miloPopoverChrome()
+    }
+}
+
+private struct ModelOptionRow: View {
+    @Environment(\.miloPalette) private var palette
+    let option: ModelOption
+    let isSelected: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 9) {
+                if isSelected {
+                    MiloIconView(.CHECK, size: 14, lineWidth: 2.1)
+                        .foregroundStyle(palette.textPrimary)
+                        .frame(width: 16)
+                } else {
+                    Color.clear.frame(width: 16, height: 14)
+                }
+
+                Text(option.name)
+                    .font(.system(size: MiloTypography.base, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(palette.textPrimary)
+
+                Spacer(minLength: 8)
+
+                Text(option.tag)
+                    .font(.system(size: MiloTypography.xs))
+                    .foregroundStyle(palette.textMuted)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 34)
+            .background(
+                isSelected ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
+                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        }
+        .buttonStyle(.miloRow)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Context Window Popover
+
+public struct ContextWindowPopoverView: View {
+    @Environment(\.miloPalette) private var palette
+    public let store: AppStore
+    public let draftText: String
+    public let attachmentCount: Int
+    public let sessionId: String?
+    public let onCompact: () -> Void
+    public let onClose: () -> Void
+
+    public init(
+        store: AppStore,
+        draftText: String,
+        attachmentCount: Int,
+        sessionId: String?,
+        onCompact: @escaping () -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.store = store
+        self.draftText = draftText
+        self.attachmentCount = attachmentCount
+        self.sessionId = sessionId
+        self.onCompact = onCompact
+        self.onClose = onClose
+    }
+
+    public var body: some View {
+        let breakdown = store.computeActiveContextBreakdown(
+            draftText: draftText,
+            stagedAttachmentCount: attachmentCount,
+            targetSessionId: sessionId
+        )
+        let pct = breakdown.usagePercent
+
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                ContextRingGaugeView(fraction: breakdown.usageFraction, size: 17)
+                Text("上下文窗口 · \(pct)%")
+                    .font(.system(size: MiloTypography.base, weight: .semibold))
+                Spacer()
+                Text("\(store.formatTokenCount(breakdown.usedTokens)) / \(store.formatTokenCount(breakdown.maxTokens))")
+                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                    .foregroundStyle(palette.textMuted)
+            }
+
+            GeometryReader { geo in
+                let total = CGFloat(max(1, breakdown.maxTokens))
+                HStack(spacing: 0) {
+                    Rectangle().fill(Color(hex: "#6366F1"))
+                        .frame(width: geo.size.width * CGFloat(breakdown.systemAndProjectTokens) / total)
+                    Rectangle().fill(palette.accent)
+                        .frame(width: geo.size.width * CGFloat(breakdown.historyTokens) / total)
+                    Rectangle().fill(palette.warning)
+                        .frame(width: geo.size.width * CGFloat(breakdown.draftTokens) / total)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(palette.bgElevated)
+                .clipShape(Capsule())
+            }
+            .frame(height: 6)
+
+            VStack(spacing: 7) {
+                statRow("系统与项目指令", store.formatTokenCount(breakdown.systemAndProjectTokens))
+                statRow("会话历史与工具输出", store.formatTokenCount(breakdown.historyTokens))
+                statRow("当前草稿与附件", store.formatTokenCount(breakdown.draftTokens))
+                statRow("剩余可用空间", store.formatTokenCount(breakdown.remainingTokens))
+            }
+
+            Button {
+                onCompact()
+                onClose()
+            } label: {
+                HStack(spacing: 6) {
+                    MiloIconView(.SPARKLE, size: 14)
+                    Text("压缩上下文")
+                        .font(.system(size: MiloTypography.sm, weight: .semibold))
+                }
+                .foregroundStyle(palette.bgSurface)
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
+                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.miloPlain)
+        }
+        .padding(14)
+        .frame(width: 300)
+        .miloPopoverChrome()
+    }
+
+    @ViewBuilder
+    private func statRow(_ label: String, _ val: String) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: MiloTypography.sm))
+                .foregroundStyle(palette.textSecondary)
+            Spacer()
+            Text(val)
+                .font(.system(size: MiloTypography.sm, weight: .medium))
+                .foregroundStyle(palette.textPrimary)
+        }
+    }
+}
+
+// MARK: - Fork Session Sheet
+
+public struct ForkSessionSheetView: View {
+    @Environment(\.miloPalette) private var palette
+    public let store: AppStore
+    public let session: ChatSession
+    public let upToMessageId: String?
+    public let onClose: () -> Void
+
+    enum ForkTarget { case sameProject, standalone, existingProject, newProject }
+
+    @State private var targetType: ForkTarget
+    @State private var selectedProjectId: String
+    @State private var newProjectName = ""
+    @State private var selectedUpToMessageId: String?
+
+    public init(store: AppStore, session: ChatSession, upToMessageId: String?, onClose: @escaping () -> Void) {
+        self.store = store
+        self.session = session
+        self.upToMessageId = upToMessageId
+        self.onClose = onClose
+        _targetType = State(initialValue: session.projectId != nil ? .sameProject : .standalone)
+        _selectedProjectId = State(initialValue: store.state.projects.first?.id ?? "")
+        _selectedUpToMessageId = State(initialValue: upToMessageId)
+    }
+
+    private func messagePickerLabel(index: Int, msg: ChatMessage) -> String {
+        let role = msg.isUser ? "我" : "AI"
+        let singleLine = msg.text
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let summary: String
+        if singleLine.isEmpty {
+            summary = msg.attachments.isEmpty ? "（空消息）" : "（\(msg.attachments.count) 个附件）"
+        } else if singleLine.count > 34 {
+            summary = String(singleLine.prefix(34)) + "…"
+        } else {
+            summary = singleLine
+        }
+        return "#\(index + 1) [\(role)] \(summary)"
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                MiloIconView(.FORK, size: 16)
+                Text("从当前节点分叉会话")
+                    .font(.system(size: MiloTypography.lg, weight: .semibold))
+                Spacer()
+                MiloIconButton(icon: .CLOSE, size: 14, action: onClose)
+            }
+
+            Text(selectedUpToMessageId == nil ? "完整复制当前会话全部上下文到新分支。" : "仅保留所选消息节点及之前的上下文开启新探索。")
+                .font(.system(size: MiloTypography.sm))
+                .foregroundStyle(palette.textSecondary)
+
+            if !session.messages.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("分叉截止消息节点")
+                        .font(.system(size: MiloTypography.sm, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                    Picker(
+                        "分叉截止消息节点",
+                        selection: Binding<String>(
+                            get: {
+                                if let mid = selectedUpToMessageId, session.messages.contains(where: { $0.id == mid }) {
+                                    return mid
+                                }
+                                return "__ALL__"
+                            },
+                            set: { selectedUpToMessageId = ($0 == "__ALL__" ? nil : $0) }
+                        )
+                    ) {
+                        Text("完整会话（全部 \(session.messages.count) 条消息）").tag("__ALL__")
+                        ForEach(Array(session.messages.enumerated()), id: \.element.id) { idx, msg in
+                            Text(messagePickerLabel(index: idx, msg: msg)).tag(msg.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+
+            if session.projectId != nil {
+                optionRow("保留在当前所属项目中", icon: .FOLDER_INPUT, selected: targetType == .sameProject) {
+                    targetType = .sameProject
+                }
+            }
+
+            optionRow("分叉为独立对话", icon: .FORK, selected: targetType == .standalone) {
+                targetType = .standalone
+            }
+
+            if !store.state.projects.isEmpty {
+                optionRow("放入其他已有项目", icon: .FOLDER, selected: targetType == .existingProject) {
+                    targetType = .existingProject
+                }
+
+                if targetType == .existingProject {
+                    let safeProjBinding = Binding<String>(
+                        get: {
+                            store.state.projects.contains(where: { $0.id == selectedProjectId })
+                                ? selectedProjectId
+                                : (store.state.projects.first?.id ?? "")
+                        },
+                        set: { selectedProjectId = $0 }
+                    )
+                    Picker("选择项目", selection: safeProjBinding) {
+                        ForEach(store.state.projects) { p in
+                            Text(p.name).tag(p.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .padding(.leading, 24)
+                }
+            }
+
+            optionRow("创建新项目并放入", icon: .PLUS, selected: targetType == .newProject) {
+                targetType = .newProject
+            }
+
+            if targetType == .newProject {
+                TextField("输入新项目名称…", text: $newProjectName)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: MiloTypography.base))
+                    .padding(10)
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                    .padding(.leading, 24)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消", action: onClose)
+                    .buttonStyle(.miloPlain)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+
+                Button("立即分叉") {
+                    switch targetType {
+                    case .sameProject:
+                        store.forkSessionFromMessage(sourceSessionId: session.id, upToMessageId: selectedUpToMessageId, targetProjectId: session.projectId)
+                    case .standalone:
+                        store.forkSessionFromMessage(sourceSessionId: session.id, upToMessageId: selectedUpToMessageId, targetProjectId: nil)
+                    case .existingProject:
+                        store.forkSessionFromMessage(sourceSessionId: session.id, upToMessageId: selectedUpToMessageId, targetProjectId: selectedProjectId.isEmpty ? nil : selectedProjectId)
+                    case .newProject:
+                        let res = store.forkSessionToNewProject(sourceSessionId: session.id, upToMessageId: selectedUpToMessageId, newProjectName: newProjectName)
+                        store.showToast("已分叉至新项目「\(res.project.name)」")
+                    }
+                    onClose()
+                }
+                .buttonStyle(.miloPlain)
+                .font(.system(size: MiloTypography.base, weight: .semibold))
+                .foregroundStyle(palette.bgSurface)
+                .padding(.horizontal, 16)
+                .frame(height: 36)
+                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10))
+            }
+        }
+        .padding(20)
+        .frame(width: 480)
+        .miloSheetChrome()
+        .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
+            onClose()
+            return .handled
+        }
+    }
+
+    @ViewBuilder
+    private func optionRow(_ title: String, icon: MiloIcon, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 10) {
+                MiloIconView(icon, size: 16)
+                Text(title)
+                    .font(.system(size: MiloTypography.base, weight: selected ? .semibold : .regular))
+                Spacer()
+                if selected {
+                    MiloCheckCircle(checked: true)
+                }
+            }
+            .foregroundStyle(selected ? palette.accent : palette.textPrimary)
+            .padding(11)
+            .background(selected ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.miloPlain)
+    }
+}
+
+/// Starts macOS system dictation (the same action as Edit › Start Dictation) for the
+/// currently focused text field. Call after focusing the composer.
+@MainActor
+public func startSystemDictation(store: AppStore) {
+    Task { @MainActor in
+        try? await Task.sleep(for: .milliseconds(60))
+        let handled = NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil)
+        if !handled {
+            store.showToast("无法启动听写，请在 系统设置 › 键盘 中开启听写")
+        }
+    }
+}
+
+@MainActor
+public func pickAttachmentsViaOpenPanel() -> [ComposerAttachment] {
+    let panel = NSOpenPanel()
+    panel.allowsMultipleSelection = true
+    panel.canChooseDirectories = false
+    panel.canChooseFiles = true
+    guard panel.runModal() == .OK else { return [] }
+    let baseTs = Int(Date().timeIntervalSince1970 * 1000)
+    return panel.urls.enumerated().map { idx, url in
+        ComposerAttachment(
+            id: "att_\(baseTs)_\(idx)",
+            kind: MiloAttachmentResolver.attachmentKind(for: url),
+            name: url.lastPathComponent,
+            uriString: url.absoluteString,
+            mimeType: MiloAttachmentResolver.mimeType(for: url),
+            sizeBytes: MiloAttachmentResolver.fileSize(for: url)
+        )
+    }
+}
+
+/// Extracts dropped or pasted file URLs and clipboard screenshots into ComposerAttachments without hijacking plain text paste.
+@MainActor
+public func extractPasteboardAttachments(_ pasteboard: NSPasteboard = .general) -> [ComposerAttachment] {
+    let baseTs = Int(Date().timeIntervalSince1970 * 1000)
+    if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+       !urls.isEmpty {
+        return urls.enumerated().compactMap { idx, url in
+            guard url.isFileURL, FileManager.default.fileExists(atPath: url.path) else { return nil }
+            var isDir: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir), !isDir.boolValue else {
+                return nil
+            }
+            return ComposerAttachment(
+                id: "att_paste_\(baseTs)_\(idx)",
+                kind: MiloAttachmentResolver.attachmentKind(for: url),
+                name: url.lastPathComponent,
+                uriString: url.absoluteString,
+                mimeType: MiloAttachmentResolver.mimeType(for: url),
+                sizeBytes: MiloAttachmentResolver.fileSize(for: url)
+            )
+        }
+    }
+
+    let plainString = pasteboard.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    guard plainString.isEmpty else { return [] }
+
+    let pngData: Data? = {
+        if let rawPNG = pasteboard.data(forType: .png), !rawPNG.isEmpty {
+            return rawPNG
+        }
+        if let rawTIFF = pasteboard.data(forType: .tiff),
+           let rep = NSBitmapImageRep(data: rawTIFF),
+           let converted = rep.representation(using: .png, properties: [:]) {
+            return converted
+        }
+        if let img = NSImage(pasteboard: pasteboard),
+           let tiff = img.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let converted = rep.representation(using: .png, properties: [:]) {
+            return converted
+        }
+        return nil
+    }()
+
+    guard let pngData, !pngData.isEmpty else { return [] }
+    let fm = FileManager.default
+    guard let cachesDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first else { return [] }
+    let pasteFolder = cachesDir
+        .appendingPathComponent("Milo", isDirectory: true)
+        .appendingPathComponent("PastedMedia", isDirectory: true)
+    try? fm.createDirectory(at: pasteFolder, withIntermediateDirectories: true)
+    let fileName = "clipboard_\(baseTs).png"
+    let destURL = pasteFolder.appendingPathComponent(fileName)
+    do {
+        try pngData.write(to: destURL, options: .atomic)
+    } catch {
+        return []
+    }
+    return [
+        ComposerAttachment(
+            id: "att_paste_img_\(baseTs)",
+            kind: .IMAGE,
+            name: fileName,
+            uriString: destURL.absoluteString,
+            mimeType: "image/png",
+            sizeBytes: Int64(pngData.count)
+        )
+    ]
+}
+
+/// Monitors Cmd+V while a composer field is focused so pasted images/files become attachments while plain text pastes normally.
+@MainActor
+public final class MiloPasteKeyCoordinator {
+    private var monitor: Any?
+    private var isActive: Bool = false
+    private var onPaste: (([ComposerAttachment]) -> Void)?
+
+    public init() {}
+
+    public func update(active: Bool, onPaste: (([ComposerAttachment]) -> Void)?) {
+        self.isActive = active
+        self.onPaste = onPaste
+        if active && monitor == nil {
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                guard mods == .command,
+                      event.charactersIgnoringModifiers?.lowercased() == "v" else {
+                    return event
+                }
+                let shouldConsume = MainActor.assumeIsolated {
+                    guard let self, self.isActive else { return false }
+                    let pasted = extractPasteboardAttachments(.general)
+                    guard !pasted.isEmpty else { return false }
+                    self.onPaste?(pasted)
+                    return true
+                }
+                return shouldConsume ? nil : event
+            }
+        } else if !active {
+            stop()
+        }
+    }
+
+    public func stop() {
+        isActive = false
+        if let monitor {
+            NSEvent.removeMonitor(monitor)
+            self.monitor = nil
+        }
+    }
+}
