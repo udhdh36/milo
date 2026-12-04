@@ -1,0 +1,171 @@
+name: Release Linux Desktop Packages
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing GitHub Release tag to attach Linux packages to (e.g. v2.35.8)"
+        required: true
+        default: "v2.35.8"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  linux-desktop-packages:
+    name: Build Linux GTK4 (.deb & .tar.gz)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version & tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install GTK4 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-4-dev pkg-config build-essential
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build Go daemon & CLI (milod + milo)
+        working-directory: daemon
+        run: |
+          mkdir -p ../dist/bin
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/bin/milod ./cmd/milod
+          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/bin/milo ./cmd/milo
+
+      - name: Build Linux GTK4 desktop client (milo-desktop)
+        working-directory: desktop-linux
+        run: |
+          cargo build --release
+          cp target/release/milo-desktop ../dist/bin/milo-desktop
+
+      - name: Package .deb and .tar.gz
+        run: |
+          set -euo pipefail
+          VER="${{ steps.meta.outputs.version }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+
+          ICON_DIR="dist/icons"
+          mkdir -p "$ICON_DIR"
+          ./dist/bin/milo-desktop --export-icons "$ICON_DIR"
+
+          # 1. Portable .tar.gz bundle
+          PORTABLE_NAME="Milo-${TAG}-linux-amd64"
+          PORTABLE_DIR="dist/${PORTABLE_NAME}"
+          mkdir -p "$PORTABLE_DIR/icons"
+          install -m 0755 dist/bin/milo-desktop "$PORTABLE_DIR/milo-desktop"
+          install -m 0755 dist/bin/milod "$PORTABLE_DIR/milod"
+          install -m 0755 dist/bin/milo "$PORTABLE_DIR/milo"
+          cp "$ICON_DIR"/*.png "$PORTABLE_DIR/icons/"
+          cp LICENSE README.md desktop-linux/README.md "$PORTABLE_DIR/" 2>/dev/null || cp LICENSE README.md "$PORTABLE_DIR/"
+          tar -C dist -czf "dist/${PORTABLE_NAME}.tar.gz" "${PORTABLE_NAME}"
+
+          # 2. Debian/Ubuntu .deb installer
+          DEB_NAME="Milo-${TAG}-linux-amd64.deb"
+          DEB_ROOT="dist/deb-root"
+          mkdir -p \
+            "$DEB_ROOT/DEBIAN" \
+            "$DEB_ROOT/usr/bin" \
+            "$DEB_ROOT/usr/lib/systemd/user" \
+            "$DEB_ROOT/usr/share/applications"
+
+          install -m 0755 dist/bin/milo-desktop "$DEB_ROOT/usr/bin/milo-desktop"
+          install -m 0755 dist/bin/milod "$DEB_ROOT/usr/bin/milod"
+          install -m 0755 dist/bin/milo "$DEB_ROOT/usr/bin/milo"
+
+          for sz in 64 128 256 512; do
+            mkdir -p "$DEB_ROOT/usr/share/icons/hicolor/${sz}x${sz}/apps"
+            install -m 0644 "$ICON_DIR/milo-${sz}.png" \
+              "$DEB_ROOT/usr/share/icons/hicolor/${sz}x${sz}/apps/com.nexusai.milo.desktop.png"
+            if [ -f "$ICON_DIR/milo-${sz}-dark.png" ]; then
+              install -m 0644 "$ICON_DIR/milo-${sz}-dark.png" \
+                "$DEB_ROOT/usr/share/icons/hicolor/${sz}x${sz}/apps/com.nexusai.milo.desktop-dark.png"
+            fi
+          done
+
+          printf '%s\n' \
+            "[Unit]" \
+            "Description=Milo Local AI Orchestration Daemon" \
+            "After=network-online.target" \
+            "" \
+            "[Service]" \
+            "Type=simple" \
+            "ExecStart=/usr/bin/milod -addr 0.0.0.0:8787" \
+            "Environment=\"DBUS_SESSION_BUS_ADDRESS=/dev/null\"" \
+            "Restart=on-failure" \
+            "RestartSec=2" \
+            "" \
+            "[Install]" \
+            "WantedBy=default.target" \
+            > "$DEB_ROOT/usr/lib/systemd/user/milod.service"
+
+          printf '%s\n' \
+            "[Desktop Entry]" \
+            "Name=Milo" \
+            "GenericName=Milo AI Workspace" \
+            "Comment=Milo Native AI Desktop Client (Rust + GTK4)" \
+            "Exec=/usr/bin/milo-desktop %u" \
+            "Icon=com.nexusai.milo.desktop" \
+            "Terminal=false" \
+            "Type=Application" \
+            "Categories=Development;Utility;Network;" \
+            "StartupWMClass=com.nexusai.milo.desktop" \
+            "MimeType=x-scheme-handler/milo;" \
+            "Keywords=AI;Milo;Chat;Agent;Codex;Claude;" \
+            > "$DEB_ROOT/usr/share/applications/com.nexusai.milo.desktop.desktop"
+
+          INSTALLED_KB=$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')
+          printf '%s\n' \
+            "Package: milo-desktop" \
+            "Version: ${VER}" \
+            "Section: utils" \
+            "Priority: optional" \
+            "Architecture: amd64" \
+            "Installed-Size: ${INSTALLED_KB}" \
+            "Depends: libc6, libgtk-4-1 (>= 4.12)" \
+            "Maintainer: Milo Team <188133967+udhdh36@users.noreply.github.com>" \
+            "Homepage: https://github.com/udhdh36/milo" \
+            "Description: Milo native AI workspace desktop client, daemon (milod), and CLI (milo)" \
+            " End-to-end encrypted cross-device AI workspace and multi-agent suite." \
+            " Includes the GTK4 desktop client, local Go orchestration daemon, and CLI." \
+            > "$DEB_ROOT/DEBIAN/control"
+
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/${DEB_NAME}"
+          ls -lh "dist/${DEB_NAME}" "dist/${PORTABLE_NAME}.tar.gz"
+
+      - name: Upload Linux packages to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              "dist/Milo-${TAG}-linux-amd64.deb" \
+              "dist/Milo-${TAG}-linux-amd64.tar.gz" \
+              --clobber
+          else
+            gh release create "$TAG" \
+              "dist/Milo-${TAG}-linux-amd64.deb" \
+              "dist/Milo-${TAG}-linux-amd64.tar.gz" \
+              --title "Milo ${TAG}" \
+              --generate-notes
+          fi
