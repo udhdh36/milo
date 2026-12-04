@@ -1311,6 +1311,7 @@ func isAsyncLongRPC(method string) bool {
 		"bench.run",
 		"sandbox.eval",
 		"subscriptions.refresh",
+		"models.refresh",
 		"provider.configure",
 		"provider.diagnose",
 		"git.status", "git.branches", "git.checkout", "git.commit",
@@ -4669,6 +4670,15 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 	case "subscriptions.refresh":
 		subs := s.Engine.RefreshSubscriptionsForce(ctx)
 		return reply(subs, "")
+
+	case "models.refresh":
+		subs := s.Engine.RefreshSubscriptionsForce(ctx)
+		snap := s.Store.Snapshot()
+		return reply(map[string]any{
+			"subscriptions": subs,
+			"modelCatalog":  snap.ModelCatalog,
+			"quota":         snap.Quota,
+		}, "")
 
 	case "subscriptions.toggle":
 		var p struct {

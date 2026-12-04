@@ -320,6 +320,7 @@ type codexUsageResult struct {
 	ResetLabel   string
 	Detail       string
 	Windows      []proto.QuotaWindow
+	Models       []proto.ModelOption
 }
 
 func startProcessGroupCmdWithStdin(ctx context.Context, bin string, args []string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, error) {
@@ -459,6 +460,127 @@ func parseCodexUsagePayloads(accountJSON, rateLimitsJSON []byte, now time.Time) 
 	return res
 }
 
+func parseCodexLiveModelList(modelsJSON []byte) []proto.ModelOption {
+	if len(modelsJSON) == 0 {
+		return nil
+	}
+	var payload struct {
+		Data []struct {
+			ID                        string `json:"id"`
+			Model                     string `json:"model"`
+			DisplayName               string `json:"displayName"`
+			Hidden                    bool   `json:"hidden"`
+			IsDefault                 bool   `json:"isDefault"`
+			ContextWindow             int    `json:"contextWindow"`
+			DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
+			SupportedReasoningEfforts []struct {
+				ReasoningEffort string `json:"reasoningEffort"`
+			} `json:"supportedReasoningEfforts"`
+			AdditionalSpeedTiers []string `json:"additionalSpeedTiers"`
+			ServiceTiers         []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"serviceTiers"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(modelsJSON, &payload) != nil || len(payload.Data) == 0 {
+		return nil
+	}
+	var out []proto.ModelOption
+	seen := map[string]bool{}
+	for _, m := range payload.Data {
+		if m.Hidden {
+			continue
+		}
+		slug := strings.TrimSpace(m.Model)
+		if slug == "" {
+			slug = strings.TrimSpace(m.ID)
+		}
+		if slug == "" || seen[slug] {
+			continue
+		}
+		seen[slug] = true
+
+		var rawEfforts []string
+		for _, re := range m.SupportedReasoningEfforts {
+			if tok, ok := parseReasoningEffortToken(re.ReasoningEffort); ok {
+				rawEfforts = append(rawEfforts, tok)
+			}
+		}
+		efforts := sortReasoningEfforts(rawEfforts)
+		if len(efforts) == 0 {
+			efforts, _ = FallbackSupportedEffortsForModel("ChatGPT", slug, m.DisplayName)
+		}
+		defEff, defOK := parseReasoningEffortToken(m.DefaultReasoningEffort)
+		hasDef := false
+		if defOK {
+			for _, e := range efforts {
+				if e == defEff {
+					hasDef = true
+					break
+				}
+			}
+		}
+		if !hasDef {
+			defEff = efforts[len(efforts)/2]
+		}
+
+		fast := false
+		for _, t := range m.AdditionalSpeedTiers {
+			if strings.EqualFold(t, "fast") {
+				fast = true
+				break
+			}
+		}
+		if !fast {
+			for _, st := range m.ServiceTiers {
+				if strings.EqualFold(st.ID, "priority") || strings.EqualFold(st.Name, "fast") {
+					fast = true
+					break
+				}
+			}
+		}
+		ctxWin := m.ContextWindow
+		if ctxWin <= 0 {
+			ctxWin = 256_000
+		}
+		name := strings.TrimSpace(m.DisplayName)
+		if name == "" {
+			name = slug
+		}
+		tag := "Codex CLI"
+		if m.IsDefault {
+			tag = "默认主力"
+		} else if fast {
+			tag = "支持极速"
+		}
+		var fastHint *string
+		if fast {
+			fastHint = strPtr("Codex Priority 优先算力通道，约 2x 响应速度")
+		}
+		opt := SanitizeModelOption(proto.ModelOption{
+			Provider:            "ChatGPT",
+			Slug:                slug,
+			Name:                name,
+			Tag:                 tag,
+			ContextWindowTokens: ctxWin,
+			SupportedEfforts:    efforts,
+			DefaultEffort:       defEff,
+			SupportsFastMode:    fast,
+			FastModeHint:        fastHint,
+		})
+		if m.IsDefault {
+			out = append([]proto.ModelOption{opt}, out...)
+		} else {
+			out = append(out, opt)
+		}
+	}
+	if len(out) > 32 {
+		out = out[:32]
+	}
+	return out
+}
+
 func probeCodexUsage(ctx context.Context, bin string) codexUsageResult {
 	if bin == "" {
 		return codexUsageResult{}
@@ -480,33 +602,48 @@ func probeCodexUsage(ctx context.Context, bin string) codexUsageResult {
 		`{"jsonrpc":"2.0","method":"initialized","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}`,
+		`{"jsonrpc":"2.0","id":4,"method":"model/list","params":{}}`,
 	}
 	for _, r := range reqs {
 		_, _ = io.WriteString(stdin, r+"\n")
 	}
 
 	var mu sync.Mutex
-	var accRaw, rlRaw json.RawMessage
+	var accRaw, rlRaw, modelsRaw json.RawMessage
+	var got2, got3, got4 bool
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		sc := bufio.NewScanner(stdout)
-		sc.Buffer(make([]byte, 32*1024), 512*1024)
+		sc.Buffer(make([]byte, 32*1024), 1024*1024)
 		for sc.Scan() {
 			var env struct {
 				ID     int             `json:"id"`
 				Result json.RawMessage `json:"result"`
+				Error  json.RawMessage `json:"error"`
 			}
 			if json.Unmarshal(sc.Bytes(), &env) == nil {
 				mu.Lock()
-				if env.ID == 2 && len(env.Result) > 0 {
-					accRaw = append([]byte(nil), env.Result...)
-				} else if env.ID == 3 && len(env.Result) > 0 {
-					rlRaw = append([]byte(nil), env.Result...)
+				switch env.ID {
+				case 2:
+					got2 = true
+					if len(env.Result) > 0 {
+						accRaw = append([]byte(nil), env.Result...)
+					}
+				case 3:
+					got3 = true
+					if len(env.Result) > 0 {
+						rlRaw = append([]byte(nil), env.Result...)
+					}
+				case 4:
+					got4 = true
+					if len(env.Result) > 0 {
+						modelsRaw = append([]byte(nil), env.Result...)
+					}
 				}
-				bothReady := len(accRaw) > 0 && len(rlRaw) > 0
+				allReady := got2 && got3 && got4
 				mu.Unlock()
-				if bothReady {
+				if allReady {
 					return
 				}
 			}
@@ -520,8 +657,11 @@ func probeCodexUsage(ctx context.Context, bin string) codexUsageResult {
 	mu.Lock()
 	accCopy := append([]byte(nil), accRaw...)
 	rlCopy := append([]byte(nil), rlRaw...)
+	modelsCopy := append([]byte(nil), modelsRaw...)
 	mu.Unlock()
-	return parseCodexUsagePayloads(accCopy, rlCopy, time.Now())
+	out := parseCodexUsagePayloads(accCopy, rlCopy, time.Now())
+	out.Models = parseCodexLiveModelList(modelsCopy)
+	return out
 }
 
 type agyUsageResult struct {
@@ -797,22 +937,23 @@ type acpThoughtLevelSpec struct {
 }
 
 func extractThoughtLevelSpec(configOpts []acpConfigOption) acpThoughtLevelSpec {
+	if len(configOpts) == 0 {
+		return acpThoughtLevelSpec{Found: false}
+	}
 	for _, co := range configOpts {
 		if co.ID != "thought_level" {
 			continue
 		}
-		seen := map[string]bool{}
-		opts := make([]string, 0, len(co.Options))
+		var rawOpts []string
 		for _, o := range co.Options {
-			tok := mapReasoningEffortToken(o.Value)
-			if tok != "" && !seen[tok] {
-				seen[tok] = true
-				opts = append(opts, tok)
+			if tok, ok := parseReasoningEffortToken(o.Value); ok {
+				rawOpts = append(rawOpts, tok)
 			}
 		}
+		opts := sortReasoningEfforts(rawOpts)
 		cur := ""
-		if strings.TrimSpace(co.CurrentValue) != "" {
-			cur = mapReasoningEffortToken(co.CurrentValue)
+		if curTok, ok := parseReasoningEffortToken(co.CurrentValue); ok {
+			cur = curTok
 		}
 		return acpThoughtLevelSpec{Found: true, Options: opts, CurrentValue: cur}
 	}
@@ -823,17 +964,18 @@ func normalizeAgyEfforts(spec acpThoughtLevelSpec) ([]string, string) {
 	if len(spec.Options) == 0 {
 		return make([]string, 0), "NONE"
 	}
-	efforts := make([]string, 0, len(spec.Options))
-	seen := map[string]bool{}
-	for _, raw := range spec.Options {
-		tok := mapReasoningEffortToken(raw)
-		if !seen[tok] {
-			seen[tok] = true
-			efforts = append(efforts, tok)
-		}
+	efforts := sortReasoningEfforts(spec.Options)
+	if len(efforts) == 0 {
+		return make([]string, 0), "NONE"
+	}
+	seen := make(map[string]bool, len(efforts))
+	for _, e := range efforts {
+		seen[e] = true
 	}
 	defEff := spec.CurrentValue
-	if defEff == "" || !seen[defEff] {
+	if curTok, ok := parseReasoningEffortToken(defEff); ok && seen[curTok] {
+		defEff = curTok
+	} else {
 		defEff = efforts[len(efforts)-1]
 	}
 	return efforts, defEff
@@ -862,6 +1004,9 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 				availEffortsByBase[key] = append(availEffortsByBase[key], extEff)
 			}
 		}
+		for key, list := range availEffortsByBase {
+			availEffortsByBase[key] = sortReasoningEfforts(list)
+		}
 	}
 
 	var modelOpt *acpConfigOption
@@ -888,19 +1033,26 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 
 			var efforts []string
 			var defEff string
-			if spec, ok := perModelTL[slug]; ok && spec.Found {
-				efforts, defEff = normalizeAgyEfforts(spec)
-			} else if slug == modelOpt.CurrentValue && initTL != nil {
-				efforts, defEff = normalizeAgyEfforts(*initTL)
-			} else if fb := availEffortsByBase[strings.ToLower(slug)]; len(fb) > 0 {
-				efforts = append([]string(nil), fb...)
-				defEff = efforts[len(efforts)-1]
-			} else {
+			if IsAdaptiveOnlyModel("Antigravity", slug, name) {
 				efforts = make([]string, 0)
 				defEff = "NONE"
+			} else {
+				if spec, ok := perModelTL[slug]; ok && spec.Found {
+					efforts, defEff = normalizeAgyEfforts(spec)
+				} else if slug == modelOpt.CurrentValue && initTL != nil && initTL.Found {
+					efforts, defEff = normalizeAgyEfforts(*initTL)
+				}
+				if len(efforts) == 0 {
+					if fb := availEffortsByBase[strings.ToLower(slug)]; len(fb) > 0 {
+						efforts = append([]string(nil), fb...)
+						defEff = efforts[len(efforts)-1]
+					} else {
+						efforts, defEff = FallbackSupportedEffortsForModel("Antigravity", slug, name)
+					}
+				}
 			}
 
-			info.Models = append(info.Models, proto.ModelOption{
+			info.Models = append(info.Models, SanitizeModelOption(proto.ModelOption{
 				Provider:            "Antigravity",
 				Slug:                slug,
 				Name:                name,
@@ -908,7 +1060,7 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 				ContextWindowTokens: 1_000_000,
 				SupportedEfforts:    efforts,
 				DefaultEffort:       defEff,
-			})
+			}))
 		}
 		return info
 	}
@@ -954,14 +1106,19 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 		g := groups[baseSlug]
 		efforts := make([]string, 0)
 		defEff := "NONE"
-		if len(g.efforts) > 0 {
-			efforts = append(efforts, g.efforts...)
+		if IsAdaptiveOnlyModel("Antigravity", g.slug, g.name) {
+			efforts = make([]string, 0)
+			defEff = "NONE"
+		} else if len(g.efforts) > 0 {
+			efforts = sortReasoningEfforts(g.efforts)
 			defEff = efforts[len(efforts)-1]
 			if strings.EqualFold(baseSlug, curBase) && curDefEff != "" && g.seenEff[curDefEff] {
 				defEff = curDefEff
 			}
+		} else {
+			efforts, defEff = FallbackSupportedEffortsForModel("Antigravity", g.slug, g.name)
 		}
-		info.Models = append(info.Models, proto.ModelOption{
+		info.Models = append(info.Models, SanitizeModelOption(proto.ModelOption{
 			Provider:            "Antigravity",
 			Slug:                g.slug,
 			Name:                g.name,
@@ -969,16 +1126,20 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 			ContextWindowTokens: 1_000_000,
 			SupportedEfforts:    efforts,
 			DefaultEffort:       defEff,
-		})
+		}))
 	}
 	return info
 }
 
+// probeAgyACP queries `agy acp` for the live canonical model catalog and per-model thought_level
+// options. `session/set_config_option` calls MUST be sent strictly one at a time on the shared
+// sessionId; pipelining them concurrently races on `session.model` inside `agy acp` and causes
+// tunable models (e.g. Gemini 4 Carbon, Claude Opus 5.5) to read Orchestrator's empty thought_level.
 func probeAgyACP(ctx context.Context, agyBin string) agyACPInfo {
 	if agyBin == "" {
 		return agyACPInfo{}
 	}
-	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	cmd, stdin, stdout, err := startProcessGroupCmdWithStdin(pctx, agyBin, []string{"acp"})
 	if err != nil {
@@ -1019,8 +1180,46 @@ func probeAgyACP(ctx context.Context, agyBin string) agyACPInfo {
 	}()
 
 	var newRes *acpSessionNewResult
-	pendingSlugs := map[int]string{}
+	var queueSlugs []string
+	activeReqID := 0
+	activeSlug := ""
+	nextID := 100
 	perModelTL := map[string]acpThoughtLevelSpec{}
+
+	sendNextModelProbe := func() bool {
+		if newRes == nil || len(queueSlugs) == 0 {
+			return false
+		}
+		slug := queueSlugs[0]
+		queueSlugs = queueSlugs[1:]
+		activeReqID = nextID
+		activeSlug = slug
+		nextID++
+		req, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      activeReqID,
+			"method":  "session/set_config_option",
+			"params": map[string]any{
+				"sessionId": newRes.SessionID,
+				"configId":  "model",
+				"value":     slug,
+			},
+		})
+		_, _ = io.WriteString(stdin, string(req)+"\n")
+		return true
+	}
+
+	sendSessionClose := func() {
+		if newRes != nil && newRes.SessionID != "" {
+			closeReq, _ := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      999,
+				"method":  "session/close",
+				"params":  map[string]any{"sessionId": newRes.SessionID},
+			})
+			_, _ = io.WriteString(stdin, string(closeReq)+"\n")
+		}
+	}
 
 	for {
 		select {
@@ -1061,57 +1260,34 @@ func probeAgyACP(ctx context.Context, agyBin string) agyACPInfo {
 					if modelOpt.CurrentValue != "" {
 						perModelTL[modelOpt.CurrentValue] = initSpec
 					}
-					nextID := 100
+					seenQueued := map[string]bool{}
 					for _, opt := range modelOpt.Options {
 						slug := strings.TrimSpace(opt.Value)
-						if slug == "" || slug == modelOpt.CurrentValue {
+						if slug == "" || slug == modelOpt.CurrentValue || seenQueued[slug] {
 							continue
 						}
-						req, _ := json.Marshal(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      nextID,
-							"method":  "session/set_config_option",
-							"params": map[string]any{
-								"sessionId": parsed.SessionID,
-								"configId":  "model",
-								"value":     slug,
-							},
-						})
-						pendingSlugs[nextID] = slug
-						nextID++
-						_, _ = io.WriteString(stdin, string(req)+"\n")
+						seenQueued[slug] = true
+						queueSlugs = append(queueSlugs, slug)
 					}
 				}
-				if len(pendingSlugs) == 0 {
-					if parsed.SessionID != "" {
-						closeReq, _ := json.Marshal(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      999,
-							"method":  "session/close",
-							"params":  map[string]any{"sessionId": parsed.SessionID},
-						})
-						_, _ = io.WriteString(stdin, string(closeReq)+"\n")
-					}
+				if !sendNextModelProbe() {
+					sendSessionClose()
 					return parseAgyACPModels(parsed, perModelTL)
 				}
-			} else if slug, waiting := pendingSlugs[env.ID]; waiting {
-				delete(pendingSlugs, env.ID)
+			} else if activeReqID != 0 && env.ID == activeReqID {
+				slug := activeSlug
+				activeReqID = 0
+				activeSlug = ""
 				var cfgRes struct {
 					ConfigOptions []acpConfigOption `json:"configOptions"`
 				}
 				if json.Unmarshal(env.Result, &cfgRes) == nil {
-					perModelTL[slug] = extractThoughtLevelSpec(cfgRes.ConfigOptions)
-				}
-				if len(pendingSlugs) == 0 && newRes != nil {
-					if newRes.SessionID != "" {
-						closeReq, _ := json.Marshal(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      999,
-							"method":  "session/close",
-							"params":  map[string]any{"sessionId": newRes.SessionID},
-						})
-						_, _ = io.WriteString(stdin, string(closeReq)+"\n")
+					if spec := extractThoughtLevelSpec(cfgRes.ConfigOptions); spec.Found {
+						perModelTL[slug] = spec
 					}
+				}
+				if !sendNextModelProbe() {
+					sendSessionClose()
 					return parseAgyACPModels(*newRes, perModelTL)
 				}
 			}

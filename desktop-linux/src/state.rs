@@ -448,7 +448,7 @@ impl AppState {
         self.scheduled_tasks = snap.scheduled_tasks;
         self.provider_subscriptions = snap.provider_subscriptions;
         if !snap.model_catalog.is_empty() {
-            self.model_catalog = snap.model_catalog;
+            self.model_catalog = sanitize_model_catalog(snap.model_catalog);
         }
         self.quota = snap.quota;
         self.connected_hosts = snap.connected_hosts;
@@ -827,7 +827,7 @@ impl AppState {
         }
         if let Some(mc) = delta.model_catalog {
             if !mc.is_empty() {
-                self.model_catalog = mc;
+                self.model_catalog = sanitize_model_catalog(mc);
             }
         }
         if let Some(hosts) = delta.connected_hosts {
@@ -3570,5 +3570,52 @@ mod theme_tests {
 
         assert_eq!(st.sessions[0].updated_at_ms, hist_ms);
         assert_eq!(st.bot_conversations[0].updated_at_ms, hist_ms);
+    }
+
+    #[test]
+    fn model_catalog_sanitization_heals_poisoned_tunable_models_and_preserves_adaptive_only() {
+        let mut st = AppState::new(false);
+        st.apply_snapshot(WorkspaceSyncSnapshot {
+            rev: 2,
+            model_catalog: vec![
+                ModelOption {
+                    provider: "Antigravity".into(),
+                    slug: Some("gemini-4-carbon".into()),
+                    name: "Gemini 4 Carbon".into(),
+                    tag: "AGY CLI".into(),
+                    context_window_tokens: 1_000_000,
+                    supported_efforts: vec![],
+                    default_effort: "NONE".into(),
+                    supports_fast_mode: false,
+                    fast_mode_hint: None,
+                },
+                ModelOption {
+                    provider: "Antigravity".into(),
+                    slug: Some("gemini-pro-orchestrator".into()),
+                    name: "Orchestrator (Carbon)".into(),
+                    tag: "双模编排 · 自适应".into(),
+                    context_window_tokens: 1_000_000,
+                    supported_efforts: vec!["LOW".into(), "HIGH".into()],
+                    default_effort: "HIGH".into(),
+                    supports_fast_mode: false,
+                    fast_mode_hint: None,
+                },
+            ],
+            ..Default::default()
+        });
+
+        let carbon = find_model_option(&st.model_catalog, "Antigravity", "Gemini 4 Carbon").unwrap();
+        assert_eq!(
+            carbon.supported_efforts,
+            vec!["LOW".to_string(), "MEDIUM".to_string(), "HIGH".to_string()]
+        );
+        assert_eq!(carbon.default_effort, "HIGH");
+        assert_eq!(carbon.coerce_effort("NONE"), "HIGH");
+
+        let orch =
+            find_model_option(&st.model_catalog, "Antigravity", "Orchestrator (Carbon)").unwrap();
+        assert!(orch.supported_efforts.is_empty());
+        assert_eq!(orch.default_effort, "NONE");
+        assert_eq!(orch.coerce_effort("HIGH"), "NONE");
     }
 }

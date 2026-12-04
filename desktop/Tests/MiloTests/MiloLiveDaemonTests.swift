@@ -331,6 +331,23 @@ final class MiloLiveDaemonTests: XCTestCase {
         let neonOpt = try JSONDecoder().decode(WireModelOption.self, from: Data(neonWireJSON.utf8)).toDomain()
         XCTAssertEqual(neonOpt.supportedEfforts, [.LOW, .MEDIUM, .HIGH, .XHIGH])
 
+        let poisonedCarbonWireJSON = """
+        {
+            "provider": "Antigravity",
+            "slug": "gemini-4-carbon",
+            "name": "Gemini 4 Carbon",
+            "tag": "AGY CLI",
+            "contextWindowTokens": 1000000,
+            "supportedEfforts": [],
+            "defaultEffort": "NONE",
+            "supportsFastMode": false
+        }
+        """
+        let healedCarbonOpt = try JSONDecoder().decode(WireModelOption.self, from: Data(poisonedCarbonWireJSON.utf8)).toDomain()
+        XCTAssertEqual(healedCarbonOpt.supportedEfforts, [.LOW, .MEDIUM, .HIGH])
+        XCTAssertEqual(healedCarbonOpt.defaultEffort, .HIGH)
+        XCTAssertEqual(store.coerceEffortForModel(providerName: "Antigravity", modelName: "Gemini 4 Carbon", requested: .NONE), .HIGH)
+
         XCTAssertEqual(store.coerceEffortForModel(providerName: "Antigravity", modelName: "Orchestrator (Carbon)", requested: .HIGH), .NONE)
         XCTAssertEqual(store.formattedEffortLabel(provider: "Antigravity", model: "Orchestrator (Carbon)", effort: .HIGH), "")
         XCTAssertFalse(store.formattedModelTag(provider: "Antigravity", model: "Orchestrator (Carbon)", effort: .HIGH).contains("思考:"))

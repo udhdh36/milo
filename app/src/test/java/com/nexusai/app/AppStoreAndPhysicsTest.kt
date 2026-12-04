@@ -796,6 +796,24 @@ class AppStoreAndPhysicsTest {
             decodedNeon.supportedEfforts,
         )
 
+        // Regression for 11425.jpg: poisoned empty supportedEfforts on Gemini 4 Carbon (or any tunable model)
+        // must heal to canonical efforts and never render as adaptive-only emptyList()
+        val decodedPoisonedCarbon = com.nexusai.app.runtime.MiloWireCodec.decodeModelOption(
+            org.json.JSONObject(
+                """{"provider":"Antigravity","slug":"gemini-4-carbon","name":"Gemini 4 Carbon","tag":"AGY CLI","contextWindowTokens":1000000,"supportedEfforts":[],"defaultEffort":"NONE"}""",
+            ),
+        )
+        assertEquals(
+            listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH),
+            decodedPoisonedCarbon.supportedEfforts,
+        )
+        assertEquals(ReasoningEffort.HIGH, decodedPoisonedCarbon.defaultEffort)
+        assertEquals(
+            ReasoningEffort.HIGH,
+            AppStore.coerceEffortForModel("Antigravity", "Gemini 4 Carbon", ReasoningEffort.NONE),
+        )
+        assertEquals("提供商与用量", com.nexusai.app.model.SettingsRoute.SUBSCRIPTIONS.title)
+
         assertEquals(
             ReasoningEffort.MEDIUM,
             AppStore.resolveEffortForModelSwitch(

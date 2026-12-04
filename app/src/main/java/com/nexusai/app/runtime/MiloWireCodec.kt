@@ -1351,7 +1351,7 @@ object MiloWireCodec {
             supportsFastMode = o.optBoolean("supportsFastMode", false),
             fastModeHint = optNullableString(o, "fastModeHint") ?: "",
             slug = optNullableString(o, "slug"),
-        )
+        ).sanitized()
     }
 
     fun decodeSubscription(o: JSONObject): ProviderSubscriptionState {

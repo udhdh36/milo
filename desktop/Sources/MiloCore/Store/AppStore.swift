@@ -645,6 +645,11 @@ public final class AppStore {
         if opt.supportedEfforts.contains(requested) {
             return requested
         }
+        if requested == .NONE {
+            return opt.supportedEfforts.contains(opt.defaultEffort)
+                ? opt.defaultEffort
+                : (opt.supportedEfforts.last ?? opt.defaultEffort)
+        }
         let reqIdx = SeedData.effortMeta(requested).levelIndex
         return opt.supportedEfforts.min { a, b in
             let diffA = abs(SeedData.effortMeta(a).levelIndex - reqIdx)
@@ -8824,7 +8829,7 @@ public final class AppStore {
 
     private func applyLiveModelCatalog(_ incoming: [ModelOption], into s: inout AppState) {
         guard !incoming.isEmpty else { return }
-        var mergedCatalog = incoming
+        var mergedCatalog = incoming.map { $0.sanitized() }
         for cfg in providerConfigs.values {
             for customName in cfg.customModels {
                 let clean = customName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -8942,6 +8947,30 @@ public final class AppStore {
                 s.bots[idx].model = chosen.name
                 s.bots[idx].effort = coerceEffortForModel(providerName: chosen.provider, modelName: chosen.name, requested: s.bots[idx].effort)
                 s.bots[idx].fastMode = s.bots[idx].fastMode && chosen.supportsFastMode
+            }
+        }
+
+        for idx in s.botConversations.indices {
+            let bot = s.bots.first { $0.id == s.botConversations[idx].botId }
+            if let rawOverride = s.botConversations[idx].sessionModelOverride {
+                let baseProv = s.botConversations[idx].sessionProviderOverride ?? bot?.providerName ?? s.defaultProviderName
+                let norm = normalizeLegacyModelName(providerName: baseProv, modelName: rawOverride)
+                s.botConversations[idx].sessionModelOverride = norm.name
+                if let hinted = norm.hintedEffort, s.botConversations[idx].sessionEffortOverride == nil {
+                    s.botConversations[idx].sessionEffortOverride = hinted
+                }
+            }
+            if let curEff = s.botConversations[idx].sessionEffortOverride {
+                let effModel = s.botConversations[idx].sessionModelOverride ?? bot?.model ?? s.defaultModelName
+                let effProv = s.botConversations[idx].sessionProviderOverride
+                    ?? modelOptionFor(providerName: bot?.providerName ?? s.defaultProviderName, modelName: effModel)?.provider
+                    ?? bot?.providerName
+                    ?? s.defaultProviderName
+                s.botConversations[idx].sessionEffortOverride = coerceEffortForModel(
+                    providerName: effProv,
+                    modelName: effModel,
+                    requested: curEff
+                )
             }
         }
     }

@@ -378,7 +378,87 @@ data class ModelOption(
     val supportsFastMode: Boolean = false,
     val fastModeHint: String = "",
     val slug: String? = null,
-)
+) {
+    fun sanitized(): ModelOption {
+        if (isAdaptiveOnlyModel(provider, slug, name)) {
+            return copy(
+                supportedEfforts = emptyList(),
+                defaultEffort = ReasoningEffort.NONE,
+            )
+        }
+        val cleaned = supportedEfforts
+            .distinct()
+            .sortedBy { it.levelIndex }
+        val (fbEfforts, fbDef) = fallbackSupportedEfforts(provider, slug, name)
+        val resolvedEfforts = cleaned.ifEmpty { fbEfforts }
+        val resolvedDefault = when {
+            defaultEffort in resolvedEfforts -> defaultEffort
+            fbDef in resolvedEfforts -> fbDef
+            else -> resolvedEfforts.last()
+        }
+        return copy(
+            supportedEfforts = resolvedEfforts,
+            defaultEffort = resolvedDefault,
+        )
+    }
+
+    companion object {
+        fun isAdaptiveOnlyModel(provider: String, slug: String?, name: String): Boolean {
+            val ls = slug?.trim()?.lowercase().orEmpty()
+            val ln = name.trim().lowercase()
+            if ("orchestrator" in ls || "orchestrator" in ln) return true
+            if ("gpt-oss-120b" in ls || "gpt-oss 120b" in ln) return true
+            if (provider.equals("Claude", ignoreCase = true) &&
+                ("haiku-4-5" in ls || "haiku-4.5" in ls || ln == "claude haiku 4.5")
+            ) {
+                return true
+            }
+            return false
+        }
+
+        fun fallbackSupportedEfforts(
+            provider: String,
+            slug: String?,
+            name: String,
+        ): Pair<List<ReasoningEffort>, ReasoningEffort> {
+            if (isAdaptiveOnlyModel(provider, slug, name)) {
+                return emptyList<ReasoningEffort>() to ReasoningEffort.NONE
+            }
+            val ls = slug?.trim()?.lowercase().orEmpty()
+            val ln = name.trim().lowercase()
+            fun has(sub: String): Boolean = sub in ls || sub in ln
+            return when (provider.trim()) {
+                "Antigravity" -> when {
+                    has("neon") -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH) to ReasoningEffort.HIGH
+                    has("hydrogen") -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH) to ReasoningEffort.MEDIUM
+                    has("3.1-flash") || has("3.1 flash") -> listOf(ReasoningEffort.NONE, ReasoningEffort.MINIMAL, ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH) to ReasoningEffort.LOW
+                    has("flash") || has("claude") || has("opus") || has("sonnet") -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH) to ReasoningEffort.MEDIUM
+                    else -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH) to ReasoningEffort.HIGH
+                }
+                "Claude" -> when {
+                    has("opus-5") || has("opus 5") || has("fable") -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH, ReasoningEffort.MAX) to ReasoningEffort.MEDIUM
+                    has("sonnet-5") || has("sonnet 5") || has("haiku-5") || has("haiku 5") || has("4-7") || has("4.7") || has("4-8") || has("4.8") -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH, ReasoningEffort.MAX) to ReasoningEffort.HIGH
+                    has("sonnet-4-6") || has("sonnet 4.6") -> listOf(ReasoningEffort.NONE, ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.MAX) to ReasoningEffort.HIGH
+                    has("4.6 sonnet") -> listOf(ReasoningEffort.NONE, ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH) to ReasoningEffort.MEDIUM
+                    has("4.5 haiku") -> listOf(ReasoningEffort.NONE, ReasoningEffort.LOW, ReasoningEffort.MEDIUM) to ReasoningEffort.LOW
+                    else -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.MAX) to ReasoningEffort.HIGH
+                }
+                "ChatGPT" -> when {
+                    has("gpt-6") || has("gpt-5.6") -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH, ReasoningEffort.MAX, ReasoningEffort.ULTRA) to ReasoningEffort.MEDIUM
+                    has("gpt-5") -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.MAX) to ReasoningEffort.HIGH
+                    else -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH) to ReasoningEffort.HIGH
+                }
+                "OpenCode" -> listOf(ReasoningEffort.NONE, ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH) to ReasoningEffort.MEDIUM
+                "DeepSeek" -> if (has("chat") || has("v3")) {
+                    listOf(ReasoningEffort.NONE, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH) to ReasoningEffort.MEDIUM
+                } else {
+                    listOf(ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.MAX) to ReasoningEffort.HIGH
+                }
+                else -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH) to ReasoningEffort.MEDIUM
+            }
+        }
+    }
+}
 
 data class ContextWindowBreakdown(
     val systemAndProjectTokens: Int,
@@ -447,7 +527,7 @@ enum class ChatSubPage {
 enum class SettingsRoute(private val titleZh: String, private val titleEn: String, val parent: SettingsRoute?) {
     ROOT("设置", "Settings", null),
     HOSTS("连接电脑", "Connect Computer", ROOT),
-    SUBSCRIPTIONS("提供商与订阅用量", "Providers & Quota", ROOT),
+    SUBSCRIPTIONS("提供商与用量", "Providers & Usage", ROOT),
     PROJECT_MANAGEMENT("项目管理", "Projects", ROOT),
     WORKTREE_LOCATION("Worktree 目录位置", "Worktree Location", PROJECT_MANAGEMENT),
     PROJECT_DETAIL("项目配置", "Project Settings", PROJECT_MANAGEMENT),

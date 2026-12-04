@@ -558,27 +558,202 @@ func pathExists(path string) bool {
 	return err == nil
 }
 
-func mapReasoningEffortToken(raw string) string {
+func parseReasoningEffortToken(raw string) (string, bool) {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "none":
-		return "NONE"
+		return "NONE", true
 	case "minimal":
-		return "MINIMAL"
+		return "MINIMAL", true
 	case "low":
-		return "LOW"
+		return "LOW", true
 	case "medium":
-		return "MEDIUM"
+		return "MEDIUM", true
 	case "high":
-		return "HIGH"
-	case "xhigh", "extra":
-		return "XHIGH"
+		return "HIGH", true
+	case "xhigh", "extra", "extra_high", "extra-high":
+		return "XHIGH", true
 	case "max":
-		return "MAX"
+		return "MAX", true
 	case "ultra", "ultrathink":
-		return "ULTRA"
+		return "ULTRA", true
 	default:
-		return "HIGH"
+		return "", false
 	}
+}
+
+func mapReasoningEffortToken(raw string) string {
+	if tok, ok := parseReasoningEffortToken(raw); ok {
+		return tok
+	}
+	return "HIGH"
+}
+
+func sortReasoningEfforts(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, raw := range in {
+		if tok, ok := parseReasoningEffortToken(raw); ok && !seen[tok] {
+			seen[tok] = true
+			out = append(out, tok)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return effortRank(out[i]) < effortRank(out[j])
+	})
+	return out
+}
+
+// IsAdaptiveOnlyModel reports whether a model genuinely exposes no manual reasoning-effort
+// tiers (e.g. Antigravity Orchestrator / GPT-OSS 120B, or legacy Claude Haiku 4.5).
+// All other models across all providers must expose tunable reasoning efforts and never
+// collapse to an empty SupportedEfforts slice ("内置自适应思考档位") due to cache/probe glitches.
+func IsAdaptiveOnlyModel(provider, slug, name string) bool {
+	ls := strings.ToLower(strings.TrimSpace(slug))
+	ln := strings.ToLower(strings.TrimSpace(name))
+	if strings.Contains(ls, "orchestrator") || strings.Contains(ln, "orchestrator") {
+		return true
+	}
+	if strings.Contains(ls, "gpt-oss-120b") || strings.Contains(ln, "gpt-oss 120b") {
+		return true
+	}
+	if strings.EqualFold(provider, "Claude") && (strings.Contains(ls, "haiku-4-5") || strings.Contains(ls, "haiku-4.5") || ln == "claude haiku 4.5") {
+		return true
+	}
+	return false
+}
+
+// FallbackSupportedEffortsForModel returns canonical non-empty (supportedEfforts, defaultEffort)
+// for any tunable model when live CLI/cache probing is unavailable or transiently incomplete.
+func FallbackSupportedEffortsForModel(provider, slug, name string) ([]string, string) {
+	if IsAdaptiveOnlyModel(provider, slug, name) {
+		return make([]string, 0), "NONE"
+	}
+	ls := strings.ToLower(strings.TrimSpace(slug))
+	ln := strings.ToLower(strings.TrimSpace(name))
+	has := func(sub string) bool {
+		return strings.Contains(ls, sub) || strings.Contains(ln, sub)
+	}
+	switch strings.TrimSpace(provider) {
+	case "Antigravity":
+		switch {
+		case has("neon"):
+			return []string{"LOW", "MEDIUM", "HIGH", "XHIGH"}, "HIGH"
+		case has("hydrogen"):
+			return []string{"LOW", "MEDIUM", "HIGH", "XHIGH"}, "MEDIUM"
+		case has("3.1-flash") || has("3.1 flash"):
+			return []string{"NONE", "MINIMAL", "LOW", "MEDIUM", "HIGH"}, "LOW"
+		case has("flash") || has("claude") || has("opus") || has("sonnet"):
+			return []string{"LOW", "MEDIUM", "HIGH"}, "MEDIUM"
+		default:
+			return []string{"LOW", "MEDIUM", "HIGH"}, "HIGH"
+		}
+	case "Claude":
+		switch {
+		case has("opus-5") || has("opus 5") || has("fable"):
+			return []string{"LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"}, "MEDIUM"
+		case has("sonnet-5") || has("sonnet 5") || has("haiku-5") || has("haiku 5") || has("4-7") || has("4.7") || has("4-8") || has("4.8"):
+			return []string{"LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"}, "HIGH"
+		case has("sonnet-4-6") || has("sonnet 4.6"):
+			return []string{"NONE", "LOW", "MEDIUM", "HIGH", "MAX"}, "HIGH"
+		case has("4.6 sonnet"):
+			return []string{"NONE", "LOW", "MEDIUM", "HIGH"}, "MEDIUM"
+		case has("4.5 haiku"):
+			return []string{"NONE", "LOW", "MEDIUM"}, "LOW"
+		default:
+			return []string{"LOW", "MEDIUM", "HIGH", "MAX"}, "HIGH"
+		}
+	case "ChatGPT":
+		switch {
+		case has("gpt-6") || has("gpt-5.6"):
+			return []string{"LOW", "MEDIUM", "HIGH", "XHIGH", "MAX", "ULTRA"}, "MEDIUM"
+		case has("gpt-5"):
+			return []string{"LOW", "MEDIUM", "HIGH", "MAX"}, "HIGH"
+		default:
+			return []string{"LOW", "MEDIUM", "HIGH"}, "HIGH"
+		}
+	case "OpenCode":
+		return []string{"NONE", "LOW", "MEDIUM", "HIGH"}, "MEDIUM"
+	case "DeepSeek":
+		if has("chat") || has("v3") {
+			return []string{"NONE", "MEDIUM", "HIGH"}, "MEDIUM"
+		}
+		return []string{"MEDIUM", "HIGH", "MAX"}, "HIGH"
+	default:
+		return []string{"LOW", "MEDIUM", "HIGH"}, "MEDIUM"
+	}
+}
+
+// SanitizeModelOption enforces reasoning-effort invariants on a ModelOption:
+//  1. Genuinely adaptive-only models always carry non-nil empty SupportedEfforts ([]) + DefaultEffort "NONE".
+//  2. All tunable models always carry deduplicated, rank-sorted non-empty SupportedEfforts and a valid DefaultEffort.
+func SanitizeModelOption(m proto.ModelOption) proto.ModelOption {
+	if IsAdaptiveOnlyModel(m.Provider, m.Slug, m.Name) {
+		m.SupportedEfforts = make([]string, 0)
+		m.DefaultEffort = "NONE"
+		return m
+	}
+	cleaned := sortReasoningEfforts(m.SupportedEfforts)
+	fbEfforts, fbDef := FallbackSupportedEffortsForModel(m.Provider, m.Slug, m.Name)
+	if len(cleaned) == 0 {
+		cleaned = append([]string(nil), fbEfforts...)
+	}
+	m.SupportedEfforts = cleaned
+	defTok, defOK := parseReasoningEffortToken(m.DefaultEffort)
+	validDef := false
+	if defOK {
+		for _, e := range cleaned {
+			if e == defTok {
+				validDef = true
+				break
+			}
+		}
+	}
+	if validDef {
+		m.DefaultEffort = defTok
+	} else {
+		picked := ""
+		for _, e := range cleaned {
+			if e == fbDef {
+				picked = fbDef
+				break
+			}
+		}
+		if picked == "" {
+			picked = cleaned[len(cleaned)-1]
+		}
+		m.DefaultEffort = picked
+	}
+	return m
+}
+
+// SanitizeModelCatalog applies SanitizeModelOption across a full catalog slice without mutating the input backing array.
+func SanitizeModelCatalog(in []proto.ModelOption) []proto.ModelOption {
+	out, _ := SanitizeModelCatalogChanged(in)
+	return out
+}
+
+// SanitizeModelCatalogChanged sanitizes in and reports whether any entry's SupportedEfforts or DefaultEffort changed.
+func SanitizeModelCatalogChanged(in []proto.ModelOption) ([]proto.ModelOption, bool) {
+	if in == nil {
+		return nil, false
+	}
+	out := make([]proto.ModelOption, len(in))
+	changed := false
+	for i := range in {
+		s := SanitizeModelOption(in[i])
+		if s.DefaultEffort != in[i].DefaultEffort || len(s.SupportedEfforts) != len(in[i].SupportedEfforts) || (s.SupportedEfforts == nil) != (in[i].SupportedEfforts == nil) {
+			changed = true
+		} else {
+			for j := range s.SupportedEfforts {
+				if s.SupportedEfforts[j] != in[i].SupportedEfforts[j] {
+					changed = true
+					break
+				}
+			}
+		}
+		out[i] = s
+	}
+	return out, changed
 }
 
 func effortRank(e string) int {
@@ -747,17 +922,17 @@ func discoverCodexModels(home string, ok bool) []proto.ModelOption {
 				effSeen := map[string]bool{}
 				var efforts []string
 				for _, rl := range m.SupportedReasoningLevels {
-					e := mapReasoningEffortToken(rl.Effort)
-					if !effSeen[e] {
+					if e, okTok := parseReasoningEffortToken(rl.Effort); okTok && !effSeen[e] {
 						effSeen[e] = true
 						efforts = append(efforts, e)
 					}
 				}
+				efforts = sortReasoningEfforts(efforts)
 				if len(efforts) == 0 {
-					efforts = []string{"LOW", "MEDIUM", "HIGH", "MAX"}
+					efforts, _ = FallbackSupportedEffortsForModel("ChatGPT", m.Slug, m.DisplayName)
 				}
-				defEff := mapReasoningEffortToken(m.DefaultReasoningLevel)
-				if !effSeen[defEff] {
+				defEff, defOK := parseReasoningEffortToken(m.DefaultReasoningLevel)
+				if !defOK || !effSeen[defEff] {
 					defEff = efforts[len(efforts)/2]
 				}
 				fast := false
@@ -898,29 +1073,36 @@ func discoverAgyModels(home, agyBin string, ok bool) []proto.ModelOption {
 			efforts := make([]string, 0)
 			defEff := "NONE"
 			foundTL := false
-			for _, od := range m.Capabilities.OptionDescriptors {
-				if od.ID != "thought_level" {
-					continue
-				}
-				foundTL = true
-				seen := map[string]bool{}
-				for _, opt := range od.Options {
-					efforts = appendUniqueEffort(efforts, seen, mapReasoningEffortToken(opt.ID))
-				}
-				if len(efforts) > 0 {
-					if strings.TrimSpace(od.CurrentValue) != "" {
-						defEff = mapReasoningEffortToken(od.CurrentValue)
-					} else {
-						defEff = efforts[len(efforts)-1]
-					}
-				}
-				break
-			}
-			if !foundTL || len(efforts) == 0 {
+			if IsAdaptiveOnlyModel("Antigravity", slug, name) {
 				efforts = make([]string, 0)
 				defEff = "NONE"
+			} else {
+				for _, od := range m.Capabilities.OptionDescriptors {
+					if od.ID != "thought_level" {
+						continue
+					}
+					foundTL = true
+					seen := map[string]bool{}
+					for _, opt := range od.Options {
+						if tok, okTok := parseReasoningEffortToken(opt.ID); okTok {
+							efforts = appendUniqueEffort(efforts, seen, tok)
+						}
+					}
+					efforts = sortReasoningEfforts(efforts)
+					if len(efforts) > 0 {
+						if curTok, okTok := parseReasoningEffortToken(od.CurrentValue); okTok && seen[curTok] {
+							defEff = curTok
+						} else {
+							defEff = efforts[len(efforts)-1]
+						}
+					}
+					break
+				}
+				if !foundTL || len(efforts) == 0 {
+					efforts, defEff = FallbackSupportedEffortsForModel("Antigravity", slug, name)
+				}
 			}
-			out = append(out, proto.ModelOption{
+			out = append(out, SanitizeModelOption(proto.ModelOption{
 				Provider:            "Antigravity",
 				Slug:                slug,
 				Name:                name,
@@ -928,7 +1110,7 @@ func discoverAgyModels(home, agyBin string, ok bool) []proto.ModelOption {
 				ContextWindowTokens: 1_000_000,
 				SupportedEfforts:    efforts,
 				DefaultEffort:       defEff,
-			})
+			}))
 		}
 		if len(out) > 0 {
 			return out
@@ -1226,15 +1408,19 @@ func discoverClaudeModels(home string, ok bool) []proto.ModelOption {
 						if injected[strings.ToLower(strings.TrimSpace(opt.ID))] {
 							continue
 						}
-						tok := mapReasoningEffortToken(opt.ID)
+						tok, okTok := parseReasoningEffortToken(opt.ID)
+						if !okTok {
+							continue
+						}
 						efforts = appendUniqueEffort(efforts, seen, tok)
 						if opt.IsDefault {
 							defEff = tok
 						}
 					}
-					if len(efforts) > 0 && defEff == "NONE" {
-						if strings.TrimSpace(od.CurrentValue) != "" {
-							defEff = mapReasoningEffortToken(od.CurrentValue)
+					efforts = sortReasoningEfforts(efforts)
+					if len(efforts) > 0 && (defEff == "NONE" && !seen["NONE"]) {
+						if curTok, okTok := parseReasoningEffortToken(od.CurrentValue); okTok && seen[curTok] {
+							defEff = curTok
 						} else {
 							defEff = efforts[len(efforts)-1]
 						}
@@ -1243,9 +1429,11 @@ func discoverClaudeModels(home string, ok bool) []proto.ModelOption {
 					supportsFast = true
 				}
 			}
-			if len(efforts) == 0 {
+			if IsAdaptiveOnlyModel("Claude", slug, name) {
 				efforts = make([]string, 0)
 				defEff = "NONE"
+			} else if len(efforts) == 0 {
+				efforts, defEff = FallbackSupportedEffortsForModel("Claude", slug, name)
 			}
 			baseTag := "Claude CLI"
 			if m.IsDefault {
@@ -1257,7 +1445,7 @@ func discoverClaudeModels(home string, ok bool) []proto.ModelOption {
 			if supportsFast {
 				fastHint = strPtr("Claude 极速输出通道")
 			}
-			out = append(out, proto.ModelOption{
+			out = append(out, SanitizeModelOption(proto.ModelOption{
 				Provider:            "Claude",
 				Slug:                slug,
 				Name:                name,
@@ -1267,7 +1455,7 @@ func discoverClaudeModels(home string, ok bool) []proto.ModelOption {
 				DefaultEffort:       defEff,
 				SupportsFastMode:    supportsFast,
 				FastModeHint:        fastHint,
-			})
+			}))
 		}
 		if len(out) > 0 {
 			return out
@@ -1350,9 +1538,10 @@ func SeedModelCatalogIfEmpty(cat []proto.ModelOption) {
 	if len(cat) == 0 {
 		return
 	}
+	sanitized := SanitizeModelCatalog(cat)
 	catalogMu.Lock()
 	if len(cachedCatalog) == 0 {
-		cachedCatalog = append([]proto.ModelOption(nil), cat...)
+		cachedCatalog = append([]proto.ModelOption(nil), sanitized...)
 	}
 	catalogMu.Unlock()
 }
@@ -1662,6 +1851,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				hasQuota := false
 				ver := ""
 				var quotaWindows []proto.QuotaWindow
+				var liveCodexModels []proto.ModelOption
 				if ok {
 					pct = 100
 					if bin != "" && hasAuthFile {
@@ -1671,6 +1861,9 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 						reset = "本地 Codex 订阅直连"
 						detail = "ChatGPT CLI"
 						uRes := probeCodexUsage(ctx, bin)
+						if len(uRes.Models) > 0 {
+							liveCodexModels = uRes.Models
+						}
 						if uRes.PlanLabel != "" {
 							plan = CompactPlanLabel("ChatGPT", uRes.PlanLabel)
 						}
@@ -1735,7 +1928,11 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					HasAPIKey:              hasKey,
 					BaseURL:                sec.BaseURL,
 				}
-				models = discoverCodexModels(home, ok)
+				if len(liveCodexModels) > 0 {
+					models = liveCodexModels
+				} else {
+					models = discoverCodexModels(home, ok)
+				}
 
 			case "Antigravity":
 				agyBin := FindBinary("agy")
@@ -2048,6 +2245,8 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 			BaseURL:                customSec.BaseURL,
 		})
 	}
+
+	catalog = SanitizeModelCatalog(catalog)
 
 	usageCacheMu.Lock()
 	usageCache = usageProbeCacheEntry{

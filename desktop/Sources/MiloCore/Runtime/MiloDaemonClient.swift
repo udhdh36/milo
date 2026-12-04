@@ -1247,7 +1247,7 @@ public struct WireModelOption: Codable, Sendable {
             defaultEffort: defEff,
             supportsFastMode: supportsFastMode,
             fastModeHint: fastModeHint
-        )
+        ).sanitized()
     }
 }
 

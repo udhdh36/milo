@@ -335,3 +335,130 @@ func TestParseClaudeUsagePayloadAndPlanLabels(t *testing.T) {
 		t.Fatalf("expected Max 20x, got %q", got)
 	}
 }
+
+func TestModelEffortRaceAndSanitizeNeverCollapsesTunableModelsToAdaptive(t *testing.T) {
+	// Simulate the exact race from 11425.jpg:
+	// 1. availableModels lists carbon out of rank order (medium, high, low);
+	// 2. perModelTL has a raced/poisoned empty thought_level ([] / NONE) for gemini-4-carbon and claude-opus-5-5,
+	//    is missing gemini-4-argon (timeout), AND falsely injects thought_level onto gemini-pro-orchestrator-argon!
+	rawNew := `{
+	  "sessionId": "s_race",
+	  "models": {
+	    "currentModelId": "gemini-4-neon-high",
+	    "availableModels": [
+	      {"modelId": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+	      {"modelId": "gemini-4-neon-xhigh", "name": "Gemini 4 Neon (XHigh)"},
+	      {"modelId": "gemini-4-neon-low", "name": "Gemini 4 Neon (Low)"},
+	      {"modelId": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)"},
+	      {"modelId": "gemini-4-carbon-medium", "name": "Gemini 4 Carbon (Medium)"},
+	      {"modelId": "gemini-4-carbon-high", "name": "Gemini 4 Carbon (High)"},
+	      {"modelId": "gemini-4-carbon-low", "name": "Gemini 4 Carbon (Low)"}
+	    ]
+	  },
+	  "configOptions": [
+	    {
+	      "id": "model",
+	      "currentValue": "gemini-4-neon",
+	      "options": [
+	        {"value": "gemini-4-neon", "name": "Gemini 4 Neon"},
+	        {"value": "gemini-4-carbon", "name": "Gemini 4 Carbon"},
+	        {"value": "gemini-4-argon", "name": "Gemini 4 Argon"},
+	        {"value": "gemini-pro-orchestrator-argon", "name": "Orchestrator (Argon)"},
+	        {"value": "claude-opus-5-5", "name": "Claude Opus 5.5"}
+	      ]
+	    },
+	    {
+	      "id": "thought_level",
+	      "currentValue": "high",
+	      "options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "xhigh"}]
+	    }
+	  ]
+	}`
+	var res acpSessionNewResult
+	if err := json.Unmarshal([]byte(rawNew), &res); err != nil {
+		t.Fatal(err)
+	}
+	racedPerModel := map[string]acpThoughtLevelSpec{
+		"gemini-4-carbon":               {Found: true, Options: []string{}},
+		"claude-opus-5-5":               {Found: true, Options: []string{}},
+		"gemini-pro-orchestrator-argon": {Found: true, Options: []string{"LOW", "MEDIUM", "HIGH"}, CurrentValue: "MEDIUM"},
+	}
+	info := parseAgyACPModels(res, racedPerModel)
+	bySlug := map[string]proto.ModelOption{}
+	for _, m := range info.Models {
+		bySlug[m.Slug] = m
+	}
+
+	carbon := bySlug["gemini-4-carbon"]
+	if strings.Join(carbon.SupportedEfforts, ",") != "LOW,MEDIUM,HIGH" || carbon.DefaultEffort != "HIGH" {
+		t.Fatalf("expected Gemini 4 Carbon healed and rank-sorted to LOW,MEDIUM,HIGH (default HIGH), got %+v", carbon)
+	}
+	argon := bySlug["gemini-4-argon"]
+	if strings.Join(argon.SupportedEfforts, ",") != "LOW,MEDIUM,HIGH" || argon.DefaultEffort != "HIGH" {
+		t.Fatalf("expected timed-out Gemini 4 Argon fallback LOW,MEDIUM,HIGH (default HIGH), got %+v", argon)
+	}
+	opus := bySlug["claude-opus-5-5"]
+	if strings.Join(opus.SupportedEfforts, ",") != "LOW,MEDIUM,HIGH" || opus.DefaultEffort != "MEDIUM" {
+		t.Fatalf("expected AGY Claude Opus 5.5 healed to LOW,MEDIUM,HIGH, got %+v", opus)
+	}
+	orchArgon := bySlug["gemini-pro-orchestrator-argon"]
+	if len(orchArgon.SupportedEfforts) != 0 || orchArgon.DefaultEffort != "NONE" {
+		t.Fatalf("expected Orchestrator (Argon) stripped to adaptive-only [], got %+v", orchArgon)
+	}
+
+	// Empty/error configOptions slice must mark Found=false
+	if spec := extractThoughtLevelSpec(nil); spec.Found {
+		t.Fatalf("expected Found=false for empty configOptions, got %+v", spec)
+	}
+
+	// SanitizeModelCatalog across all providers heals poisoned [] on tunable models
+	poisoned := []proto.ModelOption{
+		{Provider: "Antigravity", Slug: "gemini-4-carbon", Name: "Gemini 4 Carbon", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "Claude", Slug: "claude-opus-5-5", Name: "Claude Opus 5.5", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "Claude", Slug: "claude-haiku-4-5", Name: "Claude Haiku 4.5", SupportedEfforts: []string{"LOW"}, DefaultEffort: "LOW"},
+		{Provider: "ChatGPT", Slug: "gpt-6.2-sol", Name: "GPT-6.2-Sol", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "OpenCode", Slug: "opencode/deepseek-v4.1-flash-free", Name: "DeepSeek V4.1 Flash", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "DeepSeek", Slug: "deepseek-reasoner", Name: "DeepSeek Reasoner", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "Custom", Slug: "my-model", Name: "my-model", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+	}
+	healed, changed := SanitizeModelCatalogChanged(poisoned)
+	if !changed {
+		t.Fatalf("expected changed=true when healing poisoned catalog")
+	}
+	for _, m := range healed {
+		if m.Slug == "claude-haiku-4-5" {
+			if len(m.SupportedEfforts) != 0 || m.DefaultEffort != "NONE" {
+				t.Fatalf("expected claude-haiku-4-5 to stay adaptive-only, got %+v", m)
+			}
+			continue
+		}
+		if len(m.SupportedEfforts) == 0 || m.DefaultEffort == "NONE" && m.Provider != "OpenCode" {
+			t.Fatalf("tunable model %s/%s must never collapse to empty SupportedEfforts: %+v", m.Provider, m.Name, m)
+		}
+	}
+
+	// Live Codex app-server model/list parser
+	codexModels := parseCodexLiveModelList([]byte(`{
+	  "data": [
+	    {
+	      "id": "gpt-6.2-sol",
+	      "model": "gpt-6.2-sol",
+	      "displayName": "GPT-6.2-Sol",
+	      "isDefault": true,
+	      "defaultReasoningEffort": "low",
+	      "supportedReasoningEfforts": [
+	        {"reasoningEffort": "ultra"},
+	        {"reasoningEffort": "low"},
+	        {"reasoningEffort": "high"},
+	        {"reasoningEffort": "medium"},
+	        {"reasoningEffort": "xhigh"},
+	        {"reasoningEffort": "max"}
+	      ],
+	      "serviceTiers": [{"id": "priority", "name": "Fast"}]
+	    }
+	  ]
+	}`))
+	if len(codexModels) != 1 || strings.Join(codexModels[0].SupportedEfforts, ",") != "LOW,MEDIUM,HIGH,XHIGH,MAX,ULTRA" || !codexModels[0].SupportsFastMode {
+		t.Fatalf("unexpected codex live model/list parse: %+v", codexModels)
+	}
+}

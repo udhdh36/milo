@@ -522,6 +522,210 @@ pub struct ModelOption {
     pub fast_mode_hint: Option<String>,
 }
 
+impl ModelOption {
+    pub fn effort_rank(raw: &str) -> Option<i32> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "NONE" => Some(0),
+            "MINIMAL" => Some(1),
+            "LOW" => Some(2),
+            "MEDIUM" => Some(3),
+            "HIGH" => Some(4),
+            "XHIGH" | "EXTRA" | "EXTRA_HIGH" | "EXTRA-HIGH" => Some(5),
+            "MAX" => Some(6),
+            "ULTRA" | "ULTRATHINK" => Some(7),
+            _ => None,
+        }
+    }
+
+    pub fn canonical_effort_token(raw: &str) -> Option<&'static str> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "NONE" => Some("NONE"),
+            "MINIMAL" => Some("MINIMAL"),
+            "LOW" => Some("LOW"),
+            "MEDIUM" => Some("MEDIUM"),
+            "HIGH" => Some("HIGH"),
+            "XHIGH" | "EXTRA" | "EXTRA_HIGH" | "EXTRA-HIGH" => Some("XHIGH"),
+            "MAX" => Some("MAX"),
+            "ULTRA" | "ULTRATHINK" => Some("ULTRA"),
+            _ => None,
+        }
+    }
+
+    pub fn is_adaptive_only(provider: &str, slug: Option<&str>, name: &str) -> bool {
+        let ls = slug.unwrap_or("").trim().to_ascii_lowercase();
+        let ln = name.trim().to_ascii_lowercase();
+        if ls.contains("orchestrator") || ln.contains("orchestrator") {
+            return true;
+        }
+        if ls.contains("gpt-oss-120b") || ln.contains("gpt-oss 120b") {
+            return true;
+        }
+        if provider.eq_ignore_ascii_case("Claude")
+            && (ls.contains("haiku-4-5") || ls.contains("haiku-4.5") || ln == "claude haiku 4.5")
+        {
+            return true;
+        }
+        false
+    }
+
+    pub fn fallback_supported_efforts(
+        provider: &str,
+        slug: Option<&str>,
+        name: &str,
+    ) -> (Vec<String>, String) {
+        if Self::is_adaptive_only(provider, slug, name) {
+            return (Vec::new(), "NONE".into());
+        }
+        let ls = slug.unwrap_or("").trim().to_ascii_lowercase();
+        let ln = name.trim().to_ascii_lowercase();
+        let has = |sub: &str| ls.contains(sub) || ln.contains(sub);
+        let (effs, def): (&[&str], &str) = match provider.trim() {
+            "Antigravity" => {
+                if has("neon") {
+                    (&["LOW", "MEDIUM", "HIGH", "XHIGH"], "HIGH")
+                } else if has("hydrogen") {
+                    (&["LOW", "MEDIUM", "HIGH", "XHIGH"], "MEDIUM")
+                } else if has("3.1-flash") || has("3.1 flash") {
+                    (&["NONE", "MINIMAL", "LOW", "MEDIUM", "HIGH"], "LOW")
+                } else if has("flash") || has("claude") || has("opus") || has("sonnet") {
+                    (&["LOW", "MEDIUM", "HIGH"], "MEDIUM")
+                } else {
+                    (&["LOW", "MEDIUM", "HIGH"], "HIGH")
+                }
+            }
+            "Claude" => {
+                if has("opus-5") || has("opus 5") || has("fable") {
+                    (&["LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"], "MEDIUM")
+                } else if has("sonnet-5")
+                    || has("sonnet 5")
+                    || has("haiku-5")
+                    || has("haiku 5")
+                    || has("4-7")
+                    || has("4.7")
+                    || has("4-8")
+                    || has("4.8")
+                {
+                    (&["LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"], "HIGH")
+                } else if has("sonnet-4-6") || has("sonnet 4.6") {
+                    (&["NONE", "LOW", "MEDIUM", "HIGH", "MAX"], "HIGH")
+                } else if has("4.6 sonnet") {
+                    (&["NONE", "LOW", "MEDIUM", "HIGH"], "MEDIUM")
+                } else if has("4.5 haiku") {
+                    (&["NONE", "LOW", "MEDIUM"], "LOW")
+                } else {
+                    (&["LOW", "MEDIUM", "HIGH", "MAX"], "HIGH")
+                }
+            }
+            "ChatGPT" => {
+                if has("gpt-6") || has("gpt-5.6") {
+                    (&["LOW", "MEDIUM", "HIGH", "XHIGH", "MAX", "ULTRA"], "MEDIUM")
+                } else if has("gpt-5") {
+                    (&["LOW", "MEDIUM", "HIGH", "MAX"], "HIGH")
+                } else {
+                    (&["LOW", "MEDIUM", "HIGH"], "HIGH")
+                }
+            }
+            "OpenCode" => (&["NONE", "LOW", "MEDIUM", "HIGH"], "MEDIUM"),
+            "DeepSeek" => {
+                if has("chat") || has("v3") {
+                    (&["NONE", "MEDIUM", "HIGH"], "MEDIUM")
+                } else {
+                    (&["MEDIUM", "HIGH", "MAX"], "HIGH")
+                }
+            }
+            _ => (&["LOW", "MEDIUM", "HIGH"], "MEDIUM"),
+        };
+        (effs.iter().map(|s| (*s).to_string()).collect(), def.to_string())
+    }
+
+    pub fn sanitized(mut self) -> Self {
+        if Self::is_adaptive_only(&self.provider, self.slug.as_deref(), &self.name) {
+            self.supported_efforts.clear();
+            self.default_effort = "NONE".into();
+            return self;
+        }
+        let mut cleaned: Vec<String> = Vec::new();
+        for raw in &self.supported_efforts {
+            if let Some(tok) = Self::canonical_effort_token(raw) {
+                if !cleaned.iter().any(|e| e == tok) {
+                    cleaned.push(tok.to_string());
+                }
+            }
+        }
+        cleaned.sort_by_key(|e| Self::effort_rank(e).unwrap_or(4));
+        let (fb_effs, fb_def) =
+            Self::fallback_supported_efforts(&self.provider, self.slug.as_deref(), &self.name);
+        if cleaned.is_empty() {
+            cleaned = fb_effs;
+        }
+        let def_tok = Self::canonical_effort_token(&self.default_effort).unwrap_or("");
+        let resolved_def = if cleaned.iter().any(|e| e == def_tok) {
+            def_tok.to_string()
+        } else if cleaned.iter().any(|e| e == &fb_def) {
+            fb_def
+        } else {
+            cleaned.last().cloned().unwrap_or_else(|| "HIGH".into())
+        };
+        self.supported_efforts = cleaned;
+        self.default_effort = resolved_def;
+        self
+    }
+
+    pub fn coerce_effort(&self, requested: &str) -> String {
+        if self.supported_efforts.is_empty() {
+            return "NONE".into();
+        }
+        let req = Self::canonical_effort_token(requested).unwrap_or("HIGH");
+        if self.supported_efforts.iter().any(|e| e == req) {
+            return req.to_string();
+        }
+        if req == "NONE" {
+            return if self.supported_efforts.iter().any(|e| e == &self.default_effort) {
+                self.default_effort.clone()
+            } else {
+                self.supported_efforts
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| "HIGH".into())
+            };
+        }
+        let req_rank = Self::effort_rank(req).unwrap_or(4);
+        self.supported_efforts
+            .iter()
+            .min_by_key(|cand| {
+                let c_rank = Self::effort_rank(cand).unwrap_or(4);
+                let dist = (c_rank - req_rank).abs();
+                let not_def = if *cand == &self.default_effort { 0 } else { 1 };
+                (dist, not_def, c_rank)
+            })
+            .cloned()
+            .unwrap_or_else(|| self.default_effort.clone())
+    }
+}
+
+pub fn sanitize_model_catalog(list: Vec<ModelOption>) -> Vec<ModelOption> {
+    list.into_iter().map(ModelOption::sanitized).collect()
+}
+
+pub fn find_model_option<'a>(
+    catalog: &'a [ModelOption],
+    provider: &str,
+    model: &str,
+) -> Option<&'a ModelOption> {
+    let m = model.trim();
+    catalog
+        .iter()
+        .find(|o| {
+            o.provider == provider
+                && (o.name == m || o.slug.as_deref() == Some(m))
+        })
+        .or_else(|| {
+            catalog
+                .iter()
+                .find(|o| o.name == m || o.slug.as_deref() == Some(m))
+        })
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct QuotaSnapshot {

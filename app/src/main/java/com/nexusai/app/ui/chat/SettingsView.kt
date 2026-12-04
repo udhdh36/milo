@@ -665,7 +665,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 addNavRow(
                     card = agentCard,
                     icon = AppIcon.USAGE,
-                    rowTitle = L("提供商与订阅用量", "Providers & Quota"),
+                    rowTitle = L("提供商与用量", "Providers & Usage"),
                     showDividerAbove = true,
                 ) { AppStore.openSettingsRoute(SettingsRoute.SUBSCRIPTIONS) }
                 addNavRow(
@@ -1294,7 +1294,73 @@ class SettingsView(context: Context) : FrameLayout(context) {
             }
 
             SettingsRoute.SUBSCRIPTIONS -> {
-                addSectionTitle(L("CLI 通道 · ${activeHost?.name ?: "主机"}", "CLI Providers · ${activeHost?.name ?: "Host"}"), topDp = 4f)
+                fun triggerModelsAndUsageRefresh(anchor: View) {
+                    if (AppStore.isRefreshingHostModels) return
+                    HapticsEngine.confirmAction(anchor)
+                    Toast.makeText(context, L("正在刷新模型列表与订阅用量…", "Refreshing models & usage…"), Toast.LENGTH_SHORT).show()
+                    AppStore.refreshHostSubscriptionsAsync { ok, activeCount ->
+                        post {
+                            val totalModels = AppStore.modelCatalog.size
+                            val msg = if (ok) {
+                                L("已刷新 $activeCount 个启用通道 · 共 $totalModels 个可用模型", "Refreshed $activeCount channel(s) · $totalModels models")
+                            } else {
+                                L("未能连接宿主机，当前显示本地缓存", "Unable to reach host; showing local cache")
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+
+                val isRefreshing = AppStore.isRefreshingHostModels
+                val headerRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(6f), dp(4f), dp(4f), dp(7f))
+                }
+                headerRow.addView(
+                    TextView(context).apply {
+                        text = L("CLI 通道 · ${activeHost?.name ?: "主机"}", "CLI Providers · ${activeHost?.name ?: "Host"}")
+                        textSize = 12f
+                        typeface = fontSemibold
+                        setTextColor(p.textMuted)
+                    },
+                    LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+                )
+                val headerRefreshBtn = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(32f)
+                    alpha = if (isRefreshing) 0.55f else 1f
+                    contentDescription = L("手动刷新模型列表与用量", "Refresh models and usage")
+                    setPadding(dp(10f), dp(5.5f), dp(11f), dp(5.5f))
+                    background = roundedBg(
+                        fillColor = p.bgSurface,
+                        radiusPx = dpF(10f),
+                        strokeWidthPx = dp(0.5f).coerceAtLeast(1),
+                        strokeColor = p.borderStrong,
+                    )
+                    isEnabled = !isRefreshing
+                    setOnClickListener { triggerModelsAndUsageRefresh(it) }
+                }
+                headerRefreshBtn.addView(
+                    ImageView(context).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(13.5f), dp(13.5f)).apply { marginEnd = dp(5f) }
+                        setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.accent, dpF(1.85f)))
+                    },
+                )
+                headerRefreshBtn.addView(
+                    TextView(context).apply {
+                        text = if (isRefreshing) L("刷新中…", "Refreshing…") else L("刷新模型", "Refresh Models")
+                        textSize = 12f
+                        typeface = fontMedium
+                        setTextColor(p.accent)
+                    },
+                )
+                headerRow.addView(headerRefreshBtn)
+                listCol.addView(
+                    headerRow,
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+                )
                 val subsCard = makeCard()
                 AppStore.providerSubscriptions.forEachIndexed { idx, sub ->
                     if (idx > 0) {
@@ -1481,35 +1547,39 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 val refreshCard = makeCard()
                 val syncRow = LinearLayout(context).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(48f)
+                    alpha = if (isRefreshing) 0.55f else 1f
+                    contentDescription = L("刷新模型列表与订阅用量", "Refresh Models & Usage")
                     setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
-                    setOnClickListener {
-                        HapticsEngine.confirmAction(it)
-                        Toast.makeText(context, L("正在同步宿主订阅用量…", "Syncing host subscription usage…"), Toast.LENGTH_SHORT).show()
-                        AppStore.refreshHostSubscriptionsAsync { ok, activeCount ->
-                            post {
-                                val msg = if (ok) {
-                                    L("已同步宿主 $activeCount 条 CLI 订阅通道", "Synced $activeCount host CLI subscription(s)")
-                                } else {
-                                    L("未能连接宿主机，当前显示本地缓存", "Unable to reach host; showing local cache")
-                                }
-                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
+                    isEnabled = !isRefreshing
+                    setOnClickListener { triggerModelsAndUsageRefresh(it) }
                 }
                 syncRow.addView(
                     ImageView(context).apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(15f), dp(15f)).apply { marginEnd = dp(6f) }
-                        setImageDrawable(AppIconDrawable(AppIcon.SPARKLE, p.accent, dpF(1.85f)))
+                        layoutParams = LinearLayout.LayoutParams(dp(16f), dp(16f)).apply { marginEnd = dp(8f) }
+                        setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.accent, dpF(1.9f)))
                     },
                 )
                 syncRow.addView(
                     TextView(context).apply {
-                        text = L("刷新宿主订阅与额度状态", "Refresh Host Subscriptions & Quota")
+                        text = if (isRefreshing) {
+                            L("正在重新探测模型与用量…", "Probing models & usage…")
+                        } else {
+                            L("刷新模型列表与订阅用量", "Refresh Models & Usage")
+                        }
                         textSize = 14f
                         typeface = fontMedium
                         setTextColor(p.accent)
+                    },
+                    LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+                )
+                syncRow.addView(
+                    TextView(context).apply {
+                        text = L("${AppStore.modelCatalog.size} 个模型", "${AppStore.modelCatalog.size} models")
+                        textSize = 12f
+                        typeface = fontRegular
+                        setTextColor(p.textMuted)
                     },
                 )
                 refreshCard.addView(syncRow)

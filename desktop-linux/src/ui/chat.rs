@@ -1413,13 +1413,24 @@ impl ChatWorkspaceView {
             model_btn.add_css_class("milo-chip-btn");
             let mb = GtkBox::new(Orientation::Horizontal, 6);
             mb.append(&provider_icon_widget(&sess.provider_name, 14));
-            let eff_txt = effort_label(&sess.reasoning_effort);
-            mb.append(&Label::new(Some(&format!(
-                "{} · {} · {}",
-                sess.model_name,
-                t("思考", "Thinking"),
-                eff_txt
-            ))));
+            let matched_opt = find_model_option(&catalog, &sess.provider_name, &sess.model_name);
+            let show_effort = matched_opt
+                .map(|o| !o.supported_efforts.is_empty())
+                .unwrap_or(!sess.reasoning_effort.eq_ignore_ascii_case("NONE"));
+            if show_effort {
+                let eff_code = matched_opt
+                    .map(|o| o.coerce_effort(&sess.reasoning_effort))
+                    .unwrap_or_else(|| sess.reasoning_effort.clone());
+                let eff_txt = effort_label(&eff_code);
+                mb.append(&Label::new(Some(&format!(
+                    "{} · {} · {}",
+                    sess.model_name,
+                    t("思考", "Thinking"),
+                    eff_txt
+                ))));
+            } else {
+                mb.append(&Label::new(Some(&sess.model_name)));
+            }
             if sess.fast_mode {
                 mb.append(&icon_widget(MiloIcon::Zap, 12, Some(&pal.warning), 2.0));
             }
@@ -2207,29 +2218,44 @@ fn build_model_selector_popover(
         }
     }
 
-    // Effort pills
+    // Effort pills (dynamically driven by selected model's supported_efforts)
     let eff_lbl = Label::new(Some(t("思考深度", "Reasoning Effort")));
     eff_lbl.add_css_class("milo-secondary");
     eff_lbl.set_xalign(0.0);
     root.append(&eff_lbl);
 
+    let selected_opt = find_model_option(&catalog, &sess.provider_name, &sess.model_name);
+    let supported_efforts: Vec<String> = selected_opt
+        .map(|o| o.supported_efforts.clone())
+        .unwrap_or_else(|| vec!["LOW".into(), "MEDIUM".into(), "HIGH".into()]);
     let eff_row = GtkBox::new(Orientation::Horizontal, 4);
-    for eff in ["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"] {
-        let b = Button::with_label(effort_label(eff));
-        b.add_css_class("milo-chip-btn");
-        if sess.reasoning_effort.eq_ignore_ascii_case(eff) {
-            b.add_css_class("active");
+    if supported_efforts.is_empty() {
+        let adaptive_lbl = Label::new(Some(t("内置自适应思考档位", "Built-in adaptive thinking")));
+        adaptive_lbl.add_css_class("milo-muted");
+        adaptive_lbl.set_xalign(0.0);
+        eff_row.append(&adaptive_lbl);
+    } else {
+        let active_eff = selected_opt
+            .map(|o| o.coerce_effort(&sess.reasoning_effort))
+            .unwrap_or_else(|| sess.reasoning_effort.clone());
+        for eff in &supported_efforts {
+            let b = Button::with_label(effort_label(eff));
+            b.add_css_class("milo-chip-btn");
+            if active_eff.eq_ignore_ascii_case(eff) {
+                b.add_css_class("active");
+            }
+            let c = ctrl.clone();
+            let s_e = sess.clone();
+            let p_pop = pop.clone();
+            let eff_val = eff.clone();
+            b.connect_clicked(move |_| {
+                p_pop.popdown();
+                let mut next = s_e.clone();
+                next.reasoning_effort = eff_val.clone();
+                c.upsert_session(next);
+            });
+            eff_row.append(&b);
         }
-        let c = ctrl.clone();
-        let s_e = sess.clone();
-        let p_pop = pop.clone();
-        b.connect_clicked(move |_| {
-            p_pop.popdown();
-            let mut next = s_e.clone();
-            next.reasoning_effort = eff.to_string();
-            c.upsert_session(next);
-        });
-        eff_row.append(&b);
     }
     root.append(&eff_row);
 

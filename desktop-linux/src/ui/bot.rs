@@ -1764,42 +1764,65 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
         eff_lbl.set_xalign(0.0);
         pop_root.append(&eff_lbl);
 
+        let scout_opt = if is_auto_scout {
+            None
+        } else {
+            find_model_option(&catalog, &resolved_scout_prov, &bot.proactive_scout_model)
+        };
+        let scout_supported_efforts: Vec<String> = if is_auto_scout {
+            vec!["LOW".into(), "MEDIUM".into(), "HIGH".into(), "XHIGH".into()]
+        } else {
+            scout_opt
+                .map(|o| o.supported_efforts.clone())
+                .unwrap_or_else(|| vec!["LOW".into(), "MEDIUM".into(), "HIGH".into()])
+        };
+
         let eff_row = GtkBox::new(Orientation::Horizontal, 4);
-        for eff in ["NONE", "LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"] {
-            let eb = Button::with_label(effort_label(eff));
-            eb.add_css_class(if effective_scout_effort.eq_ignore_ascii_case(eff) {
-                "milo-primary-btn"
-            } else {
-                "milo-chip-btn"
-            });
-            let c_e = ctrl.clone();
-            let bot_e = bot.clone();
-            let sp = scout_pop.clone();
-            let em = effective_mode.clone();
-            let eq = effective_quiet.clone();
-            let perm_cur = effective_scout_perm.clone();
-            let eff_val = eff.to_string();
-            eb.connect_clicked(move |_| {
-                let mut next = bot_e.clone();
-                next.proactive_mode = em.clone();
-                next.proactive_daily_limit = effective_limit;
-                next.proactive_quiet_hours = eq.clone();
-                next.proactive_scout_effort = eff_val.clone();
-                next.proactive_scout_permission = perm_cur.clone();
-                next.proactive_scout_fast_mode = effective_scout_fast;
-                if let Ok(v) = serde_json::to_value(&next) {
-                    c_e.daemon.fire_rpc("bot.upsert", v);
-                }
-                {
-                    let mut st = c_e.state.borrow_mut();
-                    if let Some(b) = st.bots.iter_mut().find(|b| b.id == next.id) {
-                        *b = next;
+        if scout_supported_efforts.is_empty() {
+            let adaptive_lbl = Label::new(Some(t("内置自适应思考档位", "Built-in adaptive thinking")));
+            adaptive_lbl.add_css_class("milo-muted");
+            adaptive_lbl.set_xalign(0.0);
+            eff_row.append(&adaptive_lbl);
+        } else {
+            let active_scout_eff = scout_opt
+                .map(|o| o.coerce_effort(&effective_scout_effort))
+                .unwrap_or_else(|| effective_scout_effort.clone());
+            for eff in &scout_supported_efforts {
+                let eb = Button::with_label(effort_label(eff));
+                eb.add_css_class(if active_scout_eff.eq_ignore_ascii_case(eff) {
+                    "milo-primary-btn"
+                } else {
+                    "milo-chip-btn"
+                });
+                let c_e = ctrl.clone();
+                let bot_e = bot.clone();
+                let sp = scout_pop.clone();
+                let em = effective_mode.clone();
+                let eq = effective_quiet.clone();
+                let perm_cur = effective_scout_perm.clone();
+                let eff_val = eff.clone();
+                eb.connect_clicked(move |_| {
+                    let mut next = bot_e.clone();
+                    next.proactive_mode = em.clone();
+                    next.proactive_daily_limit = effective_limit;
+                    next.proactive_quiet_hours = eq.clone();
+                    next.proactive_scout_effort = eff_val.clone();
+                    next.proactive_scout_permission = perm_cur.clone();
+                    next.proactive_scout_fast_mode = effective_scout_fast;
+                    if let Ok(v) = serde_json::to_value(&next) {
+                        c_e.daemon.fire_rpc("bot.upsert", v);
                     }
-                }
-                sp.popdown();
-                c_e.refresh_stage();
-            });
-            eff_row.append(&eb);
+                    {
+                        let mut st = c_e.state.borrow_mut();
+                        if let Some(b) = st.bots.iter_mut().find(|b| b.id == next.id) {
+                            *b = next;
+                        }
+                    }
+                    sp.popdown();
+                    c_e.refresh_stage();
+                });
+                eff_row.append(&eb);
+            }
         }
         pop_root.append(&eff_row);
 

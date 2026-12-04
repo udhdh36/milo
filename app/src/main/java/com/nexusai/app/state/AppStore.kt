@@ -3268,6 +3268,10 @@ object AppStore {
         }
     }
 
+    @Volatile
+    var isRefreshingHostModels: Boolean = false
+        private set
+
     fun refreshHostSubscriptions(): Int {
         refreshHostSubscriptionsAsync()
         return providerSubscriptions.count { it.isEnabled }
@@ -3275,29 +3279,72 @@ object AppStore {
 
     fun refreshHostSubscriptionsAsync(onDone: ((Boolean, Int) -> Unit)? = null) {
         if (!MiloRemoteClient.isConnected) {
+            isRefreshingHostModels = false
             notifyChanged()
             onDone?.invoke(false, providerSubscriptions.count { it.isEnabled })
             return
         }
+        if (isRefreshingHostModels) {
+            return
+        }
+        isRefreshingHostModels = true
+        notifyChanged()
         Thread {
-            val resp = MiloRemoteClient.callRPCBlocking("subscriptions.refresh", JSONObject(), 15_000L)
-            val ok = resp?.optBoolean("ok", false) == true
-            val arr = resp?.optJSONArray("result")
-            val decoded = if (ok && arr != null) {
+            var resp = MiloRemoteClient.callRPCBlocking("models.refresh", JSONObject(), 30_000L)
+            var ok = resp?.optBoolean("ok", false) == true
+            val errMsg = resp?.optString("error", "").orEmpty()
+            if (!ok && errMsg.contains("unknown method", ignoreCase = true)) {
+                resp = MiloRemoteClient.callRPCBlocking("subscriptions.refresh", JSONObject(), 30_000L)
+                ok = resp?.optBoolean("ok", false) == true
+            }
+
+            val resObj = resp?.optJSONObject("result")
+            val subsArr = resObj?.optJSONArray("subscriptions") ?: resp?.optJSONArray("result")
+            val decodedSubs = if (ok && subsArr != null) {
                 buildList {
-                    for (i in 0 until arr.length()) {
-                        arr.optJSONObject(i)?.let { add(MiloWireCodec.decodeSubscription(it)) }
+                    for (i in 0 until subsArr.length()) {
+                        subsArr.optJSONObject(i)?.let { add(MiloWireCodec.decodeSubscription(it)) }
                     }
                 }
             } else {
                 emptyList()
             }
-            postToMain {
-                if (decoded.isNotEmpty()) {
-                    providerSubscriptions.clear()
-                    providerSubscriptions.addAll(decoded)
-                    notifyChanged()
+            val catalogArr = resObj?.optJSONArray("modelCatalog")
+            val decodedCatalog = if (ok && catalogArr != null) {
+                buildList {
+                    for (i in 0 until catalogArr.length()) {
+                        catalogArr.optJSONObject(i)?.let { add(MiloWireCodec.decodeModelOption(it)) }
+                    }
                 }
+            } else {
+                emptyList()
+            }
+            val decodedQuota = resObj?.optJSONObject("quota")?.let { q ->
+                QuotaSnapshot(
+                    planName = q.optString("planName", "LOCAL HOST"),
+                    remainingPercent = q.optInt("remainingPercent", 100),
+                    fastRequestsRemaining = q.optInt("fastRequestsRemaining", 0),
+                    fastRequestsTotal = q.optInt("fastRequestsTotal", 0),
+                    tokenBalanceLabel = q.optString("tokenBalanceLabel", "0"),
+                    drawingCredits = q.optInt("drawingCredits", 0),
+                    resetCountdown = q.optString("resetCountdown", "实时计量"),
+                    tokensUsed = q.optLong("tokensUsed", 0L),
+                )
+            }
+
+            postToMain {
+                isRefreshingHostModels = false
+                if (decodedSubs.isNotEmpty()) {
+                    providerSubscriptions.clear()
+                    providerSubscriptions.addAll(decodedSubs)
+                }
+                if (decodedCatalog.isNotEmpty()) {
+                    applyLiveModelCatalog(decodedCatalog)
+                }
+                if (decodedQuota != null) {
+                    quota = decodedQuota
+                }
+                notifyChanged()
                 onDone?.invoke(ok, providerSubscriptions.count { it.isEnabled })
             }
         }.start()
@@ -5071,6 +5118,13 @@ object AppStore {
         val opt = modelOptionFor(providerName, modelName) ?: return requested
         if (opt.supportedEfforts.isEmpty()) return ReasoningEffort.NONE
         if (requested in opt.supportedEfforts) return requested
+        if (requested == ReasoningEffort.NONE) {
+            return if (opt.defaultEffort in opt.supportedEfforts) {
+                opt.defaultEffort
+            } else {
+                opt.supportedEfforts.last()
+            }
+        }
         return opt.supportedEfforts.minWithOrNull(
             compareBy<ReasoningEffort> { kotlin.math.abs(it.levelIndex - requested.levelIndex) }
                 .thenBy { if (it == opt.defaultEffort) 0 else 1 }
@@ -6755,7 +6809,7 @@ object AppStore {
                 val guide = ChatMessage(
                     id = nextUid("msg_a"),
                     isUser = false,
-                    text = "当前未连接到电脑宿主机，且「$effectiveProvider」未配置移动端直连 API Key。\n\n- 连接电脑执行真实 CLI/代码任务：打开 **设置 → 连接电脑** 扫码、点附近电脑或手动输入 IP / Tailscale / SSH 地址。\n- 离线单独对话：在 **设置 → 提供商与订阅用量** 为当前引擎配置 API Key。",
+                    text = "当前未连接到电脑宿主机，且「$effectiveProvider」未配置移动端直连 API Key。\n\n- 连接电脑执行真实 CLI/代码任务：打开 **设置 → 连接电脑** 扫码、点附近电脑或手动输入 IP / Tailscale / SSH 地址。\n- 离线单独对话：在 **设置 → 提供商与用量** 为当前引擎配置 API Key。",
                     timestamp = "刚刚",
                     modelTag = "$effectiveProvider · 未连接宿主机",
                     providerName = effectiveProvider,
@@ -11918,7 +11972,7 @@ object AppStore {
 
     private fun applyLiveModelCatalog(incoming: List<ModelOption>) {
         if (incoming.isEmpty()) return
-        val mergedCatalog = incoming.toMutableList()
+        val mergedCatalog = incoming.map { it.sanitized() }.toMutableList()
         providerConfigs.values.forEach { cfg ->
             cfg.customModels.forEach { customName ->
                 val cleanName = customName.trim()
@@ -12047,6 +12101,28 @@ object AppStore {
                 if (coercedEffort != b.effort || nextFast != b.fastMode || b !== rawB) {
                     bots[idx] = b.copy(effort = coercedEffort, fastMode = nextFast)
                 }
+            }
+        }
+
+        for (conv in botConversations) {
+            val bot = botById(conv.botId)
+            val rawOverrideModel = conv.sessionModelOverride
+            if (rawOverrideModel != null) {
+                val baseProv = conv.sessionProviderOverride ?: bot?.providerName ?: defaultProviderName
+                val (normModel, hintedEff) = normalizeLegacyModelName(baseProv, rawOverrideModel)
+                conv.sessionModelOverride = normModel
+                if (hintedEff != null && conv.sessionEffortOverride == null) {
+                    conv.sessionEffortOverride = hintedEff
+                }
+            }
+            val curEffortOverride = conv.sessionEffortOverride
+            if (curEffortOverride != null) {
+                val effModel = conv.sessionModelOverride ?: bot?.model ?: defaultModelName
+                val effProv = conv.sessionProviderOverride
+                    ?: modelOptionFor(bot?.providerName ?: defaultProviderName, effModel)?.provider
+                    ?: bot?.providerName
+                    ?: defaultProviderName
+                conv.sessionEffortOverride = coerceEffortForModel(effProv, effModel, curEffortOverride)
             }
         }
     }

@@ -38,7 +38,7 @@ public struct SettingsModalView: View {
             (.APPEARANCE, L("外观与语言", "Appearance & Language"), .THEME_TOGGLE),
             (.EXECUTION, L("默认模型与权限", "Models & Permissions"), .SPARKLE),
             (.HOSTS, L("设备连接", "Devices & Pairing"), .DEVICES),
-            (.SUBSCRIPTIONS, L("CLI 订阅与通道", "Subscriptions & APIs"), .USAGE),
+            (.SUBSCRIPTIONS, L("提供商与用量", "Providers & Usage"), .USAGE),
             (.PROJECT_MANAGEMENT, L("项目与 Worktree", "Projects & Worktree"), .FOLDER),
             (.NOTIFICATIONS, L("通知与后台保活", "Notifications & Stream"), .ZAP),
             (.INTERACTION, L("交互与展示偏好", "Interaction & Layout"), .PANEL),
@@ -832,7 +832,7 @@ public struct SettingsModalView: View {
 
         case .SUBSCRIPTIONS:
             HStack {
-                Text(L("多订阅、API 密钥与本地模型", "Subscriptions, API Keys & Local Models")).font(.system(size: MiloTypography.base, weight: .semibold))
+                Text(L("提供商与用量（\(store.modelCatalog.count) 个可用模型）", "Providers & Usage (\(store.modelCatalog.count) Models)")).font(.system(size: MiloTypography.base, weight: .semibold))
                 Spacer()
                 MiloPillButton(title: L("自定义 OpenAI 兼容", "Custom OpenAI-Compatible")) {
                     expandedConfigProvider = (expandedConfigProvider == "Custom") ? nil : "Custom"
@@ -842,9 +842,9 @@ public struct SettingsModalView: View {
                     providerDefaultModelDraft = cfg?.defaultModel ?? ""
                     providerModelsDraft = cfg?.customModels.joined(separator: ", ") ?? ""
                 }
-                MiloPillButton(title: L("刷新检测", "Refresh"), icon: .REFRESH) {
+                MiloPillButton(title: L("刷新模型与用量", "Refresh Models & Usage"), icon: .REFRESH) {
                     let cnt = store.refreshHostSubscriptions()
-                    store.showToast(L("已触发本机探测（\(cnt) 个通道已启用）", "Host probe triggered (\(cnt) enabled)"))
+                    store.showToast(L("正在重新探测模型列表与用量（当前 \(cnt) 个通道已启用）", "Refreshing models & usage (\(cnt) enabled)"))
                 }
             }
             MiloSurfaceCard(padding: 0, radius: 14) {

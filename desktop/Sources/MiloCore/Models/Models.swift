@@ -1361,6 +1361,100 @@ public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
         self.supportsFastMode = supportsFastMode
         self.fastModeHint = fastModeHint
     }
+
+    private static func effortSortRank(_ e: ReasoningEffort) -> Int {
+        switch e {
+        case .NONE: return 0
+        case .MINIMAL: return 1
+        case .LOW: return 2
+        case .MEDIUM: return 3
+        case .HIGH: return 4
+        case .XHIGH: return 5
+        case .MAX: return 6
+        case .ULTRA: return 7
+        }
+    }
+
+    public static func isAdaptiveOnlyModel(provider: String, slug: String?, name: String) -> Bool {
+        let ls = (slug ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ln = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if ls.contains("orchestrator") || ln.contains("orchestrator") { return true }
+        if ls.contains("gpt-oss-120b") || ln.contains("gpt-oss 120b") { return true }
+        if provider.caseInsensitiveCompare("Claude") == .orderedSame &&
+            (ls.contains("haiku-4-5") || ls.contains("haiku-4.5") || ln == "claude haiku 4.5") {
+            return true
+        }
+        return false
+    }
+
+    public static func fallbackSupportedEfforts(
+        provider: String,
+        slug: String?,
+        name: String
+    ) -> (efforts: [ReasoningEffort], defaultEffort: ReasoningEffort) {
+        if isAdaptiveOnlyModel(provider: provider, slug: slug, name: name) {
+            return ([], .NONE)
+        }
+        let ls = (slug ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let ln = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        func has(_ sub: String) -> Bool { ls.contains(sub) || ln.contains(sub) }
+        switch provider.trimmingCharacters(in: .whitespacesAndNewlines) {
+        case "Antigravity":
+            if has("neon") { return ([.LOW, .MEDIUM, .HIGH, .XHIGH], .HIGH) }
+            if has("hydrogen") { return ([.LOW, .MEDIUM, .HIGH, .XHIGH], .MEDIUM) }
+            if has("3.1-flash") || has("3.1 flash") { return ([.NONE, .MINIMAL, .LOW, .MEDIUM, .HIGH], .LOW) }
+            if has("flash") || has("claude") || has("opus") || has("sonnet") { return ([.LOW, .MEDIUM, .HIGH], .MEDIUM) }
+            return ([.LOW, .MEDIUM, .HIGH], .HIGH)
+        case "Claude":
+            if has("opus-5") || has("opus 5") || has("fable") { return ([.LOW, .MEDIUM, .HIGH, .XHIGH, .MAX], .MEDIUM) }
+            if has("sonnet-5") || has("sonnet 5") || has("haiku-5") || has("haiku 5") || has("4-7") || has("4.7") || has("4-8") || has("4.8") {
+                return ([.LOW, .MEDIUM, .HIGH, .XHIGH, .MAX], .HIGH)
+            }
+            if has("sonnet-4-6") || has("sonnet 4.6") { return ([.NONE, .LOW, .MEDIUM, .HIGH, .MAX], .HIGH) }
+            if has("4.6 sonnet") { return ([.NONE, .LOW, .MEDIUM, .HIGH], .MEDIUM) }
+            if has("4.5 haiku") { return ([.NONE, .LOW, .MEDIUM], .LOW) }
+            return ([.LOW, .MEDIUM, .HIGH, .MAX], .HIGH)
+        case "ChatGPT":
+            if has("gpt-6") || has("gpt-5.6") { return ([.LOW, .MEDIUM, .HIGH, .XHIGH, .MAX, .ULTRA], .MEDIUM) }
+            if has("gpt-5") { return ([.LOW, .MEDIUM, .HIGH, .MAX], .HIGH) }
+            return ([.LOW, .MEDIUM, .HIGH], .HIGH)
+        case "OpenCode":
+            return ([.NONE, .LOW, .MEDIUM, .HIGH], .MEDIUM)
+        case "DeepSeek":
+            if has("chat") || has("v3") { return ([.NONE, .MEDIUM, .HIGH], .MEDIUM) }
+            return ([.MEDIUM, .HIGH, .MAX], .HIGH)
+        default:
+            return ([.LOW, .MEDIUM, .HIGH], .MEDIUM)
+        }
+    }
+
+    public func sanitized() -> ModelOption {
+        var copy = self
+        if Self.isAdaptiveOnlyModel(provider: provider, slug: slug, name: name) {
+            copy.supportedEfforts = []
+            copy.defaultEffort = .NONE
+            return copy
+        }
+        var seen = Set<ReasoningEffort>()
+        var cleaned: [ReasoningEffort] = []
+        for ef in supportedEfforts where seen.insert(ef).inserted {
+            cleaned.append(ef)
+        }
+        cleaned.sort { Self.effortSortRank($0) < Self.effortSortRank($1) }
+        let fb = Self.fallbackSupportedEfforts(provider: provider, slug: slug, name: name)
+        let resolvedEfforts = cleaned.isEmpty ? fb.efforts : cleaned
+        let resolvedDefault: ReasoningEffort
+        if resolvedEfforts.contains(defaultEffort) {
+            resolvedDefault = defaultEffort
+        } else if resolvedEfforts.contains(fb.defaultEffort) {
+            resolvedDefault = fb.defaultEffort
+        } else {
+            resolvedDefault = resolvedEfforts.last ?? .HIGH
+        }
+        copy.supportedEfforts = resolvedEfforts
+        copy.defaultEffort = resolvedDefault
+        return copy
+    }
 }
 
 public struct ContextWindowBreakdown: Codable, Equatable, Sendable {

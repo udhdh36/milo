@@ -100,7 +100,17 @@ func New(st *store.Store) *Engine {
 
 func (e *Engine) Start(ctx context.Context) {
 	e.SyncRuntimeSecrets()
-	providers.SeedModelCatalogIfEmpty(e.store.Snapshot().ModelCatalog)
+	snapInit := e.store.Snapshot()
+	if len(snapInit.ModelCatalog) > 0 {
+		healed, changed := providers.SanitizeModelCatalogChanged(snapInit.ModelCatalog)
+		if changed {
+			e.store.MutateAndEmit("catalogHeal", func(d *store.DiskState) proto.DeltaPatch {
+				d.ModelCatalog = healed
+				return proto.DeltaPatch{ModelCatalog: healed}
+			})
+		}
+		providers.SeedModelCatalogIfEmpty(healed)
+	}
 	e.recoverOrchStateOnStart()
 	e.NormalizeLegacyCronLabels()
 	sctx, cancel := context.WithCancel(ctx)

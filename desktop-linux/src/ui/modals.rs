@@ -88,7 +88,7 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
             ),
             (
                 SettingsCategory::Subscriptions,
-                t("CLI 订阅与通道", "CLI & API Channels"),
+                t("提供商与用量", "Providers & Usage"),
                 MiloIcon::Usage,
             ),
             (
@@ -858,15 +858,42 @@ fn build_hosts_settings(
 fn build_subscriptions_settings(
     ctrl: &Rc<AppController>,
     box_el: &GtkBox,
-    _refresh_modal: Rc<dyn Fn()>,
+    refresh_modal: Rc<dyn Fn()>,
 ) {
-    let h = Label::new(Some(t(
-        "CLI 订阅与 API 通道配置",
-        "CLI Subscriptions & API Channels",
+    let hdr_row = GtkBox::new(Orientation::Horizontal, 10);
+    hdr_row.set_valign(Align::Center);
+    let model_count = ctrl.state.borrow().model_catalog.len();
+    let h = Label::new(Some(&format!(
+        "{} ({})",
+        t("提供商与用量", "Providers & Usage"),
+        format!("{} {}", model_count, t("个可用模型", "models"))
     )));
     h.add_css_class("milo-title-lg");
     h.set_xalign(0.0);
-    box_el.append(&h);
+    h.set_hexpand(true);
+    hdr_row.append(&h);
+
+    let refresh_btn = Button::new();
+    refresh_btn.add_css_class("milo-pill-btn");
+    let rb_inner = GtkBox::new(Orientation::Horizontal, 6);
+    rb_inner.append(&icon_widget(MiloIcon::Refresh, 13, None, 1.9));
+    rb_inner.append(&Label::new(Some(t(
+        "刷新模型与用量",
+        "Refresh Models & Usage",
+    ))));
+    refresh_btn.set_child(Some(&rb_inner));
+    let c_ref = ctrl.clone();
+    let rm_ref = refresh_modal.clone();
+    refresh_btn.connect_clicked(move |_| {
+        c_ref.daemon.fire_rpc("subscriptions.refresh", serde_json::json!({}));
+        c_ref.show_toast(t(
+            "正在重新探测模型列表与订阅用量…",
+            "Refreshing models & usage…",
+        ));
+        rm_ref();
+    });
+    hdr_row.append(&refresh_btn);
+    box_el.append(&hdr_row);
 
     let (subs, cfgs) = {
         let st = ctrl.state.borrow();
