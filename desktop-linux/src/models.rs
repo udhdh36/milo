@@ -551,7 +551,7 @@ impl ModelOption {
         }
     }
 
-    pub fn is_adaptive_only(provider: &str, slug: Option<&str>, name: &str) -> bool {
+    pub fn has_default_no_effort_fallback(provider: &str, slug: Option<&str>, name: &str) -> bool {
         let ls = slug.unwrap_or("").trim().to_ascii_lowercase();
         let ln = name.trim().to_ascii_lowercase();
         if ls.contains("orchestrator") || ln.contains("orchestrator") {
@@ -573,7 +573,7 @@ impl ModelOption {
         slug: Option<&str>,
         name: &str,
     ) -> (Vec<String>, String) {
-        if Self::is_adaptive_only(provider, slug, name) {
+        if Self::has_default_no_effort_fallback(provider, slug, name) {
             return (Vec::new(), "NONE".into());
         }
         let ls = slug.unwrap_or("").trim().to_ascii_lowercase();
@@ -639,11 +639,6 @@ impl ModelOption {
     }
 
     pub fn sanitized(mut self) -> Self {
-        if Self::is_adaptive_only(&self.provider, self.slug.as_deref(), &self.name) {
-            self.supported_efforts.clear();
-            self.default_effort = "NONE".into();
-            return self;
-        }
         let mut cleaned: Vec<String> = Vec::new();
         for raw in &self.supported_efforts {
             if let Some(tok) = Self::canonical_effort_token(raw) {
@@ -656,6 +651,11 @@ impl ModelOption {
         let (fb_effs, fb_def) =
             Self::fallback_supported_efforts(&self.provider, self.slug.as_deref(), &self.name);
         if cleaned.is_empty() {
+            if fb_effs.is_empty() {
+                self.supported_efforts.clear();
+                self.default_effort = "NONE".into();
+                return self;
+            }
             cleaned = fb_effs;
         }
         let def_tok = Self::canonical_effort_token(&self.default_effort).unwrap_or("");

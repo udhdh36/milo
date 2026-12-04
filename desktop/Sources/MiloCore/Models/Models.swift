@@ -1375,7 +1375,7 @@ public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
-    public static func isAdaptiveOnlyModel(provider: String, slug: String?, name: String) -> Bool {
+    public static func hasDefaultNoEffortFallback(provider: String, slug: String?, name: String) -> Bool {
         let ls = (slug ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let ln = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if ls.contains("orchestrator") || ln.contains("orchestrator") { return true }
@@ -1392,7 +1392,7 @@ public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
         slug: String?,
         name: String
     ) -> (efforts: [ReasoningEffort], defaultEffort: ReasoningEffort) {
-        if isAdaptiveOnlyModel(provider: provider, slug: slug, name: name) {
+        if hasDefaultNoEffortFallback(provider: provider, slug: slug, name: name) {
             return ([], .NONE)
         }
         let ls = (slug ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1430,11 +1430,6 @@ public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
 
     public func sanitized() -> ModelOption {
         var copy = self
-        if Self.isAdaptiveOnlyModel(provider: provider, slug: slug, name: name) {
-            copy.supportedEfforts = []
-            copy.defaultEffort = .NONE
-            return copy
-        }
         var seen = Set<ReasoningEffort>()
         var cleaned: [ReasoningEffort] = []
         for ef in supportedEfforts where seen.insert(ef).inserted {
@@ -1442,16 +1437,23 @@ public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
         }
         cleaned.sort { Self.effortSortRank($0) < Self.effortSortRank($1) }
         let fb = Self.fallbackSupportedEfforts(provider: provider, slug: slug, name: name)
-        let resolvedEfforts = cleaned.isEmpty ? fb.efforts : cleaned
+        if cleaned.isEmpty {
+            if fb.efforts.isEmpty {
+                copy.supportedEfforts = []
+                copy.defaultEffort = .NONE
+                return copy
+            }
+            cleaned = fb.efforts
+        }
         let resolvedDefault: ReasoningEffort
-        if resolvedEfforts.contains(defaultEffort) {
+        if cleaned.contains(defaultEffort) {
             resolvedDefault = defaultEffort
-        } else if resolvedEfforts.contains(fb.defaultEffort) {
+        } else if cleaned.contains(fb.defaultEffort) {
             resolvedDefault = fb.defaultEffort
         } else {
-            resolvedDefault = resolvedEfforts.last ?? .HIGH
+            resolvedDefault = cleaned.last ?? .HIGH
         }
-        copy.supportedEfforts = resolvedEfforts
+        copy.supportedEfforts = cleaned
         copy.defaultEffort = resolvedDefault
         return copy
     }

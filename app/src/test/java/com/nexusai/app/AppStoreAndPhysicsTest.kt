@@ -812,6 +812,15 @@ class AppStoreAndPhysicsTest {
             ReasoningEffort.HIGH,
             AppStore.coerceEffortForModel("Antigravity", "Gemini 4 Carbon", ReasoningEffort.NONE),
         )
+        val decodedOrchWithLiveTiers = com.nexusai.app.runtime.MiloWireCodec.decodeModelOption(
+            org.json.JSONObject(
+                """{"provider":"Antigravity","slug":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)","tag":"多智能体编排","contextWindowTokens":1000000,"supportedEfforts":["LOW","MEDIUM","HIGH","XHIGH"],"defaultEffort":"HIGH"}""",
+            ),
+        )
+        assertEquals(
+            listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH),
+            decodedOrchWithLiveTiers.supportedEfforts,
+        )
         assertEquals("提供商与用量", com.nexusai.app.model.SettingsRoute.SUBSCRIPTIONS.title)
 
         assertEquals(

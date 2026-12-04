@@ -410,16 +410,12 @@ public struct SettingsModalView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 13)
-                Divider()
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(L("默认推理强度", "Default Reasoning Effort"))
-                        .font(.system(size: MiloTypography.base))
-                        .foregroundStyle(palette.textPrimary)
-                    if supportedEfforts.isEmpty {
-                        Text(L("当前模型采用内置自适应推理，无需手动调节档位", "This model uses built-in adaptive reasoning"))
-                            .font(.system(size: MiloTypography.sm))
-                            .foregroundStyle(palette.textMuted)
-                    } else {
+                if !supportedEfforts.isEmpty {
+                    Divider()
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(L("默认推理强度", "Default Reasoning Effort"))
+                            .font(.system(size: MiloTypography.base))
+                            .foregroundStyle(palette.textPrimary)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], alignment: .leading, spacing: 6) {
                             ForEach(supportedEfforts, id: \.self) { eff in
                                 MiloPillButton(
@@ -436,9 +432,9 @@ public struct SettingsModalView: View {
                             }
                         }
                     }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 13)
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 13)
                 if selectedModel?.supportsFastMode == true {
                     Divider()
                     settingsRow(L("极速输出通道", "Fast Mode")) {

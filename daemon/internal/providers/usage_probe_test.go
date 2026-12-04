@@ -336,13 +336,13 @@ func TestParseClaudeUsagePayloadAndPlanLabels(t *testing.T) {
 	}
 }
 
-func TestModelEffortRaceAndSanitizeNeverCollapsesTunableModelsToAdaptive(t *testing.T) {
-	// Simulate the exact race from 11425.jpg:
+func TestModelEffortLivePassthroughAndFallbackHealing(t *testing.T) {
 	// 1. availableModels lists carbon out of rank order (medium, high, low);
 	// 2. perModelTL has a raced/poisoned empty thought_level ([] / NONE) for gemini-4-carbon and claude-opus-5-5,
-	//    is missing gemini-4-argon (timeout), AND falsely injects thought_level onto gemini-pro-orchestrator-argon!
+	//    is missing gemini-4-argon (timeout), AND reports real thought_level options for gemini-pro-orchestrator-argon!
+	//    All real backend options (including on Orchestrator!) MUST be preserved without any hardcoded blacklist.
 	rawNew := `{
-	  "sessionId": "s_race",
+	  "sessionId": "s_live",
 	  "models": {
 	    "currentModelId": "gemini-4-neon-high",
 	    "availableModels": [
@@ -378,12 +378,12 @@ func TestModelEffortRaceAndSanitizeNeverCollapsesTunableModelsToAdaptive(t *test
 	if err := json.Unmarshal([]byte(rawNew), &res); err != nil {
 		t.Fatal(err)
 	}
-	racedPerModel := map[string]acpThoughtLevelSpec{
+	livePerModel := map[string]acpThoughtLevelSpec{
 		"gemini-4-carbon":               {Found: true, Options: []string{}},
 		"claude-opus-5-5":               {Found: true, Options: []string{}},
 		"gemini-pro-orchestrator-argon": {Found: true, Options: []string{"LOW", "MEDIUM", "HIGH"}, CurrentValue: "MEDIUM"},
 	}
-	info := parseAgyACPModels(res, racedPerModel)
+	info := parseAgyACPModels(res, livePerModel)
 	bySlug := map[string]proto.ModelOption{}
 	for _, m := range info.Models {
 		bySlug[m.Slug] = m
@@ -402,8 +402,11 @@ func TestModelEffortRaceAndSanitizeNeverCollapsesTunableModelsToAdaptive(t *test
 		t.Fatalf("expected AGY Claude Opus 5.5 healed to LOW,MEDIUM,HIGH, got %+v", opus)
 	}
 	orchArgon := bySlug["gemini-pro-orchestrator-argon"]
-	if len(orchArgon.SupportedEfforts) != 0 || orchArgon.DefaultEffort != "NONE" {
-		t.Fatalf("expected Orchestrator (Argon) stripped to adaptive-only [], got %+v", orchArgon)
+	if strings.Join(orchArgon.SupportedEfforts, ",") != "LOW,MEDIUM,HIGH" || orchArgon.DefaultEffort != "MEDIUM" {
+		t.Fatalf("expected live backend effort options on Orchestrator (Argon) to be preserved verbatim, got %+v", orchArgon)
+	}
+	if strings.Contains(orchArgon.Tag, "自适应") {
+		t.Fatalf("expected Orchestrator tag never to contain 自适应, got %q", orchArgon.Tag)
 	}
 
 	// Empty/error configOptions slice must mark Found=false
@@ -411,11 +414,11 @@ func TestModelEffortRaceAndSanitizeNeverCollapsesTunableModelsToAdaptive(t *test
 		t.Fatalf("expected Found=false for empty configOptions, got %+v", spec)
 	}
 
-	// SanitizeModelCatalog across all providers heals poisoned [] on tunable models
+	// SanitizeModelCatalog heals poisoned [] on tunable models while preserving real tiers when present
 	poisoned := []proto.ModelOption{
 		{Provider: "Antigravity", Slug: "gemini-4-carbon", Name: "Gemini 4 Carbon", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
 		{Provider: "Claude", Slug: "claude-opus-5-5", Name: "Claude Opus 5.5", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
-		{Provider: "Claude", Slug: "claude-haiku-4-5", Name: "Claude Haiku 4.5", SupportedEfforts: []string{"LOW"}, DefaultEffort: "LOW"},
+		{Provider: "Claude", Slug: "claude-haiku-4-5", Name: "Claude Haiku 4.5", SupportedEfforts: []string{"LOW", "HIGH"}, DefaultEffort: "HIGH"},
 		{Provider: "ChatGPT", Slug: "gpt-6.2-sol", Name: "GPT-6.2-Sol", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
 		{Provider: "OpenCode", Slug: "opencode/deepseek-v4.1-flash-free", Name: "DeepSeek V4.1 Flash", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
 		{Provider: "DeepSeek", Slug: "deepseek-reasoner", Name: "DeepSeek Reasoner", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
@@ -426,14 +429,8 @@ func TestModelEffortRaceAndSanitizeNeverCollapsesTunableModelsToAdaptive(t *test
 		t.Fatalf("expected changed=true when healing poisoned catalog")
 	}
 	for _, m := range healed {
-		if m.Slug == "claude-haiku-4-5" {
-			if len(m.SupportedEfforts) != 0 || m.DefaultEffort != "NONE" {
-				t.Fatalf("expected claude-haiku-4-5 to stay adaptive-only, got %+v", m)
-			}
-			continue
-		}
-		if len(m.SupportedEfforts) == 0 || m.DefaultEffort == "NONE" && m.Provider != "OpenCode" {
-			t.Fatalf("tunable model %s/%s must never collapse to empty SupportedEfforts: %+v", m.Provider, m.Name, m)
+		if len(m.SupportedEfforts) == 0 || (m.DefaultEffort == "NONE" && m.Provider != "OpenCode") {
+			t.Fatalf("model %s/%s must retain or heal non-empty SupportedEfforts: %+v", m.Provider, m.Name, m)
 		}
 	}
 

@@ -603,11 +603,11 @@ func sortReasoningEfforts(in []string) []string {
 	return out
 }
 
-// IsAdaptiveOnlyModel reports whether a model genuinely exposes no manual reasoning-effort
-// tiers (e.g. Antigravity Orchestrator / GPT-OSS 120B, or legacy Claude Haiku 4.5).
-// All other models across all providers must expose tunable reasoning efforts and never
-// collapse to an empty SupportedEfforts slice ("内置自适应思考档位") due to cache/probe glitches.
-func IsAdaptiveOnlyModel(provider, slug, name string) bool {
+// hasDefaultNoEffortFallback reports whether an unprobed offline fallback for (provider, slug, name)
+// defaults to no selectable effort tiers when live CLI capability probing did not respond.
+// IMPORTANT: This is ONLY used as a last-resort fallback when live probing is unavailable; it NEVER
+// overrides or strips effort tiers actually reported by a live provider backend.
+func hasDefaultNoEffortFallback(provider, slug, name string) bool {
 	ls := strings.ToLower(strings.TrimSpace(slug))
 	ln := strings.ToLower(strings.TrimSpace(name))
 	if strings.Contains(ls, "orchestrator") || strings.Contains(ln, "orchestrator") {
@@ -622,10 +622,10 @@ func IsAdaptiveOnlyModel(provider, slug, name string) bool {
 	return false
 }
 
-// FallbackSupportedEffortsForModel returns canonical non-empty (supportedEfforts, defaultEffort)
-// for any tunable model when live CLI/cache probing is unavailable or transiently incomplete.
+// FallbackSupportedEffortsForModel returns fallback (supportedEfforts, defaultEffort) ONLY when
+// live CLI probing is unavailable or timed out before returning a model's option descriptors.
 func FallbackSupportedEffortsForModel(provider, slug, name string) ([]string, string) {
-	if IsAdaptiveOnlyModel(provider, slug, name) {
+	if hasDefaultNoEffortFallback(provider, slug, name) {
 		return make([]string, 0), "NONE"
 	}
 	ls := strings.ToLower(strings.TrimSpace(slug))
@@ -683,19 +683,30 @@ func FallbackSupportedEffortsForModel(provider, slug, name string) ([]string, st
 	}
 }
 
-// SanitizeModelOption enforces reasoning-effort invariants on a ModelOption:
-//  1. Genuinely adaptive-only models always carry non-nil empty SupportedEfforts ([]) + DefaultEffort "NONE".
-//  2. All tunable models always carry deduplicated, rank-sorted non-empty SupportedEfforts and a valid DefaultEffort.
+// SanitizeModelOption normalizes a ModelOption while 100% respecting real provider capabilities:
+//  1. Never strips non-empty SupportedEfforts reported by any provider backend (even for Orchestrator/Haiku if backend offers tiers).
+//  2. Preserves an explicit non-nil empty SupportedEfforts ([]) when the provider backend genuinely offers 0 effort options.
+//  3. Heals nil / legacy-corrupted empty slices on known tunable models and deduplicates + rank-sorts tiers.
 func SanitizeModelOption(m proto.ModelOption) proto.ModelOption {
-	if IsAdaptiveOnlyModel(m.Provider, m.Slug, m.Name) {
-		m.SupportedEfforts = make([]string, 0)
-		m.DefaultEffort = "NONE"
-		return m
+	if m.SupportedEfforts != nil && len(m.SupportedEfforts) == 0 {
+		if hasDefaultNoEffortFallback(m.Provider, m.Slug, m.Name) {
+			m.SupportedEfforts = make([]string, 0)
+			m.DefaultEffort = "NONE"
+			return m
+		}
 	}
 	cleaned := sortReasoningEfforts(m.SupportedEfforts)
-	fbEfforts, fbDef := FallbackSupportedEffortsForModel(m.Provider, m.Slug, m.Name)
 	if len(cleaned) == 0 {
+		fbEfforts, fbDef := FallbackSupportedEffortsForModel(m.Provider, m.Slug, m.Name)
+		if len(fbEfforts) == 0 {
+			m.SupportedEfforts = make([]string, 0)
+			m.DefaultEffort = "NONE"
+			return m
+		}
 		cleaned = append([]string(nil), fbEfforts...)
+		if strings.TrimSpace(m.DefaultEffort) == "" || strings.EqualFold(m.DefaultEffort, "NONE") {
+			m.DefaultEffort = fbDef
+		}
 	}
 	m.SupportedEfforts = cleaned
 	defTok, defOK := parseReasoningEffortToken(m.DefaultEffort)
@@ -711,6 +722,7 @@ func SanitizeModelOption(m proto.ModelOption) proto.ModelOption {
 	if validDef {
 		m.DefaultEffort = defTok
 	} else {
+		_, fbDef := FallbackSupportedEffortsForModel(m.Provider, m.Slug, m.Name)
 		picked := ""
 		for _, e := range cleaned {
 			if e == fbDef {
@@ -1073,34 +1085,32 @@ func discoverAgyModels(home, agyBin string, ok bool) []proto.ModelOption {
 			efforts := make([]string, 0)
 			defEff := "NONE"
 			foundTL := false
-			if IsAdaptiveOnlyModel("Antigravity", slug, name) {
+			for _, od := range m.Capabilities.OptionDescriptors {
+				if od.ID != "thought_level" {
+					continue
+				}
+				foundTL = true
+				seen := map[string]bool{}
+				for _, opt := range od.Options {
+					if tok, okTok := parseReasoningEffortToken(opt.ID); okTok {
+						efforts = appendUniqueEffort(efforts, seen, tok)
+					}
+				}
+				efforts = sortReasoningEfforts(efforts)
+				if len(efforts) > 0 {
+					if curTok, okTok := parseReasoningEffortToken(od.CurrentValue); okTok && seen[curTok] {
+						defEff = curTok
+					} else {
+						defEff = efforts[len(efforts)-1]
+					}
+				}
+				break
+			}
+			if !foundTL {
+				efforts, defEff = FallbackSupportedEffortsForModel("Antigravity", slug, name)
+			} else if len(efforts) == 0 {
 				efforts = make([]string, 0)
 				defEff = "NONE"
-			} else {
-				for _, od := range m.Capabilities.OptionDescriptors {
-					if od.ID != "thought_level" {
-						continue
-					}
-					foundTL = true
-					seen := map[string]bool{}
-					for _, opt := range od.Options {
-						if tok, okTok := parseReasoningEffortToken(opt.ID); okTok {
-							efforts = appendUniqueEffort(efforts, seen, tok)
-						}
-					}
-					efforts = sortReasoningEfforts(efforts)
-					if len(efforts) > 0 {
-						if curTok, okTok := parseReasoningEffortToken(od.CurrentValue); okTok && seen[curTok] {
-							defEff = curTok
-						} else {
-							defEff = efforts[len(efforts)-1]
-						}
-					}
-					break
-				}
-				if !foundTL || len(efforts) == 0 {
-					efforts, defEff = FallbackSupportedEffortsForModel("Antigravity", slug, name)
-				}
 			}
 			out = append(out, SanitizeModelOption(proto.ModelOption{
 				Provider:            "Antigravity",
@@ -1158,7 +1168,7 @@ func discoverAgyModels(home, agyBin string, ok bool) []proto.ModelOption {
 			Provider:            "Antigravity",
 			Slug:                "gemini-pro-orchestrator-neon",
 			Name:                "Orchestrator (Neon)",
-			Tag:                 tag("双模编排 · 自适应"),
+			Tag:                 tag("多智能体编排"),
 			ContextWindowTokens: 1_000_000,
 			SupportedEfforts:    make([]string, 0),
 			DefaultEffort:       "NONE",
@@ -1167,7 +1177,7 @@ func discoverAgyModels(home, agyBin string, ok bool) []proto.ModelOption {
 			Provider:            "Antigravity",
 			Slug:                "gemini-pro-orchestrator",
 			Name:                "Orchestrator (Carbon)",
-			Tag:                 tag("双模编排 · 自适应"),
+			Tag:                 tag("多智能体编排"),
 			ContextWindowTokens: 1_000_000,
 			SupportedEfforts:    make([]string, 0),
 			DefaultEffort:       "NONE",
@@ -1176,7 +1186,7 @@ func discoverAgyModels(home, agyBin string, ok bool) []proto.ModelOption {
 			Provider:            "Antigravity",
 			Slug:                "gemini-pro-orchestrator-argon",
 			Name:                "Orchestrator (Argon)",
-			Tag:                 tag("双模编排 · 自适应"),
+			Tag:                 tag("多智能体编排"),
 			ContextWindowTokens: 1_000_000,
 			SupportedEfforts:    make([]string, 0),
 			DefaultEffort:       "NONE",
@@ -1199,7 +1209,7 @@ func agyTagForSlug(slug string, isDefault bool) string {
 	case isDefault:
 		return "默认主力"
 	case strings.Contains(lower, "orchestrator"):
-		return "双模编排 · 自适应"
+		return "多智能体编排"
 	case strings.Contains(lower, "neon") || strings.Contains(lower, "hydrogen"):
 		return "旗舰多模态"
 	case strings.Contains(lower, "flash"):
@@ -1429,10 +1439,7 @@ func discoverClaudeModels(home string, ok bool) []proto.ModelOption {
 					supportsFast = true
 				}
 			}
-			if IsAdaptiveOnlyModel("Claude", slug, name) {
-				efforts = make([]string, 0)
-				defEff = "NONE"
-			} else if len(efforts) == 0 {
+			if len(efforts) == 0 {
 				efforts, defEff = FallbackSupportedEffortsForModel("Claude", slug, name)
 			}
 			baseTag := "Claude CLI"
@@ -4316,6 +4323,7 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 	pendingPromptSessionID := ""
 	pendingPromptWithHistory := false
 	pendingConfigAckIDs := make(map[int]bool)
+	pendingModelConfigID := 0
 	promptWithHistory := len(req.Messages) > 0 && len(req.ProviderSessionID) < 16
 
 	sendPrompt := func(sid string, includeHistory bool) error {
@@ -4340,22 +4348,8 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		})
 	}
 
-	sendConfigureAndPrompt := func(sid string, includeHistory bool) error {
-		agyOpt := ResolveModelOption("Antigravity", req.Model)
-		slug, _ := ResolveModelSlug("Antigravity", req.Model)
-		pendingPromptSessionID = sid
-		pendingPromptWithHistory = includeHistory
-		if slug != "" {
-			cfgID := nextID
-			nextID++
-			pendingConfigAckIDs[cfgID] = true
-			if err := writeRPC(cfgID, "session/set_config_option", map[string]any{
-				"sessionId": sid, "configId": "model", "value": slug,
-			}); err != nil {
-				delete(pendingConfigAckIDs, cfgID)
-			}
-		}
-		if eff := mapAgyEffort(CoerceEffortForOption(agyOpt, req.ReasoningEffort)); eff != "" {
+	queueThoughtLevel := func(sid string, opt *proto.ModelOption) {
+		if eff := mapAgyEffort(CoerceEffortForOption(opt, req.ReasoningEffort)); eff != "" {
 			cfgID := nextID
 			nextID++
 			pendingConfigAckIDs[cfgID] = true
@@ -4364,6 +4358,28 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			}); err != nil {
 				delete(pendingConfigAckIDs, cfgID)
 			}
+		}
+	}
+
+	sendConfigureAndPrompt := func(sid string, includeHistory bool) error {
+		agyOpt := ResolveModelOption("Antigravity", req.Model)
+		slug, _ := ResolveModelSlug("Antigravity", req.Model)
+		pendingPromptSessionID = sid
+		pendingPromptWithHistory = includeHistory
+		pendingModelConfigID = 0
+		if slug != "" {
+			cfgID := nextID
+			nextID++
+			pendingConfigAckIDs[cfgID] = true
+			pendingModelConfigID = cfgID
+			if err := writeRPC(cfgID, "session/set_config_option", map[string]any{
+				"sessionId": sid, "configId": "model", "value": slug,
+			}); err != nil {
+				delete(pendingConfigAckIDs, cfgID)
+				pendingModelConfigID = 0
+			}
+		} else {
+			queueThoughtLevel(sid, agyOpt)
 		}
 		if len(pendingConfigAckIDs) == 0 {
 			return sendPrompt(sid, includeHistory)
@@ -4717,6 +4733,26 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		}
 		if pendingConfigAckIDs[msgID] {
 			delete(pendingConfigAckIDs, msgID)
+			if pendingModelConfigID != 0 && msgID == pendingModelConfigID {
+				pendingModelConfigID = 0
+				var cfgRes struct {
+					ConfigOptions []acpConfigOption `json:"configOptions"`
+				}
+				if json.Unmarshal(env.Result, &cfgRes) == nil && len(cfgRes.ConfigOptions) > 0 {
+					spec := extractThoughtLevelSpec(cfgRes.ConfigOptions)
+					if spec.Found && len(spec.Options) > 0 {
+						effs, defEff := normalizeAgyEfforts(spec)
+						liveOpt := &proto.ModelOption{
+							Provider:         "Antigravity",
+							SupportedEfforts: effs,
+							DefaultEffort:    defEff,
+						}
+						queueThoughtLevel(pendingPromptSessionID, liveOpt)
+					}
+				} else {
+					queueThoughtLevel(pendingPromptSessionID, ResolveModelOption("Antigravity", req.Model))
+				}
+			}
 			if len(pendingConfigAckIDs) == 0 && !promptSent && pendingPromptSessionID != "" {
 				if err := sendPrompt(pendingPromptSessionID, pendingPromptWithHistory); err != nil {
 					rpcErr = err

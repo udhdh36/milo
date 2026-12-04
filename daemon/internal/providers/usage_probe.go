@@ -1033,23 +1033,23 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 
 			var efforts []string
 			var defEff string
-			if IsAdaptiveOnlyModel("Antigravity", slug, name) {
-				efforts = make([]string, 0)
-				defEff = "NONE"
-			} else {
-				if spec, ok := perModelTL[slug]; ok && spec.Found {
-					efforts, defEff = normalizeAgyEfforts(spec)
-				} else if slug == modelOpt.CurrentValue && initTL != nil && initTL.Found {
-					efforts, defEff = normalizeAgyEfforts(*initTL)
-				}
+			if spec, ok := perModelTL[slug]; ok && spec.Found {
+				// 100% trust live ACP per-model thought_level options:
+				// if non-empty, use those exact tiers; if empty, preserve [] unless session/new availableModels explicitly lists tiers for this base slug.
+				efforts, defEff = normalizeAgyEfforts(spec)
 				if len(efforts) == 0 {
 					if fb := availEffortsByBase[strings.ToLower(slug)]; len(fb) > 0 {
 						efforts = append([]string(nil), fb...)
 						defEff = efforts[len(efforts)-1]
-					} else {
-						efforts, defEff = FallbackSupportedEffortsForModel("Antigravity", slug, name)
 					}
 				}
+			} else if slug == modelOpt.CurrentValue && initTL != nil && initTL.Found {
+				efforts, defEff = normalizeAgyEfforts(*initTL)
+			} else if fb := availEffortsByBase[strings.ToLower(slug)]; len(fb) > 0 {
+				efforts = append([]string(nil), fb...)
+				defEff = efforts[len(efforts)-1]
+			} else {
+				efforts, defEff = FallbackSupportedEffortsForModel("Antigravity", slug, name)
 			}
 
 			info.Models = append(info.Models, SanitizeModelOption(proto.ModelOption{
@@ -1106,10 +1106,7 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 		g := groups[baseSlug]
 		efforts := make([]string, 0)
 		defEff := "NONE"
-		if IsAdaptiveOnlyModel("Antigravity", g.slug, g.name) {
-			efforts = make([]string, 0)
-			defEff = "NONE"
-		} else if len(g.efforts) > 0 {
+		if len(g.efforts) > 0 {
 			efforts = sortReasoningEfforts(g.efforts)
 			defEff = efforts[len(efforts)-1]
 			if strings.EqualFold(baseSlug, curBase) && curDefEff != "" && g.seenEff[curDefEff] {

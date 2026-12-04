@@ -348,6 +348,21 @@ final class MiloLiveDaemonTests: XCTestCase {
         XCTAssertEqual(healedCarbonOpt.defaultEffort, .HIGH)
         XCTAssertEqual(store.coerceEffortForModel(providerName: "Antigravity", modelName: "Gemini 4 Carbon", requested: .NONE), .HIGH)
 
+        let orchWithLiveTiersJSON = """
+        {
+            "provider": "Antigravity",
+            "slug": "gemini-pro-orchestrator-neon",
+            "name": "Orchestrator (Neon)",
+            "tag": "多智能体编排",
+            "contextWindowTokens": 1000000,
+            "supportedEfforts": ["LOW", "MEDIUM", "HIGH", "XHIGH"],
+            "defaultEffort": "HIGH",
+            "supportsFastMode": false
+        }
+        """
+        let orchWithLiveOpt = try JSONDecoder().decode(WireModelOption.self, from: Data(orchWithLiveTiersJSON.utf8)).toDomain()
+        XCTAssertEqual(orchWithLiveOpt.supportedEfforts, [.LOW, .MEDIUM, .HIGH, .XHIGH])
+
         XCTAssertEqual(store.coerceEffortForModel(providerName: "Antigravity", modelName: "Orchestrator (Carbon)", requested: .HIGH), .NONE)
         XCTAssertEqual(store.formattedEffortLabel(provider: "Antigravity", model: "Orchestrator (Carbon)", effort: .HIGH), "")
         XCTAssertFalse(store.formattedModelTag(provider: "Antigravity", model: "Orchestrator (Carbon)", effort: .HIGH).contains("思考:"))

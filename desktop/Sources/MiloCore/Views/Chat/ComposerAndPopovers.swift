@@ -92,17 +92,20 @@ public struct MiloModelTriggerPill: View {
         } ?? SeedData.modelCatalog.first {
             $0.name == config.modelName || $0.slug == config.modelName
         }
-        let showEffortBadge = matchedOpt.map { !$0.supportedEfforts.isEmpty } ?? (config.reasoningEffort != .NONE)
+        let showEffortBadge = (config.reasoningEffort != .NONE) || (matchedOpt?.supportedEfforts.contains(.NONE) == true)
         let effortText = SeedData.effortLabel(for: config.reasoningEffort, provider: config.providerName)
         let permText = SeedData.permissionShortLabel(config.permission)
 
         Button(action: action) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 ProviderLogoView(provider: config.providerName, size: 14)
 
                 Text(config.modelName)
                     .font(.system(size: MiloTypography.sm, weight: .medium))
                     .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
 
                 if config.fastMode {
                     MiloIconView(.ZAP, size: 13)
@@ -313,23 +316,8 @@ public struct ModelSelectorPopoverView: View {
 
             // 3. Unified Reasoning Effort + Execution Permission + Fast Mode
             VStack(alignment: .leading, spacing: 11) {
-                if let opt = selectedOption {
-                    if opt.supportedEfforts.isEmpty {
-                        HStack(spacing: 10) {
-                            Text(L("推理强度", "Reasoning"))
-                                .font(.system(size: MiloTypography.sm, weight: .medium))
-                                .foregroundStyle(palette.textSecondary)
-
-                            Spacer(minLength: 6)
-
-                            Text(L("内置自适应推理", "Built-in Adaptive"))
-                                .font(.system(size: MiloTypography.xs, weight: .medium))
-                                .foregroundStyle(palette.textMuted)
-                                .padding(.horizontal, 9)
-                                .frame(height: 24)
-                                .background(palette.segmentedTrack, in: Capsule())
-                        }
-                    } else if opt.supportedEfforts.count > 4 {
+                if let opt = selectedOption, !opt.supportedEfforts.isEmpty {
+                    if opt.supportedEfforts.count > 4 {
                         VStack(alignment: .leading, spacing: 6) {
                             Text(L("推理强度", "Reasoning"))
                                 .font(.system(size: MiloTypography.sm, weight: .medium))
@@ -580,45 +568,34 @@ public struct ScoutModelSelectorPopoverView: View {
             ? [.LOW, .MEDIUM, .HIGH, .XHIGH]
             : (selectedOption?.supportedEfforts ?? [.LOW, .MEDIUM, .HIGH])
 
-        if efforts.isEmpty {
-            HStack(spacing: 10) {
-                Text(L("推理强度", "Reasoning"))
-                    .font(.system(size: MiloTypography.sm, weight: .medium))
-                    .foregroundStyle(palette.textSecondary)
-                Spacer(minLength: 6)
-                Text(L("内置自适应推理", "Built-in Adaptive"))
-                    .font(.system(size: MiloTypography.xs, weight: .medium))
-                    .foregroundStyle(palette.textMuted)
-                    .padding(.horizontal, 9)
-                    .frame(height: 24)
-                    .background(palette.segmentedTrack, in: Capsule())
-            }
-        } else if efforts.count > 4 {
-            VStack(alignment: .leading, spacing: 6) {
-                Text(L("推理强度", "Reasoning"))
-                    .font(.system(size: MiloTypography.sm, weight: .medium))
-                    .foregroundStyle(palette.textSecondary)
-                HStack(spacing: 2) {
-                    ForEach(efforts, id: \.self) { ef in
-                        scoutEffortPillButton(ef, fullWidth: true)
+        if !efforts.isEmpty {
+            if efforts.count > 4 {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(L("推理强度", "Reasoning"))
+                        .font(.system(size: MiloTypography.sm, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                    HStack(spacing: 2) {
+                        ForEach(efforts, id: \.self) { ef in
+                            scoutEffortPillButton(ef, fullWidth: true)
+                        }
                     }
+                    .padding(2.5)
+                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
-                .padding(2.5)
-                .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            }
-        } else {
-            HStack(spacing: 10) {
-                Text(L("推理强度", "Reasoning"))
-                    .font(.system(size: MiloTypography.sm, weight: .medium))
-                    .foregroundStyle(palette.textSecondary)
-                Spacer(minLength: 6)
-                HStack(spacing: 2) {
-                    ForEach(efforts, id: \.self) { ef in
-                        scoutEffortPillButton(ef, fullWidth: false)
+            } else {
+                HStack(spacing: 10) {
+                    Text(L("推理强度", "Reasoning"))
+                        .font(.system(size: MiloTypography.sm, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                    Spacer(minLength: 6)
+                    HStack(spacing: 2) {
+                        ForEach(efforts, id: \.self) { ef in
+                            scoutEffortPillButton(ef, fullWidth: false)
+                        }
                     }
+                    .padding(2.5)
+                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
-                .padding(2.5)
-                .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
         }
     }

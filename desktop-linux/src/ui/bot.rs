@@ -1758,12 +1758,7 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
             }
         }
 
-        // 3. Reasoning Effort Pills (matches chat.rs build_model_selector_popover)
-        let eff_lbl = Label::new(Some(t("推理强度", "Reasoning Effort")));
-        eff_lbl.add_css_class("milo-secondary");
-        eff_lbl.set_xalign(0.0);
-        pop_root.append(&eff_lbl);
-
+        // 3. Reasoning Effort Pills (auto-adapts to real selectable tiers; omitted when empty)
         let scout_opt = if is_auto_scout {
             None
         } else {
@@ -1777,23 +1772,23 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
                 .unwrap_or_else(|| vec!["LOW".into(), "MEDIUM".into(), "HIGH".into()])
         };
 
-        let eff_row = GtkBox::new(Orientation::Horizontal, 4);
-        if scout_supported_efforts.is_empty() {
-            let adaptive_lbl = Label::new(Some(t("内置自适应思考档位", "Built-in adaptive thinking")));
-            adaptive_lbl.add_css_class("milo-muted");
-            adaptive_lbl.set_xalign(0.0);
-            eff_row.append(&adaptive_lbl);
-        } else {
+        if !scout_supported_efforts.is_empty() {
+            let eff_lbl = Label::new(Some(t("推理强度", "Reasoning Effort")));
+            eff_lbl.add_css_class("milo-secondary");
+            eff_lbl.set_xalign(0.0);
+            pop_root.append(&eff_lbl);
+
+            let eff_row = GtkBox::new(Orientation::Horizontal, 4);
             let active_scout_eff = scout_opt
                 .map(|o| o.coerce_effort(&effective_scout_effort))
                 .unwrap_or_else(|| effective_scout_effort.clone());
             for eff in &scout_supported_efforts {
                 let eb = Button::with_label(effort_label(eff));
-                eb.add_css_class(if active_scout_eff.eq_ignore_ascii_case(eff) {
-                    "milo-primary-btn"
-                } else {
-                    "milo-chip-btn"
-                });
+                eb.add_css_class("milo-pill-btn");
+                eb.set_valign(Align::Center);
+                if active_scout_eff.eq_ignore_ascii_case(eff) {
+                    eb.add_css_class("active");
+                }
                 let c_e = ctrl.clone();
                 let bot_e = bot.clone();
                 let sp = scout_pop.clone();
@@ -1823,8 +1818,8 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
                 });
                 eff_row.append(&eb);
             }
+            pop_root.append(&eff_row);
         }
-        pop_root.append(&eff_row);
 
         // 4. Execution Permission Pills (READ_ONLY / APPROVAL / AUTO_EDIT / FULL_ACCESS)
         let perm_lbl = Label::new(Some(t("执行权限", "Permissions")));

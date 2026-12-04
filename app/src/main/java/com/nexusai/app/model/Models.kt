@@ -380,30 +380,41 @@ data class ModelOption(
     val slug: String? = null,
 ) {
     fun sanitized(): ModelOption {
-        if (isAdaptiveOnlyModel(provider, slug, name)) {
-            return copy(
-                supportedEfforts = emptyList(),
-                defaultEffort = ReasoningEffort.NONE,
-            )
-        }
         val cleaned = supportedEfforts
             .distinct()
             .sortedBy { it.levelIndex }
-        val (fbEfforts, fbDef) = fallbackSupportedEfforts(provider, slug, name)
-        val resolvedEfforts = cleaned.ifEmpty { fbEfforts }
+        if (cleaned.isEmpty()) {
+            val (fbEfforts, fbDef) = fallbackSupportedEfforts(provider, slug, name)
+            if (fbEfforts.isEmpty()) {
+                return copy(
+                    supportedEfforts = emptyList(),
+                    defaultEffort = ReasoningEffort.NONE,
+                )
+            }
+            val resolvedDefault = when {
+                defaultEffort in fbEfforts -> defaultEffort
+                fbDef in fbEfforts -> fbDef
+                else -> fbEfforts.last()
+            }
+            return copy(
+                supportedEfforts = fbEfforts,
+                defaultEffort = resolvedDefault,
+            )
+        }
+        val (_, fbDef) = fallbackSupportedEfforts(provider, slug, name)
         val resolvedDefault = when {
-            defaultEffort in resolvedEfforts -> defaultEffort
-            fbDef in resolvedEfforts -> fbDef
-            else -> resolvedEfforts.last()
+            defaultEffort in cleaned -> defaultEffort
+            fbDef in cleaned -> fbDef
+            else -> cleaned.last()
         }
         return copy(
-            supportedEfforts = resolvedEfforts,
+            supportedEfforts = cleaned,
             defaultEffort = resolvedDefault,
         )
     }
 
     companion object {
-        fun isAdaptiveOnlyModel(provider: String, slug: String?, name: String): Boolean {
+        fun hasDefaultNoEffortFallback(provider: String, slug: String?, name: String): Boolean {
             val ls = slug?.trim()?.lowercase().orEmpty()
             val ln = name.trim().lowercase()
             if ("orchestrator" in ls || "orchestrator" in ln) return true
@@ -421,7 +432,7 @@ data class ModelOption(
             slug: String?,
             name: String,
         ): Pair<List<ReasoningEffort>, ReasoningEffort> {
-            if (isAdaptiveOnlyModel(provider, slug, name)) {
+            if (hasDefaultNoEffortFallback(provider, slug, name)) {
                 return emptyList<ReasoningEffort>() to ReasoningEffort.NONE
             }
             val ls = slug?.trim()?.lowercase().orEmpty()

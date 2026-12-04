@@ -1661,17 +1661,12 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         com.nexusai.app.model.ReasoningEffort.HIGH,
                     )
 
-                addSectionTitle(L("默认推理强度", "Default Reasoning Effort"), topDp = 4f)
-                val effortCard = makeCard()
-                if (supportedEfforts.isEmpty()) {
-                    addOptionCheckRow(
-                        card = effortCard,
-                        rowTitle = L("内置自适应思考档位", "Built-in Adaptive Reasoning"),
-                        rowSubtitle = L("当前模型由引擎动态调控思考深度，无需手动设定", "Reasoning depth is automatically tuned by this model"),
-                        selected = true,
-                        showDividerAbove = false,
-                    ) {}
-                } else {
+                if (supportedEfforts.isNotEmpty() || activeOpt?.supportsFastMode == true) {
+                    addSectionTitle(
+                        if (supportedEfforts.isNotEmpty()) L("默认推理强度", "Default Reasoning Effort") else L("输出通道", "Output Lane"),
+                        topDp = 4f,
+                    )
+                    val effortCard = makeCard()
                     supportedEfforts.forEachIndexed { idx, effort ->
                         addOptionCheckRow(
                             card = effortCard,
@@ -1687,23 +1682,23 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             )
                         }
                     }
-                }
-                if (activeOpt?.supportsFastMode == true) {
-                    addSwitchRow(
-                        card = effortCard,
-                        rowTitle = L("Fast 极速输出通道", "Fast Mode"),
-                        rowSubtitle = MiloL10n.localize(activeOpt.fastModeHint.ifEmpty { L("开启后优先分配低延迟算力通道", "Prioritize low-latency fast compute lane") }),
-                        checked = AppStore.defaultFastMode,
-                        showDividerAbove = true,
-                    ) { next ->
-                        AppStore.setDefaultModelSelection(
-                            providerName = AppStore.defaultProviderName,
-                            modelName = AppStore.defaultModelName,
-                            fastMode = next,
-                        )
+                    if (activeOpt?.supportsFastMode == true) {
+                        addSwitchRow(
+                            card = effortCard,
+                            rowTitle = L("Fast 极速输出通道", "Fast Mode"),
+                            rowSubtitle = MiloL10n.localize(activeOpt.fastModeHint.ifEmpty { L("开启后优先分配低延迟算力通道", "Prioritize low-latency fast compute lane") }),
+                            checked = AppStore.defaultFastMode,
+                            showDividerAbove = supportedEfforts.isNotEmpty(),
+                        ) { next ->
+                            AppStore.setDefaultModelSelection(
+                                providerName = AppStore.defaultProviderName,
+                                modelName = AppStore.defaultModelName,
+                                fastMode = next,
+                            )
+                        }
                     }
+                    listCol.addView(effortCard)
                 }
-                listCol.addView(effortCard)
 
                 AppStore.availableProviders().forEach { providerName ->
                     val models = AppStore.modelCatalog.filter { it.provider == providerName }

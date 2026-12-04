@@ -2218,23 +2218,18 @@ fn build_model_selector_popover(
         }
     }
 
-    // Effort pills (dynamically driven by selected model's supported_efforts)
-    let eff_lbl = Label::new(Some(t("思考深度", "Reasoning Effort")));
-    eff_lbl.add_css_class("milo-secondary");
-    eff_lbl.set_xalign(0.0);
-    root.append(&eff_lbl);
-
+    // Effort pills (auto-adapts to real selectable tiers from provider backend; omitted when empty)
     let selected_opt = find_model_option(&catalog, &sess.provider_name, &sess.model_name);
     let supported_efforts: Vec<String> = selected_opt
         .map(|o| o.supported_efforts.clone())
         .unwrap_or_else(|| vec!["LOW".into(), "MEDIUM".into(), "HIGH".into()]);
-    let eff_row = GtkBox::new(Orientation::Horizontal, 4);
-    if supported_efforts.is_empty() {
-        let adaptive_lbl = Label::new(Some(t("内置自适应思考档位", "Built-in adaptive thinking")));
-        adaptive_lbl.add_css_class("milo-muted");
-        adaptive_lbl.set_xalign(0.0);
-        eff_row.append(&adaptive_lbl);
-    } else {
+    if !supported_efforts.is_empty() {
+        let eff_lbl = Label::new(Some(t("思考深度", "Reasoning Effort")));
+        eff_lbl.add_css_class("milo-secondary");
+        eff_lbl.set_xalign(0.0);
+        root.append(&eff_lbl);
+
+        let eff_row = GtkBox::new(Orientation::Horizontal, 4);
         let active_eff = selected_opt
             .map(|o| o.coerce_effort(&sess.reasoning_effort))
             .unwrap_or_else(|| sess.reasoning_effort.clone());
@@ -2256,8 +2251,8 @@ fn build_model_selector_popover(
             });
             eff_row.append(&b);
         }
+        root.append(&eff_row);
     }
-    root.append(&eff_row);
 
     // Fast mode toggle
     let fast_btn = Button::with_label(if sess.fast_mode {

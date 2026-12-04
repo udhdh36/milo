@@ -3573,7 +3573,7 @@ mod theme_tests {
     }
 
     #[test]
-    fn model_catalog_sanitization_heals_poisoned_tunable_models_and_preserves_adaptive_only() {
+    fn model_catalog_sanitization_preserves_live_backend_efforts_and_heals_poisoned_models() {
         let mut st = AppState::new(false);
         st.apply_snapshot(WorkspaceSyncSnapshot {
             rev: 2,
@@ -3591,12 +3591,23 @@ mod theme_tests {
                 },
                 ModelOption {
                     provider: "Antigravity".into(),
+                    slug: Some("gemini-pro-orchestrator-neon".into()),
+                    name: "Orchestrator (Neon)".into(),
+                    tag: "多智能体编排".into(),
+                    context_window_tokens: 1_000_000,
+                    supported_efforts: vec!["LOW".into(), "MEDIUM".into(), "HIGH".into(), "XHIGH".into()],
+                    default_effort: "HIGH".into(),
+                    supports_fast_mode: false,
+                    fast_mode_hint: None,
+                },
+                ModelOption {
+                    provider: "Antigravity".into(),
                     slug: Some("gemini-pro-orchestrator".into()),
                     name: "Orchestrator (Carbon)".into(),
-                    tag: "双模编排 · 自适应".into(),
+                    tag: "多智能体编排".into(),
                     context_window_tokens: 1_000_000,
-                    supported_efforts: vec!["LOW".into(), "HIGH".into()],
-                    default_effort: "HIGH".into(),
+                    supported_efforts: vec![],
+                    default_effort: "NONE".into(),
                     supports_fast_mode: false,
                     fast_mode_hint: None,
                 },
@@ -3611,6 +3622,19 @@ mod theme_tests {
         );
         assert_eq!(carbon.default_effort, "HIGH");
         assert_eq!(carbon.coerce_effort("NONE"), "HIGH");
+
+        let orch_neon =
+            find_model_option(&st.model_catalog, "Antigravity", "Orchestrator (Neon)").unwrap();
+        assert_eq!(
+            orch_neon.supported_efforts,
+            vec![
+                "LOW".to_string(),
+                "MEDIUM".to_string(),
+                "HIGH".to_string(),
+                "XHIGH".to_string()
+            ]
+        );
+        assert_eq!(orch_neon.default_effort, "HIGH");
 
         let orch =
             find_model_option(&st.model_catalog, "Antigravity", "Orchestrator (Carbon)").unwrap();

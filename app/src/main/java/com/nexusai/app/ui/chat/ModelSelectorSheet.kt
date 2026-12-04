@@ -250,29 +250,12 @@ object ModelSelectorSheet {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val effortTrack = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(context.dp(3f), context.dp(3f), context.dp(3f), context.dp(3f))
-                background = roundedBg(p.segmentedTrackBg, context.dpF(12f))
-            }
-            if (supportedEfforts.isEmpty()) {
-                effortTrack.addView(
-                    TextView(context).apply {
-                        text = L("内置自适应思考档位", "Built-in adaptive thinking")
-                        textSize = 12.5f
-                        isSingleLine = true
-                        ellipsize = TextUtils.TruncateAt.END
-                        typeface = fontMedium
-                        gravity = Gravity.CENTER
-                        setTextColor(p.textMuted)
-                        setPadding(context.dp(8f), context.dp(7.5f), context.dp(8f), context.dp(7.5f))
-                    },
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ),
-                )
-            } else {
+            if (supportedEfforts.isNotEmpty()) {
+                val effortTrack = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(context.dp(3f), context.dp(3f), context.dp(3f), context.dp(3f))
+                    background = roundedBg(p.segmentedTrackBg, context.dpF(12f))
+                }
                 val effortProviderForLabel = if (isAuto) activeTabProvider else chosenProvider
                 supportedEfforts.forEach { effort ->
                     val isSelected = effort == chosenEffort
@@ -298,11 +281,11 @@ object ModelSelectorSheet {
                         LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                     )
                 }
+                effortAndFastRow.addView(
+                    effortTrack,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
             }
-            effortAndFastRow.addView(
-                effortTrack,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-            )
 
             if (isAuto || currentOpt?.supportsFastMode == true) {
                 val fastTrack = FrameLayout(context).apply {
@@ -370,19 +353,23 @@ object ModelSelectorSheet {
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                     ).apply {
-                        marginStart = context.dp(6f)
+                        if (supportedEfforts.isNotEmpty()) {
+                            marginStart = context.dp(6f)
+                        }
                     },
                 )
             }
-            rootCard.addView(
-                effortAndFastRow,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    bottomMargin = context.dp(10f)
-                },
-            )
+            if (effortAndFastRow.childCount > 0) {
+                rootCard.addView(
+                    effortAndFastRow,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        bottomMargin = context.dp(10f)
+                    },
+                )
+            }
 
             // 3. Auto Fast (Recommended) card row
             val autoRow = LinearLayout(context).apply {
@@ -927,42 +914,19 @@ object ModelSelectorSheet {
 
             val currentOpt = AppStore.modelOptionFor(selectedProvider, selectedModel)
 
-            // 1. Thinking Effort & Fast Toggle (directly below permission bar, above provider logos)
+            // 1. Thinking Effort & Fast Toggle (auto-adapts to real selectable tiers from provider backend)
             val effortAndFastRow = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
             }
-            val effortTrack = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(context.dp(3f), context.dp(3f), context.dp(3f), context.dp(3f))
-                background = roundedBg(p.segmentedTrackBg, context.dpF(12f))
-            }
             val supportedEfforts = currentOpt?.supportedEfforts
                 ?: listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH)
-            if (supportedEfforts.isEmpty()) {
-                val adaptiveLabel = TextView(context).apply {
-                    text = L("内置自适应思考档位", "Built-in adaptive thinking")
-                    textSize = if (scrollable) 12f else 12.5f
-                    isSingleLine = true
-                    ellipsize = TextUtils.TruncateAt.END
-                    typeface = fontMedium
-                    gravity = Gravity.CENTER
-                    setTextColor(p.textMuted)
-                    setPadding(
-                        context.dp(8f),
-                        context.dp(if (scrollable) 6.5f else 7.5f),
-                        context.dp(8f),
-                        context.dp(if (scrollable) 6.5f else 7.5f),
-                    )
+            if (supportedEfforts.isNotEmpty()) {
+                val effortTrack = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(context.dp(3f), context.dp(3f), context.dp(3f), context.dp(3f))
+                    background = roundedBg(p.segmentedTrackBg, context.dpF(12f))
                 }
-                effortTrack.addView(
-                    adaptiveLabel,
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ),
-                )
-            } else {
                 supportedEfforts.forEach { effort ->
                     val isSelected = effort == selectedEffort
                     val pill = TextView(context).apply {
@@ -987,11 +951,11 @@ object ModelSelectorSheet {
                         LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                     )
                 }
+                effortAndFastRow.addView(
+                    effortTrack,
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
             }
-            effortAndFastRow.addView(
-                effortTrack,
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
-            )
 
             if (currentOpt?.supportsFastMode == true) {
                 val fastTrack = FrameLayout(context).apply {
@@ -1059,19 +1023,23 @@ object ModelSelectorSheet {
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                     ).apply {
-                        marginStart = context.dp(6f)
+                        if (supportedEfforts.isNotEmpty()) {
+                            marginStart = context.dp(6f)
+                        }
                     },
                 )
             }
-            contentCol.addView(
-                effortAndFastRow,
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply {
-                    bottomMargin = context.dp(10f)
-                },
-            )
+            if (effortAndFastRow.childCount > 0) {
+                contentCol.addView(
+                    effortAndFastRow,
+                    LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                    ).apply {
+                        bottomMargin = context.dp(10f)
+                    },
+                )
+            }
 
             // 2. Provider Segmented Bar (configured providers only; 1..4 divide full track evenly, >4 scroll horizontally with 4 visible columns)
             val activeProviders = AppStore.configuredProvidersForSelector()
