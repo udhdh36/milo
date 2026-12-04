@@ -3611,6 +3611,28 @@ mod theme_tests {
                     supports_fast_mode: false,
                     fast_mode_hint: None,
                 },
+                ModelOption {
+                    provider: "Claude".into(),
+                    slug: Some("claude-fable-5-2".into()),
+                    name: "Claude Fable 5.2".into(),
+                    tag: "支持极速".into(),
+                    context_window_tokens: 1_000_000,
+                    supported_efforts: vec!["LOW".into(), "MEDIUM".into(), "HIGH".into(), "XHIGH".into(), "MAX".into()],
+                    default_effort: "HIGH".into(),
+                    supports_fast_mode: true,
+                    fast_mode_hint: None,
+                },
+                ModelOption {
+                    provider: "OpenCode".into(),
+                    slug: Some("opencode/big-pickle".into()),
+                    name: "Big Pickle".into(),
+                    tag: "OpenCode".into(),
+                    context_window_tokens: 200_000,
+                    supported_efforts: vec![],
+                    default_effort: "NONE".into(),
+                    supports_fast_mode: false,
+                    fast_mode_hint: None,
+                },
             ],
             ..Default::default()
         });
@@ -3641,5 +3663,19 @@ mod theme_tests {
         assert!(orch.supported_efforts.is_empty());
         assert_eq!(orch.default_effort, "NONE");
         assert_eq!(orch.coerce_effort("HIGH"), "NONE");
+
+        let fable = find_model_option(&st.model_catalog, "Claude", "Claude Fable 5.2").unwrap();
+        assert_eq!(fable.context_window_tokens, 1_000_000);
+        assert_eq!(fable.supported_efforts.len(), 5);
+        assert!(fable.supports_fast_mode);
+
+        let big_pickle = find_model_option(&st.model_catalog, "OpenCode", "Big Pickle").unwrap();
+        assert!(big_pickle.supported_efforts.is_empty());
+        assert_eq!(big_pickle.default_effort, "NONE");
+        assert_eq!(format_token_count(1_000_000), "1M");
+        assert_eq!(format_token_count(1_048_576), "1M");
+        assert_eq!(format_token_count(500_000), "500K");
+        assert_eq!(format_token_count(272_000), "272K");
+        assert_eq!(format_token_count(200_000), "200K");
     }
 }

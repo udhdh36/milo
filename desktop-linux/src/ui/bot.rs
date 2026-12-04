@@ -1697,10 +1697,13 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
                     col.set_hexpand(true);
                     let nl = Label::new(Some(&opt.name));
                     nl.set_xalign(0.0);
-                    let sub_txt = if opt.tag.trim().is_empty() {
-                        opt.provider.clone()
-                    } else {
-                        format!("{} · {}", opt.provider, localize_dynamic(&opt.tag))
+                    let ctx_str = format_token_count(opt.context_window_tokens);
+                    let tag_loc = localize_dynamic(&opt.tag);
+                    let sub_txt = match (tag_loc.trim().is_empty(), ctx_str.is_empty()) {
+                        (false, false) => format!("{tag_loc} · {ctx_str}"),
+                        (false, true) => tag_loc,
+                        (true, false) => ctx_str,
+                        (true, true) => opt.provider.clone(),
                     };
                     let tl = Label::new(Some(&sub_txt));
                     tl.add_css_class("milo-muted");

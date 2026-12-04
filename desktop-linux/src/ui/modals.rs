@@ -435,7 +435,8 @@ fn build_execution_settings(
     l_mod.set_xalign(0.0);
     card.append(&l_mod);
 
-    for m in catalog.iter().take(8) {
+    let model_list = GtkBox::new(Orientation::Vertical, 4);
+    for m in &catalog {
         let b = Button::new();
         b.add_css_class("milo-sidebar-row");
         if settings.default_model_name == m.name && settings.default_provider_name == m.provider {
@@ -443,11 +444,14 @@ fn build_execution_settings(
         }
         let r = GtkBox::new(Orientation::Horizontal, 8);
         r.append(&provider_icon_widget(&m.provider, 15));
+        let ctx_str = format_token_count(m.context_window_tokens);
+        let ctx_part = if ctx_str.is_empty() { String::new() } else { format!(" · {ctx_str}") };
         let lbl = Label::new(Some(&format!(
-            "{} · {} ({})",
+            "{} · {} ({}){}",
             m.name,
             m.provider,
-            localize_dynamic(&m.tag)
+            localize_dynamic(&m.tag),
+            ctx_part
         )));
         lbl.set_xalign(0.0);
         r.append(&lbl);
@@ -475,8 +479,14 @@ fn build_execution_settings(
             ));
             rm();
         });
-        card.append(&b);
+        model_list.append(&b);
     }
+    let model_sc = ScrolledWindow::new();
+    model_sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    model_sc.set_max_content_height(280);
+    model_sc.set_propagate_natural_height(true);
+    model_sc.set_child(Some(&model_list));
+    card.append(&model_sc);
 
     box_el.append(&card);
 }
