@@ -1331,7 +1331,7 @@ object MiloWireCodec {
         val explicitEmpty = arr != null && arr.length() == 0
         val resolvedEfforts = when {
             explicitEmpty -> emptyList()
-            efforts.isEmpty() -> listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH)
+            efforts.isEmpty() -> emptyList()
             else -> efforts
         }
         val rawDef = o.optString("defaultEffort", if (explicitEmpty) "NONE" else "HIGH").trim().uppercase()
@@ -1351,7 +1351,7 @@ object MiloWireCodec {
             supportsFastMode = o.optBoolean("supportsFastMode", false),
             fastModeHint = optNullableString(o, "fastModeHint") ?: "",
             slug = optNullableString(o, "slug"),
-        ).sanitized()
+        ).sanitized(preserveExplicitEmpty = explicitEmpty)
     }
 
     fun decodeSubscription(o: JSONObject): ProviderSubscriptionState {

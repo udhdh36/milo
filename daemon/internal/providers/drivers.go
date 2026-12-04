@@ -683,13 +683,25 @@ func FallbackSupportedEffortsForModel(provider, slug, name string) ([]string, st
 	}
 }
 
+// isLegacyAgyPoisonedTunableModel identifies the narrow set of Antigravity tunable models that
+// could have been saved with a corrupted empty SupportedEfforts slice by the pre-fix agy acp race.
+// All other models across every provider that explicitly report non-nil empty SupportedEfforts ([])
+// are trusted verbatim from the live backend.
+func isLegacyAgyPoisonedTunableModel(provider, slug, name string) bool {
+	if !strings.EqualFold(strings.TrimSpace(provider), "Antigravity") {
+		return false
+	}
+	return !hasDefaultNoEffortFallback(provider, slug, name)
+}
+
 // SanitizeModelOption normalizes a ModelOption while 100% respecting real provider capabilities:
 //  1. Never strips non-empty SupportedEfforts reported by any provider backend (even for Orchestrator/Haiku if backend offers tiers).
-//  2. Preserves an explicit non-nil empty SupportedEfforts ([]) when the provider backend genuinely offers 0 effort options.
-//  3. Heals nil / legacy-corrupted empty slices on known tunable models and deduplicates + rank-sorts tiers.
+//  2. Preserves an explicit non-nil empty SupportedEfforts ([]) when the provider backend genuinely offers 0 effort options
+//     (e.g. Orchestrator, Haiku 4.5, OpenCode models without variants, non-thinking Ollama models).
+//  3. Heals nil / omitted slices via fallback and heals legacy pre-fix poisoned Antigravity tunable models.
 func SanitizeModelOption(m proto.ModelOption) proto.ModelOption {
 	if m.SupportedEfforts != nil && len(m.SupportedEfforts) == 0 {
-		if hasDefaultNoEffortFallback(m.Provider, m.Slug, m.Name) {
+		if !isLegacyAgyPoisonedTunableModel(m.Provider, m.Slug, m.Name) {
 			m.SupportedEfforts = make([]string, 0)
 			m.DefaultEffort = "NONE"
 			return m
@@ -880,8 +892,15 @@ func NormalizeLegacyAgyModel(modelNameOrSlug string) (baseKey string, extractedE
 	return trimmed, ""
 }
 
+func resolveCodexHomeDir(home string) string {
+	if env := strings.TrimSpace(os.Getenv("CODEX_HOME")); env != "" {
+		return env
+	}
+	return filepath.Join(home, ".codex")
+}
+
 func readCodexDefaultSlug(home string) string {
-	raw, err := os.ReadFile(filepath.Join(home, ".codex", "config.toml"))
+	raw, err := os.ReadFile(filepath.Join(resolveCodexHomeDir(home), "config.toml"))
 	if err != nil {
 		return ""
 	}
@@ -907,7 +926,7 @@ func readCodexDefaultSlug(home string) string {
 
 func discoverCodexModels(home string, ok bool) []proto.ModelOption {
 	defSlug := readCodexDefaultSlug(home)
-	raw, err := os.ReadFile(filepath.Join(home, ".codex", "models_cache.json"))
+	raw, err := os.ReadFile(filepath.Join(resolveCodexHomeDir(home), "models_cache.json"))
 	if err == nil && len(raw) > 0 {
 		var cache struct {
 			Models []struct {
@@ -1275,20 +1294,228 @@ func openCodePriority(slug string) int {
 	}
 }
 
+func parseOpenCodeVerboseModels(raw string) []proto.ModelOption {
+	type ocVerboseObj struct {
+		ID     string `json:"id"`
+		Name   string `json:"name"`
+		Status string `json:"status"`
+		Limit  struct {
+			Context int `json:"context"`
+			Input   int `json:"input"`
+		} `json:"limit"`
+		Variants map[string]struct {
+			ReasoningEffort string `json:"reasoningEffort"`
+		} `json:"variants"`
+	}
+
+	var entries []struct {
+		slug string
+		obj  ocVerboseObj
+	}
+	seen := map[string]bool{}
+	var curSlug string
+	var buf strings.Builder
+	flush := func() {
+		if curSlug == "" || buf.Len() == 0 {
+			return
+		}
+		var obj ocVerboseObj
+		if json.Unmarshal([]byte(buf.String()), &obj) == nil {
+			if obj.Status != "" && !strings.EqualFold(obj.Status, "active") && !strings.EqualFold(obj.Status, "beta") {
+				return
+			}
+			if !seen[curSlug] {
+				seen[curSlug] = true
+				entries = append(entries, struct {
+					slug string
+					obj  ocVerboseObj
+				}{slug: curSlug, obj: obj})
+			}
+		}
+	}
+
+	for _, rawLine := range strings.Split(raw, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if curSlug == "" {
+			if trimmed != "" && strings.Contains(trimmed, "/") && !strings.HasPrefix(trimmed, "{") && !strings.ContainsAny(trimmed, " \t\x1b") {
+				curSlug = trimmed
+				buf.Reset()
+			}
+			continue
+		}
+		if buf.Len() == 0 && trimmed == "" {
+			continue
+		}
+		if buf.Len() > 0 && !strings.HasPrefix(rawLine, " ") && !strings.HasPrefix(rawLine, "\t") && !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "}") && strings.Contains(trimmed, "/") && !strings.ContainsAny(trimmed, " \t\x1b") {
+			flush()
+			curSlug = trimmed
+			buf.Reset()
+			continue
+		}
+		buf.WriteString(rawLine)
+		buf.WriteByte('\n')
+		if strings.TrimRight(rawLine, "\r") == "}" {
+			flush()
+			curSlug = ""
+			buf.Reset()
+		}
+	}
+	flush()
+
+	sort.SliceStable(entries, func(i, j int) bool {
+		pi, pj := openCodePriority(entries[i].slug), openCodePriority(entries[j].slug)
+		if pi != pj {
+			return pi < pj
+		}
+		return entries[i].slug < entries[j].slug
+	})
+
+	out := make([]proto.ModelOption, 0, len(entries))
+	for _, e := range entries {
+		tag := "OpenCode"
+		if strings.HasSuffix(strings.ToLower(e.slug), "-free") {
+			tag = "免费直连"
+		}
+		name := strings.TrimSpace(e.obj.Name)
+		if name == "" {
+			name = formatOpenCodeModelName(e.slug)
+		} else {
+			name = strings.TrimSuffix(name, " Free")
+			name = strings.TrimSuffix(name, " free")
+			name = strings.TrimSpace(name)
+		}
+		ctxWin := e.obj.Limit.Context
+		if ctxWin <= 0 {
+			ctxWin = e.obj.Limit.Input
+		}
+		if ctxWin <= 0 {
+			ctxWin = 128_000
+		}
+		var rawEfforts []string
+		for k, v := range e.obj.Variants {
+			cand := strings.TrimSpace(v.ReasoningEffort)
+			if cand == "" {
+				cand = k
+			}
+			if tok, okTok := parseReasoningEffortToken(cand); okTok {
+				rawEfforts = append(rawEfforts, tok)
+			}
+		}
+		efforts := sortReasoningEfforts(rawEfforts)
+		defEff := "NONE"
+		if len(efforts) > 0 {
+			defEff = efforts[len(efforts)/2]
+			for _, eff := range efforts {
+				if eff == "MEDIUM" || eff == "HIGH" {
+					defEff = eff
+					break
+				}
+			}
+		} else {
+			efforts = make([]string, 0)
+		}
+		out = append(out, SanitizeModelOption(proto.ModelOption{
+			Provider:            "OpenCode",
+			Slug:                e.slug,
+			Name:                name,
+			Tag:                 tag,
+			ContextWindowTokens: ctxWin,
+			SupportedEfforts:    efforts,
+			DefaultEffort:       defEff,
+		}))
+	}
+	return out
+}
+
+type openCodeConfigModelMeta struct {
+	Name    string
+	Context int
+}
+
+func readOpenCodeConfigModelMeta(home string) map[string]openCodeConfigModelMeta {
+	out := map[string]openCodeConfigModelMeta{}
+	if home == "" {
+		return out
+	}
+	for _, fn := range []string{"opencode.jsonc", "opencode.json"} {
+		raw, err := os.ReadFile(filepath.Join(home, ".config", "opencode", fn))
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		var cfg struct {
+			Provider map[string]struct {
+				Models map[string]struct {
+					Name  string `json:"name"`
+					Limit struct {
+						Context int `json:"context"`
+						Input   int `json:"input"`
+					} `json:"limit"`
+				} `json:"models"`
+			} `json:"provider"`
+		}
+		if json.Unmarshal(raw, &cfg) != nil {
+			continue
+		}
+		for provKey, provCfg := range cfg.Provider {
+			for modelKey, mCfg := range provCfg.Models {
+				full := strings.ToLower(strings.TrimSpace(provKey) + "/" + strings.TrimSpace(modelKey))
+				ctx := mCfg.Limit.Context
+				if ctx <= 0 {
+					ctx = mCfg.Limit.Input
+				}
+				out[full] = openCodeConfigModelMeta{
+					Name:    strings.TrimSpace(mCfg.Name),
+					Context: ctx,
+				}
+			}
+		}
+		if len(out) > 0 {
+			break
+		}
+	}
+	return out
+}
+
 func discoverOpenCodeModels(ctx context.Context, bin string) ([]proto.ModelOption, bool) {
 	if bin == "" {
 		return nil, false
 	}
-	var ocSlugs []string
+	home, _ := os.UserHomeDir()
+	cfgMeta := readOpenCodeConfigModelMeta(home)
+	// Primary path: `opencode models --verbose` emits every real active model with exact limit.context and variants.
 	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-	cmd := exec.CommandContext(cctx, bin, "models")
+	cmd := exec.CommandContext(cctx, bin, "models", "--verbose")
 	cmd.Env = EnrichedEnv()
 	cmd.Stdin = nil
 	out, err := cmd.Output()
 	cancel()
-	if err == nil {
+	if err == nil && len(out) > 0 {
+		if parsed := parseOpenCodeVerboseModels(string(out)); len(parsed) > 0 {
+			for i := range parsed {
+				if meta, okM := cfgMeta[strings.ToLower(parsed[i].Slug)]; okM {
+					if meta.Name != "" {
+						parsed[i].Name = meta.Name
+					}
+					if meta.Context > 0 {
+						parsed[i].ContextWindowTokens = meta.Context
+					}
+				}
+			}
+			return parsed, true
+		}
+	}
+
+	// Fallback path for opencode CLI versions without `--verbose` (e.g. opencode v2.4.x)
+	var ocSlugs []string
+	cctx2, cancel2 := context.WithTimeout(ctx, 8*time.Second)
+	cmd2 := exec.CommandContext(cctx2, bin, "models")
+	cmd2.Env = EnrichedEnv()
+	cmd2.Stdin = nil
+	out2, err2 := cmd2.Output()
+	cancel2()
+	if err2 == nil {
 		seen := map[string]bool{}
-		for _, rawLine := range strings.Split(string(out), "\n") {
+		for _, rawLine := range strings.Split(string(out2), "\n") {
 			line := strings.TrimSpace(rawLine)
 			if line == "" || strings.ContainsAny(line, " \t\x1b") {
 				continue
@@ -1306,23 +1533,30 @@ func discoverOpenCodeModels(ctx context.Context, bin string) ([]proto.ModelOptio
 		}
 		return ocSlugs[i] < ocSlugs[j]
 	})
-	if len(ocSlugs) > 8 {
-		ocSlugs = ocSlugs[:8]
-	}
 	var models []proto.ModelOption
 	for _, slug := range ocSlugs {
 		tag := "OpenCode"
 		if strings.HasSuffix(slug, "-free") {
 			tag = "免费直连"
 		}
+		name := formatOpenCodeModelName(slug)
+		ctxWin := 200_000
+		if meta, okM := cfgMeta[strings.ToLower(slug)]; okM {
+			if meta.Name != "" {
+				name = meta.Name
+			}
+			if meta.Context > 0 {
+				ctxWin = meta.Context
+			}
+		}
 		models = append(models, proto.ModelOption{
 			Provider:            "OpenCode",
 			Slug:                slug,
-			Name:                formatOpenCodeModelName(slug),
+			Name:                name,
 			Tag:                 tag,
-			ContextWindowTokens: 128_000,
-			SupportedEfforts:    []string{"NONE", "LOW", "MEDIUM", "HIGH"},
-			DefaultEffort:       "MEDIUM",
+			ContextWindowTokens: ctxWin,
+			SupportedEfforts:    make([]string, 0),
+			DefaultEffort:       "NONE",
 		})
 	}
 	if len(models) == 0 {
@@ -1334,18 +1568,18 @@ func discoverOpenCodeModels(ctx context.Context, bin string) ([]proto.ModelOptio
 				Slug:                "opencode/deepseek-v4.1-flash-free",
 				Name:                "DeepSeek V4.1 Flash",
 				Tag:                 "免费直连",
-				ContextWindowTokens: 128_000,
-				SupportedEfforts:    []string{"NONE", "LOW", "MEDIUM", "HIGH"},
-				DefaultEffort:       "MEDIUM",
+				ContextWindowTokens: 200_000,
+				SupportedEfforts:    []string{"LOW", "HIGH", "MAX"},
+				DefaultEffort:       "HIGH",
 			},
 			{
 				Provider:            "OpenCode",
 				Slug:                "opencode/big-pickle",
 				Name:                "Big Pickle",
 				Tag:                 "OpenCode",
-				ContextWindowTokens: 128_000,
-				SupportedEfforts:    []string{"NONE", "LOW", "MEDIUM", "HIGH"},
-				DefaultEffort:       "MEDIUM",
+				ContextWindowTokens: 200_000,
+				SupportedEfforts:    make([]string, 0),
+				DefaultEffort:       "NONE",
 			},
 		}
 	}
@@ -1457,7 +1691,7 @@ func discoverClaudeModels(home string, ok bool) []proto.ModelOption {
 				Slug:                slug,
 				Name:                name,
 				Tag:                 tag(baseTag),
-				ContextWindowTokens: 200_000,
+				ContextWindowTokens: fallbackClaudeContextWindow(slug),
 				SupportedEfforts:    efforts,
 				DefaultEffort:       defEff,
 				SupportsFastMode:    supportsFast,
@@ -1473,10 +1707,10 @@ func discoverClaudeModels(home string, ok bool) []proto.ModelOption {
 			Provider:            "Claude",
 			Slug:                "claude-opus-5-5",
 			Name:                "Claude Opus 5.5",
-			Tag:                 tag("旗舰深度"),
-			ContextWindowTokens: 200_000,
+			Tag:                 tag("默认主力"),
+			ContextWindowTokens: 1_000_000,
 			SupportedEfforts:    []string{"LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"},
-			DefaultEffort:       "MEDIUM",
+			DefaultEffort:       "HIGH",
 			SupportsFastMode:    true,
 			FastModeHint:        strPtr("Claude 极速输出通道"),
 		},
@@ -1484,39 +1718,30 @@ func discoverClaudeModels(home string, ok bool) []proto.ModelOption {
 			Provider:            "Claude",
 			Slug:                "claude-sonnet-5-5",
 			Name:                "Claude Sonnet 5.5",
-			Tag:                 tag("主力高速"),
-			ContextWindowTokens: 200_000,
+			Tag:                 tag("主力推荐"),
+			ContextWindowTokens: 1_000_000,
 			SupportedEfforts:    []string{"LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"},
 			DefaultEffort:       "HIGH",
 		},
 		{
 			Provider:            "Claude",
-			Slug:                "claude-opus-4-6",
-			Name:                "Claude Opus 4.6",
-			Tag:                 tag("旗舰深度"),
-			ContextWindowTokens: 200_000,
-			SupportedEfforts:    []string{"LOW", "MEDIUM", "HIGH", "MAX"},
+			Slug:                "claude-fable-5-2",
+			Name:                "Claude Fable 5.2",
+			Tag:                 tag("支持极速"),
+			ContextWindowTokens: 1_000_000,
+			SupportedEfforts:    []string{"LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"},
 			DefaultEffort:       "HIGH",
 			SupportsFastMode:    true,
 			FastModeHint:        strPtr("Claude 极速输出通道"),
 		},
 		{
 			Provider:            "Claude",
-			Slug:                "claude-sonnet-4-6",
-			Name:                "Claude Sonnet 4.6",
-			Tag:                 tag("主力高速"),
-			ContextWindowTokens: 200_000,
-			SupportedEfforts:    []string{"NONE", "LOW", "MEDIUM", "HIGH", "MAX"},
+			Slug:                "claude-haiku-5-5",
+			Name:                "Claude Haiku 5.5",
+			Tag:                 tag("主力推荐"),
+			ContextWindowTokens: 1_000_000,
+			SupportedEfforts:    []string{"LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"},
 			DefaultEffort:       "HIGH",
-		},
-		{
-			Provider:            "Claude",
-			Slug:                "claude-haiku-4-5",
-			Name:                "Claude Haiku 4.5",
-			Tag:                 tag("极致轻量"),
-			ContextWindowTokens: 200_000,
-			SupportedEfforts:    make([]string, 0),
-			DefaultEffort:       "NONE",
 		},
 	}
 }
@@ -1617,18 +1842,27 @@ func ResolveModelSlug(provider, modelNameOrSlug string) (slug string, displayNam
 	lower := strings.ToLower(q)
 	switch provider {
 	case "Claude":
+		if strings.HasPrefix(lower, "claude-") {
+			return q, formatClaudeSlugDisplayName(q)
+		}
+		if strings.Contains(lower, "fable") {
+			return "fable", "Claude Fable 5.2"
+		}
 		if strings.Contains(lower, "haiku") {
-			return "claude-haiku-4-5", "Claude Haiku 4.5"
+			if strings.Contains(lower, "4.5") || strings.Contains(lower, "4-5") {
+				return "claude-haiku-4-5-20251001", "Claude Haiku 4.5"
+			}
+			return "haiku", "Claude Haiku 5.5"
 		}
 		if strings.Contains(lower, "opus") {
-			return "claude-opus-4-6", "Claude Opus 4.6"
+			return "opus", "Claude Opus 5.5"
 		}
 		if m := mapClaudeModel(q); m != "" {
 			return m, q
 		}
-		return "claude-sonnet-4-6", "Claude Sonnet 4.6"
+		return "sonnet", "Claude Sonnet 5.5"
 	case "ChatGPT":
-		if q != "" && !strings.Contains(lower, "6.2-sol") {
+		if q != "" {
 			return q, q
 		}
 		return "gpt-5.4", "GPT-5.4"
@@ -1661,6 +1895,50 @@ func ResolveModelSlug(provider, modelNameOrSlug string) (slug string, displayNam
 	return q, q
 }
 
+func parseOllamaShowMetadata(raw []byte, modelName string) (ctxWin int, efforts []string, defEff string) {
+	ctxWin = 0
+	efforts = make([]string, 0)
+	defEff = "NONE"
+	if len(raw) == 0 {
+		return ctxWin, efforts, defEff
+	}
+	var payload struct {
+		Capabilities []string       `json:"capabilities"`
+		ModelInfo    map[string]any `json:"model_info"`
+	}
+	if json.Unmarshal(raw, &payload) != nil {
+		return ctxWin, efforts, defEff
+	}
+	for k, v := range payload.ModelInfo {
+		if strings.HasSuffix(strings.ToLower(k), ".context_length") || strings.EqualFold(k, "context_length") {
+			switch num := v.(type) {
+			case float64:
+				if int(num) > ctxWin {
+					ctxWin = int(num)
+				}
+			}
+		}
+	}
+	supportsThinking := false
+	for _, capStr := range payload.Capabilities {
+		if strings.EqualFold(strings.TrimSpace(capStr), "thinking") {
+			supportsThinking = true
+			break
+		}
+	}
+	if !supportsThinking {
+		low := strings.ToLower(modelName)
+		if strings.Contains(low, "deepseek-r1") || strings.Contains(low, "qwq") || strings.Contains(low, "qwen3") {
+			supportsThinking = true
+		}
+	}
+	if supportsThinking {
+		efforts = []string{"LOW", "MEDIUM", "HIGH"}
+		defEff = "MEDIUM"
+	}
+	return ctxWin, efforts, defEff
+}
+
 func probeOllamaModels(ctx context.Context, baseURL string) ([]proto.ModelOption, string, bool) {
 	u := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if u == "" {
@@ -1677,7 +1955,11 @@ func probeOllamaModels(ctx context.Context, baseURL string) ([]proto.ModelOption
 	if reqErr != nil {
 		return nil, u, false
 	}
-	resp, err := (&http.Client{Timeout: 450 * time.Millisecond}).Do(req)
+	ollamaClient := &http.Client{Timeout: 450 * time.Millisecond}
+	if strings.Contains(u, "127.0.0.1") || strings.Contains(u, "localhost") || strings.Contains(u, "[::1]") {
+		ollamaClient.Transport = &http.Transport{Proxy: nil}
+	}
+	resp, err := ollamaClient.Do(req)
 	if err != nil {
 		return nil, u, false
 	}
@@ -1693,21 +1975,66 @@ func probeOllamaModels(ctx context.Context, baseURL string) ([]proto.ModelOption
 	if json.NewDecoder(resp.Body).Decode(&payload) != nil || len(payload.Models) == 0 {
 		return nil, u, false
 	}
-	var out []proto.ModelOption
+	var names []string
 	for _, m := range payload.Models {
-		if m.Name == "" {
-			continue
+		if strings.TrimSpace(m.Name) != "" {
+			names = append(names, strings.TrimSpace(m.Name))
 		}
-		out = append(out, proto.ModelOption{
-			Provider:            "Ollama",
-			Slug:                m.Name,
-			Name:                m.Name,
-			Tag:                 "本地模型",
-			ContextWindowTokens: 128_000,
-			SupportedEfforts:    []string{"LOW", "MEDIUM", "HIGH"},
-			DefaultEffort:       "MEDIUM",
-		})
 	}
+	if len(names) == 0 {
+		return nil, u, false
+	}
+
+	out := make([]proto.ModelOption, len(names))
+	showCtx, showCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer showCancel()
+	showClient := &http.Client{Timeout: 900 * time.Millisecond}
+	if ollamaClient.Transport != nil {
+		showClient.Transport = ollamaClient.Transport
+	}
+	sem := make(chan struct{}, 6)
+	var swg sync.WaitGroup
+	for i, name := range names {
+		swg.Add(1)
+		go func(idx int, modelName string) {
+			defer swg.Done()
+			ctxWin := 128_000
+			efforts := make([]string, 0)
+			defEff := "NONE"
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+				body, _ := json.Marshal(map[string]string{"name": modelName})
+				sreq, sErr := http.NewRequestWithContext(showCtx, http.MethodPost, u+"/api/show", bytes.NewReader(body))
+				if sErr == nil {
+					sreq.Header.Set("Content-Type", "application/json")
+					if sresp, doErr := showClient.Do(sreq); doErr == nil {
+						rawShow, _ := io.ReadAll(io.LimitReader(sresp.Body, 256*1024))
+						_ = sresp.Body.Close()
+						if sresp.StatusCode >= 200 && sresp.StatusCode < 300 {
+							c, effs, def := parseOllamaShowMetadata(rawShow, modelName)
+							if c > 0 {
+								ctxWin = c
+							}
+							efforts = effs
+							defEff = def
+						}
+					}
+				}
+			case <-showCtx.Done():
+			}
+			out[idx] = SanitizeModelOption(proto.ModelOption{
+				Provider:            "Ollama",
+				Slug:                modelName,
+				Name:                modelName,
+				Tag:                 "本地模型",
+				ContextWindowTokens: ctxWin,
+				SupportedEfforts:    efforts,
+				DefaultEffort:       defEff,
+			})
+		}(i, name)
+	}
+	swg.Wait()
 	return out, u, len(out) > 0
 }
 
@@ -1842,13 +2169,25 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					HasAPIKey:              hasKey,
 					BaseURL:                sec.BaseURL,
 				}
-				models = discoverClaudeModels(home, ok)
+				if ok || bin != "" {
+					models = probeClaudeLiveModels(ctx, bin, home, effectiveAPIKey("Claude", "ANTHROPIC_API_KEY"), sec.BaseURL, ok)
+				}
+				if len(models) == 0 {
+					models = discoverClaudeModels(home, ok)
+				}
 
 			case "ChatGPT":
 				bin := FindBinary("codex")
 				sec := getRuntimeSecret("ChatGPT")
 				hasKey := effectiveAPIKey("ChatGPT", "OPENAI_API_KEY") != ""
-				hasAuthFile := fileSize(filepath.Join(home, ".codex", "auth.json")) > 10
+				codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+				if codexHome == "" {
+					codexHome = filepath.Join(home, ".codex")
+				}
+				hasAuthFile := fileSize(filepath.Join(codexHome, "auth.json")) > 10
+				if !hasAuthFile && bin != "" {
+					hasAuthFile = probeCodexCLIAuthStatus(ctx, bin)
+				}
 				ok := hasKey || (bin != "" && hasAuthFile)
 				label := "codex (未登录)"
 				plan := "未登录"
@@ -1938,7 +2277,12 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				if len(liveCodexModels) > 0 {
 					models = liveCodexModels
 				} else {
-					models = discoverCodexModels(home, ok)
+					if hasKey && (bin == "" || !hasAuthFile) {
+						models = probeOpenAIModelsAPI(ctx, effectiveAPIKey("ChatGPT", "OPENAI_API_KEY"), sec.BaseURL)
+					}
+					if len(models) == 0 {
+						models = discoverCodexModels(home, ok)
+					}
 				}
 
 			case "Antigravity":
@@ -2075,7 +2419,12 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				if len(acpModels) > 0 {
 					models = acpModels
 				} else {
-					models = discoverAgyModels(home, agyBin, ok)
+					if hasKey && (agyBin == "" || !hasAgyAuth) {
+						models = probeGeminiModelsAPI(ctx, effectiveAPIKey("Antigravity", "GEMINI_API_KEY", "GOOGLE_API_KEY"), sec.BaseURL)
+					}
+					if len(models) == 0 {
+						models = discoverAgyModels(home, agyBin, ok)
+					}
 				}
 
 			case "OpenCode":
@@ -2127,7 +2476,15 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				apiKey := effectiveAPIKey("DeepSeek", "DEEPSEEK_API_KEY")
 				sec := getRuntimeSecret("DeepSeek")
 				var ok bool
-				models, ok = discoverDeepSeekModels(apiKey)
+				if apiKey != "" {
+					if liveDS := probeDeepSeekModelsAPI(ctx, apiKey, sec.BaseURL); len(liveDS) > 0 {
+						models = liveDS
+						ok = true
+					}
+				}
+				if len(models) == 0 {
+					models, ok = discoverDeepSeekModels(apiKey)
+				}
 				label := "DeepSeek API (未配置)"
 				plan := "未配置"
 				reset := "填入 DEEPSEEK_API_KEY 后可用"
@@ -2224,19 +2581,28 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 			enabled = prevOn
 		}
 		cModels := customSec.CustomModels
-		if len(cModels) == 0 {
-			cModels = []string{"custom-model"}
-		}
-		for _, cm := range cModels {
-			catalog = append(catalog, proto.ModelOption{
-				Provider:            "Custom",
-				Slug:                cm,
-				Name:                cm,
-				Tag:                 "自定义端点",
-				ContextWindowTokens: 128_000,
-				SupportedEfforts:    []string{"LOW", "MEDIUM", "HIGH"},
-				DefaultEffort:       "MEDIUM",
-			})
+		probedCustom, customCtxByID := probeCustomOpenAIModels(ctx, customSec.APIKey, customSec.BaseURL)
+		if len(cModels) == 0 && len(probedCustom) > 0 {
+			catalog = append(catalog, probedCustom...)
+		} else {
+			if len(cModels) == 0 {
+				cModels = []string{"custom-model"}
+			}
+			for _, cm := range cModels {
+				ctxWin := 128_000
+				if c := customCtxByID[strings.ToLower(strings.TrimSpace(cm))]; c > 0 {
+					ctxWin = c
+				}
+				catalog = append(catalog, proto.ModelOption{
+					Provider:            "Custom",
+					Slug:                cm,
+					Name:                cm,
+					Tag:                 "自定义端点",
+					ContextWindowTokens: ctxWin,
+					SupportedEfforts:    make([]string, 0),
+					DefaultEffort:       "NONE",
+				})
+			}
 		}
 		subsOut = append(subsOut, proto.ProviderSubscription{
 			Provider:               "Custom",
@@ -2670,8 +3036,14 @@ func mapClaudeModel(model string) string {
 	if opt := ResolveModelOption("Claude", model); opt != nil && opt.Slug != "" {
 		return opt.Slug
 	}
-	lower := strings.ToLower(model)
+	trimmed := strings.TrimSpace(model)
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "claude-") {
+		return trimmed
+	}
 	switch {
+	case strings.Contains(lower, "fable"):
+		return "fable"
 	case strings.Contains(lower, "haiku"):
 		return "haiku"
 	case strings.Contains(lower, "sonnet"):

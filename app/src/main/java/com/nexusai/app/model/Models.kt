@@ -379,11 +379,17 @@ data class ModelOption(
     val fastModeHint: String = "",
     val slug: String? = null,
 ) {
-    fun sanitized(): ModelOption {
+    fun sanitized(preserveExplicitEmpty: Boolean = true): ModelOption {
         val cleaned = supportedEfforts
             .distinct()
             .sortedBy { it.levelIndex }
         if (cleaned.isEmpty()) {
+            if (preserveExplicitEmpty && !isLegacyAgyPoisonedTunableModel(provider, slug, name)) {
+                return copy(
+                    supportedEfforts = emptyList(),
+                    defaultEffort = ReasoningEffort.NONE,
+                )
+            }
             val (fbEfforts, fbDef) = fallbackSupportedEfforts(provider, slug, name)
             if (fbEfforts.isEmpty()) {
                 return copy(
@@ -414,6 +420,11 @@ data class ModelOption(
     }
 
     companion object {
+        fun isLegacyAgyPoisonedTunableModel(provider: String, slug: String?, name: String): Boolean {
+            if (!provider.trim().equals("Antigravity", ignoreCase = true)) return false
+            return !hasDefaultNoEffortFallback(provider, slug, name)
+        }
+
         fun hasDefaultNoEffortFallback(provider: String, slug: String?, name: String): Boolean {
             val ls = slug?.trim()?.lowercase().orEmpty()
             val ln = name.trim().lowercase()

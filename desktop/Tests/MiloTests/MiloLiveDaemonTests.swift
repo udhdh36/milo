@@ -363,6 +363,39 @@ final class MiloLiveDaemonTests: XCTestCase {
         let orchWithLiveOpt = try JSONDecoder().decode(WireModelOption.self, from: Data(orchWithLiveTiersJSON.utf8)).toDomain()
         XCTAssertEqual(orchWithLiveOpt.supportedEfforts, [.LOW, .MEDIUM, .HIGH, .XHIGH])
 
+        let bigPickleJSON = """
+        {
+            "provider": "OpenCode",
+            "slug": "opencode/big-pickle",
+            "name": "Big Pickle",
+            "tag": "OpenCode",
+            "contextWindowTokens": 200000,
+            "supportedEfforts": [],
+            "defaultEffort": "NONE",
+            "supportsFastMode": false
+        }
+        """
+        let bigPickleOpt = try JSONDecoder().decode(WireModelOption.self, from: Data(bigPickleJSON.utf8)).toDomain()
+        XCTAssertTrue(bigPickleOpt.supportedEfforts.isEmpty)
+        XCTAssertEqual(bigPickleOpt.defaultEffort, .NONE)
+
+        let fableJSON = """
+        {
+            "provider": "Claude",
+            "slug": "claude-fable-5-2",
+            "name": "Claude Fable 5.2",
+            "tag": "支持极速",
+            "contextWindowTokens": 1000000,
+            "supportedEfforts": ["LOW", "MEDIUM", "HIGH", "XHIGH", "MAX"],
+            "defaultEffort": "HIGH",
+            "supportsFastMode": true
+        }
+        """
+        let fableOpt = try JSONDecoder().decode(WireModelOption.self, from: Data(fableJSON.utf8)).toDomain()
+        XCTAssertEqual(fableOpt.contextWindowTokens, 1_000_000)
+        XCTAssertEqual(fableOpt.supportedEfforts, [.LOW, .MEDIUM, .HIGH, .XHIGH, .MAX])
+        XCTAssertTrue(fableOpt.supportsFastMode)
+
         XCTAssertEqual(store.coerceEffortForModel(providerName: "Antigravity", modelName: "Orchestrator (Carbon)", requested: .HIGH), .NONE)
         XCTAssertEqual(store.formattedEffortLabel(provider: "Antigravity", model: "Orchestrator (Carbon)", effort: .HIGH), "")
         XCTAssertFalse(store.formattedModelTag(provider: "Antigravity", model: "Orchestrator (Carbon)", effort: .HIGH).contains("思考:"))

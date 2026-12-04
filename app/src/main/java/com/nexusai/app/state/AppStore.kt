@@ -5548,7 +5548,19 @@ object AppStore {
     }
 
     fun contextWindowForModel(modelName: String): Int =
-        modelCatalog.firstOrNull { it.name == modelName }?.contextWindowTokens ?: 200_000
+        contextWindowForModel("", modelName)
+
+    fun contextWindowForModel(providerName: String, modelName: String): Int {
+        val exact = if (providerName.isNotBlank()) {
+            modelOptionFor(providerName, modelName)
+        } else {
+            modelCatalog.firstOrNull {
+                it.name.equals(modelName, ignoreCase = true) ||
+                    it.slug?.equals(modelName, ignoreCase = true) == true
+            }
+        }
+        return exact?.contextWindowTokens ?: 200_000
+    }
 
     fun computeActiveContextBreakdown(
         draftText: String = "",
@@ -5557,7 +5569,7 @@ object AppStore {
     ): ContextWindowBreakdown {
         val projectId = if (targetSessionId == null) viewingProjectId else null
         if (projectId != null) {
-            val maxTokens = contextWindowForModel(defaultModelName)
+            val maxTokens = contextWindowForModel(defaultProviderName, defaultModelName)
             val systemAndProjectTokens = 14_400
             val attCount = if (stagedAttachmentCount > 0) stagedAttachmentCount else projectOverviewAttachments[projectId]?.size ?: 0
             val textTokens = if (draftText.isBlank()) 0 else (draftText.trim().length * 2).coerceAtLeast(4)
@@ -5580,7 +5592,7 @@ object AppStore {
         draftText: String = "",
         stagedAttachmentCount: Int = session.stagedAttachments.size,
     ): ContextWindowBreakdown {
-        val maxTokens = contextWindowForModel(session.modelName)
+        val maxTokens = contextWindowForModel(session.providerName, session.modelName)
         val project = projects.firstOrNull { it.id == session.projectId }
         val systemAndProjectTokens = if (project != null) 14_400 else 2_600
         val subagentOverhead = subagentsForParent(session.id).size * 850

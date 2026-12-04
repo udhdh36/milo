@@ -1375,6 +1375,13 @@ public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
+    public static func isLegacyAgyPoisonedTunableModel(provider: String, slug: String?, name: String) -> Bool {
+        guard provider.trimmingCharacters(in: .whitespacesAndNewlines).caseInsensitiveCompare("Antigravity") == .orderedSame else {
+            return false
+        }
+        return !hasDefaultNoEffortFallback(provider: provider, slug: slug, name: name)
+    }
+
     public static func hasDefaultNoEffortFallback(provider: String, slug: String?, name: String) -> Bool {
         let ls = (slug ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let ln = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1428,7 +1435,7 @@ public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
         }
     }
 
-    public func sanitized() -> ModelOption {
+    public func sanitized(preserveExplicitEmpty: Bool = true) -> ModelOption {
         var copy = self
         var seen = Set<ReasoningEffort>()
         var cleaned: [ReasoningEffort] = []
@@ -1438,6 +1445,11 @@ public struct ModelOption: Identifiable, Codable, Equatable, Sendable {
         cleaned.sort { Self.effortSortRank($0) < Self.effortSortRank($1) }
         let fb = Self.fallbackSupportedEfforts(provider: provider, slug: slug, name: name)
         if cleaned.isEmpty {
+            if preserveExplicitEmpty && !Self.isLegacyAgyPoisonedTunableModel(provider: provider, slug: slug, name: name) {
+                copy.supportedEfforts = []
+                copy.defaultEffort = .NONE
+                return copy
+            }
             if fb.efforts.isEmpty {
                 copy.supportedEfforts = []
                 copy.defaultEffort = .NONE

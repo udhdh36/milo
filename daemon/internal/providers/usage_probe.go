@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -460,7 +461,42 @@ func parseCodexUsagePayloads(accountJSON, rateLimitsJSON []byte, now time.Time) 
 	return res
 }
 
+func readCodexCacheContextWindows(home string) map[string]int {
+	out := map[string]int{}
+	codexHome := strings.TrimSpace(os.Getenv("CODEX_HOME"))
+	if codexHome == "" && home != "" {
+		codexHome = filepath.Join(home, ".codex")
+	}
+	if codexHome == "" {
+		return out
+	}
+	raw, err := os.ReadFile(filepath.Join(codexHome, "models_cache.json"))
+	if err != nil || len(raw) == 0 {
+		return out
+	}
+	var cache struct {
+		Models []struct {
+			Slug          string `json:"slug"`
+			ContextWindow int    `json:"context_window"`
+		} `json:"models"`
+	}
+	if json.Unmarshal(raw, &cache) != nil {
+		return out
+	}
+	for _, m := range cache.Models {
+		s := strings.ToLower(strings.TrimSpace(m.Slug))
+		if s != "" && m.ContextWindow > 0 {
+			out[s] = m.ContextWindow
+		}
+	}
+	return out
+}
+
 func parseCodexLiveModelList(modelsJSON []byte) []proto.ModelOption {
+	return parseCodexLiveModelListWithCache(modelsJSON, nil)
+}
+
+func parseCodexLiveModelListWithCache(modelsJSON []byte, cacheContextBySlug map[string]int) []proto.ModelOption {
 	if len(modelsJSON) == 0 {
 		return nil
 	}
@@ -472,6 +508,7 @@ func parseCodexLiveModelList(modelsJSON []byte) []proto.ModelOption {
 			Hidden                    bool   `json:"hidden"`
 			IsDefault                 bool   `json:"isDefault"`
 			ContextWindow             int    `json:"contextWindow"`
+			ContextWindowSnake        int    `json:"context_window"`
 			DefaultReasoningEffort    string `json:"defaultReasoningEffort"`
 			SupportedReasoningEfforts []struct {
 				ReasoningEffort string `json:"reasoningEffort"`
@@ -521,7 +558,7 @@ func parseCodexLiveModelList(modelsJSON []byte) []proto.ModelOption {
 				}
 			}
 		}
-		if !hasDef {
+		if !hasDef && len(efforts) > 0 {
 			defEff = efforts[len(efforts)/2]
 		}
 
@@ -542,7 +579,13 @@ func parseCodexLiveModelList(modelsJSON []byte) []proto.ModelOption {
 		}
 		ctxWin := m.ContextWindow
 		if ctxWin <= 0 {
-			ctxWin = 256_000
+			ctxWin = m.ContextWindowSnake
+		}
+		if ctxWin <= 0 && len(cacheContextBySlug) > 0 {
+			ctxWin = cacheContextBySlug[strings.ToLower(slug)]
+		}
+		if ctxWin <= 0 {
+			ctxWin = 272_000
 		}
 		name := strings.TrimSpace(m.DisplayName)
 		if name == "" {
@@ -575,8 +618,8 @@ func parseCodexLiveModelList(modelsJSON []byte) []proto.ModelOption {
 			out = append(out, opt)
 		}
 	}
-	if len(out) > 32 {
-		out = out[:32]
+	if len(out) > 64 {
+		out = out[:64]
 	}
 	return out
 }
@@ -660,7 +703,8 @@ func probeCodexUsage(ctx context.Context, bin string) codexUsageResult {
 	modelsCopy := append([]byte(nil), modelsRaw...)
 	mu.Unlock()
 	out := parseCodexUsagePayloads(accCopy, rlCopy, time.Now())
-	out.Models = parseCodexLiveModelList(modelsCopy)
+	home, _ := os.UserHomeDir()
+	out.Models = parseCodexLiveModelListWithCache(modelsCopy, readCodexCacheContextWindows(home))
 	return out
 }
 
@@ -1057,7 +1101,7 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 				Slug:                slug,
 				Name:                name,
 				Tag:                 agyTagForSlug(slug, slug == modelOpt.CurrentValue),
-				ContextWindowTokens: 1_000_000,
+				ContextWindowTokens: agyContextWindowForSlug(slug),
 				SupportedEfforts:    efforts,
 				DefaultEffort:       defEff,
 			}))
@@ -1120,7 +1164,7 @@ func parseAgyACPModels(res acpSessionNewResult, perModelTL map[string]acpThought
 			Slug:                g.slug,
 			Name:                g.name,
 			Tag:                 agyTagForSlug(g.slug, strings.EqualFold(g.slug, curBase)),
-			ContextWindowTokens: 1_000_000,
+			ContextWindowTokens: agyContextWindowForSlug(g.slug),
 			SupportedEfforts:    efforts,
 			DefaultEffort:       defEff,
 		}))
@@ -1668,4 +1712,949 @@ func probeOpenCodeStats(ctx context.Context, bin string) string {
 		return fmt.Sprintf("OpenCode 免费按需 · 输入 %s / 输出 %s", inVal, outVal)
 	}
 	return ""
+}
+
+func agyContextWindowForSlug(slug string) int {
+	ls := strings.ToLower(strings.TrimSpace(slug))
+	if strings.Contains(ls, "gpt-oss") {
+		return 128_000
+	}
+	return 1_000_000
+}
+
+type anthropicAPIModel struct {
+	ID                       string
+	DisplayName              string
+	MaxInputTokens           int
+	MaxOutputTokens          int
+	SupportedEfforts         []string
+	ThinkingEnabledSupported bool
+}
+
+type claudeCLIModelEntry struct {
+	Value                 string   `json:"value"`
+	ResolvedModel         string   `json:"resolvedModel"`
+	DisplayName           string   `json:"displayName"`
+	Description           string   `json:"description"`
+	Overflow              bool     `json:"overflow"`
+	SupportsEffort        bool     `json:"supportsEffort"`
+	SupportedEffortLevels []string `json:"supportedEffortLevels"`
+	SupportsFastMode      bool     `json:"supportsFastMode"`
+	SupportsThinkingOff   bool     `json:"supportsThinkingOff"`
+}
+
+func hasAnyDigit(s string) bool {
+	for _, ch := range s {
+		if ch >= '0' && ch <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeClaudeDisplayName(displayName, resolvedModel string) string {
+	name := strings.TrimSpace(displayName)
+	slugName := formatClaudeSlugDisplayName(resolvedModel)
+	if name == "" || strings.HasPrefix(strings.ToLower(name), "default") || (!hasAnyDigit(name) && hasAnyDigit(slugName)) {
+		name = slugName
+	}
+	if name != "" && !strings.HasPrefix(strings.ToLower(name), "claude") {
+		name = "Claude " + name
+	}
+	return name
+}
+
+func formatClaudeSlugDisplayName(slug string) string {
+	s := strings.TrimSpace(slug)
+	if idx := strings.IndexByte(s, '['); idx > 0 {
+		s = s[:idx]
+	}
+	parts := strings.Split(s, "-")
+	var out []string
+	for i, p := range parts {
+		if p == "" {
+			continue
+		}
+		// Drop trailing 8-digit date suffix (e.g. 20251001)
+		if i == len(parts)-1 && len(p) == 8 {
+			allDigits := true
+			for _, ch := range p {
+				if ch < '0' || ch > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				continue
+			}
+		}
+		if len(p) > 0 && p[0] >= 'a' && p[0] <= 'z' {
+			out = append(out, strings.ToUpper(p[:1])+p[1:])
+		} else {
+			out = append(out, p)
+		}
+	}
+	// Join adjacent numeric version segments with '.' (e.g. ["Claude", "Opus", "5", "5"] -> "Claude Opus 5.5")
+	var merged []string
+	for i := 0; i < len(out); i++ {
+		if i+1 < len(out) && isAllDigitsStr(out[i]) && isAllDigitsStr(out[i+1]) {
+			merged = append(merged, out[i]+"."+out[i+1])
+			i++
+		} else {
+			merged = append(merged, out[i])
+		}
+	}
+	return strings.Join(merged, " ")
+}
+
+func isAllDigitsStr(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, ch := range s {
+		if ch < '0' || ch > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func stripClaudeBracketSuffix(slug string) string {
+	s := strings.TrimSpace(slug)
+	if idx := strings.IndexByte(s, '['); idx > 0 {
+		return strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+func parseAnthropicModelsResponse(raw []byte) []anthropicAPIModel {
+	if len(raw) == 0 {
+		return nil
+	}
+	var payload struct {
+		Data []struct {
+			ID             string `json:"id"`
+			DisplayName    string `json:"display_name"`
+			MaxInputTokens int    `json:"max_input_tokens"`
+			MaxTokens      int    `json:"max_tokens"`
+			Capabilities   *struct {
+				Effort *struct {
+					Supported bool `json:"supported"`
+					Low       *struct {
+						Supported bool `json:"supported"`
+					} `json:"low"`
+					Medium *struct {
+						Supported bool `json:"supported"`
+					} `json:"medium"`
+					High *struct {
+						Supported bool `json:"supported"`
+					} `json:"high"`
+					XHigh *struct {
+						Supported bool `json:"supported"`
+					} `json:"xhigh"`
+					Max *struct {
+						Supported bool `json:"supported"`
+					} `json:"max"`
+				} `json:"effort"`
+				Thinking *struct {
+					Types *struct {
+						Enabled *struct {
+							Supported bool `json:"supported"`
+						} `json:"enabled"`
+					} `json:"types"`
+				} `json:"thinking"`
+			} `json:"capabilities"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &payload) != nil || len(payload.Data) == 0 {
+		return nil
+	}
+	out := make([]anthropicAPIModel, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		id := strings.TrimSpace(item.ID)
+		if id == "" {
+			continue
+		}
+		efforts := make([]string, 0)
+		thinkingEnabled := false
+		if item.Capabilities != nil {
+			if item.Capabilities.Effort != nil && item.Capabilities.Effort.Supported {
+				if item.Capabilities.Effort.Low != nil && item.Capabilities.Effort.Low.Supported {
+					efforts = append(efforts, "LOW")
+				}
+				if item.Capabilities.Effort.Medium != nil && item.Capabilities.Effort.Medium.Supported {
+					efforts = append(efforts, "MEDIUM")
+				}
+				if item.Capabilities.Effort.High != nil && item.Capabilities.Effort.High.Supported {
+					efforts = append(efforts, "HIGH")
+				}
+				if item.Capabilities.Effort.XHigh != nil && item.Capabilities.Effort.XHigh.Supported {
+					efforts = append(efforts, "XHIGH")
+				}
+				if item.Capabilities.Effort.Max != nil && item.Capabilities.Effort.Max.Supported {
+					efforts = append(efforts, "MAX")
+				}
+			}
+			if item.Capabilities.Thinking != nil && item.Capabilities.Thinking.Types != nil && item.Capabilities.Thinking.Types.Enabled != nil {
+				thinkingEnabled = item.Capabilities.Thinking.Types.Enabled.Supported
+			}
+		}
+		out = append(out, anthropicAPIModel{
+			ID:                       id,
+			DisplayName:              strings.TrimSpace(item.DisplayName),
+			MaxInputTokens:           item.MaxInputTokens,
+			MaxOutputTokens:          item.MaxTokens,
+			SupportedEfforts:         efforts,
+			ThinkingEnabledSupported: thinkingEnabled,
+		})
+	}
+	return out
+}
+
+func probeAnthropicModelsAPI(ctx context.Context, home, apiKey, baseURL string) []anthropicAPIModel {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = "https://api.anthropic.com"
+	}
+	endpoint := base + "/v1/models?limit=100"
+	if strings.HasSuffix(base, "/v1") {
+		endpoint = base + "/models?limit=100"
+	}
+
+	key := strings.TrimSpace(apiKey)
+	var oauthToken string
+	if key == "" && home != "" {
+		creds := readClaudeOAuthCredentials(ctx, home)
+		oauthToken = strings.TrimSpace(creds.AccessToken)
+	}
+	if key == "" && oauthToken == "" {
+		return nil
+	}
+
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("anthropic-version", "2023-06-01")
+	req.Header.Set("Accept", "application/json")
+	if key != "" {
+		req.Header.Set("x-api-key", key)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+oauthToken)
+		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
+	}
+
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	return parseAnthropicModelsResponse(body)
+}
+
+func fallbackClaudeContextWindow(slug string) int {
+	ls := strings.ToLower(strings.TrimSpace(slug))
+	if strings.Contains(ls, "[1m]") {
+		return 1_000_000
+	}
+	if strings.Contains(ls, "-5") || strings.Contains(ls, "fable") || strings.Contains(ls, "4-7") || strings.Contains(ls, "4.7") || strings.Contains(ls, "4-8") || strings.Contains(ls, "4.8") {
+		return 1_000_000
+	}
+	return 200_000
+}
+
+func mergeClaudeLiveModels(
+	cliModels []claudeCLIModelEntry,
+	cliCtxBySlug map[string]int,
+	apiModels []anthropicAPIModel,
+	defaultSlug string,
+	authenticated bool,
+) []proto.ModelOption {
+	apiByID := make(map[string]anthropicAPIModel, len(apiModels))
+	for _, am := range apiModels {
+		apiByID[strings.ToLower(am.ID)] = am
+	}
+
+	lookupAPI := func(slug string) (anthropicAPIModel, bool) {
+		base := strings.ToLower(stripClaudeBracketSuffix(slug))
+		if am, ok := apiByID[base]; ok {
+			return am, true
+		}
+		for k, am := range apiByID {
+			if strings.HasPrefix(k, base+"-") || strings.HasPrefix(base, k+"-") {
+				return am, true
+			}
+		}
+		return anthropicAPIModel{}, false
+	}
+
+	tagFor := func(base string) string {
+		if !authenticated {
+			return "需先登录或配置 API Key"
+		}
+		return base
+	}
+
+	var out []proto.ModelOption
+	seen := map[string]bool{}
+
+	if len(cliModels) > 0 {
+		if defaultSlug == "" {
+			for _, cm := range cliModels {
+				if strings.EqualFold(strings.TrimSpace(cm.Value), "default") {
+					defaultSlug = strings.TrimSpace(cm.ResolvedModel)
+					break
+				}
+			}
+		}
+		for _, cm := range cliModels {
+			val := strings.TrimSpace(cm.Value)
+			if strings.EqualFold(val, "default") {
+				continue
+			}
+			slug := strings.TrimSpace(cm.ResolvedModel)
+			if slug == "" {
+				slug = val
+			}
+			if strings.Contains(strings.ToLower(val), "[1m]") && !strings.Contains(strings.ToLower(slug), "[1m]") {
+				slug = val
+			}
+			key := strings.ToLower(stripClaudeBracketSuffix(slug))
+			if key == "" || seen[key] {
+				continue
+			}
+			seen[key] = true
+
+			am, hasAPI := lookupAPI(slug)
+			name := normalizeClaudeDisplayName(cm.DisplayName, slug)
+			if hasAPI && am.DisplayName != "" {
+				name = am.DisplayName
+			}
+
+			efforts := make([]string, 0, len(cm.SupportedEffortLevels))
+			if len(cm.SupportedEffortLevels) > 0 {
+				efforts = sortReasoningEfforts(cm.SupportedEffortLevels)
+			} else if cm.SupportsEffort && hasAPI && len(am.SupportedEfforts) > 0 {
+				efforts = sortReasoningEfforts(am.SupportedEfforts)
+			}
+
+			defEff := "NONE"
+			if len(efforts) > 0 {
+				defEff = "HIGH"
+				hasHigh := false
+				for _, e := range efforts {
+					if e == "HIGH" {
+						hasHigh = true
+						break
+					}
+				}
+				if !hasHigh {
+					defEff = efforts[len(efforts)-1]
+				}
+			}
+
+			ctxWin := 0
+			if c := cliCtxBySlug[strings.ToLower(slug)]; c > 0 {
+				ctxWin = c
+			} else if c := cliCtxBySlug[key]; c > 0 {
+				ctxWin = c
+			} else if strings.Contains(strings.ToLower(val), "[1m]") {
+				ctxWin = 1_000_000
+			} else if hasAPI && am.MaxInputTokens > 0 {
+				ctxWin = am.MaxInputTokens
+			} else {
+				ctxWin = fallbackClaudeContextWindow(slug)
+			}
+
+			isDef := defaultSlug != "" && strings.EqualFold(stripClaudeBracketSuffix(defaultSlug), key)
+			baseTag := "主力推荐"
+			switch {
+			case isDef:
+				baseTag = "默认主力"
+			case cm.SupportsFastMode:
+				baseTag = "支持极速"
+			case cm.Overflow:
+				baseTag = "历史版本"
+			}
+			var fastHint *string
+			if cm.SupportsFastMode {
+				fastHint = strPtr("Claude 极速输出通道")
+			}
+
+			opt := SanitizeModelOption(proto.ModelOption{
+				Provider:            "Claude",
+				Slug:                slug,
+				Name:                name,
+				Tag:                 tagFor(baseTag),
+				ContextWindowTokens: ctxWin,
+				SupportedEfforts:    efforts,
+				DefaultEffort:       defEff,
+				SupportsFastMode:    cm.SupportsFastMode,
+				FastModeHint:        fastHint,
+			})
+			if isDef {
+				out = append([]proto.ModelOption{opt}, out...)
+			} else {
+				out = append(out, opt)
+			}
+		}
+		return out
+	}
+
+	// API-key-only or CLI-unavailable path: build dynamically from Anthropic /v1/models
+	for i, am := range apiModels {
+		key := strings.ToLower(am.ID)
+		if key == "" || seen[key] {
+			continue
+		}
+		seen[key] = true
+		name := normalizeClaudeDisplayName(am.DisplayName, am.ID)
+		efforts := make([]string, 0, len(am.SupportedEfforts))
+		if len(am.SupportedEfforts) > 0 {
+			efforts = sortReasoningEfforts(am.SupportedEfforts)
+		}
+		defEff := "NONE"
+		if len(efforts) > 0 {
+			defEff = "HIGH"
+			hasHigh := false
+			for _, e := range efforts {
+				if e == "HIGH" {
+					hasHigh = true
+					break
+				}
+			}
+			if !hasHigh {
+				defEff = efforts[len(efforts)-1]
+			}
+		}
+		ctxWin := am.MaxInputTokens
+		if ctxWin <= 0 {
+			ctxWin = fallbackClaudeContextWindow(am.ID)
+		}
+		baseTag := "Anthropic API"
+		if i == 0 {
+			baseTag = "默认主力"
+		}
+		out = append(out, SanitizeModelOption(proto.ModelOption{
+			Provider:            "Claude",
+			Slug:                am.ID,
+			Name:                name,
+			Tag:                 tagFor(baseTag),
+			ContextWindowTokens: ctxWin,
+			SupportedEfforts:    efforts,
+			DefaultEffort:       defEff,
+		}))
+	}
+	return out
+}
+
+// probeClaudeLiveModels queries BOTH the live `claude` CLI control protocol (`initialize` + selective
+// `set_model`/`get_context_usage`) and Anthropic's `/v1/models` endpoint concurrently so the model count,
+// effort tiers, Fast lane support, and exact context windows (1M vs 200K) always match the real backend.
+func probeClaudeLiveModels(ctx context.Context, claudeBin, home, apiKey, baseURL string, authenticated bool) []proto.ModelOption {
+	apiCh := make(chan []anthropicAPIModel, 1)
+	go func() {
+		apiCh <- probeAnthropicModelsAPI(ctx, home, apiKey, baseURL)
+	}()
+
+	var cliModels []claudeCLIModelEntry
+	cliCtxBySlug := map[string]int{}
+	defaultSlug := ""
+
+	if claudeBin != "" {
+		pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		cmd, stdin, stdout, err := startProcessGroupCmdWithStdin(pctx, claudeBin, []string{
+			"--print",
+			"--verbose",
+			"--input-format", "stream-json",
+			"--output-format", "stream-json",
+			"--permission-mode", "default",
+			"--strict-mcp-config",
+			"--mcp-config", `{"mcpServers":{}}`,
+			"--disable-slash-commands",
+		})
+		if err == nil {
+			linesCh := make(chan []byte, 64)
+			go func() {
+				defer close(linesCh)
+				sc := bufio.NewScanner(stdout)
+				sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+				for sc.Scan() {
+					cp := append([]byte(nil), sc.Bytes()...)
+					select {
+					case linesCh <- cp:
+					case <-pctx.Done():
+						return
+					}
+				}
+			}()
+
+			sendCtrl := func(reqID string, payload map[string]any, wait time.Duration) (json.RawMessage, bool) {
+				reqBytes, mErr := json.Marshal(map[string]any{
+					"type":       "control_request",
+					"request_id": reqID,
+					"request":    payload,
+				})
+				if mErr != nil {
+					return nil, false
+				}
+				if _, wErr := io.WriteString(stdin, string(reqBytes)+"\n"); wErr != nil {
+					return nil, false
+				}
+				timer := time.NewTimer(wait)
+				defer timer.Stop()
+				for {
+					select {
+					case <-pctx.Done():
+						return nil, false
+					case <-timer.C:
+						return nil, false
+					case raw, ok := <-linesCh:
+						if !ok {
+							return nil, false
+						}
+						var env struct {
+							Type     string `json:"type"`
+							Response struct {
+								Subtype   string          `json:"subtype"`
+								RequestID string          `json:"request_id"`
+								Response  json.RawMessage `json:"response"`
+							} `json:"response"`
+						}
+						if json.Unmarshal(raw, &env) != nil || env.Type != "control_response" || env.Response.RequestID != reqID {
+							continue
+						}
+						if env.Response.Subtype != "success" {
+							return nil, false
+						}
+						return env.Response.Response, true
+					}
+				}
+			}
+
+			if initRaw, okInit := sendCtrl("milo_init", map[string]any{"subtype": "initialize"}, 6*time.Second); okInit {
+				var initResp struct {
+					Models []claudeCLIModelEntry `json:"models"`
+				}
+				if json.Unmarshal(initRaw, &initResp) == nil && len(initResp.Models) > 0 {
+					cliModels = initResp.Models
+					for _, cm := range cliModels {
+						if strings.EqualFold(strings.TrimSpace(cm.Value), "default") {
+							defaultSlug = strings.TrimSpace(cm.ResolvedModel)
+							break
+						}
+					}
+				}
+			}
+
+			// Wait briefly for parallel Anthropic /v1/models response before deciding which models need live CLI context verification.
+			var apiModels []anthropicAPIModel
+			select {
+			case apiModels = <-apiCh:
+			case <-time.After(3500 * time.Millisecond):
+			case <-pctx.Done():
+			}
+
+			apiByID := map[string]anthropicAPIModel{}
+			for _, am := range apiModels {
+				apiByID[strings.ToLower(am.ID)] = am
+			}
+
+			// Selectively verify exact CLI rawMaxTokens ONLY for models whose context window is ambiguous
+			// (e.g. legacy 4.6 models where API reports 1M beta ceiling while Pro CLI sessions default to 200K,
+			// or primary models when api.anthropic.com was unreachable). Bounded to max 4 probes to keep refresh fast.
+			if len(cliModels) > 0 && pctx.Err() == nil {
+				probed := 0
+				for idx, cm := range cliModels {
+					if probed >= 4 || pctx.Err() != nil {
+						break
+					}
+					val := strings.TrimSpace(cm.Value)
+					if val == "" || strings.EqualFold(val, "default") || strings.Contains(strings.ToLower(val), "[1m]") {
+						continue
+					}
+					slug := strings.TrimSpace(cm.ResolvedModel)
+					if slug == "" {
+						slug = val
+					}
+					key := strings.ToLower(stripClaudeBracketSuffix(slug))
+					am, hasAPI := apiByID[key]
+					needsVerify := false
+					if hasAPI {
+						// Legacy opt-in 1M models (e.g. Opus 4.6 / Sonnet 4.6) expose thinking.types.enabled=true
+						// and max_input_tokens=1M in API while Pro CLI defaults to 200K.
+						if am.MaxInputTokens >= 1_000_000 && am.ThinkingEnabledSupported {
+							needsVerify = true
+						}
+					} else if !cm.Overflow {
+						// No API metadata (custom proxy / Bedrock / offline): verify primary CLI models live.
+						needsVerify = true
+					}
+					if !needsVerify {
+						continue
+					}
+					probed++
+					if _, okSet := sendCtrl(fmt.Sprintf("milo_sm_%d", idx), map[string]any{"subtype": "set_model", "model": val}, 2500*time.Millisecond); !okSet {
+						continue
+					}
+					if cuRaw, okCU := sendCtrl(fmt.Sprintf("milo_cu_%d", idx), map[string]any{"subtype": "get_context_usage"}, 2500*time.Millisecond); okCU {
+						var cu struct {
+							RawMaxTokens int `json:"rawMaxTokens"`
+							MaxTokens    int `json:"maxTokens"`
+						}
+						if json.Unmarshal(cuRaw, &cu) == nil {
+							toks := cu.RawMaxTokens
+							if toks <= 0 {
+								toks = cu.MaxTokens
+							}
+							if toks > 0 {
+								cliCtxBySlug[key] = toks
+								cliCtxBySlug[strings.ToLower(slug)] = toks
+							}
+						}
+					}
+				}
+			}
+
+			_ = stdin.Close()
+			terminateProcessGroup(cmd.Process)
+			_ = cmd.Wait()
+			cancel()
+			return mergeClaudeLiveModels(cliModels, cliCtxBySlug, apiModels, defaultSlug, authenticated)
+		}
+		cancel()
+	}
+
+	var apiModels []anthropicAPIModel
+	select {
+	case apiModels = <-apiCh:
+	case <-ctx.Done():
+	}
+	return mergeClaudeLiveModels(nil, nil, apiModels, "", authenticated)
+}
+
+func probeOpenAIModelsAPI(ctx context.Context, apiKey, baseURL string) []proto.ModelOption {
+	key := strings.TrimSpace(apiKey)
+	if key == "" {
+		return nil
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = "https://api.openai.com/v1"
+	}
+	endpoint := base + "/models"
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil
+	}
+	var payload struct {
+		Data []struct {
+			ID            string `json:"id"`
+			ContextLength int    `json:"context_length"`
+			MaxInput      int    `json:"max_input_tokens"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&payload) != nil {
+		return nil
+	}
+	var out []proto.ModelOption
+	seen := map[string]bool{}
+	for _, m := range payload.Data {
+		id := strings.TrimSpace(m.ID)
+		low := strings.ToLower(id)
+		if id == "" || seen[low] {
+			continue
+		}
+		// Keep chat/reasoning families (gpt-4/5/6, o1/o3/o4, codex) and skip embeddings/tts/whisper/dall-e/realtime/audio/moderation/transcribe
+		if !(strings.HasPrefix(low, "gpt-4") || strings.HasPrefix(low, "gpt-5") || strings.HasPrefix(low, "gpt-6") || strings.HasPrefix(low, "o1") || strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4") || strings.Contains(low, "codex")) {
+			continue
+		}
+		if strings.Contains(low, "audio") || strings.Contains(low, "realtime") || strings.Contains(low, "transcribe") || strings.Contains(low, "tts") || strings.Contains(low, "search") || strings.Contains(low, "image") || strings.Contains(low, "instruct") {
+			continue
+		}
+		seen[low] = true
+		ctxWin := m.ContextLength
+		if ctxWin <= 0 {
+			ctxWin = m.MaxInput
+		}
+		if ctxWin <= 0 {
+			switch {
+			case strings.HasPrefix(low, "gpt-4.1"):
+				ctxWin = 1_047_576
+			case strings.HasPrefix(low, "gpt-5") || strings.HasPrefix(low, "gpt-6"):
+				ctxWin = 400_000
+			case strings.HasPrefix(low, "o3") || strings.HasPrefix(low, "o4"):
+				ctxWin = 200_000
+			default:
+				ctxWin = 128_000
+			}
+		}
+		efforts, defEff := FallbackSupportedEffortsForModel("ChatGPT", id, id)
+		out = append(out, SanitizeModelOption(proto.ModelOption{
+			Provider:            "ChatGPT",
+			Slug:                id,
+			Name:                id,
+			Tag:                 "OpenAI API",
+			ContextWindowTokens: ctxWin,
+			SupportedEfforts:    efforts,
+			DefaultEffort:       defEff,
+		}))
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Slug > out[j].Slug })
+	if len(out) > 24 {
+		out = out[:24]
+	}
+	return out
+}
+
+func probeGeminiModelsAPI(ctx context.Context, apiKey, baseURL string) []proto.ModelOption {
+	key := strings.TrimSpace(apiKey)
+	if key == "" {
+		return nil
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = "https://generativelanguage.googleapis.com"
+	}
+	endpoint := base + "/v1beta/models?pageSize=100"
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("x-goog-api-key", key)
+	resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil
+	}
+	var payload struct {
+		Models []struct {
+			Name                       string   `json:"name"`
+			DisplayName                string   `json:"displayName"`
+			InputTokenLimit            int      `json:"inputTokenLimit"`
+			SupportedGenerationMethods []string `json:"supportedGenerationMethods"`
+			Thinking                   bool     `json:"thinking"`
+		} `json:"models"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&payload) != nil {
+		return nil
+	}
+	var out []proto.ModelOption
+	seen := map[string]bool{}
+	for _, m := range payload.Models {
+		canGen := false
+		for _, meth := range m.SupportedGenerationMethods {
+			if meth == "generateContent" {
+				canGen = true
+				break
+			}
+		}
+		if !canGen {
+			continue
+		}
+		slug := strings.TrimPrefix(strings.TrimSpace(m.Name), "models/")
+		low := strings.ToLower(slug)
+		if !strings.HasPrefix(low, "gemini-") || strings.Contains(low, "embedding") || strings.Contains(low, "tts") || strings.Contains(low, "image") || strings.Contains(low, "live") {
+			continue
+		}
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		name := strings.TrimSpace(m.DisplayName)
+		if name == "" {
+			name = slug
+		}
+		ctxWin := m.InputTokenLimit
+		if ctxWin <= 0 {
+			ctxWin = 1_000_000
+		}
+		efforts := make([]string, 0)
+		defEff := "NONE"
+		if m.Thinking || strings.Contains(low, "2.5") || strings.Contains(low, "3.") || strings.Contains(low, "4") {
+			efforts, defEff = FallbackSupportedEffortsForModel("Antigravity", slug, name)
+		}
+		out = append(out, SanitizeModelOption(proto.ModelOption{
+			Provider:            "Antigravity",
+			Slug:                slug,
+			Name:                name,
+			Tag:                 "Gemini API",
+			ContextWindowTokens: ctxWin,
+			SupportedEfforts:    efforts,
+			DefaultEffort:       defEff,
+		}))
+	}
+	if len(out) > 24 {
+		out = out[:24]
+	}
+	return out
+}
+
+func probeDeepSeekModelsAPI(ctx context.Context, apiKey, baseURL string) []proto.ModelOption {
+	key := strings.TrimSpace(apiKey)
+	if key == "" {
+		return nil
+	}
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		base = "https://api.deepseek.com"
+	}
+	endpoint := base + "/models"
+	cctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil
+	}
+	var payload struct {
+		Data []struct {
+			ID            string `json:"id"`
+			ContextLength int    `json:"context_length"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 128*1024)).Decode(&payload) != nil || len(payload.Data) == 0 {
+		return nil
+	}
+	var out []proto.ModelOption
+	seen := map[string]bool{}
+	for _, m := range payload.Data {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || seen[strings.ToLower(id)] {
+			continue
+		}
+		seen[strings.ToLower(id)] = true
+		ctxWin := m.ContextLength
+		if ctxWin <= 0 {
+			ctxWin = 128_000
+		}
+		name := id
+		if strings.EqualFold(id, "deepseek-reasoner") {
+			name = "DeepSeek Reasoner"
+		} else if strings.EqualFold(id, "deepseek-chat") {
+			name = "DeepSeek Chat"
+		}
+		efforts, defEff := FallbackSupportedEffortsForModel("DeepSeek", id, name)
+		out = append(out, SanitizeModelOption(proto.ModelOption{
+			Provider:            "DeepSeek",
+			Slug:                id,
+			Name:                name,
+			Tag:                 "官方 API",
+			ContextWindowTokens: ctxWin,
+			SupportedEfforts:    efforts,
+			DefaultEffort:       defEff,
+		}))
+	}
+	return out
+}
+
+func probeCustomOpenAIModels(ctx context.Context, apiKey, baseURL string) ([]proto.ModelOption, map[string]int) {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return nil, nil
+	}
+	endpoint := base + "/models"
+	if !strings.HasSuffix(base, "/v1") && !strings.Contains(base, "/v1/") {
+		endpoint = base + "/v1/models"
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, nil
+	}
+	if key := strings.TrimSpace(apiKey); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	if strings.Contains(endpoint, "127.0.0.1") || strings.Contains(endpoint, "localhost") || strings.Contains(endpoint, "[::1]") {
+		client.Transport = &http.Transport{Proxy: nil}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, nil
+	}
+	var payload struct {
+		Data []struct {
+			ID            string `json:"id"`
+			ContextLength int    `json:"context_length"`
+			MaxModelLen   int    `json:"max_model_len"`
+			MaxInput      int    `json:"max_input_tokens"`
+		} `json:"data"`
+	}
+	if json.NewDecoder(io.LimitReader(resp.Body, 256*1024)).Decode(&payload) != nil || len(payload.Data) == 0 {
+		return nil, nil
+	}
+	ctxByID := make(map[string]int, len(payload.Data))
+	var out []proto.ModelOption
+	seen := map[string]bool{}
+	for _, m := range payload.Data {
+		id := strings.TrimSpace(m.ID)
+		if id == "" || seen[strings.ToLower(id)] {
+			continue
+		}
+		seen[strings.ToLower(id)] = true
+		ctxWin := m.ContextLength
+		if ctxWin <= 0 {
+			ctxWin = m.MaxModelLen
+		}
+		if ctxWin <= 0 {
+			ctxWin = m.MaxInput
+		}
+		if ctxWin > 0 {
+			ctxByID[strings.ToLower(id)] = ctxWin
+		}
+		effCtx := ctxWin
+		if effCtx <= 0 {
+			effCtx = 128_000
+		}
+		out = append(out, proto.ModelOption{
+			Provider:            "Custom",
+			Slug:                id,
+			Name:                id,
+			Tag:                 "自定义端点",
+			ContextWindowTokens: effCtx,
+			SupportedEfforts:    make([]string, 0),
+			DefaultEffort:       "NONE",
+		})
+	}
+	if len(out) > 32 {
+		out = out[:32]
+	}
+	return out, ctxByID
 }

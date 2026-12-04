@@ -2179,11 +2179,15 @@ fn build_model_selector_popover(
                 col.set_hexpand(true);
                 let nl = Label::new(Some(&m.name));
                 nl.set_xalign(0.0);
-                let tl = Label::new(Some(&format!(
-                    "{} · {}",
-                    m.provider,
-                    localize_dynamic(&m.tag)
-                )));
+                let ctx_str = format_token_count(m.context_window_tokens);
+                let tag_loc = localize_dynamic(&m.tag);
+                let sub_txt = match (tag_loc.trim().is_empty(), ctx_str.is_empty()) {
+                    (false, false) => format!("{tag_loc} · {ctx_str}"),
+                    (false, true) => tag_loc,
+                    (true, false) => ctx_str,
+                    (true, true) => m.provider.clone(),
+                };
+                let tl = Label::new(Some(&sub_txt));
                 tl.add_css_class("milo-muted");
                 tl.set_xalign(0.0);
                 col.append(&nl);
@@ -2251,10 +2255,19 @@ fn build_model_selector_popover(
             });
             eff_row.append(&b);
         }
-        root.append(&eff_row);
+        if supported_efforts.len() > 4 {
+            let eff_scroll = ScrolledWindow::new();
+            eff_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+            eff_scroll.set_propagate_natural_height(true);
+            eff_scroll.set_child(Some(&eff_row));
+            root.append(&eff_scroll);
+        } else {
+            root.append(&eff_row);
+        }
     }
 
-    // Fast mode toggle
+    // Fast mode toggle (only when selected model supports Fast mode)
+    if selected_opt.map(|o| o.supports_fast_mode).unwrap_or(false) {
     let fast_btn = Button::with_label(if sess.fast_mode {
         t("⚡ Fast 极速通道：已开启", "⚡ Fast Lane: On")
     } else {
@@ -2274,6 +2287,7 @@ fn build_model_selector_popover(
         c_f.upsert_session(next);
     });
     root.append(&fast_btn);
+    }
 
     pop.set_child(Some(&root));
     pop

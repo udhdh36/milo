@@ -1206,6 +1206,7 @@ public struct WireModelOption: Codable, Sendable {
     public var defaultEffort: String
     public var supportsFastMode: Bool
     public var fastModeHint: String?
+    public var hasExplicitSupportedEfforts: Bool = true
 
     enum CodingKeys: String, CodingKey {
         case provider, slug, name, tag, contextWindowTokens, supportedEfforts, defaultEffort, supportsFastMode, fastModeHint
@@ -1219,7 +1220,8 @@ public struct WireModelOption: Codable, Sendable {
         tag = try c.decodeIfPresent(String.self, forKey: .tag) ?? ""
         contextWindowTokens = try c.decodeIfPresent(Int.self, forKey: .contextWindowTokens) ?? 200_000
         let decodedEfforts = try c.decodeIfPresent([String].self, forKey: .supportedEfforts)
-        supportedEfforts = decodedEfforts ?? ["LOW", "MEDIUM", "HIGH"]
+        hasExplicitSupportedEfforts = decodedEfforts != nil
+        supportedEfforts = decodedEfforts ?? []
         let fallbackDefault = (decodedEfforts?.isEmpty == true) ? "NONE" : "HIGH"
         defaultEffort = try c.decodeIfPresent(String.self, forKey: .defaultEffort) ?? fallbackDefault
         supportsFastMode = try c.decodeIfPresent(Bool.self, forKey: .supportsFastMode) ?? false
@@ -1232,7 +1234,7 @@ public struct WireModelOption: Codable, Sendable {
         }
         let resolvedEfforts: [ReasoningEffort] = supportedEfforts.isEmpty
             ? []
-            : (efforts.isEmpty ? [ReasoningEffort.LOW, .MEDIUM, .HIGH] : efforts)
+            : efforts
         let parsedDef = ReasoningEffort(rawValue: defaultEffort.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())
         let defEff: ReasoningEffort = resolvedEfforts.isEmpty
             ? (parsedDef ?? .NONE)
@@ -1247,7 +1249,7 @@ public struct WireModelOption: Codable, Sendable {
             defaultEffort: defEff,
             supportsFastMode: supportsFastMode,
             fastModeHint: fastModeHint
-        ).sanitized()
+        ).sanitized(preserveExplicitEmpty: hasExplicitSupportedEfforts)
     }
 }
 

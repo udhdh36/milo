@@ -414,28 +414,42 @@ func TestModelEffortLivePassthroughAndFallbackHealing(t *testing.T) {
 		t.Fatalf("expected Found=false for empty configOptions, got %+v", spec)
 	}
 
-	// SanitizeModelCatalog heals poisoned [] on tunable models while preserving real tiers when present
-	poisoned := []proto.ModelOption{
+	// SanitizeModelCatalog:
+	//  - heals nil (omitted/unprobed) SupportedEfforts via fallback
+	//  - heals legacy poisoned [] on Antigravity tunable models (e.g. Gemini 4 Carbon)
+	//  - preserves explicit non-nil [] from live backends on non-thinking / no-variant models (e.g. Haiku 4.5, OpenCode big-pickle, Ollama llama3, Custom)
+	//  - preserves live non-empty tiers verbatim (even on Haiku / Orchestrator if backend offers them)
+	mixed := []proto.ModelOption{
 		{Provider: "Antigravity", Slug: "gemini-4-carbon", Name: "Gemini 4 Carbon", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
-		{Provider: "Claude", Slug: "claude-opus-5-5", Name: "Claude Opus 5.5", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "Claude", Slug: "claude-opus-5-5", Name: "Claude Opus 5.5", SupportedEfforts: nil, DefaultEffort: ""},
 		{Provider: "Claude", Slug: "claude-haiku-4-5", Name: "Claude Haiku 4.5", SupportedEfforts: []string{"LOW", "HIGH"}, DefaultEffort: "HIGH"},
-		{Provider: "ChatGPT", Slug: "gpt-6.2-sol", Name: "GPT-6.2-Sol", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
-		{Provider: "OpenCode", Slug: "opencode/deepseek-v4.1-flash-free", Name: "DeepSeek V4.1 Flash", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
-		{Provider: "DeepSeek", Slug: "deepseek-reasoner", Name: "DeepSeek Reasoner", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "Claude", Slug: "claude-haiku-4-5-20251001", Name: "Claude Haiku 4.5", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "ChatGPT", Slug: "gpt-6.2-sol", Name: "GPT-6.2-Sol", SupportedEfforts: nil, DefaultEffort: ""},
+		{Provider: "OpenCode", Slug: "opencode/big-pickle", Name: "Big Pickle", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
+		{Provider: "DeepSeek", Slug: "deepseek-reasoner", Name: "DeepSeek Reasoner", SupportedEfforts: nil, DefaultEffort: ""},
 		{Provider: "Custom", Slug: "my-model", Name: "my-model", SupportedEfforts: []string{}, DefaultEffort: "NONE"},
 	}
-	healed, changed := SanitizeModelCatalogChanged(poisoned)
+	healed, changed := SanitizeModelCatalogChanged(mixed)
 	if !changed {
-		t.Fatalf("expected changed=true when healing poisoned catalog")
+		t.Fatalf("expected changed=true when healing omitted/poisoned catalog entries")
 	}
+	healedByKey := map[string]proto.ModelOption{}
 	for _, m := range healed {
-		if len(m.SupportedEfforts) == 0 || (m.DefaultEffort == "NONE" && m.Provider != "OpenCode") {
-			t.Fatalf("model %s/%s must retain or heal non-empty SupportedEfforts: %+v", m.Provider, m.Name, m)
+		healedByKey[m.Provider+"/"+m.Slug] = m
+	}
+	for _, k := range []string{"Antigravity/gemini-4-carbon", "Claude/claude-opus-5-5", "Claude/claude-haiku-4-5", "ChatGPT/gpt-6.2-sol", "DeepSeek/deepseek-reasoner"} {
+		if len(healedByKey[k].SupportedEfforts) == 0 {
+			t.Fatalf("expected %s to retain/heal non-empty SupportedEfforts, got %+v", k, healedByKey[k])
+		}
+	}
+	for _, k := range []string{"Claude/claude-haiku-4-5-20251001", "OpenCode/opencode/big-pickle", "Custom/my-model"} {
+		if len(healedByKey[k].SupportedEfforts) != 0 || healedByKey[k].DefaultEffort != "NONE" {
+			t.Fatalf("expected explicit live [] preserved on %s, got %+v", k, healedByKey[k])
 		}
 	}
 
-	// Live Codex app-server model/list parser
-	codexModels := parseCodexLiveModelList([]byte(`{
+	// Live Codex app-server model/list parser merged with models_cache.json context_window (500K / 272K)
+	codexModels := parseCodexLiveModelListWithCache([]byte(`{
 	  "data": [
 	    {
 	      "id": "gpt-6.2-sol",
@@ -452,10 +466,197 @@ func TestModelEffortLivePassthroughAndFallbackHealing(t *testing.T) {
 	        {"reasoningEffort": "max"}
 	      ],
 	      "serviceTiers": [{"id": "priority", "name": "Fast"}]
+	    },
+	    {
+	      "id": "gpt-6.2-astra",
+	      "model": "gpt-6.2-astra",
+	      "displayName": "GPT-6.2-Astra",
+	      "defaultReasoningEffort": "low",
+	      "supportedReasoningEfforts": [
+	        {"reasoningEffort": "low"},
+	        {"reasoningEffort": "medium"},
+	        {"reasoningEffort": "high"}
+	      ]
 	    }
 	  ]
-	}`))
-	if len(codexModels) != 1 || strings.Join(codexModels[0].SupportedEfforts, ",") != "LOW,MEDIUM,HIGH,XHIGH,MAX,ULTRA" || !codexModels[0].SupportsFastMode {
-		t.Fatalf("unexpected codex live model/list parse: %+v", codexModels)
+	}`), map[string]int{
+		"gpt-6.2-sol":   500_000,
+		"gpt-6.2-astra": 272_000,
+	})
+	if len(codexModels) != 2 {
+		t.Fatalf("expected 2 codex models, got %d", len(codexModels))
+	}
+	if strings.Join(codexModels[0].SupportedEfforts, ",") != "LOW,MEDIUM,HIGH,XHIGH,MAX,ULTRA" || !codexModels[0].SupportsFastMode || codexModels[0].ContextWindowTokens != 500_000 {
+		t.Fatalf("unexpected codex gpt-6.2-sol parse: %+v", codexModels[0])
+	}
+	if codexModels[1].ContextWindowTokens != 272_000 {
+		t.Fatalf("expected gpt-6.2-astra context=272000 from cache merge, got %+v", codexModels[1])
+	}
+}
+
+func TestClaudeLiveModelsMergeAndAnthropicAPI(t *testing.T) {
+	apiRaw := []byte(`{
+	  "data": [
+	    {
+	      "id": "claude-opus-5-5",
+	      "display_name": "Claude Opus 5.5",
+	      "max_input_tokens": 1000000,
+	      "max_tokens": 128000,
+	      "capabilities": {
+	        "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": true}, "high": {"supported": true}, "xhigh": {"supported": true}, "max": {"supported": true}},
+	        "thinking": {"types": {"enabled": {"supported": false}}}
+	      }
+	    },
+	    {
+	      "id": "claude-fable-5-2",
+	      "display_name": "Claude Fable 5.2",
+	      "max_input_tokens": 1000000,
+	      "max_tokens": 128000,
+	      "capabilities": {
+	        "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": true}, "high": {"supported": true}, "xhigh": {"supported": true}, "max": {"supported": true}},
+	        "thinking": {"types": {"enabled": {"supported": false}}}
+	      }
+	    },
+	    {
+	      "id": "claude-haiku-5-5",
+	      "display_name": "Claude Haiku 5.5",
+	      "max_input_tokens": 1000000,
+	      "max_tokens": 128000,
+	      "capabilities": {
+	        "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": true}, "high": {"supported": true}, "xhigh": {"supported": true}, "max": {"supported": true}},
+	        "thinking": {"types": {"enabled": {"supported": false}}}
+	      }
+	    },
+	    {
+	      "id": "claude-opus-4-6",
+	      "display_name": "Claude Opus 4.6",
+	      "max_input_tokens": 1000000,
+	      "max_tokens": 128000,
+	      "capabilities": {
+	        "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": true}, "high": {"supported": true}, "max": {"supported": true}},
+	        "thinking": {"types": {"enabled": {"supported": true}}}
+	      }
+	    },
+	    {
+	      "id": "claude-haiku-4-5-20251001",
+	      "display_name": "Claude Haiku 4.5",
+	      "max_input_tokens": 200000,
+	      "max_tokens": 64000,
+	      "capabilities": {
+	        "effort": {"supported": false},
+	        "thinking": {"types": {"enabled": {"supported": true}}}
+	      }
+	    }
+	  ]
+	}`)
+	apiModels := parseAnthropicModelsResponse(apiRaw)
+	if len(apiModels) != 5 {
+		t.Fatalf("expected 5 parsed Anthropic API models, got %d", len(apiModels))
+	}
+
+	cliModels := []claudeCLIModelEntry{
+		{Value: "default", ResolvedModel: "claude-opus-5-5", DisplayName: "Default (recommended)", SupportsEffort: true, SupportedEffortLevels: []string{"low", "medium", "high", "xhigh", "max"}, SupportsFastMode: true},
+		{Value: "opus", ResolvedModel: "claude-opus-5-5", DisplayName: "Opus 5.5", SupportsEffort: true, SupportedEffortLevels: []string{"low", "medium", "high", "xhigh", "max"}, SupportsFastMode: true},
+		{Value: "fable", ResolvedModel: "claude-fable-5-2", DisplayName: "Fable 5.2", SupportsEffort: true, SupportedEffortLevels: []string{"low", "medium", "high", "xhigh", "max"}, SupportsFastMode: true},
+		{Value: "haiku", ResolvedModel: "claude-haiku-5-5", DisplayName: "Haiku 5.5", SupportsEffort: true, SupportedEffortLevels: []string{"low", "medium", "high", "xhigh", "max"}},
+		{Value: "claude-opus-4-6", ResolvedModel: "claude-opus-4-6", DisplayName: "Opus 4.6", Overflow: true, SupportsEffort: true, SupportedEffortLevels: []string{"low", "medium", "high", "max"}},
+		{Value: "claude-haiku-4-5-20251001", ResolvedModel: "claude-haiku-4-5-20251001", DisplayName: "Haiku 4.5", Overflow: true},
+	}
+	// Simulate Pro CLI returning 200000 for claude-opus-4-6 while 5.x models are 1M from API
+	merged := mergeClaudeLiveModels(cliModels, map[string]int{"claude-opus-4-6": 200_000}, apiModels, "claude-opus-5-5", true)
+	if len(merged) != 5 {
+		t.Fatalf("expected 5 deduplicated Claude models (skipping 'default' alias), got %d", len(merged))
+	}
+	bySlug := map[string]proto.ModelOption{}
+	for _, m := range merged {
+		bySlug[m.Slug] = m
+	}
+	if bySlug["claude-opus-5-5"].ContextWindowTokens != 1_000_000 || !bySlug["claude-opus-5-5"].SupportsFastMode || bySlug["claude-opus-5-5"].Tag != "默认主力" {
+		t.Fatalf("unexpected Opus 5.5: %+v", bySlug["claude-opus-5-5"])
+	}
+	if bySlug["claude-fable-5-2"].ContextWindowTokens != 1_000_000 || bySlug["claude-fable-5-2"].Name != "Claude Fable 5.2" || !bySlug["claude-fable-5-2"].SupportsFastMode {
+		t.Fatalf("unexpected Fable 5.2: %+v", bySlug["claude-fable-5-2"])
+	}
+	if bySlug["claude-haiku-5-5"].ContextWindowTokens != 1_000_000 || strings.Join(bySlug["claude-haiku-5-5"].SupportedEfforts, ",") != "LOW,MEDIUM,HIGH,XHIGH,MAX" {
+		t.Fatalf("unexpected Haiku 5.5: %+v", bySlug["claude-haiku-5-5"])
+	}
+	if bySlug["claude-opus-4-6"].ContextWindowTokens != 200_000 || strings.Join(bySlug["claude-opus-4-6"].SupportedEfforts, ",") != "LOW,MEDIUM,HIGH,MAX" {
+		t.Fatalf("expected CLI-verified 200K for Opus 4.6 on Pro, got %+v", bySlug["claude-opus-4-6"])
+	}
+	if bySlug["claude-haiku-4-5-20251001"].ContextWindowTokens != 200_000 || len(bySlug["claude-haiku-4-5-20251001"].SupportedEfforts) != 0 {
+		t.Fatalf("expected 200K + empty efforts for Haiku 4.5, got %+v", bySlug["claude-haiku-4-5-20251001"])
+	}
+
+	// API-key-only path (no CLI installed): builds all 5 models directly from Anthropic /v1/models
+	apiOnly := mergeClaudeLiveModels(nil, nil, apiModels, "", true)
+	if len(apiOnly) != 5 {
+		t.Fatalf("expected 5 models in API-only mode, got %d", len(apiOnly))
+	}
+	if apiOnly[0].ContextWindowTokens != 1_000_000 {
+		t.Fatalf("expected 1M context in API-only mode, got %+v", apiOnly[0])
+	}
+}
+
+func TestOpenCodeVerboseAndOllamaShowParsing(t *testing.T) {
+	ocRaw := `opencode/beam-free
+{
+  "id": "beam-free",
+  "name": "Beam Free",
+  "status": "active",
+  "limit": { "context": 1048576, "output": 131072 },
+  "variants": {
+    "low": { "reasoningEffort": "low" },
+    "medium": { "reasoningEffort": "medium" },
+    "high": { "reasoningEffort": "high" },
+    "xhigh": { "reasoningEffort": "xhigh" },
+    "max": { "reasoningEffort": "max" }
+  }
+}
+opencode/big-pickle
+{
+  "id": "big-pickle",
+  "name": "Big Pickle",
+  "status": "active",
+  "limit": { "context": 200000, "output": 32000 },
+  "variants": {}
+}
+opencode/flint-40b-free
+{
+  "id": "flint-40b-free",
+  "name": "Flint 40B Free",
+  "status": "active",
+  "limit": { "context": 262144, "output": 32768 },
+  "variants": {
+    "low": { "reasoningEffort": "low" },
+    "high": { "reasoningEffort": "high" }
+  }
+}
+`
+	ocModels := parseOpenCodeVerboseModels(ocRaw)
+	if len(ocModels) != 3 {
+		t.Fatalf("expected 3 opencode models, got %d", len(ocModels))
+	}
+	bySlug := map[string]proto.ModelOption{}
+	for _, m := range ocModels {
+		bySlug[m.Slug] = m
+	}
+	if bySlug["opencode/beam-free"].ContextWindowTokens != 1_048_576 || strings.Join(bySlug["opencode/beam-free"].SupportedEfforts, ",") != "LOW,MEDIUM,HIGH,XHIGH,MAX" {
+		t.Fatalf("unexpected beam-free: %+v", bySlug["opencode/beam-free"])
+	}
+	if bySlug["opencode/big-pickle"].ContextWindowTokens != 200_000 || len(bySlug["opencode/big-pickle"].SupportedEfforts) != 0 {
+		t.Fatalf("expected big-pickle 200K + empty efforts, got %+v", bySlug["opencode/big-pickle"])
+	}
+	if bySlug["opencode/flint-40b-free"].ContextWindowTokens != 262_144 || strings.Join(bySlug["opencode/flint-40b-free"].SupportedEfforts, ",") != "LOW,HIGH" {
+		t.Fatalf("unexpected flint-40b-free: %+v", bySlug["opencode/flint-40b-free"])
+	}
+
+	// Ollama /api/show metadata extraction
+	ctxQ, effQ, defQ := parseOllamaShowMetadata([]byte(`{"capabilities":["completion","tools","thinking"],"model_info":{"qwen3.context_length":262144}}`), "qwen3:32b")
+	if ctxQ != 262144 || strings.Join(effQ, ",") != "LOW,MEDIUM,HIGH" || defQ != "MEDIUM" {
+		t.Fatalf("unexpected qwen3 ollama show parse: ctx=%d eff=%v def=%s", ctxQ, effQ, defQ)
+	}
+	ctxL, effL, defL := parseOllamaShowMetadata([]byte(`{"capabilities":["completion","tools"],"model_info":{"llama.context_length":131072}}`), "llama3.2:latest")
+	if ctxL != 131072 || len(effL) != 0 || defL != "NONE" {
+		t.Fatalf("expected llama3.2 non-thinking empty efforts + 131072 ctx, got ctx=%d eff=%v def=%s", ctxL, effL, defL)
 	}
 }

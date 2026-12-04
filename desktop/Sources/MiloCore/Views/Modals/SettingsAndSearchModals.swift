@@ -399,9 +399,10 @@ public struct SettingsModalView: View {
                     Text(L("默认模型（\(state.defaultProviderName)）", "Default Model (\(state.defaultProviderName))"))
                         .font(.system(size: MiloTypography.base))
                         .foregroundStyle(palette.textPrimary)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 6)], alignment: .leading, spacing: 6) {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 6)], alignment: .leading, spacing: 6) {
                         ForEach(models) { m in
-                            MiloPillButton(title: m.name, isActive: state.defaultModelName == m.name) {
+                            let ctxBadge = m.contextWindowTokens > 0 ? " · \(store.formatTokenCount(m.contextWindowTokens))" : ""
+                            MiloPillButton(title: "\(m.name)\(ctxBadge)", isActive: state.defaultModelName == m.name) {
                                 store.setDefaultModelSelection(providerName: state.defaultProviderName, modelName: m.name)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)

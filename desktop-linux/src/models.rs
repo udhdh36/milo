@@ -551,6 +551,13 @@ impl ModelOption {
         }
     }
 
+    pub fn is_legacy_agy_poisoned_tunable(provider: &str, slug: Option<&str>, name: &str) -> bool {
+        if !provider.trim().eq_ignore_ascii_case("Antigravity") {
+            return false;
+        }
+        !Self::has_default_no_effort_fallback(provider, slug, name)
+    }
+
     pub fn has_default_no_effort_fallback(provider: &str, slug: Option<&str>, name: &str) -> bool {
         let ls = slug.unwrap_or("").trim().to_ascii_lowercase();
         let ln = name.trim().to_ascii_lowercase();
@@ -651,7 +658,10 @@ impl ModelOption {
         let (fb_effs, fb_def) =
             Self::fallback_supported_efforts(&self.provider, self.slug.as_deref(), &self.name);
         if cleaned.is_empty() {
-            if fb_effs.is_empty() {
+            let explicit_none = self.default_effort.trim().eq_ignore_ascii_case("NONE");
+            if (explicit_none && !Self::is_legacy_agy_poisoned_tunable(&self.provider, self.slug.as_deref(), &self.name))
+                || fb_effs.is_empty()
+            {
                 self.supported_efforts.clear();
                 self.default_effort = "NONE".into();
                 return self;
@@ -700,6 +710,31 @@ impl ModelOption {
             })
             .cloned()
             .unwrap_or_else(|| self.default_effort.clone())
+    }
+}
+
+pub fn format_token_count(tokens: i64) -> String {
+    if tokens <= 0 {
+        return String::new();
+    }
+    if tokens >= 1_000_000 {
+        let tenths = (tokens / 100_000) % 10;
+        if tenths == 0 {
+            format!("{}M", tokens / 1_000_000)
+        } else {
+            format!("{}.{}M", tokens / 1_000_000, tenths)
+        }
+    } else if tokens >= 10_000 {
+        format!("{}K", tokens / 1_000)
+    } else if tokens >= 1_000 {
+        let tenths = (tokens / 100) % 10;
+        if tenths == 0 {
+            format!("{}K", tokens / 1_000)
+        } else {
+            format!("{}.{}K", tokens / 1_000, tenths)
+        }
+    } else {
+        tokens.to_string()
     }
 }
 

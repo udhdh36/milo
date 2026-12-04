@@ -821,6 +821,25 @@ class AppStoreAndPhysicsTest {
             listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH),
             decodedOrchWithLiveTiers.supportedEfforts,
         )
+        val decodedOpenCodeNoEffort = com.nexusai.app.runtime.MiloWireCodec.decodeModelOption(
+            org.json.JSONObject(
+                """{"provider":"OpenCode","slug":"opencode/big-pickle","name":"Big Pickle","tag":"OpenCode","contextWindowTokens":200000,"supportedEfforts":[],"defaultEffort":"NONE"}""",
+            ),
+        )
+        assertTrue(decodedOpenCodeNoEffort.supportedEfforts.isEmpty())
+        assertEquals(ReasoningEffort.NONE, decodedOpenCodeNoEffort.defaultEffort)
+
+        val decodedClaudeFable = com.nexusai.app.runtime.MiloWireCodec.decodeModelOption(
+            org.json.JSONObject(
+                """{"provider":"Claude","slug":"claude-fable-5-2","name":"Claude Fable 5.2","tag":"支持极速","contextWindowTokens":1000000,"supportedEfforts":["LOW","MEDIUM","HIGH","XHIGH","MAX"],"defaultEffort":"HIGH","supportsFastMode":true}""",
+            ),
+        )
+        assertEquals(1_000_000, decodedClaudeFable.contextWindowTokens)
+        assertEquals(
+            listOf(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH, ReasoningEffort.XHIGH, ReasoningEffort.MAX),
+            decodedClaudeFable.supportedEfforts,
+        )
+        assertTrue(decodedClaudeFable.supportsFastMode)
         assertEquals("提供商与用量", com.nexusai.app.model.SettingsRoute.SUBSCRIPTIONS.title)
 
         assertEquals(

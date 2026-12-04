@@ -792,25 +792,58 @@ private struct ModelOptionRow: View {
 
                 Spacer(minLength: 8)
 
-                Text(Self.localizedModelTag(option.tag))
+                Text(Self.subtitleWithContext(option))
                     .font(.system(size: MiloTypography.xs))
                     .foregroundStyle(palette.textMuted)
+                    .lineLimit(1)
             }
             .padding(.horizontal, 8)
             .frame(height: 34)
             .background(
                 isSelected ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 8, style: .circular)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .circular))
         }
         .buttonStyle(.miloRow)
         .onHover { isHovered = $0 }
     }
 
+    private static func formatContextBadge(_ tokens: Int) -> String {
+        guard tokens > 0 else { return "" }
+        if tokens >= 1_000_000 {
+            let tenths = (tokens / 100_000) % 10
+            return tenths == 0 ? "\(tokens / 1_000_000)M" : "\(tokens / 1_000_000).\(tenths)M"
+        }
+        if tokens >= 10_000 {
+            return "\(tokens / 1000)K"
+        }
+        if tokens >= 1_000 {
+            let tenths = (tokens / 100) % 10
+            return tenths == 0 ? "\(tokens / 1000)K" : "\(tokens / 1000).\(tenths)K"
+        }
+        return "\(tokens)"
+    }
+
+    private static func subtitleWithContext(_ option: ModelOption) -> String {
+        let tag = localizedModelTag(option.tag).trimmingCharacters(in: .whitespacesAndNewlines)
+        let ctx = formatContextBadge(option.contextWindowTokens)
+        if tag.isEmpty { return ctx }
+        if ctx.isEmpty { return tag }
+        return "\(tag) · \(ctx)"
+    }
+
     private static func localizedModelTag(_ raw: String) -> String {
         guard MiloL10n.isEnglish else { return raw }
         switch raw {
+        case "默认主力": return "Default"
+        case "主力推荐": return "Recommended"
+        case "支持极速": return "Fast Lane"
+        case "历史版本": return "Legacy"
+        case "免费直连": return "Free"
+        case "跨引擎路由": return "Cross-Engine"
+        case "旗舰多模态": return "Flagship"
+        case "高并发极速": return "Fast"
         case "极致轻量": return "Ultra Light"
         case "复杂推理": return "Complex Reasoning"
         case "均衡主力": return "Balanced Mainline"
