@@ -481,7 +481,7 @@ fn build_execution_settings(
         });
         model_list.append(&b);
     }
-    let model_sc = ScrolledWindow::new();
+    let model_sc = gtk4::ScrolledWindow::new();
     model_sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     model_sc.set_max_content_height(280);
     model_sc.set_propagate_natural_height(true);
