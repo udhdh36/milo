@@ -1342,6 +1342,23 @@ type claudeAuthProbe struct {
 	AuthMethod       string
 }
 
+func probeCodexCLIAuthStatus(ctx context.Context, bin string) bool {
+	if bin == "" {
+		return false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(cctx, bin, "login", "status")
+	cmd.Env = EnrichedEnv()
+	cmd.Stdin = nil
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return false
+	}
+	low := strings.ToLower(string(out))
+	return strings.Contains(low, "logged in") && !strings.Contains(low, "not logged in")
+}
+
 func probeClaudeAuthStatus(ctx context.Context, bin string) claudeAuthProbe {
 	if bin == "" {
 		return claudeAuthProbe{}
