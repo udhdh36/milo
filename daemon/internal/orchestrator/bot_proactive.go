@@ -1078,10 +1078,30 @@ func (e *Engine) tickBotProactivePulse(prevTick, now time.Time, snap proto.Works
 		if st.LastCheckAtMs > 0 && now.Sub(time.UnixMilli(st.LastCheckAtMs)) < 25*time.Minute {
 			continue
 		}
-		go func(botID string) {
-			_, _ = e.RunBotProactivePulse(context.Background(), botID, false)
-		}(bot.ID)
+		e.LaunchBotProactiveAsync(bot.ID, false)
 	}
+}
+
+// LaunchBotProactiveAsync dispatches a background proactive pulse bound to the Engine's
+// lifecycle context and WaitGroup so Engine.Stop() cancels and drains in-flight runs cleanly.
+func (e *Engine) LaunchBotProactiveAsync(botID string, force bool) bool {
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		return false
+	}
+	runCtx := e.engineCtx
+	if runCtx == nil {
+		runCtx = context.Background()
+	}
+	e.bgWG.Add(1)
+	e.mu.Unlock()
+
+	go func() {
+		defer e.bgWG.Done()
+		_, _ = e.RunBotProactivePulse(runCtx, botID, force)
+	}()
+	return true
 }
 
 // TriggerBotProactiveNow runs an explicit proactive pulse (typically triggered from Bot Profile card
@@ -1112,6 +1132,9 @@ func hasSource(sources []string, target string) bool {
 func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force bool) (ProactiveTriggerResult, error) {
 	if safeIdentifier(botID) == "" {
 		return ProactiveTriggerResult{Status: "无效的 Bot ID"}, fmt.Errorf("invalid botId")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ProactiveTriggerResult{Status: "已停止"}, ctx.Err()
 	}
 
 	e.proactiveMu.Lock()
@@ -1146,6 +1169,9 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 
 	allow, gateReason := evaluateProactiveGate(cfg, conv, hist, st, now, force)
 	recordState := func(status string, sent bool, ignored int) {
+		if ctx != nil && ctx.Err() != nil {
+			return
+		}
 		e.proactiveMu.Lock()
 		cur := e.loadProactiveStateLocked(bot.ID)
 		cur.LastCheckAtMs = now.UnixMilli()

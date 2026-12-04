@@ -71,10 +71,12 @@ func TestBotProactiveRPCAndProfileSync(t *testing.T) {
 		t.Fatalf("expected PROACTIVE.md synced from bot.upsert, got %+v", view2.Config)
 	}
 
-	// 4. bot.proactive.trigger accepts and starts async run cleanly.
-	trigRaw, _ := json.Marshal(map[string]any{"botId": "bot_chief", "force": true})
-	resTrig := srv.executeSyncRPC(proto.RpcEnvelope{ID: "pr_trig_1", Method: "bot.proactive.trigger", Params: trigRaw})
-	if resTrig.OK == nil || !*resTrig.OK {
-		t.Fatalf("bot.proactive.trigger failed: %s", resTrig.Error)
+	// 4. bot.proactive.trigger accepts and starts async run cleanly without racing TempDir teardown.
+	for i := 0; i < 4; i++ {
+		trigRaw, _ := json.Marshal(map[string]any{"botId": "bot_chief", "force": true})
+		resTrig := srv.executeSyncRPC(proto.RpcEnvelope{ID: "pr_trig_1", Method: "bot.proactive.trigger", Params: trigRaw})
+		if resTrig.OK == nil || !*resTrig.OK {
+			t.Fatalf("bot.proactive.trigger failed: %s", resTrig.Error)
+		}
 	}
 }

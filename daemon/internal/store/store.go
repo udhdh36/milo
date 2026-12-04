@@ -84,6 +84,7 @@ type Store struct {
 	emitQueue            []proto.RpcEnvelope
 	emitDrainMu          sync.Mutex
 	saveTimer            *time.Timer
+	closed               bool
 	uidCounter           atomic.Uint64
 	botOrderSeq          atomic.Int64
 	hashMu               sync.Mutex
@@ -1839,12 +1840,18 @@ func (s *Store) UpdateNoEmit(fn func(d *DiskState)) {
 }
 
 func (s *Store) scheduleSaveLocked() {
+	if s.closed {
+		return
+	}
 	if s.saveTimer != nil {
 		s.saveTimer.Stop()
 	}
 	s.saveTimer = time.AfterFunc(250*time.Millisecond, func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if s.closed {
+			return
+		}
 		s.persistNowLocked()
 	})
 }
@@ -1856,7 +1863,25 @@ func (s *Store) FlushNow() {
 		s.saveTimer.Stop()
 		s.saveTimer = nil
 	}
+	if s.closed {
+		return
+	}
 	s.persistNowLocked()
+}
+
+// Close flushes pending state once and permanently disarms background save timers
+// so late goroutines or timer callbacks never touch dataDir during shutdown or test cleanup.
+func (s *Store) Close() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.saveTimer != nil {
+		s.saveTimer.Stop()
+		s.saveTimer = nil
+	}
+	if !s.closed {
+		s.persistNowLocked()
+		s.closed = true
+	}
 }
 
 func writeFileAtomicFsync(path string, data []byte, perm os.FileMode) error {

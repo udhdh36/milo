@@ -514,4 +514,59 @@ class LiveBrowserTakeoverTest {
             LiveBrowserManager.clearSessionCache(sid)
         }
     }
+
+    @Test
+    fun metadataOnlyEnvelopeClearsOmittedFocusAndNavigationFlagsCleanly() {
+        val sid = "bot_meta_omitempty"
+        LiveBrowserManager.clearSessionCache(sid)
+        try {
+            // 1. Metadata-only frame with active email input focus, password field, and back history.
+            LiveBrowserManager.onIncomingFrameEnvelope(
+                JSONObject()
+                    .put("sessionId", sid)
+                    .put("seq", 0L)
+                    .put("data", "")
+                    .put("pageUrl", "https://accounts.example.com/signin")
+                    .put("pageTitle", "Sign In")
+                    .put("focusedInputKind", "email")
+                    .put("focusedInputLabel", "Email")
+                    .put("hasPasswordField", true)
+                    .put("canGoBack", true)
+                    .put("canGoForward", true)
+                    .put("isLoading", true),
+            )
+            val focused = LiveBrowserManager.latestFrame(sid)
+            assertNotNull(focused)
+            assertEquals("email", focused!!.focusedInputKind)
+            assertEquals("Email", focused.focusedInputLabel)
+            assertTrue(focused.hasPasswordField)
+            assertTrue(focused.canGoBack)
+            assertTrue(focused.canGoForward)
+            assertTrue(focused.isLoading)
+
+            // 2. Subsequent Go daemon metadata-only frame where input blurred and flags cleared
+            //    (proto.BrowserFrameEvent uses `omitempty`, omitting empty strings and false booleans).
+            LiveBrowserManager.onIncomingFrameEnvelope(
+                JSONObject()
+                    .put("sessionId", sid)
+                    .put("seq", 0L)
+                    .put("data", "")
+                    .put("viewportWidth", 390)
+                    .put("viewportHeight", 760)
+                    .put("viewportMode", "MOBILE"),
+            )
+            val cleared = LiveBrowserManager.latestFrame(sid)
+            assertNotNull(cleared)
+            assertEquals("https://accounts.example.com/signin", cleared!!.pageUrl)
+            assertEquals("Sign In", cleared.pageTitle)
+            assertEquals("", cleared.focusedInputKind)
+            assertEquals("", cleared.focusedInputLabel)
+            assertFalse(cleared.hasPasswordField)
+            assertFalse(cleared.canGoBack)
+            assertFalse(cleared.canGoForward)
+            assertFalse(cleared.isLoading)
+        } finally {
+            LiveBrowserManager.clearSessionCache(sid)
+        }
+    }
 }

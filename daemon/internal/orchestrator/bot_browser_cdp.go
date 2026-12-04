@@ -795,6 +795,8 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 		"--mute-audio",
 		"--hide-scrollbars",
 		"--disable-smooth-scrolling",
+		"--overscroll-history-navigation=0",
+		"--disable-pull-to-refresh-effect",
 		"--disable-ipc-flooding-protection",
 		"--password-store=basic",
 		"--use-mock-keychain",
@@ -1065,6 +1067,8 @@ func (m *browserHostManager) createTabInstance(ctx context.Context, sid, httpBas
 	_, _ = cdp.Call(initCtx, "Page.enable", nil)
 	_, _ = cdp.Call(initCtx, "Runtime.enable", nil)
 	_, _ = cdp.Call(initCtx, "Network.enable", nil)
+	_, _ = cdp.Call(initCtx, "Page.bringToFront", nil)
+	_, _ = cdp.Call(initCtx, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
 	// Strip automation indicator AND route target="_blank" / window.open links into the SAME active tab
 	// so tapping Google search results, OAuth popups, or external links behaves like a native mobile browser!
 	_, _ = cdp.Call(initCtx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
@@ -2045,6 +2049,11 @@ func (t *liveBrowserTab) attachSubscriber(ctx context.Context, clientID, mode, t
 	t.lastSentB64Len = 0
 	t.mu.Unlock()
 
+	if mode == "fullscreen" && t.cdp != nil && !t.cdp.IsClosed() {
+		_, _ = t.cdp.Call(ctx, "Page.bringToFront", nil)
+		_, _ = t.cdp.Call(ctx, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
+	}
+
 	t.syncScreencast(ctx)
 }
 
@@ -2255,15 +2264,15 @@ const deepFocusJS = `(() => {
 	return inspectDoc(document, 0);
 })()`
 
-func (t *liveBrowserTab) refreshFocusedInputFast(ctx context.Context) {
-	fctx, cancel := context.WithTimeout(ctx, 65*time.Millisecond)
+func (t *liveBrowserTab) refreshFocusedInputFast(ctx context.Context) string {
+	fctx, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
 	defer cancel()
 	raw, err := t.cdp.Call(fctx, "Runtime.evaluate", map[string]any{
 		"expression":    deepFocusJS,
 		"returnByValue": true,
 	})
 	if err != nil {
-		return
+		return ""
 	}
 	var evalResp struct {
 		Result struct {
@@ -2271,7 +2280,7 @@ func (t *liveBrowserTab) refreshFocusedInputFast(ctx context.Context) {
 		} `json:"result"`
 	}
 	if json.Unmarshal(raw, &evalResp) != nil {
-		return
+		return ""
 	}
 	fKind := evalResp.Result.Value
 	if fKind == "iframe" {
@@ -2301,6 +2310,24 @@ func (t *liveBrowserTab) refreshFocusedInputFast(ctx context.Context) {
 	t.mu.Lock()
 	t.focusedInputKind = fKind
 	t.mu.Unlock()
+	return fKind
+}
+
+func (t *liveBrowserTab) refreshFocusedInputAfterTap(ctx context.Context) {
+	// On software-rendered Linux headless Chrome (or under heavy CPU/-race load), Blink's main thread
+	// can take 15-90ms after Input.dispatchTouchEvent(touchEnd) returns to commit GestureTap focus.
+	// Return immediately on the first hit (~10ms on fast hosts) while allowing brief settle retries.
+	for _, d := range []time.Duration{10 * time.Millisecond, 22 * time.Millisecond, 35 * time.Millisecond, 50 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(d):
+		}
+		if fk := t.refreshFocusedInputFast(ctx); fk != "" {
+			t.publishMetadataOnlyIfSubscribed()
+			return
+		}
+	}
 }
 
 func (t *liveBrowserTab) refreshPageMetadata(ctx context.Context) {
@@ -2817,8 +2844,7 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 			return BrowserTakeoverState{}, err
 		}
 		if wasTap {
-			time.Sleep(8 * time.Millisecond)
-			t.refreshFocusedInputFast(ctx)
+			t.refreshFocusedInputAfterTap(ctx)
 			t.triggerAsyncMetadataRefresh(240 * time.Millisecond)
 		} else {
 			t.scheduleSettleFrame(260 * time.Millisecond)
@@ -2894,8 +2920,7 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 		if err != nil {
 			return BrowserTakeoverState{}, err
 		}
-		time.Sleep(6 * time.Millisecond)
-		t.refreshFocusedInputFast(ctx)
+		t.refreshFocusedInputAfterTap(ctx)
 		t.triggerAsyncMetadataRefresh(240 * time.Millisecond)
 		return t.snapshotState(false, nil), nil
 
@@ -2943,8 +2968,7 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 			return BrowserTakeoverState{}, err
 		}
 		if wasTap {
-			time.Sleep(8 * time.Millisecond)
-			t.refreshFocusedInputFast(ctx)
+			t.refreshFocusedInputAfterTap(ctx)
 			t.triggerAsyncMetadataRefresh(220 * time.Millisecond)
 		} else {
 			t.scheduleSettleFrame(280 * time.Millisecond)

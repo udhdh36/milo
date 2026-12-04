@@ -291,6 +291,6 @@ func run() int {
 	}
 	srv.StopRelayClient()
 	eng.Stop()
-	st.FlushNow()
+	st.Close()
 	return exitCode
 }

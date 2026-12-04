@@ -66,30 +66,35 @@ type Engine struct {
 	proactiveInFlight       map[string]bool
 	proactiveScoutFn        proactiveScoutFunc
 	proactiveWriterFn       proactiveWriterFunc
-	memoryReflectorFn  memoryReflectorFunc
-	schedulerStop      context.CancelFunc
-	engineCtx          context.Context
-	lastSchedMinute    string
-	lastSchedTick      time.Time
+	memoryReflectorFn       memoryReflectorFunc
+	schedulerStop           context.CancelFunc
+	engineCtx               context.Context
+	stopped                 bool
+	bgWG                    sync.WaitGroup
+	lastSchedMinute         string
+	lastSchedTick           time.Time
 }
 
 func New(st *store.Store) *Engine {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &Engine{
-		store:              st,
-		sessionCancels:     make(map[string]context.CancelFunc),
-		activeChatRuns:     make(map[string]string),
-		delegatedRuns:      make(map[string]*delegatedRunState),
-		wakeupBarriers:     make(map[string]*wakeupBarrier),
-		blackboards:        make(map[string]*sessionBlackboard),
-		botCancels:         make(map[string]context.CancelFunc),
-		activeBotRuns:      make(map[string]string),
-		activeBotScopes:    make(map[string]botRunScope),
-		approvalWaiters:    make(map[string]chan bool),
+		store:                   st,
+		sessionCancels:          make(map[string]context.CancelFunc),
+		activeChatRuns:          make(map[string]string),
+		delegatedRuns:           make(map[string]*delegatedRunState),
+		wakeupBarriers:          make(map[string]*wakeupBarrier),
+		blackboards:             make(map[string]*sessionBlackboard),
+		botCancels:              make(map[string]context.CancelFunc),
+		activeBotRuns:           make(map[string]string),
+		activeBotScopes:         make(map[string]botRunScope),
+		approvalWaiters:         make(map[string]chan bool),
 		scriptProcs:             make(map[string]*runningScriptProc),
 		browserSessions:         make(map[string]*botBrowserSession),
 		pendingBrowserTakeovers: make(map[string]*proto.BotTakeoverCard),
 		lastBotCheckpoints:      make(map[string]botTurnCheckpoint),
 		proactiveInFlight:       make(map[string]bool),
+		schedulerStop:           bgCancel,
+		engineCtx:               bgCtx,
 	}
 }
 
@@ -100,6 +105,10 @@ func (e *Engine) Start(ctx context.Context) {
 	e.NormalizeLegacyCronLabels()
 	sctx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
+	if e.schedulerStop != nil {
+		e.schedulerStop()
+	}
+	e.stopped = false
 	e.schedulerStop = cancel
 	e.engineCtx = sctx
 	e.mu.Unlock()
@@ -139,6 +148,7 @@ func (e *Engine) SyncRuntimeSecrets() {
 
 func (e *Engine) Stop() {
 	e.mu.Lock()
+	e.stopped = true
 	if e.schedulerStop != nil {
 		e.schedulerStop()
 	}
@@ -180,6 +190,10 @@ func (e *Engine) Stop() {
 	e.browserMu.Unlock()
 	if bm != nil {
 		bm.Stop()
+	}
+	e.bgWG.Wait()
+	if e.store != nil {
+		e.store.FlushNow()
 	}
 }
 

@@ -38,9 +38,10 @@ func setupTestServer(t *testing.T) (*Server, *httptest.Server) {
 	srv := New(st, eng, hub)
 	hs := httptest.NewServer(srv.Handler())
 	t.Cleanup(func() {
-		eng.Stop()
-		st.FlushNow()
 		hs.Close()
+		srv.StopRelayClient()
+		eng.Stop()
+		st.Close()
 	})
 	return srv, hs
 }

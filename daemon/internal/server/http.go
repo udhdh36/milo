@@ -4261,10 +4261,8 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		if p.Force != nil {
 			force = *p.Force
 		}
-		go func() {
-			_, _ = s.Engine.TriggerBotProactiveNow(context.Background(), botID, force)
-		}()
-		return reply(map[string]any{"started": true, "botId": botID}, "")
+		started := s.Engine.LaunchBotProactiveAsync(botID, force)
+		return reply(map[string]any{"started": started, "botId": botID}, "")
 
 	case "bot.delete":
 		var p struct {
