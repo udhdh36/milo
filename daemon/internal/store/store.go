@@ -1912,6 +1912,9 @@ func (s *Store) persistNowLocked() {
 		log.Printf("[store] WARNING: skipping persist to %s because primary state file was unreadable at startup", s.statePath)
 		return
 	}
+	if _, statErr := os.Stat(s.dataDir); errors.Is(statErr, os.ErrNotExist) {
+		return
+	}
 	raw, err := json.MarshalIndent(s.disk, "", "  ")
 	if err != nil {
 		return

@@ -790,7 +790,7 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 		"--disable-component-update",
 		"--disable-translate",
 		"--disable-save-password-bubble",
-		"--disable-features=OptimizationHints,MediaRouter,DialMediaRouteProvider,Translate,AutofillServerCommunication,PasswordManagerOnboarding",
+		"--disable-features=OptimizationHints,MediaRouter,DialMediaRouteProvider,Translate,AutofillServerCommunication,PasswordManagerOnboarding,OverscrollHistoryNavigation,TouchpadOverscrollHistoryNavigation",
 		"--metrics-recording-only",
 		"--mute-audio",
 		"--hide-scrollbars",
@@ -1074,6 +1074,14 @@ func (m *browserHostManager) createTabInstance(ctx context.Context, sid, httpBas
 	_, _ = cdp.Call(initCtx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
 		"source": `(() => {
 			try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch (_) {}
+			const _lockOverscroll = () => {
+				try {
+					if (document.documentElement) document.documentElement.style.overscrollBehaviorX = 'none';
+					if (document.body) document.body.style.overscrollBehaviorX = 'none';
+				} catch (_) {}
+			};
+			_lockOverscroll();
+			document.addEventListener('DOMContentLoaded', _lockOverscroll, { once: true });
 			const _origOpen = window.open;
 			window.open = function(u) {
 				if (typeof u === 'string' && /^https?:/i.test(u)) {

@@ -80,18 +80,19 @@ func TestPersistentBrowserLoginCookiesAndPortraitTakeover(t *testing.T) {
     <input id="pwd" name="password" type="password" placeholder="密码" style="display:block;width:100%;height:44px;margin-bottom:12px;" />
     <button id="submitBtn" type="submit" style="width:100%;height:48px;background:#111;color:#fff;">登录</button>
   </form>
-  <div id="sliderBox" class="captcha-slider" role="slider" style="margin-top:24px;height:44px;background:#eee;position:relative;">
+  <div id="sliderBox" class="captcha-slider" role="slider" style="margin-top:24px;height:44px;background:#eee;position:relative;touch-action:none;">
     <div id="sliderState">0</div>
   </div>
   <script>
     let moved = 0;
     const sb = document.getElementById('sliderBox');
     sb.addEventListener('touchmove', (e) => {
+      if (e.cancelable) e.preventDefault();
       if (e.touches && e.touches[0]) {
         moved = Math.round(e.touches[0].clientX);
         document.getElementById('sliderState').textContent = String(moved);
       }
-    });
+    }, { passive: false });
   </script>
 </body>
 </html>`))
@@ -494,7 +495,10 @@ func TestLiveTouchStreamingSameTabBlankLinksControlToggleAndStopTask(t *testing.
 		t.Fatalf("expected window.scrollY > 100 via native touch flick, got %s", string(winYRaw))
 	}
 
-	// 5. Scroll back to top & tap target="_blank" link -> navigates inside the SAME active tab!
+	// 5. Cancel residual fling momentum from step 4, scroll back to top, & tap target="_blank" link -> navigates inside the SAME active tab!
+	_, _ = eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{SessionID: sid, Action: "touchStart", X: 0.5, Y: 0.5})
+	_, _ = eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{SessionID: sid, Action: "touchEnd", X: 0.5, Y: 0.5})
+	time.Sleep(60 * time.Millisecond)
 	_, _ = tab.cdp.Call(ctx, "Runtime.evaluate", map[string]any{"expression": "window.scrollTo(0, 0)"})
 	time.Sleep(120 * time.Millisecond)
 	lx, ly := evalRect("blankLink")
