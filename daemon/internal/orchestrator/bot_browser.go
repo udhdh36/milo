@@ -764,6 +764,31 @@ func (e *Engine) ResizeBrowserTakeover(ctx context.Context, sessionID, viewportM
 	// Reload cleanly when flipping MOBILE <-> DESKTOP so server-side UA responsive login pages switch layout.
 	if prevMode != nextMode && curURL != "" && curURL != "about:blank" {
 		_, _ = tab.cdp.Call(cctx, "Page.reload", map[string]any{"ignoreCache": false})
+		deadline := time.Now().Add(1500 * time.Millisecond)
+		select {
+		case <-cctx.Done():
+		case <-time.After(45 * time.Millisecond):
+		}
+		for time.Now().Before(deadline) && cctx.Err() == nil {
+			rawRS, rErr := tab.cdp.Call(cctx, "Runtime.evaluate", map[string]any{
+				"expression":    `document.readyState`,
+				"returnByValue": true,
+			})
+			if rErr == nil {
+				var rs struct {
+					Result struct {
+						Value string `json:"value"`
+					} `json:"result"`
+				}
+				if json.Unmarshal(rawRS, &rs) == nil && (rs.Result.Value == "interactive" || rs.Result.Value == "complete") {
+					break
+				}
+			}
+			select {
+			case <-cctx.Done():
+			case <-time.After(45 * time.Millisecond):
+			}
+		}
 	}
 	tab.triggerAsyncMetadataRefresh(160 * time.Millisecond)
 	tab.scheduleSettleFrame(220 * time.Millisecond)

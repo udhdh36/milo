@@ -3357,10 +3357,6 @@ func (t *liveBrowserTab) fillCredentials(ctx context.Context, p BrowserFillCrede
 		return out, nil
 	}
 
-	resMap, err := evalFill(0)
-	if err != nil {
-		return nil, errors.New("凭据注入失败，请点击网页输入框手动尝试")
-	}
 	anyFilled := func(m map[string]any) bool {
 		if m == nil {
 			return false
@@ -3370,13 +3366,38 @@ func (t *liveBrowserTab) fillCredentials(ctx context.Context, p BrowserFillCrede
 		o, _ := m["filledOtp"].(bool)
 		return u || pw || o
 	}
-	if !anyFilled(resMap) {
-		for _, cid := range t.subframeContextIDs() {
-			if subMap, sErr := evalFill(cid); sErr == nil && anyFilled(subMap) {
-				resMap = subMap
+	wantAny := p.Username != "" || p.Password != "" || p.OTP != ""
+	var resMap map[string]any
+	var lastErr error
+	for attempt := 0; attempt < 10; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
 				break
+			case <-time.After(100 * time.Millisecond):
 			}
 		}
+		m, cErr := evalFill(0)
+		if cErr == nil {
+			resMap = m
+			lastErr = nil
+			if !anyFilled(resMap) {
+				for _, cid := range t.subframeContextIDs() {
+					if subMap, sErr := evalFill(cid); sErr == nil && anyFilled(subMap) {
+						resMap = subMap
+						break
+					}
+				}
+			}
+			if !wantAny || anyFilled(resMap) {
+				break
+			}
+		} else {
+			lastErr = cErr
+		}
+	}
+	if resMap == nil && lastErr != nil {
+		return nil, errors.New("凭据注入失败，请点击网页输入框手动尝试")
 	}
 	t.triggerAsyncMetadataRefresh(120 * time.Millisecond)
 	t.scheduleSettleFrame(220 * time.Millisecond)
