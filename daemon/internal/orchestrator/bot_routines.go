@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -184,9 +185,10 @@ func (e *Engine) syncBotCronLabelFromRoutines(botID string, list []BotRoutine) {
 	var primary *string
 	for _, r := range list {
 		if r.Enabled {
-			lbl := r.Schedule
+			humanSched := HumanizeCronSchedule(r.Schedule)
+			lbl := humanSched
 			if r.Title != "" && !strings.Contains(lbl, r.Title) {
-				lbl = r.Schedule + " · " + r.Title
+				lbl = humanSched + " · " + r.Title
 			}
 			primary = &lbl
 			break
@@ -202,6 +204,199 @@ func (e *Engine) syncBotCronLabelFromRoutines(botID string, list []BotRoutine) {
 		}
 		return proto.DeltaPatch{}
 	})
+}
+
+// NormalizeLegacyCronLabels upgrades any persisted BotContact.CronLabel containing raw
+// 5-field cron asterisks (e.g. "0 5 * * * · 每日总结") into clean human-readable labels.
+func (e *Engine) NormalizeLegacyCronLabels() {
+	snap := e.store.Snapshot()
+	for _, bot := range snap.Bots {
+		if bot.CronLabel == nil {
+			continue
+		}
+		raw := strings.TrimSpace(*bot.CronLabel)
+		if raw == "" || !strings.Contains(raw, "*") {
+			continue
+		}
+		human := HumanizeCronLabel(raw)
+		if human == "" || human == raw {
+			continue
+		}
+		botID := bot.ID
+		e.store.MutateAndEmit("botUpsert", func(d *store.DiskState) proto.DeltaPatch {
+			for i := range d.Bots {
+				if d.Bots[i].ID == botID && d.Bots[i].CronLabel != nil {
+					next := HumanizeCronLabel(*d.Bots[i].CronLabel)
+					d.Bots[i].CronLabel = &next
+					cp := store.CloneBotContact(d.Bots[i])
+					return proto.DeltaPatch{Bot: &cp}
+				}
+			}
+			return proto.DeltaPatch{}
+		})
+	}
+}
+
+func isCronTokenField(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	for _, r := range tok {
+		if (r >= '0' && r <= '9') || r == '*' || r == '/' || r == '-' || r == ',' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func isFiveFieldCronExpr(expr string) bool {
+	fields := strings.Fields(strings.TrimSpace(expr))
+	if len(fields) != 5 {
+		return false
+	}
+	for _, f := range fields {
+		if !isCronTokenField(f) {
+			return false
+		}
+	}
+	return true
+}
+
+func formatCronDowListZH(dow string) string {
+	clean := strings.TrimSpace(dow)
+	switch clean {
+	case "1-5":
+		return "工作日"
+	case "0,6", "6,0", "6,7", "7,6", "6-7", "0-0":
+		if clean == "0-0" {
+			return "每周日"
+		}
+		return "周末"
+	}
+	names := map[int]string{
+		0: "日", 7: "日", 1: "一", 2: "二", 3: "三", 4: "四", 5: "五", 6: "六",
+	}
+	parts := strings.Split(clean, ",")
+	labels := make([]string, 0, len(parts))
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		n, err := strconv.Atoi(p)
+		if err != nil {
+			return ""
+		}
+		lbl, ok := names[n]
+		if !ok {
+			return ""
+		}
+		labels = append(labels, lbl)
+	}
+	if len(labels) == 0 {
+		return ""
+	}
+	return "每周" + strings.Join(labels, "、")
+}
+
+// HumanizeCronSchedule turns a 5-field cron expression (such as "0 5 * * *" or "30 9 * * 1-5")
+// into a clean, asterisk-free Chinese schedule description while preserving non-cron labels as-is.
+func HumanizeCronSchedule(sched string) string {
+	s := strings.TrimSpace(sched)
+	if !isFiveFieldCronExpr(s) {
+		return s
+	}
+	fields := strings.Fields(s)
+	minF, hourF, domF, monF, dowF := fields[0], fields[1], fields[2], fields[3], fields[4]
+
+	// Every N minutes: */N * * * *
+	if strings.HasPrefix(minF, "*/") && hourF == "*" && domF == "*" && monF == "*" && dowF == "*" {
+		if n, err := strconv.Atoi(strings.TrimPrefix(minF, "*/")); err == nil && n > 0 {
+			return fmt.Sprintf("每 %d 分钟", n)
+		}
+	}
+
+	minVal, minErr := strconv.Atoi(minF)
+	// Every N hours: 0 */N * * * or M */N * * *
+	if strings.HasPrefix(hourF, "*/") && domF == "*" && monF == "*" && dowF == "*" {
+		if n, err := strconv.Atoi(strings.TrimPrefix(hourF, "*/")); err == nil && n > 0 {
+			if minErr == nil && minVal > 0 && minVal < 60 {
+				return fmt.Sprintf("每 %d 小时 (:%02d)", n, minVal)
+			}
+			return fmt.Sprintf("每 %d 小时", n)
+		}
+	}
+
+	// Hourly: 0 * * * * or M * * * *
+	if hourF == "*" && domF == "*" && monF == "*" && dowF == "*" {
+		if minErr == nil && minVal >= 0 && minVal < 60 {
+			if minVal == 0 {
+				return "每小时整点"
+			}
+			return fmt.Sprintf("每小时 :%02d", minVal)
+		}
+		return "每小时"
+	}
+
+	hourVal, hourErr := strconv.Atoi(hourF)
+	if minErr == nil && hourErr == nil && minVal >= 0 && minVal < 60 && hourVal >= 0 && hourVal < 24 {
+		hm := fmt.Sprintf("%02d:%02d", hourVal, minVal)
+		if domF == "*" && monF == "*" {
+			if dowF == "*" {
+				return "每天 " + hm
+			}
+			if dowLabel := formatCronDowListZH(dowF); dowLabel != "" {
+				return dowLabel + " " + hm
+			}
+		}
+		if domVal, err := strconv.Atoi(domF); err == nil && domVal >= 1 && domVal <= 31 && dowF == "*" {
+			if monF == "*" {
+				return fmt.Sprintf("每月 %d 日 %s", domVal, hm)
+			}
+			if monVal, mErr := strconv.Atoi(monF); mErr == nil && monVal >= 1 && monVal <= 12 {
+				return fmt.Sprintf("每年 %d 月 %d 日 %s", monVal, domVal, hm)
+			}
+		}
+		return "定时 " + hm
+	}
+	return "定时计划"
+}
+
+// HumanizeCronLabel converts either a standalone 5-field cron expression or a
+// "<5-field cron> · <title>" compound label into human-readable text without asterisks.
+func HumanizeCronLabel(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if isFiveFieldCronExpr(s) {
+		return HumanizeCronSchedule(s)
+	}
+	for _, sep := range []string{" · ", "·", " - ", " — "} {
+		if left, right, ok := strings.Cut(s, sep); ok {
+			leftTrim := strings.TrimSpace(left)
+			rightTrim := strings.TrimSpace(right)
+			if isFiveFieldCronExpr(leftTrim) {
+				human := HumanizeCronSchedule(leftTrim)
+				if rightTrim == "" {
+					return human
+				}
+				return human + " · " + rightTrim
+			}
+		}
+	}
+	// Fallback: check leading 5 space-separated tokens (e.g. "0 5 * * * 每日总结").
+	fields := strings.Fields(s)
+	if len(fields) > 5 {
+		prefix := strings.Join(fields[:5], " ")
+		if isFiveFieldCronExpr(prefix) {
+			rest := strings.TrimSpace(strings.TrimLeft(strings.Join(fields[5:], " "), "·-— "))
+			human := HumanizeCronSchedule(prefix)
+			if rest == "" {
+				return human
+			}
+			return human + " · " + rest
+		}
+	}
+	return s
 }
 
 // SyncBotCronToggle disables persisted routines when a user turns off a Bot's schedule switch in UI.
@@ -460,6 +655,7 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 					CreatedAtMs:    nowMs,
 				})
 				c.LastTime = "刚刚"
+				c.UpdatedAtMs = nowMs
 				c.OrderSeq = e.store.NextBotOrderSeq()
 				store.BumpBotConvUnread(&c, c.ActiveTopicID, c.ActiveSideChatID)
 				d.BotConversations[i] = c
@@ -472,8 +668,8 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
 			Kind:     "routine_alert",
-			Title:    bot.Name + " · " + r.Title,
-			Body:     truncateOneLine(out, 90),
+			Title:    proto.StripMarkdownForNotification(bot.Name + " · " + r.Title),
+			Body:     proto.FormatNotificationText(out, 90),
 			TargetID: conv.ID,
 		},
 		TimestampMs: nowMs,

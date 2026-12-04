@@ -50,6 +50,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.fontMedium
@@ -257,7 +258,7 @@ class QrScannerActivity : AppCompatActivity() {
             setPadding(dp(12f), dp(40f), dp(12f), dp(10f))
         }
         val closeBtn = FrameLayout(this).apply {
-            contentDescription = "关闭扫码"
+            contentDescription = L("关闭扫码", "Close scanner")
             background = roundedBg(0x55181920, dpF(22f))
             setOnClickListener {
                 HapticsEngine.selectionTick(it)
@@ -274,7 +275,7 @@ class QrScannerActivity : AppCompatActivity() {
 
         topBar.addView(
             TextView(this).apply {
-                text = "扫码连接"
+                text = L("扫码连接", "Scan to Connect")
                 textSize = 16.5f
                 typeface = fontSemibold
                 setTextColor(Color.WHITE)
@@ -288,7 +289,7 @@ class QrScannerActivity : AppCompatActivity() {
             setImageDrawable(AppIconDrawable(AppIcon.ZAP, Color.WHITE, dpF(1.9f)))
         }
         flashBtn = FrameLayout(this).apply {
-            contentDescription = "手电筒"
+            contentDescription = L("手电筒", "Flashlight")
             background = roundedBg(0x55181920, dpF(22f))
             visibility = View.INVISIBLE
             setOnClickListener {
@@ -313,14 +314,14 @@ class QrScannerActivity : AppCompatActivity() {
         }
         permissionCard.addView(
             TextView(this).apply {
-                text = "需要相机权限"
+                text = L("需要相机权限", "Camera Permission Required")
                 textSize = 16f
                 typeface = fontSemibold
                 setTextColor(Color.WHITE)
             },
         )
         val openSettingsBtn = TextView(this).apply {
-            text = "去开启权限"
+            text = L("去开启权限", "Open Settings")
             textSize = 14f
             typeface = fontSemibold
             setTextColor(0xFF0D0D0F.toInt())
@@ -356,7 +357,7 @@ class QrScannerActivity : AppCompatActivity() {
         val galleryPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            contentDescription = "从相册选择二维码"
+            contentDescription = L("从相册选择二维码", "Choose QR code from gallery")
             background = roundedBg(0x701C1C22, dpF(22f), dp(1f), 0x28FFFFFF)
             setPadding(dp(18f), dp(11f), dp(18f), dp(11f))
             setOnClickListener {
@@ -371,7 +372,7 @@ class QrScannerActivity : AppCompatActivity() {
             )
             addView(
                 TextView(context).apply {
-                    text = "相册选图"
+                    text = L("相册选图", "From Gallery")
                     textSize = 14f
                     typeface = fontMedium
                     setTextColor(Color.WHITE)
@@ -426,7 +427,7 @@ class QrScannerActivity : AppCompatActivity() {
         }
         val camId = selectBackCameraId(mgr) ?: run {
             cameraOpening.set(false)
-            runOnUiThread { MiloToast.show(this, "未检测到可用摄像头，可使用相册选图") }
+            runOnUiThread { MiloToast.show(this, L("未检测到可用摄像头，可使用相册选图", "No camera available. You can pick an image from Gallery")) }
             return
         }
         val chars = runCatching { mgr.getCameraCharacteristics(camId) }.getOrNull() ?: run {
@@ -500,7 +501,7 @@ class QrScannerActivity : AppCompatActivity() {
                         Log.w(TAG, "Camera onError=$error")
                         runCatching { camera.close() }
                         if (cameraDevice === camera) cameraDevice = null
-                        runOnUiThread { MiloToast.show(this@QrScannerActivity, "相机启动异常，可重试或使用相册选图") }
+                        runOnUiThread { MiloToast.show(this@QrScannerActivity, L("相机启动异常，可重试或使用相册选图", "Camera error. Retry or pick an image from Gallery")) }
                     }
                 },
                 handler,
@@ -509,7 +510,7 @@ class QrScannerActivity : AppCompatActivity() {
         }.getOrElse { err ->
             Log.w(TAG, "openCamera failed: ${err.message}")
             cameraOpening.set(false)
-            runOnUiThread { MiloToast.show(this, "无法打开相机，可使用相册选图") }
+            runOnUiThread { MiloToast.show(this, L("无法打开相机，可使用相册选图", "Unable to open camera. You can pick an image from Gallery")) }
             false
         }
         if (!opened) {
@@ -555,7 +556,7 @@ class QrScannerActivity : AppCompatActivity() {
 
                     override fun onConfigureFailed(session: CameraCaptureSession) {
                         Log.w(TAG, "Camera session configure failed")
-                        runOnUiThread { MiloToast.show(this@QrScannerActivity, "相机预览初始化失败，请使用相册选图") }
+                        runOnUiThread { MiloToast.show(this@QrScannerActivity, L("相机预览初始化失败，请使用相册选图", "Camera preview failed. Please pick an image from Gallery")) }
                     }
                 },
                 cameraHandler,
@@ -686,7 +687,7 @@ class QrScannerActivity : AppCompatActivity() {
             }.getOrNull()
             runOnUiThread {
                 if (decoded == null) {
-                    MiloToast.show(this, "未识别到二维码")
+                    MiloToast.show(this, L("未识别到二维码", "No QR code detected"))
                 } else {
                     handleDecodedQr(decoded)
                 }
@@ -700,7 +701,7 @@ class QrScannerActivity : AppCompatActivity() {
             val now = System.currentTimeMillis()
             if (now - lastInvalidToastMs.get() > 2200L) {
                 lastInvalidToastMs.set(now)
-                runOnUiThread { MiloToast.show(this, "请扫描电脑端 Milo 二维码") }
+                runOnUiThread { MiloToast.show(this, L("请扫描电脑端 Milo 二维码", "Please scan the Milo QR code on your computer")) }
             }
             return
         }

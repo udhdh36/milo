@@ -11,6 +11,9 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import com.nexusai.app.MainActivity
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.NotificationTextSanitizer
 
 /**
  * Foreground keep-alive service + local alert dispatcher for streaming turns & approval gates.
@@ -77,14 +80,14 @@ class MiloStreamService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val title = if (connected) {
-                if (hostLabel.isNotBlank()) "已连接 $hostLabel" else "Milo 宿主引擎已连接"
+                if (hostLabel.isNotBlank()) L("已连接 $hostLabel", "Connected to $hostLabel") else L("Milo 宿主引擎已连接", "Milo Host Engine Connected")
             } else {
-                "Milo 宿主引擎未连接"
+                L("Milo 宿主引擎未连接", "Milo Host Engine Disconnected")
             }
             val text = if (connected) {
-                "保持实时流式同步与加密信道在线"
+                L("保持实时流式同步与加密信道在线", "Keeping live streaming sync & encrypted channel active")
             } else {
-                "后台保活运行中，正在等待宿主机恢复连接"
+                L("后台保活运行中，正在等待宿主机恢复连接", "Running in background, waiting for host to reconnect")
             }
             val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(context, CHANNEL_STREAM)
@@ -116,14 +119,14 @@ class MiloStreamService : Service() {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             if (nm.getNotificationChannel(CHANNEL_STREAM) == null) {
                 nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL_STREAM, "后台流式同步", NotificationManager.IMPORTANCE_LOW).apply {
+                    NotificationChannel(CHANNEL_STREAM, L("后台流式同步", "Background Streaming Sync"), NotificationManager.IMPORTANCE_LOW).apply {
                         setShowBadge(false)
                     },
                 )
             }
             if (nm.getNotificationChannel(CHANNEL_ALERT) == null) {
                 nm.createNotificationChannel(
-                    NotificationChannel(CHANNEL_ALERT, "任务完成与审批提醒", NotificationManager.IMPORTANCE_HIGH),
+                    NotificationChannel(CHANNEL_ALERT, L("任务完成与审批提醒", "Task Completion & Approval Alerts"), NotificationManager.IMPORTANCE_HIGH),
                 )
             }
         }
@@ -148,6 +151,10 @@ class MiloStreamService : Service() {
             }
         }
 
+        internal fun formatAlertContent(title: String, body: String): Pair<String, String> =
+            MiloL10n.localize(NotificationTextSanitizer.stripMarkdownForNotification(title)) to
+                MiloL10n.localize(NotificationTextSanitizer.stripMarkdownForNotification(body))
+
         fun postAlert(context: Context, title: String, body: String) {
             val appCtx = context.applicationContext
             ensureChannels(appCtx)
@@ -160,14 +167,15 @@ class MiloStreamService : Service() {
                 },
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
+            val (cleanTitle, cleanBody) = formatAlertContent(title, body)
             val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 Notification.Builder(appCtx, CHANNEL_ALERT)
             } else {
                 @Suppress("DEPRECATION")
                 Notification.Builder(appCtx)
             }
-                .setContentTitle(title)
-                .setContentText(body)
+                .setContentTitle(cleanTitle)
+                .setContentText(cleanBody)
                 .setSmallIcon(android.R.drawable.stat_notify_chat)
                 .setAutoCancel(true)
                 .setContentIntent(openIntent)

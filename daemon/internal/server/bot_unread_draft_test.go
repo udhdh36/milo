@@ -254,3 +254,99 @@ func TestLatestBotConvBubbleIDSkipsReplyingPlaceholderAndTracksCards(t *testing.
 		t.Fatalf("expected finalized bubble ID a_streaming, got %q", got)
 	}
 }
+
+func TestBotConvTimestampBackfillOnReloadAndUpsertPreservation(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	histMs := int64(1764420000000) // valid >= 2020 epoch ms
+	topicMs := histMs + 180000
+	convID := "bconv_ts_preserve"
+	upsertBotConv(t, srv, proto.BotConversation{
+		ID:       convID,
+		BotID:    "bot_chief",
+		Title:    "幕僚长",
+		Kind:     "GROUP",
+		LastTime: "刚刚",
+		Messages: []proto.BotChatBubble{
+			{ID: "bu_1_1764420000000", IsFromUser: true, Text: "早上好", Timestamp: "刚刚", CreatedAtMs: 0},
+		},
+		Topics: []proto.BotGroupTopic{
+			{
+				ID:    "tp_1",
+				Title: "排期",
+				Messages: []proto.BotChatBubble{
+					{ID: "ba_2", IsFromUser: false, Text: "已排好", Timestamp: "刚刚", CreatedAtMs: topicMs},
+				},
+			},
+		},
+		MessageSeq: 1,
+	})
+
+	saved := botConvByID(srv, convID)
+	if saved.Messages[0].CreatedAtMs != histMs {
+		t.Fatalf("expected embedded ID epoch ms %d backfilled on upsert, got %d", histMs, saved.Messages[0].CreatedAtMs)
+	}
+	if saved.UpdatedAtMs != topicMs {
+		t.Fatalf("expected conv UpdatedAtMs=%d from latest topic bubble, got %d", topicMs, saved.UpdatedAtMs)
+	}
+
+	// Subsequent client upsert sending CreatedAtMs=0 / UpdatedAtMs=0 (e.g. toggling pin) preserves timestamps.
+	pinCopy := saved
+	pinCopy.IsPinned = true
+	pinCopy.UpdatedAtMs = 0
+	pinCopy.Topics[0].Messages[0].CreatedAtMs = 0
+	upsertBotConv(t, srv, pinCopy)
+
+	afterPin := botConvByID(srv, convID)
+	if !afterPin.IsPinned {
+		t.Fatalf("expected IsPinned=true")
+	}
+	if afterPin.Topics[0].Messages[0].CreatedAtMs != topicMs {
+		t.Fatalf("expected bubble CreatedAtMs=%d preserved across upsert, got %d", topicMs, afterPin.Topics[0].Messages[0].CreatedAtMs)
+	}
+	if afterPin.UpdatedAtMs != topicMs {
+		t.Fatalf("expected conv UpdatedAtMs=%d preserved across upsert, got %d", topicMs, afterPin.UpdatedAtMs)
+	}
+
+	// Disk reload backfills legacy Sessions and BotConversations lacking UpdatedAtMs.
+	dir := t.TempDir()
+	st1, err := store.New(dir, 0, "")
+	if err != nil {
+		t.Fatalf("store.New #1: %v", err)
+	}
+	st1.MutateAndEmit("seedLegacyTs", func(d *store.DiskState) proto.DeltaPatch {
+		d.Sessions = []proto.ChatSession{{
+			ID:        "sess_legacy",
+			Title:     "Legacy Chat",
+			UpdatedAt: "刚刚",
+			Messages: []proto.ChatMessage{
+				{ID: "msg_a_1_1764420000000", IsUser: false, Text: "done", Timestamp: "刚刚"},
+			},
+		}}
+		d.BotConversations = []proto.BotConversation{{
+			ID:       "bconv_legacy",
+			BotID:    "bot_chief",
+			LastTime: "刚刚",
+			Messages: []proto.BotChatBubble{
+				{ID: "ba_9_1764420180000", IsFromUser: false, Text: "妥妥的", Timestamp: "刚刚", CreatedAtMs: 0},
+			},
+		}}
+		return proto.DeltaPatch{}
+	})
+	st1.FlushNow()
+
+	st2, err := store.New(dir, 0, "")
+	if err != nil {
+		t.Fatalf("store.New #2: %v", err)
+	}
+	reloaded := st2.Snapshot()
+	if reloaded.Sessions[0].UpdatedAtMs != histMs {
+		t.Fatalf("expected reloaded session UpdatedAtMs=%d, got %d", histMs, reloaded.Sessions[0].UpdatedAtMs)
+	}
+	if reloaded.BotConversations[0].Messages[0].CreatedAtMs != topicMs {
+		t.Fatalf("expected reloaded bubble CreatedAtMs=%d, got %d", topicMs, reloaded.BotConversations[0].Messages[0].CreatedAtMs)
+	}
+	if reloaded.BotConversations[0].UpdatedAtMs != topicMs {
+		t.Fatalf("expected reloaded botConv UpdatedAtMs=%d, got %d", topicMs, reloaded.BotConversations[0].UpdatedAtMs)
+	}
+}

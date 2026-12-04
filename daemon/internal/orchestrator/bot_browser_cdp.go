@@ -45,6 +45,7 @@ type BrowserTakeoverAttachParams struct {
 	URL           string `json:"url,omitempty"`
 	Mode          string `json:"mode,omitempty"`          // inline | fullscreen
 	ViewportMode  string `json:"viewportMode,omitempty"`  // MOBILE | DESKTOP
+	ControlMode   string `json:"controlMode,omitempty"`   // USER | BOT
 	Width         int    `json:"width,omitempty"`
 	Height        int    `json:"height,omitempty"`
 	TransportHint string `json:"transportHint,omitempty"` // lan | fast | wan | low_bw (initial pacing hint)
@@ -414,7 +415,10 @@ func staleRecoverWindowMs(rttMs int64) int64 {
 	return w
 }
 
-var browserFrameCRC64Table = crc64.MakeTable(crc64.ECMA)
+var (
+	browserFrameCRC64Table = crc64.MakeTable(crc64.ECMA)
+	globalBrowserFrameSeq  atomic.Uint64
+)
 
 // packBinaryBrowserFrame builds a zero-double-Base64 binary payload:
 // [0xBF magic (1B)][metaLen uint32 BE (4B)][compact meta JSON][raw JPEG bytes].
@@ -452,9 +456,11 @@ type liveBrowserTab struct {
 	mu                sync.Mutex
 	opMu              sync.Mutex // serializes navigation/action steps cleanly
 	touchMu           sync.Mutex // ultra-fast lock exclusively for live touchStart/touchMove/touchEnd
+	screencastMu      sync.Mutex // serializes Page.startScreencast/stopScreencast without holding mu
 	mainFrameID       string
-	viewportMode      string // MOBILE | DESKTOP
-	controlMode       string // USER | BOT
+	frameContexts     map[int64]string // default executionContextId -> frameId for cross-origin iframes
+	viewportMode      string           // MOBILE | DESKTOP
+	controlMode       string           // USER | BOT
 	viewportW         int
 	viewportH         int
 	currentURL        string
@@ -484,6 +490,7 @@ type liveBrowserTab struct {
 	lastFramePubMs    atomic.Int64
 	metaRefreshing    atomic.Bool
 	metaRefreshQueued atomic.Bool
+	navGen            atomic.Uint64
 	settleMu          sync.Mutex
 	settleTimer       *time.Timer
 
@@ -500,27 +507,37 @@ type cdpRawEvent struct {
 	params json.RawMessage
 }
 
+type inflightTabCreate struct {
+	done chan struct{}
+	tab  *liveBrowserTab
+	err  error
+}
+
 type browserHostManager struct {
 	profileDir           string
 	allowLoopbackForTest bool
 
-	mu           sync.Mutex
-	cmd          *exec.Cmd
-	cmdCancel    context.CancelFunc
-	cmdExited    *atomic.Bool
-	httpBase     string // e.g. http://127.0.0.1:41234
-	externalMode bool
-	browserWS    string
-	tabs         map[string]*liveBrowserTab
-	stopped      bool
-	httpClient   *http.Client
+	mu             sync.Mutex
+	cmd            *exec.Cmd
+	cmdCancel      context.CancelFunc
+	cmdExited      *atomic.Bool
+	httpBase       string // e.g. http://127.0.0.1:41234
+	externalMode   bool
+	browserWS      string
+	tabs           map[string]*liveBrowserTab
+	inflightTabs   map[string]*inflightTabCreate
+	claimedTargets map[string]bool
+	stopped        bool
+	httpClient     *http.Client
 }
 
 func newBrowserHostManager(profileDir string) *browserHostManager {
 	return &browserHostManager{
-		profileDir: profileDir,
-		tabs:       make(map[string]*liveBrowserTab),
-		httpClient: &http.Client{Timeout: 4 * time.Second},
+		profileDir:     profileDir,
+		tabs:           make(map[string]*liveBrowserTab),
+		inflightTabs:   make(map[string]*inflightTabCreate),
+		claimedTargets: make(map[string]bool),
+		httpClient:     &http.Client{Timeout: 4 * time.Second},
 	}
 }
 
@@ -659,18 +676,98 @@ func (m *browserHostManager) ensureBrowserLocked(ctx context.Context) error {
 	if chromeBin == "" {
 		return errors.New("未找到本机 Chrome/Chromium 浏览器，请在宿主机安装 google-chrome 或 chromium")
 	}
-	if m.profileDir == "" {
+	effectiveProfileDir := resolveEffectiveChromeProfileDir(chromeBin, m.profileDir)
+	if effectiveProfileDir == "" {
 		return errors.New("browser profile directory is empty")
 	}
-	if err := os.MkdirAll(m.profileDir, 0o700); err != nil {
+	if err := os.MkdirAll(effectiveProfileDir, 0o700); err != nil {
 		return fmt.Errorf("create browser profile dir: %w", err)
 	}
+
+	forceNoSandbox := runtime.GOOS == "linux" && os.Geteuid() == 0
+	if err := m.launchHeadlessChromeProcessLocked(ctx, chromeBin, effectiveProfileDir, forceNoSandbox); err != nil {
+		// Ubuntu 23.10/24.04+ AppArmor unprivileged userns restriction or container environments can cause
+		// sandboxed Chromium to exit immediately; automatically retry once with --no-sandbox on Linux.
+		if runtime.GOOS == "linux" && !forceNoSandbox && ctx.Err() == nil {
+			return m.launchHeadlessChromeProcessLocked(ctx, chromeBin, effectiveProfileDir, true)
+		}
+		return err
+	}
+	return nil
+}
+
+// resolveEffectiveChromeProfileDir ensures Ubuntu Snap Chromium (/snap/bin/chromium) never fails due
+// to Snap AppArmor blocking hidden dot-directories under $HOME (such as ~/.milo/browser_profile).
+func resolveEffectiveChromeProfileDir(chromeBin, configuredDir string) string {
+	home, _ := os.UserHomeDir()
+	return resolveEffectiveChromeProfileDirForOS(runtime.GOOS, home, chromeBin, configuredDir)
+}
+
+func resolveEffectiveChromeProfileDirForOS(goos, home, chromeBin, configuredDir string) string {
+	dir := strings.TrimSpace(configuredDir)
+	if dir == "" || goos != "linux" {
+		return dir
+	}
+	lowerBin := strings.ToLower(chromeBin)
+	isSnap := strings.Contains(lowerBin, "/snap/")
+	if !isSnap {
+		if target, err := os.Readlink(chromeBin); err == nil && strings.Contains(strings.ToLower(target), "snap") {
+			isSnap = true
+		}
+	}
+	if !isSnap || home == "" {
+		return dir
+	}
+	rel, rErr := filepath.Rel(home, dir)
+	if rErr != nil || strings.HasPrefix(rel, "..") {
+		return dir
+	}
+	// Snap home plug rejects top-level hidden dot-directories in $HOME (~/.milo/...), whereas
+	// ~/snap/chromium/common/... is persistently writable inside the Snap sandbox.
+	firstSeg := strings.SplitN(filepath.ToSlash(rel), "/", 2)[0]
+	if strings.HasPrefix(firstSeg, ".") {
+		return filepath.Join(home, "snap", "chromium", "common", "milo_browser_profile")
+	}
+	return dir
+}
+
+func buildHeadlessChromeEnv() []string {
+	return buildHeadlessChromeEnvForOS(runtime.GOOS, os.Environ())
+}
+
+func buildHeadlessChromeEnvForOS(goos string, rawEnv []string) []string {
+	if goos != "linux" {
+		return rawEnv
+	}
+	// Under Ubuntu systemd --user or headless SSH, stale DISPLAY/WAYLAND_DISPLAY or desktop D-Bus
+	// activation (org.freedesktop.secrets / gnome-keyring / xdg-desktop-portal) causes 25-second UI
+	// thread freezes whenever a page contains <input type="password"> (e.g. QQ / GitHub / Google login).
+	out := make([]string, 0, len(rawEnv)+2)
+	for _, kv := range rawEnv {
+		if strings.HasPrefix(kv, "DISPLAY=") ||
+			strings.HasPrefix(kv, "WAYLAND_DISPLAY=") ||
+			strings.HasPrefix(kv, "DBUS_SESSION_BUS_ADDRESS=") ||
+			strings.HasPrefix(kv, "DBUS_SYSTEM_BUS_ADDRESS=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	out = append(out, "DBUS_SESSION_BUS_ADDRESS=/dev/null")
+	return out
+}
+
+func (m *browserHostManager) launchHeadlessChromeProcessLocked(
+	ctx context.Context,
+	chromeBin string,
+	effectiveProfileDir string,
+	noSandbox bool,
+) error {
 	// Remove stale crash locks before booting our own dedicated persistent profile.
 	for _, lockName := range []string{"SingletonLock", "SingletonCookie", "SingletonSocket", "DevToolsActivePort"} {
-		_ = os.Remove(filepath.Join(m.profileDir, lockName))
+		_ = os.Remove(filepath.Join(effectiveProfileDir, lockName))
 	}
 
-	// On Linux headless Chrome (software/SwiftShader CPU compositing without Metal GPU),
+	// On Linux headless Chrome (software CPU compositing without Metal GPU),
 	// 1x native DSF cuts per-frame software rasterization & downscaling load by 75% (4x fewer pixels)
 	// while preserving nativeDSF == inheritedDSF (deviceScaleFactor=0) across COOP navigations.
 	nativeDSFFlag := "--force-device-scale-factor=2"
@@ -681,7 +778,7 @@ func (m *browserHostManager) ensureBrowserLocked(ctx context.Context) error {
 		"--headless=new",
 		"--remote-debugging-port=0",
 		"--remote-debugging-address=127.0.0.1",
-		"--user-data-dir=" + m.profileDir,
+		"--user-data-dir=" + effectiveProfileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-background-networking",
@@ -692,6 +789,8 @@ func (m *browserHostManager) ensureBrowserLocked(ctx context.Context) error {
 		"--disable-default-apps",
 		"--disable-component-update",
 		"--disable-translate",
+		"--disable-save-password-bubble",
+		"--disable-features=OptimizationHints,MediaRouter,DialMediaRouteProvider,Translate,AutofillServerCommunication,PasswordManagerOnboarding",
 		"--metrics-recording-only",
 		"--mute-audio",
 		"--hide-scrollbars",
@@ -702,17 +801,23 @@ func (m *browserHostManager) ensureBrowserLocked(ctx context.Context) error {
 		"--disable-blink-features=AutomationControlled",
 		nativeDSFFlag,
 		fmt.Sprintf("--window-size=%d,%d", defaultMobileViewportW, defaultMobileViewportH),
-		"about:blank",
 	}
 	if runtime.GOOS == "linux" {
-		args = append(args, "--disable-dev-shm-usage")
-		if os.Geteuid() == 0 {
-			args = append(args, "--no-sandbox")
+		args = append(args,
+			"--disable-gpu",
+			"--ozone-platform=headless",
+			"--disable-dbus",
+			"--disable-dev-shm-usage",
+		)
+		if noSandbox {
+			args = append(args, "--no-sandbox", "--disable-setuid-sandbox")
 		}
 	}
+	args = append(args, "about:blank")
 
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(procCtx, chromeBin, args...)
+	cmd.Env = buildHeadlessChromeEnv()
 	configureExecProcAttr(cmd)
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
@@ -742,10 +847,12 @@ func (m *browserHostManager) ensureBrowserLocked(ctx context.Context) error {
 	}()
 	// Reap child process in background so it never zombies and mark exited atomically.
 	exited := &atomic.Bool{}
-	go func(c *exec.Cmd, flag *atomic.Bool) {
+	exitCh := make(chan struct{})
+	go func(c *exec.Cmd, flag *atomic.Bool, done chan struct{}) {
 		_ = c.Wait()
 		flag.Store(true)
-	}(cmd, exited)
+		close(done)
+	}(cmd, exited, exitCh)
 
 	bootTimeout := 12 * time.Second
 	deadline := time.NewTimer(bootTimeout)
@@ -753,12 +860,21 @@ func (m *browserHostManager) ensureBrowserLocked(ctx context.Context) error {
 	poll := time.NewTicker(25 * time.Millisecond)
 	defer poll.Stop()
 
-	activePortFile := filepath.Join(m.profileDir, "DevToolsActivePort")
+	activePortFile := filepath.Join(effectiveProfileDir, "DevToolsActivePort")
 	var detectedWS string
 	for detectedWS == "" {
 		select {
 		case wsURL := <-wsCh:
 			detectedWS = wsURL
+		case <-exitCh:
+			// Give stderr scanner a brief moment in case DevTools URL flushed right before exit, else fail fast.
+			select {
+			case wsURL := <-wsCh:
+				detectedWS = wsURL
+			default:
+				procCancel()
+				return errors.New("本地持久化 Chrome 进程提前退出")
+			}
 		case <-poll.C:
 			if raw, rErr := os.ReadFile(activePortFile); rErr == nil {
 				lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
@@ -802,21 +918,84 @@ func normalizeBrowserSessionID(sessionID string) string {
 
 func (m *browserHostManager) getOrCreateTab(ctx context.Context, sessionID string) (*liveBrowserTab, error) {
 	sid := normalizeBrowserSessionID(sessionID)
-	m.mu.Lock()
-	if existing := m.tabs[sid]; existing != nil && !existing.cdp.IsClosed() {
-		existing.mu.Lock()
-		existing.lastUsedAt = time.Now()
-		existing.mu.Unlock()
+	for attempt := 0; attempt < 2; attempt++ {
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
+			return nil, errors.New("browser manager stopped")
+		}
+		if existing := m.tabs[sid]; existing != nil && !existing.cdp.IsClosed() {
+			existing.mu.Lock()
+			existing.lastUsedAt = time.Now()
+			existing.mu.Unlock()
+			m.mu.Unlock()
+			return existing, nil
+		}
+		if inf := m.inflightTabs[sid]; inf != nil {
+			m.mu.Unlock()
+			select {
+			case <-inf.done:
+				if inf.err == nil && inf.tab != nil && !inf.tab.cdp.IsClosed() {
+					return inf.tab, nil
+				}
+				if inf.err != nil && attempt == 1 {
+					return nil, inf.err
+				}
+				continue
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		inf := &inflightTabCreate{done: make(chan struct{})}
+		m.inflightTabs[sid] = inf
+		if err := m.ensureBrowserLocked(ctx); err != nil {
+			delete(m.inflightTabs, sid)
+			inf.err = err
+			close(inf.done)
+			m.mu.Unlock()
+			return nil, err
+		}
+		httpBase := m.httpBase
 		m.mu.Unlock()
-		return existing, nil
-	}
-	if err := m.ensureBrowserLocked(ctx); err != nil {
-		m.mu.Unlock()
-		return nil, err
-	}
-	httpBase := m.httpBase
-	m.mu.Unlock()
 
+		// Use an independent bounded creation context so one caller's short timeout never aborts
+		// tab creation mid-flight for other concurrent attach/resize/input callers.
+		createCtx, createCancel := context.WithTimeout(context.Background(), 14*time.Second)
+		tab, createErr := m.createTabInstance(createCtx, sid, httpBase)
+		createCancel()
+
+		m.mu.Lock()
+		delete(m.inflightTabs, sid)
+		if createErr == nil && m.stopped {
+			m.mu.Unlock()
+			tab.close()
+			createErr = errors.New("browser manager stopped")
+			m.mu.Lock()
+		}
+		if createErr == nil && tab != nil {
+			if old := m.tabs[sid]; old != nil && old != tab {
+				go old.close()
+			}
+			m.tabs[sid] = tab
+			inf.tab = tab
+		} else {
+			inf.err = createErr
+		}
+		close(inf.done)
+		m.mu.Unlock()
+
+		if createErr != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			return nil, createErr
+		}
+		return tab, nil
+	}
+	return nil, errors.New("创建持久化浏览器标签页失败")
+}
+
+func (m *browserHostManager) createTabInstance(ctx context.Context, sid, httpBase string) (*liveBrowserTab, error) {
 	targetID, pageWS, err := m.openNewTabTarget(ctx, httpBase)
 	if err != nil {
 		// One retry after browser liveness check in case Chromium crashed right before target creation.
@@ -832,19 +1011,25 @@ func (m *browserHostManager) getOrCreateTab(ctx context.Context, sessionID strin
 			return nil, err
 		}
 	}
+	defer func() {
+		m.mu.Lock()
+		delete(m.claimedTargets, targetID)
+		m.mu.Unlock()
+	}()
 
 	tab := &liveBrowserTab{
-		sessionID:    sid,
-		targetID:     targetID,
-		mainFrameID:  targetID,
-		viewportMode: "MOBILE",
-		controlMode:  "USER",
-		viewportW:    defaultMobileViewportW,
-		viewportH:    defaultMobileViewportH,
-		lastUsedAt:   time.Now(),
-		subscribers:  make(map[string]*browserStreamSub),
-		eventCh:      make(chan cdpRawEvent, 64),
-		stopEvCh:     make(chan struct{}),
+		sessionID:     sid,
+		targetID:      targetID,
+		mainFrameID:   targetID,
+		frameContexts: make(map[int64]string),
+		viewportMode:  "MOBILE",
+		controlMode:   "USER",
+		viewportW:     defaultMobileViewportW,
+		viewportH:     defaultMobileViewportH,
+		lastUsedAt:    time.Now(),
+		subscribers:   make(map[string]*browserStreamSub),
+		eventCh:       make(chan cdpRawEvent, 128),
+		stopEvCh:      make(chan struct{}),
 	}
 	cdp, err := dialCDP(pageWS, 5*time.Second, func(method string, params json.RawMessage) {
 		select {
@@ -901,13 +1086,6 @@ func (m *browserHostManager) getOrCreateTab(ctx context.Context, sessionID strin
 		})();`,
 	})
 	_ = tab.applyViewport(initCtx, "MOBILE", defaultMobileViewportW, defaultMobileViewportH)
-
-	m.mu.Lock()
-	if old := m.tabs[sid]; old != nil && old != tab {
-		go old.close()
-	}
-	m.tabs[sid] = tab
-	m.mu.Unlock()
 	return tab, nil
 }
 
@@ -936,14 +1114,6 @@ func (m *browserHostManager) closeSessionTab(ctx context.Context, sessionID stri
 
 func (m *browserHostManager) openNewTabTarget(ctx context.Context, httpBase string) (string, string, error) {
 	// First check if Chrome already has an unused about:blank page target we can claim (prevents leaking blank tabs).
-	m.mu.Lock()
-	claimed := make(map[string]bool, len(m.tabs))
-	for _, t := range m.tabs {
-		if t != nil && t.targetID != "" {
-			claimed[t.targetID] = true
-		}
-	}
-	m.mu.Unlock()
 	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, httpBase+"/json/list", nil); err == nil {
 		if resp, err := m.httpClient.Do(req); err == nil {
 			var list []struct {
@@ -953,12 +1123,25 @@ func (m *browserHostManager) openNewTabTarget(ctx context.Context, httpBase stri
 				WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
 			}
 			if resp.StatusCode == http.StatusOK && json.NewDecoder(resp.Body).Decode(&list) == nil {
+				m.mu.Lock()
+				claimed := make(map[string]bool, len(m.tabs)+len(m.claimedTargets))
+				for _, t := range m.tabs {
+					if t != nil && t.targetID != "" {
+						claimed[t.targetID] = true
+					}
+				}
+				for id := range m.claimedTargets {
+					claimed[id] = true
+				}
 				for _, item := range list {
 					if item.Type == "page" && item.URL == "about:blank" && item.WebSocketDebuggerURL != "" && !claimed[item.ID] {
+						m.claimedTargets[item.ID] = true
+						m.mu.Unlock()
 						_ = resp.Body.Close()
 						return item.ID, item.WebSocketDebuggerURL, nil
 					}
 				}
+				m.mu.Unlock()
 			}
 			_ = resp.Body.Close()
 		}
@@ -985,6 +1168,9 @@ func (m *browserHostManager) openNewTabTarget(ctx context.Context, httpBase stri
 		decErr := json.NewDecoder(resp.Body).Decode(&out)
 		_ = resp.Body.Close()
 		if resp.StatusCode == http.StatusOK && decErr == nil && out.WebSocketDebuggerURL != "" {
+			m.mu.Lock()
+			m.claimedTargets[out.ID] = true
+			m.mu.Unlock()
 			return out.ID, out.WebSocketDebuggerURL, nil
 		}
 		lastErr = fmt.Errorf("chrome /json/new (%s) status=%d", meth, resp.StatusCode)
@@ -1118,6 +1304,37 @@ func (t *liveBrowserTab) eventLoop() {
 					t.mu.Unlock()
 					t.triggerAsyncMetadataRefresh(260 * time.Millisecond)
 				}
+			case "Runtime.executionContextCreated":
+				var ec struct {
+					Context struct {
+						ID      int64 `json:"id"`
+						AuxData struct {
+							IsDefault bool   `json:"isDefault"`
+							FrameID   string `json:"frameId"`
+						} `json:"auxData"`
+					} `json:"context"`
+				}
+				if json.Unmarshal(ev.params, &ec) == nil && ec.Context.ID > 0 && ec.Context.AuxData.IsDefault {
+					t.mu.Lock()
+					if t.frameContexts == nil {
+						t.frameContexts = make(map[int64]string)
+					}
+					t.frameContexts[ec.Context.ID] = ec.Context.AuxData.FrameID
+					t.mu.Unlock()
+				}
+			case "Runtime.executionContextDestroyed":
+				var ed struct {
+					ExecutionContextID int64 `json:"executionContextId"`
+				}
+				if json.Unmarshal(ev.params, &ed) == nil && ed.ExecutionContextID > 0 {
+					t.mu.Lock()
+					delete(t.frameContexts, ed.ExecutionContextID)
+					t.mu.Unlock()
+				}
+			case "Runtime.executionContextsCleared":
+				t.mu.Lock()
+				t.frameContexts = make(map[int64]string)
+				t.mu.Unlock()
 			}
 		}
 	}
@@ -1273,7 +1490,8 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 	t.lastSentCRC = frameCRC
 	t.lastSentMetaKey = metaKey
 	t.lastDedupPassMs = nowMs
-	seq := t.frameSeq.Add(1)
+	seq := globalBrowserFrameSeq.Add(1)
+	t.frameSeq.Store(seq)
 	ev := &proto.BrowserFrameEvent{
 		SessionID:         t.sessionID,
 		Seq:               seq,
@@ -1525,14 +1743,12 @@ func (t *liveBrowserTab) maybeAdaptQualityTier(nowMs int64) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 		defer cancel()
-		t.mu.Lock()
-		t.ensureScreencastLocked(ctx)
-		t.mu.Unlock()
+		t.syncScreencast(ctx)
 	}()
 }
 
 // scheduleSettleFrame triggers a single capture ONLY if Chrome's compositor did not already push
-// a screencast frame within delay (avoiding Page.captureScreenshot stalls during active scrolling).
+// a screencast frame within delay (avoiding Page.captureScreenshot stalls during active scrolling/typing).
 func (t *liveBrowserTab) scheduleSettleFrame(delay time.Duration) {
 	if !t.hasSubscribers() {
 		return
@@ -1540,8 +1756,16 @@ func (t *liveBrowserTab) scheduleSettleFrame(delay time.Duration) {
 	t.mu.Lock()
 	scActive := t.screencastOn
 	t.mu.Unlock()
-	if scActive && delay < 240*time.Millisecond {
-		delay = 240 * time.Millisecond
+	if scActive {
+		minDelay := 260 * time.Millisecond
+		if runtime.GOOS == "linux" {
+			// Headless Chrome on Linux uses CPU software compositing; let Page.screencastFrame deliver
+			// normal paints first instead of hammering Page.captureScreenshot after every keystroke.
+			minDelay = 420 * time.Millisecond
+		}
+		if delay < minDelay {
+			delay = minDelay
+		}
 	}
 	triggeredAt := time.Now().UnixMilli()
 	t.settleMu.Lock()
@@ -1616,17 +1840,26 @@ func (t *liveBrowserTab) applyViewport(ctx context.Context, mode string, w, h in
 
 	t.mu.Lock()
 	prevMode := t.viewportMode
+	wasScreencast := t.screencastOn
 	t.viewportMode = mode
 	t.viewportW = w
 	t.viewportH = h
-	if prevMode != mode && t.screencastOn {
-		t.ensureScreencastLocked(ctx)
-	}
 	t.mu.Unlock()
+	if prevMode != mode && wasScreencast {
+		t.syncScreencast(ctx)
+	}
 	return nil
 }
 
-func (t *liveBrowserTab) ensureScreencastLocked(ctx context.Context) {
+// syncScreencast serializes Page.stopScreencast / Page.startScreencast via screencastMu WITHOUT holding
+// t.mu across CDP round-trips, so live touch/key/mouse inputs and frame metadata never stall on tier switches.
+func (t *liveBrowserTab) syncScreencast(ctx context.Context) {
+	if t.cdp == nil || t.cdp.IsClosed() {
+		return
+	}
+	t.screencastMu.Lock()
+	defer t.screencastMu.Unlock()
+
 	desired := ""
 	t.subMu.RLock()
 	for _, s := range t.subscribers {
@@ -1638,40 +1871,49 @@ func (t *liveBrowserTab) ensureScreencastLocked(ctx context.Context) {
 	}
 	t.subMu.RUnlock()
 
+	t.mu.Lock()
+	vpMode := t.viewportMode
+	tier := t.qualityTier
+	wasOn := t.screencastOn
+	curModeKey := t.screencastMode
+	t.mu.Unlock()
+
 	if desired == "" {
-		if t.screencastOn {
+		if wasOn {
 			_, _ = t.cdp.Call(ctx, "Page.stopScreencast", nil)
+			t.mu.Lock()
 			t.screencastOn = false
 			t.screencastMode = ""
+			t.mu.Unlock()
 		}
 		return
 	}
-	vpMode := t.viewportMode
 	if vpMode != "DESKTOP" {
 		vpMode = "MOBILE"
 	}
-	tier := t.qualityTier
 	switch tier {
 	case "lan", "fast", "wan", "low_bw":
 	default:
 		tier = "fast"
 	}
 	desiredKey := desired + ":" + vpMode + ":" + tier
-	if t.screencastOn && t.screencastMode == desiredKey {
+	if wasOn && curModeKey == desiredKey {
 		return
 	}
-	if t.screencastOn {
+	if wasOn {
 		_, _ = t.cdp.Call(ctx, "Page.stopScreencast", nil)
 	}
 
 	// 4-tier stability-first screencast ladder: trades slight JPEG sharpness on high-RTT/WAN links
 	// so every frame fits comfortably inside TCP cwnd (4-14KB) with zero head-of-line stalls.
+	// Fullscreen ALWAYS uses everyNthFrame=1 so single-frame dirty paints (typing 1 character, caret focus,
+	// button press) are never dropped by Chrome's compositor; ACK flow control paces multi-frame bursts.
 	params := map[string]any{
 		"format":        "jpeg",
 		"quality":       38,
 		"maxWidth":      340,
 		"maxHeight":     700,
-		"everyNthFrame": 2,
+		"everyNthFrame": 1,
 	}
 	if desired == "inline" {
 		switch tier {
@@ -1679,22 +1921,22 @@ func (t *liveBrowserTab) ensureScreencastLocked(ctx context.Context) {
 			params["quality"] = 42
 			params["maxWidth"] = 360
 			params["maxHeight"] = 740
-			params["everyNthFrame"] = 2
+			params["everyNthFrame"] = 1
 		case "fast":
 			params["quality"] = 36
 			params["maxWidth"] = 330
 			params["maxHeight"] = 680
-			params["everyNthFrame"] = 2
+			params["everyNthFrame"] = 1
 		case "wan":
 			params["quality"] = 30
 			params["maxWidth"] = 300
 			params["maxHeight"] = 620
-			params["everyNthFrame"] = 3
+			params["everyNthFrame"] = 2
 		case "low_bw":
 			params["quality"] = 26
 			params["maxWidth"] = 270
 			params["maxHeight"] = 560
-			params["everyNthFrame"] = 3
+			params["everyNthFrame"] = 2
 		}
 	} else if vpMode == "DESKTOP" {
 		switch tier {
@@ -1712,12 +1954,12 @@ func (t *liveBrowserTab) ensureScreencastLocked(ctx context.Context) {
 			params["quality"] = 34
 			params["maxWidth"] = 700
 			params["maxHeight"] = 520
-			params["everyNthFrame"] = 2
+			params["everyNthFrame"] = 1
 		case "low_bw":
 			params["quality"] = 28
 			params["maxWidth"] = 620
 			params["maxHeight"] = 460
-			params["everyNthFrame"] = 2
+			params["everyNthFrame"] = 1
 		}
 	} else {
 		switch tier {
@@ -1740,12 +1982,14 @@ func (t *liveBrowserTab) ensureScreencastLocked(ctx context.Context) {
 			params["quality"] = 28
 			params["maxWidth"] = 320
 			params["maxHeight"] = 680
-			params["everyNthFrame"] = 2
+			params["everyNthFrame"] = 1
 		}
 	}
 	if _, err := t.cdp.Call(ctx, "Page.startScreencast", params); err == nil {
+		t.mu.Lock()
 		t.screencastOn = true
 		t.screencastMode = desiredKey
+		t.mu.Unlock()
 	}
 }
 
@@ -1799,8 +2043,9 @@ func (t *liveBrowserTab) attachSubscriber(ctx context.Context, clientID, mode, t
 	}
 	// Reset dedup cache when a subscriber attaches so its first live compositor frame is never skipped.
 	t.lastSentB64Len = 0
-	t.ensureScreencastLocked(ctx)
 	t.mu.Unlock()
+
+	t.syncScreencast(ctx)
 }
 
 func (t *liveBrowserTab) detachSubscriber(clientID string) {
@@ -1813,9 +2058,7 @@ func (t *liveBrowserTab) detachSubscriber(clientID string) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
-	t.mu.Lock()
-	t.ensureScreencastLocked(ctx)
-	t.mu.Unlock()
+	t.syncScreencast(ctx)
 }
 
 func (t *liveBrowserTab) captureCompactPoster(ctx context.Context) string {
@@ -1961,27 +2204,62 @@ func (t *liveBrowserTab) publishMetadataOnlyIfSubscribed() {
 	}
 }
 
-func (t *liveBrowserTab) refreshFocusedInputFast(ctx context.Context) {
-	fctx, cancel := context.WithTimeout(ctx, 110*time.Millisecond)
-	defer cancel()
-	const focusJS = `(() => {
-		const ae = document.activeElement;
-		let fKind = "";
-		if (ae) {
-			const tag = (ae.tagName || "").toUpperCase();
-			if (tag === "INPUT") {
-				const tp = (ae.type || "text").toLowerCase();
-				if (!["hidden","checkbox","radio","submit","button","reset","file","image","range"].includes(tp)) {
-					fKind = tp;
-				}
-			} else if (tag === "TEXTAREA" || ae.isContentEditable) {
-				fKind = "text";
+func (t *liveBrowserTab) subframeContextIDs() []int64 {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.frameContexts) == 0 {
+		return nil
+	}
+	mf := t.mainFrameID
+	out := make([]int64, 0, len(t.frameContexts))
+	for cid, fid := range t.frameContexts {
+		if cid > 0 && fid != "" && fid != mf {
+			out = append(out, cid)
+			if len(out) >= 4 {
+				break
 			}
 		}
-		return fKind;
-	})()`
+	}
+	return out
+}
+
+const deepFocusJS = `(() => {
+	const inspectDoc = (doc, depth) => {
+		if (!doc || depth > 5) return "";
+		let ae = doc.activeElement;
+		while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) {
+			ae = ae.shadowRoot.activeElement;
+		}
+		if (!ae) return "";
+		const tag = (ae.tagName || "").toUpperCase();
+		if (tag === "IFRAME" || tag === "FRAME") {
+			try {
+				if (ae.contentDocument) {
+					const inner = inspectDoc(ae.contentDocument, depth + 1);
+					if (inner) return inner;
+					return "";
+				}
+			} catch (_) {}
+			return "iframe";
+		}
+		if (tag === "INPUT") {
+			const tp = (ae.type || "text").toLowerCase();
+			if (!["hidden","checkbox","radio","submit","button","reset","file","image","range"].includes(tp)) {
+				return tp;
+			}
+		} else if (tag === "TEXTAREA" || ae.isContentEditable) {
+			return "text";
+		}
+		return "";
+	};
+	return inspectDoc(document, 0);
+})()`
+
+func (t *liveBrowserTab) refreshFocusedInputFast(ctx context.Context) {
+	fctx, cancel := context.WithTimeout(ctx, 65*time.Millisecond)
+	defer cancel()
 	raw, err := t.cdp.Call(fctx, "Runtime.evaluate", map[string]any{
-		"expression":    focusJS,
+		"expression":    deepFocusJS,
 		"returnByValue": true,
 	})
 	if err != nil {
@@ -1992,42 +2270,94 @@ func (t *liveBrowserTab) refreshFocusedInputFast(ctx context.Context) {
 			Value string `json:"value"`
 		} `json:"result"`
 	}
-	if json.Unmarshal(raw, &evalResp) == nil {
-		t.mu.Lock()
-		t.focusedInputKind = evalResp.Result.Value
-		t.mu.Unlock()
+	if json.Unmarshal(raw, &evalResp) != nil {
+		return
 	}
+	fKind := evalResp.Result.Value
+	if fKind == "iframe" {
+		for _, cid := range t.subframeContextIDs() {
+			if fctx.Err() != nil {
+				break
+			}
+			sRaw, sErr := t.cdp.Call(fctx, "Runtime.evaluate", map[string]any{
+				"expression":    deepFocusJS,
+				"contextId":     cid,
+				"returnByValue": true,
+			})
+			if sErr != nil {
+				continue
+			}
+			var subResp struct {
+				Result struct {
+					Value string `json:"value"`
+				} `json:"result"`
+			}
+			if json.Unmarshal(sRaw, &subResp) == nil && subResp.Result.Value != "" && subResp.Result.Value != "iframe" {
+				fKind = subResp.Result.Value
+				break
+			}
+		}
+	}
+	t.mu.Lock()
+	t.focusedInputKind = fKind
+	t.mu.Unlock()
 }
 
 func (t *liveBrowserTab) refreshPageMetadata(ctx context.Context) {
 	const metaJS = `(() => {
-		const ae = document.activeElement;
-		let fKind = "";
-		let fLabel = "";
-		if (ae) {
+		const inspectFocus = (doc, depth) => {
+			if (!doc || depth > 5) return { kind: "", label: "" };
+			let ae = doc.activeElement;
+			while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) {
+				ae = ae.shadowRoot.activeElement;
+			}
+			if (!ae) return { kind: "", label: "" };
 			const tag = (ae.tagName || "").toUpperCase();
+			if (tag === "IFRAME" || tag === "FRAME") {
+				try {
+					if (ae.contentDocument) {
+						return inspectFocus(ae.contentDocument, depth + 1);
+					}
+				} catch (_) {}
+				return { kind: "iframe", label: "" };
+			}
 			if (tag === "INPUT") {
 				const tp = (ae.type || "text").toLowerCase();
 				if (!["hidden","checkbox","radio","submit","button","reset","file","image","range"].includes(tp)) {
-					fKind = tp;
-					fLabel = ae.placeholder || ae.getAttribute("aria-label") || ae.name || "";
+					return { kind: tp, label: ae.placeholder || ae.getAttribute("aria-label") || ae.name || "" };
 				}
 			} else if (tag === "TEXTAREA" || ae.isContentEditable) {
-				fKind = "text";
-				fLabel = ae.placeholder || ae.getAttribute("aria-label") || "";
+				return { kind: "text", label: ae.placeholder || ae.getAttribute("aria-label") || "" };
 			}
-		}
-		let hasPwd = false;
-		const pwds = document.querySelectorAll('input[type="password"]');
-		for (const el of pwds) {
-			const r = el.getBoundingClientRect();
-			if (r.width > 0 && r.height > 0) { hasPwd = true; break; }
-		}
+			return { kind: "", label: "" };
+		};
+		const scanHasPwd = (root, depth) => {
+			if (!root || depth > 4) return false;
+			try {
+				for (const el of root.querySelectorAll('input[type="password"]')) {
+					const r = el.getBoundingClientRect();
+					if (r.width > 0 && r.height > 0) return true;
+				}
+				for (const host of root.querySelectorAll('*')) {
+					if (host.shadowRoot && scanHasPwd(host.shadowRoot, depth + 1)) return true;
+				}
+				if (root.querySelectorAll) {
+					for (const ifr of root.querySelectorAll('iframe, frame')) {
+						try {
+							if (ifr.contentDocument && scanHasPwd(ifr.contentDocument, depth + 1)) return true;
+						} catch (_) {}
+					}
+				}
+			} catch (_) {}
+			return false;
+		};
+		const f = inspectFocus(document, 0);
+		const hasPwd = scanHasPwd(document, 0);
 		return JSON.stringify({
 			url: location.href || "",
 			title: document.title || "",
-			focusedInputKind: fKind,
-			focusedInputLabel: (fLabel || "").slice(0, 60),
+			focusedInputKind: f.kind,
+			focusedInputLabel: (f.label || "").slice(0, 60),
 			hasPasswordField: hasPwd
 		});
 	})()`
@@ -2051,6 +2381,43 @@ func (t *liveBrowserTab) refreshPageMetadata(ctx context.Context) {
 				HasPasswordField  bool   `json:"hasPasswordField"`
 			}
 			if json.Unmarshal([]byte(evalResp.Result.Value), &meta) == nil {
+				if !meta.HasPasswordField || meta.FocusedInputKind == "iframe" {
+					for _, cid := range t.subframeContextIDs() {
+						if ctx.Err() != nil {
+							break
+						}
+						sRaw, sErr := t.cdp.Call(ctx, "Runtime.evaluate", map[string]any{
+							"expression":    metaJS,
+							"contextId":     cid,
+							"returnByValue": true,
+						})
+						if sErr != nil {
+							continue
+						}
+						var subEval struct {
+							Result struct {
+								Value string `json:"value"`
+							} `json:"result"`
+						}
+						if json.Unmarshal(sRaw, &subEval) != nil || subEval.Result.Value == "" {
+							continue
+						}
+						var subMeta struct {
+							FocusedInputKind  string `json:"focusedInputKind"`
+							FocusedInputLabel string `json:"focusedInputLabel"`
+							HasPasswordField  bool   `json:"hasPasswordField"`
+						}
+						if json.Unmarshal([]byte(subEval.Result.Value), &subMeta) == nil {
+							if subMeta.HasPasswordField {
+								meta.HasPasswordField = true
+							}
+							if meta.FocusedInputKind == "iframe" && subMeta.FocusedInputKind != "" && subMeta.FocusedInputKind != "iframe" {
+								meta.FocusedInputKind = subMeta.FocusedInputKind
+								meta.FocusedInputLabel = subMeta.FocusedInputLabel
+							}
+						}
+					}
+				}
 				t.mu.Lock()
 				if meta.URL != "" && meta.URL != "about:blank" {
 					t.currentURL = meta.URL
@@ -2115,7 +2482,8 @@ func (t *liveBrowserTab) snapshotState(includeFrame bool, ctx context.Context) B
 				st.FrameBase64 = b64
 				st.FrameWidth = st.ViewportWidth
 				st.FrameHeight = st.ViewportHeight
-				st.Seq = t.frameSeq.Add(1)
+				st.Seq = globalBrowserFrameSeq.Add(1)
+				t.frameSeq.Store(st.Seq)
 				t.mu.Lock()
 				t.latestFrame = &proto.BrowserFrameEvent{
 					SessionID:         t.sessionID,
@@ -2144,8 +2512,39 @@ func (t *liveBrowserTab) snapshotState(includeFrame bool, ctx context.Context) B
 	return st
 }
 
+// startAsyncNavigate dispatches Page.navigate in the background guarded by navGen so interactive
+// RPCs (attach / navigate / goto) return in <5ms instead of blocking on slow remote HTTP TTFB.
+func (t *liveBrowserTab) startAsyncNavigate(normURL string) {
+	gen := t.navGen.Add(1)
+	t.mu.Lock()
+	t.isLoading = true
+	t.currentURL = normURL
+	t.mu.Unlock()
+	t.publishMetadataOnlyIfSubscribed()
+
+	go func() {
+		t.opMu.Lock()
+		defer t.opMu.Unlock()
+		if t.navGen.Load() != gen || t.cdp == nil || t.cdp.IsClosed() {
+			return
+		}
+		nctx, cancel := context.WithTimeout(context.Background(), 16*time.Second)
+		_, err := t.cdp.Call(nctx, "Page.navigate", map[string]any{"url": normURL})
+		cancel()
+		if err != nil && t.navGen.Load() == gen {
+			t.mu.Lock()
+			t.isLoading = false
+			t.mu.Unlock()
+			t.publishMetadataOnlyIfSubscribed()
+			return
+		}
+		t.triggerAsyncMetadataRefresh(260 * time.Millisecond)
+	}()
+}
+
 // navigateAndSettle navigates the persistent tab and waits briefly for initial render.
 func (t *liveBrowserTab) navigateAndSettle(ctx context.Context, rawURL string, waitLoad bool) error {
+	t.navGen.Add(1)
 	t.opMu.Lock()
 	defer t.opMu.Unlock()
 
@@ -2254,7 +2653,22 @@ func (t *liveBrowserTab) extractDOMSnapshot(ctx context.Context) (pageDOMSnapsho
 			const r = p.getBoundingClientRect();
 			if (r.width > 0 && r.height > 0) { reasons.push("检测到密码输入框"); break; }
 		}
-		if (/\/(login|signin|sign-in|auth|oauth|passport|sso|verify)/i.test(url)) {
+		for (const ifr of document.querySelectorAll('iframe, frame')) {
+			const r = ifr.getBoundingClientRect();
+			if (r.width < 40 || r.height < 40) continue;
+			const src = (ifr.getAttribute('src') || ifr.src || '') + ' ' + (ifr.id || '') + ' ' + (ifr.name || '');
+			if (/(ptlogin|login|signin|oauth|passport|sso|captcha|tcaptcha|geetest|recaptcha|hcaptcha|turnstile|verify)/i.test(src)) {
+				reasons.push("检测到内嵌登录/安全验证框");
+				break;
+			}
+			try {
+				if (ifr.contentDocument && ifr.contentDocument.querySelector('input[type="password"]')) {
+					reasons.push("检测到内嵌密码输入框");
+					break;
+				}
+			} catch (_) {}
+		}
+		if (/\/(login|signin|sign-in|auth|oauth|passport|sso|verify|ptlogin)/i.test(url)) {
 			reasons.push("当前处于登录/认证路径");
 		}
 		if (/(扫码登录|微信登录|短信验证码|验证码|请登录|Sign in|Log in|Two-Factor|2FA|CAPTCHA|Verify you are human)/i.test(text.slice(0, 2000))) {
@@ -2445,6 +2859,7 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 		if err != nil {
 			return BrowserTakeoverState{}, err
 		}
+		t.scheduleSettleFrame(280 * time.Millisecond)
 		return t.snapshotState(false, nil), nil
 
 	case "tap", "click":
@@ -2530,10 +2945,94 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 		if wasTap {
 			time.Sleep(8 * time.Millisecond)
 			t.refreshFocusedInputFast(ctx)
-			t.triggerAsyncMetadataRefresh(240 * time.Millisecond)
+			t.triggerAsyncMetadataRefresh(220 * time.Millisecond)
 		} else {
-			t.scheduleSettleFrame(240 * time.Millisecond)
+			t.scheduleSettleFrame(280 * time.Millisecond)
 		}
+		return t.snapshotState(false, nil), nil
+
+	case "text", "type", "paste":
+		if p.Text != "" {
+			t.touchMu.Lock()
+			_, err := t.cdp.Call(ctx, "Input.insertText", map[string]any{"text": p.Text})
+			t.touchMu.Unlock()
+			if err != nil {
+				return BrowserTakeoverState{}, err
+			}
+			if act == "paste" {
+				t.triggerAsyncMetadataRefresh(120 * time.Millisecond)
+			}
+			t.scheduleSettleFrame(260 * time.Millisecond)
+		}
+		return t.snapshotState(false, nil), nil
+
+	case "key":
+		count := p.Repeat
+		if count <= 0 {
+			count = 1
+		}
+		if count > 64 {
+			count = 64
+		}
+		t.touchMu.Lock()
+		var keyErr error
+		for i := 0; i < count; i++ {
+			if err := t.dispatchNamedKey(ctx, p.Key); err != nil {
+				keyErr = err
+				break
+			}
+		}
+		t.touchMu.Unlock()
+		if keyErr != nil {
+			return BrowserTakeoverState{}, keyErr
+		}
+		if strings.EqualFold(strings.TrimSpace(p.Key), "enter") || strings.EqualFold(strings.TrimSpace(p.Key), "tab") {
+			t.triggerAsyncMetadataRefresh(120 * time.Millisecond)
+		}
+		t.scheduleSettleFrame(260 * time.Millisecond)
+		return t.snapshotState(false, nil), nil
+
+	case "copyselection", "copy":
+		const copyJS = `(() => {
+			try {
+				let txt = "";
+				const sel = window.getSelection ? window.getSelection() : null;
+				if (sel && sel.toString) txt = sel.toString();
+				if (!txt) {
+					let ae = document.activeElement;
+					while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) {
+						ae = ae.shadowRoot.activeElement;
+					}
+					if (ae && typeof ae.value === "string" && typeof ae.selectionStart === "number" && typeof ae.selectionEnd === "number" && ae.selectionEnd > ae.selectionStart) {
+						txt = ae.value.slice(ae.selectionStart, ae.selectionEnd);
+					}
+				}
+				return txt || "";
+			} catch (_) { return ""; }
+		})()`
+		rawSel, err := t.cdp.Call(ctx, "Runtime.evaluate", map[string]any{
+			"expression":    copyJS,
+			"returnByValue": true,
+		})
+		if err != nil {
+			return BrowserTakeoverState{}, err
+		}
+		var evalResp struct {
+			Result struct {
+				Value string `json:"value"`
+			} `json:"result"`
+		}
+		_ = json.Unmarshal(rawSel, &evalResp)
+		st := t.snapshotState(false, nil)
+		st.SelectedText = evalResp.Result.Value
+		return st, nil
+
+	case "navigate", "goto":
+		normURL, err := validateNavURL(p.URL)
+		if err != nil {
+			return BrowserTakeoverState{}, err
+		}
+		t.startAsyncNavigate(normURL)
 		return t.snapshotState(false, nil), nil
 	}
 
@@ -2591,88 +3090,7 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 			}
 			_, _ = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": x2, "y": y2, "button": "left", "clickCount": 1})
 		}
-		t.scheduleSettleFrame(180 * time.Millisecond)
-
-	case "text", "type", "paste":
-		if p.Text != "" {
-			_, err := t.cdp.Call(ctx, "Input.insertText", map[string]any{"text": p.Text})
-			if err != nil {
-				return BrowserTakeoverState{}, err
-			}
-			if act == "paste" {
-				time.Sleep(25 * time.Millisecond)
-				t.refreshPageMetadata(ctx)
-			}
-			t.scheduleSettleFrame(90 * time.Millisecond)
-		}
-
-	case "copyselection", "copy":
-		const copyJS = `(() => {
-			try {
-				let txt = "";
-				const sel = window.getSelection ? window.getSelection() : null;
-				if (sel && sel.toString) txt = sel.toString();
-				if (!txt) {
-					let ae = document.activeElement;
-					while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) {
-						ae = ae.shadowRoot.activeElement;
-					}
-					if (ae && typeof ae.value === "string" && typeof ae.selectionStart === "number" && typeof ae.selectionEnd === "number" && ae.selectionEnd > ae.selectionStart) {
-						txt = ae.value.slice(ae.selectionStart, ae.selectionEnd);
-					}
-				}
-				return txt || "";
-			} catch (_) { return ""; }
-		})()`
-		rawSel, err := t.cdp.Call(ctx, "Runtime.evaluate", map[string]any{
-			"expression":    copyJS,
-			"returnByValue": true,
-		})
-		if err != nil {
-			return BrowserTakeoverState{}, err
-		}
-		var evalResp struct {
-			Result struct {
-				Value string `json:"value"`
-			} `json:"result"`
-		}
-		_ = json.Unmarshal(rawSel, &evalResp)
-		st := t.snapshotState(false, nil)
-		st.SelectedText = evalResp.Result.Value
-		return st, nil
-
-	case "key":
-		count := p.Repeat
-		if count <= 0 {
-			count = 1
-		}
-		if count > 64 {
-			count = 64
-		}
-		for i := 0; i < count; i++ {
-			if err := t.dispatchNamedKey(ctx, p.Key); err != nil {
-				return BrowserTakeoverState{}, err
-			}
-		}
-		if strings.EqualFold(strings.TrimSpace(p.Key), "enter") || strings.EqualFold(strings.TrimSpace(p.Key), "tab") {
-			time.Sleep(35 * time.Millisecond)
-			t.refreshPageMetadata(ctx)
-		}
-		t.scheduleSettleFrame(90 * time.Millisecond)
-
-	case "navigate", "goto":
-		normURL, err := validateNavURL(p.URL)
-		if err != nil {
-			return BrowserTakeoverState{}, err
-		}
-		t.mu.Lock()
-		t.isLoading = true
-		t.currentURL = normURL
-		t.mu.Unlock()
-		if _, err := t.cdp.Call(ctx, "Page.navigate", map[string]any{"url": normURL}); err != nil {
-			return BrowserTakeoverState{}, err
-		}
-		t.scheduleSettleFrame(220 * time.Millisecond)
+		t.scheduleSettleFrame(260 * time.Millisecond)
 
 	case "back":
 		if hRaw, err := t.cdp.Call(ctx, "Page.getNavigationHistory", nil); err == nil {
@@ -2789,22 +3207,41 @@ func (t *liveBrowserTab) fillCredentials(ctx context.Context, p BrowserFillCrede
 	}
 
 	expr := fmt.Sprintf(`((cfg) => {
-		const nativeSet = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
 		const setVal = (el, val) => {
 			if (!el) return false;
+			const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+			const desc = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value');
 			el.focus();
-			nativeSet.call(el, val);
-			el.dispatchEvent(new Event('input', { bubbles: true }));
-			el.dispatchEvent(new Event('change', { bubbles: true }));
+			if (desc && desc.set) desc.set.call(el, val); else el.value = val;
+			el.dispatchEvent(new win.Event('input', { bubbles: true }));
+			el.dispatchEvent(new win.Event('change', { bubbles: true }));
 			return true;
 		};
 		const isVisible = (el) => {
 			if (!el || el.disabled || el.readOnly) return false;
+			const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
 			const r = el.getBoundingClientRect();
-			const st = window.getComputedStyle(el);
+			const st = win.getComputedStyle(el);
 			return r.width > 4 && r.height > 4 && st.visibility !== 'hidden' && st.display !== 'none';
 		};
-		const inputs = Array.from(document.querySelectorAll('input')).filter(isVisible);
+		const collectInputs = (root, out, depth) => {
+			if (!root || depth > 4) return;
+			try {
+				for (const el of root.querySelectorAll('input')) {
+					if (isVisible(el)) out.push(el);
+				}
+				for (const host of root.querySelectorAll('*')) {
+					if (host.shadowRoot) collectInputs(host.shadowRoot, out, depth + 1);
+				}
+				for (const ifr of root.querySelectorAll('iframe, frame')) {
+					try {
+						if (ifr.contentDocument) collectInputs(ifr.contentDocument, out, depth + 1);
+					} catch (_) {}
+				}
+			} catch (_) {}
+		};
+		const inputs = [];
+		collectInputs(document, inputs, 0);
 		let pwdEl = inputs.find(i => (i.type || '').toLowerCase() === 'password');
 		let userEl = null;
 		if (cfg.u) {
@@ -2814,7 +3251,7 @@ func (t *liveBrowserTab) fillCredentials(ctx context.Context, p BrowserFillCrede
 			});
 			userEl = userCands.find(i => {
 				const h = ((i.autocomplete || '') + ' ' + (i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '')).toLowerCase();
-				return /user|email|mail|phone|mobile|tel|account|login|账号|手机|邮箱|用户名/.test(h);
+				return /user|email|mail|phone|mobile|tel|account|login|uin|账号|手机|邮箱|用户名|QQ/i.test(h);
 			});
 			if (!userEl && pwdEl) {
 				const idx = inputs.indexOf(pwdEl);
@@ -2827,7 +3264,8 @@ func (t *liveBrowserTab) fillCredentials(ctx context.Context, p BrowserFillCrede
 		}
 		let otpEl = null;
 		if (cfg.o) {
-			const ae = document.activeElement;
+			let ae = document.activeElement;
+			while (ae && ae.shadowRoot && ae.shadowRoot.activeElement) ae = ae.shadowRoot.activeElement;
 			if (ae && ae.tagName === 'INPUT' && isVisible(ae) && (ae.type || '').toLowerCase() !== 'password') {
 				otpEl = ae;
 			}
@@ -2845,11 +3283,12 @@ func (t *liveBrowserTab) fillCredentials(ctx context.Context, p BrowserFillCrede
 		let submitted = false;
 		if (cfg.s && (filledUser || filledPwd || filledOtp)) {
 			const anchor = pwdEl || otpEl || userEl;
-			const root = (anchor && anchor.form) || document;
-			let btn = root.querySelector('button[type="submit"], input[type="submit"]');
+			const ownerDoc = (anchor && anchor.ownerDocument) || document;
+			const root = (anchor && anchor.form) || ownerDoc;
+			let btn = root.querySelector('button[type="submit"], input[type="submit"], #login_button');
 			if (!btn) {
-				const btns = Array.from(root.querySelectorAll('button, [role="button"], input[type="button"]')).filter(isVisible);
-				btn = btns.find(b => /登录|登錄|sign in|log in|continue|submit|下一步|确认|验证/i.test((b.innerText || b.value || '').trim()));
+				const btns = Array.from(root.querySelectorAll('button, [role="button"], input[type="button"], a.btn')).filter(isVisible);
+				btn = btns.find(b => /登录|登錄|授权|sign in|log in|continue|submit|下一步|确认|验证/i.test((b.innerText || b.value || '').trim()));
 			}
 			if (btn) { btn.click(); submitted = true; }
 		}
@@ -2861,30 +3300,54 @@ func (t *liveBrowserTab) fillCredentials(ctx context.Context, p BrowserFillCrede
 		payloadJSON[i] = 0
 	}
 
-	raw, err := t.cdp.Call(ctx, "Runtime.evaluate", map[string]any{
-		"expression":    expr,
-		"returnByValue": true,
-	})
+	evalFill := func(contextID int64) (map[string]any, error) {
+		args := map[string]any{
+			"expression":    expr,
+			"returnByValue": true,
+		}
+		if contextID > 0 {
+			args["contextId"] = contextID
+		}
+		raw, cErr := t.cdp.Call(ctx, "Runtime.evaluate", args)
+		if cErr != nil {
+			return nil, cErr
+		}
+		var evalResp struct {
+			Result struct {
+				Value string `json:"value"`
+			} `json:"result"`
+		}
+		out := map[string]any{"ok": true}
+		if json.Unmarshal(raw, &evalResp) == nil && evalResp.Result.Value != "" {
+			_ = json.Unmarshal([]byte(evalResp.Result.Value), &out)
+			out["ok"] = true
+		}
+		return out, nil
+	}
+
+	resMap, err := evalFill(0)
 	if err != nil {
 		return nil, errors.New("凭据注入失败，请点击网页输入框手动尝试")
 	}
-	var evalResp struct {
-		Result struct {
-			Value string `json:"value"`
-		} `json:"result"`
+	anyFilled := func(m map[string]any) bool {
+		if m == nil {
+			return false
+		}
+		u, _ := m["filledUsername"].(bool)
+		pw, _ := m["filledPassword"].(bool)
+		o, _ := m["filledOtp"].(bool)
+		return u || pw || o
 	}
-	resMap := map[string]any{"ok": true}
-	if json.Unmarshal(raw, &evalResp) == nil && evalResp.Result.Value != "" {
-		_ = json.Unmarshal([]byte(evalResp.Result.Value), &resMap)
-		resMap["ok"] = true
+	if !anyFilled(resMap) {
+		for _, cid := range t.subframeContextIDs() {
+			if subMap, sErr := evalFill(cid); sErr == nil && anyFilled(subMap) {
+				resMap = subMap
+				break
+			}
+		}
 	}
-	time.Sleep(100 * time.Millisecond)
-	t.refreshPageMetadata(ctx)
-	go func() {
-		fctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		t.pushImmediateFrameIfSubscribed(fctx)
-	}()
+	t.triggerAsyncMetadataRefresh(120 * time.Millisecond)
+	t.scheduleSettleFrame(220 * time.Millisecond)
 	return resMap, nil
 }
 
@@ -3017,10 +3480,16 @@ func (t *liveBrowserTab) hasActiveUserTakeover() bool {
 	if !userMode {
 		return false
 	}
-	t.subMu.Lock()
-	hasLiveSub := len(t.subscribers) > 0
-	t.subMu.Unlock()
-	return hasLiveSub
+	t.subMu.RLock()
+	hasFullscreen := false
+	for _, s := range t.subscribers {
+		if s != nil && s.mode == "fullscreen" {
+			hasFullscreen = true
+			break
+		}
+	}
+	t.subMu.RUnlock()
+	return hasFullscreen
 }
 
 // validateBrowserNavigationURL restricts navigation strictly to http(s) public URLs

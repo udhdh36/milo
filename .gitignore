@@ -54,3 +54,11 @@ __pycache__/
 /references/
 /qa/runtime/
 /qa/screenshots/
+
+# Node / Remotion promo video artifacts
+node_modules/
+/promo-video/build/
+/promo-video/out/
+/promo-video/public/
+/promo-video/*.mp4
+/promo-video/*.wav

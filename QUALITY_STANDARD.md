@@ -63,5 +63,5 @@ bash qa/scripts/run_qa_suite.sh
    - `testMobileIconParityAndNoSFSymbolLeakGate`：禁止出现未经映射的系统 SF Symbols 图标文本泄漏。
 2. **Android 可访问性与帧稳定性规范**：
    - 核心工具栏、抽屉、Sheet 关闭及发送/语音/滚动图标均须具备中文 `contentDescription` 与 `>= 44dp–48dp` 可点击热区。
-   - 夜间模式必须配备 [`res/values-night/themes.xml`](app/src/main/res/values-night/themes.xml)（`#0F1014`）杜绝启动白屏闪烁。
+   - 夜间模式必须配备 [`res/values-night/themes.xml`](app/src/main/res/values-night/themes.xml)（`#212121`）杜绝启动白屏闪烁。
    - IME 过渡仅在状态真正变化时触发布局与遮罩重绘，语音识别/TTS 与 Choreographer 动画随 `onDetachedFromWindow` 全量释放。

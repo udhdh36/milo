@@ -11,6 +11,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +49,7 @@ type DiskState struct {
 	Settings              proto.ExecutionSettings             `json:"settings"`
 	Plugins               []proto.PluginItem                  `json:"plugins,omitempty"`
 	ProviderConfigs       map[string]proto.ProviderUserConfig `json:"providerConfigs,omitempty"`
+	StudioArtworks        []proto.StudioArtwork               `json:"studioArtworks,omitempty"`
 }
 
 type ProviderSecretEntry struct {
@@ -302,6 +304,10 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 			disk.Sessions[i].IsRunning = false
 			sanitized = true
 		}
+		if disk.Sessions[i].ActiveMessageID != nil {
+			disk.Sessions[i].ActiveMessageID = nil
+			sanitized = true
+		}
 		if disk.Sessions[i].UpdatedAt == "进行中" {
 			disk.Sessions[i].UpdatedAt = "已中断"
 			sanitized = true
@@ -321,10 +327,26 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 			disk.Sessions[i].DiffFiles = capped
 			sanitized = true
 		}
-		// No turn survives a restart, so pending chat approval cards can never be answered.
+		// No turn survives a restart, so pending chat approval cards can never be answered
+		// and any running tool steps are settled as interrupted.
 		for mi := range disk.Sessions[i].Messages {
 			if ac := disk.Sessions[i].Messages[mi].ApprovalCard; ac != nil && ac.Decision == "PENDING" {
 				ac.Decision = "REJECTED"
+				sanitized = true
+			}
+			for si := range disk.Sessions[i].Messages[mi].ProcessSteps {
+				st := &disk.Sessions[i].Messages[mi].ProcessSteps[si]
+				if st.Status == "running" || st.DurationLabel == "运行中" || st.DurationLabel == "执行中" {
+					st.Status = "failed"
+					st.DurationLabel = "已中断"
+					st.IsWarning = true
+					sanitized = true
+				}
+			}
+		}
+		if disk.Sessions[i].UpdatedAtMs <= 0 {
+			if backfilled := ResolveSessionUpdatedAtMs(disk.Sessions[i]); backfilled > 0 {
+				disk.Sessions[i].UpdatedAtMs = backfilled
 				sanitized = true
 			}
 		}
@@ -359,8 +381,14 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 		if sanitizeStaleBotBubbles(disk.BotConversations[i].Messages) {
 			sanitized = true
 		}
+		if backfillBotBubbleTimestamps(disk.BotConversations[i].Messages) {
+			sanitized = true
+		}
 		for ti := range disk.BotConversations[i].Topics {
 			if sanitizeStaleBotBubbles(disk.BotConversations[i].Topics[ti].Messages) {
+				sanitized = true
+			}
+			if backfillBotBubbleTimestamps(disk.BotConversations[i].Topics[ti].Messages) {
 				sanitized = true
 			}
 		}
@@ -368,6 +396,13 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 			if sanitizeStaleBotBubbles(disk.BotConversations[i].SideChats[si].Messages) {
 				sanitized = true
 			}
+			if backfillBotBubbleTimestamps(disk.BotConversations[i].SideChats[si].Messages) {
+				sanitized = true
+			}
+		}
+		if resolvedMs := ResolveBotConvUpdatedAtMs(disk.BotConversations[i]); resolvedMs > disk.BotConversations[i].UpdatedAtMs {
+			disk.BotConversations[i].UpdatedAtMs = resolvedMs
+			sanitized = true
 		}
 		if SanitizeBotConvReplayDuplicates(&disk.BotConversations[i]) {
 			sanitized = true
@@ -842,7 +877,7 @@ func (s *Store) refreshHostInfoLocked(port int, relayURL string) {
 		RelayURL:              relayURL,
 		RequireDeviceApproval: s.disk.RequireDeviceApproval,
 		PairedDevices:         append([]proto.PairedDevice(nil), s.disk.PairedDevices...),
-		Version:               "2.35.2",
+		Version:               "2.35.8",
 	}
 	if strings.TrimSpace(s.disk.CustomTunnelURL) != "" {
 		s.hostInfo.TunnelURL = strings.TrimSpace(s.disk.CustomTunnelURL)
@@ -1614,6 +1649,12 @@ func (s *Store) BroadcastEnvelope(env proto.RpcEnvelope) {
 	if s.SubscriberCount() == 0 {
 		return
 	}
+	if env.Type == proto.EventNotify && env.Notify != nil {
+		clean := *env.Notify
+		clean.Title = proto.StripMarkdownForNotification(clean.Title)
+		clean.Body = proto.StripMarkdownForNotification(clean.Body)
+		env.Notify = &clean
+	}
 	raw, err := json.Marshal(env)
 	if err != nil {
 		return
@@ -1637,7 +1678,8 @@ func (s *Store) computeStateHashLocked() string {
 		BotConversations []proto.BotConversation `json:"botConversations"`
 		ScheduledTasks   []proto.ScheduledTask  `json:"scheduledTasks"`
 		Settings         proto.ExecutionSettings `json:"settings"`
-		Plugins          []proto.PluginItem     `json:"plugins"`
+		Plugins          []proto.PluginItem      `json:"plugins"`
+		StudioArtworks   []proto.StudioArtwork   `json:"studioArtworks,omitempty"`
 	}{
 		Projects:         s.disk.Projects,
 		Sessions:         s.disk.Sessions,
@@ -1646,6 +1688,7 @@ func (s *Store) computeStateHashLocked() string {
 		ScheduledTasks:   s.disk.ScheduledTasks,
 		Settings:         s.disk.Settings,
 		Plugins:          s.disk.Plugins,
+		StudioArtworks:   s.disk.StudioArtworks,
 	}
 	raw, _ := json.Marshal(hashDoc)
 	return fmt.Sprintf("%016x", crypto.FNV1a64(raw))
@@ -1701,6 +1744,7 @@ func (s *Store) snapshotLocked() proto.WorkspaceSyncSnapshot {
 		Settings:              cloneSettings(s.disk.Settings),
 		Plugins:               clonePlugins(s.disk.Plugins),
 		ProviderConfigs:       cloneProviderConfigs(s.disk.ProviderConfigs),
+		StudioArtworks:        cloneStudioArtworks(s.disk.StudioArtworks),
 		StateHash:             hash,
 	}
 	return snap
@@ -1875,6 +1919,64 @@ func (s *Store) RecordUsage(tokens int, isFast bool, isDrawing bool) {
 	})
 }
 
+const maxStudioArtworks = 200
+
+func (s *Store) AddStudioArtwork(art proto.StudioArtwork) proto.StudioArtwork {
+	if strings.TrimSpace(art.ID) == "" {
+		art.ID = s.NextID("art")
+	}
+	if art.CreatedAtMs <= 0 {
+		art.CreatedAtMs = time.Now().UnixMilli()
+	}
+	s.MutateAndEmit("studioArtworkUpsert", func(d *DiskState) proto.DeltaPatch {
+		next := make([]proto.StudioArtwork, 0, len(d.StudioArtworks)+1)
+		next = append(next, art)
+		for _, existing := range d.StudioArtworks {
+			if existing.ID == art.ID || (art.DownloadPath != "" && existing.DownloadPath == art.DownloadPath) {
+				continue
+			}
+			next = append(next, existing)
+		}
+		if len(next) > maxStudioArtworks {
+			next = next[:maxStudioArtworks]
+		}
+		d.StudioArtworks = next
+		cp := art
+		return proto.DeltaPatch{
+			StudioArtwork:  &cp,
+			StudioArtworks: cloneStudioArtworks(d.StudioArtworks),
+		}
+	})
+	return art
+}
+
+func (s *Store) DeleteStudioArtwork(id string) bool {
+	target := strings.TrimSpace(id)
+	if target == "" {
+		return false
+	}
+	deleted := false
+	s.MutateAndEmit("studioArtworkDelete", func(d *DiskState) proto.DeltaPatch {
+		next := make([]proto.StudioArtwork, 0, len(d.StudioArtworks))
+		for _, existing := range d.StudioArtworks {
+			if existing.ID == target {
+				deleted = true
+				continue
+			}
+			next = append(next, existing)
+		}
+		if !deleted {
+			return proto.DeltaPatch{}
+		}
+		d.StudioArtworks = next
+		return proto.DeltaPatch{
+			DeletedArtworkID: target,
+			StudioArtworks:   cloneStudioArtworks(d.StudioArtworks),
+		}
+	})
+	return deleted
+}
+
 func formatTokenLabel(tokens int64) string {
 	switch {
 	case tokens >= 1_000_000:
@@ -1949,9 +2051,12 @@ func defaultSeedState(port int) DiskState {
 				AuthorizedPeerIDs: []string{"bot_arch", "bot_git", "bot_fullstack"},
 				AvatarStyle:      "WISE_OWL",
 				SoulPrompt:       "你是幕僚长（@chief），性格果断冷静、极度注重全局观与结果闭环。面对简单问题直接给高信噪比结论，绝不小题大做；面对复杂跨领域目标，先厘清边界与风险，再动态调用专职队友（@arch、@git、@dev 等）并行推进并交叉核验，最后输出有证据、可验证的交付汇总。遇到关键方向分歧时用简洁选项请用户拍板。",
-				MemoryMarkdown:   "# MEMORY.md\n\n## 偏好与沟通风格\n- 输出保持高信噪比，先给核心结论再展开细节\n\n## 长期目标与项目决策\n- 复杂任务优先派发给最匹配的专职队友并交叉验证\n",
-				AutoUpdateMemory: true,
-				MemoryUpdatedAt:  "就绪",
+				MemoryMarkdown:      "# MEMORY.md\n\n## 偏好与沟通风格\n- 输出保持高信噪比，先给核心结论再展开细节\n\n## 长期目标与项目决策\n- 复杂任务优先派发给最匹配的专职队友并交叉验证\n",
+				AutoUpdateMemory:    true,
+				MemoryUpdatedAt:     "就绪",
+				ProactiveMode:       "SMART",
+				ProactiveDailyLimit: 2,
+				ProactiveQuietHours: "22:30-08:30",
 			},
 			{
 				ID:               "bot_arch",
@@ -2560,4 +2665,132 @@ func ClearBotConvUnread(conv *proto.BotConversation, topicID *string, sideChatID
 		conv.ReadSeq++
 	}
 	return changed
+}
+
+const minValidEpochMs int64 = 1577836800000 // 2020-01-01T00:00:00Z
+
+// ExtractEpochMsFromID extracts a 13-digit Unix millisecond timestamp embedded in IDs like
+// "bu_1_1796021154238", "ba_2_1796021154238", or "bb_1796021154238".
+func ExtractEpochMsFromID(id string) int64 {
+	if id == "" {
+		return 0
+	}
+	maxValid := time.Now().UnixMilli() + 7*86400*1000
+	if maxValid < minValidEpochMs {
+		maxValid = minValidEpochMs + 3650*86400*1000
+	}
+	parts := strings.Split(id, "_")
+	for i := len(parts) - 1; i >= 0; i-- {
+		tok := parts[i]
+		if len(tok) != 13 {
+			continue
+		}
+		allDigits := true
+		for j := 0; j < len(tok); j++ {
+			if tok[j] < '0' || tok[j] > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if !allDigits {
+			continue
+		}
+		ms, err := strconv.ParseInt(tok, 10, 64)
+		if err == nil && ms >= minValidEpochMs && ms <= maxValid {
+			return ms
+		}
+	}
+	return 0
+}
+
+func BackfillBotConvBubbleTimestamps(conv *proto.BotConversation) bool {
+	if conv == nil {
+		return false
+	}
+	changed := backfillBotBubbleTimestamps(conv.Messages)
+	for ti := range conv.Topics {
+		if backfillBotBubbleTimestamps(conv.Topics[ti].Messages) {
+			changed = true
+		}
+	}
+	for si := range conv.SideChats {
+		if backfillBotBubbleTimestamps(conv.SideChats[si].Messages) {
+			changed = true
+		}
+	}
+	return changed
+}
+
+func backfillBotBubbleTimestamps(msgs []proto.BotChatBubble) bool {
+	changed := false
+	for i := range msgs {
+		if msgs[i].CreatedAtMs <= 0 {
+			if ms := ExtractEpochMsFromID(msgs[i].ID); ms > 0 {
+				msgs[i].CreatedAtMs = ms
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+// ResolveSessionUpdatedAtMs resolves the best known millisecond update timestamp for a ChatSession.
+func ResolveSessionUpdatedAtMs(sess proto.ChatSession) int64 {
+	if sess.UpdatedAtMs >= minValidEpochMs {
+		return sess.UpdatedAtMs
+	}
+	for i := len(sess.Messages) - 1; i >= 0; i-- {
+		if ms := ExtractEpochMsFromID(sess.Messages[i].ID); ms > 0 {
+			return ms
+		}
+		for ai := len(sess.Messages[i].Attachments) - 1; ai >= 0; ai-- {
+			if ms := ExtractEpochMsFromID(sess.Messages[i].Attachments[ai].ID); ms > 0 {
+				return ms
+			}
+		}
+	}
+	for qi := len(sess.QueuedPrompts) - 1; qi >= 0; qi-- {
+		if ms := ExtractEpochMsFromID(sess.QueuedPrompts[qi].ID); ms > 0 {
+			return ms
+		}
+	}
+	return ExtractEpochMsFromID(sess.ID)
+}
+
+// ResolveBotConvUpdatedAtMs resolves the latest activity millisecond timestamp across a BotConversation's
+// main thread, group topics, side chats, and queued prompts.
+func ResolveBotConvUpdatedAtMs(conv proto.BotConversation) int64 {
+	best := conv.UpdatedAtMs
+	consider := func(msgs []proto.BotChatBubble) {
+		for i := range msgs {
+			ms := msgs[i].CreatedAtMs
+			if ms < minValidEpochMs {
+				ms = ExtractEpochMsFromID(msgs[i].ID)
+			}
+			if ms >= minValidEpochMs && ms > best {
+				best = ms
+			}
+		}
+	}
+	consider(conv.Messages)
+	for ti := range conv.Topics {
+		consider(conv.Topics[ti].Messages)
+	}
+	for si := range conv.SideChats {
+		consider(conv.SideChats[si].Messages)
+	}
+	for qi := range conv.QueuedPrompts {
+		if ms := ExtractEpochMsFromID(conv.QueuedPrompts[qi].ID); ms > best {
+			best = ms
+		}
+	}
+	if best < minValidEpochMs {
+		if ms := ExtractEpochMsFromID(conv.ID); ms > best {
+			best = ms
+		}
+	}
+	if best < minValidEpochMs {
+		return conv.UpdatedAtMs
+	}
+	return best
 }

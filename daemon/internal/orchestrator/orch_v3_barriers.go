@@ -109,6 +109,7 @@ func (e *Engine) recoverOrchStateOnStart() {
 			for i := range d.Sessions {
 				if orphanChildren[d.Sessions[i].ID] && d.Sessions[i].IsRunning {
 					d.Sessions[i].IsRunning = false
+					d.Sessions[i].ActiveMessageID = nil
 					d.Sessions[i].SubagentStatus = "COMPLETED"
 					lbl := "重启中断"
 					d.Sessions[i].DurationLabel = &lbl
@@ -321,8 +322,8 @@ func (e *Engine) fireParentWakeup(b *wakeupBarrier) {
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
 			Kind:     "subagent_complete",
-			Title:    notifyTitle,
-			Body:     truncateOneLine(notifyBody, 90),
+			Title:    proto.StripMarkdownForNotification(notifyTitle),
+			Body:     proto.FormatNotificationText(notifyBody, 90),
 			TargetID: b.ParentSessionID,
 		},
 		TimestampMs: time.Now().UnixMilli(),

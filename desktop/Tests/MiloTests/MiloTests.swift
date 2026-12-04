@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 @testable import MiloCore
 import SwiftUI
@@ -293,6 +294,10 @@ final class MiloTests: XCTestCase {
         // PNG magic bytes: 0x89 P N G
         XCTAssertEqual(Array(png.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
 
+        let darkPng = try XCTUnwrap(MiloAppIcon.makePNGData(pixelSize: 512, includeSquircleBackground: true, isDark: true))
+        XCTAssertGreaterThan(darkPng.count, 500)
+        XCTAssertNotEqual(png, darkPng, "Dark mode app icon must differ from light mode app icon")
+
         let store = AppStore(inMemory: true)
         let first = store.state.activeSessionId
         let created = store.createSession(projectId: nil, title: "历史导航测试")
@@ -305,6 +310,71 @@ final class MiloTests: XCTestCase {
 
         store.goForwardSession()
         XCTAssertEqual(store.state.activeSessionId, created.id)
+    }
+
+    @MainActor
+    func testAppIconEnlargedMarkDarkModeAndComposerBundle() throws {
+        func luma(_ rep: NSBitmapImageRep, x: Int, y: Int) -> CGFloat {
+            guard let c = rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB) else { return -1 }
+            return 0.2126 * c.redComponent + 0.7152 * c.greenComponent + 0.0722 * c.blueComponent
+        }
+        func alpha(_ rep: NSBitmapImageRep, x: Int, y: Int) -> CGFloat {
+            rep.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB)?.alphaComponent ?? -1
+        }
+
+        let lightImg = MiloAppIcon.makeFullBleedEmblemImage(pixelSize: 256, isDark: false)
+        let lightRep = try XCTUnwrap(lightImg.representations.first as? NSBitmapImageRep)
+        let darkImg = MiloAppIcon.makeFullBleedEmblemImage(pixelSize: 256, isDark: true)
+        let darkRep = try XCTUnwrap(darkImg.representations.first as? NSBitmapImageRep)
+
+        // Background above head (128, 25): bright porcelain in light mode, deep obsidian in dark mode
+        XCTAssertGreaterThan(luma(lightRep, x: 128, y: 25), 0.90)
+        XCTAssertLessThan(luma(darkRep, x: 128, y: 25), 0.18)
+
+        // Owl body lower center (128, 179): obsidian in light mode, porcelain in dark mode
+        XCTAssertLessThan(luma(lightRep, x: 128, y: 179), 0.18)
+        XCTAssertGreaterThan(luma(darkRep, x: 128, y: 179), 0.80)
+
+        // Left & right twin capsule eyes (106, 126) and (150, 126): white in light mode, dark obsidian in dark mode
+        XCTAssertGreaterThan(luma(lightRep, x: 106, y: 126), 0.92)
+        XCTAssertGreaterThan(luma(lightRep, x: 150, y: 126), 0.92)
+        XCTAssertLessThan(luma(darkRep, x: 106, y: 126), 0.16)
+        XCTAssertLessThan(luma(darkRep, x: 150, y: 126), 0.16)
+
+        // Enlarged center silhouette span on 256x256 full-bleed mark layer: must span >= 72% of width
+        let markLightPNG = try XCTUnwrap(MiloAppIcon.makeMarkLayerPNGData(pixelSize: 256, appearance: .light))
+        let markLightRep = try XCTUnwrap(NSBitmapImageRep(data: markLightPNG))
+        var minX = 256
+        var maxX = -1
+        for y in 0..<256 {
+            for x in 0..<256 where alpha(markLightRep, x: x, y: y) > 0.5 {
+                if x < minX { minX = x }
+                if x > maxX { maxX = x }
+            }
+        }
+        let widthRatio = CGFloat(maxX - minX + 1) / 256.0
+        XCTAssertGreaterThan(widthRatio, 0.72, "Enlarged center owl silhouette should span >72% of squircle width")
+        XCTAssertLessThan(widthRatio, 0.82, "Center owl silhouette must preserve clean breathing margin")
+
+        // Tinted/Clear monochrome layer: opaque body, transparent eye cutouts, transparent corners
+        let tintedPNG = try XCTUnwrap(MiloAppIcon.makeMarkLayerPNGData(pixelSize: 256, appearance: .tinted))
+        let tintedRep = try XCTUnwrap(NSBitmapImageRep(data: tintedPNG))
+        XCTAssertLessThan(alpha(tintedRep, x: 8, y: 8), 0.02)
+        XCTAssertGreaterThan(alpha(tintedRep, x: 128, y: 179), 0.95)
+        XCTAssertLessThan(alpha(tintedRep, x: 106, y: 126), 0.05, "Tinted icon eyes must be transparent cutouts")
+        XCTAssertLessThan(alpha(tintedRep, x: 150, y: 126), 0.05, "Tinted icon eyes must be transparent cutouts")
+
+        // Icon Composer .icon bundle export for macOS Liquid Glass Light/Dark/Tinted Assets.car
+        let tmpBundle = FileManager.default.temporaryDirectory
+            .appendingPathComponent("MiloAppIconTest-\(UUID().uuidString).icon", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpBundle) }
+        try MiloAppIcon.exportIconComposerBundle(to: tmpBundle, pixelSize: 256)
+        let manifestText = try String(contentsOf: tmpBundle.appendingPathComponent("icon.json"), encoding: .utf8)
+        XCTAssertTrue(manifestText.contains("\"appearance\" : \"dark\"") || manifestText.contains("\"appearance\":\"dark\""))
+        XCTAssertTrue(manifestText.contains("\"appearance\" : \"tinted\"") || manifestText.contains("\"appearance\":\"tinted\""))
+        for file in ["milo-mark-light.png", "milo-mark-dark.png", "milo-mark-tinted.png"] {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: tmpBundle.appendingPathComponent("Assets/\(file)").path))
+        }
     }
 
     @MainActor
@@ -413,7 +483,7 @@ final class MiloTests: XCTestCase {
                     MiloModelTriggerPill(config: darkStore.currentSessionModelConfig()) {}
                 }
                 .padding(24)
-                .background(Color(hex: "#0E0E11"))
+                .background(MiloPalette.forDark(true).bgChat)
                 .environment(\.miloPalette, MiloPalette.forDark(true))
             }
             let botStore = AppStore(inMemory: true)
@@ -1415,7 +1485,7 @@ final class MiloTests: XCTestCase {
             steps: [step1, step2]
         )
         XCTAssertFalse(doneExitZero.isFatalError)
-        XCTAssertEqual(doneExitZero.title, "已思考 · 执行 2 步")
+        XCTAssertEqual(doneExitZero.title, "已思考 · 运行 2 条命令")
         XCTAssertEqual(doneExitZero.rightMeta, "")
     }
 
@@ -1716,5 +1786,423 @@ final class MiloTests: XCTestCase {
         XCTAssertTrue(migratedTargets.contains("feat_chief"))
         XCTAssertTrue(migratedTargets.contains("feat_scheduled_tasks"))
         XCTAssertTrue(migratedTargets.contains("feat_miniprograms"))
+    }
+
+    @MainActor
+    func testChiefAvatarResolutionAndPanelTileCleanlinessGate() throws {
+        let store = AppStore(inMemory: true)
+        let initial = store.chiefAvatarStyleAndColor()
+        let chief = try XCTUnwrap(store.resolveChiefBot())
+        XCTAssertEqual(initial.style, chief.avatarStyle)
+        XCTAssertEqual(initial.color, chief.avatarColor)
+
+        XCTAssertTrue(store.updateBotAvatar(chief.id, avatarStyle: .SHIBA_INU, avatarColor: "#E68A15"))
+        let updated = store.chiefAvatarStyleAndColor()
+        XCTAssertEqual(updated.style, .SHIBA_INU)
+        XCTAssertEqual(updated.color, "#E68A15")
+
+        // Fallback when bot list is empty
+        var emptyState = store.state
+        emptyState.bots = []
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("milo_chief_fallback_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let stateURL = tmpDir.appendingPathComponent("state.json")
+        try JSONEncoder().encode(emptyState).write(to: stateURL)
+        let emptyStore = AppStore(inMemory: false, storageURLOverride: stateURL)
+        let fallback = emptyStore.chiefAvatarStyleAndColor()
+        XCTAssertEqual(fallback.style, .WISE_OWL)
+        XCTAssertEqual(fallback.color, "#171922")
+
+        // Static source gate: Panel tiles omit subtitles and Chief shortcuts render BotAvatarView
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let desktopRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let panelSrc = try String(contentsOf: desktopRoot.appendingPathComponent("Sources/MiloCore/Views/Panel/PanelAndStudiosView.swift"), encoding: .utf8)
+        let railSrc = try String(contentsOf: desktopRoot.appendingPathComponent("Sources/MiloCore/Views/Sidebar/ActivityRailView.swift"), encoding: .utf8)
+        let sidebarSrc = try String(contentsOf: desktopRoot.appendingPathComponent("Sources/MiloCore/Views/Sidebar/SidebarView.swift"), encoding: .utf8)
+
+        XCTAssertFalse(panelSrc.contains("localizedPanelTileSubtitle"), "Panel tile cards should not render subtitles")
+        XCTAssertFalse(panelSrc.contains("subtitleOverride"), "Panel tile cards should not take subtitleOverride")
+        XCTAssertTrue(panelSrc.contains("BotAvatarView("), "Panel Chief tiles and dock slots should render Chief's BotAvatarView")
+        XCTAssertTrue(railSrc.contains("BotAvatarView("), "ActivityRailView should render Chief's BotAvatarView when pinned")
+        XCTAssertTrue(sidebarSrc.contains("BotAvatarView("), "SidebarPinnedStudioRow should render Chief's BotAvatarView when pinned")
+        XCTAssertFalse(panelSrc.contains("项订阅均值"), "ObsidianQuotaHeroCard must not display averaged subscription text")
+        XCTAssertFalse(panelSrc.contains("多订阅综合均值"), "ObsidianQuotaHeroCard must not display combined average text")
+        XCTAssertFalse(panelSrc.contains("总览可用额度"), "ObsidianQuotaHeroCard must stay minimal with weekly model rows only")
+        XCTAssertTrue(panelSrc.contains("resolveWeeklyRemainingPercent("), "ObsidianQuotaHeroCard must display weekly model quotas")
+
+        let claude = ProviderSubscriptionState(
+            provider: "Claude",
+            cliLabel: "claude",
+            planLabel: "Claude Pro",
+            windowRemainingPercent: 45,
+            windowResetLabel: "5h 余 45%",
+            isEnabled: true,
+            authenticated: true,
+            hasQuotaWindow: true,
+            quotaWindows: [
+                QuotaWindowItem(id: "5h", label: "5 小时余量", shortLabel: "5h", remainingPercent: 45, resetLabel: "2 小时后重置"),
+                QuotaWindowItem(id: "weekly", label: "周余量", shortLabel: "周", remainingPercent: 89, resetLabel: "5 天后重置"),
+            ]
+        )
+        XCTAssertEqual(resolveWeeklyRemainingPercent(claude), 89)
+
+        let agy = ProviderSubscriptionState(
+            provider: "Antigravity",
+            cliLabel: "agy",
+            planLabel: "Google AI Ultra",
+            windowRemainingPercent: 40,
+            windowResetLabel: "",
+            isEnabled: true,
+            authenticated: true,
+            hasQuotaWindow: true,
+            quotaWindows: [
+                QuotaWindowItem(id: "gemini_5h", label: "Gemini 5 小时", shortLabel: "5h", remainingPercent: 40, resetLabel: ""),
+                QuotaWindowItem(id: "gemini_weekly", label: "Gemini 周余量", shortLabel: "周", remainingPercent: 72, resetLabel: ""),
+                QuotaWindowItem(id: "3p_weekly", label: "Claude/GPT 周余量", shortLabel: "3P 周", remainingPercent: 18, resetLabel: ""),
+            ]
+        )
+        XCTAssertEqual(resolveWeeklyRemainingPercent(agy), 72)
+    }
+
+    func testAttachmentPosterScoringAndLightboxGalleryRequest() throws {
+        // Candidate poster timestamps avoid 0.0s fade-from-black intros for long videos
+        let longCandidates = MiloAttachmentResolver.candidateVideoPosterSeconds(durationSeconds: 30.0)
+        XCTAssertTrue(longCandidates.count >= 4)
+        XCTAssertTrue(longCandidates.allSatisfy { $0 >= 0.0 && $0 < 30.0 })
+        XCTAssertGreaterThan(longCandidates[0], 0.5)
+        XCTAssertEqual(longCandidates.last, 0.0)
+
+        let shortCandidates = MiloAttachmentResolver.candidateVideoPosterSeconds(durationSeconds: 0.4)
+        XCTAssertFalse(shortCandidates.isEmpty)
+
+        // Helper to render synthetic CGImage (solid black vs high-contrast stripes)
+        func makeImage(pattern: (Int, Int) -> (UInt8, UInt8, UInt8)) throws -> CGImage {
+            let w = 48
+            let h = 32
+            var bytes = [UInt8](repeating: 255, count: w * h * 4)
+            for y in 0..<h {
+                for x in 0..<w {
+                    let (r, g, b) = pattern(x, y)
+                    let idx = (y * w + x) * 4
+                    bytes[idx] = r
+                    bytes[idx + 1] = g
+                    bytes[idx + 2] = b
+                    bytes[idx + 3] = 255
+                }
+            }
+            let cs = CGColorSpaceCreateDeviceRGB()
+            let ctx = try XCTUnwrap(CGContext(
+                data: &bytes,
+                width: w,
+                height: h,
+                bitsPerComponent: 8,
+                bytesPerRow: w * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            return try XCTUnwrap(ctx.makeImage())
+        }
+
+        let blackImg = try makeImage { _, _ in (2, 2, 2) }
+        let blackEval = MiloAttachmentResolver.scorePosterCGImage(blackImg)
+        XCTAssertFalse(blackEval.acceptable, "Pure black frame must be rejected as video poster")
+
+        let uniformGray = try makeImage { _, _ in (128, 128, 128) }
+        let grayEval = MiloAttachmentResolver.scorePosterCGImage(uniformGray)
+        XCTAssertFalse(grayEval.acceptable, "Uniform flat frame must be rejected as video poster")
+
+        let texturedImg = try makeImage { x, y in
+            if (x / 6 + y / 4) % 2 == 0 {
+                return (220, 140, 60)
+            } else {
+                return (35, 70, 140)
+            }
+        }
+        let texEval = MiloAttachmentResolver.scorePosterCGImage(texturedImg)
+        XCTAssertTrue(texEval.acceptable, "Textured high-contrast frame must be accepted as video poster")
+        XCTAssertGreaterThan(texEval.score, blackEval.score)
+
+        // AttachmentLightboxRequest clamps out-of-range initialIndex safely
+        let a1 = ComposerAttachment(id: "att_1", kind: .IMAGE, name: "one.png")
+        let a2 = ComposerAttachment(id: "att_2", kind: .VIDEO, name: "two.mp4")
+        let reqHigh = AttachmentLightboxRequest(attachments: [a1, a2], initialIndex: 99)
+        XCTAssertEqual(reqHigh.initialIndex, 1)
+        XCTAssertEqual(reqHigh.attachments.count, 2)
+
+        let reqNeg = AttachmentLightboxRequest(attachments: [a1, a2], initialIndex: -5)
+        XCTAssertEqual(reqNeg.initialIndex, 0)
+
+        let reqEmpty = AttachmentLightboxRequest(attachments: [], initialIndex: 3)
+        XCTAssertEqual(reqEmpty.initialIndex, 0)
+    }
+
+    func testBorderlessRailAndDepthBlurSidebarParityGate() throws {
+        let pkgRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let viewsDir = pkgRoot.appendingPathComponent("Sources/MiloCore/Views")
+
+        let railSrc = try String(contentsOf: viewsDir.appendingPathComponent("Sidebar/ActivityRailView.swift"), encoding: .utf8)
+        XCTAssertTrue(railSrc.contains("borderlessActivePillFill"), "ActivityRailView must render borderless soft active pills")
+        XCTAssertTrue(railSrc.contains("matchedGeometryEffect(id: \"miloRailActivePill\""), "ActivityRailView must glide active pill with matchedGeometryEffect")
+        XCTAssertTrue(railSrc.contains("isMatchedPillOwner"), "ActivityRailView must enforce single matchedGeometryEffect source owner")
+        XCTAssertFalse(railSrc.contains("isActive && !palette.isDark ? palette.border"), "Active rail pill must remain borderless")
+
+        let rootSrc = try String(contentsOf: viewsDir.appendingPathComponent("MiloRootView.swift"), encoding: .utf8)
+        XCTAssertTrue(rootSrc.contains("SidebarDepthBlurModifier"), "MiloRootView must use depth-blur sidebar reveal modifier")
+        XCTAssertTrue(rootSrc.contains(".transition(.miloDepthBlurSidebar)"), "SidebarView must transition with depth-blur reveal")
+
+        let sidebarSrc = try String(contentsOf: viewsDir.appendingPathComponent("Sidebar/SidebarView.swift"), encoding: .utf8)
+        XCTAssertTrue(sidebarSrc.contains(".ultraThinMaterial"), "SidebarView must render translucent frosted material backdrop")
+    }
+
+    @MainActor
+    func testGlobalSearchNineCategoriesArtworkSyncAndPanelEntry() throws {
+        let store = AppStore(inMemory: true)
+        MiloL10n.setCurrent(.zhCN)
+
+        // 1. Exact 9 categories: 图像 (not 绘画) + separated 任务 / 小程序 / 工具
+        XCTAssertEqual(
+            SearchCategory.allCases.map(\.label),
+            ["全部", "聊天", "Bot", "图像", "文档", "项目", "任务", "小程序", "工具"]
+        )
+
+        // 2. Non-overlapping Tools tab excludes dedicated-tab features
+        let toolsOnly = store.searchWorkspace(query: "", category: .TOOLS)
+        let studioTargets = Set(toolsOnly.tools.compactMap { $0.tile?.targetId })
+        XCTAssertFalse(studioTargets.contains("feat_projects"))
+        XCTAssertFalse(studioTargets.contains("feat_chief"))
+        XCTAssertFalse(studioTargets.contains("feat_scheduled_tasks"))
+        XCTAssertFalse(studioTargets.contains("feat_miniprograms"))
+        XCTAssertTrue(studioTargets.contains("feat_drawing"))
+        XCTAssertTrue(toolsOnly.tools.contains { $0.kind == .PLUGIN })
+
+        // 3. Wire decoding & store sync for studioArtworks (snapshot + delta upsert + delete)
+        let artworkJson = """
+        {"rev":10,"kind":"studioArtwork","studioArtwork":{"id":"art_mac_1","prompt":"瓷白极简建筑","style":"建筑摄影","ratio":"16:9","fileName":"porcelain.png","downloadPath":"/v1/attachments/porcelain.png","createdAtMs":5000}}
+        """.data(using: .utf8)!
+        let delta = try JSONDecoder().decode(WireDeltaPatch.self, from: artworkJson)
+        store.applyRemoteDelta(delta)
+        XCTAssertEqual(store.studioArtworks.count, 1)
+        XCTAssertEqual(store.studioArtworks.first?.id, "art_mac_1")
+
+        // Attach same downloadPath to a chat session + PDF + diff file and verify dedup + document hits
+        let testSession = ChatSession(
+            id: "sess_mac_search",
+            title: "桌面检索联调",
+            projectId: nil,
+            groupLabel: "今天",
+            modelName: "Claude 4.6 Opus",
+            updatedAt: "刚刚",
+            messages: [
+                ChatMessage(
+                    id: "m_mac_1",
+                    isUser: true,
+                    text: "请对比瓷白极简建筑渲染和规范文档",
+                    timestamp: "刚刚",
+                    attachments: [
+                        ComposerAttachment(id: "att_img", kind: .IMAGE, name: "porcelain.png", remotePath: "/v1/attachments/porcelain.png"),
+                        ComposerAttachment(id: "att_pdf", kind: .FILE, name: "design_spec.pdf", mimeType: "application/pdf")
+                    ],
+                    runDiffCard: BotRunDiffCard(
+                        summary: "search upgrade",
+                        files: [BotDiffFile(path: "Sources/MiloCore/SearchEngine.swift", additions: 18, deletions: 2, diffSnippet: "+func searchWorkspace()")]
+                    )
+                )
+            ],
+            providerName: "Claude",
+            reasoningEffort: .HIGH,
+            permission: .AUTO_EDIT,
+            fastMode: false,
+            planMode: false,
+            multiAgentMode: false
+        )
+        store.state.sessions.insert(testSession, at: 0)
+
+        let imgAll = store.searchWorkspace(query: "瓷白极简建筑", category: .IMAGES)
+        XCTAssertEqual(imgAll.images.count, 1, "Duplicate remotePath between studioArtwork and chat image must deduplicate to AI 绘画")
+        XCTAssertEqual(imgAll.images.first?.source, .STUDIO_ARTWORK)
+
+        let imgConvOnly = store.searchWorkspace(
+            query: "瓷白极简建筑",
+            category: .IMAGES,
+            filters: SearchFilterOptions(imageScope: .CONVERSATION_ONLY)
+        )
+        XCTAssertEqual(imgConvOnly.images.count, 1)
+        XCTAssertEqual(imgConvOnly.images.first?.source, .CHAT_ATTACHMENT)
+
+        let docPdf = store.searchWorkspace(query: "design_spec.pdf", category: .DOCUMENTS)
+        XCTAssertEqual(docPdf.documents.count, 1)
+        XCTAssertEqual(docPdf.documents.first?.extensionBadge, "PDF")
+
+        let docDiff = store.searchWorkspace(query: "SearchEngine.swift", category: .DOCUMENTS)
+        XCTAssertEqual(docDiff.documents.count, 1)
+
+        // 4. Bot topic & sideChat message search + recentSearches + drawing prompt handoff
+        if var firstConv = store.state.botConversations.first {
+            firstConv.topics.append(
+                BotGroupTopic(
+                    id: "tp_mac_search",
+                    title: "压测专题",
+                    messages: [BotChatBubble(id: "bb_mac_tp", isFromUser: false, text: "全栈搜索延迟 4.2ms", timestamp: "刚刚", createdAtMs: 7000)]
+                )
+            )
+            firstConv.sideChats.append(
+                BotSideChat(
+                    id: "sc_mac_search",
+                    title: "支线讨论",
+                    messages: [BotChatBubble(id: "bb_mac_sc", isFromUser: false, text: "支线回归用例全绿", timestamp: "刚刚", createdAtMs: 7500)]
+                )
+            )
+            store.state.botConversations[0] = firstConv
+            let botTopic = store.searchWorkspace(query: "4.2ms", category: .BOTS)
+            XCTAssertTrue(botTopic.botMessages.contains { $0.topicId == "tp_mac_search" && $0.bubbleId == "bb_mac_tp" })
+            let botSide = store.searchWorkspace(query: "回归用例全绿", category: .BOTS)
+            XCTAssertTrue(botSide.botMessages.contains { $0.sideChatId == "sc_mac_search" && $0.bubbleId == "bb_mac_sc" })
+        }
+
+        // Delete artwork delta removes it cleanly
+        let delJson = """
+        {"rev":11,"kind":"studioArtworkDeleted","deletedArtworkId":"art_mac_1"}
+        """.data(using: .utf8)!
+        store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: delJson))
+        XCTAssertTrue(store.studioArtworks.isEmpty)
+
+        // Recent searches dedup & cap at 8
+        for i in 0..<10 { store.recordRecentSearch("term_\(i)") }
+        XCTAssertEqual(store.recentSearches.count, 8)
+        XCTAssertEqual(store.recentSearches.first, "term_9")
+        store.recordRecentSearch("TERM_4")
+        XCTAssertEqual(store.recentSearches.first, "TERM_4")
+        XCTAssertEqual(store.recentSearches.count, 8)
+        store.removeRecentSearch("term_4")
+        XCTAssertFalse(store.recentSearches.contains { $0.caseInsensitiveCompare("term_4") == .orderedSame })
+        store.clearRecentSearches()
+        XCTAssertTrue(store.recentSearches.isEmpty)
+
+        // Drawing CTA handoff sets prompt and opens drawing studio preview
+        store.openDrawingStudioWithPrompt("水墨竹林")
+        XCTAssertEqual(store.studioStrings["ai_prompt"], "水墨竹林")
+        XCTAssertTrue(
+            store.pendingPanelPreviewTileId == "feat_drawing" || store.state.activeDockId == "dock_feat_drawing"
+        )
+    }
+
+    func testQuotaFormatterCompactLabelsAndNeverResettingSoon() {
+        defer { MiloL10n.setCurrent(.zhCN) }
+
+        MiloL10n.setCurrent(.zhCN)
+        XCTAssertEqual(MiloQuotaFormatter.compactPlanTier(provider: "Claude", rawPlan: "Claude Pro"), "Pro")
+        XCTAssertEqual(MiloQuotaFormatter.compactPlanTier(provider: "Claude", rawPlan: "Claude Max 20x"), "Max 20x")
+        XCTAssertEqual(MiloQuotaFormatter.compactPlanTier(provider: "ChatGPT", rawPlan: "ChatGPT Plus"), "Plus")
+        XCTAssertEqual(MiloQuotaFormatter.compactPlanTier(provider: "Antigravity", rawPlan: "Google AI Ultra"), "Ultra")
+        XCTAssertEqual(MiloQuotaFormatter.compactPlanTier(provider: "Antigravity", rawPlan: "Antigravity"), "")
+        XCTAssertEqual(MiloQuotaFormatter.compactPlanTier(provider: "OpenCode", rawPlan: "OpenCode 免费"), "免费")
+        XCTAssertEqual(MiloQuotaFormatter.compactPlanTier(provider: "DeepSeek", rawPlan: "API Key 按需"), "API")
+
+        XCTAssertEqual(MiloQuotaFormatter.compactWindowLabel(windowId: "5h", rawLabel: "5 小时余量"), "5 小时")
+        XCTAssertEqual(MiloQuotaFormatter.compactWindowLabel(windowId: "weekly", rawLabel: "周余量"), "每周")
+        XCTAssertEqual(MiloQuotaFormatter.compactWindowLabel(windowId: "gemini_5h", rawLabel: "Gemini 5 小时"), "Gemini 5h")
+        XCTAssertEqual(MiloQuotaFormatter.compactWindowLabel(windowId: "gemini_weekly", rawLabel: "Gemini 周余量"), "Gemini 周")
+        XCTAssertEqual(MiloQuotaFormatter.compactWindowLabel(windowId: "3p_weekly", rawLabel: "Claude/GPT 周余量"), "Claude/GPT 周")
+
+        XCTAssertEqual(MiloQuotaFormatter.compactResetCountdown("即将重置"), "")
+        XCTAssertEqual(MiloQuotaFormatter.compactResetCountdown("Resetting soon"), "")
+        XCTAssertEqual(MiloQuotaFormatter.compactResetCountdown("待刷新"), "")
+        XCTAssertEqual(MiloQuotaFormatter.compactResetCountdown("9 小时 2 分后重置"), "9h 2m")
+        XCTAssertEqual(MiloQuotaFormatter.compactResetCountdown("6 天 16 小时后重置"), "6d 16h")
+        XCTAssertEqual(MiloQuotaFormatter.compactResetCountdown("42s"), "42s")
+        XCTAssertEqual(MiloQuotaFormatter.compactResetCountdown("Resets in 4d 14h"), "4d 14h")
+
+        MiloL10n.setCurrent(.en)
+        XCTAssertEqual(MiloQuotaFormatter.compactPlanTier(provider: "OpenCode", rawPlan: "OpenCode 免费"), "Free")
+        XCTAssertEqual(MiloQuotaFormatter.compactWindowLabel(windowId: "5h", rawLabel: "5 小时"), "5h")
+        XCTAssertEqual(MiloQuotaFormatter.compactWindowLabel(windowId: "weekly", rawLabel: "每周"), "Weekly")
+        XCTAssertEqual(MiloQuotaFormatter.compactWindowLabel(windowId: "3p_weekly", rawLabel: "Claude/GPT 周"), "Claude/GPT Weekly")
+    }
+
+    func testDynamicSessionAndBotTimeFormattingPreventsStaleJustNow() throws {
+        defer { MiloL10n.setCurrent(.zhCN) }
+        MiloL10n.setCurrent(.zhCN)
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "Asia/Shanghai")!
+
+        func ms(_ y: Int, _ m: Int, _ d: Int, _ h: Int, _ min: Int, _ s: Int = 0) -> Int64 {
+            let comps = DateComponents(calendar: cal, timeZone: cal.timeZone, year: y, month: m, day: d, hour: h, minute: min, second: s)
+            return Int64(cal.date(from: comps)!.timeIntervalSince1970 * 1000)
+        }
+
+        let nowMs = ms(2026, 12, 4, 3, 40, 0)
+        let yesterday1100 = ms(2026, 12, 3, 11, 0, 0)
+        let today0115 = ms(2026, 12, 4, 1, 15, 0)
+        let dec01 = ms(2026, 12, 1, 19, 30, 0)
+
+        XCTAssertEqual(BotTimeFormat.formatEpochForSidebar(nowMs - 20_000, nowMs: nowMs, calendar: cal), "刚刚")
+        XCTAssertEqual(BotTimeFormat.formatEpochForSidebar(nowMs - 15 * 60_000, nowMs: nowMs, calendar: cal), "15分钟前")
+        XCTAssertEqual(BotTimeFormat.formatEpochForSidebar(today0115, nowMs: nowMs, calendar: cal), "01:15")
+        XCTAssertEqual(BotTimeFormat.formatEpochForSidebar(yesterday1100, nowMs: nowMs, calendar: cal), "昨天 11:00")
+        XCTAssertEqual(BotTimeFormat.formatEpochForSidebar(dec01, nowMs: nowMs, calendar: cal), "12月1日")
+
+        let wireJSON = """
+        {
+          "id": "bconv_chief",
+          "botId": "bot_chief",
+          "unreadCount": 0,
+          "lastTime": "刚刚",
+          "kind": "DIRECT",
+          "memberBotIds": ["bot_chief"],
+          "hostId": "local_host",
+          "messages": [
+            {
+              "id": "ba_1_\(yesterday1100)",
+              "isFromUser": false,
+              "text": "妥妥的！已经定好上午11:00",
+              "timestamp": "刚刚",
+              "deliveryStatus": "REPLIED",
+              "createdAtMs": 0
+            }
+          ]
+        }
+        """
+        let wireConv = try JSONDecoder().decode(WireBotConversation.self, from: Data(wireJSON.utf8))
+        let domConv = wireConv.toDomain()
+        XCTAssertEqual(domConv.messages.first?.createdAtMs, yesterday1100)
+        XCTAssertEqual(BotTimeFormat.formatBotConversationTime(domConv, nowMs: nowMs, calendar: cal), "昨天 11:00")
+
+        let readyConv = BotConversation(
+            botId: "bot_arch",
+            unreadCount: 0,
+            lastTime: "就绪",
+            messages: [],
+            id: "bconv_arch",
+            title: "架构师",
+            kind: .DIRECT,
+            memberBotIds: ["bot_arch"],
+            hostId: "local_host"
+        )
+        XCTAssertEqual(BotTimeFormat.formatBotConversationTime(readyConv, nowMs: nowMs, calendar: cal), "就绪")
+
+        let sess = ChatSession(
+            id: "sess_1",
+            title: "重构测试",
+            projectId: nil,
+            groupLabel: "今天",
+            modelName: "Claude 4.6 Opus",
+            updatedAt: "刚刚",
+            messages: [
+                ChatMessage(id: "msg_a_1_\(dec01)", isUser: false, text: "done", timestamp: "刚刚")
+            ],
+            providerName: "Claude",
+            reasoningEffort: .HIGH,
+            permission: .AUTO_EDIT,
+            fastMode: false,
+            planMode: false,
+            multiAgentMode: false
+        )
+        XCTAssertEqual(BotTimeFormat.formatSessionSidebarTime(sess, isRunning: false, nowMs: nowMs, calendar: cal), "12月1日")
+        XCTAssertEqual(BotTimeFormat.formatSessionSidebarTime(sess, isRunning: true, nowMs: nowMs, calendar: cal), "进行中")
     }
 }

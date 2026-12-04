@@ -323,3 +323,56 @@ func TestBotMemoryNeverMirroredIntoWorkspaceAndCleansLegacyMirror(t *testing.T) 
 		t.Fatalf("expected SyncBotFilesFromDisk to import private MEMORY.md change, synced=%v mem=%q", synced, refreshed.MemoryMarkdown)
 	}
 }
+
+type captureSubscriber struct {
+	frames [][]byte
+}
+
+func (c *captureSubscriber) SendBytes(b []byte) {
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	c.frames = append(c.frames, cp)
+}
+
+func TestBroadcastEnvelopeSanitizesNotifyMarkdown(t *testing.T) {
+	s, err := New(t.TempDir(), 18787, "")
+	if err != nil {
+		t.Fatalf("New store failed: %v", err)
+	}
+	sub := &captureSubscriber{}
+	s.AddSubscriber(sub)
+	defer s.RemoveSubscriber(sub)
+
+	origNotify := &proto.NotifyEvent{
+		Kind:     "task_complete",
+		Title:    "**幕僚长** 已回复",
+		Body:     "收到，这是截至 **台北时间今天(12月3日) 16:50** 的全员进度汇总：\n\n### 📋 全员进度",
+		TargetID: "bconv_1",
+	}
+	s.BroadcastEnvelope(proto.RpcEnvelope{
+		Type:   proto.EventNotify,
+		Notify: origNotify,
+	})
+
+	if len(sub.frames) != 1 {
+		t.Fatalf("expected 1 broadcast frame, got %d", len(sub.frames))
+	}
+	var decoded proto.RpcEnvelope
+	if err := json.Unmarshal(sub.frames[0], &decoded); err != nil {
+		t.Fatalf("unmarshal frame: %v", err)
+	}
+	if decoded.Notify == nil {
+		t.Fatalf("expected notify payload")
+	}
+	if decoded.Notify.Title != "幕僚长 已回复" {
+		t.Fatalf("unexpected sanitized title: %q", decoded.Notify.Title)
+	}
+	wantBody := "收到，这是截至 台北时间今天(12月3日) 16:50 的全员进度汇总： 📋 全员进度"
+	if decoded.Notify.Body != wantBody {
+		t.Fatalf("unexpected sanitized body:\n got: %q\nwant: %q", decoded.Notify.Body, wantBody)
+	}
+	// Ensure BroadcastEnvelope does not mutate caller's pointer.
+	if origNotify.Title != "**幕僚长** 已回复" {
+		t.Fatalf("BroadcastEnvelope mutated caller NotifyEvent pointer")
+	}
+}

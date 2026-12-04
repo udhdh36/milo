@@ -326,6 +326,10 @@ func ClassifyBotProcessExpression(step proto.BotProcessStep) (string, BotExpress
 		return phrase, BotExpression{Emoji: "🤝", Action: "dispatch_conduct"}
 	case containsAny(combined, "browser_open", "browser_snapshot", "browser_act", "浏览器"):
 		return phrase, BotExpression{Emoji: "🖥️", Action: "web_surf_float", Eye: "wide_surprise"}
+	case containsAny(combined, "team_intel", "team_memory_search", "team_conversation_read", "全员团队情报", "团队记忆", "队友主线对话"):
+		return phrase, BotExpression{Emoji: "🧭", Action: "ponder_gaze"}
+	case containsAny(combined, "proactive_config", "proactive_preview", "主动脉搏"):
+		return phrase, BotExpression{Emoji: "✨", Action: "eureka_spark", Eye: "sparkle_star"}
 	case containsAny(combined, "routine_upsert", "routine_list", "routine_delete", "定时例程"):
 		return phrase, BotExpression{Emoji: "⏰", Action: "salute_nod"}
 	case containsAny(combined, "workspace_rollback", "回滚", "快照恢复"):

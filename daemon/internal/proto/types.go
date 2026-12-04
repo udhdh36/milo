@@ -186,6 +186,18 @@ type Attachment struct {
 	SizeBytes  int64   `json:"sizeBytes,omitempty"`
 }
 
+type StudioArtwork struct {
+	ID           string `json:"id"`
+	Prompt       string `json:"prompt"`
+	Style        string `json:"style"`
+	Ratio        string `json:"ratio"`
+	FileName     string `json:"fileName"`
+	DownloadPath string `json:"downloadPath"`
+	LocalPath    string `json:"localPath,omitempty"`
+	ProviderUsed string `json:"providerUsed,omitempty"`
+	CreatedAtMs  int64  `json:"createdAtMs"`
+}
+
 type ProjectDiffFile struct {
 	UID       string `json:"uid,omitempty"`
 	Path      string `json:"path"`
@@ -247,6 +259,7 @@ type ChatSession struct {
 	IsArchived           bool              `json:"isArchived"`
 	IsLocked             bool              `json:"isLocked"`
 	IsRunning            bool              `json:"isRunning"`
+	ActiveMessageID      *string           `json:"activeMessageId,omitempty"`
 	HasUnreadCompletion  bool              `json:"hasUnreadCompletion"`
 	ParentSessionID      *string           `json:"parentSessionId,omitempty"`
 	SubagentStatus       string            `json:"subagentStatus"`
@@ -268,13 +281,26 @@ type ChatSession struct {
 	DiffFiles            []ProjectDiffFile `json:"diffFiles,omitempty"`
 }
 
+type ProcessStepArg struct {
+	Key   string `json:"key"`
+	Value string `json:"value"`
+}
+
 type BotProcessStep struct {
-	UID           string `json:"uid,omitempty"`
-	Title         string `json:"title"`
-	Command       string `json:"command"`
-	DurationLabel string `json:"durationLabel"`
-	OutputLog     string `json:"outputLog"`
-	IsWarning     bool   `json:"isWarning"`
+	UID             string           `json:"uid,omitempty"`
+	Title           string           `json:"title"`
+	Command         string           `json:"command"`
+	DurationLabel   string           `json:"durationLabel"`
+	OutputLog       string           `json:"outputLog"`
+	IsWarning       bool             `json:"isWarning"`
+	Status          string           `json:"status,omitempty"`          // running | completed | failed | blocked
+	ToolKind        string           `json:"toolKind,omitempty"`        // shell | read | edit | search | web | mcp | subagent | plan | tool
+	ToolName        string           `json:"toolName,omitempty"`        // raw tool identifier (e.g. Bash, Read, mcp__flow__list)
+	Target          string           `json:"target,omitempty"`          // clean primary target (path, query, action)
+	ArgsSummary     []ProcessStepArg `json:"argsSummary,omitempty"`     // up to 3 concise key-value args for non-shell tools
+	StartedAtMs     int64            `json:"startedAtMs,omitempty"`     // unix ms when tool started
+	DurationMs      int64            `json:"durationMs,omitempty"`      // measured elapsed ms upon finish
+	AfterTextOffset *int             `json:"afterTextOffset,omitempty"` // unicode rune offset in msg.Text where step started (nil = legacy top)
 }
 
 type BotApprovalCard struct {
@@ -362,6 +388,7 @@ type BotChatBubble struct {
 	Attachments          []Attachment        `json:"attachments"`
 	ReplyQuote           *BotReplyQuote      `json:"replyQuote,omitempty"`
 	ForwardRecord        *BotForwardRecord   `json:"forwardRecord,omitempty"`
+	ProactiveKind        string              `json:"proactiveKind,omitempty"` // ceo_radar | memory_echo | serendipity | delight
 	CreatedAtMs          int64               `json:"createdAtMs"`
 }
 
@@ -429,16 +456,25 @@ type BotContact struct {
 	AvatarStyle       string   `json:"avatarStyle"`
 	SoulPrompt        string   `json:"soulPrompt"`
 	FastMode          bool     `json:"fastMode"`
-	MemoryMarkdown    string   `json:"memoryMarkdown"`
-	AutoUpdateMemory  bool     `json:"autoUpdateMemory"`
-	MemoryUpdatedAt   string   `json:"memoryUpdatedAt"`
-	ReplyRhythm       string   `json:"replyRhythm,omitempty"` // EFFICIENT | NATURAL
+	MemoryMarkdown         string   `json:"memoryMarkdown"`
+	AutoUpdateMemory       bool     `json:"autoUpdateMemory"`
+	MemoryUpdatedAt        string   `json:"memoryUpdatedAt"`
+	ReplyRhythm            string   `json:"replyRhythm,omitempty"` // EFFICIENT | NATURAL
+	ProactiveMode            string   `json:"proactiveMode,omitempty"`            // OFF | IMPORTANT_ONLY | SMART
+	ProactiveDailyLimit      int      `json:"proactiveDailyLimit,omitempty"`      // 0 = default (2), 1..12
+	ProactiveScoutProvider   string   `json:"proactiveScoutProvider,omitempty"`   // "" = Auto Fast
+	ProactiveScoutModel      string   `json:"proactiveScoutModel,omitempty"`      // "" = Auto Fast
+	ProactiveScoutEffort     string   `json:"proactiveScoutEffort,omitempty"`     // "" = default (LOW), NONE|MINIMAL|LOW|MEDIUM|HIGH|XHIGH|MAX|ULTRA
+	ProactiveScoutPermission string   `json:"proactiveScoutPermission,omitempty"` // "" = default (READ_ONLY), READ_ONLY|APPROVAL|AUTO_EDIT|FULL_ACCESS
+	ProactiveScoutFastMode   bool     `json:"proactiveScoutFastMode,omitempty"`
+	ProactiveQuietHours      string   `json:"proactiveQuietHours,omitempty"`      // "" = 22:30-08:30 | OFF
 }
 
 type BotConversation struct {
 	BotID                     string            `json:"botId"`
 	UnreadCount               int               `json:"unreadCount"`
 	LastTime                  string            `json:"lastTime"`
+	UpdatedAtMs               int64             `json:"updatedAtMs,omitempty"`
 	Messages                  []BotChatBubble   `json:"messages"`
 	ID                        string            `json:"id"`
 	Title                     string            `json:"title"`
@@ -522,6 +558,7 @@ type WorkspaceSyncSnapshot struct {
 	Settings              ExecutionSettings             `json:"settings"`
 	Plugins               []PluginItem                  `json:"plugins,omitempty"`
 	ProviderConfigs       map[string]ProviderUserConfig `json:"providerConfigs,omitempty"`
+	StudioArtworks        []StudioArtwork               `json:"studioArtworks,omitempty"`
 }
 
 type DeltaPatch struct {
@@ -562,6 +599,9 @@ type DeltaPatch struct {
 	Settings              *ExecutionSettings            `json:"settings,omitempty"`
 	ProviderConfigs       map[string]ProviderUserConfig `json:"providerConfigs,omitempty"`
 	HostInfo              *HostInfo                     `json:"hostInfo,omitempty"`
+	StudioArtwork         *StudioArtwork                `json:"studioArtwork,omitempty"`
+	StudioArtworks        []StudioArtwork               `json:"studioArtworks,omitempty"`
+	DeletedArtworkID      string                        `json:"deletedArtworkId,omitempty"`
 }
 
 type NotifyEvent struct {

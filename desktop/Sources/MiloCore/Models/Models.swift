@@ -147,6 +147,16 @@ public enum BotTicketStatus: String, Codable, Sendable, CaseIterable {
     }
 }
 
+public struct ProcessStepArg: Codable, Equatable, Hashable, Sendable {
+    public var key: String
+    public var value: String
+
+    public init(key: String, value: String) {
+        self.key = key
+        self.value = value
+    }
+}
+
 public struct BotProcessStep: Identifiable, Codable, Equatable, Sendable {
     public var uid: String?
     public var id: String { uid ?? "\(title)_\(command)_\(durationLabel)" }
@@ -155,6 +165,37 @@ public struct BotProcessStep: Identifiable, Codable, Equatable, Sendable {
     public var durationLabel: String
     public var outputLog: String
     public var isWarning: Bool
+    public var status: String
+    public var toolKind: String
+    public var toolName: String
+    public var target: String
+    public var argsSummary: [ProcessStepArg]
+    public var startedAtMs: Int64
+    public var durationMs: Int64
+    public var afterTextOffset: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case uid, title, command, durationLabel, outputLog, isWarning
+        case status, toolKind, toolName, target, argsSummary, startedAtMs, durationMs, afterTextOffset
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        uid = try c.decodeIfPresent(String.self, forKey: .uid)
+        title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        command = try c.decodeIfPresent(String.self, forKey: .command) ?? ""
+        durationLabel = try c.decodeIfPresent(String.self, forKey: .durationLabel) ?? ""
+        outputLog = try c.decodeIfPresent(String.self, forKey: .outputLog) ?? ""
+        isWarning = try c.decodeIfPresent(Bool.self, forKey: .isWarning) ?? false
+        status = try c.decodeIfPresent(String.self, forKey: .status) ?? ""
+        toolKind = try c.decodeIfPresent(String.self, forKey: .toolKind) ?? ""
+        toolName = try c.decodeIfPresent(String.self, forKey: .toolName) ?? ""
+        target = try c.decodeIfPresent(String.self, forKey: .target) ?? ""
+        argsSummary = try c.decodeIfPresent([ProcessStepArg].self, forKey: .argsSummary) ?? []
+        startedAtMs = try c.decodeIfPresent(Int64.self, forKey: .startedAtMs) ?? 0
+        durationMs = try c.decodeIfPresent(Int64.self, forKey: .durationMs) ?? 0
+        afterTextOffset = try c.decodeIfPresent(Int.self, forKey: .afterTextOffset)
+    }
 
     public init(
         title: String,
@@ -162,7 +203,15 @@ public struct BotProcessStep: Identifiable, Codable, Equatable, Sendable {
         durationLabel: String,
         outputLog: String,
         isWarning: Bool = false,
-        uid: String? = UUID().uuidString
+        uid: String? = UUID().uuidString,
+        status: String = "",
+        toolKind: String = "",
+        toolName: String = "",
+        target: String = "",
+        argsSummary: [ProcessStepArg] = [],
+        startedAtMs: Int64 = 0,
+        durationMs: Int64 = 0,
+        afterTextOffset: Int? = nil
     ) {
         self.uid = uid
         self.title = title
@@ -170,6 +219,14 @@ public struct BotProcessStep: Identifiable, Codable, Equatable, Sendable {
         self.durationLabel = durationLabel
         self.outputLog = outputLog
         self.isWarning = isWarning
+        self.status = status
+        self.toolKind = toolKind
+        self.toolName = toolName
+        self.target = target
+        self.argsSummary = argsSummary
+        self.startedAtMs = startedAtMs
+        self.durationMs = durationMs
+        self.afterTextOffset = afterTextOffset
     }
 
     public static func == (lhs: BotProcessStep, rhs: BotProcessStep) -> Bool {
@@ -177,7 +234,15 @@ public struct BotProcessStep: Identifiable, Codable, Equatable, Sendable {
         lhs.command == rhs.command &&
         lhs.durationLabel == rhs.durationLabel &&
         lhs.outputLog == rhs.outputLog &&
-        lhs.isWarning == rhs.isWarning
+        lhs.isWarning == rhs.isWarning &&
+        lhs.status == rhs.status &&
+        lhs.toolKind == rhs.toolKind &&
+        lhs.toolName == rhs.toolName &&
+        lhs.target == rhs.target &&
+        lhs.argsSummary == rhs.argsSummary &&
+        lhs.startedAtMs == rhs.startedAtMs &&
+        lhs.durationMs == rhs.durationMs &&
+        lhs.afterTextOffset == rhs.afterTextOffset
     }
 }
 
@@ -634,7 +699,8 @@ public enum BotTimeFormat {
             comps.minute = m
             comps.second = 0
             if let dt = cal.date(from: comps) {
-                return Int64(dt.timeIntervalSince1970 * 1000)
+                let adjusted = dt > nowDate ? (cal.date(byAdding: .day, value: -1, to: dt) ?? dt) : dt
+                return Int64(adjusted.timeIntervalSince1970 * 1000)
             }
         }
 
@@ -745,6 +811,283 @@ public enum BotTimeFormat {
         }
         return "\(yDate)年\(mo)月\(d)日 \(hm)"
     }
+
+    private static let minValidEpochMs: Int64 = 1_577_836_800_000 // 2020-01-01T00:00:00Z
+    private static let maxFutureSlackMs: Int64 = 7 * 86_400_000
+    private static let oneMinuteMs: Int64 = 60_000
+    private static let oneHourMs: Int64 = 3_600_000
+
+    public static func isValidEpochMs(_ ms: Int64, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Bool {
+        let upper = max(nowMs, minValidEpochMs) + maxFutureSlackMs
+        return ms >= minValidEpochMs && ms <= upper
+    }
+
+    public static func extractEpochMsFromId(_ id: String, nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> Int64 {
+        guard !id.isEmpty else { return 0 }
+        let parts = id.split(separator: "_")
+        for token in parts.reversed() {
+            if token.count == 13 && token.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+               let parsed = Int64(token),
+               isValidEpochMs(parsed, nowMs: nowMs) {
+                return parsed
+            }
+        }
+        return 0
+    }
+
+    public static func parseRawTimestampMs(
+        _ raw: String,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> Int64 {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, first >= "0" && first <= "9" else { return 0 }
+        if trimmed.count == 13 && trimmed.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+           let ms = Int64(trimmed), isValidEpochMs(ms, nowMs: nowMs) {
+            return ms
+        }
+        if trimmed.count == 10 && trimmed.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+           let sec = Int64(trimmed) {
+            let ms = sec * 1000
+            if isValidEpochMs(ms, nowMs: nowMs) { return ms }
+        }
+        if trimmed.contains("T") || trimmed.hasSuffix("Z") {
+            let isoFrac = ISO8601DateFormatter()
+            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let dt = isoFrac.date(from: trimmed) {
+                let ms = Int64(dt.timeIntervalSince1970 * 1000)
+                if isValidEpochMs(ms, nowMs: nowMs) { return ms }
+            }
+            let iso = ISO8601DateFormatter()
+            if let dt = iso.date(from: trimmed) {
+                let ms = Int64(dt.timeIntervalSince1970 * 1000)
+                if isValidEpochMs(ms, nowMs: nowMs) { return ms }
+            }
+        }
+        let df = DateFormatter()
+        df.calendar = calendar
+        df.timeZone = calendar.timeZone
+        df.locale = Locale(identifier: "en_US_POSIX")
+        for fmt in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd"] {
+            df.dateFormat = fmt
+            if let dt = df.date(from: trimmed) {
+                let ms = Int64(dt.timeIntervalSince1970 * 1000)
+                if isValidEpochMs(ms, nowMs: nowMs) { return ms }
+            }
+        }
+        return 0
+    }
+
+    public static func formatEpochForSidebar(
+        _ tsMs: Int64,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> String {
+        let diffMs = nowMs - tsMs
+        if diffMs >= -2 * oneMinuteMs && diffMs < oneMinuteMs {
+            return L("刚刚", "Just now")
+        }
+        if diffMs >= oneMinuteMs && diffMs < oneHourMs {
+            let mins = max(1, diffMs / oneMinuteMs)
+            return L("\(mins)分钟前", "\(mins)m ago")
+        }
+        let date = Date(timeIntervalSince1970: TimeInterval(tsMs) / 1000.0)
+        let now = Date(timeIntervalSince1970: TimeInterval(nowMs) / 1000.0)
+        let h = calendar.component(.hour, from: date)
+        let m = calendar.component(.minute, from: date)
+        let hhmm = String(format: "%02d:%02d", h, m)
+        let startTs = calendar.startOfDay(for: date)
+        let startNow = calendar.startOfDay(for: now)
+        let dayDiff = calendar.dateComponents([.day], from: startTs, to: startNow).day ?? 0
+        let yTs = calendar.component(.year, from: date)
+        let yNow = calendar.component(.year, from: now)
+        let mo = calendar.component(.month, from: date)
+        let d = calendar.component(.day, from: date)
+        if MiloL10n.isEnglish {
+            let mon = (1...12).contains(mo) ? monthNamesEn[mo] : "\(mo)"
+            if dayDiff <= 0 && yTs == yNow && calendar.isDate(date, inSameDayAs: now) { return hhmm }
+            if dayDiff == 1 { return "Yesterday \(hhmm)" }
+            if yTs == yNow { return "\(mon) \(d)" }
+            return "\(yTs)/\(mo)/\(d)"
+        }
+        if dayDiff <= 0 && yTs == yNow && calendar.isDate(date, inSameDayAs: now) { return hhmm }
+        if dayDiff == 1 { return "昨天 \(hhmm)" }
+        if yTs == yNow { return "\(mo)月\(d)日" }
+        return "\(yTs)/\(mo)/\(d)"
+    }
+
+    public static func resolveSessionUpdatedAtMs(
+        _ session: ChatSession,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> Int64 {
+        if let ms = session.updatedAtMs, isValidEpochMs(ms, nowMs: nowMs) {
+            return ms
+        }
+        for msg in session.messages.reversed() {
+            let fromMsgId = extractEpochMsFromId(msg.id, nowMs: nowMs)
+            if fromMsgId > 0 { return fromMsgId }
+            let fromMsgTs = parseRawTimestampMs(msg.timestamp, nowMs: nowMs, calendar: calendar)
+            if fromMsgTs > 0 { return fromMsgTs }
+            for att in msg.attachments.reversed() {
+                let fromAttId = extractEpochMsFromId(att.id, nowMs: nowMs)
+                if fromAttId > 0 { return fromAttId }
+            }
+        }
+        for q in session.queuedPrompts.reversed() {
+            let fromQId = extractEpochMsFromId(q.id, nowMs: nowMs)
+            if fromQId > 0 { return fromQId }
+            let fromQTs = parseRawTimestampMs(q.createdAt, nowMs: nowMs, calendar: calendar)
+            if fromQTs > 0 { return fromQTs }
+        }
+        let fromUpdated = parseRawTimestampMs(session.updatedAt, nowMs: nowMs, calendar: calendar)
+        if fromUpdated > 0 { return fromUpdated }
+        let fromSessId = extractEpochMsFromId(session.id, nowMs: nowMs)
+        if fromSessId > 0 { return fromSessId }
+        return 0
+    }
+
+    public static func formatSessionSidebarTime(
+        _ session: ChatSession,
+        isRunning: Bool,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> String {
+        if isRunning { return L("进行中", "Running") }
+        let rawUpdated = session.updatedAt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawUpdated == "已中断" || rawUpdated == "未连接" || rawUpdated == "出错" {
+            return MiloL10n.localize(rawUpdated)
+        }
+        let resolvedMs = resolveSessionUpdatedAtMs(session, nowMs: nowMs, calendar: calendar)
+        if resolvedMs > 0 {
+            return formatEpochForSidebar(resolvedMs, nowMs: nowMs, calendar: calendar)
+        }
+        let cleanUpdated = (rawUpdated == "进行中" || rawUpdated == "Running") ? "" : rawUpdated
+        let lastMsgTs = (session.messages.last?.timestamp.trimmingCharacters(in: .whitespacesAndNewlines))
+            .flatMap { ($0 == "进行中" || $0 == "Running") ? nil : $0 } ?? ""
+        let candidate: String = {
+            if cleanUpdated.isEmpty {
+                return lastMsgTs.isEmpty ? L("刚刚", "Just now") : lastMsgTs
+            }
+            if cleanUpdated == "刚刚" && !lastMsgTs.isEmpty && lastMsgTs != "刚刚" {
+                return lastMsgTs
+            }
+            return cleanUpdated
+        }()
+        let cleanCandidate = candidate.hasPrefix("今天 ") ? String(candidate.dropFirst(3)).trimmingCharacters(in: .whitespaces) : candidate
+        let parts = cleanCandidate.split(separator: ":")
+        if parts.count == 2, let h = Int(parts[0]), let m = Int(parts[1]), (0...23).contains(h), (0...59).contains(m) {
+            return String(format: "%02d:%02d", h, m)
+        }
+        return MiloL10n.localize(cleanCandidate)
+    }
+
+    public static func resolveBotBubbleCreatedAtMs(
+        _ bubble: BotChatBubble,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> Int64 {
+        if isValidEpochMs(bubble.createdAtMs, nowMs: nowMs) {
+            return bubble.createdAtMs
+        }
+        let fromId = extractEpochMsFromId(bubble.id, nowMs: nowMs)
+        if fromId > 0 { return fromId }
+        let fromRawTs = parseRawTimestampMs(bubble.timestamp, nowMs: nowMs, calendar: calendar)
+        if fromRawTs > 0 { return fromRawTs }
+        for att in bubble.attachments.reversed() {
+            let fromAttId = extractEpochMsFromId(att.id, nowMs: nowMs)
+            if fromAttId > 0 { return fromAttId }
+        }
+        return 0
+    }
+
+    public static func resolveBotConversationUpdatedAtMs(
+        _ conv: BotConversation,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> Int64 {
+        var best: Int64 = 0
+        if let u = conv.updatedAtMs, isValidEpochMs(u, nowMs: nowMs) {
+            best = u
+        }
+        func scan(_ bubbles: [BotChatBubble]) {
+            for b in bubbles {
+                let ms = resolveBotBubbleCreatedAtMs(b, nowMs: nowMs, calendar: calendar)
+                if ms > best { best = ms }
+            }
+        }
+        scan(conv.messages)
+        for t in conv.topics { scan(t.messages) }
+        for s in conv.sideChats { scan(s.messages) }
+        for q in conv.queuedPrompts {
+            let qMs = {
+                let fromId = extractEpochMsFromId(q.id, nowMs: nowMs)
+                return fromId > 0 ? fromId : parseRawTimestampMs(q.createdAt, nowMs: nowMs, calendar: calendar)
+            }()
+            if qMs > best { best = qMs }
+        }
+        if best > 0 { return best }
+        let fromLastTime = parseRawTimestampMs(conv.lastTime, nowMs: nowMs, calendar: calendar)
+        if fromLastTime > 0 { return fromLastTime }
+        let fromConvId = extractEpochMsFromId(conv.id, nowMs: nowMs)
+        if fromConvId > 0 { return fromConvId }
+        return 0
+    }
+
+    public static func formatBotConversationTime(
+        _ conv: BotConversation,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> String {
+        let rawLast = conv.lastTime.trimmingCharacters(in: .whitespacesAndNewlines)
+        if rawLast == "未连接" {
+            return MiloL10n.localize(rawLast)
+        }
+        let hasAnyActivity = !conv.messages.isEmpty
+            || conv.topics.contains(where: { !$0.messages.isEmpty })
+            || conv.sideChats.contains(where: { !$0.messages.isEmpty })
+            || !conv.queuedPrompts.isEmpty
+        if !hasAnyActivity && (conv.updatedAtMs ?? 0) <= 0 && rawLast == "就绪" {
+            return MiloL10n.localize(rawLast)
+        }
+        let resolvedMs = resolveBotConversationUpdatedAtMs(conv, nowMs: nowMs, calendar: calendar)
+        if resolvedMs > 0 {
+            return formatEpochForSidebar(resolvedMs, nowMs: nowMs, calendar: calendar)
+        }
+        let clean = rawLast.isEmpty ? L("刚刚", "Just now") : (rawLast.hasPrefix("今天 ") ? String(rawLast.dropFirst(3)).trimmingCharacters(in: .whitespaces) : rawLast)
+        let parts = clean.split(separator: ":")
+        if parts.count == 2, let h = Int(parts[0]), let m = Int(parts[1]), (0...23).contains(h), (0...59).contains(m) {
+            return String(format: "%02d:%02d", h, m)
+        }
+        return MiloL10n.localize(clean)
+    }
+
+    public static func formatBubbleDisplayTime(
+        _ bubble: BotChatBubble,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> String {
+        let ms = resolveBotBubbleCreatedAtMs(bubble, nowMs: nowMs, calendar: calendar)
+        if ms > 0 {
+            return formatEpochForSidebar(ms, nowMs: nowMs, calendar: calendar)
+        }
+        return MiloL10n.localize(bubble.timestamp)
+    }
+
+    public static func formatStudioArtworkTime(
+        _ art: StudioArtworkItem,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
+        calendar: Calendar = .current
+    ) -> String {
+        if isValidEpochMs(art.createdAtMs, nowMs: nowMs) {
+            return formatEpochForSidebar(art.createdAtMs, nowMs: nowMs, calendar: calendar)
+        }
+        let fromId = extractEpochMsFromId(art.id, nowMs: nowMs)
+        if fromId > 0 {
+            return formatEpochForSidebar(fromId, nowMs: nowMs, calendar: calendar)
+        }
+        return MiloL10n.localize(art.createdAt)
+    }
 }
 
 public struct BotChatBubble: Identifiable, Codable, Equatable, Sendable {
@@ -769,13 +1112,14 @@ public struct BotChatBubble: Identifiable, Codable, Equatable, Sendable {
     public var attachments: [ComposerAttachment]
     public var replyQuote: BotReplyQuote?
     public var forwardRecord: BotForwardRecord?
+    public var proactiveKind: String?
     public var createdAtMs: Int64
 
     enum CodingKeys: String, CodingKey {
         case id, isFromUser, text, timestamp, miniProgramTag, speakerBotId, engineBadge, deliveryStatus
         case thinkingText, activityLabel, reactions, processSteps, isProcessExpanded
         case approvalCard, questionCard, runDiffCard, takeoverCard
-        case isContextResetMarker, attachments, replyQuote, forwardRecord, createdAtMs
+        case isContextResetMarker, attachments, replyQuote, forwardRecord, proactiveKind, createdAtMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -801,7 +1145,14 @@ public struct BotChatBubble: Identifiable, Codable, Equatable, Sendable {
         attachments = try c.decodeIfPresent([ComposerAttachment].self, forKey: .attachments) ?? []
         replyQuote = try c.decodeIfPresent(BotReplyQuote.self, forKey: .replyQuote)
         forwardRecord = try c.decodeIfPresent(BotForwardRecord.self, forKey: .forwardRecord)
-        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? BotTimeFormat.parseLabelToMillis(timestamp)
+        proactiveKind = try c.decodeIfPresent(String.self, forKey: .proactiveKind)
+        let rawCreated = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+        if rawCreated > 0 {
+            createdAtMs = rawCreated
+        } else {
+            let fromId = BotTimeFormat.extractEpochMsFromId(id)
+            createdAtMs = fromId > 0 ? fromId : BotTimeFormat.parseLabelToMillis(timestamp)
+        }
     }
 
     public init(
@@ -826,6 +1177,7 @@ public struct BotChatBubble: Identifiable, Codable, Equatable, Sendable {
         attachments: [ComposerAttachment] = [],
         replyQuote: BotReplyQuote? = nil,
         forwardRecord: BotForwardRecord? = nil,
+        proactiveKind: String? = nil,
         createdAtMs: Int64? = nil
     ) {
         self.id = id
@@ -849,7 +1201,13 @@ public struct BotChatBubble: Identifiable, Codable, Equatable, Sendable {
         self.attachments = attachments
         self.replyQuote = replyQuote
         self.forwardRecord = forwardRecord
-        self.createdAtMs = createdAtMs ?? BotTimeFormat.parseLabelToMillis(timestamp)
+        self.proactiveKind = proactiveKind
+        if let explicitMs = createdAtMs, explicitMs > 0 {
+            self.createdAtMs = explicitMs
+        } else {
+            let fromId = BotTimeFormat.extractEpochMsFromId(id)
+            self.createdAtMs = fromId > 0 ? fromId : BotTimeFormat.parseLabelToMillis(timestamp)
+        }
     }
 }
 
@@ -1156,13 +1514,13 @@ public enum ThemeColorPreset: String, Codable, Sendable, CaseIterable {
 
     public func swatchHex(isDark: Bool, customHex: String) -> String {
         switch self {
-        case .OBSIDIAN: return isDark ? "#282A36" : "#16171D"
+        case .OBSIDIAN: return isDark ? "#2F2F2F" : "#171717"
         case .OCEAN_BLUE: return isDark ? "#2563EB" : "#1A56DB"
         case .EMERALD: return isDark ? "#109872" : "#0F8A68"
         case .TWILIGHT_PURPLE: return isDark ? "#6350EC" : "#5B46E5"
         case .WARM_AMBER: return isDark ? "#C25E0E" : "#B45309"
         case .CRIMSON_ROSE: return isDark ? "#CA1B46" : "#BE123C"
-        case .MIST_SLATE: return isDark ? "#343746" : "#E4E6EC"
+        case .MIST_SLATE: return isDark ? "#3A3A3A" : "#E8E8E8"
         case .CUSTOM: return MiloColorMath.normalizeHex(customHex) ?? "#2563EB"
         }
     }
@@ -1191,41 +1549,41 @@ public enum MiloColorMath {
     }
 
     public static func contrastingInkHex(fillHex: String) -> String {
-        relativeLuminance(hex: fillHex) > 0.42 ? "#0D0D0F" : "#F9FAFB"
+        relativeLuminance(hex: fillHex) > 0.42 ? "#0D0D0D" : "#FFFFFF"
     }
 
     public static func bubbleNeedsContrastOutline(bubbleHex: String, canvasHex: String) -> Bool {
-        abs(relativeLuminance(hex: bubbleHex) - relativeLuminance(hex: canvasHex)) < 0.045
+        abs(relativeLuminance(hex: bubbleHex) - relativeLuminance(hex: canvasHex)) < 0.06
     }
 
     public static func ensureReadableAccentHex(rawHex: String, isDark: Bool) -> String {
-        let normalized = normalizeHex(rawHex) ?? (isDark ? "#E4E7EF" : "#181920")
+        let normalized = normalizeHex(rawHex) ?? (isDark ? "#ECECEC" : "#0D0D0D")
         guard let rgb = parseHexRGB(normalized) else {
-            return isDark ? "#E4E7EF" : "#181920"
+            return isDark ? "#ECECEC" : "#0D0D0D"
         }
         let lum = relativeLuminance(hex: normalized)
         if isDark {
             if lum >= 0.22 { return normalized }
             for step in 1...20 {
                 let t = Double(step) / 20.0
-                let nr = Int((Double(rgb.r) + (244.0 - Double(rgb.r)) * t).rounded()).clamped(to: 0...255)
-                let ng = Int((Double(rgb.g) + (246.0 - Double(rgb.g)) * t).rounded()).clamped(to: 0...255)
-                let nb = Int((Double(rgb.b) + (250.0 - Double(rgb.b)) * t).rounded()).clamped(to: 0...255)
+                let nr = Int((Double(rgb.r) + (236.0 - Double(rgb.r)) * t).rounded()).clamped(to: 0...255)
+                let ng = Int((Double(rgb.g) + (236.0 - Double(rgb.g)) * t).rounded()).clamped(to: 0...255)
+                let nb = Int((Double(rgb.b) + (236.0 - Double(rgb.b)) * t).rounded()).clamped(to: 0...255)
                 let cand = String(format: "#%02X%02X%02X", nr, ng, nb)
                 if relativeLuminance(hex: cand) >= 0.24 { return cand }
             }
-            return "#E4E7EF"
+            return "#ECECEC"
         } else {
             if lum <= 0.36 { return normalized }
             for step in 1...20 {
                 let t = Double(step) / 20.0
-                let nr = Int((Double(rgb.r) + (24.0 - Double(rgb.r)) * t).rounded()).clamped(to: 0...255)
-                let ng = Int((Double(rgb.g) + (25.0 - Double(rgb.g)) * t).rounded()).clamped(to: 0...255)
-                let nb = Int((Double(rgb.b) + (32.0 - Double(rgb.b)) * t).rounded()).clamped(to: 0...255)
+                let nr = Int((Double(rgb.r) + (13.0 - Double(rgb.r)) * t).rounded()).clamped(to: 0...255)
+                let ng = Int((Double(rgb.g) + (13.0 - Double(rgb.g)) * t).rounded()).clamped(to: 0...255)
+                let nb = Int((Double(rgb.b) + (13.0 - Double(rgb.b)) * t).rounded()).clamped(to: 0...255)
                 let cand = String(format: "#%02X%02X%02X", nr, ng, nb)
                 if relativeLuminance(hex: cand) <= 0.34 { return cand }
             }
-            return "#181920"
+            return "#0D0D0D"
         }
     }
 }
@@ -1341,7 +1699,21 @@ public struct ProviderSubscriptionState: Identifiable, Codable, Equatable, Senda
 }
 
 public enum SearchCategory: String, Codable, Sendable, CaseIterable {
-    case ALL, PROJECTS, SCHEDULED_TASKS, SESSIONS, BOTS
+    case ALL, CHATS, BOTS, IMAGES, DOCUMENTS, PROJECTS, TASKS, MINI_PROGRAMS, TOOLS
+
+    public var label: String {
+        switch self {
+        case .ALL: return L("全部", "All")
+        case .CHATS: return L("聊天", "Chats")
+        case .BOTS: return L("Bot", "Bots")
+        case .IMAGES: return L("图像", "Images")
+        case .DOCUMENTS: return L("文档", "Documents")
+        case .PROJECTS: return L("项目", "Projects")
+        case .TASKS: return L("任务", "Tasks")
+        case .MINI_PROGRAMS: return L("小程序", "Mini Apps")
+        case .TOOLS: return L("工具", "Tools")
+        }
+    }
 }
 
 public enum TaskRepeatCadence: String, Codable, Sendable, CaseIterable {
@@ -1523,6 +1895,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
     public var isArchived: Bool
     public var isLocked: Bool
     public var isRunning: Bool
+    public var activeMessageId: String?
     public var hasUnreadCompletion: Bool
     public var parentSessionId: String?
     public var subagentStatus: SubAgentStatus
@@ -1545,7 +1918,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, title, projectId, groupLabel, modelName, updatedAt, messages, providerName, reasoningEffort, permission
         case fastMode, planMode, multiAgentMode, forkedFromLabel, compactedTokensSaved, isPinned, isArchived, isLocked
-        case isRunning, hasUnreadCompletion, parentSessionId, subagentStatus, subagentRoleBadge, isolationBadge
+        case isRunning, activeMessageId, hasUnreadCompletion, parentSessionId, subagentStatus, subagentRoleBadge, isolationBadge
         case diffAdded, diffRemoved, durationLabel, draftText, stagedAttachments, hasCustomTitle, messageSeq, sectionName
         case worktreeStrategy, queuedPrompts, diffFiles, providerSessionId, updatedAtMs
     }
@@ -1571,6 +1944,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
         isArchived = try c.decode(Bool.self, forKey: .isArchived)
         isLocked = try c.decode(Bool.self, forKey: .isLocked)
         isRunning = try c.decode(Bool.self, forKey: .isRunning)
+        activeMessageId = try c.decodeIfPresent(String.self, forKey: .activeMessageId)
         hasUnreadCompletion = try c.decode(Bool.self, forKey: .hasUnreadCompletion)
         parentSessionId = try c.decodeIfPresent(String.self, forKey: .parentSessionId)
         subagentStatus = try c.decode(SubAgentStatus.self, forKey: .subagentStatus)
@@ -1611,6 +1985,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
         isArchived: Bool = false,
         isLocked: Bool = false,
         isRunning: Bool = false,
+        activeMessageId: String? = nil,
         hasUnreadCompletion: Bool = false,
         parentSessionId: String? = nil,
         subagentStatus: SubAgentStatus = .COMPLETED,
@@ -1649,6 +2024,7 @@ public struct ChatSession: Identifiable, Codable, Equatable, Sendable {
         self.isArchived = isArchived
         self.isLocked = isLocked
         self.isRunning = isRunning
+        self.activeMessageId = activeMessageId
         self.hasUnreadCompletion = hasUnreadCompletion
         self.parentSessionId = parentSessionId
         self.subagentStatus = subagentStatus
@@ -1702,6 +2078,38 @@ public struct BotAvatarMeta: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public enum BotProactiveMode: String, Codable, Equatable, Sendable, CaseIterable {
+    case OFF
+    case IMPORTANT_ONLY
+    case SMART
+
+    public var label: String {
+        switch self {
+        case .OFF: return L("关闭", "Off")
+        case .IMPORTANT_ONLY: return L("仅重要事项", "Important Only")
+        case .SMART: return L("聪明伙伴", "Smart Pulse")
+        }
+    }
+
+    public var hint: String {
+        switch self {
+        case .OFF: return L("仅在你提问或显式定时任务时发言", "Only replies when asked or on explicit schedules")
+        case .IMPORTANT_ONLY: return L("发现跨 Bot 冲突、风险或未闭环事项时主动提醒", "Reaches out only for cross-bot conflicts, blockers, or high-value reminders")
+        case .SMART: return L("结合全员 Bot 记忆与联网查证，主动分享有用且有趣的发现", "Proactively shares useful insights & interesting finds using team intel and web search")
+        }
+    }
+}
+
+public func localizedProactiveKindBadge(_ raw: String?) -> String? {
+    switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+    case "ceo_radar": return L("全局雷达", "CEO Radar")
+    case "memory_echo": return L("记忆回响", "Memory Echo")
+    case "serendipity": return L("灵感火花", "Spark")
+    case "delight": return L("小彩蛋", "Delight")
+    default: return nil
+    }
+}
+
 public struct BotContact: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var name: String
@@ -1732,12 +2140,22 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
     public var autoUpdateMemory: Bool
     public var memoryUpdatedAt: String
     public var replyRhythm: BotReplyRhythm
+    public var proactiveMode: BotProactiveMode
+    public var proactiveDailyLimit: Int
+    public var proactiveScoutProvider: String
+    public var proactiveScoutModel: String
+    public var proactiveScoutEffort: ReasoningEffort
+    public var proactiveScoutPermission: ModelPermission
+    public var proactiveScoutFastMode: Bool
+    public var proactiveQuietHours: String
 
     enum CodingKeys: String, CodingKey {
         case id, name, roleTag, category, model, avatarColor, avatarGlyph, isStarred, statusText, handle, hostId
         case providerName, fallbackModel, effort, permission, roleKind, workspacePath, runState, skills, memories
         case cronLabel, authorizedPeerIds, avatarStyle, soulPrompt, fastMode, memoryMarkdown, autoUpdateMemory
         case memoryUpdatedAt, replyRhythm
+        case proactiveMode, proactiveDailyLimit, proactiveScoutProvider, proactiveScoutModel
+        case proactiveScoutEffort, proactiveScoutPermission, proactiveScoutFastMode, proactiveQuietHours
     }
 
     public init(from decoder: Decoder) throws {
@@ -1771,6 +2189,32 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
         autoUpdateMemory = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateMemory) ?? true
         memoryUpdatedAt = try c.decodeIfPresent(String.self, forKey: .memoryUpdatedAt) ?? "对话自动同步"
         replyRhythm = try c.decodeIfPresent(BotReplyRhythm.self, forKey: .replyRhythm) ?? .EFFICIENT
+        let defaultProactive: BotProactiveMode = (roleKind == .DISPATCHER || id == "bot_chief") ? .SMART : .OFF
+        if let rawPM = try c.decodeIfPresent(String.self, forKey: .proactiveMode), !rawPM.isEmpty,
+           let parsedPM = BotProactiveMode(rawValue: rawPM.uppercased()) {
+            proactiveMode = parsedPM
+        } else {
+            proactiveMode = defaultProactive
+        }
+        let rawLimit = try c.decodeIfPresent(Int.self, forKey: .proactiveDailyLimit) ?? 0
+        proactiveDailyLimit = rawLimit > 0 ? min(12, max(1, rawLimit)) : 2
+        proactiveScoutProvider = try c.decodeIfPresent(String.self, forKey: .proactiveScoutProvider) ?? ""
+        proactiveScoutModel = try c.decodeIfPresent(String.self, forKey: .proactiveScoutModel) ?? ""
+        if let rawSE = try c.decodeIfPresent(String.self, forKey: .proactiveScoutEffort),
+           let parsedSE = ReasoningEffort(rawValue: rawSE.uppercased()) {
+            proactiveScoutEffort = parsedSE
+        } else {
+            proactiveScoutEffort = .LOW
+        }
+        if let rawSP = try c.decodeIfPresent(String.self, forKey: .proactiveScoutPermission),
+           let parsedSP = ModelPermission(rawValue: rawSP.uppercased()) {
+            proactiveScoutPermission = parsedSP
+        } else {
+            proactiveScoutPermission = .READ_ONLY
+        }
+        proactiveScoutFastMode = try c.decodeIfPresent(Bool.self, forKey: .proactiveScoutFastMode) ?? false
+        let rawQuiet = try c.decodeIfPresent(String.self, forKey: .proactiveQuietHours) ?? ""
+        proactiveQuietHours = rawQuiet.isEmpty ? "22:30-08:30" : rawQuiet
     }
 
     public init(
@@ -1802,7 +2246,15 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
         memoryMarkdown: String,
         autoUpdateMemory: Bool = true,
         memoryUpdatedAt: String = "对话自动同步",
-        replyRhythm: BotReplyRhythm = .EFFICIENT
+        replyRhythm: BotReplyRhythm = .EFFICIENT,
+        proactiveMode: BotProactiveMode? = nil,
+        proactiveDailyLimit: Int = 2,
+        proactiveScoutProvider: String = "",
+        proactiveScoutModel: String = "",
+        proactiveScoutEffort: ReasoningEffort = .LOW,
+        proactiveScoutPermission: ModelPermission = .READ_ONLY,
+        proactiveScoutFastMode: Bool = false,
+        proactiveQuietHours: String = "22:30-08:30"
     ) {
         self.id = id
         self.name = name
@@ -1833,6 +2285,14 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
         self.autoUpdateMemory = autoUpdateMemory
         self.memoryUpdatedAt = memoryUpdatedAt
         self.replyRhythm = replyRhythm
+        self.proactiveMode = proactiveMode ?? ((roleKind == .DISPATCHER || id == "bot_chief") ? .SMART : .OFF)
+        self.proactiveDailyLimit = proactiveDailyLimit > 0 ? min(12, max(1, proactiveDailyLimit)) : 2
+        self.proactiveScoutProvider = proactiveScoutProvider
+        self.proactiveScoutModel = proactiveScoutModel
+        self.proactiveScoutEffort = proactiveScoutEffort
+        self.proactiveScoutPermission = proactiveScoutPermission
+        self.proactiveScoutFastMode = proactiveScoutFastMode
+        self.proactiveQuietHours = proactiveQuietHours.isEmpty ? "22:30-08:30" : proactiveQuietHours
     }
 }
 
@@ -1912,9 +2372,10 @@ public struct BotConversation: Identifiable, Codable, Equatable, Sendable {
     public var readSeq: Int64
     public var lastReadBubbleId: String
     public var messageSeq: Int64
+    public var updatedAtMs: Int64?
 
     enum CodingKeys: String, CodingKey {
-        case botId, unreadCount, lastTime, messages, id, title, kind, memberBotIds, hostId, projectId
+        case botId, unreadCount, lastTime, updatedAtMs, messages, id, title, kind, memberBotIds, hostId, projectId
         case isPinned, isMuted, runState, liveStatusText, liveEmoji, liveAction, liveEye, discussionMode, topics, activeTopicId, tickets
         case queuedPrompts, draftText, sessionModelOverride, sessionEffortOverride, orderSeq, soulPrompt
         case hasCustomTitle, sideChats, activeSideChatId, sessionProviderOverride, sessionPermissionOverride
@@ -1959,6 +2420,7 @@ public struct BotConversation: Identifiable, Codable, Equatable, Sendable {
         readSeq = try c.decodeIfPresent(Int64.self, forKey: .readSeq) ?? 0
         lastReadBubbleId = try c.decodeIfPresent(String.self, forKey: .lastReadBubbleId) ?? ""
         messageSeq = try c.decodeIfPresent(Int64.self, forKey: .messageSeq) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
     }
 
     public init(
@@ -1997,7 +2459,8 @@ public struct BotConversation: Identifiable, Codable, Equatable, Sendable {
         sessionFastModeOverride: Bool? = nil,
         readSeq: Int64 = 0,
         lastReadBubbleId: String = "",
-        messageSeq: Int64 = 0
+        messageSeq: Int64 = 0,
+        updatedAtMs: Int64? = nil
     ) {
         self.botId = botId
         self.unreadCount = unreadCount
@@ -2035,6 +2498,7 @@ public struct BotConversation: Identifiable, Codable, Equatable, Sendable {
         self.readSeq = readSeq
         self.lastReadBubbleId = lastReadBubbleId
         self.messageSeq = messageSeq
+        self.updatedAtMs = updatedAtMs
     }
 }
 
@@ -2362,22 +2826,312 @@ public struct PluginExtension: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public enum SearchImageSource: String, Equatable, Sendable {
+    case STUDIO_ARTWORK
+    case CHAT_ATTACHMENT
+    case BOT_ATTACHMENT
+
+    public var label: String {
+        switch self {
+        case .STUDIO_ARTWORK: return L("AI 绘画", "AI Drawing")
+        case .CHAT_ATTACHMENT: return L("聊天图片", "Chat Image")
+        case .BOT_ATTACHMENT: return L("Bot 图片", "Bot Image")
+        }
+    }
+}
+
+public enum SearchImageScopeFilter: String, Equatable, Sendable, CaseIterable {
+    case ALL, STUDIO_ONLY, CONVERSATION_ONLY
+}
+
+public enum SearchBotScopeFilter: String, Equatable, Sendable, CaseIterable {
+    case ALL, CONTACTS_ONLY, MESSAGES_ONLY
+}
+
+public enum SearchToolScopeFilter: String, Equatable, Sendable, CaseIterable {
+    case ALL, STUDIOS_ONLY, ENABLED_PLUGINS_ONLY
+}
+
+public struct SearchFilterOptions: Equatable, Sendable {
+    public var includeArchivedChats: Bool
+    public var imageScope: SearchImageScopeFilter
+    public var botScope: SearchBotScopeFilter
+    public var toolScope: SearchToolScopeFilter
+
+    public init(
+        includeArchivedChats: Bool = true,
+        imageScope: SearchImageScopeFilter = .ALL,
+        botScope: SearchBotScopeFilter = .ALL,
+        toolScope: SearchToolScopeFilter = .ALL
+    ) {
+        self.includeArchivedChats = includeArchivedChats
+        self.imageScope = imageScope
+        self.botScope = botScope
+        self.toolScope = toolScope
+    }
+
+    public func hasActiveFilter(for category: SearchCategory) -> Bool {
+        switch category {
+        case .ALL, .CHATS: return !includeArchivedChats
+        case .BOTS: return botScope != .ALL
+        case .IMAGES: return imageScope != .ALL
+        case .TOOLS: return toolScope != .ALL
+        default: return false
+        }
+    }
+}
+
+public struct SearchImageHit: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var subtitle: String
+    public var source: SearchImageSource
+    public var fileName: String
+    public var localPath: String?
+    public var remotePath: String?
+    public var sessionId: String?
+    public var botConversationId: String?
+    public var botTopicId: String?
+    public var botBubbleId: String?
+    public var createdAtMs: Int64
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        source: SearchImageSource,
+        fileName: String,
+        localPath: String? = nil,
+        remotePath: String? = nil,
+        sessionId: String? = nil,
+        botConversationId: String? = nil,
+        botTopicId: String? = nil,
+        botBubbleId: String? = nil,
+        createdAtMs: Int64 = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.source = source
+        self.fileName = fileName
+        self.localPath = localPath
+        self.remotePath = remotePath
+        self.sessionId = sessionId
+        self.botConversationId = botConversationId
+        self.botTopicId = botTopicId
+        self.botBubbleId = botBubbleId
+        self.createdAtMs = createdAtMs
+    }
+}
+
+public struct SearchDocumentHit: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var subtitle: String
+    public var extensionBadge: String
+    public var localPath: String?
+    public var remotePath: String?
+    public var diffPath: String?
+    public var sessionId: String?
+    public var botConversationId: String?
+    public var botTopicId: String?
+    public var botBubbleId: String?
+    public var createdAtMs: Int64
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        extensionBadge: String,
+        localPath: String? = nil,
+        remotePath: String? = nil,
+        diffPath: String? = nil,
+        sessionId: String? = nil,
+        botConversationId: String? = nil,
+        botTopicId: String? = nil,
+        botBubbleId: String? = nil,
+        createdAtMs: Int64 = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.extensionBadge = extensionBadge
+        self.localPath = localPath
+        self.remotePath = remotePath
+        self.diffPath = diffPath
+        self.sessionId = sessionId
+        self.botConversationId = botConversationId
+        self.botTopicId = botTopicId
+        self.botBubbleId = botBubbleId
+        self.createdAtMs = createdAtMs
+    }
+}
+
+public struct SearchBotMessageHit: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var conversationId: String
+    public var conversationTitle: String
+    public var isGroup: Bool
+    public var topicId: String?
+    public var topicTitle: String?
+    public var sideChatId: String?
+    public var sideChatTitle: String?
+    public var bubbleId: String
+    public var senderName: String
+    public var speakerBot: BotContact?
+    public var snippet: String
+    public var timestamp: String
+    public var createdAtMs: Int64
+
+    public init(
+        id: String,
+        conversationId: String,
+        conversationTitle: String,
+        isGroup: Bool,
+        topicId: String? = nil,
+        topicTitle: String? = nil,
+        sideChatId: String? = nil,
+        sideChatTitle: String? = nil,
+        bubbleId: String,
+        senderName: String,
+        speakerBot: BotContact? = nil,
+        snippet: String,
+        timestamp: String,
+        createdAtMs: Int64 = 0
+    ) {
+        self.id = id
+        self.conversationId = conversationId
+        self.conversationTitle = conversationTitle
+        self.isGroup = isGroup
+        self.topicId = topicId
+        self.topicTitle = topicTitle
+        self.sideChatId = sideChatId
+        self.sideChatTitle = sideChatTitle
+        self.bubbleId = bubbleId
+        self.senderName = senderName
+        self.speakerBot = speakerBot
+        self.snippet = snippet
+        self.timestamp = timestamp
+        self.createdAtMs = createdAtMs
+    }
+}
+
+public enum SearchToolKind: String, Equatable, Sendable {
+    case STUDIO
+    case PLUGIN
+}
+
+public struct SearchToolHit: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var kind: SearchToolKind
+    public var title: String
+    public var subtitle: String
+    public var badge: String
+    public var icon: AppIconName
+    public var accentHex: String
+    public var tile: PinnableTile?
+    public var plugin: PluginExtension?
+
+    public init(
+        id: String,
+        kind: SearchToolKind,
+        title: String,
+        subtitle: String,
+        badge: String,
+        icon: AppIconName,
+        accentHex: String,
+        tile: PinnableTile? = nil,
+        plugin: PluginExtension? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.subtitle = subtitle
+        self.badge = badge
+        self.icon = icon
+        self.accentHex = accentHex
+        self.tile = tile
+        self.plugin = plugin
+    }
+}
+
 public struct WorkspaceSearchResult: Equatable, Sendable {
     public var projects: [ProjectItem]
     public var scheduledTasks: [ScheduledTaskItem]
     public var sessions: [ChatSession]
+    public var sessionSnippets: [String: String]
     public var bots: [BotContact]
+    public var botMessages: [SearchBotMessageHit]
+    public var images: [SearchImageHit]
+    public var documents: [SearchDocumentHit]
+    public var miniPrograms: [MiniProgramItem]
+    public var tools: [SearchToolHit]
+
+    public var isEmpty: Bool {
+        projects.isEmpty && scheduledTasks.isEmpty && sessions.isEmpty &&
+        bots.isEmpty && botMessages.isEmpty && images.isEmpty &&
+        documents.isEmpty && miniPrograms.isEmpty && tools.isEmpty
+    }
 
     public init(
-        projects: [ProjectItem],
-        scheduledTasks: [ScheduledTaskItem],
-        sessions: [ChatSession],
-        bots: [BotContact]
+        projects: [ProjectItem] = [],
+        scheduledTasks: [ScheduledTaskItem] = [],
+        sessions: [ChatSession] = [],
+        sessionSnippets: [String: String] = [:],
+        bots: [BotContact] = [],
+        botMessages: [SearchBotMessageHit] = [],
+        images: [SearchImageHit] = [],
+        documents: [SearchDocumentHit] = [],
+        miniPrograms: [MiniProgramItem] = [],
+        tools: [SearchToolHit] = []
     ) {
         self.projects = projects
         self.scheduledTasks = scheduledTasks
         self.sessions = sessions
+        self.sessionSnippets = sessionSnippets
         self.bots = bots
+        self.botMessages = botMessages
+        self.images = images
+        self.documents = documents
+        self.miniPrograms = miniPrograms
+        self.tools = tools
+    }
+}
+
+public struct RecentMediaCardItem: Identifiable, Equatable, Sendable {
+    public var id: String
+    public var title: String
+    public var subtitle: String
+    public var isImage: Bool
+    public var badge: String
+    public var localPath: String?
+    public var remotePath: String?
+    public var createdAtMs: Int64
+    public var imageHit: SearchImageHit?
+    public var documentHit: SearchDocumentHit?
+
+    public init(
+        id: String,
+        title: String,
+        subtitle: String,
+        isImage: Bool,
+        badge: String,
+        localPath: String? = nil,
+        remotePath: String? = nil,
+        createdAtMs: Int64 = 0,
+        imageHit: SearchImageHit? = nil,
+        documentHit: SearchDocumentHit? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.subtitle = subtitle
+        self.isImage = isImage
+        self.badge = badge
+        self.localPath = localPath
+        self.remotePath = remotePath
+        self.createdAtMs = createdAtMs
+        self.imageHit = imageHit
+        self.documentHit = documentHit
     }
 }
 

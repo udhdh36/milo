@@ -599,18 +599,17 @@ func (s *Server) handlePairLanding(w http.ResponseWriter, r *http.Request) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Milo Mobile Pairing</title>
 <style>
-body{font-family:-apple-system,system-ui,sans-serif;background:#0e1015;color:#eef1f6;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}
-.card{max-width:420px;width:100%;background:#171a22;border:1px solid #2b303c;border-radius:18px;padding:24px;box-sizing:border-box}
-h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#9ba3b4;line-height:1.5;margin:0 0 18px}
-.btn{display:block;width:100%;text-align:center;background:#1f6f58;color:#fff;text-decoration:none;font-weight:600;padding:12px 16px;border-radius:12px;border:0;font-size:15px;cursor:pointer;box-sizing:border-box}
-.sub{background:#232834;margin-top:10px}
-code{display:block;word-break:break-all;background:#0c0e13;padding:10px;border-radius:10px;font-size:12px;color:#8ad4b8;margin-top:14px}
+body{font-family:-apple-system,system-ui,sans-serif;background:#212121;color:#ececec;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}
+.card{max-width:420px;width:100%;background:#282828;border:1px solid #3a3a3a;border-radius:18px;padding:24px;box-sizing:border-box}
+h1{font-size:20px;margin:0 0 16px}
+.btn{display:block;width:100%;text-align:center;background:#ececec;color:#0d0d0d;text-decoration:none;font-weight:600;padding:12px 16px;border-radius:12px;border:0;font-size:15px;cursor:pointer;box-sizing:border-box}
+.sub{background:#303030;color:#ececec;margin-top:10px}
+code{display:block;word-break:break-all;background:#171717;padding:10px;border-radius:10px;font-size:12px;color:#b4b4b4;margin-top:14px}
 </style>
 </head>
 <body>
 <div class="card">
 <h1>Connect to Milo Desktop Workspace</h1>
-<p>The pairing secret stays strictly in the URL fragment and is never logged by any server. Tap below to open the Milo mobile app and complete end-to-end encrypted pairing.</p>
 <a id="openBtn" class="btn" href="milo://pair">Open Milo App</a>
 <button id="copyBtn" class="btn sub" type="button">Copy Pairing Link</button>
 <code id="uriBox"></code>
@@ -640,18 +639,17 @@ code{display:block;word-break:break-all;background:#0c0e13;padding:10px;border-r
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Milo 手机配对</title>
 <style>
-body{font-family:-apple-system,system-ui,sans-serif;background:#0e1015;color:#eef1f6;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}
-.card{max-width:420px;width:100%;background:#171a22;border:1px solid #2b303c;border-radius:18px;padding:24px;box-sizing:border-box}
-h1{font-size:20px;margin:0 0 8px}p{font-size:14px;color:#9ba3b4;line-height:1.5;margin:0 0 18px}
-.btn{display:block;width:100%;text-align:center;background:#1f6f58;color:#fff;text-decoration:none;font-weight:600;padding:12px 16px;border-radius:12px;border:0;font-size:15px;cursor:pointer;box-sizing:border-box}
-.sub{background:#232834;margin-top:10px}
-code{display:block;word-break:break-all;background:#0c0e13;padding:10px;border-radius:10px;font-size:12px;color:#8ad4b8;margin-top:14px}
+body{font-family:-apple-system,system-ui,sans-serif;background:#212121;color:#ececec;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}
+.card{max-width:420px;width:100%;background:#282828;border:1px solid #3a3a3a;border-radius:18px;padding:24px;box-sizing:border-box}
+h1{font-size:20px;margin:0 0 16px}
+.btn{display:block;width:100%;text-align:center;background:#ececec;color:#0d0d0d;text-decoration:none;font-weight:600;padding:12px 16px;border-radius:12px;border:0;font-size:15px;cursor:pointer;box-sizing:border-box}
+.sub{background:#303030;color:#ececec;margin-top:10px}
+code{display:block;word-break:break-all;background:#171717;padding:10px;border-radius:10px;font-size:12px;color:#b4b4b4;margin-top:14px}
 </style>
 </head>
 <body>
 <div class="card">
 <h1>连接 Milo 电脑工作区</h1>
-<p>配对密钥仅保存在 URL Fragment 中，不会经过服务器记录。点击下方按钮唤起手机端 Milo App 完成端到端加密配对。</p>
 <a id="openBtn" class="btn" href="milo://pair">打开 Milo App</a>
 <button id="copyBtn" class="btn sub" type="button">复制配对链接</button>
 <code id="uriBox"></code>
@@ -1326,15 +1324,35 @@ func isAsyncLongRPC(method string) bool {
 		"http.proxy",
 		"tunnel.status", "tunnel.start", "tunnel.stop", "tunnel.configure",
 		"attachment.upload", "attachment.uploadChunk", "attachment.uploadAbort",
-		"attachment.fetch", "attachment.fetchChunk", "attachment.thumb",
-		"browser.takeover.attach", "browser.takeover.resize",
-		"browser.takeover.fillCredentials", "browser.takeover.snapshot",
-		"browser.takeover.setControl", "browser.takeover.stop",
-		"bot.openBrowserTakeover":
+		"attachment.fetch", "attachment.fetchChunk", "attachment.thumb":
 		return true
 	default:
 		return false
 	}
+}
+
+// isBrowserOrderedRPC routes interactive browser takeover lifecycle & input commands into a
+// dedicated per-connection FIFO lane (browserCh) so:
+//  1. hello / session.upsert / botConv.upsert / git.status never delay taps, keys, or scrolls;
+//  2. attach -> resize -> input -> setControl -> detach execute strictly in wire order (detach can
+//     never overtake a subsequent attach!).
+func isBrowserOrderedRPC(method string) bool {
+	switch method {
+	case "browser.takeover.attach",
+		"browser.takeover.detach",
+		"browser.takeover.resize",
+		"browser.takeover.setControl",
+		"browser.takeover.input",
+		"browser.takeover.fillCredentials",
+		"browser.takeover.stop":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBrowserAsyncRPC(method string) bool {
+	return method == "browser.takeover.snapshot" || method == "bot.openBrowserTakeover"
 }
 
 type wsOutMsg struct {
@@ -1349,6 +1367,7 @@ type wsClient struct {
 	latestBrowserBin atomic.Pointer[[]byte]
 	browserFrameWake chan struct{}
 	rpcCh            chan proto.RpcEnvelope
+	browserCh        chan proto.RpcEnvelope
 	asyncSem         chan struct{}
 	done             chan struct{}
 	once             sync.Once
@@ -1611,8 +1630,8 @@ func (c *wsClient) binarySendFunc() func([]byte) bool {
 	return c.TrySendBestEffortBinary
 }
 
-// coalesceQueuedScrollRPC merges back-to-back queued "scroll", "touchMove", or "mouseMove" inputs
-// for the same browser session so high-RTT TCP bursts never starve subsequent taps or ACKs.
+// coalesceQueuedScrollRPC merges back-to-back queued fire-and-forget "scroll", "touchMove", "mouseMove",
+// or "text" inputs for the same browser session so high-RTT TCP bursts never starve subsequent taps or keys.
 func coalesceQueuedScrollRPC(ch chan proto.RpcEnvelope, first proto.RpcEnvelope) (proto.RpcEnvelope, *proto.RpcEnvelope) {
 	if ch == nil || first.Method != "browser.takeover.input" || first.ID != "" {
 		return first, nil
@@ -1622,7 +1641,7 @@ func coalesceQueuedScrollRPC(ch chan proto.RpcEnvelope, first proto.RpcEnvelope)
 		return first, nil
 	}
 	act1 := strings.ToLower(strings.TrimSpace(p1.Action))
-	if act1 != "scroll" && act1 != "touchmove" && act1 != "mousemove" {
+	if act1 != "scroll" && act1 != "touchmove" && act1 != "mousemove" && act1 != "text" {
 		return first, nil
 	}
 	merged := false
@@ -1634,14 +1653,17 @@ func coalesceQueuedScrollRPC(ch chan proto.RpcEnvelope, first proto.RpcEnvelope)
 				if json.Unmarshal(next.Params, &p2) == nil &&
 					strings.ToLower(strings.TrimSpace(p2.Action)) == act1 &&
 					p2.SessionID == p1.SessionID {
-					if act1 == "scroll" {
+					switch act1 {
+					case "scroll":
 						p1.DeltaX += p2.DeltaX
 						p1.DeltaY += p2.DeltaY
 						if p2.X != 0 || p2.Y != 0 {
 							p1.X = p2.X
 							p1.Y = p2.Y
 						}
-					} else {
+					case "text":
+						p1.Text += p2.Text
+					default:
 						p1.X = p2.X
 						p1.Y = p2.Y
 					}
@@ -1689,6 +1711,23 @@ func (c *wsClient) enqueueRPC(env proto.RpcEnvelope) {
 		}
 		return
 	}
+	if isBrowserOrderedRPC(env.Method) {
+		if c.browserCh != nil {
+			select {
+			case c.browserCh <- env:
+				return
+			case <-c.done:
+				return
+			default:
+				go c.srv.dispatchRPC(c, env)
+				return
+			}
+		}
+	}
+	if isBrowserAsyncRPC(env.Method) {
+		go c.srv.dispatchRPC(c, env)
+		return
+	}
 	if isAsyncLongRPC(env.Method) {
 		go func() {
 			if c.asyncSem != nil {
@@ -1712,6 +1751,26 @@ func (c *wsClient) enqueueRPC(env proto.RpcEnvelope) {
 	case <-c.done:
 	default:
 		go c.srv.dispatchRPC(c, env)
+	}
+}
+
+func (c *wsClient) browserLoop() {
+	var carry *proto.RpcEnvelope
+	for {
+		var env proto.RpcEnvelope
+		if carry != nil {
+			env = *carry
+			carry = nil
+		} else {
+			select {
+			case <-c.done:
+				return
+			case env = <-c.browserCh:
+			}
+		}
+		merged, next := coalesceQueuedScrollRPC(c.browserCh, env)
+		carry = next
+		c.srv.dispatchRPC(c, merged)
 	}
 }
 
@@ -1862,6 +1921,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		send:             make(chan wsOutMsg, 512),
 		browserFrameWake: make(chan struct{}, 1),
 		rpcCh:            make(chan proto.RpcEnvelope, 128),
+		browserCh:        make(chan proto.RpcEnvelope, 256),
 		asyncSem:         make(chan struct{}, 8),
 		done:             make(chan struct{}),
 		requireAuth:      !trustedLoopback,
@@ -1874,6 +1934,7 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	s.registerWSClient(cl)
 	go cl.writeLoop()
 	go cl.rpcLoop()
+	go cl.browserLoop()
 
 	// Only direct unproxied loopback connections without ?e2ee=1 receive an immediate unencrypted snapshot;
 	// remote/tunnel/proxied or ?e2ee=1 clients receive state and subscribe only after upgrade/RPC.
@@ -2021,6 +2082,7 @@ type relayPeerSubscriber struct {
 	latestBrowserBin atomic.Pointer[[]byte]
 	browserFrameWake chan struct{}
 	rpcCh            chan proto.RpcEnvelope
+	browserCh        chan proto.RpcEnvelope
 	asyncSem         chan struct{}
 	done             chan struct{}
 	once             sync.Once
@@ -2149,6 +2211,33 @@ func (p *relayPeerSubscriber) enqueueRPC(srv *Server, env proto.RpcEnvelope) {
 		}
 		return
 	}
+	if isBrowserOrderedRPC(env.Method) && p.browserCh != nil {
+		select {
+		case p.browserCh <- env:
+			return
+		case <-p.done:
+			return
+		default:
+			go func() {
+				resEnv := srv.executeRelayPeerRPC(p, env)
+				if env.ID != "" || resEnv.Type != proto.EventRpcResult {
+					resBytes, _ := json.Marshal(resEnv)
+					p.SendBytes(resBytes)
+				}
+			}()
+			return
+		}
+	}
+	if isBrowserAsyncRPC(env.Method) {
+		go func() {
+			resEnv := srv.executeRelayPeerRPC(p, env)
+			if env.ID != "" || resEnv.Type != proto.EventRpcResult {
+				resBytes, _ := json.Marshal(resEnv)
+				p.SendBytes(resBytes)
+			}
+		}()
+		return
+	}
 	if isAsyncLongRPC(env.Method) {
 		go func() {
 			if p.asyncSem != nil {
@@ -2237,9 +2326,36 @@ func (p *relayPeerSubscriber) rpcLoop(srv *Server) {
 	}
 }
 
+func (p *relayPeerSubscriber) browserLoop(srv *Server) {
+	var carry *proto.RpcEnvelope
+	for {
+		var reqEnv proto.RpcEnvelope
+		if carry != nil {
+			reqEnv = *carry
+			carry = nil
+		} else {
+			select {
+			case <-p.done:
+				return
+			case reqEnv = <-p.browserCh:
+			}
+		}
+		merged, next := coalesceQueuedScrollRPC(p.browserCh, reqEnv)
+		carry = next
+		resEnv := srv.executeRelayPeerRPC(p, merged)
+		if merged.ID != "" || resEnv.Type != proto.EventRpcResult {
+			resBytes, _ := json.Marshal(resEnv)
+			p.SendBytes(resBytes)
+		}
+	}
+}
+
 func (p *relayPeerSubscriber) run(srv *Server) {
 	defer p.close(srv)
 	go p.rpcLoop(srv)
+	if p.browserCh != nil {
+		go p.browserLoop(srv)
+	}
 	for {
 		// Priority drain: flush control/RPC/sync payloads ahead of best-effort browser frames.
 		select {
@@ -2428,6 +2544,7 @@ func (s *Server) StartRelayClient(ctx context.Context, relayAddr, relayPath stri
 						send:             make(chan []byte, 512),
 						browserFrameWake: make(chan struct{}, 1),
 						rpcCh:            make(chan proto.RpcEnvelope, 128),
+						browserCh:        make(chan proto.RpcEnvelope, 256),
 						asyncSem:         make(chan struct{}, 8),
 						done:             make(chan struct{}),
 					}
@@ -3214,6 +3331,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					}
 					// Preserve live daemon-owned runtime state so metadata edits (pin/rename/draft) never clobber an active turn.
 					sess.IsRunning = existing.IsRunning
+					sess.ActiveMessageID = existing.ActiveMessageID
 					if existing.WorktreePath != "" {
 						sess.WorktreePath = existing.WorktreePath
 					}
@@ -3999,12 +4117,48 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		if err := json.Unmarshal(env.Params, &bot); err != nil {
 			return reply(nil, err.Error())
 		}
+		if bot.CronLabel != nil {
+			cleaned := orchestrator.HumanizeCronLabel(*bot.CronLabel)
+			if cleaned == "" {
+				bot.CronLabel = nil
+			} else {
+				bot.CronLabel = &cleaned
+			}
+		}
+		var rawBotFields map[string]json.RawMessage
+		_ = json.Unmarshal(env.Params, &rawBotFields)
 		var savedBot proto.BotContact
 		s.Store.MutateAndEmit("botUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.Bots {
 				if d.Bots[i].ID == bot.ID {
-					prevProv := strings.TrimSpace(d.Bots[i].ProviderName)
+					prev := d.Bots[i]
+					prevProv := strings.TrimSpace(prev.ProviderName)
 					nextProv := strings.TrimSpace(bot.ProviderName)
+					// Preserve proactive fields when older clients send bot.upsert without them.
+					if _, has := rawBotFields["proactiveMode"]; !has && bot.ProactiveMode == "" {
+						bot.ProactiveMode = prev.ProactiveMode
+					}
+					if _, has := rawBotFields["proactiveDailyLimit"]; !has && bot.ProactiveDailyLimit == 0 {
+						bot.ProactiveDailyLimit = prev.ProactiveDailyLimit
+					}
+					if _, has := rawBotFields["proactiveScoutProvider"]; !has && bot.ProactiveScoutProvider == "" {
+						bot.ProactiveScoutProvider = prev.ProactiveScoutProvider
+					}
+					if _, has := rawBotFields["proactiveScoutModel"]; !has && bot.ProactiveScoutModel == "" {
+						bot.ProactiveScoutModel = prev.ProactiveScoutModel
+					}
+					if _, has := rawBotFields["proactiveScoutEffort"]; !has && bot.ProactiveScoutEffort == "" {
+						bot.ProactiveScoutEffort = prev.ProactiveScoutEffort
+					}
+					if _, has := rawBotFields["proactiveScoutPermission"]; !has && bot.ProactiveScoutPermission == "" {
+						bot.ProactiveScoutPermission = prev.ProactiveScoutPermission
+					}
+					if _, has := rawBotFields["proactiveScoutFastMode"]; !has && !bot.ProactiveScoutFastMode {
+						bot.ProactiveScoutFastMode = prev.ProactiveScoutFastMode
+					}
+					if _, has := rawBotFields["proactiveQuietHours"]; !has && bot.ProactiveQuietHours == "" {
+						bot.ProactiveQuietHours = prev.ProactiveQuietHours
+					}
 					d.Bots[i] = bot
 					if prevProv != "" && nextProv != "" && !strings.EqualFold(prevProv, nextProv) {
 						for ci := range d.BotConversations {
@@ -4029,7 +4183,88 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		})
 		s.Store.SyncBotFiles(savedBot)
 		s.Engine.SyncBotCronToggle(savedBot)
+		s.Engine.SyncBotProactiveFromContact(savedBot)
 		return reply(savedBot, "")
+
+	case "bot.proactive.get":
+		var p struct {
+			BotID string `json:"botId"`
+		}
+		if err := json.Unmarshal(env.Params, &p); err != nil {
+			return reply(nil, err.Error())
+		}
+		view, err := s.Engine.GetBotProactiveConfigView(strings.TrimSpace(p.BotID))
+		if err != nil {
+			return reply(nil, err.Error())
+		}
+		return reply(view, "")
+
+	case "bot.proactive.update":
+		var p struct {
+			BotID            string   `json:"botId"`
+			Mode             *string  `json:"mode,omitempty"`
+			DailyLimit       *int     `json:"dailyLimit,omitempty"`
+			ScoutProvider    *string  `json:"scoutProvider,omitempty"`
+			ScoutModel       *string  `json:"scoutModel,omitempty"`
+			ScoutEffort      *string  `json:"scoutEffort,omitempty"`
+			ScoutPermission  *string  `json:"scoutPermission,omitempty"`
+			ScoutFastMode    *bool    `json:"scoutFastMode,omitempty"`
+			QuietHours       *string  `json:"quietHours,omitempty"`
+			MinGapHours      *int     `json:"minGapHours,omitempty"`
+			IdleAfterChatMin *int     `json:"idleAfterChatMin,omitempty"`
+			Sources          []string `json:"sources,omitempty"`
+			NotesMarkdown    *string  `json:"notesMarkdown,omitempty"`
+			AppendLike       string   `json:"appendLike,omitempty"`
+			AppendDislike    string   `json:"appendDislike,omitempty"`
+		}
+		if err := json.Unmarshal(env.Params, &p); err != nil {
+			return reply(nil, err.Error())
+		}
+		var rawMap map[string]json.RawMessage
+		_ = json.Unmarshal(env.Params, &rawMap)
+		_, sourcesSet := rawMap["sources"]
+		view, err := s.Engine.UpdateBotProactiveConfig(strings.TrimSpace(p.BotID), orchestrator.ProactiveUpdatePatch{
+			Mode:             p.Mode,
+			DailyLimit:       p.DailyLimit,
+			ScoutProvider:    p.ScoutProvider,
+			ScoutModel:       p.ScoutModel,
+			ScoutEffort:      p.ScoutEffort,
+			ScoutPermission:  p.ScoutPermission,
+			ScoutFastMode:    p.ScoutFastMode,
+			QuietHours:       p.QuietHours,
+			MinGapHours:      p.MinGapHours,
+			IdleAfterChatMin: p.IdleAfterChatMin,
+			Sources:          p.Sources,
+			SourcesSet:       sourcesSet,
+			NotesMarkdown:    p.NotesMarkdown,
+			AppendLike:       p.AppendLike,
+			AppendDislike:    p.AppendDislike,
+		})
+		if err != nil {
+			return reply(nil, err.Error())
+		}
+		return reply(view, "")
+
+	case "bot.proactive.trigger":
+		var p struct {
+			BotID string `json:"botId"`
+			Force *bool  `json:"force,omitempty"`
+		}
+		if err := json.Unmarshal(env.Params, &p); err != nil {
+			return reply(nil, err.Error())
+		}
+		botID := strings.TrimSpace(p.BotID)
+		if botID == "" {
+			return reply(nil, "botId is required")
+		}
+		force := true
+		if p.Force != nil {
+			force = *p.Force
+		}
+		go func() {
+			_, _ = s.Engine.TriggerBotProactiveNow(context.Background(), botID, force)
+		}()
+		return reply(map[string]any{"started": true, "botId": botID}, "")
 
 	case "bot.delete":
 		var p struct {
@@ -4067,6 +4302,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		// Composer drafts are strictly local per-device UI state; never store or echo stale drafts.
 		store.ClearBotConvDrafts(&conv)
 		store.SanitizeBotConvReplayDuplicates(&conv)
+		store.BackfillBotConvBubbleTimestamps(&conv)
 		if conv.UnreadCount < 0 {
 			conv.UnreadCount = 0
 		}
@@ -4082,7 +4318,18 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			}
 			for i := range nextSlice {
 				prev, ok := prevByID[nextSlice[i].ID]
-				if !ok || prev.TakeoverCard == nil || nextSlice[i].TakeoverCard == nil {
+				if !ok {
+					if nextSlice[i].CreatedAtMs <= 0 {
+						nextSlice[i].CreatedAtMs = store.ExtractEpochMsFromID(nextSlice[i].ID)
+					}
+					continue
+				}
+				if nextSlice[i].CreatedAtMs <= 0 && prev.CreatedAtMs > 0 {
+					nextSlice[i].CreatedAtMs = prev.CreatedAtMs
+				} else if nextSlice[i].CreatedAtMs <= 0 {
+					nextSlice[i].CreatedAtMs = store.ExtractEpochMsFromID(nextSlice[i].ID)
+				}
+				if prev.TakeoverCard == nil || nextSlice[i].TakeoverCard == nil {
 					continue
 				}
 				tc := nextSlice[i].TakeoverCard
@@ -4245,11 +4492,43 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					} else if conv.LastReadBubbleID == "" && existing.LastReadBubbleID != "" && conv.UnreadCount == 0 {
 						conv.LastReadBubbleID = existing.LastReadBubbleID
 					}
+					if isActive || staleMsgCopy {
+						if existing.UpdatedAtMs > conv.UpdatedAtMs {
+							conv.UpdatedAtMs = existing.UpdatedAtMs
+						}
+					} else {
+						hasAnyBubbles := len(conv.Messages) > 0
+						for ti := range conv.Topics {
+							if len(conv.Topics[ti].Messages) > 0 {
+								hasAnyBubbles = true
+								break
+							}
+						}
+						for si := range conv.SideChats {
+							if len(conv.SideChats[si].Messages) > 0 {
+								hasAnyBubbles = true
+								break
+							}
+						}
+						if !hasAnyBubbles && conv.LastTime == "就绪" {
+							conv.UpdatedAtMs = 0
+						} else {
+							if resolved := store.ResolveBotConvUpdatedAtMs(conv); resolved > conv.UpdatedAtMs {
+								conv.UpdatedAtMs = resolved
+							}
+							if conv.UpdatedAtMs <= 0 && existing.UpdatedAtMs > 0 && hasAnyBubbles {
+								conv.UpdatedAtMs = existing.UpdatedAtMs
+							}
+						}
+					}
 					d.BotConversations[i] = conv
 					cp := store.CloneBotConv(conv)
 					savedConv = cp
 					return proto.DeltaPatch{BotConv: &cp}
 				}
+			}
+			if resolved := store.ResolveBotConvUpdatedAtMs(conv); resolved > conv.UpdatedAtMs {
+				conv.UpdatedAtMs = resolved
 			}
 			d.BotConversations = append([]proto.BotConversation{conv}, d.BotConversations...)
 			cp := store.CloneBotConv(conv)
@@ -4959,6 +5238,14 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			return reply(nil, err.Error())
 		}
 		return reply(res, "")
+
+	case "studio.artwork.delete":
+		var p struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal(env.Params, &p)
+		ok := s.Store.DeleteStudioArtwork(p.ID)
+		return reply(map[string]any{"ok": ok, "deleted": ok}, "")
 
 	case "llm.quick":
 		var p struct {

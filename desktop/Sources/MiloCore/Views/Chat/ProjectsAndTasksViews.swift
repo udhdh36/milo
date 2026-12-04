@@ -29,15 +29,15 @@ public struct ProjectFormSheetView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(initialProject == nil ? "新建研发项目" : "编辑项目")
+                Text(initialProject == nil ? L("新建研发项目", "New Project") : L("编辑项目", "Edit Project"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
                 MiloIconButton(icon: .CLOSE, size: 14, action: onClose)
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("项目名称").font(.system(size: MiloTypography.sm, weight: .semibold))
-                TextField("例如 milo-native-mac", text: $name)
+                Text(L("项目名称", "Project Name")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                TextField(L("例如 milo-native-mac", "e.g. milo-native-mac"), text: $name)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(10)
@@ -45,8 +45,8 @@ public struct ProjectFormSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("目标与描述").font(.system(size: MiloTypography.sm, weight: .semibold))
-                TextField("简要描述仓库定位或当前里程碑", text: $subtitle)
+                Text(L("目标与描述", "Goal & Description")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                TextField(L("简要描述仓库定位或当前里程碑", "Briefly describe the repo or current milestone"), text: $subtitle)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(10)
@@ -55,7 +55,7 @@ public struct ProjectFormSheetView: View {
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("默认分支").font(.system(size: MiloTypography.sm, weight: .semibold))
+                    Text(L("默认分支", "Default Branch")).font(.system(size: MiloTypography.sm, weight: .semibold))
                     TextField("main", text: $branch)
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.base))
@@ -63,7 +63,7 @@ public struct ProjectFormSheetView: View {
                         .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("工作区路径（可选）").font(.system(size: MiloTypography.sm, weight: .semibold))
+                    Text(L("工作区路径（可选）", "Workspace Path (Optional)")).font(.system(size: MiloTypography.sm, weight: .semibold))
                     HStack(spacing: 6) {
                         TextField("~/Workspace/...", text: $workspacePath)
                             .textFieldStyle(.plain)
@@ -76,7 +76,7 @@ public struct ProjectFormSheetView: View {
                             panel.canChooseDirectories = true
                             panel.canChooseFiles = false
                             panel.allowsMultipleSelection = false
-                            panel.prompt = "选择"
+                            panel.prompt = L("选择", "Choose")
                             if panel.runModal() == .OK, let url = panel.url {
                                 workspacePath = url.path
                             }
@@ -87,7 +87,7 @@ public struct ProjectFormSheetView: View {
                                 .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
                         }
                         .buttonStyle(.miloPlain)
-                        .help("选择本地文件夹")
+                        .help(L("选择本地文件夹", "Choose local folder"))
                         #endif
                     }
                 }
@@ -95,12 +95,12 @@ public struct ProjectFormSheetView: View {
 
             HStack {
                 Spacer()
-                Button("取消", action: onClose)
+                Button(L("取消", "Cancel"), action: onClose)
                     .buttonStyle(.miloPlain)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-                Button(initialProject == nil ? "创建并进入" : "保存更改") {
+                Button(initialProject == nil ? L("创建并进入", "Create & Open") : L("保存更改", "Save Changes")) {
                     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                     if let initialProject {
                         store.updateProjectAllSettings(
@@ -110,7 +110,7 @@ public struct ProjectFormSheetView: View {
                             workspacePath: workspacePath,
                             branch: branch
                         )
-                        store.showToast("项目配置已更新")
+                        store.showToast(L("项目配置已更新", "Project settings updated"))
                     } else {
                         let created = store.createProject(name: name, subtitle: subtitle, fromProjectsHub: false)
                         if !branch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -121,9 +121,9 @@ public struct ProjectFormSheetView: View {
                         }
                         if let sid = moveSessionId {
                             _ = store.moveSessionToProject(sid, targetProjectId: created.id)
-                            store.showToast("已创建项目「\(created.name)」并移入会话")
+                            store.showToast(L("已创建项目「\(created.name)」并移入会话", "Created project \"\(created.name)\" and moved thread"))
                         } else {
-                            store.showToast("已创建项目「\(created.name)」")
+                            store.showToast(L("已创建项目「\(created.name)」", "Created project \"\(created.name)\""))
                         }
                     }
                     onClose()
@@ -196,15 +196,15 @@ public struct ScheduledTaskFormSheetView: View {
         let sessions = store.state.sessions.filter { !$0.isArchived && $0.parentSessionId == nil }
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(initialTask == nil ? "新建定时任务" : "编辑定时任务")
+                Text(initialTask == nil ? L("新建定时任务", "New Scheduled Task") : L("编辑定时任务", "Edit Scheduled Task"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
                 MiloIconButton(icon: .CLOSE, size: 14, action: onClose)
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("任务名称").font(.system(size: MiloTypography.sm, weight: .semibold))
-                TextField("例如：每日构建与风险巡检", text: $title)
+                Text(L("任务名称", "Task Name")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                TextField(L("例如：每日构建与风险巡检", "e.g. Daily build & risk check"), text: $title)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(10)
@@ -212,8 +212,8 @@ public struct ScheduledTaskFormSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("执行指令 Prompt").font(.system(size: MiloTypography.sm, weight: .semibold))
-                TextField("每次触发时自动向目标线程发送的指令…", text: $prompt, axis: .vertical)
+                Text(L("执行指令 Prompt", "Execution Prompt")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                TextField(L("每次触发时自动向目标线程发送的指令…", "Prompt sent automatically to the target thread on each run…"), text: $prompt, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .lineLimit(3...5)
@@ -223,18 +223,18 @@ public struct ScheduledTaskFormSheetView: View {
 
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("触发周期").font(.system(size: MiloTypography.sm, weight: .semibold))
-                    Picker("周期", selection: $cadence) {
-                        Text("每天").tag(TaskRepeatCadence.DAILY)
-                        Text("工作日").tag(TaskRepeatCadence.WEEKDAYS)
-                        Text("每 4 小时").tag(TaskRepeatCadence.FOUR_HOURS)
-                        Text("每周一").tag(TaskRepeatCadence.WEEKLY)
-                        Text("单次执行").tag(TaskRepeatCadence.ONCE)
+                    Text(L("触发周期", "Cadence")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                    Picker(L("周期", "Cadence"), selection: $cadence) {
+                        Text(L("每天", "Daily")).tag(TaskRepeatCadence.DAILY)
+                        Text(L("工作日", "Weekdays")).tag(TaskRepeatCadence.WEEKDAYS)
+                        Text(L("每 4 小时", "Every 4 Hours")).tag(TaskRepeatCadence.FOUR_HOURS)
+                        Text(L("每周一", "Every Monday")).tag(TaskRepeatCadence.WEEKLY)
+                        Text(L("单次执行", "Once")).tag(TaskRepeatCadence.ONCE)
                     }
                     .labelsHidden()
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("触发时刻（24 小时制 HH:mm）").font(.system(size: MiloTypography.sm, weight: .semibold))
+                    Text(L("触发时刻（24 小时制 HH:mm）", "Time (24h HH:mm)")).font(.system(size: MiloTypography.sm, weight: .semibold))
                     TextField("09:00", text: $timeLabel)
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.base))
@@ -245,7 +245,7 @@ public struct ScheduledTaskFormSheetView: View {
                                 .strokeBorder(isTimeLabelValid ? Color.clear : palette.danger, lineWidth: 1)
                         )
                     if !isTimeLabelValid {
-                        Text("请输入合法时刻，如 09:00 或 18:30")
+                        Text(L("请输入合法时刻，如 09:00 或 18:30", "Enter a valid time, e.g. 09:00 or 18:30"))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.danger)
                     }
@@ -253,15 +253,15 @@ public struct ScheduledTaskFormSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text("绑定会话线程").font(.system(size: MiloTypography.sm, weight: .semibold))
+                Text(L("绑定会话线程", "Target Thread")).font(.system(size: MiloTypography.sm, weight: .semibold))
                 let safeTargetBinding = Binding<String>(
                     get: { sessions.contains(where: { $0.id == targetSessionId }) ? targetSessionId : "__new__" },
                     set: { targetSessionId = $0 }
                 )
-                Picker("目标线程", selection: safeTargetBinding) {
-                    Text("自动新建独立会话线程").tag("__new__")
+                Picker(L("目标线程", "Target Thread"), selection: safeTargetBinding) {
+                    Text(L("自动新建独立会话线程", "Create new standalone thread")).tag("__new__")
                     ForEach(sessions) { s in
-                        Text(s.title).tag(s.id)
+                        Text(MiloL10n.localize(s.title)).tag(s.id)
                     }
                 }
                 .labelsHidden()
@@ -269,12 +269,12 @@ public struct ScheduledTaskFormSheetView: View {
 
             HStack {
                 Spacer()
-                Button("取消", action: onClose)
+                Button(L("取消", "Cancel"), action: onClose)
                     .buttonStyle(.miloPlain)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-                Button("保存任务") {
+                Button(L("保存任务", "Save Task")) {
                     guard canSave else { return }
                     let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                     let normalizedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -288,10 +288,10 @@ public struct ScheduledTaskFormSheetView: View {
                             timeLabel: normalizedTime,
                             targetSessionId: targetSessionId == "__new__" ? nil : targetSessionId
                         )
-                        store.showToast("定时任务已更新")
+                        store.showToast(L("定时任务已更新", "Scheduled task updated"))
                     } else {
                         store.createScheduledTask(title: normalizedTitle, prompt: normalizedPrompt, cadence: cadence, timeLabel: normalizedTime, targetSessionId: targetSessionId == "__new__" ? nil : targetSessionId)
-                        store.showToast("已创建定时任务")
+                        store.showToast(L("已创建定时任务", "Scheduled task created"))
                     }
                     onClose()
                 }
@@ -338,13 +338,13 @@ public struct ProjectsHubView: View {
                 if !store.state.sidebarOpen {
                     MiloIconButton(icon: .PANEL_LEFT) { store.toggleSidebar() }
                 }
-                Text("项目工作区")
+                Text(L("项目工作区", "Projects"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
                 Button(action: onCreateProject) {
                     HStack(spacing: 6) {
                         MiloIconView(.PLUS, size: 15)
-                        Text("新建项目")
+                        Text(L("新建项目", "New Project"))
                     }
                     .font(.system(size: MiloTypography.base, weight: .semibold))
                     .foregroundStyle(palette.bgSurface)
@@ -364,7 +364,7 @@ public struct ProjectsHubView: View {
                     HStack(spacing: 8) {
                         MiloIconView(.SEARCH, size: 15)
                             .foregroundStyle(palette.textMuted)
-                        TextField("筛选项目名称或描述…", text: $filterText)
+                        TextField(L("筛选项目名称或描述…", "Filter projects by name or description…"), text: $filterText)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.base))
                         if !filterText.isEmpty {
@@ -375,7 +375,7 @@ public struct ProjectsHubView: View {
                                     .foregroundStyle(palette.textMuted)
                             }
                             .buttonStyle(.miloPlain)
-                            .help("清空筛选")
+                            .help(L("清空筛选", "Clear filter"))
                         }
                     }
                     .padding(.horizontal, 12)
@@ -389,18 +389,14 @@ public struct ProjectsHubView: View {
                             VStack(spacing: 12) {
                                 MiloIconView(.FOLDER, size: 28)
                                     .foregroundStyle(palette.textMuted)
-                                Text(store.state.projects.isEmpty ? "还没有研发项目" : "未找到匹配「\(filterText)」的项目")
+                                Text(store.state.projects.isEmpty ? L("还没有研发项目", "No Projects Yet") : L("未找到匹配「\(filterText)」的项目", "No projects matching \"\(filterText)\""))
                                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                                     .foregroundStyle(palette.textPrimary)
-                                Text(store.state.projects.isEmpty ? "创建项目以管理仓库路径、默认分支与关联的对话线程。" : "尝试更换关键词，或清空筛选条件查看全部项目。")
-                                    .font(.system(size: MiloTypography.sm))
-                                    .foregroundStyle(palette.textSecondary)
-                                    .multilineTextAlignment(.center)
                                 if store.state.projects.isEmpty {
-                                    MiloPillButton(title: "新建项目", icon: .PLUS, isActive: true, action: onCreateProject)
+                                    MiloPillButton(title: L("新建项目", "New Project"), icon: .PLUS, isActive: true, action: onCreateProject)
                                         .padding(.top, 4)
                                 } else {
-                                    MiloPillButton(title: "清空筛选", icon: .CLOSE) {
+                                    MiloPillButton(title: L("清空筛选", "Clear Filter"), icon: .CLOSE) {
                                         filterText = ""
                                     }
                                     .padding(.top, 4)
@@ -451,11 +447,11 @@ public struct ProjectsHubView: View {
                                         .buttonStyle(.miloPlain)
 
                                         HStack {
-                                            Text("\(count) 个活跃线程")
+                                            Text(L("\(count) 个活跃线程", count == 1 ? "1 active thread" : "\(count) active threads"))
                                                 .font(.system(size: MiloTypography.sm))
                                                 .foregroundStyle(palette.textMuted)
                                             Spacer()
-                                            MiloPillButton(title: "新线程", icon: .PLUS) {
+                                            MiloPillButton(title: L("新线程", "New Thread"), icon: .PLUS) {
                                                 store.createSession(projectId: proj.id)
                                             }
                                         }
@@ -483,7 +479,7 @@ public struct ProjectOverviewView: View {
     @State private var showModelPopover = false
     @State private var draftText = ""
     @State private var draftFlushTask: Task<Void, Never>? = nil
-    @State private var lightboxAttachment: ComposerAttachment? = nil
+    @State private var lightboxRequest: AttachmentLightboxRequest? = nil
 
     public init(store: AppStore, project: ProjectItem) {
         self.store = store
@@ -519,8 +515,10 @@ public struct ProjectOverviewView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     MiloSurfaceCard(padding: 20) {
                         VStack(alignment: .leading, spacing: 8) {
-                            Text(project.subtitle.isEmpty ? project.name : project.subtitle)
-                                .font(.system(size: MiloTypography.lg, weight: .semibold))
+                            if !project.subtitle.isEmpty {
+                                Text(project.subtitle)
+                                    .font(.system(size: MiloTypography.lg, weight: .semibold))
+                            }
                             Text(project.workspacePath)
                                 .font(.system(size: MiloTypography.sm, design: .monospaced))
                                 .foregroundStyle(palette.textSecondary)
@@ -531,10 +529,10 @@ public struct ProjectOverviewView: View {
                     projectInlineComposer
 
                     HStack {
-                        Text("项目会话线程 (\(projectSessions.count))")
+                        Text(L("项目会话线程 (\(projectSessions.count))", "Project Threads (\(projectSessions.count))"))
                             .font(.system(size: MiloTypography.base, weight: .semibold))
                         Spacer()
-                        MiloPillButton(title: "空白线程", icon: .PLUS) {
+                        MiloPillButton(title: L("空白线程", "Blank Thread"), icon: .PLUS) {
                             store.createSession(projectId: project.id)
                         }
                     }
@@ -547,7 +545,7 @@ public struct ProjectOverviewView: View {
                                 MiloSurfaceCard(padding: 16, radius: 12) {
                                     HStack {
                                         ProviderLogoView(provider: sess.providerName, size: 16)
-                                        Text(sess.title)
+                                        Text(MiloL10n.localize(sess.title))
                                             .font(.system(size: MiloTypography.base, weight: .semibold))
                                             .foregroundStyle(palette.textPrimary)
                                         if sess.isPinned {
@@ -555,7 +553,7 @@ public struct ProjectOverviewView: View {
                                                 .foregroundStyle(palette.textMuted)
                                         }
                                         Spacer()
-                                        Text(sess.updatedAt)
+                                        Text(store.displaySessionUpdatedAt(sess))
                                             .font(.system(size: MiloTypography.sm))
                                             .foregroundStyle(palette.textMuted)
                                     }
@@ -590,13 +588,15 @@ public struct ProjectOverviewView: View {
                 ToastOverlayView(store: store)
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
-        .sheet(item: $lightboxAttachment) { att in
-            AttachmentLightboxSheet(attachment: att) {
-                lightboxAttachment = nil
+        .sheet(item: $lightboxRequest) { req in
+            AttachmentLightboxSheet(attachments: req.attachments, initialIndex: req.initialIndex) {
+                lightboxRequest = nil
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
         }
     }
 
@@ -609,7 +609,7 @@ public struct ProjectOverviewView: View {
             if !store.state.sidebarOpen {
                 MiloIconButton(icon: .PANEL_LEFT) { store.toggleSidebar() }
             }
-            MiloPillButton(title: "返回", icon: .BACK) {
+            MiloPillButton(title: L("返回", "Back"), icon: .BACK) {
                 store.navigateBackWithinChatTab()
             }
             MiloIconView(.FOLDER, size: 15)
@@ -627,7 +627,7 @@ public struct ProjectOverviewView: View {
 
             if let tile {
                 MiloPillButton(
-                    title: pinnedToDock ? "取消固定" : "固定到导航",
+                    title: pinnedToDock ? L("取消固定", "Unpin") : L("固定到导航", "Pin to Rail"),
                     icon: pinnedToDock ? .UNPIN : .PIN
                 ) {
                     if pinnedToDock {
@@ -635,14 +635,14 @@ public struct ProjectOverviewView: View {
                             store.unpinDockItem(d.id)
                         }
                     } else if store.pinTileToDock(tile) {
-                        store.showToast("已固定「\(project.name)」到导航栏")
+                        store.showToast(L("已固定「\(project.name)」到导航栏", "Pinned \"\(project.name)\" to navigation rail"))
                     } else {
-                        store.showToast("导航栏已达上限（\(SeedData.maxDockItems) 项），请先取消固定其他项")
+                        store.showToast(L("导航栏已达上限（\(SeedData.maxDockItems) 项），请先取消固定其他项", "Navigation rail is full (max \(SeedData.maxDockItems)); unpin an item first"))
                     }
                 }
             }
 
-            MiloPillButton(title: "编辑项目", icon: .EDIT) { editing = true }
+            MiloPillButton(title: L("编辑项目", "Edit Project"), icon: .EDIT) { editing = true }
         }
         .padding(.horizontal, 20)
         .frame(height: 52)
@@ -664,7 +664,10 @@ public struct ProjectOverviewView: View {
                             MiloStagedAttachmentPillView(
                                 attachment: att,
                                 canRemove: true,
-                                onPreview: { lightboxAttachment = att },
+                                onPreview: {
+                                    let idx = attachments.firstIndex(where: { $0.id == att.id }) ?? 0
+                                    lightboxRequest = AttachmentLightboxRequest(attachments: attachments, initialIndex: idx)
+                                },
                                 onRetry: {
                                     store.retryStagedAttachmentUpload(
                                         attachmentId: att.id,
@@ -684,7 +687,7 @@ public struct ProjectOverviewView: View {
             }
 
             TextField(
-                "在「\(project.name)」直接发起一个新研发线程…",
+                L("在「\(project.name)」直接发起一个新研发线程…", "Start a new thread in \"\(project.name)\"…"),
                 text: Binding(
                     get: { draftText },
                     set: { newVal in
@@ -715,7 +718,7 @@ public struct ProjectOverviewView: View {
                         .background(palette.bgElevated, in: Circle())
                 }
                 .buttonStyle(.miloPlain)
-                .help("添加图片、视频或文件")
+                .help(L("添加图片、视频或文件", "Add images, videos, or files"))
 
                 MiloModelTriggerPill(config: modelConfig, showPermission: true) {
                     showModelPopover.toggle()
@@ -755,11 +758,11 @@ public struct ProjectOverviewView: View {
         let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if store.hasFailedAttachments(attachments) {
-            store.showToast("有附件上传失败，请点击重试或移除后再发送")
+            store.showToast(L("有附件上传失败，请点击重试或移除后再发送", "Some attachments failed to upload; retry or remove them before sending"))
             return
         }
         if store.hasUploadingAttachments(attachments) {
-            store.showToast("附件正在上传中，请等待上传完成后再发送")
+            store.showToast(L("附件正在上传中，请等待上传完成后再发送", "Attachments are still uploading; please wait before sending"))
             return
         }
         draftFlushTask?.cancel()
@@ -797,13 +800,13 @@ public struct ScheduledTasksView: View {
                 if !store.state.sidebarOpen {
                     MiloIconButton(icon: .PANEL_LEFT) { store.toggleSidebar() }
                 }
-                Text("定时任务")
+                Text(L("定时任务", "Scheduled Tasks"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
                 Button(action: onOpenCreate) {
                     HStack(spacing: 6) {
                         MiloIconView(.PLUS, size: 15)
-                        Text("新建任务")
+                        Text(L("新建任务", "New Task"))
                     }
                     .font(.system(size: MiloTypography.base, weight: .semibold))
                     .foregroundStyle(palette.bgSurface)
@@ -825,14 +828,10 @@ public struct ScheduledTasksView: View {
                             VStack(spacing: 12) {
                                 MiloIconView(.CLOCK, size: 28)
                                     .foregroundStyle(palette.textMuted)
-                                Text("暂无定时任务")
+                                Text(L("暂无定时任务", "No Scheduled Tasks"))
                                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                                     .foregroundStyle(palette.textPrimary)
-                                Text("创建定时任务以按周期自动巡检代码库、总结日报或执行构建检查。")
-                                    .font(.system(size: MiloTypography.sm))
-                                    .foregroundStyle(palette.textSecondary)
-                                    .multilineTextAlignment(.center)
-                                MiloPillButton(title: "新建任务", icon: .PLUS, isActive: true, action: onOpenCreate)
+                                MiloPillButton(title: L("新建任务", "New Task"), icon: .PLUS, isActive: true, action: onOpenCreate)
                                     .padding(.top, 4)
                             }
                             .frame(maxWidth: .infinity)
@@ -848,7 +847,7 @@ public struct ScheduledTasksView: View {
                                                 .foregroundStyle(palette.accent)
                                             Text(task.title)
                                                 .font(.system(size: MiloTypography.lg, weight: .semibold))
-                                            Text(task.nextRunLabel)
+                                            Text(MiloL10n.localize(task.nextRunLabel))
                                                 .font(.system(size: MiloTypography.sm, weight: .medium))
                                                 .foregroundStyle(palette.textSecondary)
                                                 .padding(.horizontal, 10)
@@ -857,9 +856,9 @@ public struct ScheduledTasksView: View {
                                         }
                                         Spacer()
                                         HStack(spacing: 8) {
-                                            MiloPillButton(title: "立即执行", icon: .PLAY) {
+                                            MiloPillButton(title: L("立即执行", "Run Now"), icon: .PLAY) {
                                                 store.runScheduledTaskNow(task.id)
-                                                store.showToast("已触发「\(task.title)」")
+                                                store.showToast(L("已触发「\(task.title)」", "Triggered \"\(task.title)\""))
                                             }
                                             MiloIconButton(icon: .EDIT) { onEditTask(task) }
                                             MiloIconButton(icon: .TRASH) { deletingTask = task }
@@ -872,16 +871,16 @@ public struct ScheduledTasksView: View {
                                         .foregroundStyle(palette.textSecondary)
 
                                     HStack(spacing: 12) {
-                                        Text("模型：\(task.modelName)")
+                                        Text(L("模型：\(task.modelName)", "Model: \(task.modelName)"))
                                             .font(.system(size: MiloTypography.sm))
                                             .foregroundStyle(palette.textMuted)
                                         if let bound {
-                                            MiloPillButton(title: "查看线程：\(bound.title)") {
+                                            MiloPillButton(title: L("查看线程：\(bound.title)", "Open Thread: \(bound.title)")) {
                                                 store.selectSession(bound.id)
                                             }
                                         }
                                         if let lastRun = task.lastRunLabel {
-                                            Text("上次执行：\(lastRun)")
+                                            Text(L("上次执行：\(MiloL10n.localize(lastRun))", "Last run: \(MiloL10n.localize(lastRun))"))
                                                 .font(.system(size: MiloTypography.sm))
                                                 .foregroundStyle(palette.textMuted)
                                         }
@@ -898,23 +897,23 @@ public struct ScheduledTasksView: View {
         }
         .background(palette.bgChat)
         .alert(
-            deletingTask.map { "确认删除定时任务「\($0.title)」？" } ?? "确认删除定时任务",
+            deletingTask.map { L("确认删除定时任务「\($0.title)」？", "Delete scheduled task \"\($0.title)\"?") } ?? L("确认删除定时任务", "Delete Scheduled Task"),
             isPresented: Binding(
                 get: { deletingTask != nil },
                 set: { if !$0 { deletingTask = nil } }
             ),
             presenting: deletingTask
         ) { task in
-            Button("确认删除", role: .destructive) {
+            Button(L("确认删除", "Delete"), role: .destructive) {
                 store.deleteScheduledTask(task.id)
-                store.showToast("已删除定时任务「\(task.title)」")
+                store.showToast(L("已删除定时任务「\(task.title)」", "Deleted scheduled task \"\(task.title)\""))
                 deletingTask = nil
             }
-            Button("取消", role: .cancel) {
+            Button(L("取消", "Cancel"), role: .cancel) {
                 deletingTask = nil
             }
         } message: { _ in
-            Text("删除后将停止后续调度计划，但不会删除已绑定会话的历史记录。")
+            Text(L("删除后将停止后续调度计划，但不会删除已绑定会话的历史记录。", "Future scheduled runs will stop, while existing messages in the linked thread will remain intact."))
         }
     }
 }

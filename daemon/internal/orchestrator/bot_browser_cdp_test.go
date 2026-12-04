@@ -942,3 +942,177 @@ func TestBinaryFramePackAndAdaptiveRTTWindow(t *testing.T) {
 		t.Fatalf("expected unknown seq to preserve EWMA %dms, got %d", curRtt, rtt)
 	}
 }
+
+func TestUbuntuHeadlessChromeEnvSnapProfileAndSameSiteRedirect(t *testing.T) {
+	rawEnv := []string{
+		"PATH=/usr/local/bin:/usr/bin:/bin",
+		"HOME=/home/ubuntu",
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=wayland-0",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+		"DBUS_SYSTEM_BUS_ADDRESS=unix:path=/var/run/dbus/system_bus_socket",
+		"LANG=C.UTF-8",
+	}
+	linuxEnv := buildHeadlessChromeEnvForOS("linux", rawEnv)
+	joined := "\n" + strings.Join(linuxEnv, "\n") + "\n"
+	if strings.Contains(joined, "\nDISPLAY=") || strings.Contains(joined, "\nWAYLAND_DISPLAY=") {
+		t.Fatalf("expected Linux headless Chrome env to strip DISPLAY/WAYLAND_DISPLAY, got %v", linuxEnv)
+	}
+	if strings.Contains(joined, "unix:path=/run/user/1000/bus") || !strings.Contains(joined, "\nDBUS_SESSION_BUS_ADDRESS=/dev/null\n") {
+		t.Fatalf("expected Linux headless Chrome env to isolate DBUS_SESSION_BUS_ADDRESS=/dev/null, got %v", linuxEnv)
+	}
+
+	// Snap Chromium redirects hidden dot-directory ~/.milo/browser_profile to ~/snap/chromium/common/milo_browser_profile.
+	snapDir := resolveEffectiveChromeProfileDirForOS("linux", "/home/ubuntu", "/snap/bin/chromium", "/home/ubuntu/.milo/browser_profile")
+	if snapDir != "/home/ubuntu/snap/chromium/common/milo_browser_profile" {
+		t.Fatalf("expected Snap Chromium profile dir redirect, got %q", snapDir)
+	}
+	debDir := resolveEffectiveChromeProfileDirForOS("linux", "/home/ubuntu", "/usr/bin/google-chrome-stable", "/home/ubuntu/.milo/browser_profile")
+	if debDir != "/home/ubuntu/.milo/browser_profile" {
+		t.Fatalf("expected non-Snap Chrome to preserve ~/.milo/browser_profile, got %q", debDir)
+	}
+
+	// Same-site SSO redirect preservation (e.g. mail.qq.com -> xui.ptlogin2.qq.com).
+	if !urlsShareSite("https://xui.ptlogin2.qq.com/cgi-bin/xlogin?appid=522005705", "https://mail.qq.com") {
+		t.Fatalf("expected xui.ptlogin2.qq.com and mail.qq.com to share registrable site")
+	}
+	if !urlsShareSite("https://accounts.google.co.uk/signin", "https://mail.google.co.uk") {
+		t.Fatalf("expected co.uk subdomains to share registrable site")
+	}
+	if urlsShareSite("https://phishing.example.com", "https://mail.qq.com") {
+		t.Fatalf("expected unrelated domains not to share site")
+	}
+}
+
+func TestConcurrentGetOrCreateTabSingleflightRedirectPreserveAndMonotonicSeq(t *testing.T) {
+	if findLocalChromeBinary() == "" {
+		t.Skip("no local Chrome/Chromium binary available for real CDP E2E test")
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/sso/login", http.StatusFound)
+	})
+	mux.HandleFunc("/sso/login", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>QQ SSO Login</title></head><body><input id="u" type="text"/><input id="p" type="password"/></body></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	st, err := store.New(t.TempDir(), 8787, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := New(st)
+	defer eng.Stop()
+	eng.getBrowserManager().allowLoopbackForTest = true
+
+	ctx := context.Background()
+	sid := "bot_singleflight_race"
+
+	// 1. Hammer cold session concurrently with Attach + Resize + Input to verify singleflight never orphans subscribers.
+	var wg sync.WaitGroup
+	var framesReceived atomic.Int32
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		_, _ = eng.AttachBrowserTakeoverStream(ctx, "client_race_1", BrowserTakeoverAttachParams{
+			SessionID:    sid,
+			URL:          srv.URL + "/",
+			Mode:         "fullscreen",
+			ViewportMode: "MOBILE",
+			Width:        390,
+			Height:       760,
+		}, func([]byte) bool {
+			framesReceived.Add(1)
+			return true
+		}, nil)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = eng.ResizeBrowserTakeover(ctx, sid, "MOBILE", 390, 720)
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+			SessionID: sid,
+			Action:    "scroll",
+			X:         0.5,
+			Y:         0.5,
+			DeltaY:    20,
+		})
+	}()
+	wg.Wait()
+
+	// Wait for redirect / -> /sso/login to settle.
+	var redirectedURL string
+	for i := 0; i < 20; i++ {
+		mgr := eng.getBrowserManager()
+		mgr.mu.Lock()
+		tab := mgr.tabs[sid]
+		mgr.mu.Unlock()
+		if tab != nil {
+			tab.mu.Lock()
+			u := tab.currentURL
+			tab.mu.Unlock()
+			tab.subMu.RLock()
+			subCount := len(tab.subscribers)
+			tab.subMu.RUnlock()
+			if strings.HasSuffix(u, "/sso/login") && subCount == 1 {
+				redirectedURL = u
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !strings.HasSuffix(redirectedURL, "/sso/login") {
+		t.Fatalf("expected singleflight tab with subscriber preserved and redirected to /sso/login, got %q", redirectedURL)
+	}
+
+	// 2. Simulate Bot leaving tab in BOT controlMode on /sso/login, then user opening takeover card with original URL "/":
+	//    AttachBrowserTakeoverStream MUST flip controlMode -> USER and MUST NOT clobber /sso/login!
+	mgr := eng.getBrowserManager()
+	mgr.mu.Lock()
+	tab1 := mgr.tabs[sid]
+	mgr.mu.Unlock()
+	tab1.mu.Lock()
+	tab1.controlMode = "BOT"
+	tab1.mu.Unlock()
+
+	stAttach, err := eng.AttachBrowserTakeoverStream(ctx, "client_race_1", BrowserTakeoverAttachParams{
+		SessionID:    sid,
+		URL:          srv.URL + "/",
+		Mode:         "fullscreen",
+		ViewportMode: "MOBILE",
+		Width:        390,
+		Height:       760,
+	}, func([]byte) bool { return true }, nil)
+	if err != nil {
+		t.Fatalf("re-attach fullscreen failed: %v", err)
+	}
+	if stAttach.ControlMode != "USER" {
+		t.Fatalf("expected fullscreen attach to switch ControlMode=USER, got %q", stAttach.ControlMode)
+	}
+	if !strings.HasSuffix(stAttach.PageURL, "/sso/login") {
+		t.Fatalf("expected attach NOT to clobber live redirected URL /sso/login, got %q", stAttach.PageURL)
+	}
+	seqBeforeClose := stAttach.Seq
+
+	// 3. Close session tab and reopen: global monotonic frameSeq MUST advance past seqBeforeClose!
+	eng.getBrowserManager().closeSessionTab(ctx, sid)
+	stReopen, err := eng.AttachBrowserTakeoverStream(ctx, "client_race_1", BrowserTakeoverAttachParams{
+		SessionID:    sid,
+		URL:          srv.URL + "/sso/login",
+		Mode:         "fullscreen",
+		ViewportMode: "MOBILE",
+		Width:        390,
+		Height:       760,
+	}, func([]byte) bool { return true }, nil)
+	if err != nil {
+		t.Fatalf("reopen after close failed: %v", err)
+	}
+	if stReopen.Seq <= seqBeforeClose {
+		t.Fatalf("expected monotonic frame seq across tab recreation (%d > %d)", stReopen.Seq, seqBeforeClose)
+	}
+}

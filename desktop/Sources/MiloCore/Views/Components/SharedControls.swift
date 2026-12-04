@@ -59,8 +59,8 @@ public struct MiloSwitch: View {
         }
         .buttonStyle(.miloPlain)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("开关")
-        .accessibilityValue(isOn ? "已开启" : "已关闭")
+        .accessibilityLabel(L("开关", "Toggle"))
+        .accessibilityValue(isOn ? L("已开启", "On") : L("已关闭", "Off"))
         .accessibilityAddTraits(.isButton)
     }
 }
@@ -143,7 +143,7 @@ public struct MiloLiveStreamingStatusView: View {
                 }
                 .frame(width: 21, height: 14)
 
-                Text(label)
+                Text(MiloL10n.localize(label))
                     .font(.system(size: max(MiloTypography.xs, fontSize), weight: .medium))
                     .foregroundStyle(palette.textSecondary.opacity(textOpacity))
                     .lineLimit(1)
@@ -243,16 +243,20 @@ public enum MiloProcessTraceHelper {
         let title = step.title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanCmd = cleanCommandPreview(step.command, maxChars: 46)
         if title == "终端命令执行" || title == "命令执行" || title == "执行命令" {
-            return cleanCmd.isEmpty ? "终端命令执行" : "终端命令 · \(cleanCmd)"
+            return cleanCmd.isEmpty ? L("终端命令执行", "Run Command") : L("终端命令 · \(cleanCmd)", "Command · \(cleanCmd)")
         }
         if title == "调用工具" {
-            return cleanCmd.isEmpty ? "调用工具" : "调用工具 · \(cleanCmd)"
+            return cleanCmd.isEmpty ? L("调用工具", "Call Tool") : L("调用工具 · \(cleanCmd)", "Tool · \(cleanCmd)")
         }
-        guard !cleanCmd.isEmpty else { return title }
-        if title.localizedCaseInsensitiveContains(cleanCmd) || cleanCmd.localizedCaseInsensitiveContains(title) {
-            return title
+        let kind = effectiveToolKind(step)
+        let act = actionTitle(for: step)
+        let rawTarget = kind == "shell" ? cleanCmd : targetText(for: step)
+        let clippedTarget = rawTarget.count > 44 ? String(rawTarget.prefix(43)).trimmingCharacters(in: .whitespaces) + "…" : rawTarget
+        guard !clippedTarget.isEmpty else { return act }
+        if act.localizedCaseInsensitiveContains(clippedTarget) || clippedTarget.localizedCaseInsensitiveContains(act) {
+            return act
         }
-        return "\(title) · \(cleanCmd)"
+        return "\(act) · \(clippedTarget)"
     }
 
     public static func processHeaderPresentation(
@@ -268,48 +272,788 @@ public enum MiloProcessTraceHelper {
             trimmedText.hasPrefix("执行失败：") ||
             trimmedText.hasPrefix("执行异常：") ||
             trimmedText.hasPrefix("直连调用失败：") ||
-            trimmedText.hasPrefix("子代理输出异常：")
+            trimmedText.hasPrefix("子代理输出异常：") ||
+            trimmedText.hasPrefix("Execution failed:") ||
+            trimmedText.hasPrefix("Execution error:")
         )
         let trimmedThinking = thinkingRaw.trimmingCharacters(in: .whitespacesAndNewlines)
 
         let title: String
         if isStreaming {
-            if let active = steps.last {
+            let explicitRunning = steps.filter {
+                ["running", "in_progress", "pending", "active"].contains($0.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+            }
+            if explicitRunning.count > 1 {
+                title = summarizeToolGroup(steps, parentIsStreaming: true)
+            } else if let active = explicitRunning.last {
                 title = formatStreamingStepSummary(active)
+            } else if let last = steps.last {
+                title = formatStreamingStepSummary(last)
             } else if !trimmedThinking.isEmpty {
                 let snippet = extractLatestThinkingSnippet(trimmedThinking)
-                title = snippet.isEmpty ? "正在深度思考…" : "思考 · \(snippet)"
+                title = snippet.isEmpty ? L("正在深度思考…", "Thinking deeply…") : L("思考 · \(snippet)", "Thinking · \(snippet)")
             } else {
-                title = "正在分析上下文与规划…"
+                title = L("正在分析上下文与规划…", "Analyzing context & planning…")
             }
         } else {
-            var parts: [String] = []
-            if !trimmedThinking.isEmpty {
-                parts.append("已思考")
+            let stepSummary = steps.isEmpty
+                ? ""
+                : summarizeToolGroup(steps, parentIsStreaming: false, maxBuckets: trimmedThinking.isEmpty ? 3 : 2)
+            if !trimmedThinking.isEmpty && !stepSummary.isEmpty {
+                title = "\(L("已思考", "Thought")) · \(stepSummary)"
+            } else if !trimmedThinking.isEmpty {
+                title = L("已思考", "Thought")
+            } else if !stepSummary.isEmpty {
+                title = stepSummary
+            } else {
+                title = L("执行过程", "Execution Trace")
             }
-            if !steps.isEmpty {
-                parts.append("执行 \(steps.count) 步")
-            }
-            title = parts.isEmpty ? "执行过程" : parts.joined(separator: " · ")
         }
 
         let rightMeta: String
         if isStreaming {
-            rightMeta = steps.isEmpty ? "" : "第 \(steps.count) 步"
+            rightMeta = steps.isEmpty ? "" : L("第 \(steps.count) 步", "Step \(steps.count)")
         } else if isFatalError {
-            rightMeta = "失败"
-        } else if let last = steps.last {
-            let dur = last.durationLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-            if dur.isEmpty || dur == "失败" || dur == "异常" || dur == "未就绪" || dur == "运行中" || dur == "已完成" || dur == "完成" || dur.lowercased().hasPrefix("exit ") {
-                rightMeta = ""
+            rightMeta = L("失败", "Failed")
+        } else if !steps.isEmpty {
+            let totalMs = steps.reduce(Int64(0)) { $0 + max(0, $1.durationMs) }
+            if totalMs > 0 {
+                rightMeta = formatDurationMsCompact(totalMs)
+            } else if let last = steps.last {
+                let dur = last.durationLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+                let lowerDur = dur.lowercased()
+                if dur.isEmpty || dur == "失败" || dur == "异常" || dur == "未就绪" || dur == "运行中" || dur == "执行中"
+                    || dur == "已完成" || dur == "完成" || dur == "已拦截" || dur == "已拒绝"
+                    || lowerDur == "failed" || lowerDur == "error" || lowerDur == "running"
+                    || lowerDur == "completed" || lowerDur == "done" || lowerDur == "blocked"
+                    || lowerDur == "rejected" || lowerDur.hasPrefix("exit ") {
+                    rightMeta = ""
+                } else {
+                    rightMeta = MiloL10n.localize(dur)
+                }
             } else {
-                rightMeta = dur
+                rightMeta = ""
             }
         } else {
             rightMeta = ""
         }
 
         return HeaderPresentation(title: title, rightMeta: rightMeta, isFatalError: isFatalError)
+    }
+
+    public static func resolveStreamingAssistantId(
+        isRunning: Bool,
+        activeMessageId: String?,
+        messages: [ChatMessage]
+    ) -> String? {
+        guard isRunning else { return nil }
+        if let explicit = activeMessageId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty,
+           messages.contains(where: { !$0.isUser && $0.id == explicit }) {
+            return explicit
+        }
+        if let last = messages.last, !last.isUser {
+            return last.id
+        }
+        return nil
+    }
+
+    public static func effectiveToolKind(_ step: BotProcessStep) -> String {
+        let raw = step.toolKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !raw.isEmpty { return raw }
+        let n = step.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let t = step.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let c = step.command.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if n == "todowrite" || n == "todo_write" || t.contains("执行计划") { return "plan" }
+        if ["agent", "task", "invoke_subagent", "delegate_subagent", "delegate_subagents"].contains(n)
+            || n.contains("subagent") || t.contains("子代理") || t.contains("委派") {
+            return "subagent"
+        }
+        if n.hasPrefix("mcp__") || n.hasPrefix("mcp_") || t.hasPrefix("调用工具 · mcp_") || t.hasPrefix("调用工具 · mcp__") {
+            return "mcp"
+        }
+        if ["bash", "run_command", "run_shell", "shell", "terminal", "exec", "command_execution"].contains(n)
+            || t.contains("终端命令") || t.contains("执行命令") || t.contains("命令执行")
+            || c.hasPrefix("run_command ") || c.hasPrefix("bash ") {
+            return "shell"
+        }
+        if ["read", "read_file", "view_file", "list_dir", "list_files", "ls"].contains(n)
+            || t.contains("读取文件") || t.contains("查看文件") || c.hasPrefix("read_file ") {
+            return "read"
+        }
+        if ["edit", "write", "multiedit", "notebookedit", "edit_file", "write_file", "file_change"].contains(n)
+            || t.contains("文件变更") || t.contains("编辑文件") || t.contains("写入文件") {
+            return "edit"
+        }
+        if ["grep", "glob", "grep_search", "find_by_name", "search_files", "search_code"].contains(n)
+            || t.contains("检索代码") || t.contains("搜索文件") {
+            return "search"
+        }
+        if ["websearch", "webfetch", "web_search", "web_fetch", "search_web", "fetch_url"].contains(n)
+            || n.contains("browser") || t.contains("检索网页") || t.contains("联网") {
+            return "web"
+        }
+        return "tool"
+    }
+
+    public static func effectiveStepStatus(_ step: BotProcessStep, parentIsStreaming: Bool) -> String {
+        let explicit = step.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let resolved: String
+        switch explicit {
+        case "running", "in_progress", "pending", "active":
+            resolved = "running"
+        case "blocked", "rejected", "denied":
+            resolved = "blocked"
+        case "failed", "error", "cancelled", "canceled":
+            resolved = "failed"
+        case "completed", "done", "success":
+            resolved = step.isWarning ? "failed" : "completed"
+        default:
+            let dl = step.durationLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if step.title.contains("已拦截") || step.title.contains("已阻止") {
+                resolved = "blocked"
+            } else if ["运行中", "执行中", "running", "in_progress", "pending"].contains(dl) {
+                resolved = "running"
+            } else if ["失败", "异常", "已中断", "未就绪", "failed", "error"].contains(dl) {
+                resolved = "failed"
+            } else if ["已拦截", "已拒绝", "blocked", "rejected"].contains(dl) {
+                resolved = "blocked"
+            } else if step.isWarning {
+                resolved = "failed"
+            } else {
+                resolved = "completed"
+            }
+        }
+        if !parentIsStreaming && resolved == "running" {
+            return step.isWarning ? "failed" : "completed"
+        }
+        return resolved
+    }
+
+    public static func iconForToolKind(_ kind: String) -> MiloIcon {
+        switch kind {
+        case "shell": return .CODE
+        case "read": return .FILE
+        case "edit": return .EDIT
+        case "search": return .SEARCH
+        case "web": return .GLOBE
+        case "mcp": return .PLUGIN
+        case "subagent": return .FORK
+        case "plan": return .PLAN
+        default: return .ZAP
+        }
+    }
+
+    public static func actionTitle(for step: BotProcessStep) -> String {
+        let kind = effectiveToolKind(step)
+        let rawTitle = step.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isGeneric = rawTitle.isEmpty
+            || rawTitle.hasPrefix("调用工具 · ")
+            || rawTitle.hasPrefix("内置工具 · ")
+            || rawTitle == "调用工具"
+            || rawTitle == "终端命令执行"
+            || rawTitle == "命令执行"
+            || rawTitle == "执行命令"
+        if !isGeneric {
+            return MiloL10n.localize(rawTitle)
+        }
+        switch kind {
+        case "shell": return L("终端命令", "Command")
+        case "read": return L("读取文件", "Read file")
+        case "edit": return L("编辑文件", "Edit file")
+        case "search": return L("检索代码", "Search")
+        case "web": return L("联网检索", "Web search")
+        case "subagent": return L("委派子代理", "Subagent")
+        case "plan": return L("执行计划", "Plan")
+        case "mcp":
+            let base = step.toolName.isEmpty ? rawTitle.replacingOccurrences(of: "调用工具 · ", with: "") : step.toolName
+            let srv = extractMcpServerLabel(base)
+            return srv.isEmpty ? L("扩展工具", "Extension") : L("调用 \(srv)", "Call \(srv)")
+        default:
+            let clean = step.toolName.isEmpty
+                ? rawTitle.replacingOccurrences(of: "调用工具 · ", with: "").replacingOccurrences(of: "内置工具 · ", with: "")
+                : step.toolName
+            return clean.isEmpty ? L("调用工具", "Tool") : L("调用 \(clean)", "Call \(clean)")
+        }
+    }
+
+    private static func extractMcpServerLabel(_ raw: String) -> String {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = s.lowercased()
+        let srv: String
+        if lower.hasPrefix("mcp__") {
+            let rest = String(s.dropFirst(5))
+            srv = rest.components(separatedBy: "__").first ?? ""
+        } else if lower.hasPrefix("mcp_") {
+            let rest = String(s.dropFirst(4))
+            srv = rest.split(separator: "_", maxSplits: 1).first.map(String.init) ?? ""
+        } else {
+            return ""
+        }
+        let parts = srv.split { $0 == "-" || $0 == "_" || $0 == " " }.map { part -> String in
+            let str = String(part)
+            return str.count <= 2 ? str.uppercased() : str.prefix(1).uppercased() + str.dropFirst()
+        }
+        return parts.joined(separator: " ")
+    }
+
+    public static func targetText(for step: BotProcessStep) -> String {
+        let explicit = step.target.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !explicit.isEmpty { return explicit }
+        let kind = effectiveToolKind(step)
+        let cleaned = cleanCommandPreview(step.command, maxChars: 64)
+        guard !cleaned.isEmpty else { return "" }
+        let tool = step.toolName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if kind != "shell" && !tool.isEmpty {
+            if cleaned.lowercased() == tool.lowercased() { return "" }
+            if cleaned.lowercased().hasPrefix(tool.lowercased() + " ") {
+                return String(cleaned.dropFirst(tool.count)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return cleaned
+    }
+
+    public static func formatDurationMsCompact(_ ms: Int64) -> String {
+        guard ms > 0 else { return "" }
+        if ms < 1000 { return "\(ms)ms" }
+        if ms < 60_000 { return String(format: "%.1fs", Double(ms) / 1000.0) }
+        let secs = ms / 1000
+        return "\(secs / 60)m \(secs % 60)s"
+    }
+
+    public static func formatStepDuration(
+        _ step: BotProcessStep,
+        parentIsStreaming: Bool,
+        nowWallMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> String {
+        let status = effectiveStepStatus(step, parentIsStreaming: parentIsStreaming)
+        if status == "running" {
+            let elapsed = step.startedAtMs > 0 ? max(0, (nowWallMs - step.startedAtMs) / 1000) : 0
+            return elapsed >= 15
+                ? L("仍在执行 · \(elapsed)s", "Still running · \(elapsed)s")
+                : "\(elapsed)s"
+        }
+        if step.durationMs > 0 {
+            return formatDurationMsCompact(step.durationMs)
+        }
+        let raw = step.durationLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = raw.lowercased()
+        if raw.isEmpty || raw == "已完成" || raw == "完成" || raw == "运行中" || raw == "执行中"
+            || lower == "completed" || lower == "done" || lower == "running" || lower == "exit 0" {
+            return ""
+        }
+        return MiloL10n.localize(raw)
+    }
+
+    public static func summarizeToolGroup(
+        _ steps: [BotProcessStep],
+        parentIsStreaming: Bool,
+        maxBuckets: Int = 3
+    ) -> String {
+        guard !steps.isEmpty else { return L("执行过程", "Steps") }
+        let running = steps.filter { effectiveStepStatus($0, parentIsStreaming: parentIsStreaming) == "running" }
+        if !running.isEmpty {
+            if running.count > 1 {
+                return L("\(running.count) 个工具并行运行中", "\(running.count) tools running")
+            }
+            let act = actionTitle(for: running.last!)
+            return steps.count > 1
+                ? L("正在\(act) · 第 \(steps.count) 步", "\(act) · Step \(steps.count)")
+                : L("正在\(act)", "\(act)…")
+        }
+        if steps.count == 1, let st = steps.first {
+            let act = actionTitle(for: st)
+            let tgt = targetText(for: st)
+            let clipped = tgt.count > 30 ? String(tgt.prefix(29)) + "…" : tgt
+            if !clipped.isEmpty && !act.localizedCaseInsensitiveContains(clipped) {
+                return "\(act) · \(clipped)"
+            }
+            return act
+        }
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for st in steps {
+            let kind = effectiveToolKind(st)
+            let key = (kind == "mcp") ? ("mcp:" + actionTitle(for: st)) : kind
+            if counts[key] == nil { order.append(key) }
+            counts[key, default: 0] += 1
+        }
+        let parts = order.prefix(max(1, maxBuckets)).compactMap { k -> String? in
+            let c = counts[k] ?? 0
+            switch k {
+            case "read": return L("读取 \(c) 个文件", "Read \(c) file\(c > 1 ? "s" : "")")
+            case "edit": return L("编辑 \(c) 个文件", "Edited \(c) file\(c > 1 ? "s" : "")")
+            case "shell": return L("运行 \(c) 条命令", "Ran \(c) cmd\(c > 1 ? "s" : "")")
+            case "search": return L("检索 \(c) 次", "\(c) search\(c > 1 ? "es" : "")")
+            case "web": return L("联网 \(c) 次", "\(c) web lookup\(c > 1 ? "s" : "")")
+            case "subagent": return L("委派 \(c) 个子代理", "\(c) subagent\(c > 1 ? "s" : "")")
+            case "plan": return L("更新计划", "Updated plan")
+            default:
+                if k.hasPrefix("mcp:") {
+                    let lbl = String(k.dropFirst(4))
+                    return c > 1 ? L("\(lbl) (\(c) 次)", "\(lbl) (\(c))") : lbl
+                }
+                return L("调用工具 \(c) 次", "\(c) tool call\(c > 1 ? "s" : "")")
+            }
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    public static func isSyntheticThoughtUsageStep(_ step: BotProcessStep) -> Bool {
+        let uid = step.uid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if uid.caseInsensitiveCompare("agy_thought_usage") == .orderedSame {
+            return true
+        }
+        let title = step.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cmd = step.command.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (title == "模型内部深度思考" || title.caseInsensitiveCompare("Internal deep thinking") == .orderedSame)
+            && cmd.localizedCaseInsensitiveContains("thought tokens")
+    }
+
+    public static func visibleSteps(_ steps: [BotProcessStep]) -> [BotProcessStep] {
+        guard steps.contains(where: isSyntheticThoughtUsageStep) else { return steps }
+        return steps.filter { !isSyntheticThoughtUsageStep($0) }
+    }
+
+    public static func resolveBottomStreamingHint(
+        isStreaming: Bool,
+        displayedText: String,
+        thinkingRaw: String,
+        steps: [BotProcessStep],
+        hasInlineTools: Bool
+    ) -> String? {
+        guard isStreaming else { return nil }
+        let cleanSteps = visibleSteps(steps)
+        let hasRunning = cleanSteps.contains { effectiveStepStatus($0, parentIsStreaming: true) == "running" }
+        let trimmedText = displayedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if hasRunning && (hasInlineTools || trimmedText.isEmpty) { return nil }
+        if trimmedText.isEmpty {
+            if !cleanSteps.isEmpty {
+                return thinkingRaw.isEmpty
+                    ? L("正在整理工具结果并回复…", "Reviewing tool output & replying…")
+                    : L("正在整理工具结果并思考…", "Reviewing tool output & thinking…")
+            }
+            return thinkingRaw.isEmpty
+                ? L("正在推理中…", "Reasoning…")
+                : L("正在推进任务并整理回复…", "Working on task and drafting reply…")
+        }
+        if !cleanSteps.isEmpty && !hasRunning {
+            return thinkingRaw.isEmpty
+                ? L("正在整理结果并继续回复…", "Processing results & continuing…")
+                : L("正在整理结果并继续思考…", "Processing results & thinking…")
+        }
+        return L("正在继续生成…", "Continuing response…")
+    }
+
+    public enum TimelineSegment: Equatable, Identifiable, Sendable {
+        case textChunk(id: String, text: String)
+        case toolGroup(groupKey: String, steps: [BotProcessStep])
+
+        public var id: String {
+            switch self {
+            case .textChunk(let id, _): return id
+            case .toolGroup(let key, _): return key
+            }
+        }
+    }
+
+    public struct TimelinePlan: Equatable, Sendable {
+        public let hasInlineTools: Bool
+        public let legacyTopSteps: [BotProcessStep]
+        public let segments: [TimelineSegment]
+    }
+
+    private static func sliceByScalars(_ text: String, start: Int, end: Int) -> String {
+        let scalars = text.unicodeScalars
+        let total = scalars.count
+        let s = max(0, min(start, total))
+        let e = max(s, min(end, total))
+        guard s < e else { return "" }
+        let startIdx = scalars.index(scalars.startIndex, offsetBy: s)
+        let endIdx = scalars.index(scalars.startIndex, offsetBy: e)
+        return String(scalars[startIdx..<endIdx])
+    }
+
+    public static func buildTimelineSegments(
+        msgId: String,
+        text: String,
+        steps: [BotProcessStep]
+    ) -> TimelinePlan {
+        let filteredSteps = visibleSteps(steps)
+        let inlineSteps = filteredSteps.filter { $0.afterTextOffset != nil }
+        let legacySteps = filteredSteps.filter { $0.afterTextOffset == nil }
+        guard !inlineSteps.isEmpty else {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let segs: [TimelineSegment] = trimmed.isEmpty ? [] : [.textChunk(id: "\(msgId)#md_0", text: text)]
+            return TimelinePlan(hasInlineTools: false, legacyTopSteps: legacySteps, segments: segs)
+        }
+
+        let leadTrimmed = String(text.drop(while: { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\n" }))
+        let totalScalars = leadTrimmed.unicodeScalars.count
+        var segments: [TimelineSegment] = []
+        var cursor = 0
+        var groupIdx = 0
+        var chunkIdx = 0
+        var pending: [BotProcessStep] = []
+
+        func flushGroup() {
+            guard !pending.isEmpty else { return }
+            segments.append(.toolGroup(groupKey: "\(msgId)#tg_\(groupIdx)", steps: pending))
+            groupIdx += 1
+            pending.removeAll(keepingCapacity: true)
+        }
+
+        for st in inlineSteps {
+            let off = max(cursor, min(st.afterTextOffset ?? 0, totalScalars))
+            let between = sliceByScalars(leadTrimmed, start: cursor, end: off)
+            if !between.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                flushGroup()
+                segments.append(.textChunk(id: "\(msgId)#md_\(chunkIdx)", text: between.trimmingCharacters(in: .whitespacesAndNewlines)))
+                chunkIdx += 1
+                cursor = off
+            } else if off > cursor {
+                cursor = off
+            }
+            pending.append(st)
+        }
+        flushGroup()
+
+        let tail = sliceByScalars(leadTrimmed, start: cursor, end: totalScalars)
+        if !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            segments.append(.textChunk(id: "\(msgId)#md_\(chunkIdx)", text: tail.trimmingCharacters(in: .whitespacesAndNewlines)))
+        }
+
+        // Absorb leading pre-text tool calls into the single unified top trace pill so two bars never stack.
+        var topSteps = legacySteps
+        if case .toolGroup(_, let leadingSteps) = segments.first {
+            topSteps.append(contentsOf: leadingSteps)
+            segments.removeFirst()
+        }
+
+        let hasMidTextInline = segments.contains { seg in
+            if case .toolGroup = seg { return true }
+            return false
+        }
+        let finalSegments: [TimelineSegment]
+        if hasMidTextInline {
+            finalSegments = segments
+        } else {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            finalSegments = trimmed.isEmpty ? [] : [.textChunk(id: "\(msgId)#md_0", text: text)]
+        }
+
+        return TimelinePlan(hasInlineTools: hasMidTextInline, legacyTopSteps: topSteps, segments: finalSegments)
+    }
+}
+
+public struct MiloToolTimelineStepRow: View {
+    @Environment(\.miloPalette) private var palette
+    public let step: BotProcessStep
+    public let isLast: Bool
+    public let isLiveGroup: Bool
+    public let parentIsStreaming: Bool
+    public let isFatalError: Bool
+    public let nowMs: Int64
+    public let selectionEnabled: Bool
+
+    public init(
+        step: BotProcessStep,
+        isLast: Bool,
+        isLiveGroup: Bool,
+        parentIsStreaming: Bool,
+        isFatalError: Bool = false,
+        nowMs: Int64,
+        selectionEnabled: Bool
+    ) {
+        self.step = step
+        self.isLast = isLast
+        self.isLiveGroup = isLiveGroup
+        self.parentIsStreaming = parentIsStreaming
+        self.isFatalError = isFatalError
+        self.nowMs = nowMs
+        self.selectionEnabled = selectionEnabled
+    }
+
+    public var body: some View {
+        let status = MiloProcessTraceHelper.effectiveStepStatus(step, parentIsStreaming: parentIsStreaming)
+        let isRunning = status == "running"
+        let isFailed = status == "failed"
+        let isBlocked = status == "blocked"
+        let kind = MiloProcessTraceHelper.effectiveToolKind(step)
+        let mutedCompleted = isLiveGroup && !isRunning && !isFailed && !isBlocked
+        let action = MiloProcessTraceHelper.actionTitle(for: step)
+        let target = MiloProcessTraceHelper.targetText(for: step)
+        let showInlineTarget = !target.isEmpty && kind != "shell" && !action.localizedCaseInsensitiveContains(target)
+        let rawDur = MiloProcessTraceHelper.formatStepDuration(step, parentIsStreaming: parentIsStreaming, nowWallMs: nowMs)
+        let durText: String = {
+            if isFailed && !isFatalError && (rawDur == "失败" || rawDur.lowercased() == "failed") {
+                return L("未命中", "No match")
+            }
+            return rawDur
+        }()
+        let showDetails = isRunning || !isLiveGroup || isFailed || isBlocked
+        let showDanger = isFailed && (isFatalError || !step.isWarning || step.status.lowercased() == "failed" || step.status.lowercased() == "error")
+
+        HStack(alignment: .top, spacing: 8) {
+            VStack(spacing: 3) {
+                if isRunning {
+                    ActivityDotView(activity: .RUNNING)
+                        .frame(width: 14, height: 14)
+                } else if showDanger {
+                    ActivityDotView(activity: .FAILED)
+                        .frame(width: 14, height: 14)
+                } else if isBlocked || isFailed {
+                    Circle()
+                        .fill(palette.warning)
+                        .frame(width: 7, height: 7)
+                        .frame(width: 14, height: 14)
+                } else {
+                    MiloIconView(.CHECK, size: 12)
+                        .foregroundStyle(Color(hex: palette.isDark ? "#4ADE80" : "#16A34A"))
+                        .frame(width: 14, height: 14)
+                }
+                if !isLast {
+                    Rectangle()
+                        .fill(palette.border)
+                        .frame(width: 1)
+                        .frame(minHeight: 12, maxHeight: .infinity)
+                }
+            }
+            .padding(.top, 2)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    MiloIconView(MiloProcessTraceHelper.iconForToolKind(kind), size: 13)
+                        .foregroundStyle(mutedCompleted ? palette.textMuted : palette.textSecondary)
+                    Text(action)
+                        .font(.system(size: MiloTypography.xs, weight: mutedCompleted ? .regular : .medium))
+                        .foregroundStyle(
+                            showDanger
+                                ? palette.danger
+                                : (isBlocked ? palette.warning : ((isFailed || mutedCompleted) ? palette.textSecondary : palette.textPrimary))
+                        )
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if showInlineTarget {
+                        Text(target)
+                            .font(.system(size: MiloTypography.xs, design: .monospaced))
+                            .foregroundStyle(palette.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer(minLength: 6)
+                    if !durText.isEmpty {
+                        Text(durText)
+                            .font(.system(size: MiloTypography.xs, weight: isRunning ? .medium : .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                showDanger
+                                    ? palette.danger
+                                    : ((isFailed || isBlocked) ? palette.warning : (isRunning ? palette.textPrimary : palette.textMuted))
+                            )
+                    }
+                }
+
+                if showDetails {
+                    if kind == "shell" {
+                        let cmd = MiloProcessTraceHelper.cleanCommandPreview(step.command.isEmpty ? target : step.command, maxChars: 140)
+                        if !cmd.isEmpty {
+                            Text("$ \(cmd)")
+                                .font(.system(size: MiloTypography.mono, design: .monospaced))
+                                .foregroundStyle(palette.codeText)
+                                .lineLimit(2)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 5)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                    } else if !step.argsSummary.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(step.argsSummary.prefix(3).enumerated()), id: \.offset) { _, arg in
+                                    HStack(spacing: 4) {
+                                        Text(arg.key)
+                                            .font(.system(size: MiloTypography.xs))
+                                            .foregroundStyle(palette.textMuted)
+                                        Text(arg.value)
+                                            .font(.system(size: MiloTypography.xs, design: .monospaced))
+                                            .foregroundStyle(palette.textPrimary)
+                                            .lineLimit(1)
+                                    }
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3)
+                                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                }
+                            }
+                        }
+                    }
+
+                    if !step.outputLog.isEmpty && (!isLiveGroup || isFailed || isBlocked) {
+                        if selectionEnabled {
+                            Text(step.outputLog.trimmingCharacters(in: .whitespacesAndNewlines))
+                                .font(.system(size: MiloTypography.xs, design: .monospaced))
+                                .foregroundStyle(showDanger ? palette.danger : palette.textSecondary)
+                                .lineLimit(3)
+                                .textSelection(.enabled)
+                        } else {
+                            Text(step.outputLog.trimmingCharacters(in: .whitespacesAndNewlines))
+                                .font(.system(size: MiloTypography.xs, design: .monospaced))
+                                .foregroundStyle(showDanger ? palette.danger : palette.textSecondary)
+                                .lineLimit(3)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+public struct MiloInlineToolGroupCardView: View {
+    @Environment(\.miloPalette) private var palette
+    public let groupKey: String
+    public let steps: [BotProcessStep]
+    public let parentIsStreaming: Bool
+    public let isExpanded: Bool
+    public let selectionEnabled: Bool
+    public let onToggle: () -> Void
+
+    public init(
+        groupKey: String,
+        steps: [BotProcessStep],
+        parentIsStreaming: Bool,
+        isExpanded: Bool,
+        selectionEnabled: Bool,
+        onToggle: @escaping () -> Void
+    ) {
+        self.groupKey = groupKey
+        self.steps = steps
+        self.parentIsStreaming = parentIsStreaming
+        self.isExpanded = isExpanded
+        self.selectionEnabled = selectionEnabled
+        self.onToggle = onToggle
+    }
+
+    private var isLive: Bool {
+        parentIsStreaming && steps.contains {
+            MiloProcessTraceHelper.effectiveStepStatus($0, parentIsStreaming: true) == "running"
+        }
+    }
+
+    private var hasIssue: Bool {
+        !isLive && steps.contains {
+            let st = MiloProcessTraceHelper.effectiveStepStatus($0, parentIsStreaming: false)
+            return st == "failed" || st == "blocked"
+        }
+    }
+
+    public var body: some View {
+        TimelineView(.periodic(from: .now, by: isLive ? 1.0 : 3600.0)) { context in
+            let nowMs = Int64(context.date.timeIntervalSince1970 * 1000)
+            let summary = MiloProcessTraceHelper.summarizeToolGroup(steps, parentIsStreaming: parentIsStreaming)
+            let headerDur = headerDurationText(nowMs: nowMs)
+            let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+            VStack(alignment: .leading, spacing: 0) {
+                Button(action: onToggle) {
+                    HStack(spacing: 8) {
+                        if isLive {
+                            ActivityDotView(activity: .RUNNING)
+                        } else if hasIssue {
+                            ActivityDotView(activity: .FAILED)
+                        } else {
+                            ActivityDotView(activity: .COMPLETED_DOT)
+                        }
+                        Text(summary)
+                            .font(.system(size: MiloTypography.xs, weight: .medium))
+                            .foregroundStyle(
+                                hasIssue
+                                    ? palette.warning
+                                    : ((isLive || isExpanded) ? palette.textPrimary : palette.textSecondary)
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 8)
+                        if !headerDur.isEmpty {
+                            Text(headerDur)
+                                .font(.system(size: MiloTypography.xs, weight: isLive ? .medium : .regular))
+                                .monospacedDigit()
+                                .foregroundStyle(isLive ? palette.textPrimary : palette.textMuted)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                        MiloIconView(.CHEVRON_DOWN, size: 12)
+                            .foregroundStyle(palette.textMuted)
+                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.miloPlain)
+
+                if isExpanded {
+                    let hiddenEarlyCount = (isLive && steps.count > 3) ? (steps.count - 3) : 0
+                    let visibleSteps = hiddenEarlyCount > 0 ? Array(steps.suffix(3)) : steps
+
+                    Rectangle()
+                        .fill(palette.border)
+                        .frame(height: 1)
+                        .padding(.horizontal, 12)
+
+                    VStack(alignment: .leading, spacing: 8) {
+                        if hiddenEarlyCount > 0 {
+                            Text(L("已完成前 \(hiddenEarlyCount) 步", "Completed earlier \(hiddenEarlyCount) steps"))
+                                .font(.system(size: MiloTypography.xs))
+                                .foregroundStyle(palette.textMuted)
+                                .padding(.leading, 22)
+                        }
+
+                        ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, st in
+                            MiloToolTimelineStepRow(
+                                step: st,
+                                isLast: idx == visibleSteps.count - 1,
+                                isLiveGroup: isLive,
+                                parentIsStreaming: parentIsStreaming,
+                                isFatalError: hasIssue,
+                                nowMs: nowMs,
+                                selectionEnabled: selectionEnabled
+                            )
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.bgElevated.opacity(isExpanded ? 0.86 : 0.72), in: cardShape)
+            .overlay(
+                cardShape.stroke(
+                    hasIssue
+                        ? palette.warning.opacity(0.45)
+                        : (isLive ? palette.accent.opacity(0.32) : palette.border),
+                    lineWidth: 1
+                )
+            )
+        }
+    }
+
+    private func headerDurationText(nowMs: Int64) -> String {
+        if isLive {
+            let earliest = steps.compactMap { $0.startedAtMs > 0 ? $0.startedAtMs : nil }.min() ?? 0
+            let sec = earliest > 0 ? max(0, (nowMs - earliest) / 1000) : 0
+            return sec >= 15
+                ? L("仍在执行 · \(sec)s", "Still running · \(sec)s")
+                : "\(sec)s"
+        }
+        let totalMs = steps.reduce(Int64(0)) { $0 + max(0, $1.durationMs) }
+        if totalMs > 0 {
+            return MiloProcessTraceHelper.formatDurationMsCompact(totalMs)
+        }
+        if let last = steps.last {
+            return MiloProcessTraceHelper.formatStepDuration(last, parentIsStreaming: false, nowWallMs: nowMs)
+        }
+        return ""
     }
 }
 
@@ -939,7 +1683,7 @@ public final class MiloAttachmentResolver {
             return (nil, nil, nil)
         }
         if Self.isVideo(attachment, resolvedURL: url) {
-            let cacheKey = "video_thumb::\(url.path)"
+            let cacheKey = "video_thumb_v2::\(url.path)"
             if let hit = MiloImageCache.shared.cachedImage(forKey: cacheKey) {
                 return (hit, videoDurationCache[url.path], url)
             }
@@ -960,12 +1704,27 @@ public final class MiloAttachmentResolver {
                 let gen = AVAssetImageGenerator(asset: asset)
                 gen.appliesPreferredTrackTransform = true
                 gen.maximumSize = CGSize(width: 640, height: 640)
-                let targetTime = CMTime(seconds: min(0.5, max(0.0, durSec * 0.1)), preferredTimescale: 600)
-                var cgImage = try? await gen.image(at: targetTime).image
-                if cgImage == nil {
-                    cgImage = try? await gen.image(at: .zero).image
+                gen.requestedTimeToleranceBefore = CMTime(seconds: 0.4, preferredTimescale: 600)
+                gen.requestedTimeToleranceAfter = CMTime(seconds: 0.4, preferredTimescale: 600)
+                let candidates = Self.candidateVideoPosterSeconds(durationSeconds: durSec)
+                var bestCG: CGImage? = nil
+                var bestScore: Double = -1
+                for sec in candidates {
+                    let t = CMTime(seconds: max(0.0, sec), preferredTimescale: 600)
+                    guard let cg = try? await gen.image(at: t).image else { continue }
+                    let eval = Self.scorePosterCGImage(cg)
+                    if bestCG == nil || eval.score > bestScore {
+                        bestCG = cg
+                        bestScore = eval.score
+                    }
+                    if eval.acceptable {
+                        break
+                    }
                 }
-                let nsImg = cgImage.map { NSImage(cgImage: $0, size: .zero) }
+                if bestCG == nil {
+                    bestCG = try? await gen.image(at: .zero).image
+                }
+                let nsImg = bestCG.map { NSImage(cgImage: $0, size: .zero) }
                 return (nsImg, durStr)
             }
             videoThumbTasks[url.path] = task
@@ -993,6 +1752,67 @@ public final class MiloAttachmentResolver {
             return (img, nil, url)
         }
         return (nil, nil, url)
+    }
+
+    public nonisolated static func candidateVideoPosterSeconds(durationSeconds: Double) -> [Double] {
+        guard durationSeconds.isFinite && durationSeconds > 0 else {
+            return [1.5, 3.5, 0.5, 0.0]
+        }
+        if durationSeconds <= 1.2 {
+            return [max(0.0, durationSeconds * 0.35), 0.0]
+        }
+        let maxSec = max(0.0, durationSeconds - 0.15)
+        let raw: [Double] = [
+            min(1.5, durationSeconds * 0.12),
+            min(4.0, durationSeconds * 0.22),
+            min(10.0, durationSeconds * 0.38),
+            durationSeconds * 0.55,
+            0.5,
+            0.0,
+        ]
+        var out: [Double] = []
+        for s in raw {
+            let clamped = min(max(0.0, s), maxSec)
+            if !out.contains(where: { abs($0 - clamped) < 0.08 }) {
+                out.append(clamped)
+            }
+        }
+        return out
+    }
+
+    public nonisolated static func scorePosterCGImage(_ cgImage: CGImage) -> (score: Double, acceptable: Bool) {
+        let sampleW = 24
+        let sampleH = 24
+        var rgba = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
+        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
+              let ctx = CGContext(
+                data: &rgba,
+                width: sampleW,
+                height: sampleH,
+                bitsPerComponent: 8,
+                bytesPerRow: sampleW * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+              ) else {
+            return (0, false)
+        }
+        ctx.interpolationQuality = .low
+        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+        var sum = 0.0
+        var sumSq = 0.0
+        let count = Double(sampleW * sampleH)
+        for i in stride(from: 0, to: rgba.count, by: 4) {
+            let luma = Double(rgba[i]) * 0.299 + Double(rgba[i + 1]) * 0.587 + Double(rgba[i + 2]) * 0.114
+            sum += luma
+            sumSq += luma * luma
+        }
+        let mean = sum / count
+        let variance = max(0.0, sumSq / count - mean * mean)
+        let std = sqrt(variance)
+        let midTone = min(mean, 255.0 - mean)
+        let score = std + midTone * 0.35
+        let acceptable = mean >= 22.0 && mean <= 242.0 && std >= 10.0
+        return (score, acceptable)
     }
 
     private static func formatDuration(_ totalSeconds: Double) -> String {
@@ -1041,11 +1861,11 @@ public final class MiloImageCache {
             if let hit = cache.object(forKey: url.path as NSString) {
                 return hit
             }
-            if let hit = cache.object(forKey: "video_thumb::\(url.path)" as NSString) {
+            if let hit = cache.object(forKey: "video_thumb_v2::\(url.path)" as NSString) {
                 return hit
             }
         } else if clean.hasPrefix("/") {
-            if let hit = cache.object(forKey: "video_thumb::\(clean)" as NSString) {
+            if let hit = cache.object(forKey: "video_thumb_v2::\(clean)" as NSString) {
                 return hit
             }
         }
@@ -1076,7 +1896,7 @@ public final class MiloImageCache {
         }
         let ext = url.pathExtension.lowercased()
         if miloVideoExtensions.contains(ext) {
-            return cache.object(forKey: "video_thumb::\(url.path)" as NSString)
+            return cache.object(forKey: "video_thumb_v2::\(url.path)" as NSString)
         }
         if let hit = cache.object(forKey: url.path as NSString) {
             return hit
@@ -1113,7 +1933,7 @@ public final class MiloImageCache {
         }
         let ext = url.pathExtension.lowercased()
         if miloVideoExtensions.contains(ext) {
-            return cache.object(forKey: "video_thumb::\(url.path)" as NSString)
+            return cache.object(forKey: "video_thumb_v2::\(url.path)" as NSString)
         }
         if let hit = cache.object(forKey: url.path as NSString) {
             return hit
@@ -1257,7 +2077,7 @@ public struct CachedAttachmentImageView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                         HStack(spacing: 6) {
-                            Text(isVideo ? "视频" : (isImage ? "图片" : attachment.inferredFileExtension))
+                            Text(isVideo ? L("视频", "Video") : (isImage ? L("图片", "Image") : attachment.inferredFileExtension))
                                 .font(.system(size: MiloTypography.xs, weight: .semibold))
                                 .foregroundStyle(palette.accent)
                             if let sizeLabel = attachment.formattedSizeLabel {
@@ -1266,11 +2086,11 @@ public struct CachedAttachmentImageView: View {
                                     .foregroundStyle(palette.textMuted)
                             }
                             if isLoading {
-                                Text("· 加载中…")
+                                Text(L("· 加载中…", "· Loading…"))
                                     .font(.system(size: MiloTypography.xs))
                                     .foregroundStyle(palette.textSecondary)
                             } else if loadFailed && (isImage || isVideo) {
-                                Text("· 加载失败")
+                                Text(L("· 加载失败", "· Failed"))
                                     .font(.system(size: MiloTypography.xs))
                                     .foregroundStyle(palette.danger)
                             }
@@ -1287,7 +2107,7 @@ public struct CachedAttachmentImageView: View {
                                 .frame(width: 24, height: 24)
                         }
                         .buttonStyle(.miloPlain)
-                        .help("重试加载预览")
+                        .help(L("重试加载预览", "Retry preview"))
                     }
                 }
                 .padding(.horizontal, 11)
@@ -1354,59 +2174,135 @@ private struct MiloPDFPreviewView: NSViewRepresentable {
     }
 }
 
+public struct AttachmentLightboxRequest: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let attachments: [ComposerAttachment]
+    public let initialIndex: Int
+
+    public init(attachments: [ComposerAttachment], initialIndex: Int = 0) {
+        let safeList = attachments
+        let clamped = safeList.isEmpty ? 0 : min(max(0, initialIndex), safeList.count - 1)
+        self.attachments = safeList
+        self.initialIndex = clamped
+        self.id = "\(safeList.map(\.id).joined(separator: ","))#\(clamped)"
+    }
+
+    public init(attachment: ComposerAttachment) {
+        self.init(attachments: [attachment], initialIndex: 0)
+    }
+}
+
 public struct AttachmentLightboxSheet: View {
     @Environment(\.miloPalette) private var palette
-    public let attachment: ComposerAttachment
+    public let attachments: [ComposerAttachment]
+    public let initialIndex: Int
     public let onClose: () -> Void
 
+    @State private var currentIndex: Int
     @State private var resolvedURL: URL? = nil
     @State private var loadedImage: NSImage? = nil
     @State private var videoPlayer: AVPlayer? = nil
     @State private var pdfDocument: PDFDocument? = nil
     @State private var textPreview: String? = nil
+    @State private var textTruncated: Bool = false
+    @State private var wrapTextLines: Bool = true
+    @State private var copiedFeedback: Bool = false
     @State private var isLoading: Bool = true
     @State private var loadError: String? = nil
     @State private var downloadProgress: Double = 0
     @State private var downloadedBytes: Int64 = 0
     @State private var expectedBytes: Int64 = 0
     @State private var reloadNonce: Int = 0
-    @State private var isZoomed: Bool = false
+    @State private var zoomScale: CGFloat = 1.0
+    @State private var panOffset: CGSize = .zero
+    @GestureState private var pinchDelta: CGFloat = 1.0
+    @GestureState private var dragDelta: CGSize = .zero
 
-    public init(attachment: ComposerAttachment, onClose: @escaping () -> Void) {
-        self.attachment = attachment
+    public init(attachments: [ComposerAttachment], initialIndex: Int = 0, onClose: @escaping () -> Void) {
+        self.attachments = attachments
+        let clamped = attachments.isEmpty ? 0 : min(max(0, initialIndex), attachments.count - 1)
+        self.initialIndex = clamped
+        self._currentIndex = State(initialValue: clamped)
         self.onClose = onClose
     }
 
+    public init(attachment: ComposerAttachment, onClose: @escaping () -> Void) {
+        self.init(attachments: [attachment], initialIndex: 0, onClose: onClose)
+    }
+
+    private var activeAttachment: ComposerAttachment {
+        guard !attachments.isEmpty else {
+            return ComposerAttachment(id: "empty", kind: .FILE, name: L("附件", "Attachment"))
+        }
+        let clamped = min(max(0, currentIndex), attachments.count - 1)
+        return attachments[clamped]
+    }
+
     private var taskKey: String {
-        "\(attachment.id)|\(attachment.uriString ?? "")|\(attachment.remotePath ?? "")|\(reloadNonce)"
+        let att = activeAttachment
+        return "\(currentIndex)|\(att.id)|\(att.uriString ?? "")|\(att.remotePath ?? "")|\(reloadNonce)"
+    }
+
+    private func goPrevious() {
+        guard currentIndex > 0 else { return }
+        currentIndex -= 1
+    }
+
+    private func goNext() {
+        guard currentIndex + 1 < attachments.count else { return }
+        currentIndex += 1
+    }
+
+    private func resetZoomAndPan() {
+        withAnimation(.easeOut(duration: 0.18)) {
+            zoomScale = 1.0
+            panOffset = .zero
+        }
+    }
+
+    private func adjustZoom(by delta: CGFloat) {
+        let next = min(max(zoomScale + delta, 0.5), 5.0)
+        withAnimation(.easeOut(duration: 0.16)) {
+            zoomScale = next
+            if next <= 1.02 {
+                panOffset = .zero
+            }
+        }
     }
 
     public var body: some View {
-        let isVideo = MiloAttachmentResolver.isVideo(attachment, resolvedURL: resolvedURL)
-        let isImage = MiloAttachmentResolver.isImage(attachment, resolvedURL: resolvedURL)
-        let isAudio = MiloAttachmentResolver.isAudio(attachment, resolvedURL: resolvedURL)
+        let att = activeAttachment
+        let isVideo = MiloAttachmentResolver.isVideo(att, resolvedURL: resolvedURL)
+        let isImage = MiloAttachmentResolver.isImage(att, resolvedURL: resolvedURL)
+        let isAudio = MiloAttachmentResolver.isAudio(att, resolvedURL: resolvedURL)
+        let effectiveZoom = min(max(zoomScale * pinchDelta, 0.5), 5.0)
+        let effectiveOffset = CGSize(
+            width: effectiveZoom > 1.02 ? panOffset.width + dragDelta.width : 0,
+            height: effectiveZoom > 1.02 ? panOffset.height + dragDelta.height : 0
+        )
 
-        VStack(spacing: 14) {
+        VStack(spacing: 12) {
+            // Top header bar
             HStack(spacing: 10) {
-                MiloIconView(isVideo ? .VIDEO : (isImage ? .IMAGE : .FILE), size: 17)
+                MiloIconView(isVideo ? .VIDEO : (isImage ? .IMAGE : (isAudio ? .VOICE : .FILE)), size: 17)
                     .foregroundStyle(palette.accent)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(attachment.name)
+                    Text(att.name)
                         .font(.system(size: MiloTypography.lg, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     HStack(spacing: 8) {
-                        Text(attachment.kind.localizedLabel)
+                        Text(att.kind.localizedLabel)
                             .font(.system(size: MiloTypography.sm))
                             .foregroundStyle(palette.textSecondary)
-                        if let sizeLabel = attachment.formattedSizeLabel
+                        if let sizeLabel = att.formattedSizeLabel
                             ?? resolvedURL.flatMap({ MiloAttachmentResolver.fileSize(for: $0) }).map({ ByteCountFormatter.string(fromByteCount: $0, countStyle: .file) }) {
                             Text("· \(sizeLabel)")
                                 .font(.system(size: MiloTypography.sm))
                                 .foregroundStyle(palette.textMuted)
                         }
-                        if let mime = attachment.mimeType, !mime.isEmpty {
+                        if let mime = att.mimeType, !mime.isEmpty {
                             Text("· \(mime)")
                                 .font(.system(size: MiloTypography.xs, design: .monospaced))
                                 .foregroundStyle(palette.textMuted)
@@ -1414,77 +2310,208 @@ public struct AttachmentLightboxSheet: View {
                         }
                     }
                 }
-                Spacer()
-                if loadedImage != nil && !isVideo {
-                    MiloPillButton(title: isZoomed ? "适应窗口" : "放大 2x", icon: .SEARCH) {
-                        isZoomed.toggle()
+                Spacer(minLength: 8)
+                if attachments.count > 1 {
+                    HStack(spacing: 4) {
+                        Button(action: goPrevious) {
+                            MiloIconView(.BACK, size: 14)
+                                .foregroundStyle(currentIndex > 0 ? palette.textPrimary : palette.textMuted)
+                                .frame(width: 28, height: 28)
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.miloPlain)
+                        .disabled(currentIndex <= 0)
+                        .help(L("上一项 (←)", "Previous (←)"))
+
+                        Text("\(currentIndex + 1) / \(attachments.count)")
+                            .font(.system(size: MiloTypography.xs, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.textSecondary)
+                            .padding(.horizontal, 8)
+
+                        Button(action: goNext) {
+                            MiloIconView(.CHEVRON_RIGHT, size: 14)
+                                .foregroundStyle(currentIndex + 1 < attachments.count ? palette.textPrimary : palette.textMuted)
+                                .frame(width: 28, height: 28)
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.miloPlain)
+                        .disabled(currentIndex + 1 >= attachments.count)
+                        .help(L("下一项 (→)", "Next (→)"))
                     }
                 }
-                if let resolvedURL {
-                    MiloPillButton(title: "另存为…", icon: .FOLDER_OUTPUT) {
-                        MiloAttachmentResolver.saveAttachmentAs(url: resolvedURL, suggestedName: attachment.name)
+                MiloPillButton(title: L("关闭", "Close"), icon: .CLOSE, action: onClose)
+            }
+
+            // Secondary toolbar: Zoom / Text tools / File actions
+            HStack(spacing: 8) {
+                if loadedImage != nil && !isVideo {
+                    HStack(spacing: 6) {
+                        MiloPillButton(title: "-", icon: nil) { adjustZoom(by: -0.5) }
+                        Text("\(Int((effectiveZoom * 100).rounded()))%")
+                            .font(.system(size: MiloTypography.xs, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(palette.textSecondary)
+                            .frame(minWidth: 46)
+                        MiloPillButton(title: "+", icon: nil) { adjustZoom(by: 0.5) }
+                        if abs(zoomScale - 1.0) > 0.04 {
+                            MiloPillButton(title: L("适应窗口", "Fit"), icon: .SEARCH) { resetZoomAndPan() }
+                        }
                     }
-                    MiloPillButton(title: "在 Finder 中显示", icon: .FOLDER) {
+                } else if let textPreview {
+                    MiloPillButton(
+                        title: copiedFeedback ? L("已复制", "Copied") : L("复制内容", "Copy"),
+                        icon: copiedFeedback ? .CHECK : .COPY
+                    ) {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(textPreview, forType: .string)
+                        copiedFeedback = true
+                        Task { @MainActor in
+                            try? await Task.sleep(for: .seconds(1.6))
+                            copiedFeedback = false
+                        }
+                    }
+                    MiloPillButton(
+                        title: wrapTextLines ? L("自动换行：开", "Wrap: On") : L("自动换行：关", "Wrap: Off"),
+                        icon: .CODE
+                    ) {
+                        wrapTextLines.toggle()
+                    }
+                }
+                Spacer(minLength: 4)
+                if let resolvedURL {
+                    MiloPillButton(title: L("另存为…", "Save As…"), icon: .FOLDER_OUTPUT) {
+                        MiloAttachmentResolver.saveAttachmentAs(url: resolvedURL, suggestedName: att.name)
+                    }
+                    MiloPillButton(title: L("在 Finder 中显示", "Show in Finder"), icon: .FOLDER) {
                         NSWorkspace.shared.activateFileViewerSelecting([resolvedURL])
                     }
-                    MiloPillButton(title: "默认应用打开", icon: .SHARE_UP) {
+                    MiloPillButton(title: L("默认应用打开", "Open Externally"), icon: .SHARE_UP) {
                         MiloAttachmentResolver.openAttachmentSafely(resolvedURL)
                     }
                 }
-                MiloPillButton(title: "关闭", icon: .CLOSE, action: onClose)
             }
+
             Divider().overlay(palette.border)
 
+            // Main content stage
             Group {
                 if let player = videoPlayer, (isVideo || isAudio) {
-                    VideoPlayer(player: player)
-                        .frame(maxWidth: 760, minHeight: isAudio ? 96 : 360, maxHeight: isAudio ? 140 : 480)
+                    VStack(spacing: 8) {
+                        if isAudio {
+                            HStack(spacing: 12) {
+                                MiloIconView(.VOICE, size: 22)
+                                    .foregroundStyle(palette.accent)
+                                Text(att.name)
+                                    .font(.system(size: MiloTypography.base, weight: .semibold))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.top, 10)
+                        }
+                        VideoPlayer(player: player)
+                            .frame(maxWidth: 880, minHeight: isAudio ? 92 : 420, maxHeight: isAudio ? 136 : 540)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    }
+                    .background(Color.black.opacity(isAudio ? 0.08 : 0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(palette.border, lineWidth: 1)
+                    )
+                } else if let loadedImage, !isVideo {
+                    GeometryReader { geo in
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(palette.bgElevated)
+                            Image(nsImage: loadedImage)
+                                .resizable()
+                                .aspectRatio(contentMode: .fit)
+                                .frame(width: geo.size.width - 16, height: geo.size.height - 16)
+                                .scaleEffect(effectiveZoom)
+                                .offset(effectiveOffset)
+                                .gesture(
+                                    MagnificationGesture()
+                                        .updating($pinchDelta) { value, state, _ in
+                                            state = value
+                                        }
+                                        .onEnded { value in
+                                            let next = min(max(zoomScale * value, 0.5), 5.0)
+                                            zoomScale = next
+                                            if next <= 1.02 {
+                                                panOffset = .zero
+                                            }
+                                        }
+                                )
+                                .simultaneousGesture(
+                                    DragGesture()
+                                        .updating($dragDelta) { value, state, _ in
+                                            if zoomScale > 1.02 {
+                                                state = value.translation
+                                            }
+                                        }
+                                        .onEnded { value in
+                                            if zoomScale > 1.02 {
+                                                panOffset = CGSize(
+                                                    width: panOffset.width + value.translation.width,
+                                                    height: panOffset.height + value.translation.height
+                                                )
+                                            }
+                                        }
+                                )
+                                .onTapGesture(count: 2) {
+                                    withAnimation(.easeOut(duration: 0.2)) {
+                                        if zoomScale > 1.15 {
+                                            zoomScale = 1.0
+                                            panOffset = .zero
+                                        } else {
+                                            zoomScale = 2.2
+                                        }
+                                    }
+                                }
+                        }
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(palette.border, lineWidth: 1)
                         )
-                } else if let loadedImage, !isVideo {
-                    if isZoomed {
-                        let naturalW = max(1, loadedImage.size.width)
-                        let naturalH = max(1, loadedImage.size.height)
-                        let fitScale = min(760.0 / naturalW, 500.0 / naturalH, 1.0)
-                        let zoomedW = naturalW * fitScale * 2.0
-                        let zoomedH = naturalH * fitScale * 2.0
-                        ScrollView([.horizontal, .vertical]) {
-                            Image(nsImage: loadedImage)
-                                .resizable()
-                                .aspectRatio(contentMode: .fit)
-                                .frame(width: zoomedW, height: zoomedH)
-                                .padding(8)
-                        }
-                        .frame(maxWidth: 760, maxHeight: 500)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    } else {
-                        Image(nsImage: loadedImage)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxWidth: 760, maxHeight: 500)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     }
+                    .frame(maxWidth: 880, minHeight: 380, maxHeight: 540)
                 } else if let pdfDocument {
                     MiloPDFPreviewView(document: pdfDocument)
-                        .frame(maxWidth: 760, minHeight: 420, maxHeight: 500)
+                        .frame(maxWidth: 880, minHeight: 440, maxHeight: 540)
                         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                         .overlay(
                             RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .stroke(palette.border, lineWidth: 1)
                         )
                 } else if let textPreview {
-                    ScrollView([.vertical, .horizontal]) {
-                        Text(textPreview)
-                            .font(.system(size: MiloTypography.mono, design: .monospaced))
-                            .foregroundStyle(palette.textPrimary)
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(14)
+                    VStack(spacing: 0) {
+                        if textTruncated {
+                            HStack(spacing: 8) {
+                                MiloIconView(.FILE, size: 14)
+                                    .foregroundStyle(palette.textSecondary)
+                                Text(L("文件较大，当前仅预览前 256 KB，可另存为或用默认应用查看完整内容", "Large file; previewing first 256 KB. Save As or Open Externally to view all."))
+                                    .font(.system(size: MiloTypography.xs))
+                                    .foregroundStyle(palette.textSecondary)
+                                Spacer()
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 8)
+                            .background(palette.bgSurface)
+                            Divider().overlay(palette.border)
+                        }
+                        ScrollView(wrapTextLines ? [.vertical] : [.vertical, .horizontal]) {
+                            Text(textPreview)
+                                .font(.system(size: MiloTypography.mono, design: .monospaced))
+                                .foregroundStyle(palette.textPrimary)
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: !wrapTextLines, vertical: true)
+                                .frame(maxWidth: wrapTextLines ? .infinity : nil, alignment: .leading)
+                                .padding(14)
+                        }
                     }
-                    .frame(maxWidth: 760, minHeight: 340, maxHeight: 500)
+                    .frame(maxWidth: 880, minHeight: 380, maxHeight: 540)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -1492,25 +2519,25 @@ public struct AttachmentLightboxSheet: View {
                     )
                 } else {
                     VStack(spacing: 12) {
-                        MiloIconView(isVideo ? .VIDEO : (isImage ? .IMAGE : .FILE), size: 38)
+                        MiloIconView(isVideo ? .VIDEO : (isImage ? .IMAGE : (isAudio ? .VOICE : .FILE)), size: 38)
                             .foregroundStyle(loadError != nil ? palette.danger : palette.accent)
-                        Text(attachment.name)
+                        Text(att.name)
                             .font(.system(size: MiloTypography.base, weight: .semibold))
                             .foregroundStyle(palette.textPrimary)
-                        let pathText = resolvedURL?.path ?? attachment.uriString ?? attachment.remotePath ?? ""
+                        let pathText = resolvedURL?.path ?? att.uriString ?? att.remotePath ?? ""
                         if isLoading {
                             VStack(spacing: 8) {
                                 if expectedBytes > 0 {
                                     let pct = Int((min(max(downloadProgress, 0), 1) * 100).rounded())
                                     let sentStr = ByteCountFormatter.string(fromByteCount: downloadedBytes, countStyle: .file)
                                     let totStr = ByteCountFormatter.string(fromByteCount: expectedBytes, countStyle: .file)
-                                    Text("正在下载 \(pct)% · \(sentStr) / \(totStr)")
+                                    Text(L("正在下载 \(pct)% · \(sentStr) / \(totStr)", "Downloading \(pct)% · \(sentStr) / \(totStr)"))
                                         .font(.system(size: MiloTypography.sm))
                                         .foregroundStyle(palette.textSecondary)
                                     ProgressView(value: min(max(downloadProgress, 0), 1))
                                         .frame(width: 240)
                                 } else {
-                                    Text("正在从宿主机获取或解析文件…")
+                                    Text(L("正在从宿主机获取或解析文件…", "Fetching or parsing file from host…"))
                                         .font(.system(size: MiloTypography.sm))
                                         .foregroundStyle(palette.textSecondary)
                                     ProgressView()
@@ -1521,11 +2548,11 @@ public struct AttachmentLightboxSheet: View {
                             Text(loadError)
                                 .font(.system(size: MiloTypography.sm))
                                 .foregroundStyle(palette.danger)
-                            MiloPillButton(title: "重试下载", icon: .REFRESH) {
+                            MiloPillButton(title: L("重试下载", "Retry Download"), icon: .REFRESH) {
                                 reloadNonce += 1
                             }
                         } else {
-                            Text(pathText.isEmpty ? "本地附件（\(attachment.kind.localizedLabel)）" : pathText)
+                            Text(pathText.isEmpty ? L("本地附件（\(att.kind.localizedLabel)）", "Local Attachment (\(att.kind.localizedLabel))") : pathText)
                                 .font(.system(size: MiloTypography.sm))
                                 .foregroundStyle(palette.textMuted)
                                 .textSelection(.enabled)
@@ -1533,13 +2560,13 @@ public struct AttachmentLightboxSheet: View {
                                 .padding(.horizontal, 24)
                             if let resolvedURL {
                                 HStack(spacing: 10) {
-                                    MiloPillButton(title: "另存为…", icon: .FOLDER_OUTPUT) {
-                                        MiloAttachmentResolver.saveAttachmentAs(url: resolvedURL, suggestedName: attachment.name)
+                                    MiloPillButton(title: L("另存为…", "Save As…"), icon: .FOLDER_OUTPUT) {
+                                        MiloAttachmentResolver.saveAttachmentAs(url: resolvedURL, suggestedName: att.name)
                                     }
-                                    MiloPillButton(title: "用默认应用打开", icon: .SHARE_UP) {
+                                    MiloPillButton(title: L("用默认应用打开", "Open Externally"), icon: .SHARE_UP) {
                                         MiloAttachmentResolver.openAttachmentSafely(resolvedURL)
                                     }
-                                    MiloPillButton(title: "在 Finder 中显示", icon: .FOLDER) {
+                                    MiloPillButton(title: L("在 Finder 中显示", "Show in Finder"), icon: .FOLDER) {
                                         NSWorkspace.shared.activateFileViewerSelecting([resolvedURL])
                                     }
                                 }
@@ -1547,32 +2574,91 @@ public struct AttachmentLightboxSheet: View {
                             }
                         }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 260)
+                    .frame(maxWidth: .infinity, minHeight: 280)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
                 }
             }
+
+            // Compact gallery filmstrip when browsing multiple attachments
+            if attachments.count > 1 {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(Array(attachments.enumerated()), id: \.element.id) { idx, item in
+                            Button {
+                                currentIndex = idx
+                            } label: {
+                                CachedAttachmentImageView(
+                                    attachment: item,
+                                    maxWidth: 44,
+                                    maxHeight: 44,
+                                    cornerRadius: 8,
+                                    compactThumbnail: true
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(idx == currentIndex ? palette.accent : Color.clear, lineWidth: 2)
+                                )
+                            }
+                            .buttonStyle(.miloPlain)
+                            .help(item.name)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+                .frame(maxWidth: 880)
+            }
         }
         .padding(20)
-        .frame(width: 820)
+        .frame(width: 920)
         .miloSheetChrome()
         .onKeyPress(.escape) {
             onClose()
             return .handled
         }
+        .onKeyPress(.leftArrow) {
+            if attachments.count > 1 {
+                goPrevious()
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(.rightArrow) {
+            if attachments.count > 1 {
+                goNext()
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(.space) {
+            if let player = videoPlayer {
+                if player.timeControlStatus == .playing {
+                    player.pause()
+                } else {
+                    player.play()
+                }
+                return .handled
+            }
+            return .ignored
+        }
         .task(id: taskKey) {
+            let cur = activeAttachment
             videoPlayer?.pause()
             videoPlayer = nil
             resolvedURL = nil
             loadedImage = nil
             pdfDocument = nil
             textPreview = nil
+            textTruncated = false
+            copiedFeedback = false
             loadError = nil
             downloadProgress = 0
             downloadedBytes = 0
-            expectedBytes = attachment.sizeBytes ?? 0
-            isZoomed = false
+            expectedBytes = cur.sizeBytes ?? 0
+            zoomScale = 1.0
+            panOffset = .zero
             isLoading = true
-            if let raw = attachment.uriString, raw.hasPrefix("data:image/") {
+            let curIsVideo = MiloAttachmentResolver.isVideo(cur)
+            if let raw = cur.uriString, raw.hasPrefix("data:image/") {
                 let decoded: NSImage? = await Task.detached(priority: .userInitiated) {
                     guard let commaIdx = raw.firstIndex(of: ",") else { return nil }
                     let b64 = String(raw[raw.index(after: commaIdx)...])
@@ -1585,37 +2671,41 @@ public struct AttachmentLightboxSheet: View {
                     return
                 }
             }
-            let fastImg = MiloImageCache.shared.memoryCachedImage(for: attachment.uriString ?? "")
-                ?? MiloImageCache.shared.memoryCachedImage(for: attachment.remotePath ?? "")
-            if fastImg != nil && !isVideo {
+            let fastImg = MiloImageCache.shared.memoryCachedImage(for: cur.uriString ?? "")
+                ?? MiloImageCache.shared.memoryCachedImage(for: cur.remotePath ?? "")
+            if fastImg != nil && !curIsVideo {
                 loadedImage = fastImg
             }
-            let url = await MiloAttachmentResolver.shared.resolveOrDownload(attachment: attachment) { sent, total in
+            let url = await MiloAttachmentResolver.shared.resolveOrDownload(attachment: cur) { sent, total in
                 Task { @MainActor in
                     downloadedBytes = sent
-                    let effTotal = total > 0 ? total : (attachment.sizeBytes ?? 0)
+                    let effTotal = total > 0 ? total : (cur.sizeBytes ?? 0)
                     expectedBytes = effTotal
                     if effTotal > 0 {
                         downloadProgress = min(1.0, Double(sent) / Double(effTotal))
                     }
                 }
             }
+            if Task.isCancelled { return }
             resolvedURL = url
             if let url {
-                if MiloAttachmentResolver.isVideo(attachment, resolvedURL: url) || MiloAttachmentResolver.isAudio(attachment, resolvedURL: url) {
+                if MiloAttachmentResolver.isVideo(cur, resolvedURL: url) || MiloAttachmentResolver.isAudio(cur, resolvedURL: url) {
                     let avPlayer = AVPlayer(url: url)
                     videoPlayer = avPlayer
-                } else if MiloAttachmentResolver.isImage(attachment, resolvedURL: url) {
-                    if loadedImage == nil {
-                        let img = await Task.detached(priority: .userInitiated) { NSImage(contentsOf: url) }.value
+                    avPlayer.play()
+                } else if MiloAttachmentResolver.isImage(cur, resolvedURL: url) {
+                    let img = await Task.detached(priority: .userInitiated) { NSImage(contentsOf: url) }.value
+                    if let img {
                         loadedImage = img
                     }
                 } else if url.pathExtension.lowercased() == "pdf" {
                     let pdfData = await Task.detached(priority: .userInitiated) { try? Data(contentsOf: url) }.value
                     pdfDocument = pdfData.flatMap { PDFDocument(data: $0) }
                 } else if miloTextExtensions.contains(url.pathExtension.lowercased())
-                    || (attachment.mimeType?.hasPrefix("text/") == true)
-                    || (attachment.mimeType?.contains("json") == true) {
+                    || (cur.mimeType?.hasPrefix("text/") == true)
+                    || (cur.mimeType?.contains("json") == true) {
+                    let fileSize = MiloAttachmentResolver.fileSize(for: url) ?? 0
+                    textTruncated = fileSize > 256 * 1024
                     let txt: String? = await Task.detached(priority: .userInitiated) {
                         guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
                         defer { try? fh.close() }
@@ -1625,7 +2715,7 @@ public struct AttachmentLightboxSheet: View {
                     textPreview = txt
                 }
             } else if loadedImage == nil {
-                loadError = "文件下载失败，请检查与宿主机的连接后重试"
+                loadError = L("文件下载失败，请检查与宿主机的连接后重试", "Failed to download file. Check host connection and retry.")
             }
             isLoading = false
         }
@@ -1725,7 +2815,7 @@ public struct MiloStagedAttachmentPillView: View {
                             .frame(width: 20, height: 20)
                     }
                     .buttonStyle(.miloPlain)
-                    .help("重试上传")
+                    .help(L("重试上传", "Retry upload"))
                 }
 
                 if canRemove {
@@ -1735,7 +2825,7 @@ public struct MiloStagedAttachmentPillView: View {
                             .frame(width: 20, height: 20)
                     }
                     .buttonStyle(.miloPlain)
-                    .help(isUploading ? "取消上传并移除" : "移除附件")
+                    .help(isUploading ? L("取消上传并移除", "Cancel upload & remove") : L("移除附件", "Remove attachment"))
                 }
             }
             .padding(.horizontal, 10)
@@ -2296,7 +3386,7 @@ public enum MiloSafeURLRouter {
             if store?.openConversationLink(effectiveURL.absoluteString) == true {
                 return .handled
             }
-            store?.showToast("未找到对应的子代理会话")
+            store?.showToast(L("未找到对应的子代理会话", "Referenced subagent thread not found"))
             return .handled
         case "milo":
             store?.handleIncomingDeepLink(effectiveURL)
@@ -2325,11 +3415,11 @@ public enum MiloSafeURLRouter {
             if FileManager.default.fileExists(atPath: fileURL.path) {
                 NSWorkspace.shared.activateFileViewerSelecting([fileURL])
             } else {
-                store?.showToast("本地文件不存在：\(fileURL.lastPathComponent)")
+                store?.showToast(L("本地文件不存在：\(fileURL.lastPathComponent)", "Local file not found: \(fileURL.lastPathComponent)"))
             }
             return .handled
         default:
-            store?.showToast("已拦截不安全的链接协议：\(scheme.isEmpty ? "unknown" : scheme)")
+            store?.showToast(L("已拦截不安全的链接协议：\(scheme.isEmpty ? "unknown" : scheme)", "Blocked unsafe link scheme: \(scheme.isEmpty ? "unknown" : scheme)"))
             return .discarded
         }
     }

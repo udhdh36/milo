@@ -65,7 +65,7 @@ public struct MiloContextMenuCardView: View {
     }
 
     private var surfaceColor: Color {
-        palette.isDark ? Color(hex: "#252528") : Color(hex: "#FFFFFF")
+        palette.isDark ? Color(hex: "#2F2F2F") : Color(hex: "#FFFFFF")
     }
 
     private var borderColor: Color {
@@ -1307,7 +1307,7 @@ public struct MiloSessionHoverCardView: View {
         .padding(.vertical, 9)
         .frame(minWidth: 230, maxWidth: 360)
         .background(
-            palette.isDark ? Color(hex: "#252528") : Color(hex: "#FFFFFF"),
+            palette.isDark ? Color(hex: "#2F2F2F") : Color(hex: "#FFFFFF"),
             in: RoundedRectangle(cornerRadius: 10, style: .continuous)
         )
         .overlay(

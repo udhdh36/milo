@@ -190,6 +190,11 @@ enum class BotTicketStatus(private val labelZh: String, private val labelEn: Str
     val label: String get() = L(labelZh, labelEn)
 }
 
+data class ProcessStepArg(
+    val key: String,
+    val value: String,
+)
+
 data class BotProcessStep(
     val title: String,
     val command: String,
@@ -197,6 +202,14 @@ data class BotProcessStep(
     val outputLog: String,
     val isWarning: Boolean = false,
     val uid: String = "",
+    val status: String = "",
+    val toolKind: String = "",
+    val toolName: String = "",
+    val target: String = "",
+    val argsSummary: List<ProcessStepArg> = emptyList(),
+    val startedAtMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val afterTextOffset: Int? = null,
 )
 
 data class BotApprovalCard(
@@ -498,14 +511,14 @@ enum class ChatFontScale(private val labelZh: String, private val labelEn: Strin
 }
 
 enum class UserBubblePreset(private val labelZh: String, private val labelEn: String, val lightFill: Int, val darkFill: Int) {
-    OBSIDIAN("曜石黑", "Obsidian", 0xFF16171D.toInt(), 0xFF282A36.toInt()),
+    OBSIDIAN("曜石黑", "Obsidian", 0xFF171717.toInt(), 0xFF2F2F2F.toInt()),
     OCEAN_BLUE("深海蓝", "Ocean Blue", 0xFF1A56DB.toInt(), 0xFF2563EB.toInt()),
     EMERALD("松石绿", "Emerald", 0xFF0F8A68.toInt(), 0xFF109872.toInt()),
     TWILIGHT_PURPLE("暮光紫", "Twilight", 0xFF5B46E5.toInt(), 0xFF6350EC.toInt()),
     WARM_AMBER("琥珀橙", "Amber", 0xFFB45309.toInt(), 0xFFC25E0E.toInt()),
     CRIMSON_ROSE("绯红", "Crimson", 0xFFBE123C.toInt(), 0xFFCA1B46.toInt()),
-    MIST_SLATE("雾岩灰", "Mist Slate", 0xFFE4E6EC.toInt(), 0xFF343746.toInt()),
-    CUSTOM("自定义", "Custom", 0xFF16171D.toInt(), 0xFF282A36.toInt());
+    MIST_SLATE("雾岩灰", "Mist Slate", 0xFFE8E8E8.toInt(), 0xFF3A3A3A.toInt()),
+    CUSTOM("自定义", "Custom", 0xFF171717.toInt(), 0xFF2F2F2F.toInt());
 
     val label: String get() = L(labelZh, labelEn)
 }
@@ -523,9 +536,9 @@ fun computeBubbleRelativeLuminance(argb: Int): Double {
 
 fun computeContrastingBubbleTextColor(fillArgb: Int): Int =
     if (computeBubbleRelativeLuminance(fillArgb) > 0.42) {
-        0xFF0D0D0F.toInt()
+        0xFF0D0D0D.toInt()
     } else {
-        0xFFF9FAFB.toInt()
+        0xFFFFFFFF.toInt()
     }
 
 fun parseBubbleHexColor(raw: String): Int? {
@@ -551,28 +564,28 @@ fun ensureReadableAccentArgb(rawArgb: Int, isDarkTheme: Boolean): Int {
     val lum = computeBubbleRelativeLuminance(opaque)
     if (isDarkTheme) {
         if (lum >= 0.22) return opaque
-        // Blend toward crisp off-white until contrast on dark canvas is >= 4.5:1
+        // Blend toward pure neutral off-white until contrast on dark canvas is >= 4.5:1
         for (step in 1..20) {
             val t = step / 20.0
-            val nr = (r + (244 - r) * t).toInt().coerceIn(0, 255)
-            val ng = (g + (246 - g) * t).toInt().coerceIn(0, 255)
-            val nb = (b + (250 - b) * t).toInt().coerceIn(0, 255)
+            val nr = (r + (236 - r) * t).toInt().coerceIn(0, 255)
+            val ng = (g + (236 - g) * t).toInt().coerceIn(0, 255)
+            val nb = (b + (236 - b) * t).toInt().coerceIn(0, 255)
             val candidate = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
             if (computeBubbleRelativeLuminance(candidate) >= 0.24) return candidate
         }
-        return 0xFFE4E7EF.toInt()
+        return 0xFFECECEC.toInt()
     } else {
         if (lum <= 0.36) return opaque
-        // Blend toward deep ink until contrast on light canvas is crisp
+        // Blend toward pure neutral deep ink until contrast on light canvas is crisp
         for (step in 1..20) {
             val t = step / 20.0
-            val nr = (r + (24 - r) * t).toInt().coerceIn(0, 255)
-            val ng = (g + (25 - g) * t).toInt().coerceIn(0, 255)
-            val nb = (b + (32 - b) * t).toInt().coerceIn(0, 255)
+            val nr = (r + (13 - r) * t).toInt().coerceIn(0, 255)
+            val ng = (g + (13 - g) * t).toInt().coerceIn(0, 255)
+            val nb = (b + (13 - b) * t).toInt().coerceIn(0, 255)
             val candidate = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
             if (computeBubbleRelativeLuminance(candidate) <= 0.34) return candidate
         }
-        return 0xFF181920.toInt()
+        return 0xFF0D0D0D.toInt()
     }
 }
 
@@ -581,13 +594,13 @@ fun resolveThemeAccentColor(
     customColor: Int,
     isDarkTheme: Boolean,
 ): Int = when (preset) {
-    UserBubblePreset.OBSIDIAN -> if (isDarkTheme) 0xFFE4E7EF.toInt() else 0xFF181920.toInt()
+    UserBubblePreset.OBSIDIAN -> if (isDarkTheme) 0xFFECECEC.toInt() else 0xFF0D0D0D.toInt()
     UserBubblePreset.OCEAN_BLUE -> if (isDarkTheme) 0xFF5B9BFF.toInt() else 0xFF1A56DB.toInt()
     UserBubblePreset.EMERALD -> if (isDarkTheme) 0xFF19C396.toInt() else 0xFF0F8A68.toInt()
     UserBubblePreset.TWILIGHT_PURPLE -> if (isDarkTheme) 0xFF8B7CFF.toInt() else 0xFF5B46E5.toInt()
     UserBubblePreset.WARM_AMBER -> if (isDarkTheme) 0xFFF59E0B.toInt() else 0xFFB45309.toInt()
     UserBubblePreset.CRIMSON_ROSE -> if (isDarkTheme) 0xFFFB4D70.toInt() else 0xFFBE123C.toInt()
-    UserBubblePreset.MIST_SLATE -> if (isDarkTheme) 0xFF94A3B8.toInt() else 0xFF475569.toInt()
+    UserBubblePreset.MIST_SLATE -> if (isDarkTheme) 0xFFA3A3A3.toInt() else 0xFF5D5D5D.toInt()
     UserBubblePreset.CUSTOM -> ensureReadableAccentArgb(customColor, isDarkTheme)
 }
 
@@ -604,7 +617,7 @@ fun resolveUserBubbleColors(
 }
 
 fun bubbleNeedsContrastOutline(bubbleFill: Int, canvasBg: Int): Boolean =
-    abs(computeBubbleRelativeLuminance(bubbleFill) - computeBubbleRelativeLuminance(canvasBg)) < 0.045
+    abs(computeBubbleRelativeLuminance(bubbleFill) - computeBubbleRelativeLuminance(canvasBg)) < 0.06
 
 enum class WorkspaceIsolationMode(private val labelZh: String, private val labelEn: String) {
     LOCAL("本地分支", "Local Branch"),
@@ -694,17 +707,169 @@ data class PullRequestSummary(
 
 enum class SearchCategory(private val labelZh: String, private val labelEn: String) {
     ALL("全部", "All"),
+    CHATS("聊天", "Chats"),
+    BOTS("Bot", "Bots"),
+    IMAGES("图像", "Images"),
+    DOCUMENTS("文档", "Documents"),
     PROJECTS("项目", "Projects"),
-    SCHEDULED_TASKS("定时任务", "Scheduled");
+    TASKS("任务", "Tasks"),
+    MINI_PROGRAMS("小程序", "Mini Apps"),
+    TOOLS("工具", "Tools");
 
     val label: String get() = L(labelZh, labelEn)
 }
 
-data class WorkspaceSearchResult(
-    val projects: List<ProjectItem>,
-    val scheduledTasks: List<ScheduledTaskItem>,
-    val sessions: List<ChatSession>,
+data class StudioArtwork(
+    val id: String,
+    val prompt: String,
+    val style: String,
+    val ratio: String,
+    val fileName: String,
+    val downloadPath: String,
+    val localPath: String? = null,
+    val providerUsed: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
 )
+
+enum class SearchImageSource {
+    STUDIO_ARTWORK,
+    CHAT_ATTACHMENT,
+    BOT_ATTACHMENT,
+}
+
+enum class SearchImageScopeFilter {
+    ALL,
+    STUDIO_ONLY,
+    CONVERSATION_ONLY,
+}
+
+enum class SearchBotScopeFilter {
+    ALL,
+    CONTACTS_ONLY,
+    MESSAGES_ONLY,
+}
+
+enum class SearchToolScopeFilter {
+    ALL,
+    STUDIOS_ONLY,
+    ENABLED_PLUGINS_ONLY,
+}
+
+data class SearchFilterOptions(
+    val includeArchivedChats: Boolean = true,
+    val imageScope: SearchImageScopeFilter = SearchImageScopeFilter.ALL,
+    val botScope: SearchBotScopeFilter = SearchBotScopeFilter.ALL,
+    val toolScope: SearchToolScopeFilter = SearchToolScopeFilter.ALL,
+) {
+    fun hasActiveFilterFor(category: SearchCategory): Boolean = when (category) {
+        SearchCategory.ALL, SearchCategory.CHATS -> !includeArchivedChats
+        SearchCategory.BOTS -> botScope != SearchBotScopeFilter.ALL
+        SearchCategory.IMAGES -> imageScope != SearchImageScopeFilter.ALL
+        SearchCategory.TOOLS -> toolScope != SearchToolScopeFilter.ALL
+        else -> false
+    }
+}
+
+data class SearchImageHit(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val source: SearchImageSource,
+    val attachment: ComposerAttachment,
+    val artwork: StudioArtwork? = null,
+    val sessionId: String? = null,
+    val botConversationId: String? = null,
+    val botTopicId: String? = null,
+    val botBubbleId: String? = null,
+    val createdAtMs: Long = 0L,
+)
+
+data class SearchDocumentHit(
+    val id: String,
+    val title: String,
+    val subtitle: String,
+    val extensionBadge: String,
+    val attachment: ComposerAttachment? = null,
+    val diffPath: String? = null,
+    val sessionId: String? = null,
+    val botConversationId: String? = null,
+    val botTopicId: String? = null,
+    val botBubbleId: String? = null,
+    val createdAtMs: Long = 0L,
+)
+
+data class SearchBotMessageHit(
+    val id: String,
+    val conversationId: String,
+    val conversationTitle: String,
+    val isGroup: Boolean,
+    val topicId: String? = null,
+    val topicTitle: String? = null,
+    val sideChatId: String? = null,
+    val sideChatTitle: String? = null,
+    val bubbleId: String,
+    val senderName: String,
+    val speakerBot: BotContact? = null,
+    val snippet: String,
+    val timestamp: String,
+    val createdAtMs: Long = 0L,
+)
+
+enum class SearchToolKind {
+    STUDIO,
+    PLUGIN,
+}
+
+data class SearchToolHit(
+    val id: String,
+    val kind: SearchToolKind,
+    val title: String,
+    val subtitle: String,
+    val badge: String,
+    val icon: AppIcon,
+    val accentColor: Int,
+    val tile: PinnableTile? = null,
+    val plugin: PluginExtension? = null,
+)
+
+sealed class RecentMediaCardItem {
+    abstract val id: String
+    abstract val createdAtMs: Long
+
+    data class ImageCard(val hit: SearchImageHit) : RecentMediaCardItem() {
+        override val id: String get() = hit.id
+        override val createdAtMs: Long get() = hit.createdAtMs
+    }
+
+    data class DocumentCard(val hit: SearchDocumentHit) : RecentMediaCardItem() {
+        override val id: String get() = hit.id
+        override val createdAtMs: Long get() = hit.createdAtMs
+    }
+}
+
+data class WorkspaceSearchResult(
+    val projects: List<ProjectItem> = emptyList(),
+    val scheduledTasks: List<ScheduledTaskItem> = emptyList(),
+    val sessions: List<ChatSession> = emptyList(),
+    val sessionSnippets: Map<String, String> = emptyMap(),
+    val bots: List<BotContact> = emptyList(),
+    val botMessages: List<SearchBotMessageHit> = emptyList(),
+    val images: List<SearchImageHit> = emptyList(),
+    val documents: List<SearchDocumentHit> = emptyList(),
+    val miniPrograms: List<MiniProgramItem> = emptyList(),
+    val tools: List<SearchToolHit> = emptyList(),
+) {
+    val isEmpty: Boolean
+        get() = projects.isEmpty() &&
+            scheduledTasks.isEmpty() &&
+            sessions.isEmpty() &&
+            bots.isEmpty() &&
+            botMessages.isEmpty() &&
+            images.isEmpty() &&
+            documents.isEmpty() &&
+            miniPrograms.isEmpty() &&
+            tools.isEmpty()
+}
 
 enum class TaskRepeatCadence(private val labelZh: String, private val labelEn: String) {
     DAILY("每天", "Daily"),
@@ -939,6 +1104,7 @@ data class ChatSession(
     val isArchived: Boolean = false,
     val isLocked: Boolean = false,
     val isRunning: Boolean = false,
+    val activeMessageId: String? = null,
     val hasUnreadCompletion: Boolean = false,
     val parentSessionId: String? = null,
     val subagentStatus: SubAgentStatus = SubAgentStatus.COMPLETED,
@@ -1031,6 +1197,32 @@ enum class BotAvatarStyle(
     val label: String get() = L(labelZh, labelEn)
 }
 
+enum class BotProactiveMode {
+    OFF,
+    IMPORTANT_ONLY,
+    SMART;
+
+    fun localizedLabel(): String = when (this) {
+        OFF -> L("关闭", "Off")
+        IMPORTANT_ONLY -> L("仅重要事项", "Important Only")
+        SMART -> L("聪明伙伴", "Smart Pulse")
+    }
+
+    fun localizedHint(): String = when (this) {
+        OFF -> L("仅在你提问或显式定时任务时发言", "Only replies when asked or on explicit schedules")
+        IMPORTANT_ONLY -> L("发现跨 Bot 冲突、风险或未闭环事项时主动提醒", "Reaches out only for cross-bot conflicts, blockers, or high-value reminders")
+        SMART -> L("结合全员 Bot 记忆与联网查证，主动分享有用且有趣的发现", "Proactively shares useful insights & interesting finds using team intel and web search")
+    }
+}
+
+fun localizedProactiveKindBadge(raw: String?): String? = when (raw?.trim()?.lowercase()) {
+    "ceo_radar" -> L("全局雷达", "CEO Radar")
+    "memory_echo" -> L("记忆回响", "Memory Echo")
+    "serendipity" -> L("灵感火花", "Spark")
+    "delight" -> L("小彩蛋", "Delight")
+    else -> null
+}
+
 data class BotContact(
     val id: String,
     val name: String,
@@ -1061,6 +1253,14 @@ data class BotContact(
     val autoUpdateMemory: Boolean = true,
     val memoryUpdatedAt: String = "对话自动同步",
     val replyRhythm: BotReplyRhythm = BotReplyRhythm.EFFICIENT,
+    val proactiveMode: BotProactiveMode = if (roleKind == BotRoleKind.DISPATCHER || id == "bot_chief") BotProactiveMode.SMART else BotProactiveMode.OFF,
+    val proactiveDailyLimit: Int = 2,
+    val proactiveScoutProvider: String = "",
+    val proactiveScoutModel: String = "",
+    val proactiveScoutEffort: ReasoningEffort = ReasoningEffort.LOW,
+    val proactiveScoutPermission: ModelPermission = ModelPermission.READ_ONLY,
+    val proactiveScoutFastMode: Boolean = false,
+    val proactiveQuietHours: String = "22:30-08:30",
 )
 
 data class BotReplyQuote(
@@ -1097,7 +1297,9 @@ data class BotChatBubble(
     val attachments: List<ComposerAttachment> = emptyList(),
     val replyQuote: BotReplyQuote? = null,
     val forwardRecord: BotForwardRecord? = null,
-    val createdAtMs: Long = BotTimeFormat.parseLabelToMillis(timestamp),
+    val proactiveKind: String? = null,
+    val createdAtMs: Long = com.nexusai.app.core.SessionTimeFormatter.extractEpochMsFromId(id)
+        .takeIf { it > 0L } ?: BotTimeFormat.parseLabelToMillis(timestamp),
 )
 
 /**
@@ -1256,6 +1458,7 @@ data class BotConversation(
     var readSeq: Long = 0L,
     var lastReadBubbleId: String = "",
     var messageSeq: Int = 0,
+    var updatedAtMs: Long = 0L,
 ) {
     val isInSideChat: Boolean
         get() = kind != BotConvKind.GROUP && activeSideChatId != null && sideChats.any { it.id == activeSideChatId }

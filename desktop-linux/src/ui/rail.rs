@@ -1,9 +1,15 @@
-use crate::icons::{brand_emblem_widget, icon_widget, ring_gauge_widget, MiloIcon};
-use crate::models::{ActiveDock, ChatSubPage, PanelSection, SettingsCategory};
+use crate::i18n::{is_english, t};
+use crate::icons::{brand_emblem_widget, icon_widget, provider_icon_widget, ring_gauge_widget, MiloIcon};
+use crate::models::{
+    compact_plan_tier, compact_reset_countdown, compact_window_label, ActiveDock, ChatSubPage,
+    PanelSection, SettingsCategory,
+};
 use crate::ui::modals;
 use crate::ui::AppController;
 use gtk4::prelude::*;
-use gtk4::{Align, Box as GtkBox, Button, Label, Orientation, Overlay, Popover, ProgressBar};
+use gtk4::{
+    Align, Box as GtkBox, Button, Label, Orientation, Overlay, Popover, ProgressBar, ScrolledWindow,
+};
 use serde_json::json;
 use std::rc::Rc;
 
@@ -36,11 +42,14 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
 
     // Brand mark + connection dot at top
     let brand_ov = Overlay::new();
-    let emblem = brand_emblem_widget(30);
+    let emblem = brand_emblem_widget(30, pal.is_dark);
     emblem.set_tooltip_text(Some(if connected {
-        "Milo · 已加密连接本地守护进程"
+        t(
+            "Milo · 已加密连接本地守护进程",
+            "Milo · Connected to Local Daemon (Encrypted)",
+        )
     } else {
-        "Milo · 正在连接守护进程…"
+        t("Milo · 正在连接守护进程…", "Milo · Connecting to daemon…")
     }));
     brand_ov.set_child(Some(&emblem));
     let conn_dot = GtkBox::new(Orientation::Horizontal, 0);
@@ -61,7 +70,7 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     let chat_active = active_dock == ActiveDock::Chat && chat_sub_page == ChatSubPage::Chat;
     let chat_btn = rail_button(
         MiloIcon::Chat,
-        "对话",
+        t("对话", "Chat"),
         chat_active,
         unread_chat,
         0,
@@ -76,9 +85,9 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     let bot_btn = rail_button(
         MiloIcon::Bot,
         if unread_bots > 0 {
-            "助手（有未读）"
+            t("助手（有未读）", "Bots (Unread)")
         } else {
-            "助手"
+            t("助手", "Bots")
         },
         bot_active,
         false,
@@ -91,7 +100,14 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
 
     // Core Dock: Panel
     let panel_active = active_dock == ActiveDock::Panel;
-    let panel_btn = rail_button(MiloIcon::Panel, "面板", panel_active, false, 0, &pal.accent);
+    let panel_btn = rail_button(
+        MiloIcon::Panel,
+        t("面板", "Panel"),
+        panel_active,
+        false,
+        0,
+        &pal.accent,
+    );
     let c3 = ctrl.clone();
     panel_btn.connect_clicked(move |_| c3.select_dock(ActiveDock::Panel));
     rail.append(&panel_btn);
@@ -104,19 +120,40 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     // Quick workspace shortcuts: Projects Hub, Scheduled Tasks, Search
     let proj_active = active_dock == ActiveDock::Chat
         && (chat_sub_page == ChatSubPage::ProjectsHub || chat_sub_page == ChatSubPage::ProjectOverview);
-    let proj_btn = rail_button(MiloIcon::Folder, "项目工作区", proj_active, false, 0, &pal.accent);
+    let proj_btn = rail_button(
+        MiloIcon::Folder,
+        t("项目工作区", "Projects"),
+        proj_active,
+        false,
+        0,
+        &pal.accent,
+    );
     let c4 = ctrl.clone();
     proj_btn.connect_clicked(move |_| c4.open_projects_hub());
     rail.append(&proj_btn);
 
     let sched_active =
         active_dock == ActiveDock::Chat && chat_sub_page == ChatSubPage::ScheduledTasks;
-    let sched_btn = rail_button(MiloIcon::Clock, "定时任务", sched_active, false, 0, &pal.accent);
+    let sched_btn = rail_button(
+        MiloIcon::Clock,
+        t("定时任务", "Scheduled Tasks"),
+        sched_active,
+        false,
+        0,
+        &pal.accent,
+    );
     let c5 = ctrl.clone();
     sched_btn.connect_clicked(move |_| c5.open_scheduled_tasks());
     rail.append(&sched_btn);
 
-    let search_btn = rail_button(MiloIcon::Search, "全局搜索 (Ctrl+K)", false, false, 0, &pal.accent);
+    let search_btn = rail_button(
+        MiloIcon::Search,
+        t("全局搜索 (Ctrl+K)", "Global Search (Ctrl+K)"),
+        false,
+        false,
+        0,
+        &pal.accent,
+    );
     let c6 = ctrl.clone();
     search_btn.connect_clicked(move |_| modals::open_search_modal(&c6));
     rail.append(&search_btn);
@@ -129,10 +166,11 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     // Bottom: Quota Ring Button with live Popover
     let quota_btn = Button::new();
     quota_btn.add_css_class("milo-rail-btn");
-    quota_btn.set_tooltip_text(Some(&format!(
-        "额度剩余 {}% · 点击查看订阅与用量",
-        remaining_pct
-    )));
+    quota_btn.set_tooltip_text(Some(&if is_english() {
+        format!("{remaining_pct}% quota remaining · Click for subscriptions & usage")
+    } else {
+        format!("额度剩余 {remaining_pct}% · 点击查看订阅与用量")
+    }));
     let track = if pal.is_dark {
         (1.0, 1.0, 1.0, 0.14)
     } else {
@@ -163,7 +201,7 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     // Bottom: Settings Button
     let settings_btn = rail_button(
         MiloIcon::Settings,
-        "偏好设置 (Ctrl+,)",
+        t("偏好设置 (Ctrl+,)", "Preferences (Ctrl+,)"),
         false,
         false,
         0,
@@ -227,102 +265,195 @@ fn rail_button(
     btn
 }
 
+pub fn build_quota_window_bar(
+    label: &str,
+    reset_label: &str,
+    remaining_percent: i32,
+    enabled: bool,
+) -> Overlay {
+    let clamped = remaining_percent.clamp(0, 100);
+    let ov = Overlay::new();
+    ov.set_hexpand(true);
+
+    let pb = ProgressBar::new();
+    pb.add_css_class("milo-quota-pill");
+    if enabled {
+        if clamped <= 20 {
+            pb.add_css_class("milo-quota-danger");
+        } else if clamped <= 45 {
+            pb.add_css_class("milo-quota-warn");
+        }
+        pb.set_fraction(clamped as f64 / 100.0);
+    } else {
+        pb.set_fraction(0.0);
+    }
+    pb.set_hexpand(true);
+    ov.set_child(Some(&pb));
+
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.set_valign(Align::Center);
+    row.set_margin_start(12);
+    row.set_margin_end(12);
+
+    let title_lbl = Label::new(Some(label));
+    title_lbl.add_css_class(if enabled {
+        "milo-quota-pill-label"
+    } else {
+        "milo-muted"
+    });
+    title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    row.append(&title_lbl);
+
+    if !reset_label.is_empty() {
+        let reset_lbl = Label::new(Some(reset_label));
+        reset_lbl.add_css_class("milo-quota-pill-reset");
+        row.append(&reset_lbl);
+    }
+
+    let pct_lbl = Label::new(Some(&format!("{clamped}%")));
+    pct_lbl.add_css_class(if !enabled {
+        "milo-muted"
+    } else if clamped <= 20 {
+        "milo-quota-pill-pct-danger"
+    } else {
+        "milo-quota-pill-pct"
+    });
+    pct_lbl.set_width_chars(4);
+    pct_lbl.set_xalign(1.0);
+    row.append(&pct_lbl);
+
+    ov.add_overlay(&row);
+    ov
+}
+
 fn build_usage_popover(ctrl: &Rc<AppController>) -> Popover {
     let pop = Popover::new();
     pop.connect_closed(|p| p.unparent());
-    let body = GtkBox::new(Orientation::Vertical, 10);
-    body.set_width_request(280);
-    body.set_margin_top(6);
-    body.set_margin_bottom(6);
-    body.set_margin_start(6);
-    body.set_margin_end(6);
+    let body = GtkBox::new(Orientation::Vertical, 12);
+    body.set_width_request(320);
+    body.set_margin_top(10);
+    body.set_margin_bottom(8);
+    body.set_margin_start(10);
+    body.set_margin_end(10);
 
-    let (quota, subs, host_name, safety) = {
-        let st = ctrl.state.borrow();
-        (
-            st.quota.clone(),
-            st.provider_subscriptions.clone(),
-            if st.host_info.name.is_empty() {
-                "本机守护进程".into()
-            } else {
-                st.host_info.name.clone()
-            },
-            st.safety_code.clone(),
-        )
-    };
+    let subs = ctrl.state.borrow().provider_subscriptions.clone();
+    let visible_subs: Vec<_> = subs.into_iter().filter(|s| s.authenticated).collect();
 
     let head = GtkBox::new(Orientation::Horizontal, 8);
-    let title = Label::new(Some("用量与通道状态"));
-    title.add_css_class("milo-title");
+    head.set_valign(Align::Center);
+    let title = Label::new(Some(t("用量", "Usage")));
+    title.add_css_class("milo-title-lg");
     title.set_halign(Align::Start);
     title.set_hexpand(true);
     head.append(&title);
 
     let refresh_btn = Button::new();
     refresh_btn.add_css_class("milo-icon-btn");
-    refresh_btn.set_tooltip_text(Some("刷新订阅探测"));
-    refresh_btn.set_child(Some(&icon_widget(MiloIcon::Refresh, 14, None, 1.9)));
+    refresh_btn.set_tooltip_text(Some(t("刷新用量", "Refresh usage")));
+    refresh_btn.set_child(Some(&icon_widget(MiloIcon::Refresh, 15, None, 1.9)));
     let c_ref = ctrl.clone();
     let pop_ref = pop.clone();
     refresh_btn.connect_clicked(move |_| {
         c_ref.daemon.fire_rpc("subscriptions.refresh", json!({}));
-        c_ref.show_toast("正在刷新 CLI 通道与额度…");
+        c_ref.show_toast(t(
+            "正在刷新 CLI 通道与额度…",
+            "Refreshing CLI channels & quota…",
+        ));
         pop_ref.popdown();
     });
     head.append(&refresh_btn);
     body.append(&head);
 
-    let sub_info = Label::new(Some(&format!(
-        "{} · {}% 剩余{}",
-        host_name,
-        quota.remaining_percent,
-        safety
-            .as_deref()
-            .map(|s| format!(" · E2EE {s}"))
-            .unwrap_or_default()
-    )));
-    sub_info.add_css_class("milo-muted");
-    sub_info.set_xalign(0.0);
-    body.append(&sub_info);
+    if visible_subs.is_empty() {
+        let empty = Label::new(Some(t("暂无已登录订阅", "No signed-in subscriptions")));
+        empty.add_css_class("milo-muted");
+        empty.set_xalign(0.0);
+        body.append(&empty);
+    } else {
+        let list = GtkBox::new(Orientation::Vertical, 14);
+        for s in &visible_subs {
+            let group = GtkBox::new(Orientation::Vertical, 8);
+            if !s.is_enabled {
+                group.set_opacity(0.56);
+            }
 
-    for s in subs.iter().take(5) {
-        let row = GtkBox::new(Orientation::Vertical, 3);
-        let top = GtkBox::new(Orientation::Horizontal, 6);
-        let name = Label::new(Some(&format!("{} ({})", s.provider, s.cli_label)));
-        name.add_css_class("milo-secondary");
-        name.set_halign(Align::Start);
-        name.set_hexpand(true);
-        top.append(&name);
+            let top = GtkBox::new(Orientation::Horizontal, 7);
+            top.set_valign(Align::Center);
+            top.append(&provider_icon_widget(&s.provider, 17));
 
-        let badge = Label::new(Some(if s.authenticated {
-            "已就绪"
-        } else if s.installed {
-            "未登录"
-        } else {
-            "未安装"
-        }));
-        badge.add_css_class(if s.authenticated {
-            "milo-badge-success"
-        } else {
-            "milo-badge"
-        });
-        top.append(&badge);
-        row.append(&top);
+            let name = Label::new(Some(&s.provider));
+            name.add_css_class("milo-title");
+            name.set_halign(Align::Start);
+            top.append(&name);
 
-        if s.has_quota_window {
-            let pb = ProgressBar::new();
-            pb.add_css_class("milo-progress");
-            pb.set_fraction((s.window_remaining_percent as f64 / 100.0).clamp(0.0, 1.0));
-            row.append(&pb);
+            let tier = compact_plan_tier(&s.provider, &s.plan_label);
+            if !tier.is_empty() {
+                let tier_lbl = Label::new(Some(&tier));
+                tier_lbl.add_css_class("milo-muted");
+                tier_lbl.set_halign(Align::Start);
+                top.append(&tier_lbl);
+            }
+
+            let sp = GtkBox::new(Orientation::Horizontal, 0);
+            sp.set_hexpand(true);
+            top.append(&sp);
+
+            let show_bars = s.is_enabled && s.has_quota_window;
+            if !show_bars {
+                let status_lbl = Label::new(Some(if !s.is_enabled {
+                    t("已停用", "Disabled")
+                } else {
+                    t("按需", "On-Demand")
+                }));
+                status_lbl.add_css_class("milo-muted");
+                top.append(&status_lbl);
+            }
+            group.append(&top);
+
+            if show_bars {
+                let bars = GtkBox::new(Orientation::Vertical, 6);
+                if !s.quota_windows.is_empty() {
+                    for win in &s.quota_windows {
+                        let w_label = compact_window_label(&win.id, &win.label);
+                        let w_reset = compact_reset_countdown(&win.reset_label);
+                        bars.append(&build_quota_window_bar(
+                            &w_label,
+                            &w_reset,
+                            win.remaining_percent,
+                            true,
+                        ));
+                    }
+                } else {
+                    let w_reset = compact_reset_countdown(&s.window_reset_label);
+                    bars.append(&build_quota_window_bar(
+                        t("额度", "Quota"),
+                        &w_reset,
+                        s.window_remaining_percent,
+                        true,
+                    ));
+                }
+                group.append(&bars);
+            }
+            list.append(&group);
         }
-        body.append(&row);
+
+        let sc = ScrolledWindow::new();
+        sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+        sc.set_max_content_height(440);
+        sc.set_propagate_natural_height(true);
+        sc.set_child(Some(&list));
+        body.append(&sc);
     }
 
+    let sep = GtkBox::new(Orientation::Horizontal, 0);
+    sep.add_css_class("milo-quota-divider");
+    body.append(&sep);
+
     let actions = GtkBox::new(Orientation::Horizontal, 8);
-    actions.set_margin_top(4);
-    let open_panel = Button::with_label("完整面板");
-    open_panel.add_css_class("milo-pill-btn");
-    open_panel.set_hexpand(true);
+    let open_panel = Button::with_label(t("额度面板", "Quota"));
+    open_panel.add_css_class("milo-chip-btn");
     let c_p = ctrl.clone();
     let pop_p = pop.clone();
     open_panel.connect_clicked(move |_| {
@@ -335,9 +466,11 @@ fn build_usage_popover(ctrl: &Rc<AppController>) -> Popover {
         c_p.refresh_all();
     });
 
-    let open_set = Button::with_label("通道设置");
-    open_set.add_css_class("milo-primary-btn");
-    open_set.set_hexpand(true);
+    let act_sp = GtkBox::new(Orientation::Horizontal, 0);
+    act_sp.set_hexpand(true);
+
+    let open_set = Button::with_label(t("设置与管理", "Settings"));
+    open_set.add_css_class("milo-chip-btn");
     let c_s = ctrl.clone();
     let pop_s = pop.clone();
     open_set.connect_clicked(move |_| {
@@ -346,6 +479,7 @@ fn build_usage_popover(ctrl: &Rc<AppController>) -> Popover {
     });
 
     actions.append(&open_panel);
+    actions.append(&act_sp);
     actions.append(&open_set);
     body.append(&actions);
 

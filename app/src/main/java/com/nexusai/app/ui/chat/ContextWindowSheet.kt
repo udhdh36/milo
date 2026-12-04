@@ -10,6 +10,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -118,7 +119,7 @@ object ContextWindowSheet {
                 }
                 topRow.addView(
                     TextView(context).apply {
-                        text = "当前上下文窗口"
+                        text = L("当前上下文窗口", "Context Window")
                         textSize = 13f
                         typeface = fontMedium
                         setTextColor(p.textMuted)
@@ -127,7 +128,7 @@ object ContextWindowSheet {
                 )
                 topRow.addView(
                     TextView(context).apply {
-                        text = "已用 ${breakdown.usagePercent}%"
+                        text = L("已用 ${breakdown.usagePercent}%", "${breakdown.usagePercent}% used")
                         textSize = 12.5f
                         typeface = fontSemibold
                         setTextColor(usageColor)
@@ -154,7 +155,10 @@ object ContextWindowSheet {
                 // Model + remaining summary
                 rootCard.addView(
                     TextView(context).apply {
-                        text = "$providerName · $modelName · 剩余 ${AppStore.formatTokenCount(breakdown.remainingTokens)}"
+                        text = L(
+                            "$providerName · $modelName · 剩余 ${AppStore.formatTokenCount(breakdown.remainingTokens)}",
+                            "$providerName · $modelName · ${AppStore.formatTokenCount(breakdown.remainingTokens)} left",
+                        )
                         textSize = 11.5f
                         typeface = fontRegular
                         setTextColor(p.textMuted)
@@ -198,10 +202,10 @@ object ContextWindowSheet {
                 val estimatedSave = ((breakdown.historyTokens - (breakdown.historyTokens * 0.35f).toInt().coerceAtLeast(600))).coerceAtLeast(0)
                 val compactBtn = TextView(context).apply {
                     text = when {
-                        canCompact -> "压缩上下文"
-                        isLocked -> "会话已锁定，解锁后可压缩"
-                        session == null -> "项目新建会话待发起"
-                        else -> "当前无需压缩"
+                        canCompact -> L("压缩上下文", "Compact Context")
+                        isLocked -> L("会话已锁定，解锁后可压缩", "Chat locked; unlock to compact")
+                        session == null -> L("项目新建会话待发起", "Start a new project chat first")
+                        else -> L("当前无需压缩", "No compaction needed")
                     }
                     textSize = 13.5f
                     typeface = fontMedium
@@ -223,7 +227,10 @@ object ContextWindowSheet {
                                 if (saved > 0) {
                                     Toast.makeText(
                                         context,
-                                        "已压缩历史上下文，释放 ${AppStore.formatTokenCount(saved)} tokens",
+                                        L(
+                                            "已压缩历史上下文，释放 ${AppStore.formatTokenCount(saved)} tokens",
+                                            "Compacted history, freed ${AppStore.formatTokenCount(saved)} tokens",
+                                        ),
                                         Toast.LENGTH_SHORT,
                                     ).show()
                                 }
@@ -267,7 +274,7 @@ object ContextWindowSheet {
 
             card.addView(
                 TextView(context).apply {
-                    text = "确认压缩上下文？"
+                    text = L("确认压缩上下文？", "Compact Context?")
                     textSize = 15.5f
                     typeface = fontSemibold
                     setTextColor(p.textPrimary)
@@ -275,7 +282,10 @@ object ContextWindowSheet {
             )
             card.addView(
                 TextView(context).apply {
-                    text = "将精简早期历史消息，预计可释放约 ${AppStore.formatTokenCount(estimatedSave)} tokens。"
+                    text = L(
+                        "将精简早期历史消息，预计可释放约 ${AppStore.formatTokenCount(estimatedSave)} tokens。",
+                        "Earlier messages will be summarized, freeing about ${AppStore.formatTokenCount(estimatedSave)} tokens.",
+                    )
                     textSize = 12.5f
                     typeface = fontRegular
                     setTextColor(p.textSecondary)
@@ -294,7 +304,7 @@ object ContextWindowSheet {
                 orientation = LinearLayout.HORIZONTAL
             }
             val cancelBtn = TextView(context).apply {
-                text = "取消"
+                text = L("取消", "Cancel")
                 textSize = 13f
                 typeface = fontMedium
                 gravity = Gravity.CENTER
@@ -304,7 +314,7 @@ object ContextWindowSheet {
                 setOnClickListener { dismissConfirm() }
             }
             val confirmBtn = TextView(context).apply {
-                text = "确认压缩"
+                text = L("确认压缩", "Compact")
                 textSize = 13f
                 typeface = fontMedium
                 gravity = Gravity.CENTER

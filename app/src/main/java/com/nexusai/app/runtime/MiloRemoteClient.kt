@@ -6,6 +6,7 @@ import android.net.Network
 import android.os.Handler
 import android.os.Looper
 import com.nexusai.app.core.CounterReplayWindow
+import com.nexusai.app.core.L
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.model.ComposerAttachment
 import com.nexusai.app.model.ConnectedDevice
@@ -284,8 +285,25 @@ object MiloRemoteClient {
 
     private val directUpgradeInFlight = AtomicBoolean(false)
     private val lastDirectUpgradeProbeMs = AtomicLong(0L)
+    private val lastRttPingMs = AtomicLong(0L)
 
     fun currentRttMs(): Long? = activeRttMs
+
+    fun currentTransportKind(): TransportKind = activeTransportKind
+
+    internal fun shouldTrackOrderedRpcRtt(method: String): Boolean = method == "ping"
+
+    /**
+     * Measures pure network + E2EE round-trip time via the zero-queue `ping` RPC without
+     * polluting [activeRttMs] with CDP/website navigation latency or tearing down sockets.
+     */
+    fun refreshRttPingAsync() {
+        if (!connected.get()) return
+        val now = System.currentTimeMillis()
+        val prev = lastRttPingMs.get()
+        if (now - prev < 2_000L || !lastRttPingMs.compareAndSet(prev, now)) return
+        callRPCOrderedAsync("ping", JSONObject(), timeoutMs = 4_000L) {}
+    }
 
     internal fun recordRttSample(sampleMs: Long) {
         if (sampleMs <= 0L || sampleMs > 5_000L) return
@@ -322,11 +340,11 @@ object MiloRemoteClient {
         val rtt = activeRttMs
         val tag = when (kind) {
             TransportKind.USB -> "USB"
-            TransportKind.LAN -> "局域网"
+            TransportKind.LAN -> L("局域网", "LAN")
             TransportKind.TAILSCALE -> "Tailscale"
             TransportKind.SSH -> "SSH"
-            TransportKind.TUNNEL -> "隧道"
-            TransportKind.RELAY -> "中继"
+            TransportKind.TUNNEL -> L("隧道", "Tunnel")
+            TransportKind.RELAY -> L("中继", "Relay")
         }
         return if (rtt != null && rtt > 0L) "$tag ${rtt}ms" else tag
     }
@@ -482,7 +500,7 @@ object MiloRemoteClient {
      */
     fun connectDirectWithResult(hostOrUrl: String, timeoutMs: Long = 8000L): DirectConnectResult {
         val normalized = MiloHostDiscovery.normalizeWSUrl(hostOrUrl)
-            ?: return DirectConnectResult(ok = false, error = "地址格式不正确，请输入 IP、Tailscale 地址或完整链接")
+            ?: return DirectConnectResult(ok = false, error = L("地址格式不正确，请输入 IP、Tailscale 地址或完整链接", "Invalid address. Enter an IP, Tailscale address, or full URL."))
         val transport = MiloHostDiscovery.classifyTransport(normalized)
         val httpBase = MiloHostDiscovery.toHTTPBase(normalized)
 
@@ -500,10 +518,10 @@ object MiloRemoteClient {
                 MiloHostDiscovery.lanAwareHttpRequest("GET", "$httpBase/v1/health", null, healthTimeout)
             } catch (t: Throwable) {
                 val friendly = when (t) {
-                    is java.net.SocketTimeoutException -> "连接超时，请确认电脑已打开 Milo 且网络互通"
-                    is java.net.UnknownHostException -> "无法解析该地址，请检查拼写或 DNS"
-                    is java.net.ConnectException -> "无法连接到该地址，请确认电脑端 Milo 正在运行"
-                    else -> "无法连接到目标电脑（${t.message ?: "网络不可达"}）"
+                    is java.net.SocketTimeoutException -> L("连接超时，请确认电脑已打开 Milo 且网络互通", "Connection timed out. Ensure Milo is open on your computer and reachable.")
+                    is java.net.UnknownHostException -> L("无法解析该地址，请检查拼写或 DNS", "Cannot resolve address. Check spelling or DNS.")
+                    is java.net.ConnectException -> L("无法连接到该地址，请确认电脑端 Milo 正在运行", "Cannot connect to address. Ensure Milo is running on your computer.")
+                    else -> L("无法连接到目标电脑（${t.message ?: "网络不可达"}）", "Unable to reach target computer (${t.message ?: "network unreachable"})")
                 }
                 return DirectConnectResult(ok = false, wsUrl = normalized, transport = transport, error = friendly)
             }
@@ -512,7 +530,7 @@ object MiloRemoteClient {
                     ok = false,
                     wsUrl = normalized,
                     transport = transport,
-                    error = "无法连接到目标电脑，请确认电脑已打开 Milo 且网络互通",
+                    error = L("无法连接到目标电脑，请确认电脑已打开 Milo 且网络互通", "Unable to reach target computer. Ensure Milo is open and reachable."),
                 )
             }
             probeRttMs = ((System.nanoTime() - probeStart) / 1_000_000L).coerceAtLeast(1L)
@@ -534,7 +552,7 @@ object MiloRemoteClient {
                 else -> null
             }
 
-            val displayHost = remoteHostName.ifBlank { matched?.name.orEmpty() }.ifBlank { "这台电脑" }
+            val displayHost = remoteHostName.ifBlank { matched?.name.orEmpty() }.ifBlank { L("这台电脑", "this computer") }
             if (tokenToUse.isNullOrBlank()) {
                 return DirectConnectResult(
                     ok = false,
@@ -545,7 +563,7 @@ object MiloRemoteClient {
                     transport = transport,
                     rttMs = probeRttMs,
                     needsPairing = true,
-                    error = "首次连接「$displayHost」需要在电脑上确认",
+                    error = L("首次连接「$displayHost」需要在电脑上确认", "First-time connection to \"$displayHost\" requires confirmation on your computer"),
                 )
             }
 
@@ -594,7 +612,7 @@ object MiloRemoteClient {
                     osKind = matched?.osKind ?: HostOsKind.MACOS,
                     transport = transport,
                     rttMs = probeRttMs,
-                    error = "连接握手超时，请稍后重试",
+                    error = L("连接握手超时，请稍后重试", "Connection handshake timed out. Please try again."),
                 )
             }
             if (!connectedToTarget) {
@@ -602,9 +620,9 @@ object MiloRemoteClient {
                 val isUnauthorized = errMsg.contains("401") || errMsg.contains("403") || errMsg.contains("unauthorized", ignoreCase = true)
                 val isPinMismatch = errMsg.contains("host_pubkey_mismatch", ignoreCase = true)
                 val friendly = when {
-                    isUnauthorized -> "此手机尚未与「$displayHost」配对或已被移除，正在发起电脑确认…"
-                    isPinMismatch -> "安全校验未通过：目标电脑身份与历史记录不一致"
-                    else -> "连接已中断，请确认网络稳定后重试"
+                    isUnauthorized -> L("此手机尚未与「$displayHost」配对或已被移除，正在发起电脑确认…", "This phone is not paired with \"$displayHost\" or was revoked. Requesting host confirmation…")
+                    isPinMismatch -> L("安全校验未通过：目标电脑身份与历史记录不一致", "Security check failed: target computer identity does not match saved record")
+                    else -> L("连接已中断，请确认网络稳定后重试", "Connection interrupted. Check network stability and retry.")
                 }
                 return DirectConnectResult(
                     ok = false,
@@ -808,9 +826,9 @@ object MiloRemoteClient {
         onPendingApproval: ((hostName: String) -> Unit)? = null,
     ): PairExchangeResult {
         val rawOffer = MiloOfferCodec.parsePairingOffer(offerInput, rejectExpired = false)
-            ?: return PairExchangeResult(ok = false, error = "无效的连接链接")
+            ?: return PairExchangeResult(ok = false, error = L("无效的连接链接", "Invalid pairing link"))
         if (rawOffer.isExpired) {
-            return PairExchangeResult(ok = false, error = "该连接链接已过期，请在电脑端刷新二维码")
+            return PairExchangeResult(ok = false, error = L("该连接链接已过期，请在电脑端刷新二维码", "Pairing link expired. Refresh the QR code on your computer."))
         }
         val offer = rawOffer
         beginManualConnect()
@@ -873,7 +891,7 @@ object MiloRemoteClient {
                 val baseRelay = MiloHostDiscovery.normalizeWSUrl(offer.relayUrl) ?: offer.relayUrl
                 val relayWs = buildRelayUrlForServerId(baseRelay, offer.serverId)
                 val latch = CountDownLatch(1)
-                var relayRes = PairExchangeResult(ok = false, error = "远程中继连接超时", transport = TransportKind.RELAY)
+                var relayRes = PairExchangeResult(ok = false, error = L("远程中继连接超时", "Remote relay connection timed out"), transport = TransportKind.RELAY)
                 started.set(true)
                 openWebSocket(
                     wsUrl = relayWs,
@@ -897,7 +915,7 @@ object MiloRemoteClient {
 
             return PairExchangeResult(
                 ok = false,
-                error = lastError.ifBlank { "无法通过局域网 / Tailscale / 隧道连接电脑" },
+                error = lastError.ifBlank { L("无法通过局域网 / Tailscale / 隧道连接电脑", "Unable to reach computer via LAN, Tailscale, or tunnel") },
             )
         } finally {
             endManualConnect()
@@ -914,10 +932,10 @@ object MiloRemoteClient {
         deviceName: String = "Android Phone",
     ): PairExchangeResult {
         val normalizedWs = MiloHostDiscovery.normalizeWSUrl(localWsUrl)
-            ?: return PairExchangeResult(ok = false, error = "无效的 SSH 本地隧道地址")
+            ?: return PairExchangeResult(ok = false, error = L("无效的 SSH 本地隧道地址", "Invalid SSH local tunnel address"))
         val cleanTok = remoteLocalAuthToken.trim()
         if (cleanTok.isEmpty()) {
-            return PairExchangeResult(ok = false, error = "未读取到宿主机本机令牌")
+            return PairExchangeResult(ok = false, error = L("未读取到宿主机本机令牌", "Could not read host local auth token"))
         }
         val kp = getOrCreateClientIdentityKeyPair() ?: generateX25519KeyPairOrNull()
         val pubB64 = kp?.let { Base64.getEncoder().encodeToString(it.pub32) } ?: ""
@@ -946,10 +964,10 @@ object MiloRemoteClient {
             return pairWithOfferUriResult(hostOrUrl, deviceName, pollApprovalMs, onPendingApproval)
         }
         val normalizedWs = MiloHostDiscovery.normalizeWSUrl(hostOrUrl)
-            ?: return PairExchangeResult(ok = false, error = "无效的主机地址")
+            ?: return PairExchangeResult(ok = false, error = L("无效的主机地址", "Invalid host address"))
         if (normalizedWs.contains("/v1/relay/")) {
             val latch = CountDownLatch(1)
-            var relayRes = PairExchangeResult(ok = false, error = "中继连接超时，请检查中继地址", transport = TransportKind.RELAY)
+            var relayRes = PairExchangeResult(ok = false, error = L("中继连接超时，请检查中继地址", "Relay connection timed out. Check relay URL."), transport = TransportKind.RELAY)
             started.set(true)
             openWebSocket(
                 wsUrl = normalizedWs,
@@ -1004,7 +1022,7 @@ object MiloRemoteClient {
                         return finalizeHttpPairSuccess(obj, normalizedWs, transport)
                     }
                     if (status == "REVOKED") {
-                        return PairExchangeResult(ok = false, error = "电脑端已拒绝此连接请求")
+                        return PairExchangeResult(ok = false, error = L("电脑端已拒绝此连接请求", "Connection request declined by computer"))
                     }
                 }
             } catch (_: Throwable) {
@@ -1015,7 +1033,7 @@ object MiloRemoteClient {
             ok = false,
             pendingApproval = true,
             approvalCode = approvalCode,
-            error = "等待电脑端点击「允许」超时，请重试",
+            error = L("等待电脑端点击「允许」超时，请重试", "Timed out waiting for approval on computer. Please retry."),
         )
     }
 
@@ -1135,16 +1153,16 @@ object MiloRemoteClient {
                 val srvNonce = uRes.optString("serverNonce", "")
                 binEnv = uRes.optBoolean("binaryEnvelopes", false)
                 if (!proto.equals("nk-v2", ignoreCase = true) || hostPub.isBlank() || srvId.isBlank() || srvNonce.isBlank()) {
-                    return PairExchangeResult(ok = false, error = "目标电脑未启用安全加密通道")
+                    return PairExchangeResult(ok = false, error = L("目标电脑未启用安全加密通道", "Target computer does not have E2EE enabled"))
                 }
                 if (expectedServerId.isNotBlank() && expectedServerId != srvId) {
-                    return PairExchangeResult(ok = false, error = "宿主机 Server ID 不匹配，疑似中间人拦截")
+                    return PairExchangeResult(ok = false, error = L("宿主机 Server ID 不匹配，疑似中间人拦截", "Host Server ID mismatch — possible MITM interception"))
                 }
                 if (expectedHostPubKey.isNotBlank() && expectedHostPubKey != hostPub) {
-                    return PairExchangeResult(ok = false, error = "宿主机公钥指纹不匹配，已拦截异常连接")
+                    return PairExchangeResult(ok = false, error = L("宿主机公钥指纹不匹配，已拦截异常连接", "Host public key fingerprint mismatch — connection blocked"))
                 }
                 val keys = deriveDirectionalSessionKeys(kp, hostPub, "$srvId|$clientNonce|$srvNonce")
-                    ?: return PairExchangeResult(ok = false, error = "密钥协商失败")
+                    ?: return PairExchangeResult(ok = false, error = L("密钥协商失败", "Key negotiation failed"))
                 c2s = keys.c2sKey
                 stS2c.set(keys.s2cKey)
                 stWin.set(CounterReplayWindow())
@@ -1178,7 +1196,7 @@ object MiloRemoteClient {
                 val approvalCode = res.optString("approvalCode", "")
                 val pendingDevId = res.optString("deviceId", deviceId)
                 val srvId = res.optString("serverId", "")
-                val targetName = res.optString("hostName", fallbackHostName).ifBlank { "电脑" }
+                val targetName = res.optString("hostName", fallbackHostName).ifBlank { L("电脑", "Computer") }
                 onPendingApproval?.let { cb -> postMain { cb(targetName) } }
                 val httpBase = MiloHostDiscovery.toHTTPBase(normalizedWs)
                 if (pollApprovalMs > 0L) {
@@ -1191,7 +1209,7 @@ object MiloRemoteClient {
                     hostName = targetName,
                     wsUrl = normalizedWs,
                     serverId = srvId,
-                    error = exEnv.optString("error", "").ifBlank { "请在电脑「$targetName」上点击「允许」" },
+                    error = exEnv.optString("error", "").ifBlank { L("请在电脑「$targetName」上点击「允许」", "Click \"Allow\" on \"$targetName\"") },
                     safetyFingerprint = res.optString("safetyFingerprint", ""),
                     pendingApproval = true,
                     approvalCode = approvalCode,
@@ -1201,7 +1219,7 @@ object MiloRemoteClient {
             if (!exEnv.optBoolean("ok", false) || res == null) {
                 return PairExchangeResult(
                     ok = false,
-                    error = exEnv.optString("error", "连接请求被拒绝"),
+                    error = exEnv.optString("error", L("连接请求被拒绝", "Connection request declined")),
                 )
             }
             ws.close()
@@ -1257,28 +1275,28 @@ object MiloRemoteClient {
             val urlStr = "$httpBase/v1/pair/exchange"
             val parsed = URL(urlStr)
             if (!parsed.protocol.equals("http", true) && !parsed.protocol.equals("https", true)) {
-                return PairExchangeResult(ok = false, error = "无效的宿主机地址协议（仅支持 http/https）")
+                return PairExchangeResult(ok = false, error = L("无效的宿主机地址协议（仅支持 http/https）", "Invalid host URL scheme (http/https only)"))
             }
             val resp = MiloHostDiscovery.lanAwareHttpRequest("POST", urlStr, body, 8000, headers = extraHeaders)
-                ?: return PairExchangeResult(ok = false, error = "无法连接目标电脑 $httpBase")
+                ?: return PairExchangeResult(ok = false, error = L("无法连接目标电脑 $httpBase", "Unable to connect to $httpBase"))
             val code = resp.first
             val rawText = resp.second
             val res = runCatching { JSONObject(rawText) }.getOrNull()
-                ?: return PairExchangeResult(ok = false, error = "连接响应解析失败 (HTTP $code)")
+                ?: return PairExchangeResult(ok = false, error = L("连接响应解析失败 (HTTP $code)", "Failed to parse response (HTTP $code)"))
 
             val hostPub = res.optString("hostPubKey", "")
             val srvId = res.optString("serverId", "")
             if (expectedServerId.isNotBlank() && (srvId.isBlank() || expectedServerId != srvId)) {
-                return PairExchangeResult(ok = false, error = "宿主机 Server ID 不匹配，疑似中间人拦截")
+                return PairExchangeResult(ok = false, error = L("宿主机 Server ID 不匹配，疑似中间人拦截", "Host Server ID mismatch — possible MITM interception"))
             }
             if (expectedHostPubKey.isNotBlank() && (hostPub.isBlank() || expectedHostPubKey != hostPub)) {
-                return PairExchangeResult(ok = false, error = "宿主机公钥指纹不匹配，已拦截异常连接")
+                return PairExchangeResult(ok = false, error = L("宿主机公钥指纹不匹配，已拦截异常连接", "Host public key fingerprint mismatch — connection blocked"))
             }
 
             if (res.optBoolean("pendingApproval", false)) {
                 val approvalCode = res.optString("approvalCode", "")
                 val pendingDevId = res.optString("deviceId", deviceId)
-                val targetName = res.optString("hostName", fallbackHostName).ifBlank { "电脑" }
+                val targetName = res.optString("hostName", fallbackHostName).ifBlank { L("电脑", "Computer") }
                 onPendingApproval?.let { cb -> postMain { cb(targetName) } }
                 if (pollApprovalMs > 0L) {
                     return pollPairApprovalBlocking(httpBase, pendingDevId, approvalCode, normalizedWs, transport, pollApprovalMs)
@@ -1289,7 +1307,7 @@ object MiloRemoteClient {
                     hostName = targetName,
                     wsUrl = normalizedWs,
                     serverId = srvId,
-                    error = res.optString("error", "请在电脑「$targetName」上点击「允许」"),
+                    error = res.optString("error", L("请在电脑「$targetName」上点击「允许」", "Click \"Allow\" on \"$targetName\"")),
                     safetyFingerprint = res.optString("safetyFingerprint", ""),
                     pendingApproval = true,
                     approvalCode = approvalCode,
@@ -1300,12 +1318,12 @@ object MiloRemoteClient {
             if (code !in 200..299 || !res.optBoolean("ok", false)) {
                 return PairExchangeResult(
                     ok = false,
-                    error = res.optString("error", "连接请求被拒绝或不可达 (HTTP $code)"),
+                    error = res.optString("error", L("连接请求被拒绝或不可达 (HTTP $code)", "Connection declined or unreachable (HTTP $code)")),
                 )
             }
             finalizeHttpPairSuccess(res, normalizedWs, transport)
         } catch (t: Throwable) {
-            PairExchangeResult(ok = false, error = t.message ?: "无法连接目标电脑 $httpBase")
+            PairExchangeResult(ok = false, error = t.message ?: L("无法连接目标电脑 $httpBase", "Unable to connect to $httpBase"))
         } finally {
             endManualConnect()
         }
@@ -1711,6 +1729,7 @@ object MiloRemoteClient {
             listener?.onStandbyStateChanged()
         }
         drainOutboundQueue()
+        LiveBrowserManager.onTransportReconnected()
         lastHotSwapNeedsSync = promoted.hasPendingDeltas
         // If background deltas happened while parked, trigger a non-blocking incremental catch-up over the live E2EE socket.
         if (promoted.hasPendingDeltas) {
@@ -2299,10 +2318,7 @@ object MiloRemoteClient {
         val reqId = "m_rpc_${reqCounter.incrementAndGet()}"
         val delivered = AtomicBoolean(false)
         val sentAtNs = AtomicLong(0L)
-        val trackRtt = method == "ping" ||
-            method == "browser.takeover.input" ||
-            method == "browser.takeover.setControl" ||
-            method == "browser.takeover.detach"
+        val trackRtt = shouldTrackOrderedRpcRtt(method)
         val timeoutRunnable = Runnable {
             if (delivered.compareAndSet(false, true)) {
                 pendingRpcs.remove(reqId)
@@ -2546,7 +2562,7 @@ object MiloRemoteClient {
                             onRelayPairDone?.let { cb ->
                                 onRelayPairDone = null
                                 if (!connected.get()) {
-                                    cb(PairExchangeResult(ok = false, error = "中继配对握手未完成", transport = TransportKind.RELAY))
+                                    cb(PairExchangeResult(ok = false, error = L("中继配对握手未完成", "Relay pairing handshake incomplete"), transport = TransportKind.RELAY))
                                 }
                             }
                             onDirectConnectDone?.let { cb ->
@@ -2861,7 +2877,7 @@ object MiloRemoteClient {
                     cb(
                         PairExchangeResult(
                             ok = false,
-                            error = closeErr?.message?.takeIf { it.isNotBlank() } ?: "无法连接到中继服务器",
+                            error = closeErr?.message?.takeIf { it.isNotBlank() } ?: L("无法连接到中继服务器", "Unable to connect to relay server"),
                             transport = TransportKind.RELAY,
                         ),
                     )
@@ -2933,7 +2949,7 @@ object MiloRemoteClient {
                 if (exResp == null || !exResp.optBoolean("ok", false) || resObj == null) {
                     val pending = resObj?.optBoolean("pendingApproval", false) == true
                     val approvalCode = resObj?.optString("approvalCode", "").orEmpty()
-                    val err = exResp?.optString("error", "Relay 配对验证失败") ?: "Relay 配对超时"
+                    val err = exResp?.optString("error", L("Relay 配对验证失败", "Relay pairing verification failed")) ?: L("Relay 配对超时", "Relay pairing timed out")
                     onRelayPairDone?.let { cb ->
                         onRelayPairDone = null
                         cb(
@@ -3172,6 +3188,8 @@ object MiloRemoteClient {
             appCtx?.let { MiloStreamService.updateConnectionState(it, true, hostName) }
             postMain { listener?.onConnectionChanged(true, wsUrl, activeServerId, finalRtt) }
             drainOutboundQueue()
+            LiveBrowserManager.onTransportReconnected()
+            refreshRttPingAsync()
             if (appCtx != null) {
                 warmStandbyHostsAsync()
                 if (activeTransportKind != TransportKind.LAN && activeTransportKind != TransportKind.USB) {
@@ -3826,11 +3844,23 @@ object MiloRemoteClient {
                         cand.transport != TransportKind.TUNNEL
                 }
                 val bestLan = sameHost.firstOrNull { it.transport == TransportKind.LAN || it.transport == TransportKind.USB }
-                val curRtt = activeRttMs ?: 250L
-                val bestFastDirect = sameHost.minByOrNull { it.rttMs }?.takeIf { cand ->
-                    cand.rttMs + 35L < curRtt && cand.rttMs < (curRtt * 0.6).toLong()
+                // Never tear down an active direct/Tailscale browser takeover stream mid-session!
+                // Only upgrade during active browsing when escaping RELAY/TUNNEL onto verified <=35ms local LAN/USB.
+                val browserBusy = LiveBrowserManager.hasActiveSubscriptions()
+                if (browserBusy && curKind != TransportKind.RELAY && curKind != TransportKind.TUNNEL) {
+                    return@thread
                 }
-                val chosen = bestLan ?: bestFastDirect ?: return@thread
+                val curRtt = activeRttMs ?: 250L
+                val bestFastDirect = if (browserBusy) {
+                    null
+                } else {
+                    sameHost.minByOrNull { it.rttMs }?.takeIf { cand ->
+                        cand.rttMs + 35L < curRtt && cand.rttMs < (curRtt * 0.6).toLong()
+                    }
+                }
+                val chosen = (if (browserBusy) bestLan?.takeIf { it.rttMs <= 35L } else bestLan)
+                    ?: bestFastDirect
+                    ?: return@thread
                 if (rec.deviceToken.isNotBlank()) saveDeviceToken(rec.deviceToken)
                 if (rec.hostPubKey.isNotBlank()) savePinnedPubKey(rec.hostPubKey)
                 saveLastWsUrl(chosen.wsUrl)
@@ -4234,14 +4264,14 @@ object MiloRemoteClient {
         onProgress: ((sentBytes: Long, totalBytes: Long) -> Unit)? = null,
     ): UploadAttachmentOutcome {
         val raw = att.uriString?.trim()?.takeIf { it.isNotBlank() && !it.startsWith("/v1/attachments/") }
-            ?: return UploadAttachmentOutcome.Failure("找不到本地附件路径")
-        if (!isConnected) return UploadAttachmentOutcome.Failure("未连接到宿主机守护进程")
+            ?: return UploadAttachmentOutcome.Failure(L("找不到本地附件路径", "Local attachment path not found"))
+        if (!isConnected) return UploadAttachmentOutcome.Failure(L("未连接到宿主机守护进程", "Not connected to host daemon"))
         if (cancelFlag.get()) return UploadAttachmentOutcome.Cancelled
 
         val activeWs = activeWsUrl
         if (!isRelayMode && !activeWs.isNullOrBlank() && canUseDirectHttpTransport(activeWs)) {
             val source = openAttachmentInputStream(context, raw)
-                ?: return UploadAttachmentOutcome.Failure("无法读取附件或文件超过 512 MB 限制")
+                ?: return UploadAttachmentOutcome.Failure(L("无法读取附件或文件超过 512 MB 限制", "Cannot read attachment or file exceeds 512 MB limit"))
             val totalHint = source.second.takeIf { it > 0L } ?: (att.sizeBytes ?: 0L)
             val httpBase = MiloHostDiscovery.toHTTPBase(activeWs)
             val tok = currentDeviceToken()?.takeIf { it.isNotBlank() }
@@ -4279,7 +4309,7 @@ object MiloRemoteClient {
                             if (n <= 0) break
                             totalSent += n
                             if (totalSent > MAX_ATTACHMENT_BYTES) {
-                                terminalFailure = "附件超过 512 MB 大小上限"
+                                terminalFailure = L("附件超过 512 MB 大小上限", "Attachment exceeds 512 MB limit")
                                 break
                             }
                             out.write(buf, 0, n)
@@ -4316,9 +4346,9 @@ object MiloRemoteClient {
                             if (err.isNotEmpty()) terminalFailure = err
                         }
                     } else if (code == 401 || code == 403) {
-                        terminalFailure = "设备鉴权失效（HTTP $code），请重新配对或连接"
+                        terminalFailure = L("设备鉴权失效（HTTP $code），请重新配对或连接", "Device authentication expired (HTTP $code). Please re-pair or reconnect.")
                     } else if (code == 413) {
-                        terminalFailure = "附件体积超过宿主机限制（HTTP 413）"
+                        terminalFailure = L("附件体积超过宿主机限制（HTTP 413）", "Attachment size exceeds host limit (HTTP 413)")
                     }
                 }
             } catch (_: Throwable) {
@@ -4334,7 +4364,7 @@ object MiloRemoteClient {
         }
 
         val chunkSource = openAttachmentInputStream(context, raw)
-            ?: return UploadAttachmentOutcome.Failure("无法读取附件或文件超过 512 MB 限制")
+            ?: return UploadAttachmentOutcome.Failure(L("无法读取附件或文件超过 512 MB 限制", "Cannot read attachment or file exceeds 512 MB limit"))
         val totalHint = chunkSource.second.takeIf { it > 0L } ?: (att.sizeBytes ?: 0L)
         return chunkSource.first.use { inp ->
             val buf = ByteArray(WS_UPLOAD_CHUNK_BYTES)
@@ -4376,7 +4406,7 @@ object MiloRemoteClient {
                 val eof = nextLen == 0
                 if (offset + curLen > MAX_ATTACHMENT_BYTES) {
                     abortAttachmentUploadAsync(uploadId)
-                    return@use UploadAttachmentOutcome.Failure("附件超过 512 MB 大小上限")
+                    return@use UploadAttachmentOutcome.Failure(L("附件超过 512 MB 大小上限", "Attachment exceeds 512 MB limit"))
                 }
                 if (cancelFlag.get()) {
                     abortAttachmentUploadAsync(uploadId)
@@ -4402,20 +4432,20 @@ object MiloRemoteClient {
                 }
                 if (resp == null) {
                     abortAttachmentUploadAsync(uploadId)
-                    return@use UploadAttachmentOutcome.Failure("上传超时或连接已断开")
+                    return@use UploadAttachmentOutcome.Failure(L("上传超时或连接已断开", "Upload timed out or connection lost"))
                 }
                 if (!resp.optBoolean("ok", false)) {
                     abortAttachmentUploadAsync(uploadId)
-                    val err = resp.optString("error", "").trim().ifEmpty { "宿主机拒绝接收附件" }
+                    val err = resp.optString("error", "").trim().ifEmpty { L("宿主机拒绝接收附件", "Host rejected attachment") }
                     return@use UploadAttachmentOutcome.Failure(err)
                 }
                 val res = resp.optJSONObject("result")
-                    ?: return@use UploadAttachmentOutcome.Failure("宿主机返回格式异常")
+                    ?: return@use UploadAttachmentOutcome.Failure(L("宿主机返回格式异常", "Malformed response from host"))
                 val nextOffset = offset + curLen
                 onProgress?.invoke(nextOffset, maxOf(totalHint, nextOffset))
                 if (eof || res.optBoolean("done", false)) {
                     val lp = res.optString("localPath", "")
-                    if (lp.isBlank()) return@use UploadAttachmentOutcome.Failure("宿主机未返回附件路径")
+                    if (lp.isBlank()) return@use UploadAttachmentOutcome.Failure(L("宿主机未返回附件路径", "Host did not return attachment path"))
                     val fn = res.optString("fileName", att.name)
                     val finalSize = res.optLong("sizeBytes", nextOffset)
                     onProgress?.invoke(finalSize, finalSize)
@@ -4434,11 +4464,11 @@ object MiloRemoteClient {
                     pendingBuf = nextBuf
                     pendingLen = nextLen
                 } else {
-                    return@use UploadAttachmentOutcome.Failure("上传提前结束")
+                    return@use UploadAttachmentOutcome.Failure(L("上传提前结束", "Upload ended prematurely"))
                 }
             }
             @Suppress("UNREACHABLE_CODE")
-            UploadAttachmentOutcome.Failure("上传中断")
+            UploadAttachmentOutcome.Failure(L("上传中断", "Upload interrupted"))
         }
     }
 
@@ -4446,7 +4476,8 @@ object MiloRemoteClient {
     fun uploadAttachmentBlocking(context: Context, att: ComposerAttachment): UploadedAttachmentInfo? =
         (uploadAttachmentWithProgress(context, att) as? UploadAttachmentOutcome.Success)?.info
 
-    /** Fetches a lightweight daemon-generated thumbnail (JPEG) for fast image/video card previews. */
+    /** Fetches a lightweight daemon-generated thumbnail (JPEG) for fast image/video card previews,
+     *  and persists any video duration metadata into a sibling `<dest>.dur` sidecar file. */
     fun fetchAttachmentThumbBlocking(
         downloadPathOrName: String,
         destFile: File,
@@ -4464,6 +4495,12 @@ object MiloRemoteClient {
         if (destFile.exists() && destFile.length() > 0L) return true
         val clampedDim = maxDim.coerceIn(64, 1024)
         val partFile = File(destFile.parentFile, ".part_th_${System.nanoTime()}_$fileName.jpg")
+        val durFile = File(destFile.parentFile, "${destFile.name}.dur")
+        fun persistDuration(durMs: Long) {
+            if (durMs > 0L) {
+                runCatching { durFile.writeText(durMs.toString()) }
+            }
+        }
         try {
             val activeWs = activeWsUrl ?: return false
             if (!isRelayMode && canUseDirectHttpTransport(activeWs)) {
@@ -4472,18 +4509,23 @@ object MiloRemoteClient {
                 val tok = currentDeviceToken()?.takeIf { it.isNotBlank() }
                     ?: if (isLoopbackWsUrl(activeWs)) memLocalAuthToken else null
                 var conn: HttpURLConnection? = null
+                var hdrDurationMs = 0L
                 val ok = runCatching {
-                    conn = (URL("$httpBase/v1/attachments/$encFile/thumb?w=$clampedDim").openConnection() as HttpURLConnection).apply {
+                    conn = (URL("$httpBase/v1/attachments/$encFile/thumb?maxDim=$clampedDim").openConnection() as HttpURLConnection).apply {
                         connectTimeout = 6000
                         readTimeout = 20000
                         if (!tok.isNullOrBlank()) setRequestProperty("Authorization", "Bearer $tok")
                     }
                     if (conn!!.responseCode in 200..299) {
+                        hdrDurationMs = conn!!.getHeaderField("X-Milo-Duration-Ms")?.trim()?.toLongOrNull() ?: 0L
                         streamToPartFile(conn!!.inputStream, partFile, 8L * 1024L * 1024L)
                     } else false
                 }.getOrDefault(false)
                 conn?.disconnect()
-                if (ok && partFile.length() > 0L && movePartToDest(partFile, destFile)) return true
+                if (ok && partFile.length() > 0L && movePartToDest(partFile, destFile)) {
+                    persistDuration(hdrDurationMs)
+                    return true
+                }
                 partFile.delete()
             }
             if (!isConnected) return false
@@ -4502,11 +4544,16 @@ object MiloRemoteClient {
             if (b64.isEmpty()) return false
             val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return false
             if (bytes.isEmpty()) return false
+            val rpcDurationMs = res.optLong("durationMs", 0L)
             FileOutputStream(partFile).use { out ->
                 out.write(bytes)
                 out.flush()
             }
-            return movePartToDest(partFile, destFile)
+            if (movePartToDest(partFile, destFile)) {
+                persistDuration(rpcDurationMs)
+                return true
+            }
+            return false
         } catch (_: Throwable) {
             return false
         } finally {
@@ -4778,7 +4825,7 @@ object MiloRemoteClient {
             "workspace.scripts.start",
             JSONObject().apply { put("projectId", projectId); put("scriptId", scriptId) },
             6000L,
-        ) ?: return false to "请求超时"
+        ) ?: return false to L("请求超时", "Request timed out")
         val r = resp.optJSONObject("result")
         return (r?.optBoolean("ok", false) == true) to (r?.optString("error", "") ?: resp.optString("error", ""))
     }
@@ -4803,7 +4850,7 @@ object MiloRemoteClient {
             "git.checkout",
             JSONObject().apply { put("projectId", projectId); put("branch", branch); put("create", create) },
             10000L,
-        ) ?: return false to "请求超时"
+        ) ?: return false to L("请求超时", "Request timed out")
         val r = resp.optJSONObject("result")
         return (r?.optBoolean("ok", false) == true) to (r?.optString("error", "") ?: resp.optString("error", ""))
     }
@@ -4813,10 +4860,10 @@ object MiloRemoteClient {
             "git.commit",
             JSONObject().apply { put("projectId", projectId); put("message", message); put("push", push) },
             20000L,
-        ) ?: return false to "请求超时"
+        ) ?: return false to L("请求超时", "Request timed out")
         val r = resp.optJSONObject("result")
         val ok = r?.optBoolean("ok", false) == true
-        val msg = if (ok) r?.optString("output", "已提交") ?: "已提交" else (r?.optString("error", "") ?: resp.optString("error", "提交失败"))
+        val msg = if (ok) r?.optString("output", L("已提交", "Committed")) ?: L("已提交", "Committed") else (r?.optString("error", "") ?: resp.optString("error", L("提交失败", "Commit failed")))
         return ok to msg
     }
 
@@ -4825,7 +4872,7 @@ object MiloRemoteClient {
             "git.pr.create",
             JSONObject().apply { put("projectId", projectId); put("title", title); put("body", body); put("base", base) },
             20000L,
-        ) ?: return false to "请求超时"
+        ) ?: return false to L("请求超时", "Request timed out")
         val r = resp.optJSONObject("result")
         val ok = r?.optBoolean("ok", false) == true
         return ok to (if (ok) r?.optString("url", "") ?: "" else (r?.optString("error", "") ?: resp.optString("error", "")))
@@ -4839,10 +4886,10 @@ object MiloRemoteClient {
                 put("subagentId", subagentId)
             },
             15000L,
-        ) ?: return false to "请求超时"
+        ) ?: return false to L("请求超时", "Request timed out")
         val r = resp.optJSONObject("result")
         val ok = r?.optBoolean("ok", false) == true
-        val okMsg = r?.optString("summary", "")?.ifBlank { r.optString("output", "已合并") } ?: "已合并"
+        val okMsg = r?.optString("summary", "")?.ifBlank { r.optString("output", L("已合并", "Merged")) } ?: L("已合并", "Merged")
         return ok to (if (ok) okMsg else (r?.optString("error", "") ?: resp.optString("error", "")))
     }
 
@@ -4872,8 +4919,8 @@ object MiloRemoteClient {
                 put("modelName", modelName)
             },
             45000L,
-        ) ?: return Triple(false, "", "守护进程未连接或请求超时")
-        val r = resp.optJSONObject("result") ?: return Triple(false, "", resp.optString("error", "请求失败"))
+        ) ?: return Triple(false, "", L("守护进程未连接或请求超时", "Daemon disconnected or request timed out"))
+        val r = resp.optJSONObject("result") ?: return Triple(false, "", resp.optString("error", L("请求失败", "Request failed")))
         val ok = r.optBoolean("ok", false)
         return Triple(ok, r.optString("text", ""), r.optString("providerUsed", ""))
     }
@@ -4903,12 +4950,12 @@ object MiloRemoteClient {
     fun executeHTTPProxyBlocking(method: String, urlStr: String, body: String = ""): Triple<Int, String, Long> {
         val cleanUrl = urlStr.trim()
         if (cleanUrl.isEmpty()) {
-            return Triple(0, "请输入有效的 HTTP/HTTPS URL", 0L)
+            return Triple(0, L("请输入有效的 HTTP/HTTPS URL", "Enter a valid HTTP/HTTPS URL"), 0L)
         }
         val parsedUrl = runCatching { URL(cleanUrl) }.getOrNull()
         val parsedScheme = parsedUrl?.protocol?.lowercase()
         if (parsedUrl == null || (parsedScheme != "http" && parsedScheme != "https")) {
-            return Triple(0, "无效的 URL（请以 http:// 或 https:// 开头）", 0L)
+            return Triple(0, L("无效的 URL（请以 http:// 或 https:// 开头）", "Invalid URL (must start with http:// or https://)"), 0L)
         }
         if (isConnected) {
             val resp = callRPCBlocking(
@@ -4925,12 +4972,12 @@ object MiloRemoteClient {
         val host = parsedUrl.host.orEmpty().trim()
         val resolved = runCatching { java.net.InetAddress.getAllByName(host) }.getOrNull()
         if (host.isEmpty() || resolved.isNullOrEmpty() || resolved.any { isBlockedOfflineProxyAddress(it) }) {
-            return Triple(0, "离线模式禁止访问本机或内网私有地址", System.currentTimeMillis() - t0)
+            return Triple(0, L("离线模式禁止访问本机或内网私有地址", "Offline mode blocks localhost and private network addresses"), System.currentTimeMillis() - t0)
         }
         var conn: HttpURLConnection? = null
         return try {
             val opened = parsedUrl.openConnection(java.net.Proxy.NO_PROXY) as? HttpURLConnection
-                ?: return Triple(0, "仅支持 HTTP/HTTPS 协议请求", System.currentTimeMillis() - t0)
+                ?: return Triple(0, L("仅支持 HTTP/HTTPS 协议请求", "Only HTTP/HTTPS requests are supported"), System.currentTimeMillis() - t0)
             conn = opened.apply {
                 instanceFollowRedirects = false
                 requestMethod = method
@@ -4964,7 +5011,7 @@ object MiloRemoteClient {
             } else ""
             Triple(code, txt.take(4000), System.currentTimeMillis() - t0)
         } catch (t: Throwable) {
-            Triple(0, t.message ?: "请求异常", System.currentTimeMillis() - t0)
+            Triple(0, t.message ?: L("请求异常", "Request failed"), System.currentTimeMillis() - t0)
         } finally {
             conn?.disconnect()
         }

@@ -57,6 +57,8 @@ object LiveBrowserManager {
         val token: String,
         val sessionId: String,
         val mode: String, // "inline" | "fullscreen"
+        val url: String = "",
+        val controlMode: String = "",
         val listener: Listener,
     )
 
@@ -154,6 +156,23 @@ object LiveBrowserManager {
 
     fun isFullscreenActive(sessionId: String): Boolean =
         normalizeSessionId(sessionId) in activeFullscreenSessions
+
+    fun hasActiveSubscriptions(): Boolean = subscriptions.isNotEmpty()
+
+    internal fun activeServerModeForTest(sessionId: String): String? =
+        activeServerModeBySession[normalizeSessionId(sessionId)]
+
+    internal fun shouldDropOutOfOrderFrame(shouldAck: Boolean, nextSeq: Long, prevSeq: Long): Boolean {
+        if (nextSeq <= 0L || prevSeq <= nextSeq) return false
+        if (shouldAck) {
+            // Live stream frames arrive over a single ordered WebSocket: seq restarting at 1..3
+            // means the remote tab or milod daemon restarted its frame counter and MUST be accepted!
+            if (nextSeq == 1L || (nextSeq <= 3L && prevSeq >= 5L)) {
+                return false
+            }
+        }
+        return (prevSeq - nextSeq) < 10_000L
+    }
 
     fun touchBubbleInteraction(bubbleId: String, nowMs: Long = System.currentTimeMillis()) {
         if (bubbleId.isBlank()) return
@@ -557,8 +576,9 @@ object LiveBrowserManager {
                 decodeBase64Bitmap(next.sessionId, next.dataB64)
             }
             val prevFrame = latestFrames[next.sessionId]
-            // Guard against late/out-of-order RPC state snapshots overwriting a newer live binary frame.
-            if (next.seq > 0L && prevFrame != null && prevFrame.seq > next.seq && prevFrame.seq - next.seq < 10_000L) {
+            // Guard against late/out-of-order RPC state snapshots (shouldAck=false) overwriting a newer live binary frame,
+            // while NEVER dropping authoritative live stream frames (shouldAck=true) when a host tab/daemon restarts at seq=1.
+            if (prevFrame != null && shouldDropOutOfOrderFrame(next.shouldAck, next.seq, prevFrame.seq)) {
                 return@execute
             }
             val frame = LiveBrowserFrame(
@@ -675,19 +695,34 @@ object LiveBrowserManager {
         viewportMode: String = "MOBILE",
         width: Int = 390,
         height: Int = 760,
+        controlMode: String = "",
         listener: Listener,
     ): String {
         val sid = normalizeSessionId(sessionId)
         val normMode = if (mode.equals("fullscreen", ignoreCase = true)) "fullscreen" else "inline"
         val token = "lb_${subSeq.incrementAndGet()}"
-        subscriptions[token] = Subscription(token, sid, normMode, listener)
+        subscriptions[token] = Subscription(
+            token = token,
+            sessionId = sid,
+            mode = normMode,
+            url = url,
+            controlMode = controlMode,
+            listener = listener,
+        )
 
         // Emit cached frame right away for 0ms open latency.
         latestFrames[sid]?.let { cached ->
             postMain { listener.onFrameUpdated(cached) }
         }
 
-        syncServerSubscription(sid, url = url, viewportMode = viewportMode, width = width, height = height)
+        syncServerSubscription(
+            sessionId = sid,
+            url = url,
+            viewportMode = viewportMode,
+            width = width,
+            height = height,
+            controlMode = controlMode,
+        )
         return token
     }
 
@@ -698,19 +733,32 @@ object LiveBrowserManager {
     }
 
     /**
-     * Re-subscribes any active live browser views automatically after a Wi-Fi/5G/Relay reconnect.
+     * Re-subscribes any active live browser views automatically after a Wi-Fi/5G/Tailscale/Relay reconnect.
      */
     fun onTransportReconnected() {
+        // Reset cached sequence watermarks across transport/daemon reconnects while keeping the last
+        // rendered bitmap on screen at 0ms until the first fresh live frame arrives.
+        for ((k, v) in latestFrames.entries) {
+            if (v.seq > 0L) {
+                latestFrames[k] = v.copy(seq = 0L)
+            }
+        }
         val sessions = subscriptions.values.map { it.sessionId }.distinct()
         if (sessions.isEmpty()) return
         activeServerModeBySession.clear()
         for (sid in sessions) {
+            val activeSubs = subscriptions.values.filter { it.sessionId == sid }
+            val fsSub = activeSubs.firstOrNull { it.mode == "fullscreen" } ?: activeSubs.firstOrNull()
             val prev = latestFrames[sid]
+            val targetUrl = prev?.pageUrl?.takeIf { !isBlankPageUrl(it) } ?: fsSub?.url.orEmpty()
+            val ctrl = fsSub?.controlMode?.takeIf { it.isNotBlank() } ?: prev?.controlMode.orEmpty()
             syncServerSubscription(
                 sessionId = sid,
+                url = targetUrl,
                 viewportMode = prev?.viewportMode ?: "MOBILE",
                 width = prev?.viewportWidth ?: 390,
                 height = prev?.viewportHeight ?: 760,
+                controlMode = ctrl,
             )
         }
     }
@@ -721,6 +769,7 @@ object LiveBrowserManager {
         viewportMode: String = "MOBILE",
         width: Int = 390,
         height: Int = 760,
+        controlMode: String = "",
     ) {
         val activeForSession = subscriptions.values.filter { it.sessionId == sessionId }
         if (activeForSession.isEmpty()) {
@@ -736,6 +785,9 @@ object LiveBrowserManager {
         if (prevMode == desiredMode && url.isBlank() && latestFrames[sessionId]?.seq?.let { it > 0L } == true) {
             return
         }
+        val resolvedCtrl = controlMode.ifBlank {
+            activeForSession.firstOrNull { it.mode == "fullscreen" && it.controlMode.isNotBlank() }?.controlMode.orEmpty()
+        }
         val params = JSONObject().apply {
             put("sessionId", sessionId)
             put("mode", desiredMode)
@@ -745,15 +797,19 @@ object LiveBrowserManager {
             if (width > 0) put("width", width)
             if (height > 0) put("height", height)
             if (url.isNotBlank()) put("url", url)
+            if (resolvedCtrl.isNotBlank()) put("controlMode", resolvedCtrl)
         }
-        MiloRemoteClient.callRPCAsync("browser.takeover.attach", params, timeoutMs = 18_000L) { env ->
-            if (env == null) return@callRPCAsync
-            if (!env.optBoolean("ok", false)) {
-                val err = env.optString("error", "无法连接宿主机实时浏览器")
-                subscriptions.values.filter { it.sessionId == sessionId }.forEach { it.listener.onError(err) }
-                return@callRPCAsync
+        MiloRemoteClient.callRPCOrderedAsync("browser.takeover.attach", params, timeoutMs = 18_000L) { env ->
+            if (env == null || !env.optBoolean("ok", false)) {
+                // Roll back optimistic mode cache so reconnect or retry will re-send attach cleanly!
+                activeServerModeBySession.remove(sessionId, desiredMode)
+                if (env != null) {
+                    val err = env.optString("error", "无法连接宿主机实时浏览器")
+                    subscriptions.values.filter { it.sessionId == sessionId }.forEach { it.listener.onError(err) }
+                }
+                return@callRPCOrderedAsync
             }
-            val res = env.optJSONObject("result") ?: return@callRPCAsync
+            val res = env.optJSONObject("result") ?: return@callRPCOrderedAsync
             applyStatePayload(sessionId, res)
         }
     }
@@ -992,7 +1048,7 @@ object LiveBrowserManager {
             if (convId.isNotBlank()) put("conversationId", convId)
             if (bubbleId.isNotBlank()) put("bubbleId", bubbleId)
         }
-        MiloRemoteClient.callRPCAsync("browser.takeover.setControl", params, timeoutMs = 10_000L) { env ->
+        MiloRemoteClient.callRPCOrderedAsync("browser.takeover.setControl", params, timeoutMs = 10_000L) { env ->
             val ok = env?.optBoolean("ok", false) == true
             val res = env?.optJSONObject("result")
             if (ok && res != null) {
@@ -1027,7 +1083,7 @@ object LiveBrowserManager {
             if (convId.isNotBlank()) put("conversationId", convId)
             if (bubbleId.isNotBlank()) put("bubbleId", bubbleId)
         }
-        MiloRemoteClient.callRPCAsync("browser.takeover.stop", params, timeoutMs = 8_000L) { env ->
+        MiloRemoteClient.callRPCOrderedAsync("browser.takeover.stop", params, timeoutMs = 8_000L) { env ->
             onDone?.invoke(env?.optBoolean("ok", false) == true)
         }
     }
@@ -1046,7 +1102,7 @@ object LiveBrowserManager {
             put("width", width.coerceIn(320, 1920))
             put("height", height.coerceIn(460, 2200))
         }
-        MiloRemoteClient.callRPCAsync("browser.takeover.resize", params, timeoutMs = 8_000L) { env ->
+        MiloRemoteClient.callRPCOrderedAsync("browser.takeover.resize", params, timeoutMs = 8_000L) { env ->
             val ok = env?.optBoolean("ok", false) == true
             val res = env?.optJSONObject("result")
             if (ok && res != null) {
@@ -1076,10 +1132,10 @@ object LiveBrowserManager {
             if (otp.isNotEmpty()) put("otp", otp)
             put("autoSubmit", autoSubmit)
         }
-        MiloRemoteClient.callRPCAsync("browser.takeover.fillCredentials", params, timeoutMs = 8_000L) { env ->
+        MiloRemoteClient.callRPCOrderedAsync("browser.takeover.fillCredentials", params, timeoutMs = 8_000L) { env ->
             if (env?.optBoolean("ok", false) != true) {
                 onDone(false, env?.optString("error", "填入失败，请直接点击网页输入框").orEmpty())
-                return@callRPCAsync
+                return@callRPCOrderedAsync
             }
             val r = env.optJSONObject("result")
             val parts = mutableListOf<String>()

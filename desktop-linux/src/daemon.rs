@@ -1,4 +1,5 @@
 use crate::crypto::{ClientKeyPair, NkV2Session, PairingOffer, random_nonce_b64url};
+use crate::i18n::{is_english, t};
 use crate::models::*;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -33,6 +34,7 @@ pub enum DaemonEvent {
     Snapshot(WorkspaceSyncSnapshot),
     Delta(DeltaPatch),
     Notify(NotifyEvent),
+    BrowserFrame(BrowserFrameEvent),
 }
 
 // ============================================================================
@@ -438,6 +440,10 @@ enum ClientCommand {
         timeout: Duration,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    TransientRpc {
+        method: String,
+        params: Value,
+    },
     Reconnect(ConnectionConfig),
     Shutdown,
 }
@@ -597,6 +603,13 @@ impl DaemonClient {
         });
     }
 
+    pub fn send_transient_rpc(&self, method: impl Into<String>, params: Value) {
+        let _ = self.cmd_tx.send(ClientCommand::TransientRpc {
+            method: method.into(),
+            params,
+        });
+    }
+
     pub fn call_rpc_future(
         &self,
         method: impl Into<String>,
@@ -634,12 +647,18 @@ impl DaemonClient {
                     if resp.status().is_success() {
                         resp.json::<PairOfferInfo>()
                             .await
-                            .map_err(|e| format!("解析配对信息失败: {e}"))
+                            .map_err(|e| {
+                                format!("{}: {e}", t("解析配对信息失败", "Failed to parse pairing offer"))
+                            })
                     } else {
-                        Err(format!("获取配对信息失败: HTTP {}", resp.status()))
+                        Err(format!(
+                            "{}: HTTP {}",
+                            t("获取配对信息失败", "Failed to fetch pairing offer"),
+                            resp.status()
+                        ))
                     }
                 }
-                Err(e) => Err(format!("无法连接守护进程: {e}")),
+                Err(e) => Err(format!("{}: {e}", t("无法连接守护进程", "Unable to reach daemon"))),
             };
             let _ = tx.send(res);
         });
@@ -667,7 +686,11 @@ impl DaemonClient {
                                 .or_else(|| offer.tu.clone())
                                 .unwrap_or_default();
                             if ws.is_empty() {
-                                let _ = tx.send(Err("配对链接中没有可用地址".into()));
+                                let _ = tx.send(Err(t(
+                                    "配对链接中没有可用地址",
+                                    "No reachable address in pairing link",
+                                )
+                                .into()));
                                 return;
                             }
                             let norm_ws = normalize_ws_url(&ws);
@@ -713,8 +736,16 @@ impl DaemonClient {
                         Ok(resp) => resp
                             .json::<PairExchangeResult>()
                             .await
-                            .map_err(|e| format!("解析配对响应失败: {e}")),
-                        Err(e) => Err(format!("连接目标主机失败: {e}")),
+                            .map_err(|e| {
+                                format!(
+                                    "{}: {e}",
+                                    t("解析配对响应失败", "Failed to parse pairing response")
+                                )
+                            }),
+                        Err(e) => Err(format!(
+                            "{}: {e}",
+                            t("连接目标主机失败", "Failed to connect to target host")
+                        )),
                     }
                 } else {
                     exchange_pair_over_encrypted_ws(&ws_url, pinned_pk.as_deref(), &body).await
@@ -728,9 +759,11 @@ impl DaemonClient {
                             if let Some(ref got) = parsed.host_pub_key {
                                 let g_trim = got.trim();
                                 if !g_trim.is_empty() && g_trim != p_trim {
-                                    let _ = tx.send(Err(
-                                        "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）".into(),
-                                    ));
+                                    let _ = tx.send(Err(t(
+                                        "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
+                                        "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
+                                    )
+                                    .into()));
                                     return;
                                 }
                             }
@@ -962,14 +995,14 @@ async fn exchange_pair_over_encrypted_ws(
     };
     let req = dial_url
         .into_client_request()
-        .map_err(|e| format!("无效配对地址: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("无效配对地址", "Invalid pairing address")))?;
     let (ws_stream, _) = tokio::time::timeout(
         Duration::from_secs(6),
         tokio_tungstenite::connect_async(req),
     )
     .await
-    .map_err(|_| "配对握手超时".to_string())?
-    .map_err(|e| format!("无法连接目标主机: {e}"))?;
+    .map_err(|_| t("配对握手超时", "Pairing handshake timed out").to_string())?
+    .map_err(|e| format!("{}: {e}", t("无法连接目标主机", "Unable to connect to target host")))?;
 
     let (mut ws_sink, mut ws_read) = ws_stream.split();
     let client_kp = ClientKeyPair::generate();
@@ -988,37 +1021,71 @@ async fn exchange_pair_over_encrypted_ws(
     ws_sink
         .send(Message::Text(upg_payload.into()))
         .await
-        .map_err(|e| format!("发送加密握手失败: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                t("发送加密握手失败", "Failed to send encrypted handshake")
+            )
+        })?;
 
     let msg = tokio::time::timeout(Duration::from_secs(4), ws_read.next())
         .await
-        .map_err(|_| "E2EE 配对握手超时".to_string())?
-        .ok_or_else(|| "配对握手连接提前关闭".to_string())?
-        .map_err(|e| format!("配对握手读取错误: {e}"))?;
+        .map_err(|_| t("E2EE 配对握手超时", "E2EE pairing handshake timed out").to_string())?
+        .ok_or_else(|| {
+            t(
+                "配对握手连接提前关闭",
+                "Pairing handshake connection closed early",
+            )
+            .to_string()
+        })?
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                t("配对握手读取错误", "Pairing handshake read error")
+            )
+        })?;
     let txt = match msg {
         Message::Text(s) => s.to_string(),
         Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
-        _ => return Err("非文本 E2EE 握手响应".into()),
+        _ => {
+            return Err(t(
+                "非文本 E2EE 握手响应",
+                "Non-text E2EE handshake response",
+            )
+            .into())
+        }
     };
-    let env: RpcEnvelope =
-        serde_json::from_str(&txt).map_err(|e| format!("E2EE 响应解析失败: {e}"))?;
+    let env: RpcEnvelope = serde_json::from_str(&txt)
+        .map_err(|e| format!("{}: {e}", t("E2EE 响应解析失败", "Failed to parse E2EE response")))?;
     if env.ok != Some(true) {
         let _ = ws_sink.close().await;
-        return Err(env.error.unwrap_or_else(|| "E2EE 握手被拒绝".into()));
+        return Err(env
+            .error
+            .unwrap_or_else(|| t("E2EE 握手被拒绝", "E2EE handshake rejected").into()));
     }
-    let res = env.result.ok_or_else(|| "缺少 E2EE 握手结果".to_string())?;
+    let res = env.result.ok_or_else(|| {
+        t("缺少 E2EE 握手结果", "Missing E2EE handshake result").to_string()
+    })?;
     if res.get("protocol").and_then(|v| v.as_str()).unwrap_or("") != "nk-v2" {
         let _ = ws_sink.close().await;
-        return Err("目标主机不支持 nk-v2 端到端加密".into());
+        return Err(t(
+            "目标主机不支持 nk-v2 端到端加密",
+            "Target host does not support nk-v2 E2EE",
+        )
+        .into());
     }
     let host_pub = res
         .get("hostPubKey")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "缺少宿主机公钥".to_string())?;
+        .ok_or_else(|| t("缺少宿主机公钥", "Missing host public key").to_string())?;
     if let Some(p) = pinned_pk {
         if !p.trim().is_empty() && p.trim() != host_pub.trim() {
             let _ = ws_sink.close().await;
-            return Err("宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）".into());
+            return Err(t(
+                "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
+                "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
+            )
+            .into());
         }
     }
     let server_id = res.get("serverId").and_then(|v| v.as_str()).unwrap_or("");
@@ -1028,7 +1095,11 @@ async fn exchange_pair_over_encrypted_ws(
         .unwrap_or("");
     if server_nonce.trim().is_empty() {
         let _ = ws_sink.close().await;
-        return Err("缺少服务端随机挑战数 serverNonce".into());
+        return Err(t(
+            "缺少服务端随机挑战数 serverNonce",
+            "Missing server challenge serverNonce",
+        )
+        .into());
     }
     let mut e2ee =
         NkV2Session::from_handshake(&client_kp, host_pub, server_id, &client_nonce, server_nonce)?;
@@ -1043,14 +1114,36 @@ async fn exchange_pair_over_encrypted_ws(
     ws_sink
         .send(Message::Text(sealed.into()))
         .await
-        .map_err(|e| format!("发送加密配对请求失败: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                t(
+                    "发送加密配对请求失败",
+                    "Failed to send encrypted pairing request"
+                )
+            )
+        })?;
 
     let reply_res = loop {
         let next_msg = tokio::time::timeout(Duration::from_secs(6), ws_read.next())
             .await
-            .map_err(|_| "等待加密配对响应超时".to_string())?
-            .ok_or_else(|| "配对通道已关闭".to_string())?
-            .map_err(|e| format!("读取加密配对响应失败: {e}"))?;
+            .map_err(|_| {
+                t(
+                    "等待加密配对响应超时",
+                    "Timed out waiting for encrypted pairing response",
+                )
+                .to_string()
+            })?
+            .ok_or_else(|| t("配对通道已关闭", "Pairing channel closed").to_string())?
+            .map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    t(
+                        "读取加密配对响应失败",
+                        "Failed to read encrypted pairing response"
+                    )
+                )
+            })?;
         let wire = match next_msg {
             Message::Text(s) => s.to_string(),
             Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
@@ -1059,20 +1152,33 @@ async fn exchange_pair_over_encrypted_ws(
                 continue;
             }
             Message::Pong(_) => continue,
-            _ => return Err("配对通道关闭".into()),
+            _ => return Err(t("配对通道关闭", "Pairing channel closed").into()),
         };
         let plain = e2ee.open_frame(&wire)?;
-        let rep_env: RpcEnvelope =
-            serde_json::from_slice(&plain).map_err(|e| format!("解析加密配对响应失败: {e}"))?;
+        let rep_env: RpcEnvelope = serde_json::from_slice(&plain).map_err(|e| {
+            format!(
+                "{}: {e}",
+                t(
+                    "解析加密配对响应失败",
+                    "Failed to parse encrypted pairing response"
+                )
+            )
+        })?;
         if rep_env.id.as_deref() != Some("pair_ex_1") {
             continue;
         }
         if rep_env.ok != Some(true) {
-            break Err(rep_env.error.unwrap_or_else(|| "配对被拒绝".into()));
+            break Err(rep_env
+                .error
+                .unwrap_or_else(|| t("配对被拒绝", "Pairing rejected").into()));
         }
         let val = rep_env.result.unwrap_or(Value::Null);
-        let mut parsed: PairExchangeResult =
-            serde_json::from_value(val).map_err(|e| format!("解析配对结果失败: {e}"))?;
+        let mut parsed: PairExchangeResult = serde_json::from_value(val).map_err(|e| {
+            format!(
+                "{}: {e}",
+                t("解析配对结果失败", "Failed to parse pairing result")
+            )
+        })?;
         if parsed.host_pub_key.as_deref().unwrap_or("").trim().is_empty() {
             parsed.host_pub_key = Some(host_pub.trim().to_string());
         }
@@ -1130,10 +1236,14 @@ async fn upload_attachment_impl(
     }
     let meta = tokio::fs::metadata(path)
         .await
-        .map_err(|e| format!("读取文件属性失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("读取文件属性失败", "Failed to read file metadata")))?;
     let file_size = meta.len() as i64;
     if file_size > 512 * 1024 * 1024 {
-        return Err("附件超过 512 MiB 上限".into());
+        return Err(t(
+            "附件超过 512 MiB 上限",
+            "Attachment exceeds 512 MiB limit",
+        )
+        .into());
     }
     let name = path
         .file_name()
@@ -1240,9 +1350,17 @@ async fn upload_attachment_impl(
                             }
                         }
                     } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                        return Err(format!("设备鉴权失效（HTTP {}），请重新配对", status.as_u16()));
+                        return Err(if is_english() {
+                            format!("Device auth expired (HTTP {}); please re-pair", status.as_u16())
+                        } else {
+                            format!("设备鉴权失效（HTTP {}），请重新配对", status.as_u16())
+                        });
                     } else if status.as_u16() == 413 {
-                        return Err("附件体积超过宿主机 512 MiB 上限".into());
+                        return Err(t(
+                            "附件体积超过宿主机 512 MiB 上限",
+                            "Attachment size exceeds host 512 MiB limit",
+                        )
+                        .into());
                     }
                 }
                 Err(_) => {
@@ -1261,7 +1379,7 @@ async fn upload_attachment_impl(
     // Fallback: streamed 512 KiB chunked E2EE WebSocket RPC (bounded O(1) RAM)
     let mut file = tokio::fs::File::open(path)
         .await
-        .map_err(|e| format!("打开附件失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("打开附件失败", "Failed to open attachment")))?;
     let chunk_size = 512 * 1024;
     let mut buf = vec![0u8; chunk_size];
     let mut offset: i64 = 0;
@@ -1275,7 +1393,12 @@ async fn upload_attachment_impl(
             let n = file
                 .read(&mut buf[read_len..])
                 .await
-                .map_err(|e| format!("读取附件分片失败: {e}"))?;
+                .map_err(|e| {
+                    format!(
+                        "{}: {e}",
+                        t("读取附件分片失败", "Failed to read attachment chunk")
+                    )
+                })?;
             if n == 0 {
                 break;
             }
@@ -1304,7 +1427,7 @@ async fn upload_attachment_impl(
             }
             Err(_) => {
                 abort_attachment_upload_impl(http, cfg, cmd_tx, upload_id).await;
-                return Err("上传通道断开".into());
+                return Err(t("上传通道断开", "Upload channel disconnected").into());
             }
         };
         if cancel.load(Ordering::Relaxed) {
@@ -1314,8 +1437,9 @@ async fn upload_attachment_impl(
         offset += read_len as i64;
         on_progress(offset, file_size.max(offset));
         if eof {
-            let parsed: UploadResp =
-                serde_json::from_value(val).map_err(|e| format!("上传响应无效: {e}"))?;
+            let parsed: UploadResp = serde_json::from_value(val).map_err(|e| {
+                format!("{}: {e}", t("上传响应无效", "Invalid upload response"))
+            })?;
             if parsed.ok {
                 let final_sz = parsed.size_bytes.unwrap_or(file_size);
                 on_progress(final_sz, final_sz);
@@ -1327,7 +1451,9 @@ async fn upload_attachment_impl(
                     mime_type: parsed.mime_type.unwrap_or_default(),
                 });
             }
-            return Err(parsed.error.unwrap_or_else(|| "附件分片上传失败".into()));
+            return Err(parsed
+                .error
+                .unwrap_or_else(|| t("附件分片上传失败", "Chunked attachment upload failed").into()));
         }
     }
 }
@@ -1361,17 +1487,18 @@ async fn fetch_attachment_thumb_impl(
         return Ok(dest_path.to_path_buf());
     }
     let file_name = clean_attachment_file_name(download_path_or_name)
-        .ok_or_else(|| "无效的附件名称".to_string())?;
+        .ok_or_else(|| t("无效的附件名称", "Invalid attachment name").to_string())?;
     if let Some(parent) = dest_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
     let clamped = max_dim.clamp(64, 1024);
     let part_path = dest_path.with_extension(format!("part_{}", uuid::Uuid::new_v4().simple()));
+    let dur_path = PathBuf::from(format!("{}.dur", dest_path.display()));
 
     if can_use_direct_http_transport(&cfg.ws_url) {
         let base = derive_http_base(&cfg.ws_url);
         let url = format!(
-            "{base}/v1/attachments/{}/thumb?w={clamped}",
+            "{base}/v1/attachments/{}/thumb?maxDim={clamped}",
             urlencoding_simple(&file_name)
         );
         let mut req = http.get(&url).timeout(Duration::from_secs(20));
@@ -1380,9 +1507,18 @@ async fn fetch_attachment_thumb_impl(
         }
         if let Ok(resp) = req.send().await {
             if resp.status().is_success() {
+                let hdr_dur_ms = resp
+                    .headers()
+                    .get("x-milo-duration-ms")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+                    .unwrap_or(0);
                 if let Ok(bytes) = resp.bytes().await {
                     if !bytes.is_empty() && tokio::fs::write(&part_path, &bytes).await.is_ok() {
                         if tokio::fs::rename(&part_path, dest_path).await.is_ok() {
+                            if hdr_dur_ms > 0 {
+                                let _ = tokio::fs::write(&dur_path, hdr_dur_ms.to_string()).await;
+                            }
                             return Ok(dest_path.to_path_buf());
                         }
                     }
@@ -1405,23 +1541,30 @@ async fn fetch_attachment_thumb_impl(
     });
     let val = rx
         .await
-        .map_err(|_| "缩略图拉取通道断开".to_string())??;
+        .map_err(|_| t("缩略图拉取通道断开", "Thumbnail channel disconnected").to_string())??;
+    let rpc_dur_ms = val
+        .get("durationMs")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0);
     let b64 = val
         .get("dataBase64")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "无缩略图数据".to_string())?;
+        .ok_or_else(|| t("无缩略图数据", "Missing thumbnail data").to_string())?;
     let bytes = STANDARD
         .decode(b64)
-        .map_err(|e| format!("缩略图解码失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("缩略图解码失败", "Failed to decode thumbnail")))?;
     if bytes.is_empty() {
-        return Err("缩略图为空".into());
+        return Err(t("缩略图为空", "Thumbnail is empty").into());
     }
     tokio::fs::write(&part_path, &bytes)
         .await
-        .map_err(|e| format!("写入缩略图失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("写入缩略图失败", "Failed to write thumbnail")))?;
     tokio::fs::rename(&part_path, dest_path)
         .await
-        .map_err(|e| format!("保存缩略图失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("保存缩略图失败", "Failed to save thumbnail")))?;
+    if rpc_dur_ms > 0 {
+        let _ = tokio::fs::write(&dur_path, rpc_dur_ms.to_string()).await;
+    }
     Ok(dest_path.to_path_buf())
 }
 
@@ -1440,7 +1583,7 @@ async fn download_attachment_impl(
         return Ok(dest_path.to_path_buf());
     }
     let file_name = clean_attachment_file_name(download_path_or_name)
-        .ok_or_else(|| "无效的附件名称".to_string())?;
+        .ok_or_else(|| t("无效的附件名称", "Invalid attachment name").to_string())?;
     if let Some(parent) = dest_path.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
@@ -1480,7 +1623,7 @@ async fn download_attachment_impl(
     // Fallback: E2EE WebSocket chunked fetch
     let mut out = tokio::fs::File::create(&part_path)
         .await
-        .map_err(|e| format!("创建缓存文件失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("创建缓存文件失败", "Failed to create cache file")))?;
     let mut offset: i64 = 0;
     let chunk_len: i64 = 512 * 1024;
     loop {
@@ -1504,24 +1647,34 @@ async fn download_attachment_impl(
             }
             Err(_) => {
                 let _ = tokio::fs::remove_file(&part_path).await;
-                return Err("下载通道断开".into());
+                return Err(t("下载通道断开", "Download channel disconnected").into());
             }
         };
         let b64 = val
             .get("dataBase64")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let chunk = STANDARD
-            .decode(b64)
-            .map_err(|e| format!("附件分片解码失败: {e}"))?;
+        let chunk = STANDARD.decode(b64).map_err(|e| {
+            format!(
+                "{}: {e}",
+                t("附件分片解码失败", "Failed to decode attachment chunk")
+            )
+        })?;
         if offset + chunk.len() as i64 > 512 * 1024 * 1024 {
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err("附件超过 512 MiB 上限".into());
+            return Err(t(
+                "附件超过 512 MiB 上限",
+                "Attachment exceeds 512 MiB limit",
+            )
+            .into());
         }
         if !chunk.is_empty() {
-            out.write_all(&chunk)
-                .await
-                .map_err(|e| format!("写入附件缓存失败: {e}"))?;
+            out.write_all(&chunk).await.map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    t("写入附件缓存失败", "Failed to write attachment cache")
+                )
+            })?;
             offset += chunk.len() as i64;
         }
         let total = val.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -1529,18 +1682,18 @@ async fn download_attachment_impl(
         if eof || (chunk.is_empty() && total <= offset) {
             out.flush()
                 .await
-                .map_err(|e| format!("刷盘失败: {e}"))?;
+                .map_err(|e| format!("{}: {e}", t("刷盘失败", "Failed to flush file")))?;
             break;
         }
         if chunk.is_empty() {
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err("附件下载提前中断".into());
+            return Err(t("附件下载提前中断", "Attachment download interrupted").into());
         }
     }
     drop(out);
     tokio::fs::rename(&part_path, dest_path)
         .await
-        .map_err(|e| format!("保存下载文件失败: {e}"))?;
+        .map_err(|e| format!("{}: {e}", t("保存下载文件失败", "Failed to save downloaded file")))?;
     Ok(dest_path.to_path_buf())
 }
 
@@ -1603,7 +1756,7 @@ async fn run_connection_loop(
                     connected: false,
                     safety_code: None,
                     host_info: None,
-                    status_message: format!("无效地址: {e}"),
+                    status_message: format!("{}: {e}", t("无效地址", "Invalid address")),
                 });
                 if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
                     return;
@@ -1631,7 +1784,7 @@ async fn run_connection_loop(
                     connected: false,
                     safety_code: None,
                     host_info: None,
-                    status_message: format!("等待守护进程 ({e})"),
+                    status_message: format!("{} ({e})", t("等待守护进程", "Waiting for daemon")),
                 });
                 if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
                     return;
@@ -1644,7 +1797,8 @@ async fn run_connection_loop(
                     connected: false,
                     safety_code: None,
                     host_info: None,
-                    status_message: "连接超时，正在重试…".into(),
+                    status_message: t("连接超时，正在重试…", "Connection timed out, retrying…")
+                        .into(),
                 });
                 if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
                     return;
@@ -1682,31 +1836,45 @@ async fn run_connection_loop(
         let nk_result: Result<(NkV2Session, String), String> = async {
             let msg = tokio::time::timeout(Duration::from_secs(3), ws_read.next())
                 .await
-                .map_err(|_| "E2EE 握手超时".to_string())?
-                .ok_or_else(|| "E2EE 握手时连接关闭".to_string())?
-                .map_err(|e| format!("E2EE 读取错误: {e}"))?;
+                .map_err(|_| t("E2EE 握手超时", "E2EE handshake timed out").to_string())?
+                .ok_or_else(|| {
+                    t("E2EE 握手时连接关闭", "Connection closed during E2EE handshake").to_string()
+                })?
+                .map_err(|e| format!("{}: {e}", t("E2EE 读取错误", "E2EE read error")))?;
             let txt = match msg {
                 Message::Text(s) => s.to_string(),
                 Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
-                _ => return Err("非文本 E2EE 响应".into()),
+                _ => return Err(t("非文本 E2EE 响应", "Non-text E2EE response").into()),
             };
-            let env: RpcEnvelope =
-                serde_json::from_str(&txt).map_err(|e| format!("E2EE 响应解析失败: {e}"))?;
+            let env: RpcEnvelope = serde_json::from_str(&txt).map_err(|e| {
+                format!("{}: {e}", t("E2EE 响应解析失败", "Failed to parse E2EE response"))
+            })?;
             if env.ok != Some(true) {
-                return Err(env.error.unwrap_or_else(|| "E2EE 握手被拒绝".into()));
+                return Err(env
+                    .error
+                    .unwrap_or_else(|| t("E2EE 握手被拒绝", "E2EE handshake rejected").into()));
             }
-            let res = env.result.ok_or_else(|| "缺少 E2EE 握手结果".to_string())?;
+            let res = env.result.ok_or_else(|| {
+                t("缺少 E2EE 握手结果", "Missing E2EE handshake result").to_string()
+            })?;
             let proto_ver = res.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
             if proto_ver != "nk-v2" {
-                return Err(format!("不支持的 E2EE 协议: {proto_ver}"));
+                return Err(format!(
+                    "{}: {proto_ver}",
+                    t("不支持的 E2EE 协议", "Unsupported E2EE protocol")
+                ));
             }
             let host_pub = res
                 .get("hostPubKey")
                 .and_then(|v| v.as_str())
-                .ok_or_else(|| "缺少宿主机公钥".to_string())?;
+                .ok_or_else(|| t("缺少宿主机公钥", "Missing host public key").to_string())?;
             if let Some(ref pinned) = cfg.pinned_host_pub_key {
                 if !pinned.trim().is_empty() && pinned.trim() != host_pub.trim() {
-                    return Err("宿主机公钥指纹不匹配，已拒绝连接（Fail-Closed）".into());
+                    return Err(t(
+                        "宿主机公钥指纹不匹配，已拒绝连接（Fail-Closed）",
+                        "Host public key fingerprint mismatch; connection rejected (Fail-Closed)",
+                    )
+                    .into());
                 }
             }
             let server_id = res
@@ -1719,7 +1887,11 @@ async fn run_connection_loop(
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if server_nonce.trim().is_empty() {
-                return Err("缺少服务端随机挑战数 serverNonce（Fail-Closed）".into());
+                return Err(t(
+                    "缺少服务端随机挑战数 serverNonce（Fail-Closed）",
+                    "Missing server challenge serverNonce (Fail-Closed)",
+                )
+                .into());
             }
             let session = NkV2Session::from_handshake(
                 &client_kp,
@@ -1786,9 +1958,23 @@ async fn run_connection_loop(
                     loop {
                         let msg = tokio::time::timeout(Duration::from_secs(4), ws_read.next())
                             .await
-                            .map_err(|_| "加密身份认证超时".to_string())?
-                            .ok_or_else(|| "加密身份认证时连接关闭".to_string())?
-                            .map_err(|e| format!("加密身份认证读取错误: {e}"))?;
+                            .map_err(|_| {
+                                t("加密身份认证超时", "Encrypted authentication timed out")
+                                    .to_string()
+                            })?
+                            .ok_or_else(|| {
+                                t(
+                                    "加密身份认证时连接关闭",
+                                    "Connection closed during encrypted auth",
+                                )
+                                .to_string()
+                            })?
+                            .map_err(|e| {
+                                format!(
+                                    "{}: {e}",
+                                    t("加密身份认证读取错误", "Encrypted auth read error")
+                                )
+                            })?;
                         let wire = match msg {
                             Message::Text(s) => s.to_string(),
                             Message::Binary(b) => {
@@ -1799,17 +1985,33 @@ async fn run_connection_loop(
                                 continue;
                             }
                             Message::Pong(_) => continue,
-                            _ => return Err("加密身份认证通道关闭".into()),
+                            _ => {
+                                return Err(t(
+                                    "加密身份认证通道关闭",
+                                    "Encrypted auth channel closed",
+                                )
+                                .into())
+                            }
                         };
                         let plain = e2ee.open_frame(&wire)?;
-                        let env: RpcEnvelope = serde_json::from_slice(&plain)
-                            .map_err(|e| format!("认证响应解析失败: {e}"))?;
+                        let env: RpcEnvelope = serde_json::from_slice(&plain).map_err(|e| {
+                            format!(
+                                "{}: {e}",
+                                t("认证响应解析失败", "Failed to parse auth response")
+                            )
+                        })?;
                         if env.id.as_deref() != Some(auth_id.as_str()) {
                             continue;
                         }
                         if env.ok != Some(true) {
-                            let reason = env.error.unwrap_or_else(|| "设备令牌无效或已被撤销".into());
-                            return Err(format!("设备认证失败：{reason}"));
+                            let reason = env.error.unwrap_or_else(|| {
+                                t("设备令牌无效或已被撤销", "Device token invalid or revoked")
+                                    .into()
+                            });
+                            return Err(format!(
+                                "{}{reason}",
+                                t("设备认证失败：", "Device authentication failed: ")
+                            ));
                         }
                         return Ok(());
                     }
@@ -1898,11 +2100,14 @@ async fn run_connection_loop(
                     };
 
                     if env.id.as_deref() == Some(hello_id.as_str()) && env.ok == Some(false) {
-                        let reason = env
-                            .error
-                            .clone()
-                            .unwrap_or_else(|| "设备未授权或令牌已失效".into());
-                        disconnect_reason = Some(format!("同步握手被拒绝：{reason}"));
+                        let reason = env.error.clone().unwrap_or_else(|| {
+                            t("设备未授权或令牌已失效", "Device unauthorized or token expired")
+                                .into()
+                        });
+                        disconnect_reason = Some(format!(
+                            "{}{reason}",
+                            t("同步握手被拒绝：", "Sync handshake rejected: ")
+                        ));
                         let _ = ws_sink.close().await;
                         break;
                     }
@@ -1912,7 +2117,10 @@ async fn run_connection_loop(
                             if env.ok == Some(true) {
                                 let _ = tx.send(Ok(env.result.clone().unwrap_or(Value::Null)));
                             } else {
-                                let msg = env.error.clone().unwrap_or_else(|| "操作失败".into());
+                                let msg = env
+                                    .error
+                                    .clone()
+                                    .unwrap_or_else(|| t("操作失败", "Operation failed").into());
                                 let _ = tx.send(Err(msg));
                             }
                         }
@@ -1932,7 +2140,7 @@ async fn run_connection_loop(
                                         connected: true,
                                         safety_code: Some(safety_code.clone()),
                                         host_info: Some(hi),
-                                        status_message: "已连接".into(),
+                                        status_message: t("已连接", "Connected").into(),
                                     });
                                 }
                             }
@@ -1981,7 +2189,7 @@ async fn run_connection_loop(
                                     connected: true,
                                     safety_code: Some(safety_code.clone()),
                                     host_info: None,
-                                    status_message: "已连接".into(),
+                                    status_message: t("已连接", "Connected").into(),
                                 });
                             }
                             let mut batch_gap = false;
@@ -2024,6 +2232,11 @@ async fn run_connection_loop(
                                 emit(DaemonEvent::Notify(n));
                             }
                         }
+                        "browser.frame" => {
+                            if let Some(bf) = env.parse_browser_frame(&plain) {
+                                emit(DaemonEvent::BrowserFrame(bf));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -2053,9 +2266,22 @@ async fn run_connection_loop(
                             pending.insert(rid.clone(), (reply, tokio::time::Instant::now() + timeout));
                             if ws_sink.send(Message::Text(sealed.into())).await.is_err() {
                                 if let Some((tx, _)) = pending.remove(&rid) {
-                                    let _ = tx.send(Err("连接已断开".into()));
+                                    let _ = tx.send(Err(t("连接已断开", "Connection closed").into()));
                                 }
                                 break;
+                            }
+                        }
+                        Some(ClientCommand::TransientRpc { method, params }) => {
+                            if let Ok(raw) = serde_json::to_vec(&OutgoingRpc {
+                                id: "",
+                                method: &method,
+                                params: &params,
+                            }) {
+                                if let Ok(sealed) = e2ee.seal_frame(&raw) {
+                                    if ws_sink.send(Message::Text(sealed.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
                             }
                         }
                         Some(ClientCommand::Reconnect(new_cfg)) => {
@@ -2088,7 +2314,7 @@ async fn run_connection_loop(
                         .collect();
                     for k in expired {
                         if let Some((tx, _)) = pending.remove(&k) {
-                            let _ = tx.send(Err("RPC 请求超时".into()));
+                            let _ = tx.send(Err(t("RPC 请求超时", "RPC request timed out").into()));
                         }
                     }
                 }
@@ -2114,15 +2340,20 @@ async fn run_connection_loop(
             emit(DaemonEvent::Delta(flushed));
         }
         for (_, (tx, _)) in pending.drain() {
-            let _ = tx.send(Err("守护进程连接已断开".into()));
+            let _ = tx.send(Err(t("守护进程连接已断开", "Daemon connection lost").into()));
         }
         connected_flag.store(false, Ordering::Relaxed);
         emit(DaemonEvent::ConnectionChanged {
             connected: false,
             safety_code: None,
             host_info: None,
-            status_message: disconnect_reason
-                .unwrap_or_else(|| "守护进程连接已断开，正在重连…".into()),
+            status_message: disconnect_reason.unwrap_or_else(|| {
+                t(
+                    "守护进程连接已断开，正在重连…",
+                    "Daemon disconnected, reconnecting…",
+                )
+                .into()
+            }),
         });
 
         if should_exit {
@@ -2149,8 +2380,9 @@ async fn wait_or_handle_idle(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(ClientCommand::Rpc { reply, .. }) => {
-                        let _ = reply.send(Err("守护进程未连接".into()));
+                        let _ = reply.send(Err(t("守护进程未连接", "Daemon not connected").into()));
                     }
+                    Some(ClientCommand::TransientRpc { .. }) => {}
                     Some(ClientCommand::Reconnect(new_cfg)) => {
                         *cfg = new_cfg;
                         *shared_cfg.lock().unwrap() = cfg.clone();

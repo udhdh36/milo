@@ -1,0 +1,108 @@
+[
+  {"frame": 94, "kind": "click", "freq": 1520, "gain": 0.72, "label": "morph_plus_open"},
+  {"frame": 97, "kind": "whoosh_up", "dur": 0.24, "gain": 0.45, "label": "morph_expand_air"},
+
+  {"frame": 222, "kind": "click", "freq": 1360, "pan": -0.15, "gain": 0.66, "label": "dock_bot"},
+  {"frame": 272, "kind": "click", "freq": 1560, "pan": 0.15, "gain": 0.66, "label": "dock_panel"},
+  {"frame": 322, "kind": "click", "freq": 1760, "pan": -0.20, "gain": 0.68, "label": "dock_chat"},
+  {"frame": 356, "kind": "whoosh_up", "dur": 0.34, "gain": 0.64, "label": "frosted_drawer_open"},
+  {"frame": 432, "kind": "click", "freq": 1840, "gain": 0.78, "label": "light_new_usage_open"},
+  {"frame": 435, "kind": "chime", "notes": [79, 86], "gain": 0.50, "label": "light_new_usage_chime"},
+
+  {"frame": 586, "kind": "click", "freq": 1620, "gain": 0.76, "label": "composer_model_picker_open"},
+  {"frame": 644, "kind": "click", "freq": 1780, "pan": 0.12, "gain": 0.74, "label": "picker_antigravity_neon"},
+  {"frame": 710, "kind": "click", "freq": 1940, "pan": -0.12, "gain": 0.74, "label": "picker_chatgpt_6tier"},
+
+  {"frame": 786, "kind": "click", "freq": 1700, "gain": 0.76, "label": "claude_send_prompt"},
+  {"frame": 798, "kind": "chime", "notes": [75, 82], "gain": 0.44, "label": "claude_orbit_thinking"},
+  {"frame": 840, "kind": "whoosh_up", "dur": 0.26, "gain": 0.42, "label": "claude_live_stream_flow"},
+  {"frame": 984, "kind": "chime", "notes": [79, 86], "gain": 0.46, "label": "claude_stream_done"},
+
+  {"frame": 1036, "kind": "click", "freq": 1600, "gain": 0.74, "label": "neon_timeline_expand"},
+  {"frame": 1039, "kind": "chime", "notes": [79, 84], "gain": 0.42, "label": "neon_timeline_spark"},
+  {"frame": 1168, "kind": "click", "freq": 1720, "gain": 0.74, "label": "subagents_expand"},
+  {"frame": 1274, "kind": "click", "freq": 1880, "gain": 0.78, "label": "context_ring_1m_open"},
+
+  {"frame": 1414, "kind": "click", "freq": 1460, "pan": -0.2, "gain": 0.76, "label": "eng_auto_edit"},
+  {"frame": 1452, "kind": "click", "freq": 1680, "pan": 0.0, "gain": 0.76, "label": "eng_claude_opus55"},
+  {"frame": 1490, "kind": "click", "freq": 1900, "pan": 0.2, "gain": 0.76, "label": "eng_uhigh_reasoning"},
+
+  {"frame": 1600, "kind": "click", "freq": 1780, "gain": 0.78, "label": "approval_tap"},
+  {"frame": 1603, "kind": "chime", "notes": [79, 86], "gain": 0.52, "label": "approval_emerald_glow"},
+  {"frame": 1612, "kind": "whoosh_up", "dur": 0.26, "gain": 0.46, "label": "diff_card_unfurl"},
+
+  {"frame": 1696, "kind": "whoosh_up", "dur": 0.28, "gain": 0.56, "label": "fork_sheet_spring"},
+  {"frame": 1758, "kind": "click", "freq": 1820, "gain": 0.72, "label": "fork_branch_create"},
+
+  {"frame": 1846, "kind": "whoosh_up", "dur": 0.26, "gain": 0.54, "label": "group_parallax_push"},
+  {"frame": 1916, "kind": "click", "freq": 1820, "gain": 0.72, "label": "topic_switch"},
+  {"frame": 1966, "kind": "chime", "notes": [82, 87], "gain": 0.46, "label": "group_fire_pop"},
+
+  {"frame": 2082, "kind": "click", "freq": 1620, "gain": 0.70, "label": "sidechat_switch"},
+  {"frame": 2130, "kind": "click", "freq": 1240, "gain": 0.72, "label": "sidechat_lift"},
+  {"frame": 2154, "kind": "whoosh_up", "dur": 0.36, "gain": 0.50, "label": "sidechat_drag_glide"},
+  {"frame": 2246, "kind": "magnetic", "gain": 0.90, "label": "sidechat_reorder_snap"},
+
+  {"frame": 2488, "kind": "click", "freq": 1720, "gain": 0.80, "label": "google_takeover_tap"},
+  {"frame": 2492, "kind": "whoosh_up", "dur": 0.36, "gain": 0.72, "label": "google_takeover_zoom"},
+  {"frame": 2574, "kind": "click", "freq": 1760, "gain": 0.70, "label": "google_signin_focus"},
+  {"frame": 2662, "kind": "click", "freq": 1860, "gain": 0.76, "label": "google_handback_bot"},
+  {"frame": 2666, "kind": "chime", "notes": [79, 86], "gain": 0.48, "label": "google_handback_chime"},
+
+  {"frame": 2776, "kind": "click", "freq": 1420, "gain": 0.76, "label": "bubble_longpress_bar"},
+  {"frame": 2834, "kind": "click", "freq": 1760, "gain": 0.72, "label": "bubble_tap_thumbsup"},
+  {"frame": 2838, "kind": "chime", "notes": [82, 87], "gain": 0.48, "label": "bubble_reaction_bounce"},
+
+  {"frame": 2906, "kind": "click", "freq": 1520, "gain": 0.74, "label": "poke_avatar"},
+  {"frame": 2974, "kind": "whoosh_up", "dur": 0.28, "gain": 0.56, "label": "reveal_frosted_soul"},
+  {"frame": 3036, "kind": "whoosh_down", "dur": 0.26, "gain": 0.42, "label": "scroll_memory_pulse"},
+
+  {"frame": 3252, "kind": "whoosh_down", "dur": 0.42, "gain": 0.80, "label": "pulldown_mini"},
+  {"frame": 3278, "kind": "chime", "notes": [79, 82, 86], "gain": 0.52, "label": "mini_land"},
+  {"frame": 3328, "kind": "click", "freq": 1820, "gain": 0.74, "label": "prompt_studio_open"},
+
+  {"frame": 3400, "kind": "whoosh_down", "dur": 0.40, "gain": 0.78, "label": "pulldown_plugins"},
+  {"frame": 3464, "kind": "click", "freq": 1750, "pan": 0.25, "gain": 0.80, "label": "plugin_toggle_notion"},
+  {"frame": 3496, "kind": "click", "freq": 1960, "pan": 0.25, "gain": 0.80, "label": "plugin_toggle_web"},
+
+  {"frame": 3566, "kind": "click", "freq": 1200, "gain": 0.74, "label": "tibo_lift_chief"},
+  {"frame": 3582, "kind": "whoosh_up", "dur": 0.38, "gain": 0.56, "label": "tibo_glide_chief"},
+  {"frame": 3638, "kind": "magnetic", "gain": 1.05, "label": "tibo_chief_magnetic_snap"},
+  {"frame": 3712, "kind": "click", "freq": 1740, "gain": 0.74, "label": "open_pinned_chief"},
+
+  {"frame": 3798, "kind": "click", "freq": 1720, "gain": 0.74, "label": "global_search_results"},
+  {"frame": 3800, "kind": "chime", "notes": [79, 86], "gain": 0.42, "label": "global_search_chime"},
+
+  {"frame": 3908, "kind": "click", "freq": 1580, "gain": 0.72, "label": "hosts_open"},
+  {"frame": 3948, "kind": "click", "freq": 1780, "gain": 0.74, "label": "hosts_select"},
+  {"frame": 3958, "kind": "whoosh_up", "dur": 0.36, "gain": 0.64, "label": "multihost_sync_bar"},
+
+  {"frame": 4052, "kind": "whoosh_up", "dur": 0.28, "gain": 0.56, "label": "projects_parallax_push"},
+  {"frame": 4122, "kind": "whoosh_down", "dur": 0.26, "gain": 0.52, "label": "projects_parallax_back"},
+  {"frame": 4178, "kind": "whoosh_up", "dur": 0.30, "gain": 0.58, "label": "scheduled_tasks_parallax"},
+  {"frame": 4234, "kind": "click", "freq": 1720, "gain": 0.70, "label": "tasks_filter_enabled"},
+
+  {"frame": 4330, "kind": "whoosh_up", "dur": 0.30, "gain": 0.60, "label": "rich_media_shared_zoom"},
+  {"frame": 4466, "kind": "whoosh_up", "dur": 0.30, "gain": 0.58, "label": "voice_studio_parallax"},
+  {"frame": 4486, "kind": "chime", "notes": [75, 82], "gain": 0.46, "label": "voice_studio_listening"},
+
+  {"frame": 4606, "kind": "kalimba", "midi": 72, "pan": -0.35, "gain": 0.48, "label": "color_blue"},
+  {"frame": 4630, "kind": "kalimba", "midi": 75, "pan": -0.18, "gain": 0.48, "label": "color_emerald"},
+  {"frame": 4654, "kind": "kalimba", "midi": 79, "pan": 0.0, "gain": 0.50, "label": "color_purple"},
+  {"frame": 4678, "kind": "kalimba", "midi": 82, "pan": 0.18, "gain": 0.50, "label": "color_amber"},
+  {"frame": 4702, "kind": "kalimba", "midi": 86, "pan": 0.35, "gain": 0.52, "label": "color_rose"},
+
+  {"frame": 4796, "kind": "kalimba", "midi": 72, "pan": -0.3, "gain": 0.44, "label": "zoo_1"},
+  {"frame": 4822, "kind": "kalimba", "midi": 75, "pan": -0.1, "gain": 0.44, "label": "zoo_2"},
+  {"frame": 4848, "kind": "kalimba", "midi": 79, "pan": 0.1, "gain": 0.46, "label": "zoo_3"},
+  {"frame": 4870, "kind": "kalimba", "midi": 82, "pan": 0.3, "gain": 0.46, "label": "zoo_4"},
+
+  {"frame": 4980, "kind": "click", "freq": 2100, "weight": 1.05, "gain": 0.94, "label": "dark_flip_click"},
+  {"frame": 4980, "kind": "impact", "gain": 0.90, "label": "dark_flip_sub_impact"},
+  {"frame": 5062, "kind": "whoosh_up", "dur": 0.32, "gain": 0.58, "label": "dark_drawer_open"},
+  {"frame": 5134, "kind": "click", "freq": 1920, "gain": 0.80, "label": "dark_new_usage_open"},
+  {"frame": 5137, "kind": "chime", "notes": [82, 89], "gain": 0.54, "label": "dark_new_usage_chime"},
+
+  {"frame": 5216, "kind": "whoosh_up", "dur": 0.36, "gain": 0.62, "label": "dual_phone_climax"},
+  {"frame": 5336, "kind": "whoosh_down", "dur": 0.45, "gain": 0.56, "label": "finale_resolve"}
+]

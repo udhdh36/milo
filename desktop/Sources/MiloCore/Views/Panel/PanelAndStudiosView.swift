@@ -23,21 +23,21 @@ public enum PanelSection: String, CaseIterable, Sendable {
 
     public var headerTitle: String {
         switch self {
-        case .overview: "面板总览"
-        case .quota: "额度与订阅"
-        case .workspaces: "工作台与固定"
-        case .miniPrograms: "内置小程序"
-        case .plugins: "扩展插件"
+        case .overview: L("面板总览", "Panel Overview")
+        case .quota: L("额度与订阅", "Quota & Subscriptions")
+        case .workspaces: L("工作台与固定", "Workspaces & Pins")
+        case .miniPrograms: L("内置小程序", "Built-in Mini Apps")
+        case .plugins: L("扩展插件", "Extensions & Plugins")
         }
     }
 
     public var sidebarTitle: String {
         switch self {
-        case .overview: "总览"
-        case .quota: "额度与订阅"
-        case .workspaces: "工作台"
-        case .miniPrograms: "小程序"
-        case .plugins: "扩展插件"
+        case .overview: L("总览", "Overview")
+        case .quota: L("额度与订阅", "Quota")
+        case .workspaces: L("工作台", "Workspaces")
+        case .miniPrograms: L("小程序", "Mini Apps")
+        case .plugins: L("扩展插件", "Plugins")
         }
     }
 
@@ -76,6 +76,179 @@ private enum PluginFilter: String, CaseIterable {
     case all, enabled, disabled
 }
 
+// MARK: - Panel Dynamic Localization Helpers
+
+func localizedPanelTileTitle(_ tile: PinnableTile) -> String {
+    guard MiloL10n.isEnglish else { return tile.title }
+    if tile.kind == .FEATURE {
+        switch tile.targetId {
+        case "feat_projects": return "Projects"
+        case "feat_chief": return "Chief of Staff"
+        case "feat_scheduled_tasks": return "Scheduled"
+        case "feat_miniprograms": return "Mini Apps"
+        case "feat_drawing": return "Drawing"
+        case "feat_voice": return "Live Voice"
+        case "feat_sandbox": return "Sandbox"
+        case "feat_research": return "Deep Research"
+        default: break
+        }
+    }
+    return MiloL10n.localize(tile.title)
+}
+
+func localizedDockItemTitle(_ item: DockBarItem) -> String {
+    guard MiloL10n.isEnglish else { return item.title }
+    if item.kind == .PINNED_FEATURE {
+        switch item.targetId {
+        case "feat_projects": return "Projects"
+        case "feat_chief": return "Chief of Staff"
+        case "feat_scheduled_tasks": return "Scheduled"
+        case "feat_miniprograms": return "Mini Apps"
+        case "feat_drawing": return "Drawing"
+        case "feat_voice": return "Live Voice"
+        case "feat_sandbox": return "Sandbox"
+        case "feat_research": return "Deep Research"
+        default: break
+        }
+    }
+    return MiloL10n.localize(item.title)
+}
+
+func localizedMiniProgramName(_ mp: MiniProgramItem) -> String {
+    guard MiloL10n.isEnglish else { return mp.name }
+    switch mp.id {
+    case "mp_prompt": return "Prompt Workshop"
+    case "mp_token": return "Token Estimator"
+    case "mp_translate": return "Translate & Polish"
+    case "mp_json": return "JSON Formatter"
+    case "mp_regex": return "Regex Helper"
+    case "mp_api": return "API Tester"
+    case "mp_sketch": return "Sketch Notes"
+    case "mp_todo": return "Todo Checklist"
+    default: return MiloL10n.localize(mp.name)
+    }
+}
+
+func localizedMiniProgramCategory(_ raw: String) -> String {
+    guard MiloL10n.isEnglish else { return raw }
+    switch raw {
+    case "全部": return "All"
+    case "创作": return "Creative"
+    case "效率": return "Productivity"
+    case "语言": return "Language"
+    case "工具": return "Utilities"
+    case "研发": return "Engineering"
+    case "灵感": return "Ideas"
+    case "协作": return "Collaboration"
+    default: return MiloL10n.localize(raw)
+    }
+}
+
+func localizedMiniProgramSummary(_ mp: MiniProgramItem) -> String {
+    guard MiloL10n.isEnglish else { return mp.summary }
+    switch mp.id {
+    case "mp_prompt": return "Reusable prompt templates"
+    case "mp_token": return "Live character & cost estimator"
+    case "mp_translate": return "Multilingual translation & tone polish"
+    case "mp_json": return "Structured preview & validation"
+    case "mp_regex": return "Generate & test regex patterns"
+    case "mp_api": return "Quick HTTP request & response preview"
+    case "mp_sketch": return "Quick sketches & note cards"
+    case "mp_todo": return "Generate checkable task lists"
+    default: return MiloL10n.localize(mp.summary)
+    }
+}
+
+func localizedPluginName(_ pl: PluginExtension) -> String {
+    guard MiloL10n.isEnglish else { return pl.name }
+    switch pl.id {
+    case "pl_mcp_gh": return "GitHub Connector"
+    case "pl_figma": return "Figma Inspector"
+    case "pl_notion": return "Notion Sync"
+    case "pl_rag": return "Local Knowledge Base"
+    case "pl_browser": return "Web Browser"
+    case "pl_code_exec": return "Code Execution"
+    case "pl_memory": return "Long-Term Memory"
+    case "pl_mcp": return "MCP Server"
+    case "pl_bot_schedule": return "Scheduled Triggers"
+    default: return MiloL10n.localize(pl.name)
+    }
+}
+
+func localizedPluginCategory(_ raw: String) -> String {
+    guard MiloL10n.isEnglish else { return raw }
+    switch raw {
+    case "代码": return "Code"
+    case "设计": return "Design"
+    case "文档": return "Docs"
+    case "记忆": return "Memory"
+    case "检索": return "Search"
+    case "能力": return "Capability"
+    case "连接": return "Connect"
+    case "自动化": return "Automation"
+    default: return MiloL10n.localize(raw)
+    }
+}
+
+func localizedPluginDescription(_ pl: PluginExtension) -> String {
+    guard MiloL10n.isEnglish else { return pl.description }
+    switch pl.id {
+    case "pl_mcp_gh": return "Read repo issues, PRs, and file trees"
+    case "pl_figma": return "Sync design tokens, styles, and spacing"
+    case "pl_notion": return "Two-way sync for team docs and meeting notes"
+    case "pl_rag": return "Fast search across personal notes and project docs"
+    case "pl_browser": return "Fetch and summarize public web pages live"
+    case "pl_code_exec": return "Allow AI to run code snippets in a sandbox"
+    case "pl_memory": return "Remember preferences and repo conventions across sessions"
+    case "pl_mcp": return "Connect custom MCP tools and data sources"
+    case "pl_bot_schedule": return "Allow bots to run on schedules and push updates"
+    default: return MiloL10n.localize(pl.description)
+    }
+}
+
+private func localizedArtStyle(_ raw: String) -> String {
+    guard MiloL10n.isEnglish else { return raw }
+    switch raw {
+    case "极简扁平": return "Minimal Flat"
+    case "建筑线稿": return "Arch Sketch"
+    case "3D 粘土": return "3D Clay"
+    case "水彩插画": return "Watercolor"
+    default: return MiloL10n.localize(raw)
+    }
+}
+
+private func localizedSubscriptionText(_ raw: String) -> String {
+    guard MiloL10n.isEnglish, !raw.isEmpty else { return raw }
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    switch trimmed {
+    case "检测中": return "Checking"
+    case "等待探测": return "Waiting to probe"
+    case "配置 Key 可用": return "Configure API key"
+    case "本地": return "Local"
+    case "宿主环境变量": return "Host Env Variable"
+    case "Ollama 本地模型": return "Ollama Local Models"
+    case "按需计量 · 实时同步": return "Pay-as-you-go · Live sync"
+    case "正在同步订阅…": return "Syncing subscriptions…"
+    case "正在读取本机 CLI 实时额度": return "Reading live local CLI quota"
+    case "5 小时窗口", "5小时窗口": return "5h Window"
+    case "5小时", "5 小时": return "5h"
+    case "7 天窗口", "7天窗口", "每周窗口", "周窗口": return "7d Window"
+    case "7天", "7 天", "每周": return "7d"
+    case "月窗口", "每月窗口": return "Monthly"
+    case "日窗口", "每日窗口": return "Daily"
+    default: break
+    }
+    if trimmed.hasPrefix("明天 "), trimmed.hasSuffix(" 重置") {
+        let mid = trimmed.dropFirst(3).dropLast(3)
+        return "Resets tomorrow \(mid)"
+    }
+    if trimmed.hasPrefix("今天 "), trimmed.hasSuffix(" 重置") {
+        let mid = trimmed.dropFirst(3).dropLast(3)
+        return "Resets today \(mid)"
+    }
+    return MiloL10n.localize(raw)
+}
+
 // MARK: - Main Panel Dashboard
 
 public struct PanelDashboardView: View {
@@ -99,7 +272,7 @@ public struct PanelDashboardView: View {
     }
 
     private var canvasBackground: Color {
-        palette.isDark ? palette.bgChat : palette.bgPrimary
+        palette.bgChat
     }
 
     private var enabledPluginCount: Int {
@@ -107,7 +280,55 @@ public struct PanelDashboardView: View {
     }
 
     public var body: some View {
-        Group {
+        ZStack {
+            VStack(spacing: 0) {
+                panelTopBar
+
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 24) {
+                            Color.clear
+                                .frame(height: 0)
+                                .id("panel_top")
+
+                            switch activeSection {
+                            case .overview:
+                                overviewSectionContent
+                            case .quota:
+                                quotaSectionContent
+                            case .workspaces:
+                                workspacesSectionContent
+                            case .miniPrograms:
+                                miniProgramsSectionContent
+                            case .plugins:
+                                pluginsSectionContent
+                            }
+                        }
+                        .frame(maxWidth: 960, alignment: .leading)
+                        .frame(maxWidth: .infinity)
+                        .padding(.horizontal, 28)
+                        .padding(.vertical, 24)
+                    }
+                    .miloSmoothScroll()
+                    .onChange(of: store.panelNavResetSeq) { _, _ in
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                            previewingFeatureTile = nil
+                        }
+                        showHeaderSchemePopover = false
+                        withAnimation(.easeOut(duration: 0.16)) {
+                            proxy.scrollTo("panel_top", anchor: .top)
+                        }
+                    }
+                }
+            }
+            .background(canvasBackground)
+            .allowsHitTesting(previewingFeatureTile == nil)
+            .accessibilityHidden(previewingFeatureTile != nil)
+            .offset(x: previewingFeatureTile == nil ? 0 : -24)
+            .opacity(previewingFeatureTile == nil ? 1 : 0.92)
+            .animation(.easeOut(duration: 0.18), value: state.activePanelSection)
+            .zIndex(0)
+
             if let previewTile = previewingFeatureTile {
                 let previewDockItem = DockBarItem(
                     id: "dock_\(previewTile.targetId)",
@@ -121,62 +342,53 @@ public struct PanelDashboardView: View {
                     store: store,
                     dockItem: previewDockItem,
                     isPreviewMode: true,
-                    onBackToPanel: { previewingFeatureTile = nil },
+                    onBackToPanel: {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                            previewingFeatureTile = nil
+                        }
+                    },
                     onPinFromPreview: {
                         if store.pinTileToDock(previewTile) {
                             previewingFeatureTile = nil
                             store.selectDockItem(previewDockItem.id)
-                            store.showToast("已固定「\(previewTile.title)」到左侧导航栏")
+                            store.showToast(L("已固定「\(previewTile.title)」到左侧导航栏", "Pinned \"\(localizedPanelTileTitle(previewTile))\" to dock"))
                         } else {
-                            store.showToast("导航栏最多固定 \(SeedData.maxDockItems) 项")
+                            store.showToast(L("导航栏最多固定 \(SeedData.maxDockItems) 项", "Dock supports up to \(SeedData.maxDockItems) items"))
                         }
                     }
                 )
-            } else {
-                VStack(spacing: 0) {
-                    panelTopBar
-
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 24) {
-                                Color.clear
-                                    .frame(height: 0)
-                                    .id("panel_top")
-
-                                switch activeSection {
-                                case .overview:
-                                    overviewSectionContent
-                                case .quota:
-                                    quotaSectionContent
-                                case .workspaces:
-                                    workspacesSectionContent
-                                case .miniPrograms:
-                                    miniProgramsSectionContent
-                                case .plugins:
-                                    pluginsSectionContent
-                                }
-                            }
-                            .frame(maxWidth: 960, alignment: .leading)
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 28)
-                            .padding(.vertical, 24)
-                        }
-                        .miloSmoothScroll()
-                        .onChange(of: store.panelNavResetSeq) { _, _ in
-                            previewingFeatureTile = nil
-                            showHeaderSchemePopover = false
-                            withAnimation(.easeOut(duration: 0.16)) {
-                                proxy.scrollTo("panel_top", anchor: .top)
-                            }
-                        }
-                    }
-                }
-                .background(canvasBackground)
+                .id("preview_\(previewTile.targetId)")
+                .transition(.asymmetric(
+                    insertion: .move(edge: .trailing).combined(with: .opacity),
+                    removal: .move(edge: .trailing).combined(with: .opacity)
+                ))
+                .zIndex(1)
             }
         }
+        .clipped()
+        .animation(.spring(response: 0.28, dampingFraction: 0.90), value: previewingFeatureTile?.id)
+        .onAppear {
+            consumePendingFeaturePreview()
+        }
+        .onChange(of: store.pendingPanelPreviewTileId) { _, _ in
+            consumePendingFeaturePreview()
+        }
         .onChange(of: state.activePanelSection) { _, _ in
-            previewingFeatureTile = nil
+            withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                previewingFeatureTile = nil
+            }
             showHeaderSchemePopover = false
+        }
+    }
+
+    private func consumePendingFeaturePreview() {
+        guard let targetId = store.pendingPanelPreviewTileId, !targetId.isEmpty else { return }
+        store.pendingPanelPreviewTileId = nil
+        if let tile = state.pinnableTiles.first(where: { $0.kind == .FEATURE && $0.targetId == targetId })
+            ?? SeedData.defaultFeatureTiles.first(where: { $0.targetId == targetId }) {
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                previewingFeatureTile = tile
+            }
         }
     }
 
@@ -186,7 +398,7 @@ public struct PanelDashboardView: View {
     private var panelTopBar: some View {
         HStack(spacing: 10) {
             if !state.sidebarOpen {
-                MiloIconButton(icon: .PANEL_LEFT, helpText: "展开列表栏 (⌘B)") {
+                MiloIconButton(icon: .PANEL_LEFT, helpText: L("展开列表栏 (⌘B)", "Show Sidebar (⌘B)")) {
                     store.toggleSidebar()
                 }
             }
@@ -196,14 +408,14 @@ public struct PanelDashboardView: View {
                 .foregroundStyle(palette.textPrimary)
 
             if activeSection == .workspaces {
-                Text("导航栏 \(state.dockItems.count) / \(SeedData.maxDockItems)")
+                Text(L("导航栏 \(state.dockItems.count) / \(SeedData.maxDockItems)", "Dock \(state.dockItems.count) / \(SeedData.maxDockItems)"))
                     .font(.system(size: MiloTypography.xs, weight: .medium).monospacedDigit())
                     .foregroundStyle(palette.textSecondary)
                     .padding(.horizontal, 10)
                     .frame(height: 26)
                     .background(palette.bgElevated, in: Capsule())
             } else if activeSection == .plugins {
-                Text("已启用 \(enabledPluginCount) / \(state.plugins.count)")
+                Text(L("已启用 \(enabledPluginCount) / \(state.plugins.count)", "Enabled \(enabledPluginCount) / \(state.plugins.count)"))
                     .font(.system(size: MiloTypography.xs, weight: .medium).monospacedDigit())
                     .foregroundStyle(palette.textSecondary)
                     .padding(.horizontal, 10)
@@ -213,20 +425,42 @@ public struct PanelDashboardView: View {
 
             Spacer()
 
+            if activeSection != .plugins {
+                Button {
+                    store.setSearchModalOpen(true)
+                } label: {
+                    HStack(spacing: 6) {
+                        MiloIconView(.SEARCH, size: 14)
+                            .foregroundStyle(palette.textSecondary)
+                        Text(L("搜索", "Search"))
+                            .font(.system(size: MiloTypography.sm, weight: .medium))
+                            .foregroundStyle(palette.textSecondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 14)
+                    .frame(minWidth: 112)
+                    .frame(height: 32)
+                    .background(palette.bgElevated, in: Capsule())
+                    .overlay(Capsule().stroke(palette.border, lineWidth: 1))
+                }
+                .buttonStyle(.miloPlain)
+                .help(L("搜索 (⌘K)", "Search (⌘K)"))
+            }
+
             switch activeSection {
             case .overview:
-                MiloIconButton(icon: .SETTINGS, size: 15, helpText: "订阅与宿主机设置") {
+                MiloIconButton(icon: .SETTINGS, size: 15, helpText: L("订阅与宿主机设置", "Subscriptions & Host Settings")) {
                     store.openSettings(.SUBSCRIPTIONS)
                 }
 
             case .quota:
-                MiloPillButton(title: "刷新状态", icon: .REFRESH) {
+                MiloPillButton(title: L("刷新状态", "Refresh"), icon: .REFRESH) {
                     let count = store.refreshHostSubscriptions()
-                    store.showToast("已刷新 \(count) 个在线订阅通道")
+                    store.showToast(L("已刷新 \(count) 个在线订阅通道", "Refreshed \(count) online channels"))
                 }
 
             case .workspaces:
-                Text("拖拽卡片到左侧导航栏即可固定")
+                Text(L("拖拽卡片到左侧导航栏即可固定", "Drag any card to the left dock to pin"))
                     .font(.system(size: MiloTypography.xs))
                     .foregroundStyle(palette.textMuted)
 
@@ -239,6 +473,7 @@ public struct PanelDashboardView: View {
                         showHeaderSchemePopover = false
                     }
                     .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
                     .miloPopoverChrome()
                 }
 
@@ -246,7 +481,7 @@ public struct PanelDashboardView: View {
                 HStack(spacing: 7) {
                     MiloIconView(.SEARCH, size: 14)
                         .foregroundStyle(palette.textMuted)
-                    TextField("搜索插件名称或能力…", text: $pluginSearchQuery)
+                    TextField(L("搜索插件名称或能力…", "Search plugins or capabilities…"), text: $pluginSearchQuery)
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.sm))
                     if !pluginSearchQuery.isEmpty {
@@ -320,9 +555,9 @@ public struct PanelDashboardView: View {
         // Band 2: Pinnable Feature & Workspace Cards (Projects, Chief, Scheduled Tasks, Mini-Programs, Studios)
         VStack(alignment: .leading, spacing: 12) {
             PanelSectionHeader(
-                title: "固定到导航栏",
-                badge: "已固定 \(pinnedFeatureCount) / \(featureTiles.count)",
-                actionTitle: "全部工作台与项目"
+                title: L("固定到导航栏", "Pin to Dock"),
+                badge: L("已固定 \(pinnedFeatureCount) / \(featureTiles.count)", "\(pinnedFeatureCount) / \(featureTiles.count) pinned"),
+                actionTitle: L("全部工作台与项目", "All Workspaces & Projects")
             ) {
                 store.setActivePanelSection(PanelSection.workspaces.rawValue)
             }
@@ -330,9 +565,11 @@ public struct PanelDashboardView: View {
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 215), spacing: 12)], spacing: 12) {
                 ForEach(featureTiles) { tile in
                     let isPinned = store.isTilePinned(tile)
+                    let chiefAvatar: (style: BotAvatarStyle, color: String)? =
+                        tile.targetId == "feat_chief" ? store.chiefAvatarStyleAndColor() : nil
                     PanelFeatureTileCard(
                         tile: tile,
-                        subtitleOverride: resolvedSubtitle(for: tile),
+                        chiefAvatar: chiefAvatar,
                         isPinned: isPinned,
                         onOpen: { openTile(tile) },
                         onTogglePin: { toggleTilePin(tile) }
@@ -363,26 +600,26 @@ public struct PanelDashboardView: View {
 
         VStack(alignment: .leading, spacing: 12) {
             PanelSectionHeader(
-                title: "已登录订阅通道",
-                badge: "\(activeSubs.filter(\.isEnabled).count) 个在线",
-                actionTitle: "刷新实时用量"
+                title: L("已登录订阅通道", "Signed-in Channels"),
+                badge: L("\(activeSubs.filter(\.isEnabled).count) 个在线", "\(activeSubs.filter(\.isEnabled).count) online"),
+                actionTitle: L("刷新实时用量", "Refresh Usage")
             ) {
                 _ = store.refreshHostSubscriptions()
-                store.showToast("正在刷新本机各通道实时用量…")
+                store.showToast(L("正在刷新本机各通道实时用量…", "Refreshing live usage for local channels…"))
             }
             if activeSubs.isEmpty {
                 MiloSurfaceCard(padding: 20, radius: 16) {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("暂无已登录或已配置的订阅通道")
+                            Text(L("暂无已登录或已配置的订阅通道", "No signed-in or configured subscription channels"))
                                 .font(.system(size: MiloTypography.base, weight: .semibold))
                                 .foregroundStyle(palette.textPrimary)
-                            Text("在终端登录 CLI 或前往设置填入 API Key 后会自动显示在这里")
+                            Text(L("在终端登录 CLI 或前往设置填入 API Key 后会自动显示在这里", "Sign in via CLI in terminal or add an API Key in Settings to show channels here"))
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(palette.textMuted)
                         }
                         Spacer()
-                        MiloPillButton(title: "前往配置", icon: .SETTINGS, isActive: true) {
+                        MiloPillButton(title: L("前往配置", "Configure"), icon: .SETTINGS, isActive: true) {
                             store.openSettings(.SUBSCRIPTIONS)
                         }
                     }
@@ -400,11 +637,11 @@ public struct PanelDashboardView: View {
 
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("已连接宿主机")
+                Text(L("已连接宿主机", "Connected Hosts"))
                     .font(.system(size: MiloTypography.base, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                 Spacer()
-                MiloPillButton(title: "配对新宿主机", icon: .PLUS) {
+                MiloPillButton(title: L("配对新宿主机", "Pair Host"), icon: .PLUS) {
                     store.setPairHostModalOpen(true)
                 }
             }
@@ -425,7 +662,7 @@ public struct PanelDashboardView: View {
                                 Text(dev.name)
                                     .font(.system(size: MiloTypography.base, weight: .semibold))
                                     .foregroundStyle(palette.textPrimary)
-                                Text("\(dev.platform) · 延迟 \(dev.statusLabel)")
+                                Text(L("\(dev.platform) · 延迟 \(dev.statusLabel)", "\(dev.platform) · \(MiloL10n.localize(dev.statusLabel))"))
                                     .font(.system(size: MiloTypography.xs))
                                     .foregroundStyle(palette.textSecondary)
                             }
@@ -433,7 +670,7 @@ public struct PanelDashboardView: View {
                             Spacer()
 
                             MiloPillButton(
-                                title: dev.isCurrent ? "当前主机" : "设为当前",
+                                title: dev.isCurrent ? L("当前主机", "Current") : L("设为当前", "Use Host"),
                                 isActive: dev.isCurrent
                             ) {
                                 _ = store.selectHostDevice(dev.id)
@@ -462,14 +699,14 @@ public struct PanelDashboardView: View {
         MiloSurfaceCard(padding: 18, radius: 18) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .firstTextBaseline) {
-                    Text("左侧导航栏槽位")
+                    Text(L("左侧导航栏槽位", "Left Dock Slots"))
                         .font(.system(size: MiloTypography.base, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                     Text("\(state.dockItems.count) / \(SeedData.maxDockItems)")
                         .font(.system(size: MiloTypography.sm, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.accent)
                     Spacer()
-                    Text("固定后可从最左侧导航栏一键切换；最多支持 \(max(0, SeedData.maxDockItems - 3)) 个自定义入口")
+                    Text(L("固定后可从最左侧导航栏一键切换；最多支持 \(max(0, SeedData.maxDockItems - 3)) 个自定义入口", "Pin for quick switching from the left dock; up to \(max(0, SeedData.maxDockItems - 3)) custom shortcuts"))
                         .font(.system(size: MiloTypography.xs))
                         .foregroundStyle(palette.textMuted)
                         .lineLimit(1)
@@ -478,9 +715,13 @@ public struct PanelDashboardView: View {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 10)], spacing: 10) {
                     ForEach(state.dockItems) { item in
                         let isCore = item.kind == .CORE_CHAT || item.kind == .CORE_BOT || item.kind == .CORE_PANEL
-                        DockCapacitySlotView(item: item, isCore: isCore) {
+                        let chiefAvatar: (style: BotAvatarStyle, color: String)? =
+                            (item.kind == .PINNED_FEATURE && item.targetId == "feat_chief")
+                            ? store.chiefAvatarStyleAndColor()
+                            : nil
+                        DockCapacitySlotView(item: item, isCore: isCore, chiefAvatar: chiefAvatar) {
                             if store.unpinDockItem(item.id) {
-                                store.showToast("已从导航栏移出「\(item.title)」")
+                                store.showToast(L("已从导航栏移出「\(item.title)」", "Unpinned \"\(localizedDockItemTitle(item))\" from dock"))
                             }
                         }
                     }
@@ -491,7 +732,7 @@ public struct PanelDashboardView: View {
                             .stroke(palette.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
                             .frame(height: 44)
                             .overlay {
-                                Text("空槽位")
+                                Text(L("空槽位", "Empty Slot"))
                                     .font(.system(size: MiloTypography.xs))
                                     .foregroundStyle(palette.textMuted)
                             }
@@ -502,12 +743,14 @@ public struct PanelDashboardView: View {
 
         // Group 1: Feature Studios & Quick Entries
         VStack(alignment: .leading, spacing: 12) {
-            PanelSectionHeader(title: "功能与快捷入口", badge: "\(featureTiles.count) 项")
+            PanelSectionHeader(title: L("功能与快捷入口", "Features & Shortcuts"), badge: L("\(featureTiles.count) 项", "\(featureTiles.count) items"))
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 360), spacing: 12)], spacing: 12) {
                 ForEach(featureTiles) { tile in
+                    let chiefAvatar: (style: BotAvatarStyle, color: String)? =
+                        tile.targetId == "feat_chief" ? store.chiefAvatarStyleAndColor() : nil
                     PanelWorkspaceTileCard(
                         tile: tile,
-                        subtitleOverride: resolvedSubtitle(for: tile),
+                        chiefAvatar: chiefAvatar,
                         branchLabel: nil,
                         isPinned: store.isTilePinned(tile),
                         onOpen: { openTile(tile) },
@@ -519,12 +762,13 @@ public struct PanelDashboardView: View {
 
         // Group 2: Project Shortcuts
         VStack(alignment: .leading, spacing: 12) {
-            PanelSectionHeader(title: "项目快捷入口", badge: "\(projectTiles.count) 个仓库")
+            PanelSectionHeader(title: L("项目快捷入口", "Project Shortcuts"), badge: L("\(projectTiles.count) 个仓库", "\(projectTiles.count) repos"))
             LazyVGrid(columns: [GridItem(.adaptive(minimum: 360), spacing: 12)], spacing: 12) {
                 ForEach(projectTiles) { tile in
                     let branch = state.projects.first(where: { $0.id == tile.targetId })?.branch
                     PanelWorkspaceTileCard(
                         tile: tile,
+                        chiefAvatar: nil,
                         branchLabel: branch,
                         isPinned: store.isTilePinned(tile),
                         onOpen: { openTile(tile) },
@@ -554,16 +798,11 @@ public struct PanelDashboardView: View {
                             MiloIconView(.MINI_PROGRAM, size: 18)
                                 .foregroundStyle(palette.accent)
                         }
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("当前已切换为「Bot 优先」入口方案")
-                            .font(.system(size: MiloTypography.base, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-                        Text("小程序优先收纳在 Bot 消息顶部，仍可在此随时直接启动任意工具")
-                            .font(.system(size: MiloTypography.xs))
-                            .foregroundStyle(palette.textSecondary)
-                    }
+                    Text(L("Bot 小程序入口", "Mini Apps in Bot Chat"))
+                        .font(.system(size: MiloTypography.base, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
                     Spacer()
-                    MiloPillButton(title: "前往 Bot 消息", icon: .BOT) {
+                    MiloPillButton(title: L("前往 Bot 消息", "Open Bot Chat"), icon: .BOT) {
                         store.selectDockItem(SeedData.coreBotId)
                     }
                 }
@@ -573,7 +812,7 @@ public struct PanelDashboardView: View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 ForEach(categories, id: \.self) { cat in
-                    MiloPillButton(title: cat, isActive: selectedMiniProgramCategory == cat) {
+                    MiloPillButton(title: localizedMiniProgramCategory(cat), isActive: selectedMiniProgramCategory == cat) {
                         selectedMiniProgramCategory = cat
                     }
                 }
@@ -604,30 +843,6 @@ public struct PanelDashboardView: View {
 
     // MARK: - Actions & Helpers
 
-    private func resolvedSubtitle(for tile: PinnableTile) -> String {
-        switch tile.targetId {
-        case "feat_projects":
-            return state.projects.isEmpty ? "管理项目与代码仓库" : "\(state.projects.count) 个项目 · 工作区总览"
-        case "feat_chief":
-            let unread = store.chiefUnreadCount()
-            switch store.chiefRunState() {
-            case .RUNNING:
-                return "正在推进工单 · 点击查看"
-            case .APPROVAL_PAUSED, .QUESTION_PENDING, .TAKEOVER_REQUIRED:
-                return "有待处理事项 · 点击查看"
-            default:
-                return unread > 0 ? "\(unread) 条未读 · 多引擎总控" : "多引擎总控与任务派发"
-            }
-        case "feat_scheduled_tasks":
-            let activeTasks = state.scheduledTasks.filter(\.isEnabled).count
-            return "\(activeTasks) 个运行中 · 共 \(state.scheduledTasks.count) 个"
-        case "feat_miniprograms":
-            return "\(state.miniPrograms.count) 款轻工具 · 即用即走"
-        default:
-            return tile.subtitle
-        }
-    }
-
     private func openTile(_ tile: PinnableTile) {
         if tile.kind == .PROJECT {
             store.openProjectOverview(tile.targetId, fromProjectsHub: false)
@@ -645,7 +860,7 @@ public struct PanelDashboardView: View {
             return
         case "feat_chief":
             if !store.openChiefConversation() {
-                store.showToast("未找到幕僚长会话，请先在 Bot 页面创建")
+                store.showToast(L("未找到幕僚长会话，请先在 Bot 页面创建", "Chief of Staff chat not found — create one in Bot first"))
             }
             return
         default:
@@ -655,19 +870,21 @@ public struct PanelDashboardView: View {
         if store.state.dockItems.contains(where: { $0.id == dockId }) {
             store.selectDockItem(dockId)
         } else {
-            previewingFeatureTile = tile
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+                previewingFeatureTile = tile
+            }
         }
     }
 
     private func toggleTilePin(_ tile: PinnableTile) {
         if store.isTilePinned(tile) {
             if store.unpinDockItem("dock_\(tile.targetId)") {
-                store.showToast("已取消固定「\(tile.title)」")
+                store.showToast(L("已取消固定「\(tile.title)」", "Unpinned \"\(localizedPanelTileTitle(tile))\""))
             }
         } else if store.pinTileToDock(tile) {
-            store.showToast("已固定「\(tile.title)」到左侧导航栏")
+            store.showToast(L("已固定「\(tile.title)」到左侧导航栏", "Pinned \"\(localizedPanelTileTitle(tile))\" to dock"))
         } else {
-            store.showToast("导航栏最多固定 \(SeedData.maxDockItems) 项")
+            store.showToast(L("导航栏最多固定 \(SeedData.maxDockItems) 项", "Dock supports up to \(SeedData.maxDockItems) items"))
         }
     }
 
@@ -750,148 +967,151 @@ private struct PanelSectionHeader: View {
 
 // MARK: - Obsidian Hero & Subscription Overview Cards
 
+public func resolveWeeklyRemainingPercent(_ sub: ProviderSubscriptionState) -> Int {
+    let windows = sub.quotaWindows
+    if !windows.isEmpty {
+        if let primary = windows.first(where: {
+            let id = $0.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return id == "weekly" || id == "gemini_weekly"
+        }) {
+            return max(0, min(100, primary.remainingPercent))
+        }
+        let weeklyCandidates = windows.filter { win in
+            let id = win.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let label = win.label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let shortLabel = win.shortLabel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return id.contains("weekly") || id.contains("7d") || id.contains("week")
+                || label.contains("周") || label.contains("7 天") || label.contains("7天") || label.contains("week")
+                || shortLabel.contains("周") || shortLabel.contains("7d")
+        }
+        if let preferred = weeklyCandidates.first(where: {
+            $0.id.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != "3p_weekly"
+        }) ?? weeklyCandidates.first {
+            return max(0, min(100, preferred.remainingPercent))
+        }
+    }
+    return max(0, min(100, sub.windowRemainingPercent))
+}
+
+private struct HeroWeeklyQuotaRow: Identifiable {
+    let id: String
+    let provider: String
+    let remainingPercent: Int
+}
+
 private struct ObsidianQuotaHeroCard: View {
     @Environment(\.miloPalette) private var palette
     let quota: QuotaSnapshot
     var subscriptions: [ProviderSubscriptionState] = []
     var stretchVertically: Bool = false
 
-    private var windowedSubs: [ProviderSubscriptionState] {
-        subscriptions.filter { $0.isEnabled && $0.authenticated && $0.hasQuotaWindow }
-    }
-
-    private var enabledReadyCount: Int {
-        subscriptions.filter { $0.isEnabled && $0.authenticated }.count
-    }
-
-    private var resolvedPlanBadge: String {
-        if windowedSubs.count >= 2 {
-            return "\(windowedSubs.count) 个订阅"
-        }
-        if let single = windowedSubs.first {
-            let trimmed = single.planLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? single.provider : trimmed
-        }
-        if enabledReadyCount > 0 {
-            return "按需通道"
-        }
-        let raw = quota.planName.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.contains("·") {
-            let count = raw.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }.count
-            return count >= 2 ? "\(count) 个订阅" : "订阅总览"
-        }
-        return raw.isEmpty ? "订阅总览" : raw
-    }
-
-    private var resolvedSubtitle: String {
-        if windowedSubs.count >= 2 {
-            return "\(windowedSubs.count) 项订阅均值"
-        }
-        if let single = windowedSubs.first {
-            let candidates = single.quotaWindows.filter {
-                let lbl = $0.resetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-                return !lbl.isEmpty && lbl != "待刷新"
+    private var weeklyRows: [HeroWeeklyQuotaRow] {
+        let windowedSubs = subscriptions.filter { $0.isEnabled && $0.authenticated && $0.hasQuotaWindow }
+        if !windowedSubs.isEmpty {
+            return windowedSubs.map { sub in
+                HeroWeeklyQuotaRow(
+                    id: sub.provider,
+                    provider: sub.provider,
+                    remainingPercent: resolveWeeklyRemainingPercent(sub)
+                )
             }
-            if let bottleneck = candidates.min(by: { $0.remainingPercent < $1.remainingPercent }) {
-                return bottleneck.resetLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if subscriptions.isEmpty {
+            let parts = quota.resetCountdown
+                .split(separator: "·")
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+            let parsed: [HeroWeeklyQuotaRow] = parts.compactMap { part in
+                guard part.hasSuffix("%") else { return nil }
+                let body = part.dropLast().trimmingCharacters(in: .whitespaces)
+                guard let lastSpace = body.lastIndex(of: " ") else { return nil }
+                let prov = body[..<lastSpace].trimmingCharacters(in: .whitespaces)
+                let pctStr = body[body.index(after: lastSpace)...].trimmingCharacters(in: .whitespaces)
+                guard !prov.isEmpty, let pct = Int(pctStr) else { return nil }
+                return HeroWeeklyQuotaRow(id: prov, provider: prov, remainingPercent: max(0, min(100, pct)))
             }
-            return "实时窗口计量"
+            if !parsed.isEmpty && parsed.count == parts.count {
+                return parsed
+            }
         }
-        if enabledReadyCount > 0 {
-            return "无固定时间窗上限"
-        }
-        let raw = quota.resetCountdown.trimmingCharacters(in: .whitespacesAndNewlines)
-        if raw.contains("·") && raw.contains("%") {
-            return "多订阅综合均值"
-        }
-        return raw
+        return []
+    }
+
+    private var emptyStateLabel: String {
+        let enabledReadyCount = subscriptions.filter { $0.isEnabled && $0.authenticated }.count
+        return enabledReadyCount > 0 ? L("按需通道", "On-Demand") : L("订阅详情", "Subscriptions")
     }
 
     private var heroGradient: LinearGradient {
         if palette.isDark {
             return LinearGradient(
-                colors: [Color(hex: "#212536"), Color(hex: "#151824")],
+                colors: [Color(hex: "#2B2B2B"), Color(hex: "#1A1A1A")],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
         }
         return LinearGradient(
-            colors: [Color(hex: "#161822"), Color(hex: "#222536")],
+            colors: [Color(hex: "#171717"), Color(hex: "#262626")],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
     }
 
+    private func barColor(for pct: Int) -> Color {
+        if pct <= 20 { return palette.danger }
+        if pct <= 45 { return palette.warning }
+        return Color.white.opacity(0.92)
+    }
+
+    private func pctTextColor(for pct: Int) -> Color {
+        if pct <= 20 { return Color(hex: "#FF6961") }
+        if pct <= 45 { return Color(hex: "#FBBF24") }
+        return Color.white.opacity(0.96)
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 8) {
-                Text("总览可用额度")
-                    .font(.system(size: MiloTypography.sm, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.76))
-                    .lineLimit(1)
+        VStack(alignment: .leading, spacing: 12) {
+            if !weeklyRows.isEmpty {
+                ForEach(weeklyRows) { row in
+                    let pct = max(0, min(100, row.remainingPercent))
+                    let visualFraction = pct <= 0 ? 0.0 : max(0.08, Double(pct) / 100.0)
+                    HStack(spacing: 10) {
+                        ProviderLogoView(provider: row.provider, size: 16)
+                        Text(row.provider)
+                            .font(.system(size: MiloTypography.sm, weight: .medium))
+                            .foregroundStyle(Color.white.opacity(0.96))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
 
-                Spacer()
+                        Spacer(minLength: 8)
 
-                Text(resolvedPlanBadge)
-                    .font(.system(size: MiloTypography.xs, weight: .semibold))
-                    .foregroundStyle(palette.heroAccent)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .padding(.horizontal, 10)
-                    .frame(height: 24)
-                    .background(palette.heroAccent.opacity(0.16), in: Capsule())
-            }
+                        MiloProgressBar(
+                            fraction: visualFraction,
+                            height: 5.5,
+                            trackColor: Color.white.opacity(0.14),
+                            fillStyle: AnyShapeStyle(barColor(for: pct))
+                        )
+                        .frame(width: 112)
 
-            HStack(alignment: .firstTextBaseline, spacing: 10) {
-                Text("\(quota.remainingPercent)%")
-                    .font(.system(size: 36, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(Color.white)
-
-                if !resolvedSubtitle.isEmpty {
-                    Text(resolvedSubtitle)
-                        .font(.system(size: MiloTypography.sm))
-                        .foregroundStyle(Color.white.opacity(0.74))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        Text("\(pct)%")
+                            .font(.system(size: MiloTypography.sm, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(pctTextColor(for: pct))
+                            .frame(minWidth: 42, alignment: .trailing)
+                            .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
+            } else {
+                Text(emptyStateLabel)
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.84))
             }
-
-            MiloProgressBar(
-                fraction: Double(quota.remainingPercent) / 100.0,
-                height: 6,
-                trackColor: Color.white.opacity(0.16),
-                fillStyle: AnyShapeStyle(
-                    LinearGradient(
-                        colors: [Color.white, palette.heroAccent],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-            )
 
             if stretchVertically {
-                Spacer(minLength: 4)
-            }
-
-            Rectangle()
-                .fill(Color.white.opacity(0.12))
-                .frame(height: 1)
-
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 16) {
-                    heroMetric(value: "\(quota.fastRequestsRemaining) / \(quota.fastRequestsTotal)", label: "在线通道")
-                    heroMetric(value: quota.tokenBalanceLabel, label: "累计 Token")
-                    heroMetric(value: "\(quota.drawingCredits) 次", label: "本机生图")
-                }
-
-                LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], alignment: .leading, spacing: 10) {
-                    heroMetric(value: "\(quota.fastRequestsRemaining) / \(quota.fastRequestsTotal)", label: "在线通道")
-                    heroMetric(value: quota.tokenBalanceLabel, label: "累计 Token")
-                    heroMetric(value: "\(quota.drawingCredits) 次", label: "本机生图")
-                }
+                Spacer(minLength: 0)
             }
         }
-        .padding(20)
+        .padding(.horizontal, 18)
+        .padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: stretchVertically ? .infinity : nil, alignment: .topLeading)
         .background(heroGradient, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
         .overlay(
@@ -899,21 +1119,6 @@ private struct ObsidianQuotaHeroCard: View {
                 .stroke(palette.isDark ? Color.white.opacity(0.16) : Color.white.opacity(0.10), lineWidth: 1)
         )
         .shadow(color: Color.black.opacity(palette.isDark ? 0.34 : 0.12), radius: 14, y: 4)
-    }
-
-    @ViewBuilder
-    private func heroMetric(value: String, label: String) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(value)
-                .font(.system(size: MiloTypography.base, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Color.white)
-                .lineLimit(1)
-            Text(label)
-                .font(.system(size: MiloTypography.xs))
-                .foregroundStyle(Color.white.opacity(0.72))
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -928,13 +1133,13 @@ private struct MultiSubscriptionOverviewCard: View {
         MiloSurfaceCard(padding: 18, radius: 18) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack {
-                    Text("多订阅通道")
+                    Text(L("多订阅通道", "Subscriptions"))
                         .font(.system(size: MiloTypography.base, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                     Spacer()
                     Button(action: onManageQuota) {
                         HStack(spacing: 3) {
-                            Text("管理")
+                            Text(L("管理", "Manage"))
                                 .font(.system(size: MiloTypography.xs, weight: .medium))
                             MiloIconView(.CHEVRON_RIGHT, size: 13)
                         }
@@ -948,7 +1153,7 @@ private struct MultiSubscriptionOverviewCard: View {
                 VStack(spacing: 10) {
                     if visibleSubs.isEmpty {
                         HStack(spacing: 8) {
-                            Text("暂无已登录通道")
+                            Text(L("暂无已登录通道", "No signed-in channels"))
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(palette.textMuted)
                             Spacer()
@@ -956,72 +1161,56 @@ private struct MultiSubscriptionOverviewCard: View {
                         .padding(.vertical, 6)
                     } else {
                         ForEach(visibleSubs) { sub in
-                        if sub.isEnabled && sub.authenticated && !sub.quotaWindows.isEmpty {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 8) {
+                        let tier = MiloQuotaFormatter.compactPlanTier(provider: sub.provider, rawPlan: sub.planLabel)
+                        if sub.isEnabled && sub.authenticated && sub.hasQuotaWindow && !sub.quotaWindows.isEmpty {
+                            VStack(alignment: .leading, spacing: 7) {
+                                HStack(spacing: 7) {
                                     ProviderLogoView(provider: sub.provider, size: 16)
                                     Text(sub.provider)
-                                        .font(.system(size: MiloTypography.sm, weight: .medium))
+                                        .font(.system(size: MiloTypography.sm, weight: .semibold))
                                         .foregroundStyle(palette.textPrimary)
                                         .lineLimit(1)
-                                    Text(sub.planLabel)
-                                        .font(.system(size: MiloTypography.xs))
-                                        .foregroundStyle(palette.textMuted)
-                                        .lineLimit(1)
+                                    if !tier.isEmpty {
+                                        Text(tier)
+                                            .font(.system(size: MiloTypography.xs))
+                                            .foregroundStyle(palette.textMuted)
+                                            .lineLimit(1)
+                                    }
                                     Spacer(minLength: 6)
                                 }
 
                                 VStack(spacing: 5) {
                                     ForEach(sub.quotaWindows) { win in
-                                        HStack(spacing: 6) {
-                                            Text(win.shortLabel.isEmpty ? win.label : win.shortLabel)
-                                                .font(.system(size: MiloTypography.xs))
-                                                .foregroundStyle(palette.textSecondary)
-                                                .lineLimit(1)
-                                                .frame(width: 46, alignment: .leading)
-
-                                            MiloProgressBar(
-                                                fraction: Double(max(0, min(100, win.remainingPercent))) / 100.0,
-                                                height: 5,
-                                                trackColor: palette.bgElevated,
-                                                fillStyle: AnyShapeStyle(windowColor(win.remainingPercent))
-                                            )
-
-                                            Text("\(win.remainingPercent)%")
-                                                .font(.system(size: MiloTypography.xs, weight: .semibold).monospacedDigit())
-                                                .foregroundStyle(palette.textPrimary)
-                                                .frame(width: 42, alignment: .trailing)
-                                        }
+                                        MiloQuotaWindowBar(
+                                            label: MiloQuotaFormatter.compactWindowLabel(windowId: win.id, rawLabel: win.label),
+                                            resetLabel: MiloQuotaFormatter.compactResetCountdown(win.resetLabel),
+                                            remainingPercent: win.remainingPercent,
+                                            isEnabled: true,
+                                            height: 30
+                                        )
                                     }
                                 }
-                                .padding(.leading, 24)
                             }
                         } else {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 7) {
                                 ProviderLogoView(provider: sub.provider, size: 16)
                                 Text(sub.provider)
-                                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                                    .font(.system(size: MiloTypography.sm, weight: .semibold))
                                     .foregroundStyle(palette.textPrimary)
                                     .lineLimit(1)
-                                Text(sub.planLabel)
-                                    .font(.system(size: MiloTypography.xs))
-                                    .foregroundStyle(palette.textMuted)
-                                    .lineLimit(1)
+                                if !tier.isEmpty {
+                                    Text(tier)
+                                        .font(.system(size: MiloTypography.xs))
+                                        .foregroundStyle(palette.textMuted)
+                                        .lineLimit(1)
+                                }
 
                                 Spacer(minLength: 6)
 
-                                MiloProgressBar(
-                                    fraction: progressFraction(for: sub),
-                                    height: 5,
-                                    trackColor: palette.bgElevated,
-                                    fillStyle: AnyShapeStyle(progressColor(for: sub))
-                                )
-                                .frame(width: 52)
-
                                 Text(progressLabel(for: sub))
-                                    .font(.system(size: MiloTypography.xs, weight: .semibold).monospacedDigit())
-                                    .foregroundStyle(sub.isEnabled && sub.authenticated ? palette.textPrimary : palette.textMuted)
-                                    .frame(width: 44, alignment: .trailing)
+                                    .font(.system(size: MiloTypography.xs, weight: .medium).monospacedDigit())
+                                    .foregroundStyle(palette.textMuted)
+                                    .fixedSize(horizontal: true, vertical: false)
                             }
                             .opacity(sub.isEnabled && sub.authenticated ? 1.0 : 0.54)
                         }
@@ -1039,19 +1228,19 @@ private struct MultiSubscriptionOverviewCard: View {
                     if let host = currentHost {
                         HostOsIconView(os: host.osKind, size: 14)
                             .foregroundStyle(palette.accent)
-                        Text("\(host.name) · \(host.statusLabel)")
+                        Text("\(host.name) · \(MiloL10n.localize(host.statusLabel))")
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textSecondary)
                             .lineLimit(1)
                     } else {
-                        Text("未连接宿主机")
+                        Text(L("未连接宿主机", "No host connected"))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textMuted)
                     }
                     Spacer()
                     Button(action: onOpenHosts) {
                         HStack(spacing: 3) {
-                            Text("宿主机")
+                            Text(L("宿主机", "Hosts"))
                                 .font(.system(size: MiloTypography.xs, weight: .medium))
                             MiloIconView(.CHEVRON_RIGHT, size: 13)
                         }
@@ -1065,29 +1254,11 @@ private struct MultiSubscriptionOverviewCard: View {
         }
     }
 
-    private func progressFraction(for sub: ProviderSubscriptionState) -> Double {
-        guard sub.authenticated && sub.isEnabled else { return 0 }
-        if !sub.hasQuotaWindow { return 1.0 }
-        return Double(sub.windowRemainingPercent) / 100.0
-    }
-
     private func progressLabel(for sub: ProviderSubscriptionState) -> String {
-        if !sub.authenticated { return "未登录" }
-        if !sub.isEnabled { return "停用" }
-        if !sub.hasQuotaWindow { return "按需" }
+        if !sub.authenticated { return L("未登录", "Signed out") }
+        if !sub.isEnabled { return L("已停用", "Disabled") }
+        if !sub.hasQuotaWindow { return L("按需", "On-Demand") }
         return "\(sub.windowRemainingPercent)%"
-    }
-
-    private func windowColor(_ pct: Int) -> Color {
-        if pct <= 20 { return palette.danger }
-        if pct <= 45 { return palette.warning }
-        return palette.accent
-    }
-
-    private func progressColor(for sub: ProviderSubscriptionState) -> Color {
-        guard sub.authenticated && sub.isEnabled else { return palette.textMuted }
-        if !sub.hasQuotaWindow { return palette.accent }
-        return windowColor(sub.windowRemainingPercent)
     }
 }
 
@@ -1096,97 +1267,61 @@ private struct ProviderSubscriptionDetailCard: View {
     let subscription: ProviderSubscriptionState
     let onToggle: () -> Void
 
-    private var barFraction: Double {
-        guard subscription.authenticated && subscription.isEnabled else { return 0 }
-        if !subscription.hasQuotaWindow { return 1.0 }
-        return Double(subscription.windowRemainingPercent) / 100.0
-    }
-
-    private func windowColor(_ pct: Int) -> Color {
-        if pct <= 20 { return palette.danger }
-        if pct <= 45 { return palette.warning }
-        return palette.accent
-    }
-
-    private var barColor: Color {
-        guard subscription.authenticated && subscription.isEnabled else { return palette.textMuted }
-        if !subscription.hasQuotaWindow { return palette.accent }
-        return windowColor(subscription.windowRemainingPercent)
-    }
-
     var body: some View {
         MiloSurfaceCard(padding: 18, radius: 16) {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 10) {
+            let tier = MiloQuotaFormatter.compactPlanTier(provider: subscription.provider, rawPlan: subscription.planLabel)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
                     ProviderLogoView(provider: subscription.provider, size: 20)
                     Text(subscription.provider)
                         .font(.system(size: MiloTypography.base, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
-                    Text(subscription.planLabel)
-                        .font(.system(size: MiloTypography.xs, weight: .medium))
-                        .foregroundStyle(palette.textSecondary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .background(palette.bgElevated, in: Capsule())
+                    if !tier.isEmpty {
+                        Text(tier)
+                            .font(.system(size: MiloTypography.xs))
+                            .foregroundStyle(palette.textMuted)
+                    }
                     Spacer()
                     MiloSwitch(isOn: subscription.isEnabled, action: onToggle)
                 }
 
-                Text(subscription.cliLabel)
+                Text(localizedSubscriptionText(subscription.cliLabel))
                     .font(.system(size: MiloTypography.xs))
                     .foregroundStyle(palette.textSecondary)
 
-                if subscription.authenticated && subscription.isEnabled && !subscription.quotaWindows.isEmpty {
-                    VStack(alignment: .leading, spacing: 10) {
+                if subscription.authenticated && subscription.isEnabled && subscription.hasQuotaWindow && !subscription.quotaWindows.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
                         ForEach(subscription.quotaWindows) { win in
-                            VStack(alignment: .leading, spacing: 5) {
-                                HStack(spacing: 8) {
-                                    Text(win.label)
-                                        .font(.system(size: MiloTypography.xs, weight: .medium))
-                                        .foregroundStyle(palette.textPrimary)
-                                    Spacer()
-                                    if !win.resetLabel.isEmpty {
-                                        Text(win.resetLabel)
-                                            .font(.system(size: MiloTypography.xs))
-                                            .foregroundStyle(palette.textMuted)
-                                            .lineLimit(1)
-                                    }
-                                    Text("\(win.remainingPercent)%")
-                                        .font(.system(size: MiloTypography.xs, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(windowColor(win.remainingPercent))
-                                        .frame(minWidth: 38, alignment: .trailing)
-                                }
-                                MiloProgressBar(
-                                    fraction: Double(max(0, min(100, win.remainingPercent))) / 100.0,
-                                    height: 6,
-                                    trackColor: palette.bgElevated,
-                                    fillStyle: AnyShapeStyle(windowColor(win.remainingPercent))
-                                )
-                            }
+                            MiloQuotaWindowBar(
+                                label: MiloQuotaFormatter.compactWindowLabel(windowId: win.id, rawLabel: win.label),
+                                resetLabel: MiloQuotaFormatter.compactResetCountdown(win.resetLabel),
+                                remainingPercent: win.remainingPercent,
+                                isEnabled: true,
+                                height: 34
+                            )
                         }
                     }
-                } else {
-                    MiloProgressBar(
-                        fraction: barFraction,
-                        height: 6,
-                        trackColor: palette.bgElevated,
-                        fillStyle: AnyShapeStyle(barColor)
+                } else if subscription.authenticated && subscription.hasQuotaWindow {
+                    MiloQuotaWindowBar(
+                        label: L("额度", "Quota"),
+                        resetLabel: MiloQuotaFormatter.compactResetCountdown(subscription.windowResetLabel),
+                        remainingPercent: subscription.windowRemainingPercent,
+                        isEnabled: subscription.isEnabled,
+                        height: 34
                     )
-
+                } else {
                     HStack {
                         Text(
                             !subscription.authenticated
-                                ? "未登录 / 未配置"
+                                ? L("未登录 / 未配置", "Not signed in / Not configured")
                                 : (!subscription.isEnabled
-                                    ? "当前已停用"
-                                    : (subscription.hasQuotaWindow
-                                        ? "窗口余量 \(subscription.windowRemainingPercent)%"
-                                        : "按需可用 · 无窗口上限"))
+                                    ? L("已停用", "Disabled")
+                                    : L("按需", "On-Demand"))
                         )
-                            .font(.system(size: MiloTypography.xs, weight: .medium).monospacedDigit())
-                            .foregroundStyle(subscription.isEnabled && subscription.authenticated ? palette.textPrimary : palette.textMuted)
+                            .font(.system(size: MiloTypography.xs, weight: .medium))
+                            .foregroundStyle(palette.textSecondary)
                         Spacer()
-                        Text(subscription.windowResetLabel)
+                        Text(localizedSubscriptionText(subscription.windowResetLabel))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textMuted)
                             .lineLimit(1)
@@ -1203,7 +1338,7 @@ private struct ProviderSubscriptionDetailCard: View {
 private struct PanelFeatureTileCard: View {
     @Environment(\.miloPalette) private var palette
     let tile: PinnableTile
-    var subtitleOverride: String? = nil
+    var chiefAvatar: (style: BotAvatarStyle, color: String)? = nil
     let isPinned: Bool
     let onOpen: () -> Void
     let onTogglePin: () -> Void
@@ -1215,25 +1350,29 @@ private struct PanelFeatureTileCard: View {
         Button(action: onOpen) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                        .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
+                    if let chiefAvatar {
+                        BotAvatarView(
+                            style: chiefAvatar.style,
+                            color: chiefAvatar.color,
+                            size: 38,
+                            compactReadabilityBoost: true
+                        )
                         .frame(width: 38, height: 38)
-                        .overlay {
-                            AppIconView(name: tile.icon, size: 18, color: tint)
-                        }
+                    } else {
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
+                            .frame(width: 38, height: 38)
+                            .overlay {
+                                AppIconView(name: tile.icon, size: 18, color: tint)
+                            }
+                    }
                     Spacer(minLength: 76)
                 }
 
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(tile.title)
-                        .font(.system(size: MiloTypography.base, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                        .lineLimit(1)
-                    Text(subtitleOverride ?? tile.subtitle)
-                        .font(.system(size: MiloTypography.xs))
-                        .foregroundStyle(palette.textSecondary)
-                        .lineLimit(1)
-                }
+                Text(localizedPanelTileTitle(tile))
+                    .font(.system(size: MiloTypography.base, weight: .semibold))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
             }
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1261,7 +1400,7 @@ private struct PanelFeatureTileCard: View {
 private struct PanelWorkspaceTileCard: View {
     @Environment(\.miloPalette) private var palette
     let tile: PinnableTile
-    var subtitleOverride: String? = nil
+    var chiefAvatar: (style: BotAvatarStyle, color: String)? = nil
     let branchLabel: String?
     let isPinned: Bool
     let onOpen: () -> Void
@@ -1272,40 +1411,43 @@ private struct PanelWorkspaceTileCard: View {
     var body: some View {
         let tint = Color(hex: tile.accentColor)
         Button(action: onOpen) {
-            HStack(alignment: .top, spacing: 14) {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
+            HStack(alignment: .center, spacing: 14) {
+                if let chiefAvatar {
+                    BotAvatarView(
+                        style: chiefAvatar.style,
+                        color: chiefAvatar.color,
+                        size: 42,
+                        compactReadabilityBoost: true
+                    )
                     .frame(width: 44, height: 44)
-                    .overlay {
-                        AppIconView(name: tile.icon, size: 20, color: tint)
-                    }
-
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 6) {
-                        Text(tile.title)
-                            .font(.system(size: MiloTypography.base, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-                            .lineLimit(1)
-                            .layoutPriority(1)
-                        if let branchLabel {
-                            HStack(spacing: 3) {
-                                MiloIconView(.FORK, size: 13)
-                                Text(branchLabel)
-                                    .font(.system(size: MiloTypography.xs))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(palette.textSecondary)
-                            .padding(.horizontal, 7)
-                            .frame(height: 22)
-                            .background(palette.bgElevated, in: Capsule())
-                            .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
+                        .frame(width: 44, height: 44)
+                        .overlay {
+                            AppIconView(name: tile.icon, size: 20, color: tint)
                         }
-                    }
-                    Text(subtitleOverride ?? tile.subtitle)
-                        .font(.system(size: MiloTypography.xs))
+                }
+
+                HStack(spacing: 6) {
+                    Text(localizedPanelTileTitle(tile))
+                        .font(.system(size: MiloTypography.base, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .lineLimit(1)
+                        .layoutPriority(1)
+                    if let branchLabel {
+                        HStack(spacing: 3) {
+                            MiloIconView(.FORK, size: 13)
+                            Text(branchLabel)
+                                .font(.system(size: MiloTypography.xs))
+                                .lineLimit(1)
+                        }
                         .foregroundStyle(palette.textSecondary)
-                        .lineLimit(2)
-                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 7)
+                        .frame(height: 22)
+                        .background(palette.bgElevated, in: Capsule())
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
                 }
                 .padding(.trailing, 96)
 
@@ -1327,7 +1469,7 @@ private struct PanelWorkspaceTileCard: View {
         .buttonStyle(.miloPlain)
         .overlay(alignment: .trailing) {
             MiloPillButton(
-                title: isPinned ? "取消固定" : "固定",
+                title: isPinned ? L("取消固定", "Unpin") : L("固定", "Pin"),
                 icon: isPinned ? .UNPIN : .PIN,
                 isActive: isPinned,
                 action: onTogglePin
@@ -1352,7 +1494,7 @@ private struct TilePinBadgeButton: View {
     var body: some View {
         Button(action: action) {
             if isPinned {
-                Text("已固定")
+                Text(L("已固定", "Pinned"))
                     .font(.system(size: MiloTypography.xs, weight: .semibold))
                     .foregroundStyle(palette.bgSurface)
                     .padding(.horizontal, 10)
@@ -1372,7 +1514,7 @@ private struct TilePinBadgeButton: View {
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
-        .help(isPinned ? "从导航栏取消固定" : "固定到左侧导航栏")
+        .help(isPinned ? L("从导航栏取消固定", "Unpin from dock") : L("固定到左侧导航栏", "Pin to left dock"))
     }
 }
 
@@ -1380,16 +1522,26 @@ private struct DockCapacitySlotView: View {
     @Environment(\.miloPalette) private var palette
     let item: DockBarItem
     let isCore: Bool
+    var chiefAvatar: (style: BotAvatarStyle, color: String)? = nil
     let onUnpin: () -> Void
 
     var body: some View {
         HStack(spacing: 7) {
-            AppIconView(
-                name: item.icon,
-                size: 15,
-                color: isCore ? palette.textSecondary : Color(hex: item.accentColor)
-            )
-            Text(item.title)
+            if let chiefAvatar {
+                BotAvatarView(
+                    style: chiefAvatar.style,
+                    color: chiefAvatar.color,
+                    size: 19,
+                    compactReadabilityBoost: true
+                )
+            } else {
+                AppIconView(
+                    name: item.icon,
+                    size: 15,
+                    color: isCore ? palette.textSecondary : Color(hex: item.accentColor)
+                )
+            }
+            Text(localizedDockItemTitle(item))
                 .font(.system(size: MiloTypography.sm, weight: .medium))
                 .foregroundStyle(palette.textPrimary)
                 .lineLimit(1)
@@ -1402,7 +1554,7 @@ private struct DockCapacitySlotView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.miloPlain)
-                .help("取消固定「\(item.title)」")
+                .help(L("取消固定「\(item.title)」", "Unpin \"\(localizedDockItemTitle(item))\""))
             }
         }
         .padding(.horizontal, 11)
@@ -1437,18 +1589,18 @@ private struct MiniProgramCatalogCard: View {
 
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
-                        Text(item.name)
+                        Text(localizedMiniProgramName(item))
                             .font(.system(size: MiloTypography.base, weight: .semibold))
                             .foregroundStyle(palette.textPrimary)
                             .lineLimit(1)
-                        Text(item.category)
+                        Text(localizedMiniProgramCategory(item.category))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textMuted)
                             .padding(.horizontal, 7)
                             .frame(height: 20)
                             .background(palette.bgElevated, in: Capsule())
                     }
-                    Text(item.summary)
+                    Text(localizedMiniProgramSummary(item))
                         .font(.system(size: MiloTypography.xs))
                         .foregroundStyle(palette.textSecondary)
                         .lineLimit(1)
@@ -1507,7 +1659,7 @@ private struct SchemeTriggerPill: View {
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
-        .help("切换小程序入口方案")
+        .help(L("切换小程序入口方案", "Switch mini-app entry layout"))
     }
 }
 
@@ -1518,7 +1670,7 @@ private struct MiniProgramSchemePopover: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text("小程序入口方案")
+            Text(L("小程序入口方案", "Mini-App Entry Layout"))
                 .font(.system(size: MiloTypography.xs, weight: .semibold))
                 .foregroundStyle(palette.textMuted)
                 .padding(.horizontal, 10)
@@ -1530,7 +1682,7 @@ private struct MiniProgramSchemePopover: View {
                 let selected = store.state.miniProgramScheme == scheme
                 Button {
                     store.setMiniProgramScheme(scheme)
-                    store.showToast("已切换为「\(meta.label)」")
+                    store.showToast(L("已切换为「\(meta.label)」", "Switched to \"\(meta.label)\""))
                     onClose()
                 } label: {
                     HStack(alignment: .top, spacing: 10) {
@@ -1591,23 +1743,26 @@ private struct PanelPluginsSectionView: View {
                 || pl.name.lowercased().contains(q)
                 || pl.description.lowercased().contains(q)
                 || pl.category.lowercased().contains(q)
+                || localizedPluginName(pl).lowercased().contains(q)
+                || localizedPluginDescription(pl).lowercased().contains(q)
+                || localizedPluginCategory(pl.category).lowercased().contains(q)
             return filterMatch && queryMatch
         }
 
         VStack(alignment: .leading, spacing: 14) {
             HStack(spacing: 8) {
-                MiloPillButton(title: "全部 (\(plugins.count))", isActive: pluginFilter == .all) {
+                MiloPillButton(title: L("全部 (\(plugins.count))", "All (\(plugins.count))"), isActive: pluginFilter == .all) {
                     pluginFilter = .all
                 }
-                MiloPillButton(title: "已启用 (\(enabledCount))", isActive: pluginFilter == .enabled) {
+                MiloPillButton(title: L("已启用 (\(enabledCount))", "Enabled (\(enabledCount))"), isActive: pluginFilter == .enabled) {
                     pluginFilter = .enabled
                 }
-                MiloPillButton(title: "未启用 (\(disabledCount))", isActive: pluginFilter == .disabled) {
+                MiloPillButton(title: L("未启用 (\(disabledCount))", "Disabled (\(disabledCount))"), isActive: pluginFilter == .disabled) {
                     pluginFilter = .disabled
                 }
                 Spacer()
                 if !q.isEmpty {
-                    MiloPillButton(title: "清空筛选", icon: .CLOSE) {
+                    MiloPillButton(title: L("清空筛选", "Clear Filters"), icon: .CLOSE) {
                         pluginSearchQuery = ""
                         pluginFilter = .all
                     }
@@ -1619,12 +1774,9 @@ private struct PanelPluginsSectionView: View {
                     VStack(spacing: 10) {
                         MiloIconView(.PLUGIN, size: 24)
                             .foregroundStyle(palette.textMuted)
-                        Text("没有匹配的扩展插件")
+                        Text(L("没有匹配的扩展插件", "No matching plugins"))
                             .font(.system(size: MiloTypography.base, weight: .semibold))
                             .foregroundStyle(palette.textPrimary)
-                        Text("尝试调整筛选条件或清空顶部搜索关键词")
-                            .font(.system(size: MiloTypography.sm))
-                            .foregroundStyle(palette.textSecondary)
                     }
                     .frame(maxWidth: .infinity)
                 }
@@ -1682,7 +1834,7 @@ private struct PanelPluginPreviewCard: View {
         MiloSurfaceCard(padding: 16, radius: 18) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 6) {
-                    Text("扩展插件")
+                    Text(L("扩展插件", "Plugins"))
                         .font(.system(size: MiloTypography.base, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                     Text("\(enabledCount)/\(plugins.count)")
@@ -1691,7 +1843,7 @@ private struct PanelPluginPreviewCard: View {
                     Spacer()
                     Button(action: onManageAll) {
                         HStack(spacing: 3) {
-                            Text("管理全部")
+                            Text(L("管理全部", "Manage All"))
                                 .font(.system(size: MiloTypography.xs, weight: .medium))
                             MiloIconView(.CHEVRON_RIGHT, size: 13)
                         }
@@ -1712,7 +1864,7 @@ private struct PanelPluginPreviewCard: View {
                                     MiloIconView(panelPluginIcon(for: pl.id), size: 14)
                                         .foregroundStyle(tint)
                                 }
-                            Text(pl.name)
+                            Text(localizedPluginName(pl))
                                 .font(.system(size: MiloTypography.sm, weight: .medium))
                                 .foregroundStyle(palette.textPrimary)
                                 .lineLimit(1)
@@ -1753,18 +1905,18 @@ private struct PanelPluginRow: View {
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 7) {
-                    Text(plugin.name)
+                    Text(localizedPluginName(plugin))
                         .font(.system(size: MiloTypography.base, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                         .lineLimit(1)
-                    Text(plugin.category)
+                    Text(localizedPluginCategory(plugin.category))
                         .font(.system(size: MiloTypography.xs))
                         .foregroundStyle(palette.textMuted)
                         .padding(.horizontal, 7)
                         .frame(height: 20)
                         .background(palette.bgElevated, in: Capsule())
                 }
-                Text(plugin.description)
+                Text(localizedPluginDescription(plugin))
                     .font(.system(size: MiloTypography.sm))
                     .foregroundStyle(palette.textSecondary)
                     .lineLimit(1)
@@ -1804,11 +1956,13 @@ public struct PinnedFeatureStudioView: View {
     private let artStyles: [String] = ["极简扁平", "建筑线稿", "3D 粘土", "水彩插画"]
     private let artAspects: [String] = ["1:1", "16:9", "9:16"]
     private let artPaletteHex: [String] = ["#4F46E5", "#0EA5E9", "#10A37F", "#BE185D", "#D97706"]
-    private let researchPresets: [String] = [
-        "Swift 6 严格并发迁移评估",
-        "本地化多 Agent 协同调度架构",
-        "macOS SwiftUI 120Hz 滚动优化"
-    ]
+    private var researchPresets: [String] {
+        [
+            L("Swift 6 严格并发迁移评估", "Swift 6 strict concurrency migration audit"),
+            L("本地化多 Agent 协同调度架构", "Local multi-agent orchestration architecture"),
+            L("macOS SwiftUI 120Hz 滚动优化", "macOS SwiftUI 120Hz scrolling optimization")
+        ]
+    }
 
     public init(
         store: AppStore,
@@ -1825,7 +1979,7 @@ public struct PinnedFeatureStudioView: View {
     }
 
     private var canvasBackground: Color {
-        palette.isDark ? palette.bgChat : palette.bgPrimary
+        palette.bgChat
     }
 
     private func stringBinding(_ key: String, defaultValue: String = "") -> Binding<String> {
@@ -1870,30 +2024,24 @@ public struct PinnedFeatureStudioView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 if !store.state.sidebarOpen {
-                    MiloIconButton(icon: .PANEL_LEFT, helpText: "展开列表栏 (⌘B)") { store.toggleSidebar() }
+                    MiloIconButton(icon: .PANEL_LEFT, helpText: L("展开列表栏 (⌘B)", "Show Sidebar (⌘B)")) { store.toggleSidebar() }
                 }
                 if isPreviewMode, let onBackToPanel {
-                    MiloPillButton(title: "返回面板", icon: .BACK, action: onBackToPanel)
+                    MiloPillButton(title: L("返回面板", "Back to Panel"), icon: .BACK, action: onBackToPanel)
                 }
                 AppIconView(name: dockItem.icon, size: 18, color: Color(hex: dockItem.accentColor))
-                Text(dockItem.title)
+                Text(localizedDockItemTitle(dockItem))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
-                Text("专属工作台")
-                    .font(.system(size: MiloTypography.xs, weight: .medium))
-                    .foregroundStyle(palette.textSecondary)
-                    .padding(.horizontal, 9)
-                    .frame(height: 24)
-                    .background(palette.bgElevated, in: Capsule())
 
                 Spacer()
 
                 if isPreviewMode {
-                    MiloPillButton(title: "固定到导航栏", icon: .PIN, isActive: true) {
+                    MiloPillButton(title: L("固定到导航栏", "Pin to Dock"), icon: .PIN, isActive: true) {
                         onPinFromPreview?()
                     }
                 } else {
-                    MiloPillButton(title: "取消固定", icon: .UNPIN) {
+                    MiloPillButton(title: L("取消固定", "Unpin"), icon: .UNPIN) {
                         _ = store.unpinDockItem(dockItem.id)
                     }
                 }
@@ -1931,10 +2079,10 @@ public struct PinnedFeatureStudioView: View {
         MiloSurfaceCard(padding: 20, radius: 18) {
             VStack(alignment: .leading, spacing: 14) {
                 HStack(spacing: 8) {
-                    MiloPillButton(title: "AI 灵感生图", icon: .SPARKLE, isActive: drawingTab == "ai") {
+                    MiloPillButton(title: L("AI 灵感生图", "AI Image Studio"), icon: .SPARKLE, isActive: drawingTab == "ai") {
                         store.studioStrings["drawing_tab"] = "ai"
                     }
-                    MiloPillButton(title: "手绘灵感画板", icon: .DRAWING, isActive: drawingTab == "sketch") {
+                    MiloPillButton(title: L("手绘灵感画板", "Sketchpad"), icon: .DRAWING, isActive: drawingTab == "sketch") {
                         store.studioStrings["drawing_tab"] = "sketch"
                     }
                     Spacer()
@@ -1951,12 +2099,12 @@ public struct PinnedFeatureStudioView: View {
 
     @ViewBuilder
     private var aiDrawingBody: some View {
-        let promptBinding = stringBinding("ai_prompt", defaultValue: "极简北欧工作室书桌旁的小型机械臂，柔光摄影")
+        let promptBinding = stringBinding("ai_prompt", defaultValue: L("极简北欧工作室书桌旁的小型机械臂，柔光摄影", "Compact robotic arm beside a minimal Nordic studio desk, soft natural lighting"))
         let selectedStyle = store.studioStrings["ai_style"] ?? artStyles[0]
         let selectedAspect = store.studioStrings["ai_aspect"] ?? artAspects[0]
 
         VStack(alignment: .leading, spacing: 12) {
-            TextField("描述你想生成的画面、光线与材质…", text: promptBinding, axis: .vertical)
+            TextField(L("描述你想生成的画面、光线与材质…", "Describe the scene, lighting, and materials…"), text: promptBinding, axis: .vertical)
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .lineLimit(2...4)
@@ -1966,7 +2114,7 @@ public struct PinnedFeatureStudioView: View {
 
             HStack(spacing: 8) {
                 ForEach(artStyles, id: \.self) { st in
-                    MiloPillButton(title: st, isActive: selectedStyle == st) {
+                    MiloPillButton(title: localizedArtStyle(st), isActive: selectedStyle == st) {
                         store.studioStrings["ai_style"] = st
                     }
                 }
@@ -1984,7 +2132,7 @@ public struct PinnedFeatureStudioView: View {
                 } label: {
                     HStack(spacing: 6) {
                         MiloIconView(isGeneratingArt ? .CLOCK : .SPARKLE, size: 14)
-                        Text(isGeneratingArt ? "正在渲染构图…" : "生成创意画作")
+                        Text(isGeneratingArt ? L("正在渲染构图…", "Rendering…") : L("生成创意画作", "Generate Image"))
                             .font(.system(size: MiloTypography.base, weight: .semibold))
                     }
                     .foregroundStyle(palette.bgSurface)
@@ -1995,9 +2143,6 @@ public struct PinnedFeatureStudioView: View {
                 .buttonStyle(.miloPlain)
                 .disabled(isGeneratingArt)
 
-                Text("支持导出高分辨率 PNG 或直接插入对话附件")
-                    .font(.system(size: MiloTypography.xs))
-                    .foregroundStyle(palette.textMuted)
                 Spacer()
             }
 
@@ -2024,7 +2169,7 @@ public struct PinnedFeatureStudioView: View {
                     panel.nameFieldStringValue = "milo-artwork-\(art.id).png"
                     if panel.runModal() == .OK, let url = panel.url {
                         try? raw.write(to: url)
-                        store.showToast("已导出 PNG 到「\(url.lastPathComponent)」")
+                        store.showToast(L("已导出 PNG 到「\(url.lastPathComponent)」", "Exported PNG to \"\(url.lastPathComponent)\""))
                     }
                 } else {
                     exportPNG(from: artworkPosterView(art, nsImage: nsImg).frame(width: 640, height: 420), defaultName: "milo-artwork-\(art.id).png")
@@ -2039,12 +2184,12 @@ public struct PinnedFeatureStudioView: View {
                         uriString: URL(fileURLWithPath: path).absoluteString
                     )
                     store.selectDockItem(SeedData.coreChatId)
-                    store.sendChatMessage("【AI 绘图 · \(art.styleLabel)】\(art.prompt)", attachments: [att])
+                    store.sendChatMessage(L("【AI 绘图 · \(art.styleLabel)】\(art.prompt)", "[AI Drawing · \(localizedArtStyle(art.styleLabel))] \(art.prompt)"), attachments: [att])
                 } else {
                     sendRenderedImageToChat(
                         artworkPosterView(art, nsImage: nsImg).frame(width: 640, height: 420),
                         fileName: "milo-artwork-\(art.id).png",
-                        caption: "【AI 灵感生图 · \(art.styleLabel)】\(art.prompt)"
+                        caption: L("【AI 灵感生图 · \(art.styleLabel)】\(art.prompt)", "[AI Image Studio · \(localizedArtStyle(art.styleLabel))] \(art.prompt)")
                     )
                 }
             }
@@ -2063,7 +2208,7 @@ public struct PinnedFeatureStudioView: View {
                     .clipped()
                 LinearGradient(colors: [.clear, Color.black.opacity(0.65)], startPoint: .center, endPoint: .bottom)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(art.styleLabel)
+                    Text(localizedArtStyle(art.styleLabel))
                         .font(.system(size: MiloTypography.xs, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.9))
                     Text(art.prompt)
@@ -2077,7 +2222,7 @@ public struct PinnedFeatureStudioView: View {
         } else {
             ZStack(alignment: .bottomLeading) {
                 LinearGradient(
-                    colors: [tint.opacity(0.88), Color(hex: "#151828")],
+                    colors: [tint.opacity(0.88), Color(hex: "#171717")],
                     startPoint: .topLeading,
                     endPoint: .bottomTrailing
                 )
@@ -2091,7 +2236,7 @@ public struct PinnedFeatureStudioView: View {
                     .rotationEffect(.degrees(-8))
                     .offset(x: 95, y: -18)
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(art.styleLabel)
+                    Text(localizedArtStyle(art.styleLabel))
                         .font(.system(size: MiloTypography.xs, weight: .semibold))
                         .foregroundStyle(Color.white.opacity(0.85))
                     Text(art.prompt)
@@ -2135,26 +2280,26 @@ public struct PinnedFeatureStudioView: View {
 
                 Spacer()
 
-                MiloPillButton(title: "撤回", icon: .BACK) {
+                MiloPillButton(title: L("撤回", "Undo"), icon: .BACK) {
                     if !store.sketchStrokes.isEmpty { store.sketchStrokes.removeLast() }
                 }
                 .disabled(store.sketchStrokes.isEmpty)
 
-                MiloPillButton(title: "清空") {
+                MiloPillButton(title: L("清空", "Clear")) {
                     store.sketchStrokes.removeAll()
                     activeStroke.removeAll()
                 }
 
-                MiloPillButton(title: "导出 PNG") {
+                MiloPillButton(title: L("导出 PNG", "Export PNG")) {
                     exportPNG(from: sketchCanvas.frame(width: 780, height: 360), defaultName: "milo-sketchpad.png")
                 }
 
-                MiloPillButton(title: "发送到对话", icon: .SEND_UP, isActive: true) {
+                MiloPillButton(title: L("发送到对话", "Send to Chat"), icon: .SEND_UP, isActive: true) {
                     let count = store.sketchStrokes.count
                     sendRenderedImageToChat(
                         sketchCanvas.frame(width: 780, height: 360),
                         fileName: "milo-sketchpad.png",
-                        caption: "【灵感手绘板】已完成 \(count) 笔构图草图，请结合当前需求整理交互与界面结构。"
+                        caption: L("【灵感手绘板】已完成 \(count) 笔构图草图，请结合当前需求整理交互与界面结构。", "[Sketchpad] Completed a \(count)-stroke layout sketch. Please refine the interaction and UI structure based on current requirements.")
                     )
                 }
             }
@@ -2224,7 +2369,7 @@ public struct PinnedFeatureStudioView: View {
     private func generateArtwork(prompt: String, style: String, aspect: String) {
         let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !clean.isEmpty else {
-            store.showToast("请输入生图描述词")
+            store.showToast(L("请输入生图描述词", "Please enter an image prompt"))
             return
         }
         isGeneratingArt = true
@@ -2248,24 +2393,29 @@ public struct PinnedFeatureStudioView: View {
                 }
             }
             let localPath = resolvedLocalPath
+            let downloadPath = (generated?.downloadPath.isEmpty == false) ? generated?.downloadPath : nil
             let providerUsed = (generated?.providerUsed.isEmpty == false) ? generated?.providerUsed : nil
+            let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
             let item = StudioArtworkItem(
-                id: String(Int(Date().timeIntervalSince1970)),
+                id: "art_\(nowMs)",
                 prompt: clean,
                 styleLabel: style,
                 aspectLabel: aspect,
                 accentHex: accentHex,
                 createdAt: "刚刚",
                 localImagePath: localPath,
-                providerUsed: providerUsed
+                downloadPath: downloadPath,
+                providerUsed: providerUsed,
+                createdAtMs: nowMs
             )
-            store.studioArtworks.insert(item, at: 0)
+            store.recordStudioArtworkLocal(item)
             isGeneratingArt = false
             store.studioFlags["studio_active_feat_drawing"] = false
             if let lp = localPath {
-                store.showToast("已由 \(providerUsed ?? "绘图引擎") 生成真实 PNG：\(URL(fileURLWithPath: lp).lastPathComponent)")
+                let engine = providerUsed ?? L("绘图引擎", "Image Engine")
+                store.showToast(L("已由 \(engine) 生成真实 PNG：\(URL(fileURLWithPath: lp).lastPathComponent)", "Generated PNG via \(engine): \(URL(fileURLWithPath: lp).lastPathComponent)"))
             } else {
-                store.showToast("守护进程未连接：已在本地预览构图")
+                store.showToast(L("守护进程未连接：已在本地预览构图", "Daemon disconnected: showing local composition preview"))
             }
         }
     }
@@ -2283,7 +2433,7 @@ public struct PinnedFeatureStudioView: View {
     @MainActor
     private func exportPNG<V: View>(from view: V, defaultName: String) {
         guard let pngData = renderPNGData(from: view) else {
-            store.showToast("导出图像失败")
+            store.showToast(L("导出图像失败", "Failed to export image"))
             return
         }
         let panel = NSSavePanel()
@@ -2292,9 +2442,9 @@ public struct PinnedFeatureStudioView: View {
         if panel.runModal() == .OK, let url = panel.url {
             do {
                 try pngData.write(to: url)
-                store.showToast("已导出 PNG 到「\(url.lastPathComponent)」")
+                store.showToast(L("已导出 PNG 到「\(url.lastPathComponent)」", "Exported PNG to \"\(url.lastPathComponent)\""))
             } catch {
-                store.showToast("写入文件失败：\(error.localizedDescription)")
+                store.showToast(L("写入文件失败：\(error.localizedDescription)", "Failed to write file: \(error.localizedDescription)"))
             }
         }
     }
@@ -2333,14 +2483,14 @@ public struct PinnedFeatureStudioView: View {
 
         MiloSurfaceCard(padding: 28, radius: 18) {
             VStack(spacing: 18) {
-                Text(speechController.isListening ? "麦克风实时聆听中 · SFSpeechRecognizer" : (speechController.isSpeaking ? "正在语音播报回复…" : speechController.statusText))
+                Text(speechController.isListening ? L("麦克风实时聆听中 · SFSpeechRecognizer", "Listening via Mic · SFSpeechRecognizer") : (speechController.isSpeaking ? L("正在语音播报回复…", "Speaking response…") : MiloL10n.localize(speechController.statusText)))
                     .font(.system(size: MiloTypography.xs, weight: .semibold))
                     .foregroundStyle(active ? palette.accent : palette.textPrimary)
                     .padding(.horizontal, 12)
                     .frame(height: 26)
                     .background(active ? palette.accentSoft : palette.bgElevated, in: Capsule())
 
-                Text("实时双工语音工作台")
+                Text(L("实时双工语音工作台", "Real-Time Duplex Voice Studio"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
 
@@ -2360,11 +2510,7 @@ public struct PinnedFeatureStudioView: View {
                     .frame(height: 84)
                 }
 
-                Text("支持 macOS 原生语音听写、AI 实时语音应答与朗读")
-                    .font(.system(size: MiloTypography.sm))
-                    .foregroundStyle(palette.textSecondary)
-
-                TextField("语音识别结果或手动输入问题…", text: transcriptBinding, axis: .vertical)
+                TextField(L("语音识别结果或手动输入问题…", "Transcript or type a question…"), text: transcriptBinding, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.sm))
                     .foregroundStyle(palette.textPrimary)
@@ -2384,7 +2530,7 @@ public struct PinnedFeatureStudioView: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button(speechController.isListening ? "停止录音并识别" : "开始语音听写") {
+                    Button(speechController.isListening ? L("停止录音并识别", "Stop & Transcribe") : L("开始语音听写", "Start Dictation")) {
                         speechController.toggleListening(
                             onPartial: { txt in
                                 store.studioStrings["voice_transcript"] = txt
@@ -2401,7 +2547,7 @@ public struct PinnedFeatureStudioView: View {
                     .frame(height: 40)
                     .background(speechController.isListening ? palette.danger : palette.accent, in: Capsule())
 
-                    MiloPillButton(title: isRunningVoiceReply ? "思考回复中…" : "AI 语音应答", icon: .SPARKLE, isActive: !isRunningVoiceReply) {
+                    MiloPillButton(title: isRunningVoiceReply ? L("思考回复中…", "Thinking…") : L("AI 语音应答", "AI Voice Reply"), icon: .SPARKLE, isActive: !isRunningVoiceReply) {
                         let q = transcriptBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !q.isEmpty, !isRunningVoiceReply else { return }
                         isRunningVoiceReply = true
@@ -2414,16 +2560,16 @@ public struct PinnedFeatureStudioView: View {
                                 voiceReplyText = txt
                                 speechController.speak(txt)
                             } else {
-                                store.showToast(res?.error.isEmpty == false ? res!.error : "守护进程未连接")
+                                store.showToast(res?.error.isEmpty == false ? res!.error : L("守护进程未连接", "Daemon disconnected"))
                             }
                         }
                     }
 
-                    MiloPillButton(title: "发送到对话", icon: .SEND_UP) {
+                    MiloPillButton(title: L("发送到对话", "Send to Chat"), icon: .SEND_UP) {
                         let clean = transcriptBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !clean.isEmpty else { return }
                         store.selectDockItem(SeedData.coreChatId)
-                        store.sendChatMessage("【语音转写】\(clean)")
+                        store.sendChatMessage(L("【语音转写】\(clean)", "[Voice Transcript] \(clean)"))
                     }
                 }
             }
@@ -2449,12 +2595,16 @@ public struct PinnedFeatureStudioView: View {
         let selectedLang = store.studioStrings["sandbox_lang"] ?? "swift"
         let currentDefault = defaultSandboxCode(for: selectedLang)
         let codeBinding = stringBinding("sandbox_code", defaultValue: currentDefault)
-        let outputText = store.studioStrings["sandbox_output"] ?? "就绪 · 点击运行以在宿主机安全沙盒实际执行"
+        let defaultReadyText = L("就绪 · 点击运行以在宿主机安全沙盒实际执行", "Ready · Click Run to execute in the host sandbox")
+        let rawStoredOutput = store.studioStrings["sandbox_output"]
+        let outputText = (rawStoredOutput == nil || rawStoredOutput == "就绪 · 点击运行以在宿主机安全沙盒实际执行")
+            ? defaultReadyText
+            : rawStoredOutput!
 
         MiloSurfaceCard(padding: 20, radius: 18) {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
-                    Text("代码实时运行沙盒")
+                    Text(L("代码实时运行沙盒", "Live Code Sandbox"))
                         .font(.system(size: MiloTypography.base, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                     ForEach(["swift", "python", "node", "go", "zsh"], id: \.self) { lang in
@@ -2467,11 +2617,11 @@ public struct PinnedFeatureStudioView: View {
                         }
                     }
                     Spacer()
-                    MiloPillButton(title: "重置") {
+                    MiloPillButton(title: L("重置", "Reset")) {
                         store.studioStrings["sandbox_code"] = defaultSandboxCode(for: selectedLang)
-                        store.studioStrings["sandbox_output"] = "就绪 · 点击运行以在宿主机安全沙盒实际执行"
+                        store.studioStrings["sandbox_output"] = nil
                     }
-                    MiloPillButton(title: isRunningSandbox ? "运行中…" : "运行片段", icon: .PLAY, isActive: true) {
+                    MiloPillButton(title: isRunningSandbox ? L("运行中…", "Running…") : L("运行片段", "Run Snippet"), icon: .PLAY, isActive: true) {
                         guard !isRunningSandbox else { return }
                         let src = codeBinding.wrappedValue
                         let lang = selectedLang
@@ -2481,10 +2631,10 @@ public struct PinnedFeatureStudioView: View {
                                 let res = await store.evalLiveSandbox(language: lang, code: src)
                                 isRunningSandbox = false
                                 if let res {
-                                    let out = res.output.isEmpty ? (res.error.isEmpty ? "(无标准输出)" : res.error) : res.output
-                                    store.studioStrings["sandbox_output"] = "输出结果：\n\(out)\n执行耗时：\(res.elapsedMs) ms" + (res.error.isEmpty ? "" : "\n错误：\(res.error)")
+                                    let out = res.output.isEmpty ? (res.error.isEmpty ? L("(无标准输出)", "(No stdout)") : res.error) : res.output
+                                    store.studioStrings["sandbox_output"] = L("输出结果：\n\(out)\n执行耗时：\(res.elapsedMs) ms", "Output:\n\(out)\nElapsed: \(res.elapsedMs) ms") + (res.error.isEmpty ? "" : L("\n错误：\(res.error)", "\nError: \(res.error)"))
                                 } else {
-                                    store.studioStrings["sandbox_output"] = "沙盒 RPC 请求失败"
+                                    store.studioStrings["sandbox_output"] = L("沙盒 RPC 请求失败", "Sandbox RPC request failed")
                                 }
                             }
                         } else {
@@ -2498,8 +2648,8 @@ public struct PinnedFeatureStudioView: View {
                     .scrollContentBackground(.hidden)
                     .frame(height: 220)
                     .padding(12)
-                    .background(Color(hex: "#12141C"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .foregroundStyle(Color(hex: "#E6EAF2"))
+                    .background(Color(hex: "#171717"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .foregroundStyle(Color(hex: "#ECECEC"))
                     .colorScheme(.dark)
 
                 HStack(spacing: 10) {
@@ -2508,9 +2658,9 @@ public struct PinnedFeatureStudioView: View {
                         .foregroundStyle(palette.accent)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    MiloPillButton(title: "发送到对话", icon: .SEND_UP) {
+                    MiloPillButton(title: L("发送到对话", "Send to Chat"), icon: .SEND_UP) {
                         store.selectDockItem(SeedData.coreChatId)
-                        store.sendChatMessage("【代码沙盒执行】\n```\(selectedLang)\n\(codeBinding.wrappedValue)\n```\n\(outputText)")
+                        store.sendChatMessage(L("【代码沙盒执行】\n```\(selectedLang)\n\(codeBinding.wrappedValue)\n```\n\(outputText)", "[Code Sandbox]\n```\(selectedLang)\n\(codeBinding.wrappedValue)\n```\n\(outputText)"))
                     }
                 }
                 .padding(12)
@@ -2592,9 +2742,9 @@ public struct PinnedFeatureStudioView: View {
         let elapsedMs = Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000.0
         let msLabel = String(format: "%.2f", max(0.05, elapsedMs))
         if stdoutLines.isEmpty {
-            return "语法解析完成（未捕获 print 输出）\n执行耗时：\(msLabel) ms"
+            return L("语法解析完成（未捕获 print 输出）\n执行耗时：\(msLabel) ms", "Parsed successfully (no print output captured)\nElapsed: \(msLabel) ms")
         }
-        return "输出结果：\(stdoutLines.joined(separator: "\n"))\n执行耗时：\(msLabel) ms · 零警告"
+        return L("输出结果：\(stdoutLines.joined(separator: "\n"))\n执行耗时：\(msLabel) ms · 零警告", "Output: \(stdoutLines.joined(separator: "\n"))\nElapsed: \(msLabel) ms · 0 warnings")
     }
 
     // MARK: - Deep Research Studio (Destination Selector + Persistence)
@@ -2607,7 +2757,7 @@ public struct PinnedFeatureStudioView: View {
 
         MiloSurfaceCard(padding: 20, radius: 18) {
             VStack(alignment: .leading, spacing: 14) {
-                Text("深度研究工作台")
+                Text(L("深度研究工作台", "Deep Research Studio"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
 
@@ -2621,7 +2771,7 @@ public struct PinnedFeatureStudioView: View {
                     }
                 }
 
-                TextField("输入待深入调研的技术主题或架构问题…", text: topicBinding)
+                TextField(L("输入待深入调研的技术主题或架构问题…", "Enter a technical topic or architecture question to research…"), text: topicBinding)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(12)
@@ -2629,13 +2779,13 @@ public struct PinnedFeatureStudioView: View {
                     .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
 
                 HStack(spacing: 8) {
-                    Text("派发目标：")
+                    Text(L("派发目标：", "Send to:"))
                         .font(.system(size: MiloTypography.sm, weight: .medium))
                         .foregroundStyle(palette.textSecondary)
-                    MiloPillButton(title: "主对话会话", icon: .CHAT, isActive: targetDest == "chat" || !hasActiveBot) {
+                    MiloPillButton(title: L("主对话会话", "Main Chat"), icon: .CHAT, isActive: targetDest == "chat" || !hasActiveBot) {
                         store.studioStrings["research_target"] = "chat"
                     }
-                    MiloPillButton(title: "当前 Bot 对话", icon: .BOT, isActive: targetDest == "bot" && hasActiveBot) {
+                    MiloPillButton(title: L("当前 Bot 对话", "Active Bot Chat"), icon: .BOT, isActive: targetDest == "bot" && hasActiveBot) {
                         store.studioStrings["research_target"] = "bot"
                     }
                     .disabled(!hasActiveBot)
@@ -2643,9 +2793,11 @@ public struct PinnedFeatureStudioView: View {
                 }
 
                 HStack(spacing: 10) {
-                    Button("启动多 Agent 深度研究") {
+                    Button(L("启动多 Agent 深度研究", "Start Multi-Agent Research")) {
                         let q = topicBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let prompt = q.isEmpty ? "/agents 调研本地化高性能原生桌面架构最佳实践" : "/agents 深度调研：\(q)"
+                        let prompt = q.isEmpty
+                            ? L("/agents 调研本地化高性能原生桌面架构最佳实践", "/agents Research best practices for local high-performance native desktop architecture")
+                            : L("/agents 深度调研：\(q)", "/agents Deep research: \(q)")
                         if targetDest == "bot", let cid = store.state.activeBotConversationId {
                             store.selectDockItem(SeedData.coreBotId)
                             store.sendBotConversationMessage(cid, text: prompt)
@@ -2661,9 +2813,9 @@ public struct PinnedFeatureStudioView: View {
                     .frame(height: 38)
                     .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
 
-                    MiloPillButton(title: isRunningResearch ? "正在调研…" : "本机生成研究简报", icon: .GLOBE) {
+                    MiloPillButton(title: isRunningResearch ? L("正在调研…", "Researching…") : L("本机生成研究简报", "Generate Local Brief"), icon: .GLOBE) {
                         let q = topicBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let query = q.isEmpty ? "本地化高性能原生桌面架构最佳实践" : q
+                        let query = q.isEmpty ? L("本地化高性能原生桌面架构最佳实践", "Best practices for local high-performance native desktop architecture") : q
                         guard !isRunningResearch else { return }
                         isRunningResearch = true
                         Task { @MainActor in
@@ -2672,17 +2824,19 @@ public struct PinnedFeatureStudioView: View {
                             if let txt = res?.text, !txt.isEmpty {
                                 store.studioStrings["research_report"] = txt
                             } else {
-                                store.studioStrings["research_report"] = res?.error ?? "守护进程未连接"
+                                store.studioStrings["research_report"] = res?.error ?? L("守护进程未连接", "Daemon disconnected")
                             }
                         }
                     }
 
-                    MiloPillButton(title: "复制研究指令", icon: .COPY) {
+                    MiloPillButton(title: L("复制研究指令", "Copy Prompt"), icon: .COPY) {
                         let q = topicBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
-                        let prompt = q.isEmpty ? "/agents 调研本地化高性能原生桌面架构最佳实践" : "/agents 深度调研：\(q)"
+                        let prompt = q.isEmpty
+                            ? L("/agents 调研本地化高性能原生桌面架构最佳实践", "/agents Research best practices for local high-performance native desktop architecture")
+                            : L("/agents 深度调研：\(q)", "/agents Deep research: \(q)")
                         NSPasteboard.general.clearContents()
                         NSPasteboard.general.setString(prompt, forType: .string)
-                        store.showToast("已复制研究指令")
+                        store.showToast(L("已复制研究指令", "Research prompt copied"))
                     }
                 }
 
@@ -2720,11 +2874,30 @@ public struct MiniProgramModalView: View {
     @State private var apiMethod = "GET"
     @State private var apiBody = ""
 
-    private let promptTemplates: [(title: String, body: String)] = [
-        ("代码架构梳理", "请从模块化、耦合度与可测试性三个维度给出当前工程改进清单。"),
-        ("极简设计审查", "核对字号对比度、圆角层次与留白比例，剔除冗余线框。"),
-        ("快速周报整理", "将本周主要进展整理为「已完成 / 进行中 / 下周计划」三段摘要。")
-    ]
+    private var promptTemplates: [(title: String, body: String)] {
+        [
+            (
+                L("代码架构梳理", "Architecture Review"),
+                L("请从模块化、耦合度与可测试性三个维度给出当前工程改进清单。", "Provide an improvement checklist covering modularity, coupling, and testability for the current codebase.")
+            ),
+            (
+                L("极简设计审查", "Minimal UI Audit"),
+                L("核对字号对比度、圆角层次与留白比例，剔除冗余线框。", "Review typography contrast, corner hierarchy, and whitespace balance; remove redundant borders.")
+            ),
+            (
+                L("快速周报整理", "Weekly Update"),
+                L("将本周主要进展整理为「已完成 / 进行中 / 下周计划」三段摘要。", "Summarize this week's progress into three sections: Completed, In Progress, and Next Week.")
+            )
+        ]
+    }
+
+    private func localizedTranslateTarget(_ target: String) -> String {
+        switch target {
+        case "中文": return L("中文", "Chinese")
+        case "学术润色": return L("学术润色", "Academic Polish")
+        default: return target
+        }
+    }
 
     public init(store: AppStore, item: MiniProgramItem) {
         self.store = store
@@ -2743,10 +2916,10 @@ public struct MiniProgramModalView: View {
                     }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(item.name)
+                    Text(localizedMiniProgramName(item))
                         .font(.system(size: MiloTypography.lg, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
-                    Text("\(item.category) · \(item.summary)")
+                    Text("\(localizedMiniProgramCategory(item.category)) · \(localizedMiniProgramSummary(item))")
                         .font(.system(size: MiloTypography.xs))
                         .foregroundStyle(palette.textSecondary)
                 }
@@ -2769,7 +2942,7 @@ public struct MiniProgramModalView: View {
 
             HStack(spacing: 10) {
                 if item.id != "mp_token" {
-                    MiloPillButton(title: isRunningAsync ? "执行中…" : "运行执行", icon: .SPARKLE, isActive: true) {
+                    MiloPillButton(title: isRunningAsync ? L("执行中…", "Running…") : L("运行执行", "Run"), icon: .SPARKLE, isActive: true) {
                         runActionOutput()
                     }
                     .disabled(isRunningAsync)
@@ -2780,18 +2953,18 @@ public struct MiniProgramModalView: View {
                 let payload = resolvedSendPayload()
                 if !payload.isEmpty {
                     if let cid = store.state.activeBotConversationId {
-                        MiloPillButton(title: "发送到当前 Bot") {
+                        MiloPillButton(title: L("发送到当前 Bot", "Send to Active Bot")) {
                             store.selectDockItem(SeedData.coreBotId)
                             store.sendBotConversationMessage(cid, text: payload, miniProgramTag: item.name)
                             store.closeMiniProgram()
-                            store.showToast("已回传到 Bot 对话")
+                            store.showToast(L("已回传到 Bot 对话", "Sent to Bot chat"))
                         }
                     }
-                    MiloPillButton(title: "发送到当前对话", icon: .SEND_UP, isActive: true) {
+                    MiloPillButton(title: L("发送到当前对话", "Send to Chat"), icon: .SEND_UP, isActive: true) {
                         store.selectDockItem(SeedData.coreChatId)
-                        store.sendChatMessage("[\(item.name)]\n\(payload)")
+                        store.sendChatMessage("[\(localizedMiniProgramName(item))]\n\(payload)")
                         store.closeMiniProgram()
-                        store.showToast("已回传到当前对话")
+                        store.showToast(L("已回传到当前对话", "Sent to current chat"))
                     }
                 }
             }
@@ -2847,7 +3020,7 @@ public struct MiniProgramModalView: View {
                 if let txt = res?.text, !txt.isEmpty {
                     outputText = txt
                 } else {
-                    outputText = res?.error ?? "守护进程未连接：可点右下角发送主会话处理"
+                    outputText = res?.error ?? L("守护进程未连接：可点右下角发送主会话处理", "Daemon disconnected: click Send to Chat below to process with the main model")
                 }
             }
             return
@@ -2875,10 +3048,10 @@ public struct MiniProgramModalView: View {
                 let res = await store.executeHTTPProxy(method: apiMethod, url: urlOnly, headers: ["Accept": "application/json"], body: apiBody)
                 isRunningAsync = false
                 if let res {
-                    let head = "HTTP \(res.status) · \(res.elapsedMs) ms" + (res.error.isEmpty ? "" : " · 错误：\(res.error)")
+                    let head = "HTTP \(res.status) · \(res.elapsedMs) ms" + (res.error.isEmpty ? "" : L(" · 错误：\(res.error)", " · Error: \(res.error)"))
                     outputText = "\(head)\n\n\(String(res.body.prefix(3000)))"
                 } else {
-                    outputText = "请求执行失败"
+                    outputText = L("请求执行失败", "Request failed")
                 }
             }
             return
@@ -2893,9 +3066,9 @@ public struct MiniProgramModalView: View {
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 16) {
-                Text("字符 \(inputText.count)")
-                Text("估算 \(estTokens) Tokens")
-                Text("约 $\(estCost)")
+                Text(L("字符 \(inputText.count)", "Chars \(inputText.count)"))
+                Text(L("估算 \(estTokens) Tokens", "Est. \(estTokens) Tokens"))
+                Text(L("约 $\(estCost)", "~$\(estCost)"))
                 Spacer()
             }
             .font(.system(size: MiloTypography.sm, weight: .semibold).monospacedDigit())
@@ -2957,22 +3130,22 @@ public struct MiniProgramModalView: View {
     private func outputResultCard(height: CGFloat) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("输出结果")
+                Text(L("输出结果", "Output"))
                     .font(.system(size: MiloTypography.xs, weight: .semibold))
-                    .foregroundStyle(Color(hex: "#94A3B8"))
+                    .foregroundStyle(Color(hex: "#8E8E8E"))
                 Spacer()
                 Button {
                     let pb = NSPasteboard.general
                     pb.clearContents()
                     pb.setString(outputText, forType: .string)
-                    store.showToast("已复制输出结果")
+                    store.showToast(L("已复制输出结果", "Output copied"))
                 } label: {
                     HStack(spacing: 4) {
                         MiloIconView(.COPY, size: 13)
-                        Text("复制")
+                        Text(L("复制", "Copy"))
                             .font(.system(size: MiloTypography.xs, weight: .medium))
                     }
-                    .foregroundStyle(Color(hex: "#CBD5E1"))
+                    .foregroundStyle(Color(hex: "#B4B4B4"))
                     .padding(.horizontal, 8)
                     .frame(height: 22)
                     .background(Color.white.opacity(0.08), in: Capsule())
@@ -2989,8 +3162,8 @@ public struct MiniProgramModalView: View {
             .frame(height: height)
         }
         .padding(12)
-        .background(Color(hex: "#12141C"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .foregroundStyle(Color(hex: "#E6EAF2"))
+        .background(Color(hex: "#171717"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .foregroundStyle(Color(hex: "#ECECEC"))
         .colorScheme(.dark)
     }
 
@@ -2999,27 +3172,27 @@ public struct MiniProgramModalView: View {
         VStack(alignment: .leading, spacing: 12) {
             if item.id == "mp_regex" {
                 HStack(spacing: 8) {
-                    TextField("正则表达式…", text: $regexPattern)
+                    TextField(L("正则表达式…", "Regular expression…"), text: $regexPattern)
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.mono, design: .monospaced))
                         .padding(.horizontal, 10)
                         .frame(height: 32)
                         .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
-                    MiloPillButton(title: "忽略大小写", isActive: regexCaseInsensitive) {
+                    MiloPillButton(title: L("忽略大小写", "Case Insensitive"), isActive: regexCaseInsensitive) {
                         regexCaseInsensitive.toggle()
                     }
                 }
             } else if item.id == "mp_json" {
                 HStack(spacing: 8) {
-                    MiloPillButton(title: "格式化美化", isActive: !jsonMinify) { jsonMinify = false }
-                    MiloPillButton(title: "单行压缩", isActive: jsonMinify) { jsonMinify = true }
+                    MiloPillButton(title: L("格式化美化", "Pretty Print"), isActive: !jsonMinify) { jsonMinify = false }
+                    MiloPillButton(title: L("单行压缩", "Minify"), isActive: jsonMinify) { jsonMinify = true }
                     Spacer()
                 }
             } else if item.id == "mp_translate" {
                 HStack(spacing: 8) {
                     ForEach(["中文", "English", "学术润色"], id: \.self) { target in
-                        MiloPillButton(title: target, isActive: translateTarget == target) {
+                        MiloPillButton(title: localizedTranslateTarget(target), isActive: translateTarget == target) {
                             translateTarget = target
                         }
                     }
@@ -3062,7 +3235,7 @@ public struct MiniProgramModalView: View {
         case "mp_json":
             return "{\"engine\":\"Swift 6\",\"zeroWebView\":true,\"models\":[\"Claude 4.6\",\"GPT-5.4\"]}"
         case "mp_regex":
-            return "发布日志：\n2026-11-29T22:30:00Z 修复持久化竞态\n2026-11-30T09:15:00Z 完成桌面测试"
+            return L("发布日志：\n2026-11-29T22:30:00Z 修复持久化竞态\n2026-11-30T09:15:00Z 完成桌面测试", "Release Log:\n2026-11-29T22:30:00Z Fix persistence race\n2026-11-30T09:15:00Z Complete desktop tests")
         case "mp_translate":
             return "Quiet luxury desktop workspace with crisp Swiss-grid hierarchy."
         case "mp_prompt":
@@ -3070,9 +3243,9 @@ public struct MiniProgramModalView: View {
         case "mp_api":
             return "https://httpbin.org/get"
         case "mp_todo":
-            return "- 核对桌面与移动端 UI 一致性\n- 运行 Swift release 构建验证\n- 导出最新版本安装包"
+            return L("- 核对桌面与移动端 UI 一致性\n- 运行 Swift release 构建验证\n- 导出最新版本安装包", "- Verify desktop & mobile UI parity\n- Run Swift release build verification\n- Export latest installer package")
         default:
-            return "请围绕「\(item.name)」整理当前会话核心输入内容。"
+            return L("请围绕「\(item.name)」整理当前会话核心输入内容。", "Organize key context from this session for \"\(localizedMiniProgramName(item))\".")
         }
     }
 
@@ -3087,14 +3260,14 @@ public struct MiniProgramModalView: View {
         switch item.id {
         case "mp_json":
             let raw = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let data = raw.data(using: .utf8) else { return "错误：无效 UTF-8 输入" }
+            guard let data = raw.data(using: .utf8) else { return L("错误：无效 UTF-8 输入", "Error: Invalid UTF-8 input") }
             do {
                 let obj = try JSONSerialization.jsonObject(with: data)
                 let opts: JSONSerialization.WritingOptions = jsonMinify ? [.sortedKeys] : [.prettyPrinted, .sortedKeys]
                 let formatted = try JSONSerialization.data(withJSONObject: obj, options: opts)
-                return String(data: formatted, encoding: .utf8) ?? "校验通过"
+                return String(data: formatted, encoding: .utf8) ?? L("校验通过", "Valid JSON")
             } catch {
-                return "JSON 解析失败：\(error.localizedDescription)"
+                return L("JSON 解析失败：\(error.localizedDescription)", "JSON parse error: \(error.localizedDescription)")
             }
         case "mp_regex":
             do {
@@ -3102,25 +3275,25 @@ public struct MiniProgramModalView: View {
                 let regex = try NSRegularExpression(pattern: regexPattern, options: opts)
                 let ns = inputText as NSString
                 let matches = regex.matches(in: inputText, range: NSRange(location: 0, length: ns.length))
-                if matches.isEmpty { return "匹配结果：0 处命中" }
+                if matches.isEmpty { return L("匹配结果：0 处命中", "Matches: 0 found") }
                 let preview = matches.prefix(12).enumerated().map { idx, m in
                     "#\(idx + 1) [\(m.range.location)..<\(m.range.location + m.range.length)]: \(ns.substring(with: m.range))"
                 }
-                return "共匹配 \(matches.count) 处：\n" + preview.joined(separator: "\n")
+                return L("共匹配 \(matches.count) 处：\n", "Found \(matches.count) matches:\n") + preview.joined(separator: "\n")
             } catch {
-                return "正则表达式语法错误：\(error.localizedDescription)"
+                return L("正则表达式语法错误：\(error.localizedDescription)", "Regex syntax error: \(error.localizedDescription)")
             }
         case "mp_translate":
             let clean = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return "[\(translateTarget) 本地预处理]\n\(clean)\n\n提示：点击下方「发送到对话」将交由当前主模型完成高质量母语译文。"
+            return L("[\(translateTarget) 本地预处理]\n\(clean)\n\n提示：点击下方「发送到对话」将交由当前主模型完成高质量母语译文。", "[\(localizedTranslateTarget(translateTarget)) Local Preview]\n\(clean)\n\nTip: Click \"Send to Chat\" below to translate with the active model.")
         case "mp_token":
             let chars = inputText.count
             let est = NativeComputeKernel.estimateTokens(inputText)
-            return "字符数：\(chars)\n实测 Tokens（C++ NEON）：\(est) tokens"
+            return L("字符数：\(chars)\n实测 Tokens（C++ NEON）：\(est) tokens", "Characters: \(chars)\nEstimated Tokens (C++ NEON): \(est) tokens")
         case "mp_prompt":
             return inputText
         default:
-            return "[\(item.name) 已整理]\n\(inputText)"
+            return L("[\(item.name) 已整理]\n\(inputText)", "[\(localizedMiniProgramName(item)) Prepared]\n\(inputText)")
         }
     }
 }
@@ -3214,11 +3387,11 @@ private struct StudioArtworkCardView<Poster: View>: View {
                 .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
 
             HStack(spacing: 6) {
-                Text(art.providerUsed ?? art.styleLabel)
+                Text(art.providerUsed ?? localizedArtStyle(art.styleLabel))
                     .font(.system(size: MiloTypography.xs, weight: .semibold))
                     .foregroundStyle(palette.accent)
                     .lineLimit(1)
-                Text("· \(art.aspectLabel) · \(art.createdAt)")
+                Text("· \(art.aspectLabel) · \(BotTimeFormat.formatStudioArtworkTime(art))")
                     .font(.system(size: MiloTypography.xs))
                     .foregroundStyle(palette.textMuted)
                     .lineLimit(1)
@@ -3226,11 +3399,11 @@ private struct StudioArtworkCardView<Poster: View>: View {
             }
 
             HStack(spacing: 8) {
-                MiloPillButton(title: "导出 PNG") {
+                MiloPillButton(title: L("导出 PNG", "Export PNG")) {
                     onExportPNG(displayImg)
                 }
                 Spacer(minLength: 4)
-                MiloPillButton(title: "发送到对话", icon: .SEND_UP, isActive: true) {
+                MiloPillButton(title: L("发送到对话", "Send to Chat"), icon: .SEND_UP, isActive: true) {
                     onSendToChat(displayImg)
                 }
             }

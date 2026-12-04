@@ -1,9 +1,23 @@
 import AppKit
 import CoreGraphics
+import Foundation
 import SwiftUI
 
-/// Native renderer for the Milo brand mark (matching the Android launcher icon) and macOS squircle app icon.
+/// Visual appearance variants for the Milo brand mark and app icon.
+public enum MiloIconAppearance: String, CaseIterable, Sendable {
+    case light
+    case dark
+    case tinted
+}
+
+/// Native renderer for the Milo brand mark (matching the Android adaptive icon) and macOS squircle app icon.
 public enum MiloAppIcon {
+    /// Visual centroid of the 100×100 Grokbot silhouette (x ∈ [10, 90], y ∈ [11.75, 90]).
+    public static let silhouetteCentroid = CGPoint(x: 50.0, y: 50.875)
+
+    /// Enlarged proportion of the 100×100 silhouette inside a squircle frame (~75.2% width, ~73.6% height).
+    public static let squircleMarkScale: CGFloat = 0.94
+
     private static func addSilhouettePaths(to path: CGMutablePath) {
         // Head superellipse
         path.move(to: CGPoint(x: 87.00, y: 55.00))
@@ -84,7 +98,143 @@ public enum MiloAppIcon {
         }
     }
 
-    public static func drawBrandMark(in ctx: CGContext, size: CGFloat, includeSquircleBackground: Bool) {
+    private static func drawBackgroundGradient(
+        in ctx: CGContext,
+        rect: CGRect,
+        colorSpace: CGColorSpace,
+        isDark: Bool
+    ) {
+        let bgColors: CFArray = isDark
+            ? ([
+                CGColor(red: 0x22 / 255.0, green: 0x24 / 255.0, blue: 0x2E / 255.0, alpha: 1.0),
+                CGColor(red: 0x11 / 255.0, green: 0x12 / 255.0, blue: 0x18 / 255.0, alpha: 1.0)
+            ] as CFArray)
+            : ([
+                CGColor(red: 0.985, green: 0.988, blue: 0.996, alpha: 1.0),
+                CGColor(red: 0.935, green: 0.942, blue: 0.965, alpha: 1.0)
+            ] as CFArray)
+        if let bgGrad = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0.0, 1.0]) {
+            ctx.drawLinearGradient(
+                bgGrad,
+                start: CGPoint(x: rect.midX, y: rect.maxY),
+                end: CGPoint(x: rect.midX, y: rect.minY),
+                options: []
+            )
+        }
+    }
+
+    private static func drawSilhouetteMark(
+        in ctx: CGContext,
+        contentBox: CGRect,
+        canvasSize: CGFloat,
+        markScale: CGFloat,
+        colorSpace: CGColorSpace,
+        appearance: MiloIconAppearance
+    ) {
+        // Flip coordinates so SVG top-left coordinates render ears pointing UP
+        ctx.saveGState()
+        ctx.translateBy(x: 0, y: canvasSize)
+        ctx.scaleBy(x: 1, y: -1)
+
+        // Mirror contentBox Y into flipped coordinates
+        let flippedBox = CGRect(
+            x: contentBox.minX,
+            y: canvasSize - contentBox.maxY,
+            width: contentBox.width,
+            height: contentBox.height
+        )
+        let groupScale = flippedBox.width * markScale / 100.0
+        ctx.translateBy(
+            x: flippedBox.midX - silhouetteCentroid.x * groupScale,
+            y: flippedBox.midY - silhouetteCentroid.y * groupScale
+        )
+        ctx.scaleBy(x: groupScale, y: groupScale)
+
+        let bodyPath = CGMutablePath()
+        addSilhouettePaths(to: bodyPath)
+
+        switch appearance {
+        case .light:
+            ctx.saveGState()
+            ctx.addPath(bodyPath)
+            ctx.clip()
+            let gradColors = [
+                CGColor(red: 0x3B / 255.0, green: 0x3D / 255.0, blue: 0x45 / 255.0, alpha: 1.0),
+                CGColor(red: 0x17 / 255.0, green: 0x19 / 255.0, blue: 0x22 / 255.0, alpha: 1.0),
+                CGColor(red: 0x14 / 255.0, green: 0x16 / 255.0, blue: 0x1F / 255.0, alpha: 1.0)
+            ] as CFArray
+            if let bodyGrad = CGGradient(colorsSpace: colorSpace, colors: gradColors, locations: [0.0, 0.62, 1.0]) {
+                ctx.drawRadialGradient(
+                    bodyGrad,
+                    startCenter: CGPoint(x: 36.0, y: 28.0),
+                    startRadius: 0.0,
+                    endCenter: CGPoint(x: 36.0, y: 28.0),
+                    endRadius: 64.0,
+                    options: [.drawsAfterEndLocation]
+                )
+            }
+            ctx.restoreGState()
+
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            addTwinCapsuleEyes(to: ctx)
+            ctx.fillPath()
+
+        case .dark:
+            ctx.saveGState()
+            ctx.addPath(bodyPath)
+            ctx.clip()
+            let gradColors = [
+                CGColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0),
+                CGColor(red: 0xED / 255.0, green: 0xEF / 255.0, blue: 0xF5 / 255.0, alpha: 1.0),
+                CGColor(red: 0xCB / 255.0, green: 0xD0 / 255.0, blue: 0xDC / 255.0, alpha: 1.0)
+            ] as CFArray
+            if let bodyGrad = CGGradient(colorsSpace: colorSpace, colors: gradColors, locations: [0.0, 0.62, 1.0]) {
+                ctx.drawRadialGradient(
+                    bodyGrad,
+                    startCenter: CGPoint(x: 36.0, y: 28.0),
+                    startRadius: 0.0,
+                    endCenter: CGPoint(x: 36.0, y: 28.0),
+                    endRadius: 64.0,
+                    options: [.drawsAfterEndLocation]
+                )
+            }
+            ctx.restoreGState()
+
+            ctx.setFillColor(CGColor(red: 0x15 / 255.0, green: 0x17 / 255.0, blue: 0x1E / 255.0, alpha: 1.0))
+            addTwinCapsuleEyes(to: ctx)
+            ctx.fillPath()
+
+        case .tinted:
+            // Pure white silhouette with transparent cutout eyes for Liquid Glass tinted/clear appearances.
+            ctx.saveGState()
+            ctx.addPath(bodyPath)
+            ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+            ctx.fillPath()
+
+            ctx.setBlendMode(.clear)
+            addTwinCapsuleEyes(to: ctx)
+            ctx.fillPath()
+            ctx.restoreGState()
+        }
+
+        ctx.restoreGState()
+    }
+
+    private static func addTwinCapsuleEyes(to ctx: CGContext) {
+        let leftEye = CGPath(roundedRect: CGRect(x: 36.95, y: 40.75, width: 7.60, height: 18.50), cornerWidth: 3.80, cornerHeight: 3.80, transform: nil)
+        let rightEye = CGPath(roundedRect: CGRect(x: 55.45, y: 40.75, width: 7.60, height: 18.50), cornerWidth: 3.80, cornerHeight: 3.80, transform: nil)
+        ctx.addPath(leftEye)
+        ctx.addPath(rightEye)
+    }
+
+    /// Draws the Milo app icon (macOS squircle with drop shadow when `includeSquircleBackground` is true,
+    /// or full-bleed mark when false), adapting cleanly to Light and Dark mode.
+    public static func drawBrandMark(
+        in ctx: CGContext,
+        size: CGFloat,
+        includeSquircleBackground: Bool,
+        isDark: Bool = false
+    ) {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
 
         if includeSquircleBackground {
@@ -98,91 +248,88 @@ public enum MiloAppIcon {
             ctx.setShadow(
                 offset: CGSize(width: 0, height: -size * 0.018),
                 blur: size * 0.036,
-                color: CGColor(red: 0, green: 0, blue: 0, alpha: 0.26)
+                color: CGColor(red: 0, green: 0, blue: 0, alpha: isDark ? 0.42 : 0.26)
             )
             ctx.addPath(sqPath)
-            ctx.setFillColor(CGColor(red: 0.969, green: 0.973, blue: 0.984, alpha: 1.0))
+            ctx.setFillColor(
+                isDark
+                    ? CGColor(red: 0x16 / 255.0, green: 0x17 / 255.0, blue: 0x1E / 255.0, alpha: 1.0)
+                    : CGColor(red: 0.969, green: 0.973, blue: 0.984, alpha: 1.0)
+            )
             ctx.fillPath()
             ctx.restoreGState()
 
-            // Subtle porcelain gradient matching Android ic_launcher_background #F7F8FB
+            // Porcelain Light or Obsidian Dark gradient fill
             ctx.saveGState()
             ctx.addPath(sqPath)
             ctx.clip()
-            let bgColors = [
-                CGColor(red: 0.985, green: 0.988, blue: 0.996, alpha: 1.0),
-                CGColor(red: 0.935, green: 0.942, blue: 0.965, alpha: 1.0)
-            ] as CFArray
-            if let bgGrad = CGGradient(colorsSpace: colorSpace, colors: bgColors, locations: [0.0, 1.0]) {
-                ctx.drawLinearGradient(
-                    bgGrad,
-                    start: CGPoint(x: sqRect.midX, y: sqRect.maxY),
-                    end: CGPoint(x: sqRect.midX, y: sqRect.minY),
-                    options: []
-                )
-            }
+            drawBackgroundGradient(in: ctx, rect: sqRect, colorSpace: colorSpace, isDark: isDark)
             ctx.restoreGState()
 
-            // Crisp hairline border
+            // Crisp hairline rim border
             ctx.saveGState()
             ctx.addPath(sqPath)
-            ctx.setStrokeColor(CGColor(red: 0, green: 0, blue: 0, alpha: 0.09))
+            ctx.setStrokeColor(
+                isDark
+                    ? CGColor(red: 1, green: 1, blue: 1, alpha: 0.14)
+                    : CGColor(red: 0, green: 0, blue: 0, alpha: 0.09)
+            )
             ctx.setLineWidth(max(1.0, size * 0.008))
             ctx.strokePath()
             ctx.restoreGState()
-        }
 
-        // Flip coordinates inside container so SVG top-left coordinates render ears pointing UP
-        ctx.saveGState()
-        ctx.translateBy(x: 0, y: size)
-        ctx.scaleBy(x: 1, y: -1)
-
-        // Android 108x108 viewport + group scale 0.66 & translate(21, 21) -> mapped into squircle area
-        let contentBox: CGRect = includeSquircleBackground
-            ? CGRect(x: size * 0.092, y: size * 0.092, width: size * 0.816, height: size * 0.816)
-            : CGRect(x: 0, y: 0, width: size, height: size)
-
-        let viewportScale = contentBox.width / 108.0
-        ctx.translateBy(x: contentBox.minX + 21.0 * viewportScale, y: contentBox.minY + 21.0 * viewportScale)
-        let groupScale = viewportScale * 0.66
-        ctx.scaleBy(x: groupScale, y: groupScale)
-
-        let bodyPath = CGMutablePath()
-        addSilhouettePaths(to: bodyPath)
-
-        ctx.saveGState()
-        ctx.addPath(bodyPath)
-        ctx.clip()
-
-        let gradColors = [
-            CGColor(red: 0x3B / 255.0, green: 0x3D / 255.0, blue: 0x45 / 255.0, alpha: 1.0),
-            CGColor(red: 0x17 / 255.0, green: 0x19 / 255.0, blue: 0x22 / 255.0, alpha: 1.0),
-            CGColor(red: 0x14 / 255.0, green: 0x16 / 255.0, blue: 0x1F / 255.0, alpha: 1.0)
-        ] as CFArray
-        if let bodyGrad = CGGradient(colorsSpace: colorSpace, colors: gradColors, locations: [0.0, 0.62, 1.0]) {
-            ctx.drawRadialGradient(
-                bodyGrad,
-                startCenter: CGPoint(x: 36.0, y: 28.0),
-                startRadius: 0.0,
-                endCenter: CGPoint(x: 36.0, y: 28.0),
-                endRadius: 64.0,
-                options: [.drawsAfterEndLocation]
+            drawSilhouetteMark(
+                in: ctx,
+                contentBox: sqRect,
+                canvasSize: size,
+                markScale: squircleMarkScale,
+                colorSpace: colorSpace,
+                appearance: isDark ? .dark : .light
+            )
+        } else {
+            let fullRect = CGRect(x: 0, y: 0, width: size, height: size)
+            drawSilhouetteMark(
+                in: ctx,
+                contentBox: fullRect,
+                canvasSize: size,
+                markScale: squircleMarkScale,
+                colorSpace: colorSpace,
+                appearance: isDark ? .dark : .light
             )
         }
-        ctx.restoreGState()
-
-        // Signature upright Grokbot twin white capsule eyes
-        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        let leftEye = CGPath(roundedRect: CGRect(x: 36.95, y: 40.75, width: 7.60, height: 18.50), cornerWidth: 3.80, cornerHeight: 3.80, transform: nil)
-        let rightEye = CGPath(roundedRect: CGRect(x: 55.45, y: 40.75, width: 7.60, height: 18.50), cornerWidth: 3.80, cornerHeight: 3.80, transform: nil)
-        ctx.addPath(leftEye)
-        ctx.addPath(rightEye)
-        ctx.fillPath()
-
-        ctx.restoreGState()
     }
 
-    private static func makeBitmapRep(pixelSize: Int, includeSquircleBackground: Bool) -> NSBitmapImageRep? {
+    /// Draws a full-bleed background + enlarged centered silhouette (no outer Dock shadow inset),
+    /// ideal for in-app SwiftUI emblems (`MiloBrandEmblemView`) that apply their own squircle clip and shadow.
+    public static func drawFullBleedEmblem(in ctx: CGContext, size: CGFloat, isDark: Bool) {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let fullRect = CGRect(x: 0, y: 0, width: size, height: size)
+        drawBackgroundGradient(in: ctx, rect: fullRect, colorSpace: colorSpace, isDark: isDark)
+        drawSilhouetteMark(
+            in: ctx,
+            contentBox: fullRect,
+            canvasSize: size,
+            markScale: squircleMarkScale,
+            colorSpace: colorSpace,
+            appearance: isDark ? .dark : .light
+        )
+    }
+
+    /// Draws only the enlarged centered silhouette on a transparent full-bleed canvas for Icon Composer layers.
+    public static func drawMarkLayer(in ctx: CGContext, size: CGFloat, appearance: MiloIconAppearance) {
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let fullRect = CGRect(x: 0, y: 0, width: size, height: size)
+        drawSilhouetteMark(
+            in: ctx,
+            contentBox: fullRect,
+            canvasSize: size,
+            markScale: squircleMarkScale,
+            colorSpace: colorSpace,
+            appearance: appearance
+        )
+    }
+
+    private static func makeBitmapRep(pixelSize: Int, draw: (CGContext, CGFloat) -> Void) -> NSBitmapImageRep? {
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil,
             pixelsWide: pixelSize,
@@ -203,41 +350,180 @@ public enum MiloAppIcon {
         NSGraphicsContext.current = nsCtx
         let cg = nsCtx.cgContext
         cg.clear(CGRect(x: 0, y: 0, width: pixelSize, height: pixelSize))
-        drawBrandMark(in: cg, size: CGFloat(pixelSize), includeSquircleBackground: includeSquircleBackground)
+        draw(cg, CGFloat(pixelSize))
         NSGraphicsContext.restoreGraphicsState()
         return rep
     }
 
-    public static func makePNGData(pixelSize: Int, includeSquircleBackground: Bool = true) -> Data? {
-        makeBitmapRep(pixelSize: pixelSize, includeSquircleBackground: includeSquircleBackground)?
-            .representation(using: .png, properties: [:])
+    public static func makePNGData(
+        pixelSize: Int,
+        includeSquircleBackground: Bool = true,
+        isDark: Bool = false
+    ) -> Data? {
+        makeBitmapRep(pixelSize: pixelSize) { cg, size in
+            drawBrandMark(in: cg, size: size, includeSquircleBackground: includeSquircleBackground, isDark: isDark)
+        }?.representation(using: .png, properties: [:])
     }
 
-    public static func makeAppIconImage(pixelSize: Int = 512) -> NSImage {
+    public static func makeMarkLayerPNGData(pixelSize: Int, appearance: MiloIconAppearance) -> Data? {
+        makeBitmapRep(pixelSize: pixelSize) { cg, size in
+            drawMarkLayer(in: cg, size: size, appearance: appearance)
+        }?.representation(using: .png, properties: [:])
+    }
+
+    public static func makeAppIconImage(pixelSize: Int = 512, isDark: Bool = false) -> NSImage {
         let img = NSImage(size: NSSize(width: pixelSize, height: pixelSize))
-        if let rep = makeBitmapRep(pixelSize: pixelSize, includeSquircleBackground: true) {
+        if let rep = makeBitmapRep(pixelSize: pixelSize, draw: { cg, size in
+            drawBrandMark(in: cg, size: size, includeSquircleBackground: true, isDark: isDark)
+        }) {
             img.addRepresentation(rep)
         }
         return img
     }
+
+    public static func makeFullBleedEmblemImage(pixelSize: Int = 256, isDark: Bool = false) -> NSImage {
+        let img = NSImage(size: NSSize(width: pixelSize, height: pixelSize))
+        if let rep = makeBitmapRep(pixelSize: pixelSize, draw: { cg, size in
+            drawFullBleedEmblem(in: cg, size: size, isDark: isDark)
+        }) {
+            img.addRepresentation(rep)
+        }
+        return img
+    }
+
+    /// Exports an Apple Icon Composer `.icon` bundle with Porcelain Light, Obsidian Dark, and Tinted/Clear layers
+    /// suitable for compilation via `xcrun actool` into macOS `Assets.car` + fallback `AppIcon.icns`.
+    public static func exportIconComposerBundle(to bundleURL: URL, pixelSize: Int = 1024) throws {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: bundleURL.path) {
+            try fm.removeItem(at: bundleURL)
+        }
+        let assetsURL = bundleURL.appendingPathComponent("Assets", isDirectory: true)
+        try fm.createDirectory(at: assetsURL, withIntermediateDirectories: true)
+
+        let layerSpecs: [(String, MiloIconAppearance)] = [
+            ("milo-mark-light.png", .light),
+            ("milo-mark-dark.png", .dark),
+            ("milo-mark-tinted.png", .tinted)
+        ]
+        for (filename, appearance) in layerSpecs {
+            guard let data = makeMarkLayerPNGData(pixelSize: pixelSize, appearance: appearance) else {
+                throw NSError(
+                    domain: "MiloAppIcon",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to render icon layer \(filename)"]
+                )
+            }
+            try data.write(to: assetsURL.appendingPathComponent(filename), options: .atomic)
+        }
+
+        let manifest: [String: Any] = [
+            "fill-specializations": [
+                [
+                    "value": [
+                        "linear-gradient": [
+                            "srgb:0.98500,0.98800,0.99600,1.00000",
+                            "srgb:0.93500,0.94200,0.96500,1.00000"
+                        ]
+                    ]
+                ],
+                [
+                    "appearance": "dark",
+                    "value": [
+                        "linear-gradient": [
+                            "srgb:0.13333,0.14118,0.18039,1.00000",
+                            "srgb:0.06667,0.07059,0.09412,1.00000"
+                        ]
+                    ]
+                ]
+            ],
+            "groups": [
+                [
+                    "layers": [
+                        [
+                            "image-name": "milo-mark-light.png",
+                            "name": "milo-mark-light",
+                            "hidden-specializations": [
+                                ["value": false],
+                                ["appearance": "dark", "value": true],
+                                ["appearance": "tinted", "value": true]
+                            ]
+                        ],
+                        [
+                            "image-name": "milo-mark-dark.png",
+                            "name": "milo-mark-dark",
+                            "hidden-specializations": [
+                                ["value": true],
+                                ["appearance": "dark", "value": false]
+                            ]
+                        ],
+                        [
+                            "image-name": "milo-mark-tinted.png",
+                            "name": "milo-mark-tinted",
+                            "hidden-specializations": [
+                                ["value": true],
+                                ["appearance": "tinted", "value": false]
+                            ]
+                        ]
+                    ],
+                    "shadow": [
+                        "kind": "neutral",
+                        "opacity": 0.35
+                    ]
+                ]
+            ],
+            "supported-platforms": [
+                "squares": ["macOS"]
+            ]
+        ]
+
+        let jsonData = try JSONSerialization.data(withJSONObject: manifest, options: [.prettyPrinted, .sortedKeys])
+        try jsonData.write(to: bundleURL.appendingPathComponent("icon.json"), options: .atomic)
+    }
+
+    /// Synchronizes the runtime macOS Dock icon.
+    /// - On macOS 26+ when running from a bundled `.app` containing compiled `Assets.car`, leaves `applicationIconImage`
+    ///   unset so macOS natively renders Light / Dark / Clear / Tinted Liquid Glass icons from `Assets.car`.
+    /// - Otherwise (unbundled `swift run` or macOS 14–15), dynamically updates `applicationIconImage` for Light/Dark mode.
+    @MainActor
+    public static func syncRuntimeDockIcon(isDark: Bool) {
+        guard let app = NSApp else { return }
+        if #available(macOS 26.0, *),
+           Bundle.main.bundleURL.pathExtension == "app",
+           Bundle.main.url(forResource: "Assets", withExtension: "car") != nil {
+            if app.applicationIconImage != nil {
+                app.applicationIconImage = nil
+            }
+            return
+        }
+        app.applicationIconImage = makeAppIconImage(pixelSize: 512, isDark: isDark)
+    }
 }
 
 public struct MiloBrandEmblemView: View {
+    @Environment(\.miloPalette) private var palette
     @Environment(\.colorScheme) private var colorScheme
     public var size: CGFloat = 52
     public var framed: Bool = false
 
     @MainActor
-    private static let cachedEmblem: NSImage = MiloAppIcon.makeAppIconImage(pixelSize: 256)
+    private static let cachedLightEmblem: NSImage = MiloAppIcon.makeFullBleedEmblemImage(pixelSize: 256, isDark: false)
+    @MainActor
+    private static let cachedDarkEmblem: NSImage = MiloAppIcon.makeFullBleedEmblemImage(pixelSize: 256, isDark: true)
 
     public init(size: CGFloat = 52, framed: Bool = false) {
         self.size = size
         self.framed = framed
     }
 
+    private var isDark: Bool {
+        palette.isDark || colorScheme == .dark
+    }
+
     public var body: some View {
-        let radius = framed ? size * 0.225 : size * 0.225
-        Image(nsImage: Self.cachedEmblem)
+        let radius = size * 0.225
+        let emblem = isDark ? Self.cachedDarkEmblem : Self.cachedLightEmblem
+        Image(nsImage: emblem)
             .resizable()
             .interpolation(.high)
             .frame(width: size, height: size)
@@ -245,12 +531,12 @@ public struct MiloBrandEmblemView: View {
             .overlay(
                 RoundedRectangle(cornerRadius: radius, style: .continuous)
                     .stroke(
-                        colorScheme == .dark ? Color.white.opacity(0.18) : Color.black.opacity(0.08),
+                        isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.09),
                         lineWidth: 1
                     )
             )
             .shadow(
-                color: colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08),
+                color: isDark ? Color.black.opacity(0.38) : Color.black.opacity(0.10),
                 radius: framed ? 6 : 4,
                 y: 2
             )

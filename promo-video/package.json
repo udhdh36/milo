@@ -1,0 +1,24 @@
+{
+  "name": "milo-promo-video",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "studio": "remotion studio",
+    "render": "remotion render src/index.ts MiloPromoLandscape out/milo-mobile-promo-16x9-1080p60.mp4 --codec=h264 --crf=16 --pixel-format=yuv420p --audio-bitrate=320k",
+    "render:real34": "remotion render src/index.ts MiloPromoReal34 out/milo-mobile-promo-3x4-real-60fps.mp4 --codec=h264 --crf=16 --pixel-format=yuv420p --audio-bitrate=320k",
+    "render:apple34": "remotion render src/index.ts MiloPromoApple34 out/milo-v2.35.7-apple-promo-3x4-60fps.mp4 --codec=h264 --crf=15 --pixel-format=yuv420p --audio-bitrate=320k",
+    "render:full34": "remotion render src/index.ts MiloPromoFull34 out/milo-v2.35.7-full-flagship-3x4-60fps.mp4 --codec=h264 --crf=15 --pixel-format=yuv420p --audio-bitrate=320k",
+    "render:ultimate34": "remotion render src/index.ts MiloPromoUltimate34 out/milo-v2.35.7-ultimate-25feat-3x4-60fps.mp4 --codec=h264 --crf=15 --pixel-format=yuv420p --audio-bitrate=320k"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.548",
+    "@remotion/media": "4.0.548",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "remotion": "4.0.548"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "typescript": "^5.7.0"
+  }
+}

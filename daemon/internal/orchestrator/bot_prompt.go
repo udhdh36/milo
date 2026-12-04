@@ -27,6 +27,7 @@ type BotPromptContext struct {
 	EffectivePermission  string
 	UserProfileMD        string
 	RecalledMemories     []string
+	TeamIntelBrief       string
 	MatchedSkills        []SkillDocument
 	AvailableToolNames   []string
 	EnabledModelsSummary string
@@ -167,6 +168,14 @@ func BuildBotSystemContext(pctx BotPromptContext) string {
 		}
 	}
 
+	if !pctx.InSideChat && (strings.EqualFold(strings.TrimSpace(bot.RoleKind), "DISPATCHER") || pctx.Conv.Kind == "DISPATCHER") && strings.TrimSpace(pctx.TeamIntelBrief) != "" {
+		var intelSB strings.Builder
+		intelSB.WriteString("[CEO 全域团队动态与记忆雷达 · 幕僚长最高视野]\n")
+		intelSB.WriteString("你是最高总控幕僚长（相当于 CEO），天然统览所有下属 Bot 的主线动态与专属记忆（已自动排除旁聊沙盒）。你可以直接基于以下全域情报把握全局、发现跨线冲突，并按需调用 `team_intel_overview` / `team_memory_search` / `team_conversation_read` 深入核查；若从下属情报中提炼出全局规范或用户长期偏好，请主动调用 `user_profile_update` 升格到共享 USER.md：\n\n")
+		intelSB.WriteString(strings.TrimSpace(pctx.TeamIntelBrief))
+		sections = append(sections, strings.TrimSpace(intelSB.String()))
+	}
+
 	if len(pctx.MatchedSkills) > 0 {
 		var skSB strings.Builder
 		skSB.WriteString("[已命中的可复用流程技能 · SKILL.md]\n以下流程SOP与本次任务高度相关，请优先遵循并按实际情况灵活微调：\n")
@@ -249,7 +258,10 @@ func BuildBotSystemContext(pctx BotPromptContext) string {
 		capSB.WriteString("- 查证与上网：查实时资料/新闻/文档 → 先调 `web_search` 再按需 `web_fetch`；需打开动态网页、点按钮、截图或查登录态页面 → 调 `browser_open` / `browser_snapshot` / `browser_act`（持久化浏览器，登录态会长期保留）；**遇到网页需要登录、扫码、2FA、滑块验证码时 → 立即调 `browser_request_takeover` 将竖屏实时网页卡片直接推到用户聊天框中**，绝不要让用户去开远程桌面，也不要索要明文密码。\n")
 		capSB.WriteString("- 工作区与代码：读/搜/改代码优先查证；查仓库 PR/Issue/状态 → 调 `git_status` / `git_diff` / `gh_list_prs` / `gh_list_issues`；搜文档与知识库 → `workspace_rag_search`；跑脚本/沙盒 → `workspace_scripts_list` / `workspace_script_run` / `sandbox_eval`；**用户要求撤回上轮改动 → 立刻调 `workspace_rollback`**。\n")
 		capSB.WriteString("- 协作、精准派工与多模型：评估哪位队友最对口 → `list_teammates` / `plan_dispatch`；单点精准委派 → `ask_teammate`；多领域并行 → `dispatch_teammates_parallel`；多阶段串行接力（如 调研→架构→实现→审查）→ `dispatch_teammates_pipeline`；跨模型盲审第二意见 → `list_models` / `cross_model_debate`。\n")
-		capSB.WriteString("- 主动定时例程：用户说“每天/每周/每小时帮我查…有变化再通知我” → 调 `routine_upsert`（支持 `notify_only_if_changed=true` 静默巡检）。\n")
+		if isDispatcher {
+			capSB.WriteString("- CEO 全域情报汇集：总览所有下属 Bot 记忆、主线进展与项目会话 → `team_intel_overview`；跨全员 Bot 检索长期记忆与踩坑教训 → `team_memory_search`；按需查阅指定队友/群聊近期主对话 → `team_conversation_read`。\n")
+		}
+		capSB.WriteString("- 主动定时例程与主动脉搏：用户说“每天/每周/每小时帮我查…有变化再通知我” → 调 `routine_upsert`（支持 `notify_only_if_changed=true` 静默巡检）；用户要调整主动发有用/有趣消息的条数、免打扰时段、侦察模型、喜好或雷区 → 调 `proactive_config_get` / `proactive_config_update`；用户想立刻体验一条主动消息 → 调 `proactive_preview_now`。\n")
 		capSB.WriteString("- 创意/媒体/接口/本机：发送工作区或附件目录的图片/视频/文件给用户（手机电脑均可直接看和保存）→ `send_attachment`；生成配图 → `generate_image`（会自动附着在回复里）；调外部 HTTP 接口 → `http_request`；查本机日历/提醒/备忘录/剪贴板 → `macos_local_tool`；如挂载了外部 MCP 工具则按需直接调用。\n")
 		fmt.Fprintf(&capSB, "- 本轮可用扩展工具：%s\n", strings.Join(pctx.AvailableToolNames, ", "))
 	}

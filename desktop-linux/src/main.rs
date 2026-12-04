@@ -1,6 +1,8 @@
 mod avatars;
 mod crypto;
 mod daemon;
+pub mod greeting;
+pub mod i18n;
 mod icons;
 mod markdown;
 mod models;
@@ -20,13 +22,18 @@ fn main() {
     if args.len() >= 3 && args[1] == "--export-icons" {
         let dir = PathBuf::from(&args[2]);
         for sz in [64, 128, 256, 512] {
-            let p = dir.join(format!("milo-{sz}.png"));
-            if let Err(e) = icons::export_app_icon_png(&p, sz) {
-                eprintln!("Failed to export {}: {e}", p.display());
+            let p_light = dir.join(format!("milo-{sz}.png"));
+            if let Err(e) = icons::export_app_icon_png(&p_light, sz, false) {
+                eprintln!("Failed to export {}: {e}", p_light.display());
+                std::process::exit(1);
+            }
+            let p_dark = dir.join(format!("milo-{sz}-dark.png"));
+            if let Err(e) = icons::export_app_icon_png(&p_dark, sz, true) {
+                eprintln!("Failed to export {}: {e}", p_dark.display());
                 std::process::exit(1);
             }
         }
-        println!("Exported Milo PNG icons to {}", dir.display());
+        println!("Exported Milo Light/Dark PNG icons to {}", dir.display());
         return;
     }
 

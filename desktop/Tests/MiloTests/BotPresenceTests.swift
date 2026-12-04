@@ -179,4 +179,78 @@ final class BotPresenceTests: XCTestCase {
             .first { $0.id == targetId }!.isProcessExpanded
         XCTAssertEqual(afterCollapse, initialExpanded)
     }
+
+    @MainActor
+    func testBotProactiveConfigWireRoundTripAndStoreClamping() throws {
+        let store = AppStore(inMemory: true)
+        let chief = try XCTUnwrap(store.botById("bot_chief"))
+        XCTAssertEqual(chief.proactiveMode, .SMART)
+        XCTAssertEqual(chief.proactiveDailyLimit, 2)
+
+        XCTAssertTrue(store.updateBotProactiveConfig(
+            chief.id,
+            mode: .IMPORTANT_ONLY,
+            dailyLimit: 99,
+            scoutProvider: "Gemini",
+            scoutModel: "Gemini 3.1 Flash",
+            scoutEffort: .HIGH,
+            scoutPermission: .AUTO_EDIT,
+            scoutFastMode: true,
+            quietHours: "23:00-08:00"
+        ))
+        let updated = try XCTUnwrap(store.botById("bot_chief"))
+        XCTAssertEqual(updated.proactiveMode, .IMPORTANT_ONLY)
+        XCTAssertEqual(updated.proactiveDailyLimit, 12)
+        XCTAssertEqual(updated.proactiveScoutProvider, "Gemini")
+        XCTAssertEqual(updated.proactiveScoutModel, "Gemini 3.1 Flash")
+        XCTAssertEqual(updated.proactiveScoutEffort, .HIGH)
+        XCTAssertEqual(updated.proactiveScoutPermission, .AUTO_EDIT)
+        XCTAssertTrue(updated.proactiveScoutFastMode)
+        XCTAssertEqual(updated.proactiveQuietHours, "23:00-08:00")
+
+        // Clearing scoutModel back to Auto Fast clears scoutProvider too.
+        XCTAssertTrue(store.updateBotProactiveConfig(chief.id, dailyLimit: 0, scoutModel: ""))
+        let autoFast = try XCTUnwrap(store.botById("bot_chief"))
+        XCTAssertEqual(autoFast.proactiveDailyLimit, 1)
+        XCTAssertEqual(autoFast.proactiveScoutProvider, "")
+        XCTAssertEqual(autoFast.proactiveScoutModel, "")
+
+        // Wire round-trip preserves proactive fields on BotContact and proactiveKind on BotChatBubble.
+        let wireBot = WireBotContact(domain: updated)
+        let rawBot = try JSONEncoder().encode(wireBot)
+        let decodedBot = try JSONDecoder().decode(WireBotContact.self, from: rawBot).toDomain()
+        XCTAssertEqual(decodedBot.proactiveMode, .IMPORTANT_ONLY)
+        XCTAssertEqual(decodedBot.proactiveDailyLimit, 12)
+        XCTAssertEqual(decodedBot.proactiveScoutModel, "Gemini 3.1 Flash")
+        XCTAssertEqual(decodedBot.proactiveScoutEffort, .HIGH)
+        XCTAssertEqual(decodedBot.proactiveScoutPermission, .AUTO_EDIT)
+        XCTAssertTrue(decodedBot.proactiveScoutFastMode)
+
+        let bubble = BotChatBubble(
+            id: "ba_pr_test",
+            isFromUser: false,
+            text: "跨 Bot 发现",
+            timestamp: "刚刚",
+            proactiveKind: "ceo_radar"
+        )
+        let rawBubble = try JSONEncoder().encode(WireBotChatBubble(domain: bubble))
+        let decodedBubble = try JSONDecoder().decode(WireBotChatBubble.self, from: rawBubble).toDomain()
+        XCTAssertEqual(decodedBubble.proactiveKind, "ceo_radar")
+        XCTAssertNotNil(localizedProactiveKindBadge(decodedBubble.proactiveKind))
+    }
+
+    func testLocalizedBotCronPresetHumanizesFiveFieldCronWithoutAsterisks() {
+        let zh = localizedBotCronPreset("0 5 * * * · 每日下属工作总结 (台北时间 05:00)", isEnglish: false)
+        XCTAssertEqual(zh, "每天 05:00 · 每日下属工作总结 (台北时间 05:00)")
+        XCTAssertFalse(zh.contains("*"))
+
+        let en = localizedBotCronPreset("0 5 * * * · Daily Team Summary", isEnglish: true)
+        XCTAssertEqual(en, "Daily 05:00 · Daily Team Summary")
+        XCTAssertFalse(en.contains("*"))
+
+        XCTAssertEqual(localizedBotCronPreset("30 9 * * 1-5", isEnglish: false), "工作日 09:30")
+        XCTAssertEqual(localizedBotCronPreset("30 9 * * 1-5", isEnglish: true), "Weekdays 09:30")
+        XCTAssertEqual(localizedBotCronPreset("0 */4 * * *", isEnglish: false), "每 4 小时")
+        XCTAssertEqual(localizedBotCronPreset("每天 09:30 晨间简报", isEnglish: false), "每天 09:30 晨间简报")
+    }
 }

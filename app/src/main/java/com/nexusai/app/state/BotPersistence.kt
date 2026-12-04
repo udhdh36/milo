@@ -14,6 +14,8 @@ import com.nexusai.app.model.BotDiffFile
 import com.nexusai.app.model.BotForwardRecord
 import com.nexusai.app.model.BotGroupTopic
 import com.nexusai.app.model.BotProcessStep
+import com.nexusai.app.model.ProcessStepArg
+import com.nexusai.app.model.BotProactiveMode
 import com.nexusai.app.model.BotQuestionCard
 import com.nexusai.app.model.BotQueuedPrompt
 import com.nexusai.app.model.BotReplyQuote
@@ -50,7 +52,7 @@ import java.util.concurrent.TimeUnit
  */
 object BotPersistence {
     private const val MAGIC = 0x4D424F54 // "MBOT"
-    private const val VERSION = 7
+    private const val VERSION = 11
     private const val FILE_NAME = "bot_workspace_v1.bin"
 
     @Volatile
@@ -267,6 +269,14 @@ object BotPersistence {
         dos.writeBoolean(b.autoUpdateMemory)
         dos.writeLongString(b.memoryUpdatedAt)
         dos.writeLongString(b.replyRhythm.name)
+        dos.writeLongString(b.proactiveMode.name)
+        dos.writeInt(b.proactiveDailyLimit.coerceIn(1, 12))
+        dos.writeLongString(b.proactiveScoutProvider)
+        dos.writeLongString(b.proactiveScoutModel)
+        dos.writeLongString(b.proactiveScoutEffort.name)
+        dos.writeLongString(b.proactiveScoutPermission.name)
+        dos.writeBoolean(b.proactiveScoutFastMode)
+        dos.writeLongString(b.proactiveQuietHours)
     }
 
     private fun readBot(dis: DataInputStream, version: Int = VERSION): BotContact {
@@ -299,6 +309,31 @@ object BotPersistence {
         val autoUpdateMemory = dis.readBoolean()
         val memoryUpdatedAt = dis.readLongString()
         val replyRhythmName = if (version >= 4) dis.readLongString() else BotReplyRhythm.EFFICIENT.name
+        val parsedRoleKind = BotRoleKind.entries.firstOrNull { it.name == roleKindName } ?: BotRoleKind.SPECIALIST
+        val defaultPM = if (parsedRoleKind == BotRoleKind.DISPATCHER || id == "bot_chief") BotProactiveMode.SMART else BotProactiveMode.OFF
+        val proactiveMode = if (version >= 8) {
+            val raw = dis.readLongString()
+            BotProactiveMode.entries.firstOrNull { it.name == raw } ?: defaultPM
+        } else {
+            defaultPM
+        }
+        val proactiveDailyLimit = if (version >= 8) dis.readInt().coerceIn(1, 12) else 2
+        val proactiveScoutProvider = if (version >= 8) dis.readLongString() else ""
+        val proactiveScoutModel = if (version >= 8) dis.readLongString() else ""
+        val proactiveScoutEffort = if (version >= 9) {
+            val raw = dis.readLongString()
+            ReasoningEffort.entries.firstOrNull { it.name == raw } ?: ReasoningEffort.LOW
+        } else {
+            ReasoningEffort.LOW
+        }
+        val proactiveScoutPermission = if (version >= 9) {
+            val raw = dis.readLongString()
+            ModelPermission.entries.firstOrNull { it.name == raw } ?: ModelPermission.READ_ONLY
+        } else {
+            ModelPermission.READ_ONLY
+        }
+        val proactiveScoutFastMode = if (version >= 9) dis.readBoolean() else false
+        val proactiveQuietHours = if (version >= 8) dis.readLongString().ifBlank { "22:30-08:30" } else "22:30-08:30"
 
         val parsedRunState = BotRunState.entries.firstOrNull { it.name == runStateName } ?: BotRunState.IDLE
         val safeRunState = if (parsedRunState == BotRunState.RUNNING) {
@@ -323,7 +358,7 @@ object BotPersistence {
             fallbackModel = fallbackModel,
             effort = ReasoningEffort.entries.firstOrNull { it.name == effortName } ?: ReasoningEffort.HIGH,
             permission = ModelPermission.entries.firstOrNull { it.name == permName } ?: ModelPermission.APPROVAL,
-            roleKind = BotRoleKind.entries.firstOrNull { it.name == roleKindName } ?: BotRoleKind.SPECIALIST,
+            roleKind = parsedRoleKind,
             workspacePath = workspacePath,
             runState = safeRunState,
             skills = skills,
@@ -337,6 +372,14 @@ object BotPersistence {
             autoUpdateMemory = autoUpdateMemory,
             memoryUpdatedAt = memoryUpdatedAt,
             replyRhythm = BotReplyRhythm.entries.firstOrNull { it.name == replyRhythmName } ?: BotReplyRhythm.EFFICIENT,
+            proactiveMode = proactiveMode,
+            proactiveDailyLimit = proactiveDailyLimit,
+            proactiveScoutProvider = proactiveScoutProvider,
+            proactiveScoutModel = proactiveScoutModel,
+            proactiveScoutEffort = proactiveScoutEffort,
+            proactiveScoutPermission = proactiveScoutPermission,
+            proactiveScoutFastMode = proactiveScoutFastMode,
+            proactiveQuietHours = proactiveQuietHours,
         )
     }
 
@@ -427,6 +470,18 @@ object BotPersistence {
             dos.writeLongString(step.outputLog)
             dos.writeBoolean(step.isWarning)
             dos.writeLongString(step.uid)
+            dos.writeLongString(step.status)
+            dos.writeLongString(step.toolKind)
+            dos.writeLongString(step.toolName)
+            dos.writeLongString(step.target)
+            dos.writeInt(step.argsSummary.size)
+            for (arg in step.argsSummary) {
+                dos.writeLongString(arg.key)
+                dos.writeLongString(arg.value)
+            }
+            dos.writeLong(step.startedAtMs)
+            dos.writeLong(step.durationMs)
+            dos.writeInt(step.afterTextOffset ?: -1)
         }
         dos.writeBoolean(b.isProcessExpanded)
 
@@ -511,6 +566,7 @@ object BotPersistence {
             dos.writeBoolean(r.isFromUser)
             dos.writeLong(r.createdAtMs)
         }
+        dos.writeNullableString(b.proactiveKind)
     }
 
     private fun readBubble(dis: DataInputStream, version: Int = VERSION): BotChatBubble {
@@ -526,16 +582,54 @@ object BotPersistence {
         val stepCount = dis.readInt().coerceIn(0, 200)
         val steps = ArrayList<BotProcessStep>(stepCount)
         repeat(stepCount) {
-            steps.add(
-                BotProcessStep(
-                    title = dis.readLongString(),
-                    command = dis.readLongString(),
-                    durationLabel = dis.readLongString(),
-                    outputLog = dis.readLongString(),
-                    isWarning = dis.readBoolean(),
-                    uid = if (version >= 2) dis.readLongString() else "",
-                ),
-            )
+            val sTitle = dis.readLongString()
+            val sCmd = dis.readLongString()
+            val sDur = dis.readLongString()
+            val sOut = dis.readLongString()
+            val sWarn = dis.readBoolean()
+            val sUid = if (version >= 2) dis.readLongString() else ""
+            if (version >= 10) {
+                val sStatus = dis.readLongString()
+                val sKind = dis.readLongString()
+                val sTool = dis.readLongString()
+                val sTarget = dis.readLongString()
+                val argCount = dis.readInt().coerceIn(0, 16)
+                val sArgs = List(argCount) {
+                    ProcessStepArg(dis.readLongString(), dis.readLongString())
+                }
+                val sStarted = dis.readLong()
+                val sDurMs = dis.readLong()
+                val rawOffset = dis.readInt()
+                steps.add(
+                    BotProcessStep(
+                        title = sTitle,
+                        command = sCmd,
+                        durationLabel = sDur,
+                        outputLog = sOut,
+                        isWarning = sWarn,
+                        uid = sUid,
+                        status = sStatus,
+                        toolKind = sKind,
+                        toolName = sTool,
+                        target = sTarget,
+                        argsSummary = sArgs,
+                        startedAtMs = sStarted,
+                        durationMs = sDurMs,
+                        afterTextOffset = rawOffset.takeIf { it >= 0 },
+                    ),
+                )
+            } else {
+                steps.add(
+                    BotProcessStep(
+                        title = sTitle,
+                        command = sCmd,
+                        durationLabel = sDur,
+                        outputLog = sOut,
+                        isWarning = sWarn,
+                        uid = sUid,
+                    ),
+                )
+            }
         }
         val isProcessExpanded = dis.readBoolean()
 
@@ -641,6 +735,7 @@ object BotPersistence {
         } else {
             emptyList()
         }
+        val proactiveKind = if (version >= 8) dis.readNullableString() else null
 
         val parsedDelivery = BotDeliveryStatus.entries.firstOrNull { it.name == statusName } ?: BotDeliveryStatus.REPLIED
         val safeDelivery = when (parsedDelivery) {
@@ -673,7 +768,8 @@ object BotPersistence {
             attachments = attachments,
             replyQuote = replyQuote,
             forwardRecord = forwardRecord,
-            createdAtMs = createdAtMs,
+            proactiveKind = proactiveKind,
+            createdAtMs = if (createdAtMs > 0L) createdAtMs else com.nexusai.app.core.SessionTimeFormatter.extractEpochMsFromId(id),
         )
     }
 
@@ -749,6 +845,7 @@ object BotPersistence {
         dos.writeLong(c.readSeq)
         dos.writeLongString(c.lastReadBubbleId)
         dos.writeInt(c.messageSeq)
+        dos.writeLong(c.updatedAtMs)
     }
 
     private fun readConversation(dis: DataInputStream, version: Int = VERSION): BotConversation {
@@ -852,11 +949,12 @@ object BotPersistence {
         val readSeq = if (version >= 6) dis.readLong() else 0L
         val lastReadBubbleId = if (version >= 6) dis.readLongString() else ""
         val messageSeq = if (version >= 7) dis.readInt() else 0
+        val rawUpdatedAtMs = if (version >= 11) dis.readLong() else 0L
 
         val parsedConvRunState = BotRunState.entries.firstOrNull { it.name == runStateName } ?: BotRunState.IDLE
         val safeConvRunState = if (parsedConvRunState == BotRunState.RUNNING) BotRunState.IDLE else parsedConvRunState
 
-        return BotConversation(
+        val conv = BotConversation(
             botId = botId,
             unreadCount = unreadCount,
             lastTime = lastTime,
@@ -889,6 +987,12 @@ object BotPersistence {
             readSeq = readSeq,
             lastReadBubbleId = lastReadBubbleId,
             messageSeq = messageSeq,
+            updatedAtMs = rawUpdatedAtMs,
         )
+        if (conv.updatedAtMs <= 0L) {
+            val backfilled = com.nexusai.app.core.SessionTimeFormatter.resolveBotConversationUpdatedAtMs(conv)
+            if (backfilled > 0L) conv.updatedAtMs = backfilled
+        }
+        return conv
     }
 }

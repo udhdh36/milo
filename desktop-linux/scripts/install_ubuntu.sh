@@ -46,6 +46,10 @@ ICON_TMP="$(mktemp -d)"
 for sz in 64 128 256 512; do
     install -m 0644 "$ICON_TMP/milo-${sz}.png" \
         "$HOME/.local/share/icons/hicolor/${sz}x${sz}/apps/com.nexusai.milo.desktop.png"
+    if [ -f "$ICON_TMP/milo-${sz}-dark.png" ]; then
+        install -m 0644 "$ICON_TMP/milo-${sz}-dark.png" \
+            "$HOME/.local/share/icons/hicolor/${sz}x${sz}/apps/com.nexusai.milo.desktop-dark.png"
+    fi
 done
 rm -rf "$ICON_TMP"
 gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
@@ -60,6 +64,7 @@ After=network-online.target
 Type=simple
 ExecStart="%h/.local/bin/milod" -addr 0.0.0.0:8787
 Environment="PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="DBUS_SESSION_BUS_ADDRESS=/dev/null"
 Restart=on-failure
 RestartSec=2
 
@@ -69,6 +74,7 @@ EOF
 
 systemctl --user daemon-reload || true
 systemctl --user enable --now milod.service || true
+systemctl --user restart milod.service || true
 
 echo "==> [5/5] Installing desktop entry and milo:// URI handler..."
 cat > "$HOME/.local/share/applications/com.nexusai.milo.desktop.desktop" <<EOF

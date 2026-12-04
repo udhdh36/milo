@@ -723,6 +723,7 @@ func (e *Engine) DelegateSubagent(ctx context.Context, req DelegateSubagentReque
 			})
 		}
 
+		activeMsgCopy := asstMsgID
 		child := proto.ChatSession{
 			ID:                childID,
 			Title:             title,
@@ -742,6 +743,7 @@ func (e *Engine) DelegateSubagent(ctx context.Context, req DelegateSubagentReque
 			WorktreePath:      req.WorkspacePathOverride,
 			WorktreeBranch:    req.WorkspaceBranchOverride,
 			IsRunning:         true,
+			ActiveMessageID:   &activeMsgCopy,
 			HasCustomTitle:    true,
 			MessageSeq:        2,
 			Messages: []proto.ChatMessage{
@@ -863,6 +865,7 @@ func (e *Engine) executeDelegatedSubagent(
 				for i := range d.Sessions {
 					if d.Sessions[i].ID == childID {
 						d.Sessions[i].IsRunning = false
+						d.Sessions[i].ActiveMessageID = nil
 						d.Sessions[i].HasUnreadCompletion = true
 						d.Sessions[i].SubagentStatus = "FAILED"
 						d.Sessions[i].UpdatedAt = "出错"
@@ -982,6 +985,7 @@ func (e *Engine) executeDelegatedSubagent(
 			OnTextDelta:     func(delta string) { coal.Append(delta) },
 			OnThinkingDelta: func(delta string) { thinkCoal.Append(delta) },
 			OnProcessStep: func(st proto.BotProcessStep) {
+				coal.Flush()
 				steps = providers.UpsertProcessStep(steps, st)
 				emitSessionProcessStep(e.store, childID, asstMsgID, st)
 			},
@@ -1106,6 +1110,7 @@ func (e *Engine) executeDelegatedSubagent(
 				continue
 			}
 			d.Sessions[i].IsRunning = false
+			d.Sessions[i].ActiveMessageID = nil
 			d.Sessions[i].HasUnreadCompletion = true
 			d.Sessions[i].UpdatedAt = "刚刚"
 			d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
@@ -1138,7 +1143,9 @@ func (e *Engine) executeDelegatedSubagent(
 					for _, st := range steps {
 						merged = providers.UpsertProcessStep(merged, st)
 					}
-					d.Sessions[i].Messages[mi].ProcessSteps = merged
+					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(merged, ctx.Err() != nil)
+				} else if len(d.Sessions[i].Messages[mi].ProcessSteps) > 0 {
+					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, ctx.Err() != nil)
 				}
 				pCopy := activeTarget.Provider
 				mCopy := activeTarget.Name

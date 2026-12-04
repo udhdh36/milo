@@ -579,6 +579,7 @@ public struct WireChatSession: Codable, Sendable {
     public var isArchived: Bool
     public var isLocked: Bool
     public var isRunning: Bool
+    public var activeMessageId: String?
     public var hasUnreadCompletion: Bool
     public var parentSessionId: String?
     public var subagentStatus: String
@@ -601,7 +602,7 @@ public struct WireChatSession: Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, title, projectId, groupLabel, modelName, updatedAt, messages, providerName, reasoningEffort, permission
         case fastMode, planMode, multiAgentMode, forkedFromLabel, compactedTokensSaved, isPinned, isArchived, isLocked
-        case isRunning, hasUnreadCompletion, parentSessionId, subagentStatus, subagentRoleBadge, isolationBadge
+        case isRunning, activeMessageId, hasUnreadCompletion, parentSessionId, subagentStatus, subagentRoleBadge, isolationBadge
         case diffAdded, diffRemoved, durationLabel, draftText, stagedAttachments, hasCustomTitle, messageSeq, sectionName
         case worktreeStrategy, queuedPrompts, diffFiles, providerSessionId, updatedAtMs
     }
@@ -627,6 +628,7 @@ public struct WireChatSession: Codable, Sendable {
         isArchived = try c.decodeIfPresent(Bool.self, forKey: .isArchived) ?? false
         isLocked = try c.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
         isRunning = try c.decodeIfPresent(Bool.self, forKey: .isRunning) ?? false
+        activeMessageId = try c.decodeIfPresent(String.self, forKey: .activeMessageId)
         hasUnreadCompletion = try c.decodeIfPresent(Bool.self, forKey: .hasUnreadCompletion) ?? false
         parentSessionId = try c.decodeIfPresent(String.self, forKey: .parentSessionId)
         subagentStatus = try c.decodeIfPresent(String.self, forKey: .subagentStatus) ?? "COMPLETED"
@@ -653,7 +655,7 @@ public struct WireChatSession: Codable, Sendable {
         providerName = s.providerName; reasoningEffort = s.reasoningEffort.rawValue; permission = s.permission.rawValue
         fastMode = s.fastMode; planMode = s.planMode; multiAgentMode = s.multiAgentMode; forkedFromLabel = s.forkedFromLabel
         compactedTokensSaved = s.compactedTokensSaved; isPinned = s.isPinned; isArchived = s.isArchived; isLocked = s.isLocked
-        isRunning = s.isRunning; hasUnreadCompletion = s.hasUnreadCompletion; parentSessionId = s.parentSessionId
+        isRunning = s.isRunning; activeMessageId = s.activeMessageId; hasUnreadCompletion = s.hasUnreadCompletion; parentSessionId = s.parentSessionId
         subagentStatus = s.subagentStatus.rawValue; subagentRoleBadge = s.subagentRoleBadge; isolationBadge = s.isolationBadge
         diffAdded = s.diffAdded; diffRemoved = s.diffRemoved; durationLabel = s.durationLabel; draftText = ""
         stagedAttachments = s.stagedAttachments.map(WireAttachment.fromDomain); hasCustomTitle = s.hasCustomTitle
@@ -688,6 +690,7 @@ public struct WireChatSession: Codable, Sendable {
             isArchived: isArchived,
             isLocked: isLocked,
             isRunning: isRunning,
+            activeMessageId: activeMessageId,
             hasUnreadCompletion: hasUnreadCompletion,
             parentSessionId: parentSessionId,
             subagentStatus: SubAgentStatus(rawValue: subagentStatus) ?? .COMPLETED,
@@ -732,12 +735,13 @@ public struct WireBotChatBubble: Codable, Sendable {
     public var attachments: [WireAttachment]
     public var replyQuote: BotReplyQuote?
     public var forwardRecord: BotForwardRecord?
+    public var proactiveKind: String?
     public var createdAtMs: Int64
 
     enum CodingKeys: String, CodingKey {
         case id, isFromUser, text, timestamp, miniProgramTag, speakerBotId, engineBadge, deliveryStatus
         case thinkingText, activityLabel, reactions, processSteps, isProcessExpanded, approvalCard, questionCard, runDiffCard, takeoverCard
-        case isContextResetMarker, attachments, replyQuote, forwardRecord, createdAtMs
+        case isContextResetMarker, attachments, replyQuote, forwardRecord, proactiveKind, createdAtMs
     }
 
     public init(from decoder: Decoder) throws {
@@ -763,6 +767,7 @@ public struct WireBotChatBubble: Codable, Sendable {
         attachments = try c.decodeIfPresent([WireAttachment].self, forKey: .attachments) ?? []
         replyQuote = try c.decodeIfPresent(BotReplyQuote.self, forKey: .replyQuote)
         forwardRecord = try c.decodeIfPresent(BotForwardRecord.self, forKey: .forwardRecord)
+        proactiveKind = try c.decodeIfPresent(String.self, forKey: .proactiveKind)
         createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
     }
 
@@ -775,7 +780,7 @@ public struct WireBotChatBubble: Codable, Sendable {
         approvalCard = b.approvalCard; questionCard = b.questionCard; runDiffCard = b.runDiffCard
         takeoverCard = b.takeoverCard; isContextResetMarker = b.isContextResetMarker
         attachments = b.attachments.map(WireAttachment.fromDomain); replyQuote = b.replyQuote
-        forwardRecord = b.forwardRecord; createdAtMs = b.createdAtMs
+        forwardRecord = b.forwardRecord; proactiveKind = b.proactiveKind; createdAtMs = b.createdAtMs
     }
 
     public func toDomain() -> BotChatBubble {
@@ -801,7 +806,8 @@ public struct WireBotChatBubble: Codable, Sendable {
             attachments: attachments.map { $0.toDomain() },
             replyQuote: replyQuote,
             forwardRecord: forwardRecord,
-            createdAtMs: createdAtMs
+            proactiveKind: proactiveKind,
+            createdAtMs: createdAtMs > 0 ? createdAtMs : nil
         )
     }
 }
@@ -919,11 +925,21 @@ public struct WireBotContact: Codable, Sendable {
     public var autoUpdateMemory: Bool
     public var memoryUpdatedAt: String
     public var replyRhythm: String?
+    public var proactiveMode: String?
+    public var proactiveDailyLimit: Int?
+    public var proactiveScoutProvider: String?
+    public var proactiveScoutModel: String?
+    public var proactiveScoutEffort: String?
+    public var proactiveScoutPermission: String?
+    public var proactiveScoutFastMode: Bool?
+    public var proactiveQuietHours: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, roleTag, category, model, avatarColor, avatarGlyph, isStarred, statusText, handle, hostId
         case providerName, fallbackModel, effort, permission, roleKind, workspacePath, runState, skills, memories
         case cronLabel, authorizedPeerIds, avatarStyle, soulPrompt, fastMode, memoryMarkdown, autoUpdateMemory, memoryUpdatedAt, replyRhythm
+        case proactiveMode, proactiveDailyLimit, proactiveScoutProvider, proactiveScoutModel
+        case proactiveScoutEffort, proactiveScoutPermission, proactiveScoutFastMode, proactiveQuietHours
     }
 
     public init(from decoder: Decoder) throws {
@@ -957,6 +973,14 @@ public struct WireBotContact: Codable, Sendable {
         autoUpdateMemory = try c.decodeIfPresent(Bool.self, forKey: .autoUpdateMemory) ?? true
         memoryUpdatedAt = try c.decodeIfPresent(String.self, forKey: .memoryUpdatedAt) ?? ""
         replyRhythm = try c.decodeIfPresent(String.self, forKey: .replyRhythm)
+        proactiveMode = try c.decodeIfPresent(String.self, forKey: .proactiveMode)
+        proactiveDailyLimit = try c.decodeIfPresent(Int.self, forKey: .proactiveDailyLimit)
+        proactiveScoutProvider = try c.decodeIfPresent(String.self, forKey: .proactiveScoutProvider)
+        proactiveScoutModel = try c.decodeIfPresent(String.self, forKey: .proactiveScoutModel)
+        proactiveScoutEffort = try c.decodeIfPresent(String.self, forKey: .proactiveScoutEffort)
+        proactiveScoutPermission = try c.decodeIfPresent(String.self, forKey: .proactiveScoutPermission)
+        proactiveScoutFastMode = try c.decodeIfPresent(Bool.self, forKey: .proactiveScoutFastMode)
+        proactiveQuietHours = try c.decodeIfPresent(String.self, forKey: .proactiveQuietHours)
     }
 
     public init(domain b: BotContact) {
@@ -969,23 +993,42 @@ public struct WireBotContact: Codable, Sendable {
         soulPrompt = b.soulPrompt; fastMode = b.fastMode; memoryMarkdown = b.memoryMarkdown
         autoUpdateMemory = b.autoUpdateMemory; memoryUpdatedAt = b.memoryUpdatedAt
         replyRhythm = b.replyRhythm.rawValue
+        proactiveMode = b.proactiveMode.rawValue
+        proactiveDailyLimit = b.proactiveDailyLimit
+        proactiveScoutProvider = b.proactiveScoutProvider
+        proactiveScoutModel = b.proactiveScoutModel
+        proactiveScoutEffort = b.proactiveScoutEffort.rawValue
+        proactiveScoutPermission = b.proactiveScoutPermission.rawValue
+        proactiveScoutFastMode = b.proactiveScoutFastMode
+        proactiveQuietHours = b.proactiveQuietHours
     }
 
     public func toDomain() -> BotContact {
-        BotContact(
+        let rk = BotRoleKind(rawValue: roleKind) ?? .SPECIALIST
+        let defaultPM: BotProactiveMode = (rk == .DISPATCHER || id == "bot_chief") ? .SMART : .OFF
+        let resolvedPM = proactiveMode.flatMap { BotProactiveMode(rawValue: $0.uppercased()) } ?? defaultPM
+        return BotContact(
             id: id, name: name, roleTag: roleTag, category: category, model: model, avatarColor: avatarColor,
             avatarGlyph: avatarGlyph, isStarred: isStarred, statusText: statusText, handle: handle, hostId: hostId,
             providerName: providerName, fallbackModel: fallbackModel,
             effort: ReasoningEffort(rawValue: effort.uppercased()) ?? .HIGH,
             permission: ModelPermission(rawValue: permission) ?? .AUTO_EDIT,
-            roleKind: BotRoleKind(rawValue: roleKind) ?? .SPECIALIST,
+            roleKind: rk,
             workspacePath: workspacePath,
             runState: BotRunState(rawValue: runState) ?? .IDLE,
             skills: skills, memories: memories, cronLabel: cronLabel, authorizedPeerIds: authorizedPeerIds,
             avatarStyle: BotAvatarStyle(rawValue: avatarStyle) ?? .WISE_OWL,
             soulPrompt: soulPrompt, fastMode: fastMode, memoryMarkdown: memoryMarkdown,
             autoUpdateMemory: autoUpdateMemory, memoryUpdatedAt: memoryUpdatedAt,
-            replyRhythm: replyRhythm.flatMap { BotReplyRhythm(rawValue: $0.uppercased()) } ?? .EFFICIENT
+            replyRhythm: replyRhythm.flatMap { BotReplyRhythm(rawValue: $0.uppercased()) } ?? .EFFICIENT,
+            proactiveMode: resolvedPM,
+            proactiveDailyLimit: (proactiveDailyLimit ?? 0) > 0 ? (proactiveDailyLimit ?? 2) : 2,
+            proactiveScoutProvider: proactiveScoutProvider ?? "",
+            proactiveScoutModel: proactiveScoutModel ?? "",
+            proactiveScoutEffort: proactiveScoutEffort.flatMap { ReasoningEffort(rawValue: $0.uppercased()) } ?? .LOW,
+            proactiveScoutPermission: proactiveScoutPermission.flatMap { ModelPermission(rawValue: $0.uppercased()) } ?? .READ_ONLY,
+            proactiveScoutFastMode: proactiveScoutFastMode ?? false,
+            proactiveQuietHours: (proactiveQuietHours?.isEmpty == false) ? (proactiveQuietHours ?? "22:30-08:30") : "22:30-08:30"
         )
     }
 }
@@ -1027,9 +1070,10 @@ public struct WireBotConversation: Codable, Sendable {
     public var readSeq: Int64
     public var lastReadBubbleId: String
     public var messageSeq: Int64
+    public var updatedAtMs: Int64?
 
     enum CodingKeys: String, CodingKey {
-        case botId, unreadCount, lastTime, messages, id, title, kind, memberBotIds, hostId, projectId
+        case botId, unreadCount, lastTime, updatedAtMs, messages, id, title, kind, memberBotIds, hostId, projectId
         case isPinned, isMuted, runState, liveStatusText, liveEmoji, liveAction, liveEye, discussionMode, topics, activeTopicId, tickets, queuedPrompts
         case draftText, sessionModelOverride, sessionEffortOverride, orderSeq, soulPrompt, hasCustomTitle
         case sideChats, activeSideChatId, sessionProviderOverride, sessionPermissionOverride, sessionFastModeOverride
@@ -1074,10 +1118,11 @@ public struct WireBotConversation: Codable, Sendable {
         readSeq = try c.decodeIfPresent(Int64.self, forKey: .readSeq) ?? 0
         lastReadBubbleId = try c.decodeIfPresent(String.self, forKey: .lastReadBubbleId) ?? ""
         messageSeq = try c.decodeIfPresent(Int64.self, forKey: .messageSeq) ?? 0
+        updatedAtMs = try c.decodeIfPresent(Int64.self, forKey: .updatedAtMs)
     }
 
     public init(domain b: BotConversation) {
-        botId = b.botId; unreadCount = b.unreadCount; lastTime = b.lastTime; messages = b.messages.map(WireBotChatBubble.init(domain:))
+        botId = b.botId; unreadCount = b.unreadCount; lastTime = b.lastTime; updatedAtMs = b.updatedAtMs; messages = b.messages.map(WireBotChatBubble.init(domain:))
         id = b.id; title = b.title; kind = b.kind.rawValue; memberBotIds = b.memberBotIds; hostId = b.hostId
         projectId = b.projectId; isPinned = b.isPinned; isMuted = b.isMuted; runState = b.runState.rawValue
         liveStatusText = b.liveStatusText
@@ -1118,7 +1163,8 @@ public struct WireBotConversation: Codable, Sendable {
             sessionFastModeOverride: sessionFastModeOverride,
             readSeq: readSeq,
             lastReadBubbleId: lastReadBubbleId,
-            messageSeq: messageSeq
+            messageSeq: messageSeq,
+            updatedAtMs: updatedAtMs
         )
     }
 }
@@ -1303,6 +1349,57 @@ public struct WireExecutionSettings: Codable, Sendable {
     }
 }
 
+public struct WireStudioArtwork: Codable, Sendable {
+    public var id: String
+    public var prompt: String
+    public var style: String
+    public var ratio: String
+    public var fileName: String
+    public var downloadPath: String
+    public var localPath: String?
+    public var providerUsed: String?
+    public var createdAtMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case id, prompt, style, ratio, fileName, downloadPath, localPath, providerUsed, createdAtMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        prompt = try c.decodeIfPresent(String.self, forKey: .prompt) ?? ""
+        style = try c.decodeIfPresent(String.self, forKey: .style) ?? ""
+        ratio = try c.decodeIfPresent(String.self, forKey: .ratio) ?? ""
+        fileName = try c.decodeIfPresent(String.self, forKey: .fileName) ?? ""
+        downloadPath = try c.decodeIfPresent(String.self, forKey: .downloadPath) ?? ""
+        localPath = try c.decodeIfPresent(String.self, forKey: .localPath)
+        providerUsed = try c.decodeIfPresent(String.self, forKey: .providerUsed)
+        createdAtMs = try c.decodeIfPresent(Int64.self, forKey: .createdAtMs) ?? 0
+    }
+
+    public init(
+        id: String,
+        prompt: String,
+        style: String,
+        ratio: String,
+        fileName: String,
+        downloadPath: String,
+        localPath: String? = nil,
+        providerUsed: String? = nil,
+        createdAtMs: Int64 = 0
+    ) {
+        self.id = id
+        self.prompt = prompt
+        self.style = style
+        self.ratio = ratio
+        self.fileName = fileName
+        self.downloadPath = downloadPath
+        self.localPath = localPath
+        self.providerUsed = providerUsed
+        self.createdAtMs = createdAtMs
+    }
+}
+
 public struct WireWorkspaceSnapshot: Codable, Sendable {
     public var rev: UInt64
     public var stateHash: String
@@ -1319,10 +1416,11 @@ public struct WireWorkspaceSnapshot: Codable, Sendable {
     public var settings: WireExecutionSettings
     public var plugins: [PluginExtension]?
     public var providerConfigs: [String: ProviderUserConfig]?
+    public var studioArtworks: [WireStudioArtwork]?
 
     enum CodingKeys: String, CodingKey {
         case rev, stateHash, hostInfo, projects, sessions, bots, botConversations, scheduledTasks
-        case providerSubscriptions, modelCatalog, quota, connectedHosts, settings, plugins, providerConfigs
+        case providerSubscriptions, modelCatalog, quota, connectedHosts, settings, plugins, providerConfigs, studioArtworks
     }
 
     public init(from decoder: Decoder) throws {
@@ -1342,6 +1440,7 @@ public struct WireWorkspaceSnapshot: Codable, Sendable {
         settings = try c.decode(WireExecutionSettings.self, forKey: .settings)
         plugins = try c.decodeIfPresent([PluginExtension].self, forKey: .plugins)
         providerConfigs = try c.decodeIfPresent([String: ProviderUserConfig].self, forKey: .providerConfigs)
+        studioArtworks = try c.decodeIfPresent([WireStudioArtwork].self, forKey: .studioArtworks)
     }
 
     public init(
@@ -1349,13 +1448,14 @@ public struct WireWorkspaceSnapshot: Codable, Sendable {
         bots: [WireBotContact], botConversations: [WireBotConversation], scheduledTasks: [WireScheduledTask],
         providerSubscriptions: [WireProviderSubscription], modelCatalog: [WireModelOption] = [], quota: QuotaSnapshot,
         connectedHosts: [WireConnectedHost], settings: WireExecutionSettings, plugins: [PluginExtension]? = nil,
-        providerConfigs: [String: ProviderUserConfig]? = nil
+        providerConfigs: [String: ProviderUserConfig]? = nil, studioArtworks: [WireStudioArtwork]? = nil
     ) {
         self.rev = rev; self.stateHash = stateHash; self.hostInfo = hostInfo; self.projects = projects
         self.sessions = sessions; self.bots = bots; self.botConversations = botConversations
         self.scheduledTasks = scheduledTasks; self.providerSubscriptions = providerSubscriptions
         self.modelCatalog = modelCatalog; self.quota = quota; self.connectedHosts = connectedHosts
         self.settings = settings; self.plugins = plugins; self.providerConfigs = providerConfigs
+        self.studioArtworks = studioArtworks
     }
 }
 
@@ -1397,6 +1497,9 @@ public struct WireDeltaPatch: Codable, Sendable {
     public var providerConfigs: [String: ProviderUserConfig]?
     public var settings: WireExecutionSettings?
     public var hostInfo: WireHostInfo?
+    public var studioArtwork: WireStudioArtwork?
+    public var studioArtworks: [WireStudioArtwork]?
+    public var deletedArtworkId: String?
 
     public init(
         rev: UInt64 = 0,
@@ -1435,7 +1538,10 @@ public struct WireDeltaPatch: Codable, Sendable {
         plugins: [PluginExtension]? = nil,
         providerConfigs: [String: ProviderUserConfig]? = nil,
         settings: WireExecutionSettings? = nil,
-        hostInfo: WireHostInfo? = nil
+        hostInfo: WireHostInfo? = nil,
+        studioArtwork: WireStudioArtwork? = nil,
+        studioArtworks: [WireStudioArtwork]? = nil,
+        deletedArtworkId: String? = nil
     ) {
         self.rev = rev
         self.kind = kind
@@ -1474,6 +1580,9 @@ public struct WireDeltaPatch: Codable, Sendable {
         self.providerConfigs = providerConfigs
         self.settings = settings
         self.hostInfo = hostInfo
+        self.studioArtwork = studioArtwork
+        self.studioArtworks = studioArtworks
+        self.deletedArtworkId = deletedArtworkId
     }
 }
 
@@ -1513,6 +1622,106 @@ public struct WirePairingOfferPayload: Codable, Sendable {
     }
 }
 
+public struct WireBrowserFrameEvent: Codable, Sendable, Equatable {
+    public var sessionId: String
+    public var seq: UInt64
+    public var data: String?
+    public var width: Int
+    public var height: Int
+    public var viewportWidth: Int
+    public var viewportHeight: Int
+    public var viewportMode: String
+    public var controlMode: String
+    public var pageUrl: String
+    public var pageTitle: String
+    public var focusedInputKind: String
+    public var focusedInputLabel: String
+    public var hasPasswordField: Bool
+    public var canGoBack: Bool
+    public var canGoForward: Bool
+    public var isLoading: Bool
+    public var timestampMs: Int64
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId, seq, data, width, height, viewportWidth, viewportHeight
+        case viewportMode, controlMode, pageUrl, pageTitle
+        case focusedInputKind, focusedInputLabel, hasPasswordField
+        case canGoBack, canGoForward, isLoading, timestampMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        seq = try c.decodeIfPresent(UInt64.self, forKey: .seq) ?? 0
+        data = try c.decodeIfPresent(String.self, forKey: .data)
+        width = try c.decodeIfPresent(Int.self, forKey: .width) ?? 390
+        height = try c.decodeIfPresent(Int.self, forKey: .height) ?? 760
+        viewportWidth = try c.decodeIfPresent(Int.self, forKey: .viewportWidth) ?? 390
+        viewportHeight = try c.decodeIfPresent(Int.self, forKey: .viewportHeight) ?? 760
+        viewportMode = try c.decodeIfPresent(String.self, forKey: .viewportMode) ?? "MOBILE"
+        controlMode = try c.decodeIfPresent(String.self, forKey: .controlMode) ?? "USER"
+        pageUrl = try c.decodeIfPresent(String.self, forKey: .pageUrl) ?? ""
+        pageTitle = try c.decodeIfPresent(String.self, forKey: .pageTitle) ?? ""
+        focusedInputKind = try c.decodeIfPresent(String.self, forKey: .focusedInputKind) ?? ""
+        focusedInputLabel = try c.decodeIfPresent(String.self, forKey: .focusedInputLabel) ?? ""
+        hasPasswordField = try c.decodeIfPresent(Bool.self, forKey: .hasPasswordField) ?? false
+        canGoBack = try c.decodeIfPresent(Bool.self, forKey: .canGoBack) ?? false
+        canGoForward = try c.decodeIfPresent(Bool.self, forKey: .canGoForward) ?? false
+        isLoading = try c.decodeIfPresent(Bool.self, forKey: .isLoading) ?? false
+        timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs) ?? 0
+    }
+}
+
+public struct WireBrowserTakeoverState: Codable, Sendable, Equatable {
+    public var sessionId: String
+    public var pageUrl: String
+    public var pageTitle: String
+    public var viewportMode: String
+    public var controlMode: String
+    public var viewportWidth: Int
+    public var viewportHeight: Int
+    public var frameBase64: String?
+    public var frameWidth: Int
+    public var frameHeight: Int
+    public var seq: UInt64
+    public var focusedInputKind: String
+    public var focusedInputLabel: String
+    public var hasPasswordField: Bool
+    public var canGoBack: Bool
+    public var canGoForward: Bool
+    public var isLoading: Bool
+    public var selectedText: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId, pageUrl, pageTitle, viewportMode, controlMode
+        case viewportWidth, viewportHeight, frameBase64, frameWidth, frameHeight, seq
+        case focusedInputKind, focusedInputLabel, hasPasswordField
+        case canGoBack, canGoForward, isLoading, selectedText
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sessionId = try c.decodeIfPresent(String.self, forKey: .sessionId) ?? ""
+        pageUrl = try c.decodeIfPresent(String.self, forKey: .pageUrl) ?? ""
+        pageTitle = try c.decodeIfPresent(String.self, forKey: .pageTitle) ?? ""
+        viewportMode = try c.decodeIfPresent(String.self, forKey: .viewportMode) ?? "MOBILE"
+        controlMode = try c.decodeIfPresent(String.self, forKey: .controlMode) ?? "USER"
+        viewportWidth = try c.decodeIfPresent(Int.self, forKey: .viewportWidth) ?? 390
+        viewportHeight = try c.decodeIfPresent(Int.self, forKey: .viewportHeight) ?? 760
+        frameBase64 = try c.decodeIfPresent(String.self, forKey: .frameBase64)
+        frameWidth = try c.decodeIfPresent(Int.self, forKey: .frameWidth) ?? viewportWidth
+        frameHeight = try c.decodeIfPresent(Int.self, forKey: .frameHeight) ?? viewportHeight
+        seq = try c.decodeIfPresent(UInt64.self, forKey: .seq) ?? 0
+        focusedInputKind = try c.decodeIfPresent(String.self, forKey: .focusedInputKind) ?? ""
+        focusedInputLabel = try c.decodeIfPresent(String.self, forKey: .focusedInputLabel) ?? ""
+        hasPasswordField = try c.decodeIfPresent(Bool.self, forKey: .hasPasswordField) ?? false
+        canGoBack = try c.decodeIfPresent(Bool.self, forKey: .canGoBack) ?? false
+        canGoForward = try c.decodeIfPresent(Bool.self, forKey: .canGoForward) ?? false
+        isLoading = try c.decodeIfPresent(Bool.self, forKey: .isLoading) ?? false
+        selectedText = try c.decodeIfPresent(String.self, forKey: .selectedText)
+    }
+}
+
 public struct WireRpcEnvelope: Codable, Sendable {
     public var id: String?
     public var type: String?
@@ -1525,7 +1734,66 @@ public struct WireRpcEnvelope: Codable, Sendable {
     public var deltas: [WireDeltaPatch]?
     public var notify: WireNotifyEvent?
     public var snapshot: WireWorkspaceSnapshot?
+    public var browserFrame: WireBrowserFrameEvent?
     public var timestampMs: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, method, params, ok, error, result
+        case delta, deltas, notify, snapshot, browserFrame, timestampMs
+    }
+
+    public init(
+        id: String? = nil,
+        type: String? = nil,
+        method: String? = nil,
+        params: WireAnyJSON? = nil,
+        ok: Bool? = nil,
+        error: String? = nil,
+        result: WireAnyJSON? = nil,
+        delta: WireDeltaPatch? = nil,
+        deltas: [WireDeltaPatch]? = nil,
+        notify: WireNotifyEvent? = nil,
+        snapshot: WireWorkspaceSnapshot? = nil,
+        browserFrame: WireBrowserFrameEvent? = nil,
+        timestampMs: Int64? = nil
+    ) {
+        self.id = id
+        self.type = type
+        self.method = method
+        self.params = params
+        self.ok = ok
+        self.error = error
+        self.result = result
+        self.delta = delta
+        self.deltas = deltas
+        self.notify = notify
+        self.snapshot = snapshot
+        self.browserFrame = browserFrame
+        self.timestampMs = timestampMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id)
+        type = try c.decodeIfPresent(String.self, forKey: .type)
+        method = try c.decodeIfPresent(String.self, forKey: .method)
+        params = try c.decodeIfPresent(WireAnyJSON.self, forKey: .params)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        result = try c.decodeIfPresent(WireAnyJSON.self, forKey: .result)
+        delta = try c.decodeIfPresent(WireDeltaPatch.self, forKey: .delta)
+        deltas = try c.decodeIfPresent([WireDeltaPatch].self, forKey: .deltas)
+        notify = try c.decodeIfPresent(WireNotifyEvent.self, forKey: .notify)
+        snapshot = try c.decodeIfPresent(WireWorkspaceSnapshot.self, forKey: .snapshot)
+        timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs)
+        if let nested = try c.decodeIfPresent(WireBrowserFrameEvent.self, forKey: .browserFrame) {
+            browserFrame = nested
+        } else if type == "browser.frame" {
+            browserFrame = try? WireBrowserFrameEvent(from: decoder)
+        } else {
+            browserFrame = nil
+        }
+    }
 }
 
 public enum WireAnyJSON: Codable, Sendable {
@@ -1586,6 +1854,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private var onDeltaHandler: (@Sendable (WireDeltaPatch) -> Void)?
     private var onNotifyHandler: (@Sendable (WireNotifyEvent) -> Void)?
     private var onConnectionChangedHandler: (@Sendable (Bool, WireHostInfo?) -> Void)?
+    private var browserFrameListeners: [String: @Sendable (WireBrowserFrameEvent) -> Void] = [:]
     private var seedProvider: (@Sendable () -> WireWorkspaceSnapshot?)?
     private var pendingCallbacks: [String: @Sendable (Result<Data, Error>) -> Void] = [:]
 
@@ -2125,7 +2394,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
         timer?.cancel()
         guard matched else { return }
-        let disconnectErr = NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "守护进程连接已断开"])
+        let disconnectErr = NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: L("守护进程连接已断开", "Daemon connection lost")])
         cbs.values.forEach { $0(.failure(disconnectErr)) }
         cb?(false, nil)
 
@@ -2428,6 +2697,15 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 let cb: (@Sendable (WireNotifyEvent) -> Void)? = lock.withLock { onNotifyHandler }
                 cb?(n)
             }
+        case "browser.frame":
+            if let bf = env.browserFrame {
+                let listeners: [@Sendable (WireBrowserFrameEvent) -> Void] = lock.withLock {
+                    Array(browserFrameListeners.values)
+                }
+                for cb in listeners {
+                    cb(bf)
+                }
+            }
         default:
             break
         }
@@ -2543,6 +2821,212 @@ public final class MiloDaemonClient: @unchecked Sendable {
         let wsTask = lock.withLock { task }
         Task.detached { [weak self] in
             _ = try? await self?.callRawRPC(method: method, params: params, timeoutSeconds: 4.0, on: wsTask)
+        }
+    }
+
+    public func sendTransientRPC<P: Encodable & Sendable>(method: String, params: P) {
+        guard let bodyData = try? JSONEncoder().encode(OutgoingRPCRequest(id: "", method: method, params: params)) else { return }
+        let client = self
+        sendQueue.async {
+            let (wsTaskOpt, isV2, c2s, seq, v1Key, isConn): (URLSessionWebSocketTask?, Bool, Data?, UInt64, Data?, Bool) = client.lock.withLock {
+                guard client.connected, let curTask = client.task else { return (nil, false, nil, 0, nil, false) }
+                var nextSeq: UInt64 = 0
+                if client.nkV2 {
+                    client.sendSeq += 1
+                    nextSeq = client.sendSeq
+                }
+                return (curTask, client.nkV2, client.c2sKey, nextSeq, client.e2eeKey, true)
+            }
+            guard isConn, let wsTask = wsTaskOpt else { return }
+            let wireText: String
+            if isV2 {
+                guard let c2s, seq > 0,
+                      let pkt = NativeComputeKernel.sealSessionCounter(key: c2s, direction: 1, seq: seq, plaintext: bodyData) else { return }
+                wireText = "{\"e2ee2\":\"" + pkt.base64EncodedString() + "\"}"
+            } else if let key = v1Key {
+                var nonce = Data(count: 12)
+                let rngStatus = nonce.withUnsafeMutableBytes { ptr -> OSStatus in
+                    guard let base = ptr.baseAddress else { return errSecParam }
+                    return SecRandomCopyBytes(kSecRandomDefault, 12, base)
+                }
+                guard rngStatus == errSecSuccess,
+                      let pkt = NativeComputeKernel.sealChaCha20Poly1305(key: key, nonce: nonce, plaintext: bodyData) else { return }
+                wireText = "{\"e2ee\":\"" + pkt.base64EncodedString() + "\"}"
+            } else {
+                wireText = String(data: bodyData, encoding: .utf8) ?? ""
+            }
+            if !wireText.isEmpty {
+                wsTask.send(.string(wireText)) { _ in }
+            }
+        }
+    }
+
+    public func addBrowserFrameListener(_ listener: @escaping @Sendable (WireBrowserFrameEvent) -> Void) -> String {
+        let token = UUID().uuidString
+        lock.withLock {
+            browserFrameListeners[token] = listener
+        }
+        return token
+    }
+
+    public func removeBrowserFrameListener(_ token: String?) {
+        guard let token, !token.isEmpty else { return }
+        lock.withLock {
+            _ = browserFrameListeners.removeValue(forKey: token)
+        }
+    }
+
+    public func attachBrowserTakeover(
+        sessionId: String,
+        mode: String = "fullscreen",
+        url: String = "",
+        viewportMode: String = "MOBILE",
+        width: Int = 390,
+        height: Int = 780,
+        controlMode: String = "USER"
+    ) async -> MiloRPCOutcome<WireBrowserTakeoverState> {
+        struct Params: Encodable, Sendable {
+            let sessionId: String
+            let mode: String
+            let url: String?
+            let viewportMode: String
+            let width: Int
+            let height: Int
+            let controlMode: String
+            let transportHint: String
+        }
+        let cleanUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        return await callRPCOutcome(
+            method: "browser.takeover.attach",
+            params: Params(
+                sessionId: sessionId,
+                mode: mode,
+                url: cleanUrl.isEmpty ? nil : cleanUrl,
+                viewportMode: viewportMode,
+                width: width,
+                height: height,
+                controlMode: controlMode,
+                transportHint: "fast"
+            ),
+            as: WireBrowserTakeoverState.self,
+            timeoutSeconds: 18.0
+        )
+    }
+
+    public func detachBrowserTakeover(sessionId: String) {
+        struct Params: Encodable, Sendable { let sessionId: String }
+        sendTransientRPC(method: "browser.takeover.detach", params: Params(sessionId: sessionId))
+    }
+
+    public func ackBrowserTakeoverFrame(sessionId: String, seq: UInt64) {
+        guard seq > 0 else { return }
+        struct Params: Encodable, Sendable { let sessionId: String; let seq: UInt64 }
+        sendTransientRPC(method: "browser.takeover.ack", params: Params(sessionId: sessionId, seq: seq))
+    }
+
+    public func sendBrowserTakeoverInput(
+        sessionId: String,
+        action: String,
+        x: Double? = nil,
+        y: Double? = nil,
+        deltaX: Double? = nil,
+        deltaY: Double? = nil,
+        text: String? = nil,
+        key: String? = nil,
+        url: String? = nil,
+        fireAndForget: Bool = false
+    ) async -> WireBrowserTakeoverState? {
+        struct Params: Encodable, Sendable {
+            let sessionId: String
+            let action: String
+            let x: Double?
+            let y: Double?
+            let deltaX: Double?
+            let deltaY: Double?
+            let text: String?
+            let key: String?
+            let url: String?
+        }
+        let p = Params(sessionId: sessionId, action: action, x: x, y: y, deltaX: deltaX, deltaY: deltaY, text: text, key: key, url: url)
+        if fireAndForget {
+            sendTransientRPC(method: "browser.takeover.input", params: p)
+            return nil
+        }
+        return await decodeRPCResult(method: "browser.takeover.input", params: p, as: WireBrowserTakeoverState.self, timeoutSeconds: 10.0)
+    }
+
+    public func setBrowserTakeoverControl(
+        sessionId: String,
+        controlMode: String,
+        conversationId: String = "",
+        bubbleId: String = ""
+    ) async -> WireBrowserTakeoverState? {
+        struct Params: Encodable, Sendable {
+            let sessionId: String
+            let controlMode: String
+            let conversationId: String?
+            let bubbleId: String?
+        }
+        return await decodeRPCResult(
+            method: "browser.takeover.setControl",
+            params: Params(
+                sessionId: sessionId,
+                controlMode: controlMode,
+                conversationId: conversationId.isEmpty ? nil : conversationId,
+                bubbleId: bubbleId.isEmpty ? nil : bubbleId
+            ),
+            as: WireBrowserTakeoverState.self,
+            timeoutSeconds: 8.0
+        )
+    }
+
+    public func fillBrowserTakeoverCredentials(
+        sessionId: String,
+        username: String,
+        password: String,
+        otp: String,
+        autoSubmit: Bool
+    ) async -> (ok: Bool, summary: String) {
+        struct Params: Encodable, Sendable {
+            let sessionId: String
+            let username: String?
+            let password: String?
+            let otp: String?
+            let autoSubmit: Bool
+        }
+        struct Res: Decodable {
+            let ok: Bool?
+            let filledUsername: Bool?
+            let filledPassword: Bool?
+            let filledOtp: Bool?
+            let submitted: Bool?
+        }
+        switch await callRPCOutcome(
+            method: "browser.takeover.fillCredentials",
+            params: Params(
+                sessionId: sessionId,
+                username: username.isEmpty ? nil : username,
+                password: password.isEmpty ? nil : password,
+                otp: otp.isEmpty ? nil : otp,
+                autoSubmit: autoSubmit
+            ),
+            as: Res.self,
+            timeoutSeconds: 8.0
+        ) {
+        case .success(let r):
+            var parts: [String] = []
+            if r.filledUsername == true { parts.append(L("账号", "Account")) }
+            if r.filledPassword == true { parts.append(L("密码", "Password")) }
+            if r.filledOtp == true { parts.append(L("验证码", "OTP")) }
+            if r.submitted == true { parts.append(L("已提交", "Submitted")) }
+            if parts.isEmpty {
+                return (false, L("未找到可见登录输入框，请先点击网页内的登录区域", "No visible login inputs found on this page"))
+            }
+            return (true, L("已加密填入：\(parts.joined(separator: " · "))", "Encrypted autofill: \(parts.joined(separator: " · "))"))
+        case .rpcError(let err, _):
+            return (false, err)
+        case .disconnected:
+            return (false, L("守护进程未连接", "Daemon disconnected"))
         }
     }
 
@@ -2665,14 +3149,14 @@ public final class MiloDaemonClient: @unchecked Sendable {
         struct EmptyParams: Encodable, Sendable {}
         guard let raw = try? await callRawRPC(method: "tunnel.start", params: EmptyParams(), timeoutSeconds: 10.0),
               let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
-            return (false, "error", "", "守护进程未连接")
+            return (false, "error", "", L("守护进程未连接", "Daemon disconnected"))
         }
         if let resVal = env.result,
            let resData = try? JSONEncoder().encode(resVal),
            let st = try? JSONDecoder().decode(TunnelStatusPayload.self, from: resData) {
             return (env.ok == true, st.status ?? "error", st.publicWsUrl ?? "", env.error ?? st.error ?? "")
         }
-        return (false, "error", "", env.error ?? "启动失败")
+        return (false, "error", "", env.error ?? L("启动失败", "Failed to start"))
     }
 
     public func stopTunnel() async -> Bool {
@@ -2684,7 +3168,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
         struct Params: Encodable, Sendable { let tunnelUrl: String }
         guard let raw = try? await callRawRPC(method: "tunnel.configure", params: Params(tunnelUrl: tunnelUrl), timeoutSeconds: 6.0),
               let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
-            return (false, "", "守护进程未连接")
+            return (false, "", L("守护进程未连接", "Daemon disconnected"))
         }
         if env.ok == true,
            let resVal = env.result,
@@ -2692,7 +3176,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
            let st = try? JSONDecoder().decode(TunnelStatusPayload.self, from: resData) {
             return (true, st.publicWsUrl ?? "", "")
         }
-        return (false, "", env.error ?? "隧道地址无效")
+        return (false, "", env.error ?? L("隧道地址无效", "Invalid tunnel URL"))
     }
 
     public static let maxAttachmentBytes: Int64 = 512 * 1024 * 1024
@@ -2784,14 +3268,14 @@ public final class MiloDaemonClient: @unchecked Sendable {
         defer { clearUploadTracking(uploadID) }
         guard let attrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path),
               let sizeNum = attrs[.size] as? NSNumber else {
-            return .failure("文件不存在或无法读取")
+            return .failure(L("文件不存在或无法读取", "File not found or unreadable"))
         }
         let fileSize = sizeNum.int64Value
         if fileSize <= 0 {
-            return .failure("文件内容为空")
+            return .failure(L("文件内容为空", "File is empty"))
         }
         if fileSize > Self.maxAttachmentBytes {
-            return .failure("文件超过 512 MB 上限")
+            return .failure(L("文件超过 512 MB 上限", "File exceeds the 512 MB limit"))
         }
         if isUploadCancelled(uploadID) || Task.isCancelled {
             return .cancelled
@@ -2842,7 +3326,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                             return
                         }
                         guard let httpResp = resp as? HTTPURLResponse else {
-                            cont.resume(returning: .failure(NSError(domain: "MiloUpload", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效 HTTP 响应"])))
+                            cont.resume(returning: .failure(NSError(domain: "MiloUpload", code: -1, userInfo: [NSLocalizedDescriptionKey: L("无效 HTTP 响应", "Invalid HTTP response")])))
                             return
                         }
                         cont.resume(returning: .success((data, httpResp)))
@@ -2875,7 +3359,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                        let errMsg = dec.error, !errMsg.isEmpty {
                         lastError = errMsg
                     } else if httpResp.statusCode == 401 || httpResp.statusCode == 403 {
-                        return .failure("鉴权失败，请重新连接宿主机")
+                        return .failure(L("鉴权失败，请重新连接宿主机", "Authentication failed. Reconnect to the host."))
                     } else {
                         lastError = "HTTP \(httpResp.statusCode)"
                     }
@@ -2889,7 +3373,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
 
         guard isWSConnected else {
-            return .failure(lastError ?? "未连接到宿主机")
+            return .failure(lastError ?? L("未连接到宿主机", "Not connected to host"))
         }
         return await uploadAttachmentViaWSChunks(
             fileURL: fileURL,
@@ -2938,7 +3422,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 return .cancelled
             }
             guard let chunk = Self.readFileChunk(url: fileURL, offset: offset, maxLength: chunkSize) else {
-                return .failure("读取本地文件失败")
+                return .failure(L("读取本地文件失败", "Failed to read local file"))
             }
             let eof = (offset + Int64(chunk.count)) >= fileSize
             let params = UploadChunkParams(
@@ -2956,18 +3440,18 @@ public final class MiloDaemonClient: @unchecked Sendable {
             }
             switch outcome {
             case .disconnected(let msg):
-                return .failure(msg.isEmpty ? "与宿主机连接已断开" : msg)
+                return .failure(msg.isEmpty ? L("与宿主机连接已断开", "Disconnected from host") : msg)
             case .rpcError(let msg, _):
-                return .failure(msg.isEmpty ? "分片上传失败" : msg)
+                return .failure(msg.isEmpty ? L("分片上传失败", "Chunk upload failed") : msg)
             case .success(let res):
                 guard res.ok == true else {
-                    return .failure(res.error ?? "分片上传被拒绝")
+                    return .failure(res.error ?? L("分片上传被拒绝", "Chunk upload rejected"))
                 }
                 offset += Int64(chunk.count)
                 onProgress(min(offset, fileSize), fileSize)
                 if eof || res.done == true {
                     guard let fn = res.fileName, let lp = res.localPath, let dp = res.downloadPath else {
-                        return .failure("服务端未返回附件路径")
+                        return .failure(L("服务端未返回附件路径", "Server did not return attachment path"))
                     }
                     onProgress(fileSize, fileSize)
                     return .success(UploadedAttachmentResult(
@@ -2979,7 +3463,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     ))
                 }
                 if chunk.isEmpty {
-                    return .failure("读取文件意外结束")
+                    return .failure(L("读取文件意外结束", "Unexpected EOF while reading file"))
                 }
             }
         }
@@ -3005,9 +3489,10 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 .appendingPathComponent(safeNamespace, isDirectory: true)
                 .appendingPathComponent(".thumbs", isDirectory: true)
             try? fm.createDirectory(at: thumbDir, withIntermediateDirectories: true)
-            let cachedThumb = thumbDir.appendingPathComponent("\(fileName)_\(maxDim).jpg")
+            // Bump filename suffix to _v2 so stale cached black video posters or unrotated EXIF thumbs refresh cleanly.
+            let cachedThumb = thumbDir.appendingPathComponent("\(fileName)_\(maxDim)_v2.jpg")
+            let durFile = thumbDir.appendingPathComponent("\(fileName)_\(maxDim)_v2.dur")
             if let data = try? Data(contentsOf: cachedThumb), !data.isEmpty {
-                let durFile = thumbDir.appendingPathComponent("\(fileName)_\(maxDim).dur")
                 let dur = (try? String(contentsOf: durFile, encoding: .utf8)).flatMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
                 return (data, dur)
             }
@@ -3034,7 +3519,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                         let dur = httpResp.value(forHTTPHeaderField: "X-Milo-Duration-Ms").flatMap { Int64($0) } ?? 0
                         try? data.write(to: cachedThumb, options: .atomic)
                         if dur > 0 {
-                            try? String(dur).write(to: thumbDir.appendingPathComponent("\(fileName)_\(maxDim).dur"), atomically: true, encoding: .utf8)
+                            try? String(dur).write(to: durFile, atomically: true, encoding: .utf8)
                         }
                         return (data, dur)
                     }
@@ -3061,7 +3546,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     let dur = res.durationMs ?? 0
                     try? data.write(to: cachedThumb, options: .atomic)
                     if dur > 0 {
-                        try? String(dur).write(to: thumbDir.appendingPathComponent("\(fileName)_\(maxDim).dur"), atomically: true, encoding: .utf8)
+                        try? String(dur).write(to: durFile, atomically: true, encoding: .utf8)
                     }
                     return (data, dur)
                 }
@@ -3241,7 +3726,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     public static func parseRPCEnvelope<R: Decodable>(_ raw: Data, as type: R.Type) -> MiloRPCOutcome<R> {
         guard let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
-            return .rpcError("守护进程返回了无效响应", payload: nil)
+            return .rpcError(L("守护进程返回了无效响应", "Daemon returned an invalid response"), payload: nil)
         }
         var decoded: R? = nil
         if let resVal = env.result, let resData = try? JSONEncoder().encode(resVal) {
@@ -3251,10 +3736,10 @@ public final class MiloDaemonClient: @unchecked Sendable {
             if let decoded {
                 return .success(decoded)
             }
-            return .rpcError(env.error ?? "响应数据格式异常", payload: nil)
+            return .rpcError(env.error ?? L("响应数据格式异常", "Malformed response payload"), payload: nil)
         }
         let msg = (env.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return .rpcError(msg.isEmpty ? "操作失败" : msg, payload: decoded)
+        return .rpcError(msg.isEmpty ? L("操作失败", "Operation failed") : msg, payload: decoded)
     }
 
     private func callRPCOutcome<P: Encodable & Sendable, R: Decodable>(
@@ -3311,11 +3796,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
         ) {
         case .success(let r):
             let ok = r.ok ?? true
-            return (ok, ok ? nil : (r.error ?? "配置失败"))
+            return (ok, ok ? nil : (r.error ?? L("配置失败", "Configuration failed")))
         case .rpcError(let err, _):
             return (false, err)
         case .disconnected:
-            return (false, "守护进程未连接")
+            return (false, L("守护进程未连接", "Daemon disconnected"))
         }
     }
 
@@ -3353,11 +3838,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
         switch await callRPCOutcome(method: "workspace.scripts.start", params: Params(projectId: projectId, scriptId: scriptId, command: command), as: Res.self, timeoutSeconds: 6.0) {
         case .success(let r):
             let ok = r.ok ?? true
-            return (ok, r.pid ?? 0, ok ? nil : (r.error ?? "脚本启动失败"))
+            return (ok, r.pid ?? 0, ok ? nil : (r.error ?? L("脚本启动失败", "Failed to start script")))
         case .rpcError(let err, let r):
             return (false, r?.pid ?? 0, err)
         case .disconnected:
-            return (false, 0, "守护进程未连接")
+            return (false, 0, L("守护进程未连接", "Daemon disconnected"))
         }
     }
 
@@ -3383,11 +3868,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
         switch await callRPCOutcome(method: "git.checkout", params: Params(projectId: projectId, branch: branch, create: create, workdir: workdir), as: Res.self, timeoutSeconds: 10.0) {
         case .success(let r):
             let ok = r.ok ?? true
-            return (ok, r.branch ?? branch, ok ? nil : (r.error ?? "切换分支失败"))
+            return (ok, r.branch ?? branch, ok ? nil : (r.error ?? L("切换分支失败", "Failed to switch branch")))
         case .rpcError(let err, let r):
             return (false, r?.branch ?? branch, err)
         case .disconnected:
-            return (false, branch, "守护进程未连接")
+            return (false, branch, L("守护进程未连接", "Daemon disconnected"))
         }
     }
 
@@ -3397,11 +3882,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
         switch await callRPCOutcome(method: "git.commit", params: Params(projectId: projectId, message: message, push: push, workdir: workdir), as: Res.self, timeoutSeconds: 20.0) {
         case .success(let r):
             let ok = r.ok ?? true
-            return (ok, r.output ?? "", ok ? nil : (r.error ?? "提交失败"))
+            return (ok, r.output ?? "", ok ? nil : (r.error ?? L("提交失败", "Commit failed")))
         case .rpcError(let err, let r):
             return (false, r?.output ?? "", err)
         case .disconnected:
-            return (false, "", "守护进程未连接")
+            return (false, "", L("守护进程未连接", "Daemon disconnected"))
         }
     }
 
@@ -3425,11 +3910,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
         switch await callRPCOutcome(method: "git.pr.create", params: Params(projectId: projectId, title: title, body: body, base: base), as: Res.self, timeoutSeconds: 20.0) {
         case .success(let r):
             let ok = r.ok ?? true
-            return (ok, r.url ?? "", ok ? nil : (r.error ?? "创建 PR 失败"))
+            return (ok, r.url ?? "", ok ? nil : (r.error ?? L("创建 PR 失败", "Failed to create PR")))
         case .rpcError(let err, let r):
             return (false, r?.url ?? "", err)
         case .disconnected:
-            return (false, "", "守护进程未连接")
+            return (false, "", L("守护进程未连接", "Daemon disconnected"))
         }
     }
 
@@ -3453,11 +3938,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
         switch await callRPCOutcome(method: "session.mergeSubagent", params: Params(sessionId: subagentSessionId, subagentId: subagentSessionId), as: Res.self, timeoutSeconds: 15.0) {
         case .success(let r):
             let ok = r.ok ?? true
-            return (ok, r.summary ?? r.output ?? "", ok ? nil : (r.error ?? "合并失败"))
+            return (ok, r.summary ?? r.output ?? "", ok ? nil : (r.error ?? L("合并失败", "Merge failed")))
         case .rpcError(let err, let r):
             return (false, r?.summary ?? r?.output ?? "", err)
         case .disconnected:
-            return (false, "", "守护进程未连接")
+            return (false, "", L("守护进程未连接", "Daemon disconnected"))
         }
     }
 

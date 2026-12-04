@@ -10,46 +10,60 @@ import org.junit.Test
 class HeroQuotaCardPresentationTest {
 
     @Test
-    fun multiWindowedSubscriptionsEliminateDuplicateLabelsAndProvideStructuredRows() {
+    fun multiWindowedSubscriptionsPickWeeklyQuotaRowsWithoutAveragesOrTiers() {
         val quota = QuotaSnapshot(
-            planName = "Claude Pro · ChatGPT Plus · Google AI Ultra",
-            remainingPercent = 86,
+            planName = "3 个订阅",
+            remainingPercent = 50,
             fastRequestsRemaining = 4,
             fastRequestsTotal = 4,
-            tokenBalanceLabel = "540.6K",
+            tokenBalanceLabel = "12.98M",
             drawingCredits = 0,
-            resetCountdown = "Claude 84% · ChatGPT 82% · Antigravity 93%",
+            resetCountdown = "各模型周余量",
         )
         val subs = listOf(
             ProviderSubscriptionState(
                 provider = "Claude",
                 cliLabel = "claude",
                 planLabel = "Claude Pro",
-                windowRemainingPercent = 84,
-                windowResetLabel = "5h 余 84%",
+                windowRemainingPercent = 62,
+                windowResetLabel = "5h 余 62%",
                 isEnabled = true,
                 authenticated = true,
                 hasQuotaWindow = true,
+                quotaWindows = listOf(
+                    QuotaWindowItem(id = "5h", label = "5 小时余量", remainingPercent = 62, resetLabel = "2 小时后重置"),
+                    QuotaWindowItem(id = "weekly", label = "周余量", remainingPercent = 88, resetLabel = "5 天后重置"),
+                    QuotaWindowItem(id = "opus_weekly", label = "Opus 周余量", remainingPercent = 41, resetLabel = "5 天后重置"),
+                ),
             ),
             ProviderSubscriptionState(
                 provider = "ChatGPT",
                 cliLabel = "codex",
                 planLabel = "ChatGPT Plus",
-                windowRemainingPercent = 82,
-                windowResetLabel = "5h 余 82%",
+                windowRemainingPercent = 63,
+                windowResetLabel = "5h 余 63%",
                 isEnabled = true,
                 authenticated = true,
                 hasQuotaWindow = true,
+                quotaWindows = listOf(
+                    QuotaWindowItem(id = "5h", label = "5 小时余量", remainingPercent = 63, resetLabel = "3 小时后重置"),
+                    QuotaWindowItem(id = "weekly", label = "周余量", remainingPercent = 91, resetLabel = "6 天后重置"),
+                ),
             ),
             ProviderSubscriptionState(
                 provider = "Antigravity",
                 cliLabel = "agy",
                 planLabel = "Google AI Ultra",
-                windowRemainingPercent = 93,
-                windowResetLabel = "周余 93%",
+                windowRemainingPercent = 50,
+                windowResetLabel = "Gemini 周余 74%",
                 isEnabled = true,
                 authenticated = true,
                 hasQuotaWindow = true,
+                quotaWindows = listOf(
+                    QuotaWindowItem(id = "gemini_5h", label = "Gemini 5 小时", remainingPercent = 50, resetLabel = "1 小时后重置"),
+                    QuotaWindowItem(id = "gemini_weekly", label = "Gemini 周余量", remainingPercent = 74, resetLabel = "4 天后重置"),
+                    QuotaWindowItem(id = "3p_weekly", label = "Claude/GPT 周余量", remainingPercent = 30, resetLabel = "4 天后重置"),
+                ),
             ),
             ProviderSubscriptionState(
                 provider = "OpenCode",
@@ -64,17 +78,19 @@ class HeroQuotaCardPresentationTest {
         )
 
         val pres = buildHeroQuotaCardPresentation(quota, subs)
-        assertEquals("订阅详情", pres.headerBadge)
-        assertEquals(86, pres.remainingPercent)
-        assertEquals("3 项订阅均值", pres.subtitle)
-        assertEquals(3, pres.providerRows.size)
-        assertEquals(HeroQuotaProviderRow("Claude", "Pro", 84), pres.providerRows[0])
-        assertEquals(HeroQuotaProviderRow("ChatGPT", "Plus", 82), pres.providerRows[1])
-        assertEquals(HeroQuotaProviderRow("Antigravity", "Google AI Ultra", 93), pres.providerRows[2])
+        assertEquals(
+            listOf(
+                HeroQuotaProviderRow("Claude", 88),
+                HeroQuotaProviderRow("ChatGPT", 91),
+                HeroQuotaProviderRow("Antigravity", 74),
+            ),
+            pres.providerRows,
+        )
+        assertEquals("", pres.emptyStateLabel)
     }
 
     @Test
-    fun singleWindowedSubscriptionShowsPlanBadgeAndBottleneckResetCountdown() {
+    fun singleWindowedSubscriptionStillRendersWeeklyRowInsteadOfAggregateNumber() {
         val quota = QuotaSnapshot(
             planName = "Claude Pro",
             remainingPercent = 84,
@@ -82,7 +98,7 @@ class HeroQuotaCardPresentationTest {
             fastRequestsTotal = 1,
             tokenBalanceLabel = "12.3K",
             drawingCredits = 0,
-            resetCountdown = "Claude 84%",
+            resetCountdown = "4 天后重置",
         )
         val subs = listOf(
             ProviderSubscriptionState(
@@ -102,13 +118,43 @@ class HeroQuotaCardPresentationTest {
         )
 
         val pres = buildHeroQuotaCardPresentation(quota, subs)
-        assertEquals("Claude Pro", pres.headerBadge)
-        assertEquals("2 小时后重置", pres.subtitle)
-        assertTrue(pres.providerRows.isEmpty())
+        assertEquals(listOf(HeroQuotaProviderRow("Claude", 95)), pres.providerRows)
     }
 
     @Test
-    fun legacyCachedMultiProviderStringsStillRenderWithoutDuplication() {
+    fun resolveWeeklyRemainingPercentFallsBackGracefullyWhenPrimaryWeeklyAbsent() {
+        val onlyThirdPartyWeekly = ProviderSubscriptionState(
+            provider = "Antigravity",
+            cliLabel = "agy",
+            planLabel = "Google AI Ultra",
+            windowRemainingPercent = 20,
+            windowResetLabel = "",
+            isEnabled = true,
+            authenticated = true,
+            hasQuotaWindow = true,
+            quotaWindows = listOf(
+                QuotaWindowItem(id = "gemini_5h", label = "Gemini 5 小时", remainingPercent = 20, resetLabel = ""),
+                QuotaWindowItem(id = "3p_weekly", label = "Claude/GPT 周余量", remainingPercent = 66, resetLabel = ""),
+            ),
+        )
+        assertEquals(66, resolveWeeklyRemainingPercent(onlyThirdPartyWeekly))
+
+        val noWindows = ProviderSubscriptionState(
+            provider = "Claude",
+            cliLabel = "claude",
+            planLabel = "Claude Pro",
+            windowRemainingPercent = 73,
+            windowResetLabel = "",
+            isEnabled = true,
+            authenticated = true,
+            hasQuotaWindow = true,
+            quotaWindows = emptyList(),
+        )
+        assertEquals(73, resolveWeeklyRemainingPercent(noWindows))
+    }
+
+    @Test
+    fun legacyCachedMultiProviderStringsStillRenderCleanRows() {
         val legacyQuota = QuotaSnapshot(
             planName = "Claude Pro · ChatGPT Plus · Google AI Ultra",
             remainingPercent = 86,
@@ -120,24 +166,48 @@ class HeroQuotaCardPresentationTest {
         )
 
         val pres = buildHeroQuotaCardPresentation(legacyQuota, emptyList())
-        assertEquals("订阅详情", pres.headerBadge)
-        assertEquals("3 项订阅均值", pres.subtitle)
         assertEquals(
             listOf(
-                HeroQuotaProviderRow("Claude", "Pro", 84),
-                HeroQuotaProviderRow("ChatGPT", "Plus", 82),
-                HeroQuotaProviderRow("Antigravity", "Google AI Ultra", 93),
+                HeroQuotaProviderRow("Claude", 84),
+                HeroQuotaProviderRow("ChatGPT", 82),
+                HeroQuotaProviderRow("Antigravity", 93),
             ),
             pres.providerRows,
         )
     }
 
     @Test
-    fun compactSubscriptionTierStripsRedundantProviderPrefix() {
-        assertEquals("Pro", compactSubscriptionTier("Claude", "Claude Pro"))
-        assertEquals("Plus", compactSubscriptionTier("ChatGPT", "ChatGPT Plus"))
-        assertEquals("Google AI Ultra", compactSubscriptionTier("Antigravity", "Google AI Ultra"))
-        assertEquals("", compactSubscriptionTier("Antigravity", "Antigravity"))
-        assertEquals("", compactSubscriptionTier("DeepSeek", "未登录"))
+    fun onDemandAndUnconfiguredStatesReturnMinimalEmptyStateLabel() {
+        val emptyQuota = QuotaSnapshot(
+            planName = "按需通道",
+            remainingPercent = 100,
+            fastRequestsRemaining = 1,
+            fastRequestsTotal = 1,
+            tokenBalanceLabel = "0",
+            drawingCredits = 0,
+            resetCountdown = "无固定时间窗上限",
+        )
+        val onDemand = listOf(
+            ProviderSubscriptionState(
+                provider = "DeepSeek",
+                cliLabel = "deepseek",
+                planLabel = "API Key",
+                windowRemainingPercent = 100,
+                windowResetLabel = "",
+                isEnabled = true,
+                authenticated = true,
+                hasQuotaWindow = false,
+            ),
+        )
+        val onDemandPres = buildHeroQuotaCardPresentation(emptyQuota, onDemand)
+        assertTrue(onDemandPres.providerRows.isEmpty())
+        assertEquals("按需通道", onDemandPres.emptyStateLabel)
+
+        val nonePres = buildHeroQuotaCardPresentation(
+            emptyQuota.copy(resetCountdown = "请先登录 CLI 或配置 API Key"),
+            emptyList(),
+        )
+        assertTrue(nonePres.providerRows.isEmpty())
+        assertEquals("订阅详情", nonePres.emptyStateLabel)
     }
 }

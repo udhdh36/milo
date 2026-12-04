@@ -1,6 +1,6 @@
 [package]
 name = "milo-desktop"
-version = "2.35.2"
+version = "2.35.8"
 edition = "2021"
 description = "Milo native Linux desktop client (Rust + GTK4/Vulkan)"
 

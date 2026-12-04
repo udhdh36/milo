@@ -476,6 +476,79 @@ func (e *Engine) BuildBotToolSpecs(tctx BotToolContext) ([]providers.CustomToolS
 				"required": []string{"id_or_title"},
 			},
 		})
+		add(providers.CustomToolSpec{
+			Name:        "proactive_config_get",
+			Description: "Read your Proactive Pulse preferences (PROACTIVE.md), daily message budget, scout model, quiet hours, backoff state, and recent 7-day proactive history.",
+			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+		})
+		add(providers.CustomToolSpec{
+			Name:        "proactive_config_update",
+			Description: "Update your Proactive Pulse settings (mode: OFF|IMPORTANT_ONLY|SMART, daily_limit: 1-12, scout_provider, scout_model, quiet_hours, sources, append_like, append_dislike, or notes_markdown).",
+			IsMutating:  true,
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"mode":                map[string]any{"type": "string", "description": "OFF | IMPORTANT_ONLY | SMART"},
+					"daily_limit":         map[string]any{"type": "integer", "description": "Max proactive messages per day (1-12)"},
+					"scout_provider":      map[string]any{"type": "string", "description": "Optional provider name for Stage 1 Scout (empty = Auto Fast)"},
+					"scout_model":         map[string]any{"type": "string", "description": "Optional model name for Stage 1 Scout (empty = Auto Fast)"},
+					"scout_effort":        map[string]any{"type": "string", "description": "Reasoning effort for Scout: NONE|MINIMAL|LOW|MEDIUM|HIGH|XHIGH|MAX|ULTRA"},
+					"scout_permission":    map[string]any{"type": "string", "description": "Execution permission for Scout: READ_ONLY|APPROVAL|AUTO_EDIT|FULL_ACCESS"},
+					"scout_fast_mode":     map[string]any{"type": "boolean", "description": "Enable Fast Lane for Scout model when supported"},
+					"quiet_hours":         map[string]any{"type": "string", "description": "e.g. '22:30-08:30' or 'OFF'"},
+					"min_gap_hours":       map[string]any{"type": "integer", "description": "Min hours between proactive messages (1-24)"},
+					"idle_after_chat_min": map[string]any{"type": "integer", "description": "Minutes to stay quiet after user chats (0-720)"},
+					"sources":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Allowed signal whitelist: team_intel, memory, workspace, web, macos_calendar"},
+					"append_like":         map[string]any{"type": "string", "description": "Append a topic/style preference the user wants more of"},
+					"append_dislike":      map[string]any{"type": "string", "description": "Append a topic/style preference the user wants to avoid"},
+					"notes_markdown":      map[string]any{"type": "string", "description": "Optional full replacement for PROACTIVE.md notes body"},
+				},
+			},
+		})
+		add(providers.CustomToolSpec{
+			Name:        "proactive_preview_now",
+			Description: "Trigger one Proactive Pulse cycle right now (bypassing cooldown/quiet hours) so the user can preview how useful/interesting your proactive outreach is.",
+			IsMutating:  true,
+			Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+		})
+	}
+
+	// 6b. CEO / DISPATCHER Global Team Intelligence Tools (read-only cross-bot aggregation, excluding SideChats)
+	if isDispatcherBot(tctx.Bot) {
+		add(providers.CustomToolSpec{
+			Name:        "team_intel_overview",
+			Description: "CEO-only global overview aggregating all subordinate Bots' MEMORY.md highlights, recent main/group chat progress (excluding SideChats), and active coding projects/sessions.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"max_chars": map[string]any{"type": "integer", "description": "Max output length in runes (default 3500)"},
+				},
+			},
+		})
+		add(providers.CustomToolSpec{
+			Name:        "team_memory_search",
+			Description: "CEO-only cross-bot BM25 search across ALL Bots' L1 MEMORY.md and L2 memory archives, returning hits tagged with source Bot.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"query": map[string]any{"type": "string", "description": "Search topic or keywords across the whole team"},
+					"top_k": map[string]any{"type": "integer", "description": "Max hits (default 10)"},
+				},
+				"required": []string{"query"},
+			},
+		})
+		add(providers.CustomToolSpec{
+			Name:        "team_conversation_read",
+			Description: "CEO-only read access to the latest main-chat or group-chat bubbles of a specific subordinate Bot or group conversation (SideChats are excluded).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"target": map[string]any{"type": "string", "description": "Bot @handle, name, ID, or group conversation title/ID"},
+					"limit":  map[string]any{"type": "integer", "description": "Max recent messages (default 12, max 30)"},
+				},
+				"required": []string{"target"},
+			},
+		})
 	}
 
 	// 7. Creative, Media Delivery, HTTP API, Native macOS Host & External MCP Ecosystem
@@ -1109,6 +1182,113 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 			return makeStep("删除定时例程", "", fmt.Errorf("未找到例程: %s", strArg("id_or_title")))
 		}
 		return makeStep("删除定时例程", "已删除定时例程："+strArg("id_or_title"), nil)
+
+	case "proactive_config_get":
+		view, err := e.GetBotProactiveConfigView(tctx.Bot.ID)
+		if err != nil {
+			return makeStep("读取主动脉搏配置", "", err)
+		}
+		b, _ := json.MarshalIndent(view, "", "  ")
+		return makeStep("读取主动脉搏配置", string(b), nil)
+
+	case "proactive_config_update":
+		if !allowWrite {
+			return makeStep("更新主动脉搏配置", "", fmt.Errorf("只读模式禁止修改主动脉搏配置"))
+		}
+		patch := ProactiveUpdatePatch{
+			AppendLike:    strArg("append_like"),
+			AppendDislike: strArg("append_dislike"),
+		}
+		if v, ok := args["mode"].(string); ok && strings.TrimSpace(v) != "" {
+			s := strings.TrimSpace(v)
+			patch.Mode = &s
+		}
+		if v, ok := args["daily_limit"].(float64); ok && int(v) > 0 {
+			n := int(v)
+			patch.DailyLimit = &n
+		}
+		if v, ok := args["scout_provider"].(string); ok {
+			s := strings.TrimSpace(v)
+			patch.ScoutProvider = &s
+		}
+		if v, ok := args["scout_model"].(string); ok {
+			s := strings.TrimSpace(v)
+			patch.ScoutModel = &s
+		}
+		if v, ok := args["scout_effort"].(string); ok && strings.TrimSpace(v) != "" {
+			s := strings.TrimSpace(v)
+			patch.ScoutEffort = &s
+		}
+		if v, ok := args["scout_permission"].(string); ok && strings.TrimSpace(v) != "" {
+			s := strings.TrimSpace(v)
+			patch.ScoutPermission = &s
+		}
+		if v, ok := args["scout_fast_mode"].(bool); ok {
+			b := v
+			patch.ScoutFastMode = &b
+		}
+		if v, ok := args["quiet_hours"].(string); ok && strings.TrimSpace(v) != "" {
+			s := strings.TrimSpace(v)
+			patch.QuietHours = &s
+		}
+		if v, ok := args["min_gap_hours"].(float64); ok && int(v) > 0 {
+			n := int(v)
+			patch.MinGapHours = &n
+		}
+		if v, ok := args["idle_after_chat_min"].(float64); ok && int(v) >= 0 {
+			n := int(v)
+			patch.IdleAfterChatMin = &n
+		}
+		if _, exists := args["sources"]; exists {
+			patch.Sources = strSliceArg("sources")
+			patch.SourcesSet = true
+		}
+		if v, ok := args["notes_markdown"].(string); ok && strings.TrimSpace(v) != "" {
+			s := strings.TrimSpace(v)
+			patch.NotesMarkdown = &s
+		}
+		view, err := e.UpdateBotProactiveConfig(tctx.Bot.ID, patch)
+		if err != nil {
+			return makeStep("更新主动脉搏配置", "", err)
+		}
+		b, _ := json.MarshalIndent(view, "", "  ")
+		return makeStep("更新主动脉搏配置", string(b), nil)
+
+	case "proactive_preview_now":
+		if !allowWrite {
+			return makeStep("试发主动脉搏", "", fmt.Errorf("只读模式禁止触发主动推送"))
+		}
+		res, err := e.TriggerBotProactiveNow(ctx, tctx.Bot.ID, true)
+		b, _ := json.MarshalIndent(res, "", "  ")
+		return makeStep("试发主动脉搏", string(b), err)
+
+	case "team_intel_overview":
+		if !isDispatcherBot(tctx.Bot) {
+			return makeStep("汇总全员团队情报", "", fmt.Errorf("仅幕僚长（CEO/DISPATCHER）可访问跨 Bot 全局情报"))
+		}
+		brief := e.BuildTeamIntelBrief(tctx.Bot, e.store.Snapshot(), intArg("max_chars", 3500))
+		if brief == "" {
+			brief = "当前各下属 Bot 与编码会话暂无可汇总的新进展或记忆。"
+		}
+		return makeStep("汇总全员团队情报", brief, nil)
+
+	case "team_memory_search":
+		if !isDispatcherBot(tctx.Bot) {
+			return makeStep("跨 Bot 检索团队记忆", "", fmt.Errorf("仅幕僚长（CEO/DISPATCHER）可检索全员 Bot 记忆"))
+		}
+		hits := e.SearchTeamMemories(e.store.Snapshot(), strArg("query"), intArg("top_k", 10))
+		if len(hits) == 0 {
+			return makeStep("跨 Bot 检索团队记忆", "未在全员 Bot 记忆中检索到高度相关的记录。", nil)
+		}
+		b, _ := json.MarshalIndent(hits, "", "  ")
+		return makeStep("跨 Bot 检索团队记忆", string(b), nil)
+
+	case "team_conversation_read":
+		if !isDispatcherBot(tctx.Bot) {
+			return makeStep("查阅队友主线对话", "", fmt.Errorf("仅幕僚长（CEO/DISPATCHER）可查阅下属 Bot 主线对话"))
+		}
+		out, err := e.ReadTeamConversation(e.store.Snapshot(), strArg("target"), intArg("limit", 12))
+		return makeStep("查阅队友主线对话 · "+strArg("target"), out, err)
 
 	case "send_attachment":
 		rawPath := strArg("path")

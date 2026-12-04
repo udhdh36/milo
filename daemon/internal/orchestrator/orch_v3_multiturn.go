@@ -198,7 +198,9 @@ func (e *Engine) SendToSubagent(ctx context.Context, req SendToSubagentRequest) 
 				},
 			)
 			historyMsgs = buildTurnHistoryMessages(s.Messages)
+			activeMsgCopy := asstMsgID
 			s.IsRunning = true
+			s.ActiveMessageID = &activeMsgCopy
 			s.SubagentStatus = "RUNNING"
 			s.UpdatedAt = "进行中"
 			s.UpdatedAtMs = time.Now().UnixMilli()
@@ -351,6 +353,7 @@ func (e *Engine) executeSubagentFollowUp(
 		OnTextDelta:     func(delta string) { coal.Append(delta) },
 		OnThinkingDelta: func(delta string) { thinkCoal.Append(delta) },
 		OnProcessStep: func(st proto.BotProcessStep) {
+			coal.Flush()
 			steps = providers.UpsertProcessStep(steps, st)
 			emitSessionProcessStep(e.store, childID, asstMsgID, st)
 		},
@@ -408,6 +411,7 @@ func (e *Engine) executeSubagentFollowUp(
 				continue
 			}
 			d.Sessions[i].IsRunning = false
+			d.Sessions[i].ActiveMessageID = nil
 			d.Sessions[i].HasUnreadCompletion = true
 			d.Sessions[i].UpdatedAt = "刚刚"
 			d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
@@ -436,7 +440,9 @@ func (e *Engine) executeSubagentFollowUp(
 					for _, st := range steps {
 						merged = providers.UpsertProcessStep(merged, st)
 					}
-					d.Sessions[i].Messages[mi].ProcessSteps = merged
+					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(merged, ctx.Err() != nil)
+				} else if len(d.Sessions[i].Messages[mi].ProcessSteps) > 0 {
+					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, ctx.Err() != nil)
 				}
 			}
 			d.Sessions[i].MessageSeq++

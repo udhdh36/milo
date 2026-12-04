@@ -17,6 +17,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -45,13 +46,14 @@ object MiloToast {
     private val hideRunnable = Runnable { animateOut() }
 
     fun show(context: Context, message: CharSequence) {
+        val displayMsg: CharSequence = if (message is String) MiloL10n.localize(message) else message
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            handler.post { show(context, message) }
+            handler.post { show(context, displayMsg) }
             return
         }
         val activity = context.findActivity()
         if (activity == null || activity.isFinishing || activity.isDestroyed) {
-            Toast.makeText(context.applicationContext, message, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context.applicationContext, displayMsg, Toast.LENGTH_SHORT).show()
             return
         }
 
@@ -60,7 +62,7 @@ object MiloToast {
         val root = currentRoot
         if (label != null && root != null && currentActivity === activity && root.isAttachedToWindow) {
             toastGen++
-            label.text = message
+            label.text = displayMsg
             root.animate().cancel()
             root.alpha = 1f
             root.translationY = 0f
@@ -71,10 +73,10 @@ object MiloToast {
         removeImmediately()
 
         try {
-            attach(activity, message)
+            attach(activity, displayMsg)
         } catch (_: RuntimeException) {
             removeImmediately()
-            Toast.makeText(context.applicationContext, message, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context.applicationContext, displayMsg, Toast.LENGTH_SHORT).show()
         }
     }
 

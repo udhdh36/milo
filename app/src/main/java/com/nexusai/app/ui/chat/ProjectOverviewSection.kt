@@ -20,6 +20,8 @@ import com.nexusai.app.core.ActivityStatusView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -45,6 +47,7 @@ private sealed class ProjectListRow {
         val activityState: ActivityIndicatorState,
         val displayTime: String,
         val isLast: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
     ) : ProjectListRow()
 }
 
@@ -57,8 +60,17 @@ class ProjectOverviewView(
     private val onCollapseComposer: () -> Unit,
 ) : FrameLayout(context) {
 
+    var embeddedInWorkspace: Boolean = false
+        set(value) {
+            if (field != value) {
+                field = value
+                updateBottomPadding(lastBottomPx)
+            }
+        }
+
     private var currentRows: List<ProjectListRow> = emptyList()
     private var currentIsDark: Boolean = false
+    private var currentIsEnglish: Boolean = MiloL10n.isEnglish
     private var topSafeInsetPx: Int = 0
     private var lastBottomPx: Int = 0
 
@@ -110,8 +122,12 @@ class ProjectOverviewView(
 
     fun updateBottomPadding(bottomPx: Int) {
         lastBottomPx = bottomPx
-        val safeBottom = bottomPx.coerceAtLeast(dp(128f))
-        sessionsRecycler.setPadding(0, topSafeInsetPx + dp(68f), 0, safeBottom)
+        val safeBottom = bottomPx.coerceAtLeast(if (embeddedInWorkspace) dp(24f) else dp(128f))
+        val topPad = if (embeddedInWorkspace) dp(4f) else topSafeInsetPx + dp(68f)
+        sessionsRecycler.setPadding(0, topPad, 0, safeBottom)
+        if (embeddedInWorkspace) {
+            emptySessionsView.setPadding(dp(32f), dp(56f), dp(32f), safeBottom + dp(24f))
+        }
     }
 
     fun bind(project: ProjectItem) {
@@ -121,6 +137,7 @@ class ProjectOverviewView(
             .filter { it.projectId == project.id && !it.isArchived && it.parentSessionId == null }
             .sortedByDescending { it.isPinned }
         val nowMs = System.currentTimeMillis()
+        val isEnglish = MiloL10n.isEnglish
         val newRows = buildList {
             if (project.subtitle.isNotBlank()) {
                 add(ProjectListRow.SubtitleHeader(project.id, project.subtitle))
@@ -134,13 +151,15 @@ class ProjectOverviewView(
                         activityState = AppStore.sessionActivityState(sess),
                         displayTime = AppStore.displaySessionUpdatedAt(sess, nowMs),
                         isLast = idx == sessions.lastIndex,
+                        isEnglish = isEnglish,
                     ),
                 )
             }
         }
         val oldRows = currentRows
-        val themeChanged = currentIsDark != p.isDark
+        val themeChanged = currentIsDark != p.isDark || currentIsEnglish != isEnglish
         currentIsDark = p.isDark
+        currentIsEnglish = isEnglish
 
         if (sessions.isEmpty()) {
             currentRows = emptyList()
@@ -148,7 +167,10 @@ class ProjectOverviewView(
             sessionsRecycler.visibility = View.GONE
             emptySessionsView.visibility = View.VISIBLE
             val subPrefix = if (project.subtitle.isNotBlank()) "${project.subtitle}\n\n" else ""
-            emptySessionsView.text = "${subPrefix}项目「${project.name}」暂无会话\n在下方「新聊天」输入即可开启对话"
+            emptySessionsView.text = L(
+                "${subPrefix}暂无会话",
+                "${subPrefix}No chats yet",
+            )
             emptySessionsView.setTextColor(p.textMuted)
         } else {
             emptySessionsView.visibility = View.GONE
@@ -193,6 +215,7 @@ class ProjectOverviewView(
                     val os = o.session
                     val ns = n.session
                     o.isLast == n.isLast &&
+                        o.isEnglish == n.isEnglish &&
                         o.hasActiveTask == n.hasActiveTask &&
                         o.activityState == n.activityState &&
                         o.displayTime == n.displayTime &&
@@ -439,19 +462,23 @@ class ProjectOverviewView(
                     lockIcon.visibility = View.GONE
                 }
 
-                timeView.text = displayTime
+                timeView.text = MiloL10n.localize(displayTime)
                 timeView.setTextColor(p.textMuted)
 
                 val draftClean = session.draftText.replace('\n', ' ').trim()
                 if (draftClean.isNotEmpty()) {
-                    previewView.text = "草稿 · $draftClean"
+                    previewView.text = L("草稿 · $draftClean", "Draft · $draftClean")
                     previewView.setTextColor(p.accent)
                 } else {
-                    val rawLast = session.messages.lastOrNull()?.text?.replace('\n', ' ')?.trim()
-                        ?: "轻触进入并继续当前会话"
-                    previewView.text = if (session.forkedFromLabel != null) "分叉 · $rawLast" else rawLast
+                    val rawLast = session.messages.lastOrNull()?.text.orEmpty().replace('\n', ' ').trim()
+                    previewView.text = when {
+                        session.forkedFromLabel == null -> rawLast
+                        rawLast.isEmpty() -> L("分叉", "Fork")
+                        else -> L("分叉 · $rawLast", "Fork · $rawLast")
+                    }
                     previewView.setTextColor(p.textMuted)
                 }
+                previewView.visibility = if (previewView.text.isBlank()) View.GONE else View.VISIBLE
                 moreIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_VERTICAL, p.textMuted, dpF(1.8f)))
 
                 divider.setBackgroundColor(p.border)
@@ -636,12 +663,12 @@ object ProjectOptionsSheet {
 
             addOption(
                 icon = if (project.isPinned) AppIcon.UNPIN else AppIcon.PIN,
-                title = if (project.isPinned) "取消置顶项目" else "置顶项目",
+                title = if (project.isPinned) L("取消置顶项目", "Unpin Project") else L("置顶项目", "Pin Project"),
             ) {
                 val pinned = AppStore.toggleProjectPinned(project.id)
                 Toast.makeText(
                     context,
-                    if (pinned) "已置顶项目「${project.name}」" else "已取消置顶",
+                    if (pinned) L("已置顶项目「${project.name}」", "Pinned project \"${project.name}\"") else L("已取消置顶", "Unpinned"),
                     Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -649,17 +676,17 @@ object ProjectOptionsSheet {
             val isDocked = AppStore.dockItems.any { it.targetId == project.id }
             addOption(
                 icon = AppIcon.PANEL,
-                title = if (isDocked) "从底栏移出" else "固定项目到底栏",
+                title = if (isDocked) L("从底栏移出", "Remove from Dock") else L("固定项目到底栏", "Pin Project to Dock"),
             ) {
                 if (isDocked) {
                     AppStore.unpinDockItem("dock_${project.id}")
-                    Toast.makeText(context, "已从底栏移除「${project.name}」", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, L("已从底栏移除「${project.name}」", "Removed \"${project.name}\" from dock"), Toast.LENGTH_SHORT).show()
                 } else {
                     val tile = PinnableTile(
                         id = "tile_${project.id}",
                         title = project.name,
                         subtitle = project.subtitle,
-                        badge = "项目",
+                        badge = L("项目", "Project"),
                         icon = AppIcon.FOLDER,
                         accentColor = project.accentColor,
                         kind = PinnableKind.PROJECT,
@@ -668,7 +695,11 @@ object ProjectOptionsSheet {
                     val ok = AppStore.pinTileToDock(tile, AppStore.dockItems.size)
                     Toast.makeText(
                         context,
-                        if (ok) "已固定「${project.name}」到底栏" else "底栏已满（最多 ${AppStore.MAX_DOCK_ITEMS} 项）",
+                        if (ok) {
+                            L("已固定「${project.name}」到底栏", "Pinned \"${project.name}\" to dock")
+                        } else {
+                            L("底栏已满（最多 ${AppStore.MAX_DOCK_ITEMS} 项）", "Dock is full (max ${AppStore.MAX_DOCK_ITEMS} items)")
+                        },
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
@@ -676,28 +707,28 @@ object ProjectOptionsSheet {
 
             addOption(
                 icon = AppIcon.FORK,
-                title = "Git 状态 · 提交与推送",
+                title = L("Git 状态 · 提交与推送", "Git Status · Commit & Push"),
             ) {
                 MonochromeDialog.showProjectGitDialog(context, project)
             }
 
             addOption(
                 icon = AppIcon.PLAY,
-                title = "工作区脚本与服务",
+                title = L("工作区脚本与服务", "Workspace Scripts & Services"),
             ) {
                 MonochromeDialog.showProjectScriptsDialog(context, project)
             }
 
             addOption(
                 icon = AppIcon.CODE,
-                title = "宿主机终端命令",
+                title = L("宿主机终端命令", "Host Terminal Command"),
             ) {
                 MonochromeDialog.showProjectTerminalDialog(context, project)
             }
 
             addOption(
                 icon = AppIcon.EDIT,
-                title = "编辑项目信息",
+                title = L("编辑项目信息", "Edit Project Info"),
             ) {
                 ProjectOverviewView.showEditProjectDialog(context, project)
             }
@@ -715,17 +746,20 @@ object ProjectOptionsSheet {
 
             addOption(
                 icon = AppIcon.TRASH,
-                title = "删除项目",
+                title = L("删除项目", "Delete Project"),
                 isDestructive = true,
             ) {
                 MonochromeDialog.showConfirmDestructive(
                     context = context,
-                    title = "删除项目「${project.name}」？",
-                    message = "项目文件夹将被移除，原项目内会话将迁移至「聊天」独立列表。",
-                    confirmLabel = "删除项目",
+                    title = L("删除项目「${project.name}」？", "Delete project \"${project.name}\"?"),
+                    message = L(
+                        "项目文件夹将被移除，原项目内会话将迁移至「聊天」独立列表。",
+                        "The project folder will be removed, and its chats will be moved to Chats.",
+                    ),
+                    confirmLabel = L("删除项目", "Delete Project"),
                 ) {
                     AppStore.deleteProject(project.id)
-                    Toast.makeText(context, "已删除项目「${project.name}」", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, L("已删除项目「${project.name}」", "Deleted project \"${project.name}\""), Toast.LENGTH_SHORT).show()
                 }
             }
 

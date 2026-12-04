@@ -296,8 +296,9 @@ pub fn qr_code_widget(data: &str, size: i32) -> DrawingArea {
     area
 }
 
-/// Renders the signature Milo Grokbot squircle brand emblem (1:1 port of MiloAppIcon.swift).
-pub fn draw_milo_brand_mark(cr: &cairo::Context, size: f64, include_squircle_bg: bool) {
+/// Renders the signature Milo Grokbot squircle brand emblem (1:1 port of MiloAppIcon.swift),
+/// supporting both Porcelain Light and Obsidian Dark modes.
+pub fn draw_milo_brand_mark(cr: &cairo::Context, size: f64, include_squircle_bg: bool, is_dark: bool) {
     let _ = cr.save();
     if include_squircle_bg {
         let inset = size * 0.06;
@@ -305,11 +306,20 @@ pub fn draw_milo_brand_mark(cr: &cairo::Context, size: f64, include_squircle_bg:
         let corner = sq * 0.225;
         rounded_rect_path(cr, inset, inset, sq, sq, corner);
         let grad = cairo::LinearGradient::new(inset, inset, inset, inset + sq);
-        grad.add_color_stop_rgb(0.0, 0.985, 0.988, 0.996);
-        grad.add_color_stop_rgb(1.0, 0.935, 0.942, 0.965);
+        if is_dark {
+            grad.add_color_stop_rgb(0.0, 0x22 as f64 / 255.0, 0x24 as f64 / 255.0, 0x2E as f64 / 255.0);
+            grad.add_color_stop_rgb(1.0, 0x11 as f64 / 255.0, 0x12 as f64 / 255.0, 0x18 as f64 / 255.0);
+        } else {
+            grad.add_color_stop_rgb(0.0, 0.985, 0.988, 0.996);
+            grad.add_color_stop_rgb(1.0, 0.935, 0.942, 0.965);
+        }
         let _ = cr.set_source(&grad);
         let _ = cr.fill_preserve();
-        cr.set_source_rgba(0.0, 0.0, 0.0, 0.10);
+        if is_dark {
+            cr.set_source_rgba(1.0, 1.0, 1.0, 0.14);
+        } else {
+            cr.set_source_rgba(0.0, 0.0, 0.0, 0.09);
+        }
         cr.set_line_width((size * 0.01).max(1.0));
         let _ = cr.stroke();
     }
@@ -319,16 +329,16 @@ pub fn draw_milo_brand_mark(cr: &cairo::Context, size: f64, include_squircle_bg:
     } else {
         (0.0, 0.0, size)
     };
-    // Fill ~74% of the squircle width (and ~69% height), optically centered on the
-    // Grokbot silhouette's visual centroid (x=50.0, y=50.85) rather than Android's 66% safe-zone.
+    // Fill ~75.2% of the squircle width (and ~73.6% height), optically centered on the
+    // Grokbot silhouette's visual centroid (x=50.0, y=50.875) matching MiloAppIcon.swift.
     let grp_scale = if include_squircle_bg {
-        box_w * 0.88 / 100.0
+        box_w * 0.94 / 100.0
     } else {
-        box_w * 1.02 / 100.0
+        box_w * 1.04 / 100.0
     };
     cr.translate(
         box_x + box_w * 0.5 - 50.0 * grp_scale,
-        box_y + box_w * 0.5 - 50.85 * grp_scale,
+        box_y + box_w * 0.5 - 50.875 * grp_scale,
     );
     cr.scale(grp_scale, grp_scale);
 
@@ -371,9 +381,15 @@ pub fn draw_milo_brand_mark(cr: &cairo::Context, size: f64, include_squircle_bg:
     };
 
     let body_grad = cairo::RadialGradient::new(36.0, 28.0, 0.0, 36.0, 28.0, 64.0);
-    body_grad.add_color_stop_rgb(0.0, 0x3B as f64 / 255.0, 0x3D as f64 / 255.0, 0x45 as f64 / 255.0);
-    body_grad.add_color_stop_rgb(0.62, 0x17 as f64 / 255.0, 0x19 as f64 / 255.0, 0x22 as f64 / 255.0);
-    body_grad.add_color_stop_rgb(1.0, 0x14 as f64 / 255.0, 0x16 as f64 / 255.0, 0x1F as f64 / 255.0);
+    if is_dark {
+        body_grad.add_color_stop_rgb(0.0, 1.0, 1.0, 1.0);
+        body_grad.add_color_stop_rgb(0.62, 0xED as f64 / 255.0, 0xEF as f64 / 255.0, 0xF5 as f64 / 255.0);
+        body_grad.add_color_stop_rgb(1.0, 0xCB as f64 / 255.0, 0xD0 as f64 / 255.0, 0xDC as f64 / 255.0);
+    } else {
+        body_grad.add_color_stop_rgb(0.0, 0x3B as f64 / 255.0, 0x3D as f64 / 255.0, 0x45 as f64 / 255.0);
+        body_grad.add_color_stop_rgb(0.62, 0x17 as f64 / 255.0, 0x19 as f64 / 255.0, 0x22 as f64 / 255.0);
+        body_grad.add_color_stop_rgb(1.0, 0x14 as f64 / 255.0, 0x16 as f64 / 255.0, 0x1F as f64 / 255.0);
+    }
     let _ = cr.set_source(&body_grad);
 
     add_silhouette(cr);
@@ -389,8 +405,12 @@ pub fn draw_milo_brand_mark(cr: &cairo::Context, size: f64, include_squircle_bg:
         let _ = cr.restore();
     }
 
-    // Twin upright white capsule eyes
-    cr.set_source_rgb(1.0, 1.0, 1.0);
+    // Twin upright capsule eyes (white on obsidian in Light mode, obsidian on porcelain in Dark mode)
+    if is_dark {
+        cr.set_source_rgb(0x15 as f64 / 255.0, 0x17 as f64 / 255.0, 0x1E as f64 / 255.0);
+    } else {
+        cr.set_source_rgb(1.0, 1.0, 1.0);
+    }
     rounded_rect_path(cr, 36.95, 40.75, 7.60, 18.50, 3.80);
     let _ = cr.fill();
     rounded_rect_path(cr, 55.45, 40.75, 7.60, 18.50, 3.80);
@@ -399,7 +419,7 @@ pub fn draw_milo_brand_mark(cr: &cairo::Context, size: f64, include_squircle_bg:
     let _ = cr.restore();
 }
 
-pub fn brand_emblem_widget(size: i32) -> DrawingArea {
+pub fn brand_emblem_widget(size: i32, is_dark: bool) -> DrawingArea {
     let area = DrawingArea::new();
     area.set_content_width(size);
     area.set_content_height(size);
@@ -411,14 +431,14 @@ pub fn brand_emblem_widget(size: i32) -> DrawingArea {
         let oy = (height as f64 - side) * 0.5;
         let _ = cr.save();
         cr.translate(ox, oy);
-        draw_milo_brand_mark(cr, side, true);
+        draw_milo_brand_mark(cr, side, true, is_dark);
         let _ = cr.restore();
     });
     area
 }
 
 /// Exports the Milo Grokbot app icon as a crisp PNG directly using Cairo + png crate.
-pub fn export_app_icon_png(path: &Path, size: i32) -> Result<(), String> {
+pub fn export_app_icon_png(path: &Path, size: i32, is_dark: bool) -> Result<(), String> {
     let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size)
         .map_err(|e| format!("cairo surface: {e}"))?;
     {
@@ -426,7 +446,7 @@ pub fn export_app_icon_png(path: &Path, size: i32) -> Result<(), String> {
         cr.set_operator(cairo::Operator::Clear);
         let _ = cr.paint();
         cr.set_operator(cairo::Operator::Over);
-        draw_milo_brand_mark(&cr, size as f64, true);
+        draw_milo_brand_mark(&cr, size as f64, true, is_dark);
     }
     surface.flush();
     let stride = surface.stride() as usize;
@@ -877,5 +897,48 @@ fn svg_arc_to_cairo(
         let (ex, ey) = map_pt(cos2, sin2);
         cr.curve_to(c1x, c1y, c2x, c2y, ex, ey);
         t1 = t2;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_luma(surface: &mut cairo::ImageSurface, x: usize, y: usize) -> f64 {
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        let idx = y * stride + x * 4;
+        let b = data[idx] as f64 / 255.0;
+        let g = data[idx + 1] as f64 / 255.0;
+        let r = data[idx + 2] as f64 / 255.0;
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    #[test]
+    fn brand_mark_supports_light_and_dark_modes_with_enlarged_silhouette() {
+        let size = 256;
+        let mut light = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).unwrap();
+        {
+            let cr = cairo::Context::new(&light).unwrap();
+            draw_milo_brand_mark(&cr, size as f64, true, false);
+        }
+        let mut dark = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).unwrap();
+        {
+            let cr = cairo::Context::new(&dark).unwrap();
+            draw_milo_brand_mark(&cr, size as f64, true, true);
+        }
+
+        // Squircle background above head (128, 28): bright porcelain vs deep obsidian
+        assert!(sample_luma(&mut light, 128, 28) > 0.90);
+        assert!(sample_luma(&mut dark, 128, 28) < 0.18);
+
+        // Lower center owl body (128, 173): obsidian vs porcelain
+        assert!(sample_luma(&mut light, 128, 173) < 0.18);
+        assert!(sample_luma(&mut dark, 128, 173) > 0.80);
+
+        // Left eye center (108, 126): white on obsidian vs obsidian on porcelain
+        assert!(sample_luma(&mut light, 108, 126) > 0.90);
+        assert!(sample_luma(&mut dark, 108, 126) < 0.18);
     }
 }

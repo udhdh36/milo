@@ -34,6 +34,8 @@ import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.BotAvatarDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -70,7 +72,7 @@ object BotSheets {
     ) {
         showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, "选择助手头像", "50 款无边框极简 Grokbot 萌宠") { dialog.dismiss() }
+            addSheetHeader(ctx, body, L("选择助手头像", "Choose Bot Avatar"), L("50 款无边框极简 Grokbot 萌宠", "50 borderless minimalist Grokbot mascots")) { dialog.dismiss() }
 
             var selectedStyle = initialStyle
             var selectedColor = initialColor
@@ -109,7 +111,7 @@ object BotSheets {
                 ellipsize = TextUtils.TruncateAt.END
             }
             val resetColorChip = TextView(ctx).apply {
-                text = "默认色"
+                text = L("默认色", "Default")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.textSecondary)
@@ -186,7 +188,7 @@ object BotSheets {
                 previewName.text = selectedStyle.label
                 previewCat.text = selectedStyle.category.label
                 resetColorChip.visibility = if (selectedColor != selectedStyle.defaultColor) View.VISIBLE else View.GONE
-                confirmBtn.text = "确认使用「${selectedStyle.label}」"
+                confirmBtn.text = L("确认使用「${selectedStyle.label}」", "Use \"${selectedStyle.label}\"")
 
                 swatchRow.removeAllViews()
                 swatches.forEach { swatchColor ->
@@ -216,7 +218,7 @@ object BotSheets {
 
                 categoryRow.removeAllViews()
                 val filterItems: List<Pair<BotAvatarCategory?, String>> =
-                    listOf(null to "全部 ${BotAvatarStyle.entries.size}") +
+                    listOf(null to L("全部 ${BotAvatarStyle.entries.size}", "All ${BotAvatarStyle.entries.size}")) +
                         BotAvatarCategory.entries.map { it to it.label }
                 filterItems.forEach { (cat, label) ->
                     val active = cat == selectedCategory
@@ -303,7 +305,7 @@ object BotSheets {
                 }
             }
 
-            confirmBtn = primaryButton(ctx, "确认使用「${selectedStyle.label}」") {
+            confirmBtn = primaryButton(ctx, L("确认使用「${selectedStyle.label}」", "Use \"${selectedStyle.label}\"")) {
                 HapticsEngine.confirmAction(body)
                 onConfirm(selectedStyle, selectedColor)
                 dialog.dismiss()
@@ -325,14 +327,14 @@ object BotSheets {
     ) {
         showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            val hostName = AppStore.hostById(bot.hostId)?.name ?: "当前宿主机"
-            addSheetHeader(ctx, body, "绑定工作区目录", "$hostName · ${bot.name}") { dialog.dismiss() }
+            val hostName = AppStore.hostById(bot.hostId)?.name ?: L("当前宿主机", "Current Host")
+            addSheetHeader(ctx, body, L("绑定工作区目录", "Bind Workspace Directory"), "$hostName · ${bot.name}") { dialog.dismiss() }
 
             val liveBot = AppStore.botById(bot.id) ?: bot
             val currentPath = liveBot.workspacePath
 
             if (AppStore.projects.isNotEmpty()) {
-                body.addView(sectionLabel(ctx, "已登记项目工作区"))
+                body.addView(sectionLabel(ctx, L("已登记项目工作区", "Registered Project Workspaces")))
                 AppStore.projects.forEach { proj ->
                     val projPath = proj.workspacePath.ifBlank { AppStore.buildDefaultProjectPath(proj.name) }
                     val active = projPath == currentPath
@@ -349,7 +351,7 @@ object BotSheets {
                         setOnClickListener {
                             HapticsEngine.confirmAction(it)
                             AppStore.updateBotWorkspacePath(bot.id, projPath)
-                            MiloToast.show(ctx, "已切换工作区：$projPath")
+                            MiloToast.show(ctx, L("已切换工作区：$projPath", "Switched workspace: $projPath"))
                             dialog.dismiss()
                         }
                     }
@@ -402,19 +404,19 @@ object BotSheets {
             }
 
             body.addView(
-                primaryButton(ctx, "输入自定义目录路径…") {
+                primaryButton(ctx, L("输入自定义目录路径…", "Enter custom directory path…")) {
                     HapticsEngine.selectionTick(body)
                     dialog.dismiss()
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "工作区目录",
-                        fieldLabel = "宿主机路径",
+                        title = L("工作区目录", "Workspace Directory"),
+                        fieldLabel = L("宿主机路径", "Host Path"),
                         initialText = currentPath,
-                        hintText = "例如：~/Workspace/new-app-ai",
-                        confirmLabel = "保存",
+                        hintText = L("例如：~/Workspace/new-app-ai", "e.g. ~/Workspace/new-app-ai"),
+                        confirmLabel = L("保存", "Save"),
                     ) { nextPath ->
                         if (AppStore.updateBotWorkspacePath(bot.id, nextPath)) {
-                            MiloToast.show(context, "已绑定工作区：${nextPath.trim()}")
+                            MiloToast.show(context, L("已绑定工作区：${nextPath.trim()}", "Workspace bound: ${nextPath.trim()}"))
                         }
                     }
                 },
@@ -438,13 +440,18 @@ object BotSheets {
                     dialog.dismiss()
                     return
                 }
-                addSheetHeader(ctx, container, "待执行消息队列 (${conv.queuedPrompts.size})", "已下发给主机 Worker 的消息已锁定") {
+                addSheetHeader(
+                    ctx,
+                    container,
+                    L("待执行消息队列 (${conv.queuedPrompts.size})", "Message Queue (${conv.queuedPrompts.size})"),
+                    L("已下发给主机 Worker 的消息已锁定", "Dispatched messages are locked"),
+                ) {
                     dialog.dismiss()
                 }
                 if (conv.queuedPrompts.isEmpty()) {
                     container.addView(
                         TextView(ctx).apply {
-                            text = "当前队列为空，Bot 空闲时发送的消息会直接开始执行。"
+                            text = L("当前队列为空，Bot 空闲时发送的消息会直接开始执行。", "Queue is empty. Messages sent while the Bot is idle run immediately.")
                             textSize = 13f
                             typeface = fontRegular
                             setTextColor(p.textMuted)
@@ -472,10 +479,15 @@ object BotSheets {
                         }
                         val sideTag = qp.sideChatId?.let { sid ->
                             conv.sideChats.firstOrNull { it.id == sid }?.title
-                        }?.let { " · #$it" } ?: if (conv.sideChats.isNotEmpty()) " · #主聊" else ""
+                        }?.let { " · #$it" } ?: if (conv.sideChats.isNotEmpty()) L(" · #主聊", " · #Main") else ""
+                        val createdAtLoc = MiloL10n.localize(qp.createdAt)
                         topRow.addView(
                             TextView(ctx).apply {
-                                text = if (qp.isLockedDispatched) "已下发 · 锁定$sideTag" else "排队第 ${idx + 1} 位 · ${qp.createdAt}$sideTag"
+                                text = if (qp.isLockedDispatched) {
+                                    L("已下发 · 锁定$sideTag", "Dispatched · Locked$sideTag")
+                                } else {
+                                    L("排队第 ${idx + 1} 位 · $createdAtLoc$sideTag", "#${idx + 1} in queue · $createdAtLoc$sideTag")
+                                }
                                 textSize = 11f
                                 typeface = fontMedium
                                 setTextColor(if (qp.isLockedDispatched) p.textMuted else p.accent)
@@ -499,12 +511,12 @@ object BotSheets {
                                     renderQueue()
                                 })
                             }
-                            topRow.addView(smallChipBtn(ctx, if (editingId == qp.id) "收起" else "编辑") {
+                            topRow.addView(smallChipBtn(ctx, if (editingId == qp.id) L("收起", "Done") else L("编辑", "Edit")) {
                                 HapticsEngine.selectionTick(it)
                                 editingId = if (editingId == qp.id) null else qp.id
                                 renderQueue()
                             })
-                            topRow.addView(smallChipBtn(ctx, "取消", isDanger = true) {
+                            topRow.addView(smallChipBtn(ctx, L("取消", "Cancel"), isDanger = true) {
                                 HapticsEngine.destructiveWarning(it)
                                 AppStore.cancelQueuedPrompt(conversationId, qp.id)
                                 renderQueue()
@@ -513,9 +525,9 @@ object BotSheets {
                         card.addView(topRow)
 
                         if (editingId == qp.id && !qp.isLockedDispatched) {
-                            val editInput = makeField(ctx, "修改待发送内容", qp.text)
+                            val editInput = makeField(ctx, L("修改待发送内容", "Edit queued message"), qp.text)
                             val saveBtn = TextView(ctx).apply {
-                                text = "保存修改"
+                                text = L("保存修改", "Save Changes")
                                 textSize = 12f
                                 typeface = fontMedium
                                 setTextColor(p.bgSurface)
@@ -546,7 +558,7 @@ object BotSheets {
 
                     if (conv.queuedPrompts.any { !it.isLockedDispatched }) {
                         container.addView(
-                            primaryButton(ctx, "立即下发执行下一条") {
+                            primaryButton(ctx, L("立即下发执行下一条", "Dispatch Next Now")) {
                                 HapticsEngine.confirmAction(container)
                                 AppStore.dispatchNextQueuedPrompt(conversationId)
                                 renderQueue()
@@ -589,7 +601,7 @@ object BotSheets {
     ) {
         showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, diffCard.summary, "本轮改动审阅 · 可点选引用追问 Bot") { dialog.dismiss() }
+            addSheetHeader(ctx, body, MiloL10n.localize(diffCard.summary), L("本轮改动审阅 · 可点选引用追问 Bot", "Turn diff review · Tap a file to ask Bot")) { dialog.dismiss() }
 
             diffCard.files.forEach { file ->
                 val card = LinearLayout(ctx).apply {
@@ -635,7 +647,7 @@ object BotSheets {
                 )
 
                 val quoteBtn = TextView(ctx).apply {
-                    text = "引用此改动追问"
+                    text = L("引用此改动追问", "Quote in Follow-up")
                     textSize = 11.5f
                     typeface = fontMedium
                     setTextColor(p.textPrimary)
@@ -643,7 +655,7 @@ object BotSheets {
                     background = roundedBg(p.bgSurface, ctx.dpF(10f), ctx.dp(0.5f).coerceAtLeast(1), p.borderStrong)
                     setOnClickListener {
                         HapticsEngine.selectionTick(it)
-                        onQuoteToInput("请检查 `${file.path}` 的改动边界：")
+                        onQuoteToInput(L("请检查 `${file.path}` 的改动边界：", "Please review edge cases in `${file.path}`: "))
                         dialog.dismiss()
                     }
                 }
@@ -657,13 +669,13 @@ object BotSheets {
         showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
             val subtitle = buildString {
-                if (!thinkingText.isNullOrBlank()) append("含推理过程")
+                if (!thinkingText.isNullOrBlank()) append(L("含推理过程", "Includes reasoning"))
                 if (steps.isNotEmpty()) {
                     if (isNotEmpty()) append(" · ")
-                    append("真实执行输出（${steps.size} 步）")
+                    append(L("真实执行输出（${steps.size} 步）", "Execution output (${steps.size} steps)"))
                 }
-            }.ifBlank { "执行详情" }
-            addSheetHeader(ctx, body, "思考与执行过程日志", subtitle) { dialog.dismiss() }
+            }.ifBlank { L("执行详情", "Execution Details") }
+            addSheetHeader(ctx, body, L("思考与执行过程日志", "Thinking & Execution Log"), subtitle) { dialog.dismiss() }
 
             val cleanThinking = thinkingText?.trim().orEmpty()
             if (cleanThinking.isNotEmpty()) {
@@ -674,7 +686,7 @@ object BotSheets {
                 }
                 thinkCard.addView(
                     TextView(ctx).apply {
-                        text = "思考与推理过程"
+                        text = L("思考与推理过程", "Thinking & Reasoning")
                         textSize = 13f
                         typeface = fontSemibold
                         setTextColor(p.textPrimary)
@@ -697,6 +709,11 @@ object BotSheets {
             }
 
             steps.forEachIndexed { idx, step ->
+                val kind = com.nexusai.app.ui.chat.resolveEffectiveToolKind(step)
+                val actionTitle = com.nexusai.app.ui.chat.resolveStepActionTitle(step)
+                val targetText = com.nexusai.app.ui.chat.resolveStepTargetText(step)
+                val durText = com.nexusai.app.ui.chat.formatStepDurationLabel(step, parentIsStreaming = false)
+                    .ifBlank { MiloL10n.localize(step.durationLabel) }
                 val card = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(ctx.dp(12f), ctx.dp(10f), ctx.dp(12f), ctx.dp(10f))
@@ -707,25 +724,51 @@ object BotSheets {
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 top.addView(
+                    ImageView(ctx).apply {
+                        setImageDrawable(
+                            AppIconDrawable(
+                                com.nexusai.app.ui.chat.iconForToolKind(kind),
+                                if (step.isWarning) p.danger else p.textSecondary,
+                                ctx.dpF(1.7f),
+                            ),
+                        )
+                    },
+                    LinearLayout.LayoutParams(ctx.dp(14f), ctx.dp(14f)).apply { marginEnd = ctx.dp(6f) },
+                )
+                top.addView(
                     TextView(ctx).apply {
-                        text = "${idx + 1}. ${step.title}"
+                        text = "${idx + 1}. $actionTitle"
                         textSize = 13.5f
                         typeface = fontMedium
                         setTextColor(p.textPrimary)
                     },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                 )
-                top.addView(
-                    TextView(ctx).apply {
-                        text = step.durationLabel
-                        textSize = 11f
-                        typeface = fontMedium
-                        setTextColor(if (step.isWarning) p.danger else p.accent)
-                    },
-                )
+                if (durText.isNotBlank()) {
+                    top.addView(
+                        TextView(ctx).apply {
+                            text = durText
+                            textSize = 11f
+                            typeface = fontMedium
+                            fontFeatureSettings = "tnum"
+                            setTextColor(if (step.isWarning) p.danger else p.accent)
+                        },
+                    )
+                }
                 card.addView(top)
                 val logContent = buildString {
-                    if (step.command.isNotBlank()) append("$ ${step.command}")
+                    if (kind == "shell") {
+                        val cleaned = com.nexusai.app.ui.chat.cleanProcessCommandPreview(step.command, maxChars = 240)
+                        if (cleaned.isNotBlank()) append("$ $cleaned")
+                    } else {
+                        if (targetText.isNotBlank()) append(targetText)
+                        if (step.argsSummary.isNotEmpty()) {
+                            if (isNotEmpty()) append('\n')
+                            append(step.argsSummary.joinToString("\n") { "${it.key}: ${it.value}" })
+                        } else if (targetText.isBlank() && step.command.isNotBlank()) {
+                            append(step.command)
+                        }
+                    }
                     if (step.outputLog.isNotBlank()) {
                         if (isNotEmpty()) append('\n')
                         append(step.outputLog)
@@ -755,10 +798,10 @@ object BotSheets {
         senderName: String,
         rawText: String,
     ) {
-        val display = rawText.trim().ifEmpty { "（空白内容）" }
+        val display = rawText.trim().ifEmpty { L("（空白内容）", "(Empty)") }
         showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, "选择文本", senderName) { dialog.dismiss() }
+            addSheetHeader(ctx, body, L("选择文本", "Select Text"), senderName) { dialog.dismiss() }
 
             val textCard = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -794,11 +837,11 @@ object BotSheets {
                 ).apply { bottomMargin = ctx.dp(14f) },
             )
             body.addView(
-                primaryButton(ctx, "复制全文") {
+                primaryButton(ctx, L("复制全文", "Copy All")) {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("Milo", display))
                     HapticsEngine.confirmAction(body)
-                    MiloToast.show(ctx, "已复制全文")
+                    MiloToast.show(ctx, L("已复制全文", "Copied all text"))
                     dialog.dismiss()
                 },
             )
@@ -825,8 +868,8 @@ object BotSheets {
             addSheetHeader(
                 ctx,
                 body,
-                "转发给",
-                if (isMulti) "已选择 ${picked.size} 条消息" else AppStore.botBubbleSenderName(source, picked.first()),
+                L("转发给", "Forward To"),
+                if (isMulti) L("已选择 ${picked.size} 条消息", "${picked.size} messages selected") else AppStore.botBubbleSenderName(source, picked.first()),
             ) { dialog.dismiss() }
 
             var merged = isMulti
@@ -841,13 +884,15 @@ object BotSheets {
             }
             fun refreshPreview() {
                 previewText.text = if (isMulti && merged) {
-                    "[聊天记录] ${AppStore.botForwardRecordTitle(source)}\n" +
+                    L("[聊天记录] ", "[Chat History] ") + MiloL10n.localize(AppStore.botForwardRecordTitle(source)) + "\n" +
                         picked.take(2).joinToString("\n") {
-                            "${AppStore.botBubbleSenderName(source, it)}：${AppStore.botBubblePlainText(it)}"
+                            val sender = AppStore.botBubbleSenderName(source, it)
+                            val plain = AppStore.botBubblePlainText(it)
+                            L("$sender：$plain", "$sender: $plain")
                         }
                 } else {
                     picked.take(3).joinToString("\n") { AppStore.botBubblePlainText(it) } +
-                        if (picked.size > 3) "\n… 共 ${picked.size} 条" else ""
+                        if (picked.size > 3) L("\n… 共 ${picked.size} 条", "\n… ${picked.size} total") else ""
                 }
             }
 
@@ -870,7 +915,7 @@ object BotSheets {
                         }
                     }
                 }
-                listOf("逐条转发", "合并转发").forEachIndexed { idx, label ->
+                listOf(L("逐条转发", "One by One"), L("合并转发", "Combined")).forEachIndexed { idx, label ->
                     val pill = TextView(ctx).apply {
                         text = label
                         textSize = 13f
@@ -916,15 +961,15 @@ object BotSheets {
                 },
             )
 
-            body.addView(sectionLabel(ctx, "最近聊天"))
+            body.addView(sectionLabel(ctx, L("最近聊天", "Recent Chats")))
             val listCard = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(p.bgElevated, ctx.dpF(16f), ctx.dp(0.5f).coerceAtLeast(1), p.borderStrong)
             }
-            val noteField = makeField(ctx, "给对方留言（可选）")
-            val sendBtn = primaryButton(ctx, "发送") {}
+            val noteField = makeField(ctx, L("给对方留言（可选）", "Add a note (optional)"))
+            val sendBtn = primaryButton(ctx, L("发送", "Send")) {}
             fun refreshSendBtn() {
-                sendBtn.text = if (selectedTargets.size > 1) "分别发送 (${selectedTargets.size})" else "发送"
+                sendBtn.text = if (selectedTargets.size > 1) L("分别发送 (${selectedTargets.size})", "Send (${selectedTargets.size})") else L("发送", "Send")
                 sendBtn.alpha = if (selectedTargets.isEmpty()) 0.4f else 1f
             }
             val targets = AppStore.botConversations
@@ -983,8 +1028,8 @@ object BotSheets {
                         col.addView(
                             TextView(ctx).apply {
                                 text = buildList {
-                                    if (conv.kind == com.nexusai.app.model.BotConvKind.GROUP) add("群聊 · ${conv.memberBotIds.size} 位成员")
-                                    if (conv.id == source.id) add("当前聊天")
+                                    if (conv.kind == com.nexusai.app.model.BotConvKind.GROUP) add(L("群聊 · ${conv.memberBotIds.size} 位成员", "Group · ${conv.memberBotIds.size} members"))
+                                    if (conv.id == source.id) add(L("当前聊天", "Current chat"))
                                 }.joinToString(" · ")
                                 textSize = 11.5f
                                 typeface = fontRegular
@@ -1029,7 +1074,7 @@ object BotSheets {
             sendBtn.setOnClickListener {
                 if (selectedTargets.isEmpty()) {
                     HapticsEngine.destructiveWarning(it)
-                    MiloToast.show(ctx, "请选择要转发的聊天")
+                    MiloToast.show(ctx, L("请选择要转发的聊天", "Select at least one chat"))
                     return@setOnClickListener
                 }
                 val count = AppStore.forwardBotBubbles(
@@ -1041,7 +1086,7 @@ object BotSheets {
                 )
                 if (count > 0) {
                     HapticsEngine.confirmAction(it)
-                    MiloToast.show(ctx, if (count > 1) "已分别转发给 $count 个聊天" else "已转发")
+                    MiloToast.show(ctx, if (count > 1) L("已分别转发给 $count 个聊天", "Forwarded to $count chats") else L("已转发", "Forwarded"))
                     dialog.dismiss()
                     onForwarded()
                 }
@@ -1054,16 +1099,25 @@ object BotSheets {
     fun showForwardRecordSheet(context: Context, record: BotForwardRecord) {
         showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, record.title, "${record.lines.size} 条聊天记录") { dialog.dismiss() }
+            addSheetHeader(ctx, body, MiloL10n.localize(record.title), L("${record.lines.size} 条聊天记录", "${record.lines.size} messages")) { dialog.dismiss() }
             val listCard = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(p.bgElevated, ctx.dpF(16f), ctx.dp(0.5f).coerceAtLeast(1), p.borderStrong)
             }
             record.lines.forEachIndexed { idx, line ->
                 if (idx > 0) listCard.addView(makeDivider(ctx, p.border, startMarginDp = 14f))
-                val sep = line.indexOf('：')
-                val sender = if (sep > 0) line.substring(0, sep) else ""
-                val content = if (sep > 0) line.substring(sep + 1) else line
+                val zhSep = line.indexOf('：')
+                val enSep = if (zhSep > 0) -1 else line.indexOf(": ")
+                val sender = when {
+                    zhSep > 0 -> line.substring(0, zhSep)
+                    enSep > 0 -> line.substring(0, enSep)
+                    else -> ""
+                }
+                val content = when {
+                    zhSep > 0 -> line.substring(zhSep + 1)
+                    enSep > 0 -> line.substring(enSep + 2)
+                    else -> line
+                }
                 val row = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(ctx.dp(14f), ctx.dp(11f), ctx.dp(14f), ctx.dp(11f))
@@ -1104,17 +1158,17 @@ object BotSheets {
         val conv = AppStore.botConversations.firstOrNull { it.id == conversationId } ?: return
         showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, "管理群成员") { dialog.dismiss() }
+            addSheetHeader(ctx, body, L("管理群成员", "Manage Members")) { dialog.dismiss() }
 
             val selectedIds = LinkedHashSet<String>(conv.memberBotIds)
             val listCard = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(p.bgElevated, ctx.dpF(16f), ctx.dp(0.5f).coerceAtLeast(1), p.borderStrong)
             }
-            val confirmBtn = primaryButton(ctx, "保存 (${selectedIds.size})") {
+            val confirmBtn = primaryButton(ctx, L("保存 (${selectedIds.size})", "Save (${selectedIds.size})")) {
                 if (AppStore.updateGroupMembers(conversationId, selectedIds.toList())) {
                     HapticsEngine.confirmAction(body)
-                    MiloToast.show(ctx, "已更新群成员（${selectedIds.size} 位）")
+                    MiloToast.show(ctx, L("已更新群成员（${selectedIds.size} 位）", "Updated group members (${selectedIds.size})"))
                     dialog.dismiss()
                 }
             }
@@ -1134,7 +1188,7 @@ object BotSheets {
                         setOnClickListener {
                             if (chosen && selectedIds.size <= 1) {
                                 HapticsEngine.destructiveWarning(it)
-                                MiloToast.show(ctx, "群聊至少保留 1 位成员")
+                                MiloToast.show(ctx, L("群聊至少保留 1 位成员", "A group must keep at least 1 member"))
                                 return@setOnClickListener
                             }
                             HapticsEngine.selectionTick(it)
@@ -1143,7 +1197,7 @@ object BotSheets {
                             } else {
                                 selectedIds.add(bot.id)
                             }
-                            confirmBtn.text = "保存 (${selectedIds.size})"
+                            confirmBtn.text = L("保存 (${selectedIds.size})", "Save (${selectedIds.size})")
                             rebuildMembers()
                         }
                     }
@@ -1377,7 +1431,7 @@ object BotSheets {
             )
         }
         val closeBtn = FrameLayout(context).apply {
-            contentDescription = "关闭"
+            contentDescription = L("关闭", "Close")
             addView(
                 FrameLayout(context).apply {
                     background = roundedBg(p.bgElevated, context.dpF(15f))

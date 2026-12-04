@@ -13,8 +13,8 @@ android {
         applicationId = "com.nexusai.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 73
-        versionName = "2.35.2"
+        versionCode = 79
+        versionName = "2.35.8"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

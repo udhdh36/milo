@@ -142,7 +142,7 @@ public struct MiloModelTriggerPill: View {
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
-        .help("切换模型、推理强度与执行权限")
+        .help(L("切换模型、推理强度与执行权限", "Switch model, reasoning effort, and permission"))
     }
 }
 
@@ -316,13 +316,13 @@ public struct ModelSelectorPopoverView: View {
                 if let opt = selectedOption {
                     if opt.supportedEfforts.isEmpty {
                         HStack(spacing: 10) {
-                            Text("推理强度")
+                            Text(L("推理强度", "Reasoning"))
                                 .font(.system(size: MiloTypography.sm, weight: .medium))
                                 .foregroundStyle(palette.textSecondary)
 
                             Spacer(minLength: 6)
 
-                            Text("内置自适应推理")
+                            Text(L("内置自适应推理", "Built-in Adaptive"))
                                 .font(.system(size: MiloTypography.xs, weight: .medium))
                                 .foregroundStyle(palette.textMuted)
                                 .padding(.horizontal, 9)
@@ -331,7 +331,7 @@ public struct ModelSelectorPopoverView: View {
                         }
                     } else if opt.supportedEfforts.count > 4 {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("推理强度")
+                            Text(L("推理强度", "Reasoning"))
                                 .font(.system(size: MiloTypography.sm, weight: .medium))
                                 .foregroundStyle(palette.textSecondary)
 
@@ -345,7 +345,7 @@ public struct ModelSelectorPopoverView: View {
                         }
                     } else {
                         HStack(spacing: 10) {
-                            Text("推理强度")
+                            Text(L("推理强度", "Reasoning"))
                                 .font(.system(size: MiloTypography.sm, weight: .medium))
                                 .foregroundStyle(palette.textSecondary)
 
@@ -364,7 +364,7 @@ public struct ModelSelectorPopoverView: View {
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {
-                        Text("执行权限")
+                        Text(L("执行权限", "Permissions"))
                             .font(.system(size: MiloTypography.sm, weight: .medium))
                             .foregroundStyle(palette.textSecondary)
                         Spacer()
@@ -407,7 +407,370 @@ public struct ModelSelectorPopoverView: View {
                         HStack(spacing: 6) {
                             MiloIconView(.ZAP, size: 14)
                                 .foregroundStyle(palette.warning)
-                            Text("Fast 极速通道")
+                            Text(L("Fast 极速通道", "Fast Lane"))
+                                .font(.system(size: MiloTypography.sm, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                        Spacer()
+                        MiloSwitch(isOn: fastMode) {
+                            fastMode.toggle()
+                            emitLiveChange()
+                        }
+                    }
+                    .padding(.top, 2)
+                }
+            }
+        }
+        .padding(13)
+        .frame(width: 396)
+        .miloPopoverChrome()
+    }
+}
+
+/// Session-style card popover for choosing a Bot's background Scout model,
+/// reasoning effort, execution permission, and Fast lane:
+/// Auto Fast card on top + Provider segmented bar (with monochrome logos)
+/// + Selected provider's ModelOptionRow list + Effort/Permission/Fast controls.
+public struct ScoutModelSelectorPopoverView: View {
+    @Environment(\.miloPalette) private var palette
+    public let store: AppStore
+    public let currentScoutProvider: String
+    public let currentScoutModel: String
+    public let currentScoutEffort: ReasoningEffort
+    public let currentScoutPermission: ModelPermission
+    public let currentScoutFastMode: Bool
+    public let fallbackProvider: String
+    public let onApply: (String, String, ReasoningEffort, ModelPermission, Bool) -> Void
+    public let onClose: () -> Void
+
+    @State private var activeProvider: String
+    @State private var scoutProvider: String
+    @State private var scoutModel: String
+    @State private var effort: ReasoningEffort
+    @State private var permission: ModelPermission
+    @State private var fastMode: Bool
+    @State private var isAutoHover = false
+
+    public init(
+        store: AppStore,
+        currentScoutProvider: String,
+        currentScoutModel: String,
+        currentScoutEffort: ReasoningEffort,
+        currentScoutPermission: ModelPermission,
+        currentScoutFastMode: Bool,
+        fallbackProvider: String,
+        onApply: @escaping (String, String, ReasoningEffort, ModelPermission, Bool) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        self.store = store
+        self.currentScoutProvider = currentScoutProvider
+        self.currentScoutModel = currentScoutModel
+        self.currentScoutEffort = currentScoutEffort
+        self.currentScoutPermission = currentScoutPermission
+        self.currentScoutFastMode = currentScoutFastMode
+        self.fallbackProvider = fallbackProvider
+        self.onApply = onApply
+        self.onClose = onClose
+
+        var providers = store.availableProviders
+        for p in store.state.providerSubscriptions.map(\.provider) where !providers.contains(p) {
+            providers.append(p)
+        }
+        let resolvedProvider: String
+        if !currentScoutProvider.isEmpty, providers.contains(currentScoutProvider) {
+            resolvedProvider = currentScoutProvider
+        } else if !currentScoutModel.isEmpty,
+                  let matched = store.modelCatalog.first(where: { $0.name == currentScoutModel }),
+                  providers.contains(matched.provider) {
+            resolvedProvider = matched.provider
+        } else if providers.contains(fallbackProvider) {
+            resolvedProvider = fallbackProvider
+        } else {
+            resolvedProvider = providers.first ?? ""
+        }
+        _activeProvider = State(initialValue: resolvedProvider)
+        _scoutProvider = State(initialValue: currentScoutProvider)
+        _scoutModel = State(initialValue: currentScoutModel)
+        _effort = State(initialValue: currentScoutEffort)
+        _permission = State(initialValue: currentScoutPermission)
+        _fastMode = State(initialValue: currentScoutFastMode)
+    }
+
+    private var availableProviders: [String] {
+        var list = store.availableProviders
+        for p in store.state.providerSubscriptions.map(\.provider) where !list.contains(p) {
+            list.append(p)
+        }
+        return list
+    }
+
+    private var modelsForProvider: [ModelOption] {
+        store.modelCatalog.filter { $0.provider == activeProvider }
+    }
+
+    private var selectedOption: ModelOption? {
+        guard !scoutModel.isEmpty else { return nil }
+        return store.modelCatalog.first {
+            ($0.provider == scoutProvider || scoutProvider.isEmpty) && ($0.name == scoutModel || $0.slug == scoutModel)
+        } ?? store.modelCatalog.first { $0.name == scoutModel || $0.slug == scoutModel }
+    }
+
+    private func emitLiveChange() {
+        onApply(scoutModel.isEmpty ? "" : scoutProvider, scoutModel, effort, permission, fastMode)
+    }
+
+    @ViewBuilder
+    private func scoutEffortPillButton(_ ef: ReasoningEffort, fullWidth: Bool) -> some View {
+        let active = effort == ef
+        let labelProv = scoutModel.isEmpty ? activeProvider : scoutProvider
+        Button {
+            effort = ef
+            emitLiveChange()
+        } label: {
+            Text(SeedData.effortLabel(for: ef, provider: labelProv))
+                .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                .lineLimit(1)
+                .padding(.horizontal, fullWidth ? 6 : 11)
+                .frame(maxWidth: fullWidth ? .infinity : nil)
+                .frame(height: 25)
+                .background(
+                    active ? palette.segmentedActive : Color.clear,
+                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                )
+                .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.25 : 0.06) : .clear, radius: 1.5, y: 1)
+        }
+        .buttonStyle(.miloPlain)
+    }
+
+    @ViewBuilder
+    private var scoutModelListRows: some View {
+        let isAuto = scoutModel.isEmpty
+        VStack(spacing: 2) {
+            ForEach(modelsForProvider) { opt in
+                let isSelected = !isAuto
+                    && opt.name == scoutModel
+                    && (scoutProvider.isEmpty || scoutProvider == opt.provider)
+                ModelOptionRow(
+                    option: opt,
+                    isSelected: isSelected
+                ) {
+                    let prevProv = scoutProvider
+                    let prevMdl = scoutModel
+                    scoutProvider = opt.provider
+                    scoutModel = opt.name
+                    effort = store.resolveEffortForModelSwitch(
+                        providerName: opt.provider,
+                        modelName: opt.name,
+                        fromProvider: prevProv,
+                        fromModel: prevMdl,
+                        currentEffort: effort
+                    )
+                    fastMode = fastMode && opt.supportsFastMode
+                    emitLiveChange()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var scoutEffortSection: some View {
+        let isAuto = scoutModel.isEmpty
+        let efforts: [ReasoningEffort] = isAuto
+            ? [.LOW, .MEDIUM, .HIGH, .XHIGH]
+            : (selectedOption?.supportedEfforts ?? [.LOW, .MEDIUM, .HIGH])
+
+        if efforts.isEmpty {
+            HStack(spacing: 10) {
+                Text(L("推理强度", "Reasoning"))
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                Spacer(minLength: 6)
+                Text(L("内置自适应推理", "Built-in Adaptive"))
+                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                    .foregroundStyle(palette.textMuted)
+                    .padding(.horizontal, 9)
+                    .frame(height: 24)
+                    .background(palette.segmentedTrack, in: Capsule())
+            }
+        } else if efforts.count > 4 {
+            VStack(alignment: .leading, spacing: 6) {
+                Text(L("推理强度", "Reasoning"))
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                HStack(spacing: 2) {
+                    ForEach(efforts, id: \.self) { ef in
+                        scoutEffortPillButton(ef, fullWidth: true)
+                    }
+                }
+                .padding(2.5)
+                .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        } else {
+            HStack(spacing: 10) {
+                Text(L("推理强度", "Reasoning"))
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                Spacer(minLength: 6)
+                HStack(spacing: 2) {
+                    ForEach(efforts, id: \.self) { ef in
+                        scoutEffortPillButton(ef, fullWidth: false)
+                    }
+                }
+                .padding(2.5)
+                .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var scoutPermissionSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(L("执行权限", "Permissions"))
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                Spacer()
+                Text(SeedData.permissionMeta(permission).hint)
+                    .font(.system(size: MiloTypography.xs))
+                    .foregroundStyle(palette.textMuted)
+                    .lineLimit(1)
+            }
+
+            HStack(spacing: 2) {
+                ForEach(ModelPermission.allCases, id: \.self) { perm in
+                    let active = permission == perm
+                    let isFull = perm == .FULL_ACCESS
+                    let activeFg: Color = isFull
+                        ? (palette.isDark ? Color(hex: "#FB923C") : Color(hex: "#EA580C"))
+                        : palette.textPrimary
+                    Button {
+                        permission = perm
+                        emitLiveChange()
+                    } label: {
+                        Text(SeedData.permissionMeta(perm).label)
+                            .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                            .foregroundStyle(active ? activeFg : palette.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 27)
+                            .background(
+                                active ? palette.segmentedActive : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                            )
+                            .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.25 : 0.06) : .clear, radius: 1.5, y: 1)
+                    }
+                    .buttonStyle(.miloPlain)
+                }
+            }
+            .padding(2.5)
+            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        }
+    }
+
+    public var body: some View {
+        let isAuto = scoutModel.isEmpty
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. Auto Fast (Recommended) Card Row
+            Button {
+                scoutProvider = ""
+                scoutModel = ""
+                emitLiveChange()
+            } label: {
+                HStack(spacing: 9) {
+                    MiloIconView(.SPARKLE, size: 15)
+                        .foregroundStyle(isAuto ? palette.accent : palette.textSecondary)
+                        .frame(width: 18, height: 18)
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        Text(L("自动轻量（推荐）", "Auto Fast (Recommended)"))
+                            .font(.system(size: MiloTypography.base, weight: isAuto ? .semibold : .medium))
+                            .foregroundStyle(palette.textPrimary)
+                            .lineLimit(1)
+                        Text(L("自动优选最快轻量模型做侦察，最省 Token", "Automatically picks fastest lightweight model"))
+                            .font(.system(size: MiloTypography.xs))
+                            .foregroundStyle(palette.textMuted)
+                            .lineLimit(1)
+                    }
+
+                    Spacer(minLength: 8)
+
+                    if isAuto {
+                        MiloIconView(.CHECK, size: 14, lineWidth: 2.1)
+                            .foregroundStyle(palette.textPrimary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(
+                    isAuto ? palette.bgActive : (isAutoHover ? palette.bgHover : palette.bgElevated),
+                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .stroke(isAuto ? palette.accent.opacity(0.65) : palette.border, lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+            .buttonStyle(.miloPlain)
+            .onHover { isAutoHover = $0 }
+
+            // 2. Provider Segmented Bar (identical to ModelSelectorPopoverView)
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 3) {
+                    ForEach(availableProviders, id: \.self) { p in
+                        let active = activeProvider == p
+                        let enabled = store.isProviderEnabled(p)
+                        Button {
+                            activeProvider = p
+                        } label: {
+                            HStack(spacing: 4) {
+                                ProviderLogoView(provider: p, size: 13)
+                                Text(p)
+                                    .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                            .opacity(enabled ? 1 : 0.45)
+                            .padding(.horizontal, 9)
+                            .frame(height: 30)
+                            .background(
+                                active ? palette.segmentedActive : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            )
+                            .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.28 : 0.07) : .clear, radius: 2, y: 1)
+                        }
+                        .buttonStyle(.miloPlain)
+                    }
+                }
+            }
+            .padding(3)
+            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            // 3. Clean Model List for Selected Provider
+            if modelsForProvider.count > 6 {
+                ScrollView(.vertical, showsIndicators: true) {
+                    scoutModelListRows
+                }
+                .frame(maxHeight: 224)
+            } else {
+                scoutModelListRows
+            }
+
+            Rectangle()
+                .fill(palette.border)
+                .frame(height: 1)
+
+            // 4. Unified Reasoning Effort + Execution Permission + Fast Lane (identical to ModelSelectorPopoverView)
+            VStack(alignment: .leading, spacing: 11) {
+                scoutEffortSection
+                scoutPermissionSection
+                if isAuto || selectedOption?.supportsFastMode == true {
+                    HStack {
+                        HStack(spacing: 6) {
+                            MiloIconView(.ZAP, size: 14)
+                                .foregroundStyle(palette.warning)
+                            Text(L("Fast 极速通道", "Fast Lane"))
                                 .font(.system(size: MiloTypography.sm, weight: .medium))
                                 .foregroundStyle(palette.textSecondary)
                         }
@@ -452,7 +815,7 @@ private struct ModelOptionRow: View {
 
                 Spacer(minLength: 8)
 
-                Text(option.tag)
+                Text(Self.localizedModelTag(option.tag))
                     .font(.system(size: MiloTypography.xs))
                     .foregroundStyle(palette.textMuted)
             }
@@ -466,6 +829,23 @@ private struct ModelOptionRow: View {
         }
         .buttonStyle(.miloRow)
         .onHover { isHovered = $0 }
+    }
+
+    private static func localizedModelTag(_ raw: String) -> String {
+        guard MiloL10n.isEnglish else { return raw }
+        switch raw {
+        case "极致轻量": return "Ultra Light"
+        case "复杂推理": return "Complex Reasoning"
+        case "均衡主力": return "Balanced Mainline"
+        case "多档推理": return "Multi-Tier Reasoning"
+        case "多智能体编排": return "Multi-Agent Orchestrator"
+        case "高速极轻": return "Fast & Light"
+        case "超长上下文": return "Long Context"
+        case "毫秒响应": return "Instant Response"
+        case "开源推理": return "Open Reasoning"
+        case "代码通用": return "General & Code"
+        default: return MiloL10n.localize(raw)
+        }
     }
 }
 
@@ -507,7 +887,7 @@ public struct ContextWindowPopoverView: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
                 ContextRingGaugeView(fraction: breakdown.usageFraction, size: 17)
-                Text("上下文窗口 · \(pct)%")
+                Text(L("上下文窗口 · \(pct)%", "Context Window · \(pct)%"))
                     .font(.system(size: MiloTypography.base, weight: .semibold))
                 Spacer()
                 Text("\(store.formatTokenCount(breakdown.usedTokens)) / \(store.formatTokenCount(breakdown.maxTokens))")
@@ -532,10 +912,10 @@ public struct ContextWindowPopoverView: View {
             .frame(height: 6)
 
             VStack(spacing: 7) {
-                statRow("系统与项目指令", store.formatTokenCount(breakdown.systemAndProjectTokens))
-                statRow("会话历史与工具输出", store.formatTokenCount(breakdown.historyTokens))
-                statRow("当前草稿与附件", store.formatTokenCount(breakdown.draftTokens))
-                statRow("剩余可用空间", store.formatTokenCount(breakdown.remainingTokens))
+                statRow(L("系统与项目指令", "System & Project Prompts"), store.formatTokenCount(breakdown.systemAndProjectTokens))
+                statRow(L("会话历史与工具输出", "History & Tool Output"), store.formatTokenCount(breakdown.historyTokens))
+                statRow(L("当前草稿与附件", "Draft & Attachments"), store.formatTokenCount(breakdown.draftTokens))
+                statRow(L("剩余可用空间", "Remaining Capacity"), store.formatTokenCount(breakdown.remainingTokens))
             }
 
             Button {
@@ -544,7 +924,7 @@ public struct ContextWindowPopoverView: View {
             } label: {
                 HStack(spacing: 6) {
                     MiloIconView(.SPARKLE, size: 14)
-                    Text("压缩上下文")
+                    Text(L("压缩上下文", "Compact Context"))
                         .font(.system(size: MiloTypography.sm, weight: .semibold))
                 }
                 .foregroundStyle(palette.bgSurface)
@@ -600,14 +980,16 @@ public struct ForkSessionSheetView: View {
     }
 
     private func messagePickerLabel(index: Int, msg: ChatMessage) -> String {
-        let role = msg.isUser ? "我" : "AI"
+        let role = msg.isUser ? L("我", "Me") : "AI"
         let singleLine = msg.text
             .replacingOccurrences(of: "\r\n", with: " ")
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let summary: String
         if singleLine.isEmpty {
-            summary = msg.attachments.isEmpty ? "（空消息）" : "（\(msg.attachments.count) 个附件）"
+            summary = msg.attachments.isEmpty
+                ? L("（空消息）", "(Empty)")
+                : L("（\(msg.attachments.count) 个附件）", "(\(msg.attachments.count) attachment\(msg.attachments.count == 1 ? "" : "s"))")
         } else if singleLine.count > 34 {
             summary = String(singleLine.prefix(34)) + "…"
         } else {
@@ -620,23 +1002,25 @@ public struct ForkSessionSheetView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 MiloIconView(.FORK, size: 16)
-                Text("从当前节点分叉会话")
+                Text(L("从当前节点分叉会话", "Fork Conversation"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
                 MiloIconButton(icon: .CLOSE, size: 14, action: onClose)
             }
 
-            Text(selectedUpToMessageId == nil ? "完整复制当前会话全部上下文到新分支。" : "仅保留所选消息节点及之前的上下文开启新探索。")
+            Text(selectedUpToMessageId == nil
+                 ? L("完整复制当前会话全部上下文到新分支。", "Copy the entire conversation context into a new branch.")
+                 : L("仅保留所选消息节点及之前的上下文开启新探索。", "Keep context up to the selected message to start a new branch."))
                 .font(.system(size: MiloTypography.sm))
                 .foregroundStyle(palette.textSecondary)
 
             if !session.messages.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text("分叉截止消息节点")
+                    Text(L("分叉截止消息节点", "Fork Up To Message"))
                         .font(.system(size: MiloTypography.sm, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                     Picker(
-                        "分叉截止消息节点",
+                        L("分叉截止消息节点", "Fork Up To Message"),
                         selection: Binding<String>(
                             get: {
                                 if let mid = selectedUpToMessageId, session.messages.contains(where: { $0.id == mid }) {
@@ -647,7 +1031,7 @@ public struct ForkSessionSheetView: View {
                             set: { selectedUpToMessageId = ($0 == "__ALL__" ? nil : $0) }
                         )
                     ) {
-                        Text("完整会话（全部 \(session.messages.count) 条消息）").tag("__ALL__")
+                        Text(L("完整会话（全部 \(session.messages.count) 条消息）", "Full Thread (all \(session.messages.count) messages)")).tag("__ALL__")
                         ForEach(Array(session.messages.enumerated()), id: \.element.id) { idx, msg in
                             Text(messagePickerLabel(index: idx, msg: msg)).tag(msg.id)
                         }
@@ -658,17 +1042,17 @@ public struct ForkSessionSheetView: View {
             }
 
             if session.projectId != nil {
-                optionRow("保留在当前所属项目中", icon: .FOLDER_INPUT, selected: targetType == .sameProject) {
+                optionRow(L("保留在当前所属项目中", "Keep in current project"), icon: .FOLDER_INPUT, selected: targetType == .sameProject) {
                     targetType = .sameProject
                 }
             }
 
-            optionRow("分叉为独立对话", icon: .FORK, selected: targetType == .standalone) {
+            optionRow(L("分叉为独立对话", "Fork as standalone chat"), icon: .FORK, selected: targetType == .standalone) {
                 targetType = .standalone
             }
 
             if !store.state.projects.isEmpty {
-                optionRow("放入其他已有项目", icon: .FOLDER, selected: targetType == .existingProject) {
+                optionRow(L("放入其他已有项目", "Place in another project"), icon: .FOLDER, selected: targetType == .existingProject) {
                     targetType = .existingProject
                 }
 
@@ -681,7 +1065,7 @@ public struct ForkSessionSheetView: View {
                         },
                         set: { selectedProjectId = $0 }
                     )
-                    Picker("选择项目", selection: safeProjBinding) {
+                    Picker(L("选择项目", "Select Project"), selection: safeProjBinding) {
                         ForEach(store.state.projects) { p in
                             Text(p.name).tag(p.id)
                         }
@@ -691,12 +1075,12 @@ public struct ForkSessionSheetView: View {
                 }
             }
 
-            optionRow("创建新项目并放入", icon: .PLUS, selected: targetType == .newProject) {
+            optionRow(L("创建新项目并放入", "Create new project"), icon: .PLUS, selected: targetType == .newProject) {
                 targetType = .newProject
             }
 
             if targetType == .newProject {
-                TextField("输入新项目名称…", text: $newProjectName)
+                TextField(L("输入新项目名称…", "Enter new project name…"), text: $newProjectName)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(10)
@@ -706,13 +1090,13 @@ public struct ForkSessionSheetView: View {
 
             HStack {
                 Spacer()
-                Button("取消", action: onClose)
+                Button(L("取消", "Cancel"), action: onClose)
                     .buttonStyle(.miloPlain)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
 
-                Button("立即分叉") {
+                Button(L("立即分叉", "Fork Now")) {
                     switch targetType {
                     case .sameProject:
                         store.forkSessionFromMessage(sourceSessionId: session.id, upToMessageId: selectedUpToMessageId, targetProjectId: session.projectId)
@@ -722,7 +1106,7 @@ public struct ForkSessionSheetView: View {
                         store.forkSessionFromMessage(sourceSessionId: session.id, upToMessageId: selectedUpToMessageId, targetProjectId: selectedProjectId.isEmpty ? nil : selectedProjectId)
                     case .newProject:
                         let res = store.forkSessionToNewProject(sourceSessionId: session.id, upToMessageId: selectedUpToMessageId, newProjectName: newProjectName)
-                        store.showToast("已分叉至新项目「\(res.project.name)」")
+                        store.showToast(L("已分叉至新项目「\(res.project.name)」", "Forked into new project \"\(res.project.name)\""))
                     }
                     onClose()
                 }
@@ -774,7 +1158,7 @@ public func startSystemDictation(store: AppStore) {
         try? await Task.sleep(for: .milliseconds(60))
         let handled = NSApp.sendAction(Selector(("startDictation:")), to: nil, from: nil)
         if !handled {
-            store.showToast("无法启动听写，请在 系统设置 › 键盘 中开启听写")
+            store.showToast(L("无法启动听写，请在 系统设置 › 键盘 中开启听写", "Unable to start dictation. Enable Dictation in System Settings › Keyboard"))
         }
     }
 }

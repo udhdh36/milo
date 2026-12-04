@@ -4,29 +4,30 @@
 
 ---
 
-## 一、核心色彩体系（Dual Theme Palette）
+## 一、核心色彩体系（Dual Theme Palette — 新版 ChatGPT 纯净中性灰阶）
 
-双端主调真源：macOS [`MiloTheme.swift`](desktop/Sources/MiloCore/Theme/MiloTheme.swift#L39-L95) 与 Android [`AppTheme.kt`](app/src/main/java/com/nexusai/app/core/AppTheme.kt#L38-L98)、[`themes.xml`](app/src/main/res/values/themes.xml) / [`values-night/themes.xml`](app/src/main/res/values-night/themes.xml)。
+全栈主调真源：macOS [`MiloTheme.swift`](desktop/Sources/MiloCore/Theme/MiloTheme.swift#L39-L152)、Linux [`theme.rs`](desktop-linux/src/theme.rs#L84-L185) 与 Android [`AppTheme.kt`](app/src/main/java/com/nexusai/app/core/AppTheme.kt#L38-L109)、[`themes.xml`](app/src/main/res/values/themes.xml) / [`values-v29/themes.xml`](app/src/main/res/values-v29/themes.xml) / [`values-night/themes.xml`](app/src/main/res/values-night/themes.xml)。全链路采用零蓝偏纯净中性灰（`R=G=B`），浅色画布 `#F9F9F9` 承托 `#FFFFFF` 悬浮胶囊与控件，深色画布 `#212121` 搭配 `#171717` 侧栏与 `#303030` 输入框。
 
-| 语义 Token | Porcelain Light（macOS / Android） | Obsidian Dark（macOS / Android） | 适用层级 |
+| 语义 Token | Porcelain Light（macOS / Linux / Android） | Obsidian Dark（macOS / Linux / Android） | 适用层级 |
 |---|---|---|---|
-| `bgPrimary` | `#F5F5F7` | `#0B0B0E` | 全局视图底色、Panel/设置基底 |
-| `bgChat` | `#FFFFFF` / `#FAFAFC` | `#0E0E11` / `#0B0B0E` | 主对话阅读背景（最高对比） |
-| `bgSurface` | `#FFFFFF` | `#1C1C22` / `#16161A` | 卡片、Sheet、悬浮胶囊底色 |
-| `bgElevated` | `#F1F2F6` / `#F2F2F6` | `#202028` / `#212128` | 二级输入控件、Tag、按钮底面 |
-| `bgRail` / `bgDrawer` | `#F6F6F8` / `#F9F9FB` | `#17171C` / `#111116` | macOS Activity Rail / Android 抽屉 |
-| `composerBg` | `#FFFFFF` | `#1B1C24` | 悬浮 Morph 输入框表面 |
-| `voiceCircleBg` | `#141519` | `#121318` | 移动端语音波形主圆形按钮底色（搭配白色波形图标） |
-| `userChatBubble` | `#16171D`（随「主题颜色」切换） | `#282A36`（随「主题颜色」切换） | 用户发送气泡底色（默认曜石黑，与模型回复清晰区分） |
-| `textPrimary` | `#111216` / `#0F0F12` | `#F4F4F7` | 正文与核心标题 |
-| `textSecondary` | `#525665` / `#5E626F` | `#A6ABB8` / `#9FA4B2` | 副标题、思考过程、标签文本 |
-| `textMuted` | `#858A99` / `#9398A6` | `#848998` / `#6B707F` | 占位符、辅助元信息、时间戳 |
-| `accent` | `#181920`（随「主题颜色」同步切换） | `#E4E7EF`（随「主题颜色」同步切换） | 未读红/点提示、推理流式指示、下划线链接、发送按钮、开关与高亮 |
-| `onAccent` | `#F9FAFB`（自动反差） | `#0D0D0F`（自动反差） | 主题强调色填充底面上的高对比前景色 |
+| `bgPrimary` | `#F4F4F4` | `#181818` | 全局分组底色、Panel/设置基底 |
+| `bgChat` | `#F9F9F9` | `#212121` | 主对话、Bot（列表与聊天）、板块统一柔光底色 |
+| `botBubbleIn` | `#F3F3F3` | `#2A2A2A` | Bot 收到消息与输入态气泡底色（无描边无阴影，贴合新版 ChatGPT Dot） |
+| `bgSurface` | `#FFFFFF` | `#282828` | 卡片、Sheet、悬浮胶囊底色 |
+| `bgElevated` | `#EFEFEF` | `#2F2F2F` | 二级输入控件、Tag、按钮底面 |
+| `bgRail` / `bgSidebar` / `bgDrawer` | `#F3F3F3` / `#F9F9F9` | `#171717` | macOS/Linux 左侧栏 / Android 抽屉 |
+| `composerBg` | `#FFFFFF` | `#303030` | 悬浮 Morph 输入框表面 |
+| `voiceCircleBg` | `#0D0D0D` | `#171717` | 移动端语音波形主圆形按钮底色（搭配白色波形图标） |
+| `userChatBubble` | `#171717`（随「主题颜色」切换） | `#2F2F2F`（随「主题颜色」切换） | 用户发送气泡底色（默认曜石黑，与模型回复清晰区分） |
+| `textPrimary` | `#0D0D0D` | `#ECECEC` | 正文与核心标题 |
+| `textSecondary` | `#5D5D5D` | `#B4B4B4` | 副标题、思考过程、标签文本 |
+| `textMuted` | `#868686` | `#8E8E8E` | 占位符、辅助元信息、时间戳 |
+| `accent` | `#0D0D0D`（随「主题颜色」同步切换） | `#ECECEC`（随「主题颜色」同步切换） | 未读红/点提示、推理流式指示、下划线链接、发送按钮、开关与高亮 |
+| `onAccent` | `#FFFFFF`（自动反差） | `#0D0D0D`（自动反差） | 主题强调色填充底面上的高对比前景色 |
 | `danger` / `warning` | `#E53935` (`#FF3B30`) / `#D97706` | `#FF5147` (`#FF453A`) / `#F59E0B` | 报错步骤、危险删除与警告提示 |
-| `codeBg` / `codeText` | `#141418` / `#E6EAF0` | `#111216` (`#121216`) / `#D9E1EB` | 代码块深色衬底（双主题常驻高对比） |
-| `heroCardBg` / `miniShelfBg` | `#181820` (`#141418`) / `#16171D` | `#181820` (`#141418`) / `#16171D` | Panel Obsidian 额度卡与插件抽屉 |
-| **冷启动窗背景** | Android `#F7F8FA` | Android `#0F1014`（`values-night`） | 消除夜间冷启动首帧闪白 |
+| `codeBg` / `codeText` | `#171717` / `#ECECEC` | `#171717` / `#ECECEC` | 代码块深色衬底（双主题常驻高对比） |
+| `heroCardBg` / `miniShelfBg` | `#171717` / `#1A1A1A` | `#171717` / `#141414` | Panel 额度卡与插件抽屉 |
+| **冷启动窗背景** | Android `#F9F9F9` | Android `#212121`（`values-night`） | 与主画布同色，消除冷启动首帧闪烁 |
 
 ---
 

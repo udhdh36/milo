@@ -4,6 +4,7 @@ public struct MiloPalette: Sendable {
     public let isDark: Bool
     public let bgPrimary: Color
     public let bgChat: Color
+    public let bgChatHex: String
     public let bgRail: Color
     public let bgSidebar: Color
     public let bgSurface: Color
@@ -28,6 +29,7 @@ public struct MiloPalette: Sendable {
     public let warningSoft: Color
     public let userBubble: Color
     public let userBubbleText: Color
+    public let botBubbleIn: Color
     public let wechatBubbleOut: Color
     public let wechatBubbleOutText: Color
     public let codeBg: Color
@@ -46,13 +48,13 @@ public struct MiloPalette: Sendable {
 
     public static func resolveAccentHex(preset: ThemeColorPreset, customHex: String, isDark: Bool) -> String {
         switch preset {
-        case .OBSIDIAN: return isDark ? "#E4E7EF" : "#181920"
+        case .OBSIDIAN: return isDark ? "#ECECEC" : "#0D0D0D"
         case .OCEAN_BLUE: return isDark ? "#5B9BFF" : "#1A56DB"
         case .EMERALD: return isDark ? "#19C396" : "#0F8A68"
         case .TWILIGHT_PURPLE: return isDark ? "#8B7CFF" : "#5B46E5"
         case .WARM_AMBER: return isDark ? "#F59E0B" : "#B45309"
         case .CRIMSON_ROSE: return isDark ? "#FB4D70" : "#BE123C"
-        case .MIST_SLATE: return isDark ? "#94A3B8" : "#475569"
+        case .MIST_SLATE: return isDark ? "#A3A3A3" : "#5D5D5D"
         case .CUSTOM: return MiloColorMath.ensureReadableAccentHex(rawHex: customHex, isDark: isDark)
         }
     }
@@ -75,20 +77,21 @@ public struct MiloPalette: Sendable {
         if isDark {
             return MiloPalette(
                 isDark: true,
-                bgPrimary: Color(hex: "#0B0B0E"),
-                bgChat: Color(hex: "#0E0E11"),
-                bgRail: Color(hex: "#17171C"),
-                bgSidebar: Color(hex: "#17171C"),
-                bgSurface: Color(hex: "#1C1C22"),
-                bgElevated: Color(hex: "#202028"),
+                bgPrimary: Color(hex: "#181818"),
+                bgChat: Color(hex: "#212121"),
+                bgChatHex: "#212121",
+                bgRail: Color(hex: "#171717"),
+                bgSidebar: Color(hex: "#171717"),
+                bgSurface: Color(hex: "#282828"),
+                bgElevated: Color(hex: "#2F2F2F"),
                 bgHover: Color.white.opacity(0.06),
                 bgActive: Color.white.opacity(0.10),
-                composerBg: Color(hex: "#1B1C24"),
-                textPrimary: Color(hex: "#F4F4F7"),
-                textSecondary: Color(hex: "#A6ABB8"),
-                textMuted: Color(hex: "#848998"),
+                composerBg: Color(hex: "#303030"),
+                textPrimary: Color(hex: "#ECECEC"),
+                textSecondary: Color(hex: "#B4B4B4"),
+                textMuted: Color(hex: "#8E8E8E"),
                 border: Color.white.opacity(0.08),
-                borderStrong: Color.white.opacity(0.13),
+                borderStrong: Color.white.opacity(0.14),
                 accent: accentColor,
                 accentSoft: accentColor.opacity(0.16),
                 onAccent: Color(hex: resolvedOnAccentHex),
@@ -101,30 +104,32 @@ public struct MiloPalette: Sendable {
                 warningSoft: Color(hex: "#F59E0B").opacity(0.16),
                 userBubble: bubbleColor,
                 userBubbleText: bubbleTextColor,
+                botBubbleIn: Color(hex: "#2A2A2A"),
                 wechatBubbleOut: bubbleColor,
                 wechatBubbleOutText: bubbleTextColor,
-                codeBg: Color(hex: "#111216"),
-                codeText: Color(hex: "#D9E1EB"),
-                heroBg: Color(hex: "#181820"),
-                segmentedTrack: Color(hex: "#1C1D25"),
-                segmentedActive: Color(hex: "#2B2C37")
+                codeBg: Color(hex: "#171717"),
+                codeText: Color(hex: "#ECECEC"),
+                heroBg: Color(hex: "#171717"),
+                segmentedTrack: Color(hex: "#282828"),
+                segmentedActive: Color(hex: "#3A3A3A")
             )
         }
         return MiloPalette(
             isDark: false,
-            bgPrimary: Color(hex: "#F5F5F7"),
-            bgChat: Color(hex: "#FFFFFF"),
-            bgRail: Color(hex: "#F6F6F8"),
-            bgSidebar: Color(hex: "#F6F6F8"),
+            bgPrimary: Color(hex: "#F4F4F4"),
+            bgChat: Color(hex: "#F9F9F9"),
+            bgChatHex: "#F9F9F9",
+            bgRail: Color(hex: "#F3F3F3"),
+            bgSidebar: Color(hex: "#F3F3F3"),
             bgSurface: Color(hex: "#FFFFFF"),
-            bgElevated: Color(hex: "#F1F2F6"),
-            bgHover: Color(hex: "#0F0F12").opacity(0.045),
-            bgActive: Color(hex: "#0F0F12").opacity(0.075),
+            bgElevated: Color(hex: "#EFEFEF"),
+            bgHover: Color(hex: "#0D0D0D").opacity(0.045),
+            bgActive: Color(hex: "#0D0D0D").opacity(0.075),
             composerBg: Color(hex: "#FFFFFF"),
-            textPrimary: Color(hex: "#111216"),
-            textSecondary: Color(hex: "#525665"),
-            textMuted: Color(hex: "#858A99"),
-            border: Color.black.opacity(0.07),
+            textPrimary: Color(hex: "#0D0D0D"),
+            textSecondary: Color(hex: "#5D5D5D"),
+            textMuted: Color(hex: "#868686"),
+            border: Color.black.opacity(0.06),
             borderStrong: Color.black.opacity(0.11),
             accent: accentColor,
             accentSoft: accentColor.opacity(0.11),
@@ -138,12 +143,13 @@ public struct MiloPalette: Sendable {
             warningSoft: Color(hex: "#D97706").opacity(0.11),
             userBubble: bubbleColor,
             userBubbleText: bubbleTextColor,
+            botBubbleIn: Color(hex: "#F3F3F3"),
             wechatBubbleOut: bubbleColor,
             wechatBubbleOutText: bubbleTextColor,
-            codeBg: Color(hex: "#14151A"),
-            codeText: Color(hex: "#E6EAF0"),
-            heroBg: Color(hex: "#141418"),
-            segmentedTrack: Color(hex: "#EDEEF2"),
+            codeBg: Color(hex: "#171717"),
+            codeText: Color(hex: "#ECECEC"),
+            heroBg: Color(hex: "#171717"),
+            segmentedTrack: Color(hex: "#EDEDED"),
             segmentedActive: Color(hex: "#FFFFFF")
         )
     }

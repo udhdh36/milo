@@ -693,4 +693,121 @@ final class MiloRegressionFixTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertEqual(docView.debugVisibleOverlappingTileRowCount, 0)
     }
+
+    // MARK: - Notification Markdown Sanitization
+
+    @MainActor
+    func testNotificationMarkdownSanitizerAndRemoteNotifyToast() {
+        let cases: [(String, String)] = [
+            (
+                "收到，这是截至 **台北时间今天(12月3日) 16:50** 的全员进度汇总：\n\n### 📋 各模块进展\n- **后端**：已完成",
+                "收到，这是截至 台北时间今天(12月3日) 16:50 的全员进度汇总： 📋 各模块进展 后端：已完成"
+            ),
+            (
+                "收到，这是截至 **台北时间今天(12月3日) 16:50** 的全员进度汇总：   ### 📋 ...",
+                "收到，这是截至 台北时间今天(12月3日) 16:50 的全员进度汇总： 📋 ..."
+            ),
+            (
+                "***紧急*** 与 **外层 *内层*** 与 *外层 **内层*** 与 **foo****bar**",
+                "紧急 与 外层 内层 与 外层 内层 与 foobar"
+            ),
+            (
+                "> ## **今日汇报** ##\n---\n- [x] **任务A**\n* *任务B*\n1. ~~旧步骤~~ 新步骤\n| 成员 | 状态 |\n| --- | :---: |\n| Alice | **完成** |",
+                "今日汇报 任务A 任务B 1. 旧步骤 新步骤 成员 状态 Alice 完成"
+            ),
+            (
+                "已修复 `foo_bar` 中的 `2 * 3` 问题：\n```go\nfmt.Println(\"ok\")\n```\n详见 `__init__`",
+                "已修复 foo_bar 中的 2 * 3 问题： fmt.Println(\"ok\") 详见 __init__"
+            ),
+            (
+                "查看 [Rust 文档](https://en.wikipedia.org/wiki/Rust_(programming_language) \"Wiki\")、![架构图](/v1/attachments/arch.png)、![](https://example.com/empty.png) 与 [步骤1](已完成)",
+                "查看 Rust 文档、架构图、 与 [步骤1](已完成)"
+            ),
+            (
+                "已完成检查，**核心改动包括重构认证模块和详见 [完整周报](https://docs.example.com/rep…",
+                "已完成检查，核心改动包括重构认证模块和详见 完整周报…"
+            ),
+            (
+                "结果 2 * 3 = 6，2**10 = 1024，检查 *.go、*.ts、**/*.tmp、src/**/dist、user_profile_id 与 #42 (C#)",
+                "结果 2 * 3 = 6，2**10 = 1024，检查 *.go、*.ts、**/*.tmp、src/**/dist、user_profile_id 与 #42 (C#)"
+            ),
+            (
+                "**注意：**/etc/hosts 和 **/var/log/app.log**",
+                "注意：/etc/hosts 和 /var/log/app.log"
+            ),
+            (
+                "*注：请检查 *.go 文件*",
+                "注：请检查 *.go 文件"
+            ),
+            ("  \n\t  \n---", ""),
+        ]
+
+        for (input, expected) in cases {
+            let actual = NotificationTextSanitizer.stripMarkdownForNotification(input)
+            XCTAssertEqual(actual, expected, "Failed for input: \(input)")
+            XCTAssertEqual(
+                NotificationTextSanitizer.stripMarkdownForNotification(actual),
+                actual,
+                "Sanitizer must be idempotent for: \(actual)"
+            )
+        }
+
+        XCTAssertEqual(
+            NotificationTextSanitizer.stripMarkdownForNotification("这是 __重要__ 与 _斜体_<br/>以及 foo\\_bar 和 \\*星号"),
+            "这是 重要 与 斜体 以及 foo_bar 和 *星号"
+        )
+
+        let store = AppStore(inMemory: true)
+        store.setNotifyOnTaskComplete(true)
+        store.handleRemoteNotify(
+            WireNotifyEvent(
+                kind: "task_complete",
+                title: "**幕僚长** 已回复",
+                body: "收到，这是截至 **台北时间今天(12月3日) 16:50** 的全员进度汇总：   ### 📋 ...",
+                targetId: "bconv_other"
+            )
+        )
+        XCTAssertEqual(
+            store.toasts.last?.message,
+            "幕僚长 已回复：收到，这是截至 台北时间今天(12月3日) 16:50 的全员进度汇总： 📋 ..."
+        )
+    }
+
+    func testPanelFeaturePreviewAndMainStageTransitionContracts() throws {
+        let viewsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore/Views")
+
+        let panelSrc = try String(
+            contentsOf: viewsDir.appendingPathComponent("Panel/PanelAndStudiosView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            panelSrc.contains(".move(edge: .trailing).combined(with: .opacity)"),
+            "PanelDashboardView must slide and fade feature studio previews instead of hard-cutting"
+        )
+        XCTAssertTrue(
+            panelSrc.contains(".animation(.spring(response: 0.28, dampingFraction: 0.90), value: previewingFeatureTile?.id)"),
+            "PanelDashboardView must spring-animate preview feature entry and dismissal"
+        )
+        XCTAssertTrue(
+            panelSrc.contains(".animation(.easeOut(duration: 0.18), value: state.activePanelSection)"),
+            "PanelDashboardView must smoothly animate panel section switches"
+        )
+
+        let rootSrc = try String(
+            contentsOf: viewsDir.appendingPathComponent("MiloRootView.swift"),
+            encoding: .utf8
+        )
+        XCTAssertTrue(
+            rootSrc.contains("mainStageTransitionKey"),
+            "MiloRootView must compute a route key for smooth main stage transitions"
+        )
+        XCTAssertTrue(
+            rootSrc.contains(".animation(.easeOut(duration: 0.16), value: mainStageTransitionKey)"),
+            "MiloRootView must animate top-level stage transitions without hard-cutting"
+        )
+    }
 }

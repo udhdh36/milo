@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -315,7 +316,7 @@ impl PairingOffer {
     pub fn decode_uri(input: &str, reject_expired: bool) -> Result<Self, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
-            return Err("空配对链接".into());
+            return Err(t("空配对链接", "Empty pairing link").into());
         }
         let mut encoded = if let Some(idx) = trimmed.find("#offer=") {
             &trimmed[idx + 7..]
@@ -333,14 +334,29 @@ impl PairingOffer {
             .or_else(|_| URL_SAFE.decode(encoded))
             .or_else(|_| STANDARD_NO_PAD.decode(encoded))
             .or_else(|_| STANDARD.decode(encoded))
-            .map_err(|_| "配对链接 Base64 解码失败".to_string())?;
-        let offer: PairingOffer =
-            serde_json::from_slice(&raw).map_err(|_| "配对链接 JSON 格式无效".to_string())?;
+            .map_err(|_| {
+                t(
+                    "配对链接 Base64 解码失败",
+                    "Failed to decode pairing link Base64",
+                )
+                .to_string()
+            })?;
+        let offer: PairingOffer = serde_json::from_slice(&raw).map_err(|_| {
+            t("配对链接 JSON 格式无效", "Invalid pairing link JSON").to_string()
+        })?;
         if offer.sid.is_empty() || offer.pk.is_empty() {
-            return Err("配对链接缺少宿主机 ID 或公钥".into());
+            return Err(t(
+                "配对链接缺少宿主机 ID 或公钥",
+                "Pairing link missing host ID or public key",
+            )
+            .into());
         }
         if reject_expired && offer.is_expired() {
-            return Err("配对链接已过期（10 分钟有效期），请刷新宿主机二维码".into());
+            return Err(t(
+                "配对链接已过期（10 分钟有效期），请刷新宿主机二维码",
+                "Pairing link expired (10-minute validity). Refresh the host QR code.",
+            )
+            .into());
         }
         Ok(offer)
     }

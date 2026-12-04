@@ -1,7 +1,13 @@
+use crate::greeting::{self, EmptyChatGreeting};
+use crate::i18n::{is_english, localize_dynamic, t};
 use crate::icons::{brand_emblem_widget, icon_widget, provider_icon_widget, ring_gauge_widget, MiloIcon};
 use crate::markdown::{inline_to_pango, make_rich_label, render_markdown_box};
 use crate::models::*;
-use crate::state::AppState;
+use crate::state::{
+    build_timeline_segments, effective_step_status, effective_tool_kind, format_step_duration,
+    resolve_bottom_streaming_hint, resolve_streaming_assistant_id, step_action_title,
+    step_target_text, summarize_tool_group, summarize_unified_trace, AppState, TimelineSegment,
+};
 use crate::ui::projects_tasks;
 use crate::ui::{
     attach_file_drop_target, build_message_attachments_widget, clear_box,
@@ -35,6 +41,9 @@ pub struct ChatWorkspaceView {
     live_stream_target: RefCell<Option<(String, String, Label, Option<Label>)>>,
     editing_msg_id: RefCell<Option<String>>,
     last_rendered_session_id: RefCell<String>,
+    empty_greeting: RefCell<Option<EmptyChatGreeting>>,
+    was_showing_empty: RefCell<bool>,
+    last_greeting_session_id: RefCell<String>,
 }
 
 impl ChatWorkspaceView {
@@ -145,6 +154,9 @@ impl ChatWorkspaceView {
             live_stream_target: RefCell::new(None),
             editing_msg_id: RefCell::new(None),
             last_rendered_session_id: RefCell::new(String::new()),
+            empty_greeting: RefCell::new(None),
+            was_showing_empty: RefCell::new(false),
+            last_greeting_session_id: RefCell::new(String::new()),
         });
 
         // Keyboard handler: Enter sends, Shift+Enter inserts newline, Escape cancels edit/slash
@@ -212,7 +224,7 @@ impl ChatWorkspaceView {
 
         let sidebar_btn = Button::new();
         sidebar_btn.add_css_class("milo-icon-btn");
-        sidebar_btn.set_tooltip_text(Some("切换侧栏 (Ctrl+B)"));
+        sidebar_btn.set_tooltip_text(Some(t("切换侧栏 (Ctrl+B)", "Toggle Sidebar (Ctrl+B)")));
         sidebar_btn.set_child(Some(&icon_widget(MiloIcon::PanelLeft, 17, None, 1.85)));
         let c_sb = ctrl.clone();
         sidebar_btn.connect_clicked(move |_| c_sb.toggle_sidebar());
@@ -230,11 +242,11 @@ impl ChatWorkspaceView {
 
         if let Some(ref s) = sess_opt {
             let title_str = if s.title.trim().is_empty() {
-                "新对话"
+                t("新对话", "New Chat").to_string()
             } else {
-                s.title.as_str()
+                localize_dynamic(&s.title)
             };
-            let title = Label::new(Some(title_str));
+            let title = Label::new(Some(&title_str));
             title.add_css_class("milo-title");
             title.set_ellipsize(pango::EllipsizeMode::End);
             title.set_xalign(0.0);
@@ -267,7 +279,7 @@ impl ChatWorkspaceView {
             }
 
             if s.is_running {
-                let run = Label::new(Some("生成中…"));
+                let run = Label::new(Some(t("生成中…", "Generating…")));
                 run.add_css_class("milo-badge-accent");
                 bar.append(&run);
             }
@@ -285,7 +297,7 @@ impl ChatWorkspaceView {
         if let Some(s) = sess_opt {
             let more_btn = Button::new();
             more_btn.add_css_class("milo-icon-btn");
-            more_btn.set_tooltip_text(Some("更多会话操作"));
+            more_btn.set_tooltip_text(Some(t("更多会话操作", "More chat actions")));
             more_btn.set_child(Some(&icon_widget(MiloIcon::MoreDots, 17, None, 2.0)));
             let c_m = ctrl.clone();
             let s_m = s.clone();
@@ -293,9 +305,12 @@ impl ChatWorkspaceView {
                 let pop = Popover::new();
                 pop.connect_closed(|p| p.unparent());
                 let box_m = GtkBox::new(Orientation::Vertical, 4);
-                box_m.set_width_request(170);
+                box_m.set_width_request(185);
 
-                let b_sched = Button::with_label("为此会话创建定时任务");
+                let b_sched = Button::with_label(t(
+                    "为此会话创建定时任务",
+                    "Schedule Recurring Task",
+                ));
                 b_sched.add_css_class("milo-sidebar-row");
                 let cs = c_m.clone();
                 let sid_s = s_m.id.clone();
@@ -306,7 +321,10 @@ impl ChatWorkspaceView {
                 });
                 box_m.append(&b_sched);
 
-                let b_compact = Button::with_label("压缩上下文 (/compact)");
+                let b_compact = Button::with_label(t(
+                    "压缩上下文 (/compact)",
+                    "Compact Context (/compact)",
+                ));
                 b_compact.add_css_class("milo-sidebar-row");
                 let cc = c_m.clone();
                 let sid_c = s_m.id.clone();
@@ -315,11 +333,11 @@ impl ChatWorkspaceView {
                     pc.popdown();
                     cc.daemon
                         .fire_rpc("chat.compact", json!({ "sessionId": sid_c }));
-                    cc.show_toast("正在压缩上下文…");
+                    cc.show_toast(t("正在压缩上下文…", "Compacting context…"));
                 });
                 box_m.append(&b_compact);
 
-                let b_fork = Button::with_label("分叉对话 (/fork)");
+                let b_fork = Button::with_label(t("分叉对话 (/fork)", "Fork Chat (/fork)"));
                 b_fork.add_css_class("milo-sidebar-row");
                 let cf = c_m.clone();
                 let sid_f = s_m.id.clone();
@@ -328,11 +346,14 @@ impl ChatWorkspaceView {
                     pf.popdown();
                     cf.daemon
                         .fire_rpc("chat.fork", json!({ "sourceSessionId": sid_f }));
-                    cf.show_toast("已分叉新对话");
+                    cf.show_toast(t("已分叉新对话", "Forked into a new chat"));
                 });
                 box_m.append(&b_fork);
 
-                let b_clear = Button::with_label("清空历史消息 (/clear)");
+                let b_clear = Button::with_label(t(
+                    "清空历史消息 (/clear)",
+                    "Clear History (/clear)",
+                ));
                 b_clear.add_css_class("milo-sidebar-row");
                 let ccl = c_m.clone();
                 let sid_cl = s_m.id.clone();
@@ -341,7 +362,7 @@ impl ChatWorkspaceView {
                     pcl.popdown();
                     ccl.daemon
                         .fire_rpc("chat.clear", json!({ "sessionId": sid_cl }));
-                    ccl.show_toast("已清空对话消息");
+                    ccl.show_toast(t("已清空对话消息", "Chat messages cleared"));
                 });
                 box_m.append(&b_clear);
 
@@ -358,7 +379,10 @@ impl ChatWorkspaceView {
         if right_open {
             insp_btn.add_css_class("active");
         }
-        insp_btn.set_tooltip_text(Some("切换右侧检查器 (Ctrl+/)"));
+        insp_btn.set_tooltip_text(Some(t(
+            "切换右侧检查器 (Ctrl+/)",
+            "Toggle Inspector (Ctrl+/)",
+        )));
         insp_btn.set_child(Some(&icon_widget(MiloIcon::PanelRight, 17, None, 1.85)));
         let c_in = ctrl.clone();
         insp_btn.connect_clicked(move |_| c_in.toggle_inspector());
@@ -375,27 +399,42 @@ impl ChatWorkspaceView {
         message_id: &str,
     ) {
         let should_stick = self.is_near_bottom();
-        let target = self.live_stream_target.borrow();
-        if let Some((ref t_sid, ref t_mid, ref body_lbl, ref think_lbl_opt)) = *target {
-            if t_sid == session_id && t_mid == message_id {
-                let st = ctrl.state.borrow();
-                if let Some(sess) = st.sessions.iter().find(|s| s.id == session_id) {
-                    if let Some(msg) = sess.messages.iter().rev().find(|m| m.id == message_id) {
-                        body_lbl.set_text(&msg.text);
-                        if let Some(tl) = think_lbl_opt {
-                            tl.set_text(&msg.thinking_text);
-                            tl.set_visible(!msg.thinking_text.is_empty());
+        let has_inline_tools = {
+            let st = ctrl.state.borrow();
+            st.sessions
+                .iter()
+                .find(|s| s.id == session_id)
+                .and_then(|s| s.messages.iter().rev().find(|m| m.id == message_id))
+                .map(|m| build_timeline_segments(&m.id, &m.text, &m.process_steps).0)
+                .unwrap_or(false)
+        };
+        if !has_inline_tools {
+            let target = self.live_stream_target.borrow();
+            if let Some((ref t_sid, ref t_mid, ref body_lbl, ref think_lbl_opt)) = *target {
+                if t_sid == session_id && t_mid == message_id {
+                    let st = ctrl.state.borrow();
+                    if let Some(sess) = st.sessions.iter().find(|s| s.id == session_id) {
+                        if let Some(msg) = sess.messages.iter().rev().find(|m| m.id == message_id) {
+                            let needs_think_mount = !msg.thinking_text.is_empty()
+                                && think_lbl_opt.is_none()
+                                && !st.collapsed_live_steps.contains(&msg.id);
+                            if !needs_think_mount {
+                                body_lbl.set_text(&msg.text);
+                                if let Some(tl) = think_lbl_opt {
+                                    tl.set_text(&msg.thinking_text);
+                                    tl.set_visible(!msg.thinking_text.is_empty());
+                                }
+                                if should_stick {
+                                    self.scroll_to_bottom_soon();
+                                }
+                                return;
+                            }
                         }
-                        if should_stick {
-                            self.scroll_to_bottom_soon();
-                        }
-                        return;
                     }
                 }
             }
         }
-        drop(target);
-        // First chunk for this message: do one clean build so the live handle binds
+        // First chunk or inline-tool message: rebuild cleanly so inline segments stay synchronized
         self.refresh_messages(ctrl, should_stick);
     }
 
@@ -404,31 +443,44 @@ impl ChatWorkspaceView {
         clear_box(&self.messages_box);
         *self.live_stream_target.borrow_mut() = None;
 
-        let (sess_opt, pal, expanded_think, expanded_steps, connected, conn_status) = {
+        let (
+            sess_opt,
+            pal,
+            expanded_think,
+            expanded_steps,
+            collapsed_live_steps,
+            connected,
+            conn_status,
+        ) = {
             let st = ctrl.state.borrow();
             (
                 st.active_session().cloned(),
                 ctrl.palette(),
                 st.expanded_thinking.clone(),
                 st.expanded_steps.clone(),
+                st.collapsed_live_steps.clone(),
                 st.connected,
                 st.connection_status.clone(),
             )
         };
 
         let Some(sess) = sess_opt else {
-            self.render_empty_welcome(ctrl, connected, &conn_status);
+            let g = self.resolve_empty_greeting("");
+            self.render_empty_welcome(ctrl, &g, connected, &conn_status);
             return;
         };
 
         if sess.messages.is_empty() {
-            self.render_empty_welcome(ctrl, connected, &conn_status);
+            let g = self.resolve_empty_greeting(&sess.id);
+            self.render_empty_welcome(ctrl, &g, connected, &conn_status);
             return;
         }
 
-        let last_idx = sess.messages.len().saturating_sub(1);
-        for (idx, msg) in sess.messages.iter().enumerate() {
-            let is_streaming_last = sess.is_running && idx == last_idx && !msg.is_user;
+        *self.was_showing_empty.borrow_mut() = false;
+
+        let streaming_asst_id = resolve_streaming_assistant_id(&sess).map(|s| s.to_string());
+        for msg in &sess.messages {
+            let is_streaming_last = streaming_asst_id.as_deref() == Some(msg.id.as_str());
             if msg.is_user {
                 self.messages_box.append(&self.build_user_row(ctrl, &sess, msg));
             } else {
@@ -439,7 +491,8 @@ impl ChatWorkspaceView {
                     &pal,
                     is_streaming_last,
                     expanded_think.contains(&msg.id),
-                    expanded_steps.contains(&msg.id),
+                    &expanded_steps,
+                    &collapsed_live_steps,
                 );
                 self.messages_box.append(&row);
             }
@@ -450,9 +503,59 @@ impl ChatWorkspaceView {
         }
     }
 
+    fn resolve_empty_greeting(&self, session_id: &str) -> EmptyChatGreeting {
+        let now_slot = greeting::current_local_slot();
+        let cur_en = is_english();
+        let needs_roll = {
+            let cur = self.empty_greeting.borrow();
+            let was_empty = *self.was_showing_empty.borrow();
+            let last_sid = self.last_greeting_session_id.borrow();
+            match cur.as_ref() {
+                None => true,
+                Some(g) => {
+                    !was_empty
+                        || *last_sid != session_id
+                        || g.is_english_ui != cur_en
+                        || g.slot != now_slot
+                }
+            }
+        };
+        let resolved = if needs_roll {
+            let prev_text = self.empty_greeting.borrow().as_ref().map(|g| g.text);
+            let next = greeting::pick_for_now(prev_text);
+            *self.empty_greeting.borrow_mut() = Some(next.clone());
+            next
+        } else {
+            self.empty_greeting
+                .borrow()
+                .clone()
+                .unwrap_or_else(|| greeting::pick_for_now(None))
+        };
+        *self.was_showing_empty.borrow_mut() = true;
+        *self.last_greeting_session_id.borrow_mut() = session_id.to_string();
+        resolved
+    }
+
+    pub fn roll_empty_greeting(self: &Rc<Self>, ctrl: &Rc<AppController>) {
+        let is_empty = {
+            let st = ctrl.state.borrow();
+            st.active_session()
+                .map(|s| s.messages.is_empty())
+                .unwrap_or(true)
+        };
+        if !is_empty {
+            return;
+        }
+        let prev_text = self.empty_greeting.borrow().as_ref().map(|g| g.text);
+        let next = greeting::pick_for_now(prev_text);
+        *self.empty_greeting.borrow_mut() = Some(next);
+        self.refresh_messages(ctrl, false);
+    }
+
     fn render_empty_welcome(
         self: &Rc<Self>,
         ctrl: &Rc<AppController>,
+        greeting: &EmptyChatGreeting,
         connected: bool,
         conn_status: &str,
     ) {
@@ -461,26 +564,54 @@ impl ChatWorkspaceView {
         wrap.set_valign(Align::Center);
         wrap.set_margin_top(72);
 
-        wrap.append(&brand_emblem_widget(56));
-        let heading = Label::new(Some("今天想一起完成什么？"));
-        heading.add_css_class("milo-hero-title");
+        wrap.append(&brand_emblem_widget(56, ctrl.palette().is_dark));
+
+        let heading = Label::new(Some(greeting.text));
+        heading.add_css_class(if greeting.is_latin_text() {
+            "milo-greeting-quote-latin"
+        } else {
+            "milo-greeting-quote"
+        });
+        heading.set_margin_top(4);
+        heading.set_wrap(true);
+        heading.set_justify(gtk4::Justification::Center);
+        heading.set_max_width_chars(38);
         wrap.append(&heading);
 
-        let sub = Label::new(Some(if connected {
-            "支持本地 CLI（Antigravity / Claude / Codex）与 API 通道 · 输入 / 查看快捷指令"
+        let hint = if connected {
+            t("输入 / 查看快捷指令", "Type / for commands").to_string()
         } else {
-            conn_status
-        }));
-        sub.add_css_class("milo-secondary");
-        wrap.append(&sub);
+            localize_dynamic(conn_status)
+        };
+        let hint_label = Label::new(Some(&hint));
+        hint_label.add_css_class("milo-secondary");
+        wrap.append(&hint_label);
 
         let chips = GtkBox::new(Orientation::Horizontal, 8);
         chips.set_halign(Align::Center);
         chips.set_margin_top(8);
         for (title, prompt) in [
-            ("检查当前环境", "帮我检查当前 Ubuntu 系统的 CPU、内存、磁盘与 Tailscale 网络状态"),
-            ("代码审查", "请帮我审查当前工作区的最近改动，指出潜在 bug 和性能隐患"),
-            ("架构规划", "/plan 帮我设计一个高性能 Rust 并发任务调度器的模块架构"),
+            (
+                t("检查当前环境", "Inspect Environment"),
+                t(
+                    "帮我检查当前 Ubuntu 系统的 CPU、内存、磁盘与 Tailscale 网络状态",
+                    "Check my Linux machine's CPU, memory, disk, and Tailscale network status",
+                ),
+            ),
+            (
+                t("代码审查", "Code Review"),
+                t(
+                    "请帮我审查当前工作区的最近改动，指出潜在 bug 和性能隐患",
+                    "Review recent workspace changes and highlight potential bugs or performance issues",
+                ),
+            ),
+            (
+                t("架构规划", "Architecture Plan"),
+                t(
+                    "/plan 帮我设计一个高性能 Rust 并发任务调度器的模块架构",
+                    "/plan Design a modular architecture for a high-performance Rust concurrent task scheduler",
+                ),
+            ),
         ] {
             let b = Button::with_label(title);
             b.add_css_class("milo-pill-btn");
@@ -534,22 +665,26 @@ impl ChatWorkspaceView {
 
         let actions = GtkBox::new(Orientation::Horizontal, 4);
         actions.set_halign(Align::End);
-        let ts = Label::new(Some(&msg.timestamp));
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let ts_txt = format_message_time(&msg.timestamp, 0, &msg.id, now_ms);
+        let ts = Label::new(Some(&ts_txt));
         ts.add_css_class("milo-muted");
         actions.append(&ts);
 
         let copy_btn = Button::new();
         copy_btn.add_css_class("milo-icon-btn");
-        copy_btn.set_tooltip_text(Some("复制消息"));
+        copy_btn.set_tooltip_text(Some(t("复制消息", "Copy message")));
         copy_btn.set_child(Some(&icon_widget(MiloIcon::Copy, 13, None, 1.85)));
         let c1 = ctrl.clone();
         let t1 = msg.text.clone();
-        copy_btn.connect_clicked(move |_| c1.copy_to_clipboard(&t1, "已复制消息"));
+        copy_btn.connect_clicked(move |_| {
+            c1.copy_to_clipboard(&t1, t("已复制消息", "Message copied"))
+        });
         actions.append(&copy_btn);
 
         let edit_btn = Button::new();
         edit_btn.add_css_class("milo-icon-btn");
-        edit_btn.set_tooltip_text(Some("编辑并重新发送"));
+        edit_btn.set_tooltip_text(Some(t("编辑并重新发送", "Edit & resend")));
         edit_btn.set_child(Some(&icon_widget(MiloIcon::Edit, 13, None, 1.85)));
         let v_ed = self.clone();
         let c_ed = ctrl.clone();
@@ -559,7 +694,10 @@ impl ChatWorkspaceView {
             *v_ed.editing_msg_id.borrow_mut() = Some(mid_ed.clone());
             v_ed.composer_tv.buffer().set_text(&txt_ed);
             v_ed.composer_tv.grab_focus();
-            c_ed.show_toast("编辑模式：按 Enter 重新发送，Esc 取消");
+            c_ed.show_toast(t(
+                "编辑模式：按 Enter 重新发送，Esc 取消",
+                "Edit mode: press Enter to resend, Esc to cancel",
+            ));
         });
         actions.append(&edit_btn);
         let _ = sess;
@@ -576,7 +714,8 @@ impl ChatWorkspaceView {
         pal: &crate::theme::MiloPalette,
         is_streaming: bool,
         thinking_expanded: bool,
-        steps_expanded: bool,
+        expanded_steps: &std::collections::HashSet<String>,
+        collapsed_live_steps: &std::collections::HashSet<String>,
     ) -> GtkBox {
         let outer = GtkBox::new(Orientation::Vertical, 8);
         outer.set_hexpand(true);
@@ -601,166 +740,122 @@ impl ChatWorkspaceView {
 
         if let Some(ref eff) = msg.effort_label {
             if !eff.is_empty() {
-                let pill = Label::new(Some(&format!("思考 · {eff}")));
+                let pill = Label::new(Some(&format!(
+                    "{} · {}",
+                    t("思考", "Thinking"),
+                    localize_dynamic(eff)
+                )));
                 pill.add_css_class("milo-badge");
                 head.append(&pill);
             }
         }
         if !msg.timestamp.is_empty() {
-            let ts = Label::new(Some(&msg.timestamp));
+            let now_ms = chrono::Utc::now().timestamp_millis();
+            let ts_txt = format_message_time(&msg.timestamp, 0, &msg.id, now_ms);
+            let ts = Label::new(Some(&ts_txt));
             ts.add_css_class("milo-muted");
             head.append(&ts);
         }
         outer.append(&head);
 
-        // Collapsible Thinking block
+        let (has_inline_tools, top_trace_steps, timeline_segments) =
+            build_timeline_segments(&msg.id, &msg.text, &msg.process_steps);
+
+        // Unified Top Trace Pill + Collapsible Editorial Card (merges Thinking + leading/legacy steps)
         let mut live_think_lbl: Option<Label> = None;
-        if !msg.thinking_text.is_empty() || is_streaming {
-            let t_card = GtkBox::new(Orientation::Vertical, 6);
-            t_card.add_css_class("milo-trace-card");
-            if msg.thinking_text.is_empty() {
-                t_card.set_visible(false);
-            }
-
-            let t_btn = Button::new();
-            t_btn.add_css_class("milo-sidebar-row");
-            let tr = GtkBox::new(Orientation::Horizontal, 6);
-            tr.append(&icon_widget(
-                if thinking_expanded || is_streaming {
-                    MiloIcon::ChevronDown
-                } else {
-                    MiloIcon::ChevronRight
-                },
-                13,
-                None,
-                2.0,
-            ));
-            let tl = Label::new(Some(if is_streaming {
-                "正在思考…"
-            } else {
-                "思考过程"
-            }));
-            tl.add_css_class("milo-secondary");
-            tr.append(&tl);
-            t_btn.set_child(Some(&tr));
-            let c_th = ctrl.clone();
-            let mid_th = msg.id.clone();
-            let v_th = self.clone();
-            t_btn.connect_clicked(move |_| {
-                {
-                    let mut st = c_th.state.borrow_mut();
-                    if !st.expanded_thinking.remove(&mid_th) {
-                        st.expanded_thinking.insert(mid_th.clone());
-                    }
-                }
-                v_th.refresh_messages(&c_th, false);
+        let has_thinking = !msg.thinking_text.trim().is_empty();
+        let has_top_steps = !top_trace_steps.is_empty();
+        let mid_text_running = has_inline_tools
+            && timeline_segments.iter().any(|seg| match seg {
+                TimelineSegment::ToolGroup { steps, .. } => steps
+                    .iter()
+                    .any(|s| effective_step_status(s, true) == "running"),
+                TimelineSegment::TextChunk(_) => false,
             });
-            t_card.append(&t_btn);
-
-            if thinking_expanded || is_streaming {
-                let body_t = Label::new(Some(&msg.thinking_text));
-                body_t.add_css_class("milo-secondary");
-                body_t.set_wrap(true);
-                body_t.set_wrap_mode(pango::WrapMode::WordChar);
-                body_t.set_xalign(0.0);
-                body_t.set_selectable(true);
-                t_card.append(&body_t);
-                if is_streaming {
-                    live_think_lbl = Some(body_t);
-                }
-            }
-            outer.append(&t_card);
+        let top_trace_streaming = is_streaming && !mid_text_running;
+        let show_unified_trace = has_thinking
+            || has_top_steps
+            || (is_streaming && !has_inline_tools);
+        if show_unified_trace {
+            let (trace_widget, think_lbl) = self.build_unified_trace_card(
+                ctrl,
+                &msg.id,
+                &msg.thinking_text,
+                &top_trace_steps,
+                top_trace_streaming,
+                thinking_expanded,
+                collapsed_live_steps,
+            );
+            live_think_lbl = think_lbl;
+            outer.append(&trace_widget);
         }
 
-        // Collapsible Process Steps (tool executions / blocked notices)
-        if !msg.process_steps.is_empty() {
-            let s_card = GtkBox::new(Orientation::Vertical, 6);
-            s_card.add_css_class("milo-trace-card");
-            let s_btn = Button::new();
-            s_btn.add_css_class("milo-sidebar-row");
-            let sr = GtkBox::new(Orientation::Horizontal, 6);
-            sr.append(&icon_widget(
-                if steps_expanded {
-                    MiloIcon::ChevronDown
-                } else {
-                    MiloIcon::ChevronRight
-                },
-                13,
-                None,
-                2.0,
-            ));
-            let sl = Label::new(Some(&format!(
-                "执行步骤（{} 项）",
-                msg.process_steps.len()
-            )));
-            sl.add_css_class("milo-secondary");
-            sr.append(&sl);
-            s_btn.set_child(Some(&sr));
-            let c_st = ctrl.clone();
-            let mid_st = msg.id.clone();
-            let v_st = self.clone();
-            s_btn.connect_clicked(move |_| {
-                {
-                    let mut st = c_st.state.borrow_mut();
-                    if !st.expanded_steps.remove(&mid_st) {
-                        st.expanded_steps.insert(mid_st.clone());
+        // Main Response Body: Inline chronological text + tool timeline groups, or fast legacy streaming
+        if has_inline_tools {
+            for seg in &timeline_segments {
+                match seg {
+                    TimelineSegment::TextChunk(chunk_text) => {
+                        if is_streaming {
+                            let lbl = Label::new(Some(chunk_text));
+                            lbl.add_css_class("milo-chat-body");
+                            lbl.set_wrap(true);
+                            lbl.set_wrap_mode(pango::WrapMode::WordChar);
+                            lbl.set_xalign(0.0);
+                            lbl.set_selectable(true);
+                            outer.append(&lbl);
+                        } else {
+                            let c_link = ctrl.clone();
+                            let c_copy = ctrl.clone();
+                            let md_widget = render_markdown_box(
+                                chunk_text,
+                                pal,
+                                Rc::new(move |uri| c_link.open_uri(uri)),
+                                Rc::new(move |code| {
+                                    c_copy.copy_to_clipboard(
+                                        code,
+                                        t("已复制代码到剪贴板", "Code copied to clipboard"),
+                                    )
+                                }),
+                            );
+                            outer.append(&md_widget);
+                        }
                     }
-                }
-                v_st.refresh_messages(&c_st, false);
-            });
-            s_card.append(&s_btn);
-
-            if steps_expanded || is_streaming {
-                for step in &msg.process_steps {
-                    let row = GtkBox::new(Orientation::Vertical, 3);
-                    row.add_css_class("milo-step-row");
-                    let top = GtkBox::new(Orientation::Horizontal, 6);
-                    let st_title = Label::new(Some(&step.title));
-                    st_title.add_css_class(if step.is_warning {
-                        "milo-badge-warning"
-                    } else {
-                        "milo-secondary"
-                    });
-                    st_title.set_xalign(0.0);
-                    st_title.set_hexpand(true);
-                    st_title.set_ellipsize(pango::EllipsizeMode::End);
-                    top.append(&st_title);
-                    if !step.duration_label.is_empty() {
-                        let dur = Label::new(Some(&step.duration_label));
-                        dur.add_css_class("milo-muted");
-                        top.append(&dur);
+                    TimelineSegment::ToolGroup { group_key, steps } => {
+                        let is_live_group = is_streaming
+                            && steps
+                                .iter()
+                                .any(|s| effective_step_status(s, true) == "running");
+                        let is_open = if is_live_group {
+                            !collapsed_live_steps.contains(group_key)
+                        } else {
+                            expanded_steps.contains(group_key)
+                        };
+                        outer.append(&self.build_tool_group_card(
+                            ctrl,
+                            group_key,
+                            steps,
+                            is_streaming,
+                            is_live_group,
+                            is_open,
+                        ));
                     }
-                    row.append(&top);
-
-                    if !step.command.is_empty() {
-                        let cmd_lbl = Label::new(Some(&step.command));
-                        cmd_lbl.add_css_class("milo-mono");
-                        cmd_lbl.add_css_class("milo-muted");
-                        cmd_lbl.set_xalign(0.0);
-                        cmd_lbl.set_wrap(true);
-                        cmd_lbl.set_selectable(true);
-                        row.append(&cmd_lbl);
-                    }
-                    if !step.output_log.is_empty() {
-                        let preview: String = step.output_log.chars().take(600).collect();
-                        let out_lbl = Label::new(Some(&preview));
-                        out_lbl.add_css_class("milo-mono");
-                        out_lbl.add_css_class("milo-secondary");
-                        out_lbl.set_xalign(0.0);
-                        out_lbl.set_wrap(true);
-                        out_lbl.set_selectable(true);
-                        row.append(&out_lbl);
-                    }
-                    s_card.append(&row);
                 }
             }
-            outer.append(&s_card);
-        }
-
-        // Main Response Body: Fast streaming plain label while running, full rich Markdown once settled!
-        if is_streaming {
+            if let Some(hint) = resolve_bottom_streaming_hint(
+                is_streaming,
+                &msg.text,
+                &msg.thinking_text,
+                &msg.process_steps,
+                true,
+            ) {
+                let hint_lbl = Label::new(Some(&hint));
+                hint_lbl.add_css_class("milo-muted");
+                hint_lbl.set_xalign(0.0);
+                outer.append(&hint_lbl);
+            }
+        } else if is_streaming {
             let stream_lbl = Label::new(Some(if msg.text.is_empty() {
-                "思考与执行中…"
+                t("正在推理中…", "Reasoning…")
             } else {
                 &msg.text
             }));
@@ -776,6 +871,20 @@ impl ChatWorkspaceView {
                 stream_lbl,
                 live_think_lbl,
             ));
+            if !msg.text.is_empty() {
+                if let Some(hint) = resolve_bottom_streaming_hint(
+                    true,
+                    &msg.text,
+                    &msg.thinking_text,
+                    &msg.process_steps,
+                    false,
+                ) {
+                    let hint_lbl = Label::new(Some(&hint));
+                    hint_lbl.add_css_class("milo-muted");
+                    hint_lbl.set_xalign(0.0);
+                    outer.append(&hint_lbl);
+                }
+            }
         } else if !msg.text.is_empty() {
             let c_link = ctrl.clone();
             let c_copy = ctrl.clone();
@@ -783,7 +892,12 @@ impl ChatWorkspaceView {
                 &msg.text,
                 pal,
                 Rc::new(move |uri| c_link.open_uri(uri)),
-                Rc::new(move |code| c_copy.copy_to_clipboard(code, "已复制代码到剪贴板")),
+                Rc::new(move |code| {
+                    c_copy.copy_to_clipboard(
+                        code,
+                        t("已复制代码到剪贴板", "Code copied to clipboard"),
+                    )
+                }),
             );
             outer.append(&md_widget);
         }
@@ -810,16 +924,18 @@ impl ChatWorkspaceView {
             let foot = GtkBox::new(Orientation::Horizontal, 4);
             let copy_btn = Button::new();
             copy_btn.add_css_class("milo-icon-btn");
-            copy_btn.set_tooltip_text(Some("复制全文"));
+            copy_btn.set_tooltip_text(Some(t("复制全文", "Copy full reply")));
             copy_btn.set_child(Some(&icon_widget(MiloIcon::Copy, 14, None, 1.85)));
             let c1 = ctrl.clone();
             let txt1 = msg.text.clone();
-            copy_btn.connect_clicked(move |_| c1.copy_to_clipboard(&txt1, "已复制回答"));
+            copy_btn.connect_clicked(move |_| {
+                c1.copy_to_clipboard(&txt1, t("已复制回答", "Reply copied"))
+            });
             foot.append(&copy_btn);
 
             let regen_btn = Button::new();
             regen_btn.add_css_class("milo-icon-btn");
-            regen_btn.set_tooltip_text(Some("重新生成"));
+            regen_btn.set_tooltip_text(Some(t("重新生成", "Regenerate")));
             regen_btn.set_child(Some(&icon_widget(MiloIcon::Refresh, 14, None, 1.85)));
             let c2 = ctrl.clone();
             let sid2 = sess.id.clone();
@@ -834,7 +950,7 @@ impl ChatWorkspaceView {
 
             let fork_btn = Button::new();
             fork_btn.add_css_class("milo-icon-btn");
-            fork_btn.set_tooltip_text(Some("从此处分叉对话"));
+            fork_btn.set_tooltip_text(Some(t("从此处分叉对话", "Fork chat from here")));
             fork_btn.set_child(Some(&icon_widget(MiloIcon::Fork, 14, None, 1.85)));
             let c3 = ctrl.clone();
             let sid3 = sess.id.clone();
@@ -844,13 +960,361 @@ impl ChatWorkspaceView {
                     "chat.fork",
                     json!({ "sourceSessionId": sid3, "upToMessageId": mid3 }),
                 );
-                c3.show_toast("已从此回复分叉新对话");
+                c3.show_toast(t("已从此回复分叉新对话", "Forked from this reply"));
             });
             foot.append(&fork_btn);
             outer.append(&foot);
         }
 
         outer
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_unified_trace_card(
+        self: &Rc<Self>,
+        ctrl: &Rc<AppController>,
+        msg_id: &str,
+        thinking_text: &str,
+        steps: &[BotProcessStep],
+        is_streaming: bool,
+        thinking_expanded: bool,
+        collapsed_live_steps: &std::collections::HashSet<String>,
+    ) -> (GtkBox, Option<Label>) {
+        let wrap = GtkBox::new(Orientation::Vertical, 0);
+        wrap.add_css_class("milo-trace-card");
+        wrap.set_hexpand(true);
+        let has_thinking = !thinking_text.trim().is_empty();
+        let has_steps = !steps.is_empty();
+        let is_live_steps = is_streaming
+            && steps
+                .iter()
+                .any(|s| effective_step_status(s, true) == "running");
+        let has_issue = !is_streaming
+            && steps
+                .iter()
+                .any(|s| matches!(effective_step_status(s, false), "failed" | "blocked"));
+        let is_open = if is_streaming {
+            !collapsed_live_steps.contains(msg_id)
+        } else {
+            thinking_expanded
+        };
+
+        let (summary_title, meta_txt) = summarize_unified_trace(thinking_text, steps, is_streaming);
+
+        let header_btn = Button::new();
+        header_btn.add_css_class("milo-trace-header");
+        header_btn.set_hexpand(true);
+        header_btn.set_halign(Align::Fill);
+        let head = GtkBox::new(Orientation::Horizontal, 8);
+        head.set_hexpand(true);
+        head.append(&icon_widget(
+            if is_streaming {
+                MiloIcon::Clock
+            } else if has_issue {
+                MiloIcon::CloseCircle
+            } else {
+                MiloIcon::Check
+            },
+            13,
+            None,
+            2.0,
+        ));
+        let title_lbl = Label::new(Some(&summary_title));
+        title_lbl.add_css_class(if has_issue {
+            "milo-badge-warning"
+        } else {
+            "milo-secondary"
+        });
+        title_lbl.set_hexpand(true);
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        head.append(&title_lbl);
+
+        let live_running_step = if is_live_steps {
+            steps
+                .iter()
+                .rev()
+                .find(|s| effective_step_status(s, true) == "running")
+                .cloned()
+        } else {
+            None
+        };
+        if !meta_txt.is_empty() {
+            let dl = Label::new(Some(&meta_txt));
+            dl.add_css_class("milo-muted");
+            if let Some(running_step) = live_running_step {
+                if running_step.started_at_ms > 0 {
+                    let weak_dl = dl.downgrade();
+                    glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+                        let Some(lbl) = weak_dl.upgrade() else {
+                            return glib::ControlFlow::Break;
+                        };
+                        if lbl.parent().is_none() {
+                            return glib::ControlFlow::Break;
+                        }
+                        lbl.set_text(&format_step_duration(&running_step, true));
+                        glib::ControlFlow::Continue
+                    });
+                }
+            }
+            head.append(&dl);
+        }
+        head.append(&icon_widget(
+            if is_open {
+                MiloIcon::ChevronDown
+            } else {
+                MiloIcon::ChevronRight
+            },
+            12,
+            None,
+            2.0,
+        ));
+        header_btn.set_child(Some(&head));
+
+        let c_tog = ctrl.clone();
+        let mid_owned = msg_id.to_string();
+        let v_tog = self.clone();
+        header_btn.connect_clicked(move |_| {
+            {
+                let mut st = c_tog.state.borrow_mut();
+                if is_streaming {
+                    if !st.collapsed_live_steps.remove(&mid_owned) {
+                        st.collapsed_live_steps.insert(mid_owned.clone());
+                    }
+                } else if !st.expanded_thinking.remove(&mid_owned) {
+                    st.expanded_thinking.insert(mid_owned.clone());
+                }
+            }
+            v_tog.refresh_messages(&c_tog, false);
+        });
+        wrap.append(&header_btn);
+
+        let mut live_think_lbl: Option<Label> = None;
+        if is_open && (has_thinking || has_steps) {
+            let hdr_sep = GtkBox::new(Orientation::Horizontal, 0);
+            hdr_sep.add_css_class("milo-trace-header-sep");
+            wrap.append(&hdr_sep);
+
+            let card = GtkBox::new(Orientation::Vertical, 8);
+            card.add_css_class("milo-trace-body");
+
+            if has_thinking {
+                if has_steps {
+                    let th_hdr = Label::new(Some(t("思考过程", "Thinking Process")));
+                    th_hdr.add_css_class("milo-muted");
+                    th_hdr.set_xalign(0.0);
+                    card.append(&th_hdr);
+                }
+                let quote = GtkBox::new(Orientation::Vertical, 0);
+                quote.add_css_class("milo-thinking-quote");
+                let body_t = Label::new(Some(thinking_text));
+                body_t.add_css_class("milo-secondary");
+                body_t.set_wrap(true);
+                body_t.set_wrap_mode(pango::WrapMode::WordChar);
+                body_t.set_xalign(0.0);
+                body_t.set_selectable(true);
+                quote.append(&body_t);
+                card.append(&quote);
+                if is_streaming {
+                    live_think_lbl = Some(body_t);
+                }
+            }
+
+            if has_thinking && has_steps {
+                let div = GtkBox::new(Orientation::Horizontal, 0);
+                div.add_css_class("milo-trace-sep");
+                card.append(&div);
+            }
+
+            if has_steps {
+                let hidden_early = if is_live_steps && steps.len() > 3 {
+                    steps.len() - 3
+                } else {
+                    0
+                };
+                if hidden_early > 0 {
+                    let early_lbl = Label::new(Some(&if is_english() {
+                        format!("Completed earlier {} steps", hidden_early)
+                    } else {
+                        format!("已完成前 {} 步", hidden_early)
+                    }));
+                    early_lbl.add_css_class("milo-muted");
+                    early_lbl.set_xalign(0.0);
+                    card.append(&early_lbl);
+                }
+                let visible = if hidden_early > 0 {
+                    &steps[hidden_early..]
+                } else {
+                    steps
+                };
+                for step in visible {
+                    card.append(&build_semantic_process_step_row(
+                        step,
+                        is_streaming,
+                        is_live_steps,
+                    ));
+                }
+            }
+
+            wrap.append(&card);
+        }
+
+        (wrap, live_think_lbl)
+    }
+
+    fn build_tool_group_card(
+        self: &Rc<Self>,
+        ctrl: &Rc<AppController>,
+        group_key: &str,
+        steps: &[BotProcessStep],
+        parent_is_streaming: bool,
+        is_live: bool,
+        is_open: bool,
+    ) -> GtkBox {
+        let wrap = GtkBox::new(Orientation::Vertical, 0);
+        wrap.add_css_class("milo-trace-card");
+        wrap.set_hexpand(true);
+
+        let btn = Button::new();
+        btn.add_css_class("milo-trace-header");
+        btn.set_hexpand(true);
+        btn.set_halign(Align::Fill);
+        let head = GtkBox::new(Orientation::Horizontal, 8);
+        head.set_hexpand(true);
+        let has_issue = !is_live
+            && steps.iter().any(|s| {
+                matches!(
+                    effective_step_status(s, false),
+                    "failed" | "blocked"
+                )
+            });
+        head.append(&icon_widget(
+            if is_live {
+                MiloIcon::Clock
+            } else if has_issue {
+                MiloIcon::CloseCircle
+            } else {
+                MiloIcon::Check
+            },
+            13,
+            None,
+            2.0,
+        ));
+        let summary = summarize_tool_group(steps, parent_is_streaming);
+        let sl = Label::new(Some(&summary));
+        sl.add_css_class(if has_issue {
+            "milo-badge-warning"
+        } else {
+            "milo-secondary"
+        });
+        sl.set_hexpand(true);
+        sl.set_xalign(0.0);
+        sl.set_ellipsize(pango::EllipsizeMode::End);
+        head.append(&sl);
+
+        let total_ms: i64 = steps.iter().map(|s| s.duration_ms.max(0)).sum();
+        let live_running_step = if is_live {
+            steps
+                .iter()
+                .rev()
+                .find(|s| effective_step_status(s, true) == "running")
+                .cloned()
+        } else {
+            None
+        };
+        let dur_txt = if let Some(ref running_step) = live_running_step {
+            format_step_duration(running_step, true)
+        } else if total_ms > 0 {
+            crate::state::format_duration_ms_compact(total_ms)
+        } else {
+            steps
+                .last()
+                .map(|s| format_step_duration(s, false))
+                .unwrap_or_default()
+        };
+        if !dur_txt.is_empty() {
+            let dl = Label::new(Some(&dur_txt));
+            dl.add_css_class("milo-muted");
+            if let Some(running_step) = live_running_step {
+                if running_step.started_at_ms > 0 {
+                    let weak_dl = dl.downgrade();
+                    glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+                        let Some(lbl) = weak_dl.upgrade() else {
+                            return glib::ControlFlow::Break;
+                        };
+                        if lbl.parent().is_none() {
+                            return glib::ControlFlow::Break;
+                        }
+                        lbl.set_text(&format_step_duration(&running_step, true));
+                        glib::ControlFlow::Continue
+                    });
+                }
+            }
+            head.append(&dl);
+        }
+        head.append(&icon_widget(
+            if is_open {
+                MiloIcon::ChevronDown
+            } else {
+                MiloIcon::ChevronRight
+            },
+            12,
+            None,
+            2.0,
+        ));
+        btn.set_child(Some(&head));
+
+        let c_st = ctrl.clone();
+        let key_owned = group_key.to_string();
+        let v_st = self.clone();
+        btn.connect_clicked(move |_| {
+            {
+                let mut st = c_st.state.borrow_mut();
+                if is_live {
+                    if !st.collapsed_live_steps.remove(&key_owned) {
+                        st.collapsed_live_steps.insert(key_owned.clone());
+                    }
+                } else if !st.expanded_steps.remove(&key_owned) {
+                    st.expanded_steps.insert(key_owned.clone());
+                }
+            }
+            v_st.refresh_messages(&c_st, false);
+        });
+        wrap.append(&btn);
+
+        if is_open {
+            let hdr_sep = GtkBox::new(Orientation::Horizontal, 0);
+            hdr_sep.add_css_class("milo-trace-header-sep");
+            wrap.append(&hdr_sep);
+
+            let card = GtkBox::new(Orientation::Vertical, 6);
+            card.add_css_class("milo-trace-body");
+            let hidden_early = if is_live && steps.len() > 3 {
+                steps.len() - 3
+            } else {
+                0
+            };
+            if hidden_early > 0 {
+                let early_lbl = Label::new(Some(&if is_english() {
+                    format!("Completed earlier {} steps", hidden_early)
+                } else {
+                    format!("已完成前 {} 步", hidden_early)
+                }));
+                early_lbl.add_css_class("milo-muted");
+                early_lbl.set_xalign(0.0);
+                card.append(&early_lbl);
+            }
+            let visible = if hidden_early > 0 {
+                &steps[hidden_early..]
+            } else {
+                steps
+            };
+            for step in visible {
+                card.append(&build_semantic_process_step_row(step, parent_is_streaming, is_live));
+            }
+            wrap.append(&card);
+        }
+        wrap
     }
 
     fn refresh_queued_bar(self: &Rc<Self>, ctrl: &Rc<AppController>) {
@@ -863,7 +1327,7 @@ impl ChatWorkspaceView {
         for qp in &sess.queued_prompts {
             let row = GtkBox::new(Orientation::Horizontal, 8);
             row.add_css_class("milo-card-flat");
-            let tag = Label::new(Some("队列中"));
+            let tag = Label::new(Some(t("队列中", "Queued")));
             tag.add_css_class("milo-badge-accent");
             row.append(&tag);
             let txt = Label::new(Some(&qp.text));
@@ -872,7 +1336,7 @@ impl ChatWorkspaceView {
             txt.set_ellipsize(pango::EllipsizeMode::End);
             row.append(&txt);
 
-            let steer_btn = Button::with_label("立即插队");
+            let steer_btn = Button::with_label(t("立即插队", "Steer Now"));
             steer_btn.add_css_class("milo-chip-btn");
             let c1 = ctrl.clone();
             let sid1 = sess.id.clone();
@@ -928,7 +1392,10 @@ impl ChatWorkspaceView {
         // Attach file button (+) — multi-select images, videos & files with immediate pre-upload
         let attach_btn = Button::new();
         attach_btn.add_css_class("milo-icon-btn");
-        attach_btn.set_tooltip_text(Some("添加图片、视频或文件附件"));
+        attach_btn.set_tooltip_text(Some(t(
+            "添加图片、视频或文件附件",
+            "Attach images, videos, or files",
+        )));
         attach_btn.set_child(Some(&icon_widget(MiloIcon::Plus, 16, None, 2.0)));
         let c_att = ctrl.clone();
         attach_btn.connect_clicked(move |_| {
@@ -948,8 +1415,10 @@ impl ChatWorkspaceView {
             mb.append(&provider_icon_widget(&sess.provider_name, 14));
             let eff_txt = effort_label(&sess.reasoning_effort);
             mb.append(&Label::new(Some(&format!(
-                "{} · 思考 · {}",
-                sess.model_name, eff_txt
+                "{} · {} · {}",
+                sess.model_name,
+                t("思考", "Thinking"),
+                eff_txt
             ))));
             if sess.fast_mode {
                 mb.append(&icon_widget(MiloIcon::Zap, 12, Some(&pal.warning), 2.0));
@@ -1012,7 +1481,7 @@ impl ChatWorkspaceView {
             self.composer_controls_slot.append(&perm_btn);
 
             // Plan toggle chip
-            let plan_btn = Button::with_label("计划");
+            let plan_btn = Button::with_label(t("计划", "Plan"));
             plan_btn.add_css_class("milo-chip-btn");
             if sess.plan_mode {
                 plan_btn.add_css_class("active");
@@ -1027,7 +1496,7 @@ impl ChatWorkspaceView {
             self.composer_controls_slot.append(&plan_btn);
 
             // Multi-Agent toggle chip
-            let ag_btn = Button::with_label("多 Agent");
+            let ag_btn = Button::with_label(t("多 Agent", "Multi-Agent"));
             ag_btn.add_css_class("milo-chip-btn");
             if sess.multi_agent_mode {
                 ag_btn.add_css_class("active");
@@ -1056,12 +1525,11 @@ impl ChatWorkspaceView {
                     &pal.accent
                 };
                 let ring = ring_gauge_widget(frac, 18, col, track);
-                ring.set_tooltip_text(Some(&format!(
-                    "上下文约 {} / {} tokens ({:.0}%)",
-                    toks,
-                    win,
-                    frac * 100.0
-                )));
+                ring.set_tooltip_text(Some(&if is_english() {
+                    format!("Context ~{} / {} tokens ({:.0}%)", toks, win, frac * 100.0)
+                } else {
+                    format!("上下文约 {} / {} tokens ({:.0}%)", toks, win, frac * 100.0)
+                }));
                 ring.set_margin_end(4);
                 self.send_btn_slot.append(&ring);
             }
@@ -1070,7 +1538,7 @@ impl ChatWorkspaceView {
             if sess.is_running {
                 let stop_btn = Button::new();
                 stop_btn.add_css_class("milo-stop-circle");
-                stop_btn.set_tooltip_text(Some("停止当前生成"));
+                stop_btn.set_tooltip_text(Some(t("停止当前生成", "Stop generating")));
                 stop_btn.set_child(Some(&icon_widget(MiloIcon::Stop, 14, Some("#FFFFFF"), 2.0)));
                 let c_stop = ctrl.clone();
                 let sid_stop = sess.id.clone();
@@ -1085,7 +1553,7 @@ impl ChatWorkspaceView {
 
         let send_btn = Button::new();
         send_btn.add_css_class("milo-send-circle");
-        send_btn.set_tooltip_text(Some("发送 (Enter)"));
+        send_btn.set_tooltip_text(Some(t("发送 (Enter)", "Send (Enter)")));
         send_btn.set_child(Some(&icon_widget(
             MiloIcon::SendUp,
             16,
@@ -1105,10 +1573,13 @@ impl ChatWorkspaceView {
             return;
         }
         let query = trimmed.to_lowercase();
-        let hits: Vec<_> = SLASH_COMMANDS
-            .iter()
+        let hits: Vec<_> = slash_commands()
+            .into_iter()
             .filter(|(cmd, title, _)| {
-                cmd.starts_with(&query) || title.to_lowercase().contains(query.trim_start_matches('/'))
+                cmd.starts_with(&query)
+                    || title
+                        .to_lowercase()
+                        .contains(query.trim_start_matches('/'))
             })
             .collect();
         if hits.is_empty() {
@@ -1158,7 +1629,11 @@ impl ChatWorkspaceView {
                     s.plan_mode = !s.plan_mode;
                     let on = s.plan_mode;
                     ctrl.upsert_session(s);
-                    ctrl.show_toast(if on { "已开启计划模式" } else { "已关闭计划模式" });
+                    ctrl.show_toast(if on {
+                        t("已开启计划模式", "Plan Mode enabled")
+                    } else {
+                        t("已关闭计划模式", "Plan Mode disabled")
+                    });
                 }
             }
             "/agents" => {
@@ -1167,9 +1642,9 @@ impl ChatWorkspaceView {
                     let on = s.multi_agent_mode;
                     ctrl.upsert_session(s);
                     ctrl.show_toast(if on {
-                        "已开启多 Agent 协同模式"
+                        t("已开启多 Agent 协同模式", "Multi-Agent mode enabled")
                     } else {
-                        "已关闭多 Agent 协同模式"
+                        t("已关闭多 Agent 协同模式", "Multi-Agent mode disabled")
                     });
                 }
             }
@@ -1178,28 +1653,32 @@ impl ChatWorkspaceView {
                     s.fast_mode = !s.fast_mode;
                     let on = s.fast_mode;
                     ctrl.upsert_session(s);
-                    ctrl.show_toast(if on { "已开启 Fast 极速通道" } else { "已关闭 Fast 极速通道" });
+                    ctrl.show_toast(if on {
+                        t("已开启 Fast 极速通道", "Fast Mode enabled")
+                    } else {
+                        t("已关闭 Fast 极速通道", "Fast Mode disabled")
+                    });
                 }
             }
             "/compact" => {
                 if let Some(s) = sess_opt {
                     ctrl.daemon
                         .fire_rpc("chat.compact", json!({ "sessionId": s.id }));
-                    ctrl.show_toast("正在压缩上下文…");
+                    ctrl.show_toast(t("正在压缩上下文…", "Compacting context…"));
                 }
             }
             "/fork" => {
                 if let Some(s) = sess_opt {
                     ctrl.daemon
                         .fire_rpc("chat.fork", json!({ "sourceSessionId": s.id }));
-                    ctrl.show_toast("已分叉新对话");
+                    ctrl.show_toast(t("已分叉新对话", "Forked into a new chat"));
                 }
             }
             "/clear" => {
                 if let Some(s) = sess_opt {
                     ctrl.daemon
                         .fire_rpc("chat.clear", json!({ "sessionId": s.id }));
-                    ctrl.show_toast("已清空历史消息");
+                    ctrl.show_toast(t("已清空历史消息", "Chat history cleared"));
                 }
             }
             "/schedule" => {
@@ -1219,7 +1698,7 @@ impl ChatWorkspaceView {
 
         // Pure slash command execution
         if text.starts_with('/') && !text.contains(' ') && !text.contains('\n') {
-            if SLASH_COMMANDS.iter().any(|(c, _, _)| *c == text) {
+            if slash_commands().iter().any(|(c, _, _)| *c == text) {
                 buf.set_text("");
                 self.slash_box.set_visible(false);
                 self.execute_slash_command(ctrl, &text);
@@ -1244,11 +1723,17 @@ impl ChatWorkspaceView {
             return;
         }
         if AppState::has_failed_attachments(&staged_preview) {
-            ctrl.show_toast("有附件上传失败，请点击重试或移除后再发送");
+            ctrl.show_toast(t(
+                "有附件上传失败，请点击重试或移除后再发送",
+                "Some attachments failed to upload; retry or remove them before sending",
+            ));
             return;
         }
         if AppState::has_uploading_attachments(&staged_preview) {
-            ctrl.show_toast("附件正在上传中，请等待上传完成后再发送");
+            ctrl.show_toast(t(
+                "附件正在上传中，请等待上传完成后再发送",
+                "Attachments are still uploading; please wait before sending",
+            ));
             return;
         }
         let atts = ctrl
@@ -1326,14 +1811,19 @@ fn build_chat_approval_card(
     box_el.add_css_class("milo-approval-card");
 
     let top = GtkBox::new(Orientation::Horizontal, 8);
-    let title = Label::new(Some(&format!("需要审批 · {}", card.title)));
+    let title = Label::new(Some(&format!(
+        "{} · {}",
+        t("需要审批", "Approval Required"),
+        localize_dynamic(&card.title)
+    )));
     title.add_css_class("milo-title");
     title.set_xalign(0.0);
     title.set_hexpand(true);
     top.append(&title);
 
     if !card.risk_label.is_empty() {
-        let risk = Label::new(Some(&card.risk_label));
+        let risk_txt = localize_dynamic(&card.risk_label);
+        let risk = Label::new(Some(&risk_txt));
         risk.add_css_class("milo-badge-warning");
         top.append(&risk);
     }
@@ -1353,7 +1843,7 @@ fn build_chat_approval_card(
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.set_halign(Align::End);
 
-        let rej = Button::with_label("拒绝");
+        let rej = Button::with_label(t("拒绝", "Reject"));
         rej.add_css_class("milo-pill-btn");
         let c1 = ctrl.clone();
         let sid1 = session_id.to_string();
@@ -1365,7 +1855,7 @@ fn build_chat_approval_card(
             );
         });
 
-        let ok = Button::with_label("允许执行");
+        let ok = Button::with_label(t("允许执行", "Allow"));
         ok.add_css_class("milo-primary-btn");
         let c2 = ctrl.clone();
         let sid2 = session_id.to_string();
@@ -1382,9 +1872,9 @@ fn build_chat_approval_card(
         box_el.append(&row);
     } else {
         let status = Label::new(Some(if dec == "APPROVED" {
-            "✓ 已允许执行"
+            t("✓ 已允许执行", "✓ Allowed")
         } else {
-            "✕ 已拒绝"
+            t("✕ 已拒绝", "✕ Rejected")
         }));
         status.add_css_class(if dec == "APPROVED" {
             "milo-badge-success"
@@ -1401,11 +1891,12 @@ fn build_chat_approval_card(
 pub fn build_run_diff_card(diff_card: &BotRunDiffCard) -> GtkBox {
     let box_el = GtkBox::new(Orientation::Vertical, 6);
     box_el.add_css_class("milo-card-flat");
-    let head = Label::new(Some(if diff_card.summary.is_empty() {
-        "文件变更摘要"
+    let head_txt = if diff_card.summary.is_empty() {
+        t("文件变更摘要", "File Changes Summary").to_string()
     } else {
-        &diff_card.summary
-    }));
+        localize_dynamic(&diff_card.summary)
+    };
+    let head = Label::new(Some(&head_txt));
     head.add_css_class("milo-title");
     head.set_xalign(0.0);
     box_el.append(&head);
@@ -1430,6 +1921,155 @@ pub fn build_run_diff_card(diff_card: &BotRunDiffCard) -> GtkBox {
     box_el
 }
 
+pub fn icon_for_tool_kind(kind: &str) -> MiloIcon {
+    match kind {
+        "shell" => MiloIcon::Code,
+        "read" => MiloIcon::File,
+        "edit" => MiloIcon::Edit,
+        "search" => MiloIcon::Search,
+        "web" => MiloIcon::Globe,
+        "mcp" => MiloIcon::Plugin,
+        "subagent" => MiloIcon::Fork,
+        "plan" => MiloIcon::Plan,
+        _ => MiloIcon::Zap,
+    }
+}
+
+pub fn build_semantic_process_step_row(
+    step: &BotProcessStep,
+    parent_is_streaming: bool,
+    group_is_live: bool,
+) -> GtkBox {
+    let kind = effective_tool_kind(step);
+    let status = effective_step_status(step, parent_is_streaming);
+    let is_running = status == "running";
+    let is_failed = matches!(status, "failed" | "blocked");
+
+    let row = GtkBox::new(Orientation::Vertical, 4);
+    row.add_css_class("milo-step-row");
+
+    let top = GtkBox::new(Orientation::Horizontal, 6);
+    top.append(&icon_widget(
+        if is_running {
+            MiloIcon::Clock
+        } else if is_failed {
+            MiloIcon::CloseCircle
+        } else {
+            MiloIcon::Check
+        },
+        12,
+        None,
+        2.0,
+    ));
+    top.append(&icon_widget(icon_for_tool_kind(kind), 13, None, 1.9));
+
+    let action_title = step_action_title(step);
+    let t_lbl = Label::new(Some(&action_title));
+    if is_failed {
+        t_lbl.add_css_class("milo-badge-warning");
+    } else {
+        t_lbl.add_css_class("milo-title");
+    }
+    t_lbl.set_xalign(0.0);
+    t_lbl.set_hexpand(true);
+    t_lbl.set_ellipsize(pango::EllipsizeMode::End);
+    top.append(&t_lbl);
+
+    let dur_txt = format_step_duration(step, parent_is_streaming);
+    if !dur_txt.is_empty() {
+        let d_lbl = Label::new(Some(&dur_txt));
+        d_lbl.add_css_class("milo-muted");
+        if is_running && step.started_at_ms > 0 {
+            let weak_d = d_lbl.downgrade();
+            let step_clone = step.clone();
+            glib::timeout_add_local(std::time::Duration::from_secs(1), move || {
+                let Some(lbl) = weak_d.upgrade() else {
+                    return glib::ControlFlow::Break;
+                };
+                if lbl.parent().is_none() {
+                    return glib::ControlFlow::Break;
+                }
+                lbl.set_text(&format_step_duration(&step_clone, true));
+                glib::ControlFlow::Continue
+            });
+        }
+        top.append(&d_lbl);
+    }
+    row.append(&top);
+
+    let target_txt = step_target_text(step);
+    if kind == "shell" {
+        let cmd_text = if !step.command.trim().is_empty() {
+            step.command.trim().to_string()
+        } else {
+            target_txt
+        };
+        if !cmd_text.is_empty() {
+            let cmd_lbl = Label::new(Some(&format!("$ {}", cmd_text)));
+            cmd_lbl.add_css_class("milo-mono");
+            cmd_lbl.set_xalign(0.0);
+            cmd_lbl.set_wrap(true);
+            cmd_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            cmd_lbl.set_selectable(true);
+            row.append(&cmd_lbl);
+        }
+    } else {
+        if !target_txt.is_empty() {
+            let tgt_lbl = Label::new(Some(&target_txt));
+            if matches!(kind, "plan" | "subagent") {
+                tgt_lbl.add_css_class("milo-secondary");
+            } else {
+                tgt_lbl.add_css_class("milo-mono");
+            }
+            tgt_lbl.set_xalign(0.0);
+            tgt_lbl.set_wrap(true);
+            tgt_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+            tgt_lbl.set_selectable(true);
+            row.append(&tgt_lbl);
+        }
+        if !step.args_summary.is_empty() {
+            let chips_box = GtkBox::new(Orientation::Horizontal, 5);
+            for arg in &step.args_summary {
+                let chip_txt = if arg.key.trim().is_empty() {
+                    arg.value.trim().to_string()
+                } else {
+                    format!("{}: {}", arg.key.trim(), arg.value.trim())
+                };
+                if chip_txt.is_empty() {
+                    continue;
+                }
+                let chip = Label::new(Some(&chip_txt));
+                chip.add_css_class("milo-badge");
+                chip.set_ellipsize(pango::EllipsizeMode::End);
+                chip.set_max_width_chars(36);
+                chips_box.append(&chip);
+            }
+            let sc = ScrolledWindow::new();
+            sc.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+            sc.set_child(Some(&chips_box));
+            row.append(&sc);
+        }
+    }
+
+    let trimmed_out = step.output_log.trim();
+    if !trimmed_out.is_empty() && (!group_is_live || is_failed) {
+        let preview: String = if trimmed_out.chars().count() > 400 {
+            format!("{}…", trimmed_out.chars().take(400).collect::<String>())
+        } else {
+            trimmed_out.to_string()
+        };
+        let out_lbl = Label::new(Some(&preview));
+        out_lbl.add_css_class("milo-muted");
+        out_lbl.set_xalign(0.0);
+        out_lbl.set_wrap(true);
+        out_lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        out_lbl.set_selectable(true);
+        row.append(&out_lbl);
+    }
+
+    row
+}
+
 fn build_model_selector_popover(
     ctrl: &Rc<AppController>,
     sess: &ChatSession,
@@ -1438,52 +2078,36 @@ fn build_model_selector_popover(
     let pop = Popover::new();
     pop.connect_closed(|p| p.unparent());
     let root = GtkBox::new(Orientation::Vertical, 10);
-    root.set_width_request(320);
+    root.set_width_request(360);
 
-    let title = Label::new(Some("选择模型与思考深度"));
+    let title = Label::new(Some(t(
+        "选择模型与思考深度",
+        "Select Model & Reasoning Effort",
+    )));
     title.add_css_class("milo-title");
     title.set_xalign(0.0);
     root.append(&title);
 
-    let list = GtkBox::new(Orientation::Vertical, 3);
+    // Provider segmented tabs (matches macOS/Android session model selector card)
+    let mut providers_list: Vec<String> = Vec::new();
     for m in catalog {
-        let btn = Button::new();
-        btn.add_css_class("milo-sidebar-row");
-        if m.name == sess.model_name && m.provider == sess.provider_name {
-            btn.add_css_class("active");
+        if !m.provider.trim().is_empty() && !providers_list.contains(&m.provider) {
+            providers_list.push(m.provider.clone());
         }
-        let r = GtkBox::new(Orientation::Horizontal, 8);
-        r.append(&provider_icon_widget(&m.provider, 15));
-        let col = GtkBox::new(Orientation::Vertical, 1);
-        col.set_hexpand(true);
-        let nl = Label::new(Some(&m.name));
-        nl.set_xalign(0.0);
-        let tl = Label::new(Some(&format!("{} · {}", m.provider, m.tag)));
-        tl.add_css_class("milo-muted");
-        tl.set_xalign(0.0);
-        col.append(&nl);
-        col.append(&tl);
-        r.append(&col);
-        btn.set_child(Some(&r));
-
-        let c = ctrl.clone();
-        let s_next = sess.clone();
-        let prov = m.provider.clone();
-        let name = m.name.clone();
-        let def_eff = m.default_effort.clone();
-        let p_pop = pop.clone();
-        btn.connect_clicked(move |_| {
-            p_pop.popdown();
-            let mut next = s_next.clone();
-            next.provider_name = prov.clone();
-            next.model_name = name.clone();
-            if !def_eff.is_empty() {
-                next.reasoning_effort = def_eff.clone();
-            }
-            c.upsert_session(next);
-        });
-        list.append(&btn);
     }
+    let init_prov = if providers_list.contains(&sess.provider_name) {
+        sess.provider_name.clone()
+    } else {
+        providers_list.first().cloned().unwrap_or_default()
+    };
+    let active_prov = Rc::new(RefCell::new(init_prov));
+    let prov_bar = GtkBox::new(Orientation::Horizontal, 4);
+    let prov_scroll = ScrolledWindow::new();
+    prov_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+    prov_scroll.set_child(Some(&prov_bar));
+    root.append(&prov_scroll);
+
+    let list = GtkBox::new(Orientation::Vertical, 3);
     let sc = ScrolledWindow::new();
     sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     sc.set_max_content_height(260);
@@ -1491,8 +2115,100 @@ fn build_model_selector_popover(
     sc.set_child(Some(&list));
     root.append(&sc);
 
+    let rebuild_fn: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    {
+        let rb_ref = rebuild_fn.clone();
+        let prov_bar_c = prov_bar.clone();
+        let list_c = list.clone();
+        let active_prov_c = active_prov.clone();
+        let providers_c = providers_list.clone();
+        let catalog_c = catalog.to_vec();
+        let ctrl_c = ctrl.clone();
+        let sess_c = sess.clone();
+        let pop_c = pop.clone();
+
+        *rebuild_fn.borrow_mut() = Some(Box::new(move || {
+            clear_box(&prov_bar_c);
+            clear_box(&list_c);
+            let cur_p = active_prov_c.borrow().clone();
+
+            for p_name in &providers_c {
+                let tb = Button::new();
+                tb.add_css_class(if *p_name == cur_p {
+                    "milo-primary-btn"
+                } else {
+                    "milo-chip-btn"
+                });
+                let tr = GtkBox::new(Orientation::Horizontal, 4);
+                tr.append(&provider_icon_widget(p_name, 13));
+                tr.append(&Label::new(Some(p_name)));
+                tb.set_child(Some(&tr));
+                let ap = active_prov_c.clone();
+                let pn = p_name.clone();
+                let rb_inner = rb_ref.clone();
+                tb.connect_clicked(move |_| {
+                    *ap.borrow_mut() = pn.clone();
+                    if let Some(f) = rb_inner.borrow().as_ref() {
+                        f();
+                    }
+                });
+                prov_bar_c.append(&tb);
+            }
+
+            for m in catalog_c.iter().filter(|m| m.provider == cur_p) {
+                let is_sel = m.name == sess_c.model_name && m.provider == sess_c.provider_name;
+                let btn = Button::new();
+                btn.add_css_class("milo-sidebar-row");
+                if is_sel {
+                    btn.add_css_class("active");
+                }
+                let r = GtkBox::new(Orientation::Horizontal, 8);
+                r.append(&provider_icon_widget(&m.provider, 15));
+                let col = GtkBox::new(Orientation::Vertical, 1);
+                col.set_hexpand(true);
+                let nl = Label::new(Some(&m.name));
+                nl.set_xalign(0.0);
+                let tl = Label::new(Some(&format!(
+                    "{} · {}",
+                    m.provider,
+                    localize_dynamic(&m.tag)
+                )));
+                tl.add_css_class("milo-muted");
+                tl.set_xalign(0.0);
+                col.append(&nl);
+                col.append(&tl);
+                r.append(&col);
+                if is_sel {
+                    r.append(&icon_widget(MiloIcon::Check, 14, None, 2.0));
+                }
+                btn.set_child(Some(&r));
+
+                let c = ctrl_c.clone();
+                let s_next = sess_c.clone();
+                let prov = m.provider.clone();
+                let name = m.name.clone();
+                let def_eff = m.default_effort.clone();
+                let p_pop = pop_c.clone();
+                btn.connect_clicked(move |_| {
+                    p_pop.popdown();
+                    let mut next = s_next.clone();
+                    next.provider_name = prov.clone();
+                    next.model_name = name.clone();
+                    if !def_eff.is_empty() {
+                        next.reasoning_effort = def_eff.clone();
+                    }
+                    c.upsert_session(next);
+                });
+                list_c.append(&btn);
+            }
+        }));
+        if let Some(f) = rebuild_fn.borrow().as_ref() {
+            f();
+        }
+    }
+
     // Effort pills
-    let eff_lbl = Label::new(Some("思考深度"));
+    let eff_lbl = Label::new(Some(t("思考深度", "Reasoning Effort")));
     eff_lbl.add_css_class("milo-secondary");
     eff_lbl.set_xalign(0.0);
     root.append(&eff_lbl);
@@ -1519,9 +2235,9 @@ fn build_model_selector_popover(
 
     // Fast mode toggle
     let fast_btn = Button::with_label(if sess.fast_mode {
-        "⚡ Fast 极速通道：已开启"
+        t("⚡ Fast 极速通道：已开启", "⚡ Fast Lane: On")
     } else {
-        "⚡ Fast 极速通道：关闭"
+        t("⚡ Fast 极速通道：关闭", "⚡ Fast Lane: Off")
     });
     fast_btn.add_css_class("milo-pill-btn");
     if sess.fast_mode {

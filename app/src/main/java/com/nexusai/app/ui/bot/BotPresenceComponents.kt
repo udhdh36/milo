@@ -17,6 +17,8 @@ import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -58,7 +60,7 @@ internal class BotTypingDotsView(
     private val dotDiameterDp: Float = 6f,
 ) : View(context), Choreographer.FrameCallback {
 
-    var tintColor: Int = 0xFF848998.toInt()
+    var tintColor: Int = 0xFF868686.toInt()
         set(value) {
             if (field == value) return
             field = value
@@ -258,18 +260,15 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
             boundProcessStepsCount > 0 ||
             elapsedSec >= 2.5
 
-        val bgKey = (p.bgSurface.toLong() shl 33) xor
-            ((if (showActivityStage) p.borderStrong else p.border).toLong() shl 1) xor
+        val bgKey = (p.botBubbleIn.toLong() shl 33) xor
             (if (showActivityStage) 1L else 0L)
         if (bgKey != lastBgKey) {
             lastBgKey = bgKey
             background = roundedBg(
-                fillColor = p.bgSurface,
+                fillColor = p.botBubbleIn,
                 radiusPx = dpF(18f),
-                strokeWidthPx = dp(0.5f).coerceAtLeast(1),
-                strokeColor = if (showActivityStage) p.borderStrong else p.border,
             )
-            applySoftShadow(this, 1.5f)
+            elevation = 0f
         }
 
         if (!showActivityStage) {
@@ -278,15 +277,15 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
             timerTv.visibility = View.GONE
             chevronIv.visibility = View.GONE
             alpha = if (elapsedSec < 0.22 && !isReduceMotionEnabled(context)) 0.68f else 1f
-            contentDescription = "对方正在输入"
+            contentDescription = L("对方正在输入", "Typing")
         } else {
             alpha = 1f
             dotsView.tintColor = p.accent
             val label = when {
-                boundActivityLabel.isNotEmpty() -> boundActivityLabel
-                snippet.isNotEmpty() -> "正在想 · $snippet"
-                boundProcessStepsCount > 0 -> "正在处理第 $boundProcessStepsCount 步…"
-                else -> "正在梳理思路…"
+                boundActivityLabel.isNotEmpty() -> MiloL10n.localize(boundActivityLabel)
+                snippet.isNotEmpty() -> L("正在想 · $snippet", "Thinking · $snippet")
+                boundProcessStepsCount > 0 -> L("正在处理第 $boundProcessStepsCount 步…", "Working on step $boundProcessStepsCount…")
+                else -> L("正在梳理思路…", "Organizing thoughts…")
             }
             statusTv.visibility = View.VISIBLE
             statusTv.text = label
@@ -310,9 +309,9 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
                     chevronIv.setImageDrawable(AppIconDrawable(icon, p.textMuted, dpF(1.8f)))
                 }
                 contentDescription = if (boundIsExpanded) {
-                    "$label，点按收起思考与执行过程"
+                    L("$label，点按收起思考与执行过程", "$label, tap to collapse thinking & steps")
                 } else {
-                    "$label，点按展开思考与执行过程"
+                    L("$label，点按展开思考与执行过程", "$label, tap to expand thinking & steps")
                 }
             } else {
                 chevronIv.visibility = View.GONE
@@ -384,29 +383,29 @@ fun botPresenceEmojiForPhrase(
 ): String {
     val s = phrase.lowercase(Locale.ROOT)
     return when {
-        s.contains("正在输入") || s.contains("回复") -> "⌨️"
-        s == "已读" || s.contains("已读") -> "👀"
-        s.contains("长期记忆") || s.contains("画像") -> "🗂️"
-        s.contains("技能") || s.contains("扩展工具") || s.contains("mcp") -> "🧩"
-        s.contains("盲审") || s.contains("辩论") -> "⚖️"
-        s.contains("协作") || s.contains("队友") || s.contains("协同") -> "🤝"
-        s.contains("浏览器") -> "🖥️"
-        s.contains("配图") || s.contains("生成图") -> "🎨"
-        s.contains("回滚") || s.contains("快照") -> "⏪"
-        s.contains("定时") || s.contains("例程") -> "⏰"
-        s.contains("本机") || s.contains("日历") || s.contains("备忘") -> "📅"
-        s.contains("查资料") || s.contains("联网") || s.contains("网页") || s.contains("web") -> "🌐"
+        s.contains("正在输入") || s.contains("回复") || s.contains("typing") || s.contains("replying") -> "⌨️"
+        s == "已读" || s.contains("已读") || s == "seen" -> "👀"
+        s.contains("长期记忆") || s.contains("画像") || s.contains("memory") -> "🗂️"
+        s.contains("技能") || s.contains("扩展工具") || s.contains("mcp") || s.contains("skill") || s.contains("plugin") -> "🧩"
+        s.contains("盲审") || s.contains("辩论") || s.contains("debate") || s.contains("review") -> "⚖️"
+        s.contains("协作") || s.contains("队友") || s.contains("协同") || s.contains("teammate") || s.contains("collaborat") -> "🤝"
+        s.contains("浏览器") || s.contains("browser") -> "🖥️"
+        s.contains("配图") || s.contains("生成图") || s.contains("image") || s.contains("draw") -> "🎨"
+        s.contains("回滚") || s.contains("快照") || s.contains("rollback") || s.contains("snapshot") -> "⏪"
+        s.contains("定时") || s.contains("例程") || s.contains("schedule") || s.contains("cron") -> "⏰"
+        s.contains("本机") || s.contains("日历") || s.contains("备忘") || s.contains("calendar") || s.contains("reminder") -> "📅"
+        s.contains("查资料") || s.contains("联网") || s.contains("网页") || s.contains("web") || s.contains("brows") -> "🌐"
         s.contains("测试") || s.contains("test") -> "🧪"
-        s.contains("构建") || s.contains("编译") || s.contains("打包") || s.contains("build") -> "⚙️"
+        s.contains("构建") || s.contains("编译") || s.contains("打包") || s.contains("build") || s.contains("compil") -> "⚙️"
         s.contains("变更") || s.contains("git") || s.contains("diff") -> "🔀"
-        s.contains("修改") || s.contains("编辑") || s.contains("写入") || s.contains("edit") -> "✍️"
+        s.contains("修改") || s.contains("编辑") || s.contains("写入") || s.contains("edit") || s.contains("write") || s.contains("modify") -> "✍️"
         s.contains("翻看") || s.contains("读取") || s.contains("查看") || s.contains("read") -> "📖"
-        s.contains("检索") || s.contains("搜索") || s.contains("查找") || s.contains("search") -> "🔍"
-        s.contains("执行命令") || s.contains("终端") || s.contains("shell") || s.contains("命令") -> "⚡"
-        s.contains("拆解") || s.contains("派单") || s.contains("工单") || s.contains("协调") || s.contains("汇总") -> "🤝"
-        s.contains("等待") || s.contains("确认") -> "✋"
-        s.contains("思考") || s.contains("梳理") || s.contains("分析") || s.contains("规划") -> "🤔"
-        s.contains("推进") || s.contains("处理") -> "⚡"
+        s.contains("检索") || s.contains("搜索") || s.contains("查找") || s.contains("search") || s.contains("grep") -> "🔍"
+        s.contains("执行命令") || s.contains("终端") || s.contains("shell") || s.contains("命令") || s.contains("command") || s.contains("terminal") -> "⚡"
+        s.contains("拆解") || s.contains("派单") || s.contains("工单") || s.contains("协调") || s.contains("汇总") || s.contains("dispatch") || s.contains("ticket") -> "🤝"
+        s.contains("等待") || s.contains("确认") || s.contains("waiting") || s.contains("approval") || s.contains("confirm") -> "✋"
+        s.contains("思考") || s.contains("梳理") || s.contains("分析") || s.contains("规划") || s.contains("think") || s.contains("organiz") || s.contains("analyz") || s.contains("plan") -> "🤔"
+        s.contains("推进") || s.contains("处理") || s.contains("working") || s.contains("running") -> "⚡"
         hasThinking -> "🧠"
         hasProcessSteps -> "⚡"
         else -> "⌨️"

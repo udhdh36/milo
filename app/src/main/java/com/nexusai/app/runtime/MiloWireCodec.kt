@@ -7,6 +7,7 @@ import com.nexusai.app.model.BotAvatarStyle
 import com.nexusai.app.model.BotBubbleReaction
 import com.nexusai.app.model.BotChatBubble
 import com.nexusai.app.model.BotContact
+import com.nexusai.app.model.BotProactiveMode
 import com.nexusai.app.model.BotConvKind
 import com.nexusai.app.model.BotConversation
 import com.nexusai.app.model.BotDeliveryStatus
@@ -14,6 +15,7 @@ import com.nexusai.app.model.BotDiffFile
 import com.nexusai.app.model.BotForwardRecord
 import com.nexusai.app.model.BotGroupTopic
 import com.nexusai.app.model.BotProcessStep
+import com.nexusai.app.model.ProcessStepArg
 import com.nexusai.app.model.BotQuestionCard
 import com.nexusai.app.model.BotQueuedPrompt
 import com.nexusai.app.model.BotReplyQuote
@@ -40,6 +42,7 @@ import com.nexusai.app.model.QuotaSnapshot
 import com.nexusai.app.model.QuotaWindowItem
 import com.nexusai.app.model.ReasoningEffort
 import com.nexusai.app.model.ScheduledTaskItem
+import com.nexusai.app.model.StudioArtwork
 import com.nexusai.app.model.SubAgentStatus
 import com.nexusai.app.model.TaskRepeatCadence
 import com.nexusai.app.model.WorkspaceScript
@@ -65,6 +68,7 @@ data class WireExecutionSettings(
     val defaultReasoningEffort: ReasoningEffort? = null,
     val defaultModelPermission: ModelPermission? = null,
     val defaultFastMode: Boolean? = null,
+    val appLanguage: String? = null,
 )
 
 data class WirePairedDeviceItem(
@@ -96,6 +100,7 @@ data class WireSnapshotPayload(
     val hostEndpoints: Map<String, String>,
     val settings: WireExecutionSettings?,
     val plugins: List<PluginExtension>? = null,
+    val studioArtworks: List<StudioArtwork>? = null,
     val providerConfigs: Map<String, ProviderUserConfig> = emptyMap(),
     val hostPublicKey: String = "",
     val pairingOfferUri: String = "",
@@ -137,6 +142,9 @@ data class WireDeltaPayload(
     val hostEndpoints: Map<String, String>,
     val quota: QuotaSnapshot?,
     val plugins: List<PluginExtension>? = null,
+    val studioArtwork: StudioArtwork? = null,
+    val studioArtworks: List<StudioArtwork>? = null,
+    val deletedArtworkId: String? = null,
     val providerConfigs: Map<String, ProviderUserConfig>? = null,
     val settings: WireExecutionSettings? = null,
     val pairingOfferUri: String? = null,
@@ -276,6 +284,13 @@ object MiloWireCodec {
         val plugins = json.optJSONArray("plugins")?.let { arr ->
             MutableList(arr.length()) { idx -> decodePlugin(arr.getJSONObject(idx)) }
         }
+        val studioArtworks = json.optJSONArray("studioArtworks")?.let { arr ->
+            buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(decodeStudioArtwork(it)) }
+                }
+            }
+        }
         val provCfgs = decodeProviderConfigs(json.optJSONObject("providerConfigs")) ?: emptyMap()
 
         val settings = json.optJSONObject("settings")?.let { decodeExecutionSettings(it) }
@@ -298,6 +313,7 @@ object MiloWireCodec {
             hostEndpoints = epMap,
             settings = settings,
             plugins = plugins,
+            studioArtworks = studioArtworks,
             providerConfigs = provCfgs,
             hostPublicKey = hostInfo?.optString("hostPublicKey", "")?.takeIf { it.isNotBlank() }
                 ?: hostInfo?.optString("pubKey", "")
@@ -371,6 +387,14 @@ object MiloWireCodec {
         val plugins = obj.optJSONArray("plugins")?.let { arr ->
             MutableList(arr.length()) { idx -> decodePlugin(arr.getJSONObject(idx)) }
         }
+        val studioArtwork = obj.optJSONObject("studioArtwork")?.let { decodeStudioArtwork(it) }
+        val studioArtworks = obj.optJSONArray("studioArtworks")?.let { arr ->
+            buildList {
+                for (i in 0 until arr.length()) {
+                    arr.optJSONObject(i)?.let { add(decodeStudioArtwork(it)) }
+                }
+            }
+        }
         val provCfgs = decodeProviderConfigs(obj.optJSONObject("providerConfigs"))
         val settings = obj.optJSONObject("settings")?.let { decodeExecutionSettings(it) }
 
@@ -404,6 +428,9 @@ object MiloWireCodec {
             hostEndpoints = epMap,
             quota = quota,
             plugins = plugins,
+            studioArtwork = studioArtwork,
+            studioArtworks = studioArtworks,
+            deletedArtworkId = optNullableString(obj, "deletedArtworkId"),
             providerConfigs = provCfgs,
             settings = settings,
             pairingOfferUri = optNullableString(obj, "pairingOfferUri") ?: obj.optJSONObject("hostInfo")?.let { optNullableString(it, "pairingOfferUri") },
@@ -418,6 +445,18 @@ object MiloWireCodec {
             liveEye = if (obj.has("liveEye") && !obj.isNull("liveEye")) obj.optString("liveEye", "") else null,
         )
     }
+
+    fun decodeStudioArtwork(o: JSONObject): StudioArtwork = StudioArtwork(
+        id = o.optString("id", "art_${System.currentTimeMillis()}"),
+        prompt = o.optString("prompt", ""),
+        style = o.optString("style", ""),
+        ratio = o.optString("ratio", "1:1"),
+        fileName = o.optString("fileName", ""),
+        downloadPath = o.optString("downloadPath", ""),
+        localPath = optNullableString(o, "localPath"),
+        providerUsed = optNullableString(o, "providerUsed"),
+        createdAtMs = o.optLong("createdAtMs", 0L),
+    )
 
     fun decodeProject(o: JSONObject): ProjectItem = ProjectItem(
         id = o.optString("id"),
@@ -562,6 +601,7 @@ object MiloWireCodec {
             isArchived = o.optBoolean("isArchived", false),
             isLocked = o.optBoolean("isLocked", false),
             isRunning = o.optBoolean("isRunning", false),
+            activeMessageId = optNullableString(o, "activeMessageId"),
             hasUnreadCompletion = o.optBoolean("hasUnreadCompletion", false),
             parentSessionId = optNullableString(o, "parentSessionId"),
             subagentStatus = runCatching { SubAgentStatus.valueOf(o.optString("subagentStatus", "COMPLETED")) }.getOrDefault(SubAgentStatus.COMPLETED),
@@ -602,6 +642,7 @@ object MiloWireCodec {
         put("isArchived", s.isArchived)
         put("isLocked", s.isLocked)
         put("isRunning", s.isRunning)
+        if (s.activeMessageId != null) put("activeMessageId", s.activeMessageId)
         put("hasUnreadCompletion", s.hasUnreadCompletion)
         if (s.parentSessionId != null) put("parentSessionId", s.parentSessionId)
         put("subagentStatus", s.subagentStatus.name)
@@ -634,14 +675,41 @@ object MiloWireCodec {
         }
     }
 
-    fun decodeProcessStep(o: JSONObject): BotProcessStep = BotProcessStep(
-        title = o.optString("title", ""),
-        command = o.optString("command", ""),
-        durationLabel = o.optString("durationLabel", ""),
-        outputLog = o.optString("outputLog", ""),
-        isWarning = o.optBoolean("isWarning", false),
-        uid = o.optString("uid", ""),
-    )
+    fun decodeProcessStep(o: JSONObject): BotProcessStep {
+        val args = mutableListOf<ProcessStepArg>()
+        o.optJSONArray("argsSummary")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { ao ->
+                    val k = ao.optString("key", "")
+                    val v = ao.optString("value", "")
+                    if (k.isNotEmpty() && v.isNotEmpty()) {
+                        args.add(ProcessStepArg(key = k, value = v))
+                    }
+                }
+            }
+        }
+        val offset = if (o.has("afterTextOffset") && !o.isNull("afterTextOffset")) {
+            o.optInt("afterTextOffset", -1).takeIf { it >= 0 }
+        } else {
+            null
+        }
+        return BotProcessStep(
+            title = o.optString("title", ""),
+            command = o.optString("command", ""),
+            durationLabel = o.optString("durationLabel", ""),
+            outputLog = o.optString("outputLog", ""),
+            isWarning = o.optBoolean("isWarning", false),
+            uid = o.optString("uid", ""),
+            status = o.optString("status", ""),
+            toolKind = o.optString("toolKind", ""),
+            toolName = o.optString("toolName", ""),
+            target = o.optString("target", ""),
+            argsSummary = args,
+            startedAtMs = o.optLong("startedAtMs", 0L),
+            durationMs = o.optLong("durationMs", 0L),
+            afterTextOffset = offset,
+        )
+    }
 
     fun encodeProcessStep(st: BotProcessStep): JSONObject = JSONObject().apply {
         put("title", st.title)
@@ -650,6 +718,23 @@ object MiloWireCodec {
         put("outputLog", st.outputLog)
         put("isWarning", st.isWarning)
         if (st.uid.isNotEmpty()) put("uid", st.uid)
+        if (st.status.isNotEmpty()) put("status", st.status)
+        if (st.toolKind.isNotEmpty()) put("toolKind", st.toolKind)
+        if (st.toolName.isNotEmpty()) put("toolName", st.toolName)
+        if (st.target.isNotEmpty()) put("target", st.target)
+        if (st.argsSummary.isNotEmpty()) {
+            put(
+                "argsSummary",
+                JSONArray().apply {
+                    st.argsSummary.forEach { a ->
+                        put(JSONObject().apply { put("key", a.key); put("value", a.value) })
+                    }
+                },
+            )
+        }
+        if (st.startedAtMs > 0L) put("startedAtMs", st.startedAtMs)
+        if (st.durationMs > 0L) put("durationMs", st.durationMs)
+        if (st.afterTextOffset != null) put("afterTextOffset", st.afterTextOffset)
     }
 
     fun encodeApprovalCard(a: BotApprovalCard): JSONObject = JSONObject().apply {
@@ -774,10 +859,29 @@ object MiloWireCodec {
             fw.optJSONArray("lines")?.let { arr -> for (i in 0 until arr.length()) lines.add(arr.optString(i)) }
             BotForwardRecord(title = fw.optString("title"), lines = lines)
         }
+        val idStr = o.optString("id")
         val ts = o.optString("timestamp", "刚刚")
         val created = o.optLong("createdAtMs", 0L)
+        val resolvedCreatedAtMs = when {
+            created > 0L -> created
+            else -> {
+                val fromId = com.nexusai.app.core.SessionTimeFormatter.extractEpochMsFromId(idStr)
+                if (fromId > 0L) {
+                    fromId
+                } else {
+                    val fromRaw = com.nexusai.app.core.SessionTimeFormatter.parseRawTimestampMs(ts)
+                    if (fromRaw > 0L) {
+                        fromRaw
+                    } else if (ts.isNotBlank() && ts != "刚刚" && ts != "进行中") {
+                        com.nexusai.app.model.BotTimeFormat.parseLabelToMillis(ts)
+                    } else {
+                        0L
+                    }
+                }
+            }
+        }
         return BotChatBubble(
-            id = o.optString("id"),
+            id = idStr,
             isFromUser = o.optBoolean("isFromUser", false),
             text = o.optString("text", ""),
             timestamp = ts,
@@ -798,7 +902,8 @@ object MiloWireCodec {
             attachments = decodeAttachments(o.optJSONArray("attachments")),
             replyQuote = quote,
             forwardRecord = forward,
-            createdAtMs = if (created > 0L) created else System.currentTimeMillis(),
+            proactiveKind = optNullableString(o, "proactiveKind"),
+            createdAtMs = resolvedCreatedAtMs,
         )
     }
 
@@ -879,6 +984,7 @@ object MiloWireCodec {
                 },
             )
         }
+        if (!b.proactiveKind.isNullOrBlank()) put("proactiveKind", b.proactiveKind)
         put("createdAtMs", b.createdAtMs)
     }
 
@@ -898,8 +1004,16 @@ object MiloWireCodec {
         val peers = mutableListOf<String>().apply {
             o.optJSONArray("authorizedPeerIds")?.let { a -> for (i in 0 until a.length()) add(a.optString(i)) }
         }
+        val parsedRoleKind = runCatching { BotRoleKind.valueOf(o.optString("roleKind", "SPECIALIST")) }.getOrDefault(BotRoleKind.SPECIALIST)
+        val botId = o.optString("id")
+        val defaultPM = if (parsedRoleKind == BotRoleKind.DISPATCHER || botId == "bot_chief") BotProactiveMode.SMART else BotProactiveMode.OFF
+        val rawPM = o.optString("proactiveMode", "").trim().uppercase()
+        val parsedPM = if (rawPM.isNotEmpty()) runCatching { BotProactiveMode.valueOf(rawPM) }.getOrDefault(defaultPM) else defaultPM
+        val rawDailyLimit = o.optInt("proactiveDailyLimit", 0)
+        val parsedDailyLimit = if (rawDailyLimit > 0) rawDailyLimit.coerceIn(1, 12) else 2
+        val parsedQuiet = o.optString("proactiveQuietHours", "").trim().ifEmpty { "22:30-08:30" }
         return BotContact(
-            id = o.optString("id"),
+            id = botId,
             name = o.optString("name"),
             roleTag = o.optString("roleTag", ""),
             category = o.optString("category", ""),
@@ -914,7 +1028,7 @@ object MiloWireCodec {
             fallbackModel = o.optString("fallbackModel", "GPT-5.4 Pro"),
             effort = runCatching { ReasoningEffort.valueOf(o.optString("effort", "HIGH")) }.getOrDefault(ReasoningEffort.HIGH),
             permission = runCatching { ModelPermission.valueOf(o.optString("permission", "APPROVAL")) }.getOrDefault(ModelPermission.APPROVAL),
-            roleKind = runCatching { BotRoleKind.valueOf(o.optString("roleKind", "SPECIALIST")) }.getOrDefault(BotRoleKind.SPECIALIST),
+            roleKind = parsedRoleKind,
             workspacePath = o.optString("workspacePath", "~/Workspace"),
             runState = runCatching { BotRunState.valueOf(o.optString("runState", "IDLE")) }.getOrDefault(BotRunState.IDLE),
             skills = skills,
@@ -928,6 +1042,18 @@ object MiloWireCodec {
             autoUpdateMemory = o.optBoolean("autoUpdateMemory", true),
             memoryUpdatedAt = o.optString("memoryUpdatedAt", "实时同步"),
             replyRhythm = runCatching { BotReplyRhythm.valueOf(o.optString("replyRhythm", "EFFICIENT").uppercase()) }.getOrDefault(BotReplyRhythm.EFFICIENT),
+            proactiveMode = parsedPM,
+            proactiveDailyLimit = parsedDailyLimit,
+            proactiveScoutProvider = o.optString("proactiveScoutProvider", "").trim(),
+            proactiveScoutModel = o.optString("proactiveScoutModel", "").trim(),
+            proactiveScoutEffort = runCatching {
+                ReasoningEffort.valueOf(o.optString("proactiveScoutEffort", "LOW").trim().uppercase())
+            }.getOrDefault(ReasoningEffort.LOW),
+            proactiveScoutPermission = runCatching {
+                ModelPermission.valueOf(o.optString("proactiveScoutPermission", "READ_ONLY").trim().uppercase())
+            }.getOrDefault(ModelPermission.READ_ONLY),
+            proactiveScoutFastMode = o.optBoolean("proactiveScoutFastMode", false),
+            proactiveQuietHours = parsedQuiet,
         )
     }
 
@@ -961,6 +1087,14 @@ object MiloWireCodec {
         put("autoUpdateMemory", b.autoUpdateMemory)
         put("memoryUpdatedAt", b.memoryUpdatedAt)
         put("replyRhythm", b.replyRhythm.name)
+        put("proactiveMode", b.proactiveMode.name)
+        put("proactiveDailyLimit", b.proactiveDailyLimit.coerceIn(1, 12))
+        put("proactiveScoutProvider", b.proactiveScoutProvider)
+        put("proactiveScoutModel", b.proactiveScoutModel)
+        put("proactiveScoutEffort", b.proactiveScoutEffort.name)
+        put("proactiveScoutPermission", b.proactiveScoutPermission.name)
+        put("proactiveScoutFastMode", b.proactiveScoutFastMode)
+        put("proactiveQuietHours", b.proactiveQuietHours)
     }
 
     fun decodeBotConversation(o: JSONObject): BotConversation {
@@ -1081,6 +1215,7 @@ object MiloWireCodec {
             readSeq = o.optLong("readSeq", 0L),
             lastReadBubbleId = o.optString("lastReadBubbleId", ""),
             messageSeq = o.optInt("messageSeq", 0),
+            updatedAtMs = o.optLong("updatedAtMs", 0L),
         )
     }
 
@@ -1088,6 +1223,7 @@ object MiloWireCodec {
         put("botId", c.botId)
         put("unreadCount", c.unreadCount)
         put("lastTime", c.lastTime)
+        if (c.updatedAtMs > 0L) put("updatedAtMs", c.updatedAtMs)
         put("messages", JSONArray().apply { c.messages.forEach { put(encodeBotBubble(it)) } })
         put("id", c.id)
         put("title", c.title)
@@ -1375,5 +1511,6 @@ object MiloWireCodec {
         } else {
             null
         },
+        appLanguage = optNullableString(st, "appLanguage")?.trim()?.uppercase()?.takeIf { it.isNotEmpty() },
     )
 }

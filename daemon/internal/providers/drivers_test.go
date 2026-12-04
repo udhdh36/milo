@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -772,5 +773,89 @@ EOF
 	gotStdin, _ := os.ReadFile(stdinOut)
 	if !strings.Contains(string(gotStdin), "@colab private system prompt") || !strings.Contains(string(gotStdin), "检查视频风格") {
 		t.Fatalf("codex did not receive full system+user prompt via stdin: %q", string(gotStdin))
+	}
+}
+
+func TestRunAgyDoesNotEmitSyntheticThoughtUsageStep(t *testing.T) {
+	if _, err := exec.LookPath("python3"); err != nil {
+		t.Skip("python3 required")
+	}
+	tmpDir := t.TempDir()
+	fakeAgyACP := filepath.Join(tmpDir, "agy_acp")
+	acpScript := `#!/usr/bin/env python3
+import sys, json
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"sid_thought_test"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_config_option":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        upd = {"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"确实，谷歌生态很强。"}}
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid_thought_test","update":upd}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":12,"outputTokens":24,"thoughtTokens":90}}}) + "\n")
+        sys.stdout.flush()
+        break
+`
+	if err := os.WriteFile(fakeAgyACP, []byte(acpScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var emittedSteps []proto.BotProcessStep
+	res := runAgyACP(context.Background(), fakeAgyACP, TurnRequest{
+		Provider: "Antigravity",
+		Model:    "Gemini 4 Neon",
+		Prompt:   "谷歌真离不开",
+		Workdir:  tmpDir,
+	}, StreamCallbacks{
+		OnProcessStep: func(st proto.BotProcessStep) { emittedSteps = append(emittedSteps, st) },
+	})
+	if res.Error != nil {
+		t.Fatalf("runAgyACP failed: %v", res.Error)
+	}
+	if res.ThoughtTokens != 90 {
+		t.Fatalf("expected ThoughtTokens=90 preserved in metrics, got %d", res.ThoughtTokens)
+	}
+	if len(res.Steps) != 0 || len(emittedSteps) != 0 {
+		t.Fatalf("expected no synthetic agy_thought_usage process step, got res.Steps=%+v emitted=%+v", res.Steps, emittedSteps)
+	}
+
+	// Fallback CLI path (`runAgyOnce`) must also preserve ThoughtTokens without emitting agy_thought_usage.
+	fakeAgyCLI := filepath.Join(tmpDir, "agy_cli")
+	cliScript := `#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+{"event":"step_update","conversation_id":"conv_1234567890abcdef","step_update":{"step_type":"agent_response","text_delta":"确实如此。","usage":{"thinking_tokens":110}}}
+EOF
+`
+	if err := os.WriteFile(fakeAgyCLI, []byte(cliScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var emittedOnce []proto.BotProcessStep
+	resOnce := runAgyOnce(context.Background(), fakeAgyCLI, TurnRequest{
+		Provider: "Antigravity",
+		Model:    "Gemini 4 Neon",
+		Prompt:   "谷歌真离不开",
+		Workdir:  tmpDir,
+	}, false, StreamCallbacks{
+		OnProcessStep: func(st proto.BotProcessStep) { emittedOnce = append(emittedOnce, st) },
+	})
+	if resOnce.Error != nil {
+		t.Fatalf("runAgyOnce failed: %v", resOnce.Error)
+	}
+	if resOnce.ThoughtTokens != 110 {
+		t.Fatalf("expected runAgyOnce ThoughtTokens=110, got %d", resOnce.ThoughtTokens)
+	}
+	if len(resOnce.Steps) != 0 || len(emittedOnce) != 0 {
+		t.Fatalf("expected runAgyOnce to emit no synthetic agy_thought_usage step, got res.Steps=%+v emitted=%+v", resOnce.Steps, emittedOnce)
 	}
 }

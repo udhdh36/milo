@@ -20,6 +20,8 @@ import androidx.recyclerview.widget.RecyclerView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -33,10 +35,12 @@ import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.components.AnchoredPopover
 import com.nexusai.app.ui.components.MonochromeDialog
 
-private enum class TaskFilter(val label: String) {
-    ALL("全部"),
-    ENABLED("已启用"),
-    PAUSED("已暂停"),
+private enum class TaskFilter(private val labelZh: String, private val labelEn: String) {
+    ALL("全部", "All"),
+    ENABLED("已启用", "Enabled"),
+    PAUSED("已暂停", "Paused");
+
+    val label: String get() = L(labelZh, labelEn)
 }
 
 private sealed class TaskListRow {
@@ -46,6 +50,7 @@ private sealed class TaskListRow {
         val enabledCount: Int,
         val pausedCount: Int,
         val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
     ) : TaskListRow()
 
     data class TaskCard(
@@ -54,13 +59,14 @@ private sealed class TaskListRow {
         val boundArchivedSessionTitle: String?,
         val boundProjectName: String?,
         val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
     ) : TaskListRow()
 
     data class EmptyState(
         val title: String,
-        val subtitle: String,
         val showCreateBtn: Boolean,
         val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
     ) : TaskListRow()
 }
 
@@ -81,6 +87,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
     private var activeFilter: TaskFilter = TaskFilter.ALL
     private var currentRows: List<TaskListRow> = emptyList()
     private var currentIsDark: Boolean = false
+    private var currentIsEnglish: Boolean = MiloL10n.isEnglish
     private var topSafeInsetPx: Int = 0
     private var lastBottomPx: Int = 0
 
@@ -118,8 +125,43 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
         recyclerView.setPadding(0, topPad, 0, safeBottom)
     }
 
+    private fun localizeTaskTimeLabel(raw: String): String {
+        val trimmed = raw.trim()
+        if (!MiloL10n.isEnglish || trimmed.isEmpty()) return raw
+        val replacements = listOf(
+            "原对话已删除" to "Original chat deleted",
+            "一次性任务已完成" to "One-time task completed",
+            "单次已完成" to "Completed",
+            "每 4 小时" to "Every 4 hours",
+            "今天 " to "Today ",
+            "明天 " to "Tomorrow ",
+            "昨天 " to "Yesterday ",
+            "周一 " to "Mon ",
+            "周二 " to "Tue ",
+            "周三 " to "Wed ",
+            "周四 " to "Thu ",
+            "周五 " to "Fri ",
+            "周六 " to "Sat ",
+            "周日 " to "Sun ",
+            "工作日 " to "Weekdays ",
+            "每天 " to "Daily ",
+            "每周 " to "Weekly ",
+            "单次 " to "Once ",
+        )
+        var out = trimmed
+        for ((zh, en) in replacements) {
+            if (out == zh) return en
+            if (out.startsWith(zh)) {
+                out = en + out.removePrefix(zh)
+                break
+            }
+        }
+        return MiloL10n.localize(out)
+    }
+
     fun refresh() {
         val p = AppStore.palette
+        val isEnglish = MiloL10n.isEnglish
         setBackgroundColor(p.bgChat)
         val all = AppStore.scheduledTasks
         val enabledCount = all.count { it.isEnabled }
@@ -138,15 +180,16 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                     enabledCount = enabledCount,
                     pausedCount = pausedCount,
                     isDark = p.isDark,
+                    isEnglish = isEnglish,
                 ),
             )
             if (filtered.isEmpty()) {
-                val (t, sub, showCreate) = when (activeFilter) {
-                    TaskFilter.ALL -> Triple("暂无定时任务", "在会话中设置的定时任务会自动归类到这里，按设定周期自动执行。", true)
-                    TaskFilter.ENABLED -> Triple("暂无已启用的任务", "打开开关或新建一条定时任务即可按计划运行。", true)
-                    TaskFilter.PAUSED -> Triple("没有已暂停的任务", "所有正在运行中的定时任务都处于活跃状态。", false)
+                val title = when (activeFilter) {
+                    TaskFilter.ALL -> L("暂无定时任务", "No Scheduled Tasks")
+                    TaskFilter.ENABLED -> L("暂无已启用的任务", "No Enabled Tasks")
+                    TaskFilter.PAUSED -> L("没有已暂停的任务", "No Paused Tasks")
                 }
-                add(TaskListRow.EmptyState(t, sub, showCreate, p.isDark))
+                add(TaskListRow.EmptyState(title, activeFilter != TaskFilter.PAUSED, p.isDark, isEnglish))
             } else {
                 filtered.forEach { task ->
                     val boundSess = AppStore.boundSessionForTask(task)
@@ -161,6 +204,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                             boundArchivedSessionTitle = archivedSess?.title,
                             boundProjectName = boundProj,
                             isDark = p.isDark,
+                            isEnglish = isEnglish,
                         ),
                     )
                 }
@@ -168,8 +212,9 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
         }
 
         val oldRows = currentRows
-        val themeChanged = currentIsDark != p.isDark
+        val themeChanged = currentIsDark != p.isDark || currentIsEnglish != isEnglish
         currentIsDark = p.isDark
+        currentIsEnglish = isEnglish
         if (themeChanged || oldRows.isEmpty()) {
             currentRows = newRows
             adapter.notifyDataSetChanged()
@@ -186,14 +231,14 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 activeFilter = TaskFilter.ALL
             }
             val created = AppStore.createScheduledTask(title, prompt, cadence, timeLabel, targetSessionId)
-            Toast.makeText(context, "已创建定时任务「${created.title}」", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, L("已创建定时任务「${created.title}」", "Created scheduled task \"${created.title}\""), Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun openEditTaskModal(task: ScheduledTaskItem) {
         MonochromeDialog.showScheduledTaskEditor(context, existing = task) { title, prompt, cadence, timeLabel, targetSessionId ->
             AppStore.updateScheduledTask(task.id, title, prompt, cadence, timeLabel, targetSessionId)
-            Toast.makeText(context, "已保存定时任务", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, L("已保存定时任务", "Scheduled task saved"), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -210,30 +255,30 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
         val items = buildList {
             if (boundSess != null) {
                 add(
-                    SessionContextMenu.MenuActionItem(icon = AppIcon.CHAT, label = "打开对话") {
+                    SessionContextMenu.MenuActionItem(icon = AppIcon.CHAT, label = L("打开对话", "Open Chat")) {
                         HapticsEngine.selectionTick(anchor)
                         AppStore.selectSession(task.sessionId)
                     },
                 )
             } else if (archivedSess != null) {
                 add(
-                    SessionContextMenu.MenuActionItem(icon = AppIcon.ARCHIVE, label = "恢复并打开对话") {
+                    SessionContextMenu.MenuActionItem(icon = AppIcon.ARCHIVE, label = L("恢复并打开对话", "Restore & Open Chat")) {
                         HapticsEngine.confirmAction(anchor)
                         AppStore.toggleSessionArchived(archivedSess.id)
                         AppStore.selectSession(archivedSess.id)
-                        Toast.makeText(context, "已恢复「${archivedSess.title}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, L("已恢复「${archivedSess.title}」", "Restored \"${archivedSess.title}\""), Toast.LENGTH_SHORT).show()
                     },
                 )
             }
             add(
-                SessionContextMenu.MenuActionItem(icon = AppIcon.PLAY, label = "立即运行") {
+                SessionContextMenu.MenuActionItem(icon = AppIcon.PLAY, label = L("立即运行", "Run Now")) {
                     HapticsEngine.confirmAction(anchor)
                     AppStore.runScheduledTaskNow(task.id)
-                    Toast.makeText(context, "已在对话中执行「${task.title}」", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, L("已在对话中执行「${task.title}」", "Running \"${task.title}\" in chat"), Toast.LENGTH_SHORT).show()
                 },
             )
             add(
-                SessionContextMenu.MenuActionItem(icon = AppIcon.EDIT, label = "编辑定时任务") {
+                SessionContextMenu.MenuActionItem(icon = AppIcon.EDIT, label = L("编辑定时任务", "Edit Scheduled Task")) {
                     HapticsEngine.selectionTick(anchor)
                     openEditTaskModal(task)
                 },
@@ -241,13 +286,17 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
             add(
                 SessionContextMenu.MenuActionItem(
                     icon = if (task.isEnabled) AppIcon.PAUSE else AppIcon.PLAY,
-                    label = if (task.isEnabled) "暂停任务" else "启用任务",
+                    label = if (task.isEnabled) L("暂停任务", "Pause Task") else L("启用任务", "Enable Task"),
                 ) {
                     HapticsEngine.confirmAction(anchor)
                     val enabled = AppStore.toggleScheduledTask(task.id)
                     Toast.makeText(
                         context,
-                        if (enabled) "已启用「${task.title}」" else "已暂停「${task.title}」",
+                        if (enabled) {
+                            L("已启用「${task.title}」", "Enabled \"${task.title}\"")
+                        } else {
+                            L("已暂停「${task.title}」", "Paused \"${task.title}\"")
+                        },
                         Toast.LENGTH_SHORT,
                     ).show()
                 },
@@ -255,19 +304,22 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
             add(
                 SessionContextMenu.MenuActionItem(
                     icon = AppIcon.TRASH,
-                    label = "删除任务",
+                    label = L("删除任务", "Delete Task"),
                     isDestructive = true,
                     showDividerAbove = true,
                 ) {
                     HapticsEngine.destructiveWarning(anchor)
                     MonochromeDialog.showConfirmDestructive(
                         context = context,
-                        title = "删除「${task.title}」？",
-                        message = "删除后该定时任务将停止触发，已生成的会话消息仍会保留。",
-                        confirmLabel = "删除任务",
+                        title = L("删除「${task.title}」？", "Delete \"${task.title}\"?"),
+                        message = L(
+                            "删除后该定时任务将停止触发，已生成的会话消息仍会保留。",
+                            "This task will stop triggering. Existing chat messages will be kept.",
+                        ),
+                        confirmLabel = L("删除任务", "Delete Task"),
                     ) {
                         AppStore.deleteScheduledTask(task.id)
-                        Toast.makeText(context, "已删除定时任务", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, L("已删除定时任务", "Scheduled task deleted"), Toast.LENGTH_SHORT).show()
                     }
                 },
             )
@@ -451,7 +503,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
             }
             private val runNowIcon = ImageView(context)
             private val runNowLabel = TextView(context).apply {
-                text = "立即运行"
+                text = L("立即运行", "Run Now")
                 textSize = 12f
                 typeface = fontMedium
             }
@@ -636,7 +688,10 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                     }
                 } else if (row.boundArchivedSessionTitle != null) {
                     boundSessionIcon.setImageDrawable(AppIconDrawable(AppIcon.ARCHIVE, p.textMuted, dpF(1.75f)))
-                    boundSessionLabel.text = "所属对话「${row.boundArchivedSessionTitle}」已归档 · 轻触恢复"
+                    boundSessionLabel.text = L(
+                        "所属对话「${row.boundArchivedSessionTitle}」已归档 · 轻触恢复",
+                        "Chat \"${row.boundArchivedSessionTitle}\" is archived · Tap to restore",
+                    )
                     boundSessionLabel.setTextColor(p.textSecondary)
                     boundSessionArrow.visibility = View.VISIBLE
                     boundSessionArrow.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.textMuted, dpF(1.8f)))
@@ -644,11 +699,18 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                         HapticsEngine.confirmAction(it)
                         AppStore.toggleSessionArchived(task.sessionId)
                         AppStore.selectSession(task.sessionId)
-                        Toast.makeText(context, "已恢复「${row.boundArchivedSessionTitle}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            L("已恢复「${row.boundArchivedSessionTitle}」", "Restored \"${row.boundArchivedSessionTitle}\""),
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     }
                 } else {
                     boundSessionIcon.setImageDrawable(AppIconDrawable(AppIcon.CHAT, p.textMuted, dpF(1.75f)))
-                    boundSessionLabel.text = "原对话已删除 · 立即运行将新建对话"
+                    boundSessionLabel.text = L(
+                        "原对话已删除 · 立即运行将新建对话",
+                        "Original chat deleted · Run Now creates a new chat",
+                    )
                     boundSessionLabel.setTextColor(p.textMuted)
                     boundSessionArrow.visibility = View.GONE
                     boundSessionBar.setOnClickListener { openEditTaskModal(task) }
@@ -663,23 +725,27 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 schedulePill.background = roundedBg(p.bgElevated, dpF(9f))
 
                 statusView.text = when {
-                    task.isEnabled -> "下次 ${task.nextRunLabel}"
+                    task.isEnabled -> L("下次 ${task.nextRunLabel}", "Next ${localizeTaskTimeLabel(task.nextRunLabel)}")
                     task.nextRunLabel == "原对话已删除" ||
                         task.nextRunLabel == "单次已完成" ||
-                        task.nextRunLabel == "一次性任务已完成" -> task.nextRunLabel
-                    else -> "已暂停"
+                        task.nextRunLabel == "一次性任务已完成" -> localizeTaskTimeLabel(task.nextRunLabel)
+                    else -> L("已暂停", "Paused")
                 }
                 statusView.setTextColor(if (task.isEnabled) p.accent else p.textMuted)
 
                 runNowBtn.background = roundedBg(p.bgElevated, dpF(11f), strokeWidth, p.border)
                 runNowIcon.setImageDrawable(AppIconDrawable(AppIcon.PLAY, p.textPrimary, dpF(1.8f)))
+                runNowLabel.text = L("立即运行", "Run Now")
                 runNowLabel.setTextColor(p.textPrimary)
 
                 if (task.lastRunLabel.isNullOrBlank()) {
                     lastRunView.visibility = View.GONE
                 } else {
                     lastRunView.visibility = View.VISIBLE
-                    lastRunView.text = "上次执行：${task.lastRunLabel}"
+                    lastRunView.text = L(
+                        "上次执行：${task.lastRunLabel}",
+                        "Last run: ${localizeTaskTimeLabel(task.lastRunLabel.orEmpty())}",
+                    )
                     lastRunView.setTextColor(p.textMuted)
                 }
 
@@ -691,7 +757,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 runNowBtn.setOnClickListener {
                     HapticsEngine.confirmAction(it)
                     AppStore.runScheduledTaskNow(task.id)
-                    Toast.makeText(context, "已在对话中执行「${task.title}」", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, L("已在对话中执行「${task.title}」", "Running \"${task.title}\" in chat"), Toast.LENGTH_SHORT).show()
                 }
 
                 fun openCardMenu(
@@ -748,14 +814,8 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 typeface = fontSemibold
                 gravity = Gravity.CENTER
             }
-            private val subView = TextView(context).apply {
-                textSize = 13f
-                typeface = fontRegular
-                gravity = Gravity.CENTER
-                setLineSpacing(dpF(4f), 1f)
-            }
             private val createBtn = TextView(context).apply {
-                text = "+ 新建定时任务"
+                text = L("+ 新建定时任务", "+ New Scheduled Task")
                 textSize = 13f
                 typeface = fontMedium
                 gravity = Gravity.CENTER
@@ -776,25 +836,20 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 root.setPadding(dp(32f), dp(64f), dp(32f), dp(64f))
                 root.addView(titleView)
                 root.addView(
-                    subView,
+                    createBtn,
                     LinearLayout.LayoutParams(
                         LinearLayout.LayoutParams.WRAP_CONTENT,
                         LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ).apply {
-                        topMargin = dp(8f)
-                        bottomMargin = dp(18f)
-                    },
+                    ).apply { topMargin = dp(14f) },
                 )
-                root.addView(createBtn)
             }
 
             fun bind(row: TaskListRow.EmptyState) {
                 val p = AppStore.palette
                 titleView.text = row.title
                 titleView.setTextColor(p.textPrimary)
-                subView.text = row.subtitle
-                subView.setTextColor(p.textMuted)
                 if (row.showCreateBtn) {
+                    createBtn.text = L("+ 新建定时任务", "+ New Scheduled Task")
                     createBtn.visibility = View.VISIBLE
                     createBtn.setTextColor(p.bgSurface)
                     createBtn.background = roundedBg(p.textPrimary, dpF(14f))

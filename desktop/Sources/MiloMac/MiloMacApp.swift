@@ -17,6 +17,16 @@ enum MiloLauncher {
                 Foundation.exit(1)
             }
         }
+        if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--export-icon-bundle" {
+            let bundleURL = URL(fileURLWithPath: CommandLine.arguments[2], isDirectory: true)
+            do {
+                try MiloAppIcon.exportIconComposerBundle(to: bundleURL, pixelSize: 1024)
+                Foundation.exit(0)
+            } catch {
+                fputs("Failed to export icon bundle: \(error)\n", stderr)
+                Foundation.exit(1)
+            }
+        }
         MiloMacApp.main()
     }
 }
@@ -47,12 +57,25 @@ private enum MiloIconExporter {
 
 private final class MiloAppDelegate: NSObject, NSApplicationDelegate {
     weak var store: AppStore?
+    private var didResignActive = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApplication.shared.setActivationPolicy(.regular)
-        NSApplication.shared.applicationIconImage = MiloAppIcon.makeAppIconImage(pixelSize: 512)
+        let isDark = store?.effectiveIsDark ?? MiloSystemAppearanceMonitor.detectSystemDarkMode()
+        MiloAppIcon.syncRuntimeDockIcon(isDark: isDark)
         store?.syncApplicationAppearance()
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        didResignActive = true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if didResignActive {
+            didResignActive = false
+            store?.bumpEmptyGreetingRefresh()
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {

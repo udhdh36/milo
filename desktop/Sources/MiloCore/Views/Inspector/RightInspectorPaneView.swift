@@ -46,7 +46,7 @@ public struct RightInspectorPaneView: View {
         Task { @MainActor in
             defer { isRunningGitOp = false }
             let res = await store.checkoutGitBranch(projectId: project.id, branch: target, create: shouldCreate)
-            store.showToast(res.ok ? "已切换到 \(res.branch)" : (res.error ?? "切换分支失败"))
+            store.showToast(res.ok ? L("已切换到 \(res.branch)", "Switched to \(res.branch)") : (res.error ?? L("切换分支失败", "Failed to switch branch")))
             if res.ok { newBranchName = "" }
         }
     }
@@ -54,14 +54,18 @@ public struct RightInspectorPaneView: View {
     private func runCommit(project: ProjectItem, push: Bool) {
         let msg = gitCommitMsg.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !msg.isEmpty, !isRunningGitOp else {
-            if msg.isEmpty { store.showToast("请先填写 Commit 提交说明") }
+            if msg.isEmpty { store.showToast(L("请先填写 Commit 提交说明", "Enter a commit message first")) }
             return
         }
         isRunningGitOp = true
         Task { @MainActor in
             defer { isRunningGitOp = false }
             let res = await store.commitGitChanges(projectId: project.id, message: msg, push: push)
-            store.showToast(res.ok ? (push ? "已提交并推送远程" : "提交成功") : (res.error ?? (push ? "推送失败" : "提交失败")))
+            store.showToast(
+                res.ok
+                    ? (push ? L("已提交并推送远程", "Committed and pushed") : L("提交成功", "Committed"))
+                    : (res.error ?? (push ? L("推送失败", "Push failed") : L("提交失败", "Commit failed")))
+            )
             if res.ok { gitCommitMsg = "" }
         }
     }
@@ -85,14 +89,14 @@ public struct RightInspectorPaneView: View {
             defer { isRunningGitOp = false }
             if let res = await store.execTerminal(projectId: project.id, sessionId: store.activeSession()?.id, command: "git push") {
                 if res.exitCode == 0 {
-                    store.showToast("已推送本地提交到远程")
+                    store.showToast(L("已推送本地提交到远程", "Pushed local commits"))
                     await store.refreshGitStatus(projectId: project.id)
                 } else {
                     let errMsg = res.error.isEmpty ? res.output : res.error
-                    store.showToast(errMsg.isEmpty ? "推送失败（exit \(res.exitCode)）" : errMsg)
+                    store.showToast(errMsg.isEmpty ? L("推送失败（exit \(res.exitCode)）", "Push failed (exit \(res.exitCode))") : errMsg)
                 }
             } else {
-                store.showToast("守护进程未连接")
+                store.showToast(L("守护进程未连接", "Daemon disconnected"))
             }
         }
     }
@@ -104,7 +108,7 @@ public struct RightInspectorPaneView: View {
         Task { @MainActor in
             defer { isRunningGitOp = false }
             let res = await store.createPullRequest(projectId: project.id, title: t, body: "Created via Milo Desktop", base: "")
-            store.showToast(res.ok ? "PR 已创建：\(res.url)" : (res.error ?? "PR 创建失败"))
+            store.showToast(res.ok ? L("PR 已创建：\(res.url)", "PR created: \(res.url)") : (res.error ?? L("PR 创建失败", "Failed to create PR")))
             if res.ok { prTitle = ""; showCreatePR = false }
         }
     }
@@ -118,7 +122,7 @@ public struct RightInspectorPaneView: View {
             if let res = await store.execTerminal(projectId: project?.id, sessionId: session.id, command: cmd) {
                 termOutput = res.output.isEmpty ? (res.error.isEmpty ? "Exit \(res.exitCode) (\(res.elapsedMs)ms)" : res.error) : res.output
             } else {
-                termOutput = "守护进程未连接"
+                termOutput = L("守护进程未连接", "Daemon disconnected")
             }
         }
     }
@@ -132,9 +136,9 @@ public struct RightInspectorPaneView: View {
             // Inspector Header + Tabs
             HStack(spacing: 6) {
                 ForEach([
-                    (RightInspectorTab.DIFF, "变更审查"),
-                    (.AGENTS, "子代理 (\(subagents.count))"),
-                    (.INFO, "上下文")
+                    (RightInspectorTab.DIFF, L("变更审查", "Changes")),
+                    (.AGENTS, L("子代理 (\(subagents.count))", "Agents (\(subagents.count))")),
+                    (.INFO, L("上下文", "Context"))
                 ], id: \.0) { tab, title in
                     let active = state.rightInspectorTab == tab
                     Button {
@@ -153,7 +157,7 @@ public struct RightInspectorPaneView: View {
 
                 Spacer()
 
-                MiloIconButton(icon: .CLOSE, size: 14, helpText: "关闭检查器 (⌘/)") {
+                MiloIconButton(icon: .CLOSE, size: 14, helpText: L("关闭检查器 (⌘/)", "Close Inspector (⌘/)")) {
                     store.setRightPaneOpen(false)
                 }
             }
@@ -188,26 +192,26 @@ public struct RightInspectorPaneView: View {
         .onChange(of: project?.id) { _, _ in
             resetInspectorInputState()
         }
-        .alert("工作区存在未提交改动", isPresented: $confirmAutoCommitPush) {
-            Button("仅推送已有提交") {
+        .alert(L("工作区存在未提交改动", "Uncommitted Changes in Workspace"), isPresented: $confirmAutoCommitPush) {
+            Button(L("仅推送已有提交", "Push Existing Commits Only")) {
                 guard let pid = pendingAutoCommitProjectId, !isRunningGitOp else { return }
                 isRunningGitOp = true
                 Task { @MainActor in
                     defer { isRunningGitOp = false }
                     if let res = await store.execTerminal(projectId: pid, sessionId: session?.id, command: "git push") {
-                        store.showToast(res.exitCode == 0 ? "已推送已有提交" : (res.error.isEmpty ? res.output : res.error))
+                        store.showToast(res.exitCode == 0 ? L("已推送已有提交", "Pushed existing commits") : (res.error.isEmpty ? res.output : res.error))
                         await store.refreshGitStatus(projectId: pid)
                     } else {
-                        store.showToast("守护进程未连接")
+                        store.showToast(L("守护进程未连接", "Daemon disconnected"))
                     }
                 }
                 pendingAutoCommitProjectId = nil
             }
-            Button("取消", role: .cancel) {
+            Button(L("取消", "Cancel"), role: .cancel) {
                 pendingAutoCommitProjectId = nil
             }
         } message: {
-            Text("Commit 提交说明为空，且当前仍有未提交的文件改动。请先填写提交说明再提交并推送，或仅推送已提交的本地记录。")
+            Text(L("Commit 提交说明为空，且当前仍有未提交的文件改动。请先填写提交说明再提交并推送，或仅推送已提交的本地记录。", "Commit message is empty and there are uncommitted changes. Enter a commit message to commit and push, or push existing local commits only."))
         }
     }
 
@@ -223,17 +227,17 @@ public struct RightInspectorPaneView: View {
             MiloSurfaceCard(padding: 14, radius: 14) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("分支 · \(git?.branch ?? project.branch)")
+                        Text(L("分支 · \(git?.branch ?? project.branch)", "Branch · \(git?.branch ?? project.branch)"))
                             .font(.system(size: MiloTypography.base, weight: .semibold, design: .monospaced))
                             .lineLimit(1)
                         if let git {
-                            Text(git.dirtyCount > 0 ? "· \(git.dirtyCount) 处未提交" : "· 工作区干净")
+                            Text(git.dirtyCount > 0 ? L("· \(git.dirtyCount) 处未提交", "· \(git.dirtyCount) uncommitted") : L("· 工作区干净", "· Clean"))
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(git.dirtyCount > 0 ? palette.warning : palette.accent)
                                 .lineLimit(1)
                         }
                         Spacer()
-                        MiloPillButton(title: isRunningGitOp ? "执行中…" : "刷新状态", icon: .REFRESH) {
+                        MiloPillButton(title: isRunningGitOp ? L("执行中…", "Running…") : L("刷新状态", "Refresh"), icon: .REFRESH) {
                             guard !isRunningGitOp else { return }
                             isRunningGitOp = true
                             Task { @MainActor in
@@ -247,26 +251,26 @@ public struct RightInspectorPaneView: View {
                     }
 
                     HStack(spacing: 6) {
-                        TextField("新建或切换分支名", text: $newBranchName)
+                        TextField(L("新建或切换分支名", "New or existing branch"), text: $newBranchName)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.sm, design: .monospaced))
                             .padding(8)
                             .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
                             .onSubmit { runCheckout(project: project, git: git) }
-                        MiloPillButton(title: "切分支") {
+                        MiloPillButton(title: L("切分支", "Checkout")) {
                             runCheckout(project: project, git: git)
                         }
                         .disabled(isRunningGitOp || newBranchName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
 
                     HStack(spacing: 6) {
-                        TextField("Commit 提交说明…", text: $gitCommitMsg)
+                        TextField(L("Commit 提交说明…", "Commit message…"), text: $gitCommitMsg)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.sm))
                             .padding(8)
                             .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
                             .onSubmit { runCommit(project: project, push: false) }
-                        MiloPillButton(title: "提交", isActive: !gitCommitMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                        MiloPillButton(title: L("提交", "Commit"), isActive: !gitCommitMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                             runCommit(project: project, push: false)
                         }
                         .disabled(isRunningGitOp || gitCommitMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -283,20 +287,20 @@ public struct RightInspectorPaneView: View {
                                 .font(.system(size: MiloTypography.xs, weight: .semibold))
                                 .foregroundStyle(palette.textSecondary)
                             Spacer()
-                            MiloPillButton(title: showCreatePR ? "收起" : "创建 PR", icon: .PLUS) {
+                            MiloPillButton(title: showCreatePR ? L("收起", "Hide") : L("创建 PR", "New PR"), icon: .PLUS) {
                                 showCreatePR.toggle()
                             }
                             .disabled(isRunningGitOp)
                         }
                         if showCreatePR {
                             HStack(spacing: 6) {
-                                TextField("PR 标题", text: $prTitle)
+                                TextField(L("PR 标题", "PR title"), text: $prTitle)
                                     .textFieldStyle(.plain)
                                     .font(.system(size: MiloTypography.sm))
                                     .padding(8)
                                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
                                     .onSubmit { runCreatePR(project: project) }
-                                MiloPillButton(title: "提交 PR", isActive: true) {
+                                MiloPillButton(title: L("提交 PR", "Create PR"), isActive: true) {
                                     runCreatePR(project: project)
                                 }
                                 .disabled(isRunningGitOp || prTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -376,7 +380,7 @@ public struct RightInspectorPaneView: View {
         }
 
         HStack(spacing: 4) {
-            Button("本轮变更") { diffScope = .last_turn }
+            Button(L("本轮变更", "Last Turn")) { diffScope = .last_turn }
                 .buttonStyle(.miloPlain)
                 .font(.system(size: MiloTypography.sm, weight: diffScope == .last_turn ? .semibold : .medium))
                 .foregroundStyle(diffScope == .last_turn ? palette.textPrimary : palette.textMuted)
@@ -384,7 +388,7 @@ public struct RightInspectorPaneView: View {
                 .frame(height: 30)
                 .background(diffScope == .last_turn ? palette.segmentedActive : Color.clear, in: RoundedRectangle(cornerRadius: 8))
 
-            Button("分支全部变更") { diffScope = .branch }
+            Button(L("分支全部变更", "All Branch")) { diffScope = .branch }
                 .buttonStyle(.miloPlain)
                 .font(.system(size: MiloTypography.sm, weight: diffScope == .branch ? .semibold : .medium))
                 .foregroundStyle(diffScope == .branch ? palette.textPrimary : palette.textMuted)
@@ -399,7 +403,7 @@ public struct RightInspectorPaneView: View {
             if project == nil, let session, (session.diffAdded + session.diffRemoved) > 0 {
                 MiloSurfaceCard(padding: 16, radius: 14) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("会话工作区改动统计")
+                        Text(L("会话工作区改动统计", "Session Workspace Changes"))
                             .font(.system(size: MiloTypography.base, weight: .semibold))
                         HStack(spacing: 12) {
                             Text("+\(session.diffAdded)")
@@ -409,7 +413,7 @@ public struct RightInspectorPaneView: View {
                                 .font(.system(size: MiloTypography.base, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(palette.danger)
                         }
-                        Text("该独立会话暂未绑定到具体项目目录，绑定项目后可查看逐文件 Diff 细节。")
+                        Text(L("该独立会话暂未绑定到具体项目目录，绑定项目后可查看逐文件 Diff 细节。", "This standalone thread is not bound to a project directory. Bind a project to view file-by-file diffs."))
                             .font(.system(size: MiloTypography.sm))
                             .foregroundStyle(palette.textSecondary)
                     }
@@ -417,7 +421,7 @@ public struct RightInspectorPaneView: View {
                 }
             } else {
                 MiloSurfaceCard(padding: 18) {
-                    Text("当前范围暂无待审查的文件改动。")
+                    Text(L("当前范围暂无待审查的文件改动。", "No pending file changes in this scope."))
                         .font(.system(size: MiloTypography.base))
                         .foregroundStyle(palette.textSecondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -446,12 +450,12 @@ public struct RightInspectorPaneView: View {
 
                         HStack(spacing: 8) {
                             Spacer()
-                            MiloPillButton(title: "复制 Diff", icon: .COPY) {
-                                MiloWorkspaceLauncher.copyToClipboard(file.hunk, toastMessage: "已复制「\(file.path)」Diff", store: store)
+                            MiloPillButton(title: L("复制 Diff", "Copy Diff"), icon: .COPY) {
+                                MiloWorkspaceLauncher.copyToClipboard(file.hunk, toastMessage: L("已复制「\(file.path)」Diff", "Copied diff for \"\(file.path)\""), store: store)
                             }
-                            MiloPillButton(title: "引用追问", icon: .REPLY) {
-                                store.requestComposerQuote(target: .CHAT, text: "请针对变更文件 `\(file.path)`（+\(file.additions) -\(file.deletions)）进一步说明设计意图与边界影响：")
-                                store.showToast("已将「\(file.path)」注入输入框")
+                            MiloPillButton(title: L("引用追问", "Quote & Ask"), icon: .REPLY) {
+                                store.requestComposerQuote(target: .CHAT, text: L("请针对变更文件 `\(file.path)`（+\(file.additions) -\(file.deletions)）进一步说明设计意图与边界影响：", "Please explain the design intent and edge-case impact of the changes in `\(file.path)` (+\(file.additions) -\(file.deletions)):"))
+                                store.showToast(L("已将「\(file.path)」注入输入框", "Inserted \"\(file.path)\" into composer"))
                             }
                         }
                     }
@@ -495,9 +499,9 @@ public struct RightInspectorPaneView: View {
         if subagents.isEmpty {
             MiloSurfaceCard(padding: 18) {
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("当前会话尚未启动子代理")
+                    Text(L("当前会话尚未启动子代理", "No subagents started yet"))
                         .font(.system(size: MiloTypography.base, weight: .semibold))
-                    Text("在输入框点亮 Agents 胶囊或发送 `/agents`，即可并行派生多个独立工作流子代理。")
+                    Text(L("在输入框点亮 Agents 胶囊或发送 `/agents`，即可并行派生多个独立工作流子代理。", "Toggle the Agents pill or send `/agents` to spawn parallel workflow subagents."))
                         .font(.system(size: MiloTypography.sm))
                         .foregroundStyle(palette.textSecondary)
                 }
@@ -510,45 +514,45 @@ public struct RightInspectorPaneView: View {
                             ActivityDotView(activity: sa.subagentStatus.toActivityState())
                             Text(sa.title).font(.system(size: MiloTypography.base, weight: .semibold))
                             Spacer()
-                            Text(sa.durationLabel ?? sa.modelName)
+                            Text(sa.durationLabel.map { MiloL10n.localize($0) } ?? sa.modelName)
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(palette.textSecondary)
                         }
 
                         if let isolation = sa.isolationBadge {
-                            Text("隔离环境：\(isolation)")
+                            Text(L("隔离环境：\(MiloL10n.localize(isolation))", "Isolation: \(MiloL10n.localize(isolation))"))
                                 .font(.system(size: MiloTypography.sm))
                                 .foregroundStyle(palette.textSecondary)
                         }
 
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 112), spacing: 6)], alignment: .leading, spacing: 6) {
-                            MiloPillButton(title: "切入查看") { store.selectSession(sa.id) }
+                            MiloPillButton(title: L("切入查看", "Inspect")) { store.selectSession(sa.id) }
                             if sa.subagentStatus == .COMPLETED && (sa.isolationBadge?.isEmpty == false || sa.worktreeStrategy != nil) {
-                                MiloPillButton(title: isRunningGitOp ? "合并中…" : "合并回主工作区", isActive: true) {
+                                MiloPillButton(title: isRunningGitOp ? L("合并中…", "Merging…") : L("合并回主工作区", "Merge Back"), isActive: true) {
                                     guard !isRunningGitOp else { return }
                                     isRunningGitOp = true
                                     Task { @MainActor in
                                         defer { isRunningGitOp = false }
                                         let res = await store.mergeSubagentWorktree(sa.id)
-                                        store.showToast(res.ok ? "已合并子代理工作区：\(res.summary)" : (res.error ?? "合并失败"))
+                                        store.showToast(res.ok ? L("已合并子代理工作区：\(res.summary)", "Merged subagent worktree: \(res.summary)") : (res.error ?? L("合并失败", "Merge failed")))
                                     }
                                 }
                                 .disabled(isRunningGitOp)
                             }
-                            MiloPillButton(title: "分离独立") {
+                            MiloPillButton(title: L("分离独立", "Detach")) {
                                 store.detachSubagent(sa.id)
-                                store.showToast("已分离为独立会话")
+                                store.showToast(L("已分离为独立会话", "Detached as standalone thread"))
                             }
-                            MiloPillButton(title: "归档") { store.archiveSubagent(sa.id) }
+                            MiloPillButton(title: L("归档", "Archive")) { store.archiveSubagent(sa.id) }
                         }
                     }
                 }
             }
 
             if let sid = session?.id, store.countFinishedSubagents(subagents) > 0 {
-                MiloPillButton(title: "一键收纳已完成子代理", icon: .ARCHIVE, isActive: true) {
+                MiloPillButton(title: L("一键收纳已完成子代理", "Archive Finished Subagents"), icon: .ARCHIVE, isActive: true) {
                     let cnt = store.archiveFinishedSubagents(parentSessionId: sid)
-                    if cnt > 0 { store.showToast("已收纳 \(cnt) 个已完成子代理") }
+                    if cnt > 0 { store.showToast(L("已收纳 \(cnt) 个已完成子代理", "Archived \(cnt) finished subagent(s)")) }
                 }
             }
         }
@@ -568,28 +572,34 @@ public struct RightInspectorPaneView: View {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         ContextRingGaugeView(fraction: breakdown.usageFraction)
-                        Text("上下文占用 · \(pct)%")
+                        Text(L("上下文占用 · \(pct)%", "Context Usage · \(pct)%"))
                             .font(.system(size: MiloTypography.base, weight: .semibold))
                     }
-                    Text("\(store.formatTokenCount(breakdown.usedTokens)) / \(store.formatTokenCount(breakdown.maxTokens)) tokens（剩余 \(store.formatTokenCount(breakdown.remainingTokens))）")
+                    Text(L(
+                        "\(store.formatTokenCount(breakdown.usedTokens)) / \(store.formatTokenCount(breakdown.maxTokens)) tokens（剩余 \(store.formatTokenCount(breakdown.remainingTokens))）",
+                        "\(store.formatTokenCount(breakdown.usedTokens)) / \(store.formatTokenCount(breakdown.maxTokens)) tokens (\(store.formatTokenCount(breakdown.remainingTokens)) left)"
+                    ))
                         .font(.system(size: MiloTypography.sm))
                         .foregroundStyle(palette.textSecondary)
-                    MiloPillButton(title: "压缩当前上下文", icon: .SPARKLE, isActive: true) {
+                    MiloPillButton(title: L("压缩当前上下文", "Compact Context"), icon: .SPARKLE, isActive: true) {
                         let saved = store.compactActiveSessionContext(sessionId: session.id)
-                        store.showToast(saved > 0 ? "节省 \(store.formatTokenCount(saved)) tokens" : "上下文已足够精简")
+                        store.showToast(saved > 0 ? L("节省 \(store.formatTokenCount(saved)) tokens", "Saved \(store.formatTokenCount(saved)) tokens") : L("上下文已足够精简", "Context is already compact"))
                     }
                 }
             }
 
             MiloSurfaceCard(padding: 16) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("工作区绑定信息").font(.system(size: MiloTypography.base, weight: .semibold))
-                    Text("提供商：\(session.providerName) · \(session.modelName)")
+                    Text(L("工作区绑定信息", "Workspace Binding")).font(.system(size: MiloTypography.base, weight: .semibold))
+                    Text(L("提供商：\(session.providerName) · \(session.modelName)", "Provider: \(session.providerName) · \(session.modelName)"))
                         .font(.system(size: MiloTypography.sm)).foregroundStyle(palette.textSecondary)
-                    Text("隔离策略：\(store.getSessionIsolationMode(session.id) == .WORKTREE ? "Git Worktree" : "本地工作目录")")
+                    Text(L(
+                        "隔离策略：\(store.getSessionIsolationMode(session.id) == .WORKTREE ? "Git Worktree" : "本地工作目录")",
+                        "Isolation: \(store.getSessionIsolationMode(session.id) == .WORKTREE ? "Git Worktree" : "Local Directory")"
+                    ))
                         .font(.system(size: MiloTypography.sm)).foregroundStyle(palette.textSecondary)
                     if let project {
-                        Text("目录：\(project.workspacePath)")
+                        Text(L("目录：\(project.workspacePath)", "Path: \(project.workspacePath)"))
                             .font(.system(size: MiloTypography.sm, design: .monospaced))
                             .foregroundStyle(palette.textMuted)
                     }
@@ -601,14 +611,14 @@ public struct RightInspectorPaneView: View {
                 MiloSurfaceCard(padding: 16) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("工作区脚本 (\(scripts.count))").font(.system(size: MiloTypography.base, weight: .semibold))
+                            Text(L("工作区脚本 (\(scripts.count))", "Workspace Scripts (\(scripts.count))")).font(.system(size: MiloTypography.base, weight: .semibold))
                             Spacer()
-                            MiloPillButton(title: "探测", icon: .REFRESH) {
+                            MiloPillButton(title: L("探测", "Scan"), icon: .REFRESH) {
                                 Task { @MainActor in await store.refreshWorkspaceScripts(projectId: project.id) }
                             }
                         }
                         if scripts.isEmpty {
-                            Text("未检测到 package.json / Makefile / go.mod / Cargo.toml 脚本")
+                            Text(L("未检测到 package.json / Makefile / go.mod / Cargo.toml 脚本", "No scripts detected in package.json / Makefile / go.mod / Cargo.toml"))
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(palette.textMuted)
                         } else {
@@ -623,16 +633,16 @@ public struct RightInspectorPaneView: View {
                                     }
                                     Spacer()
                                     if sc.isRunning {
-                                        MiloPillButton(title: "停止", isActive: true) {
+                                        MiloPillButton(title: L("停止", "Stop"), isActive: true) {
                                             Task { @MainActor in
                                                 _ = await store.stopWorkspaceScript(projectId: project.id, scriptId: sc.id)
                                             }
                                         }
                                     } else {
-                                        MiloPillButton(title: "运行", icon: .PLAY) {
+                                        MiloPillButton(title: L("运行", "Run"), icon: .PLAY) {
                                             Task { @MainActor in
                                                 let r = await store.startWorkspaceScript(projectId: project.id, scriptId: sc.id)
-                                                store.showToast(r.ok ? "脚本「\(sc.name)」已启动" : (r.error ?? "启动失败"))
+                                                store.showToast(r.ok ? L("脚本「\(sc.name)」已启动", "Started script \"\(sc.name)\"") : (r.error ?? L("启动失败", "Failed to start")))
                                             }
                                         }
                                     }
@@ -648,15 +658,15 @@ public struct RightInspectorPaneView: View {
 
             MiloSurfaceCard(padding: 16) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("宿主机终端速执行").font(.system(size: MiloTypography.base, weight: .semibold))
+                    Text(L("宿主机终端速执行", "Quick Host Terminal")).font(.system(size: MiloTypography.base, weight: .semibold))
                     HStack(spacing: 6) {
-                        TextField("输入 Shell 命令（在工作区运行）…", text: $termCommand)
+                        TextField(L("输入 Shell 命令（在工作区运行）…", "Run shell command in workspace…"), text: $termCommand)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.sm, design: .monospaced))
                             .padding(8)
                             .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
                             .onSubmit { runTerminal(project: project, session: session) }
-                        MiloPillButton(title: isRunningTerminal ? "运行中…" : "执行", icon: .PLAY, isActive: !termCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
+                        MiloPillButton(title: isRunningTerminal ? L("运行中…", "Running…") : L("执行", "Run"), icon: .PLAY, isActive: !termCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                             runTerminal(project: project, session: session)
                         }
                         .disabled(isRunningTerminal || termCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)

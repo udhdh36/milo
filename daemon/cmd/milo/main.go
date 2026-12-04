@@ -722,7 +722,7 @@ func renderPairQRCommand(httpBase string, headers map[string]string, rotate bool
 }
 
 func printUsage() {
-	fmt.Println("Milo CLI — Production Host Orchestration (v2.35.2)")
+	fmt.Println("Milo CLI — Production Host Orchestration (v2.35.8)")
 	fmt.Println("Usage: milo [-host <host:port|url>] [-token <bearer>] <command> [args...]")
 	fmt.Println("  milo status                             Show live milod status & endpoints")
 	fmt.Println("  milo qr [--rotate]                      Display terminal QR code + #offer= link")

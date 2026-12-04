@@ -200,6 +200,52 @@ func TestCoalesceQueuedScrollRPCAndBinaryE2EEUpgrade(t *testing.T) {
 		t.Fatalf("expected coalesced latest touchMove (0.72, 0.88), got %+v", mvParams)
 	}
 
+	// Consecutive fire-and-forget text inputs coalesce cleanly before Enter key, and browser RPCs route to dedicated FIFO lane.
+	for _, m := range []string{
+		"browser.takeover.attach",
+		"browser.takeover.detach",
+		"browser.takeover.resize",
+		"browser.takeover.setControl",
+		"browser.takeover.input",
+		"browser.takeover.fillCredentials",
+		"browser.takeover.stop",
+	} {
+		if !isBrowserOrderedRPC(m) {
+			t.Fatalf("expected %s to route through dedicated browser FIFO lane", m)
+		}
+	}
+	if isBrowserOrderedRPC("bot.openBrowserTakeover") || isBrowserOrderedRPC("session.upsert") {
+		t.Fatalf("unexpected non-stream RPC matched isBrowserOrderedRPC")
+	}
+
+	chTxt := make(chan proto.RpcEnvelope, 6)
+	t1 := proto.RpcEnvelope{
+		Method: "browser.takeover.input",
+		Params: mustJSON(orchestrator.BrowserTakeoverInputParams{SessionID: "bot_1", Action: "text", Text: "你"}),
+	}
+	chTxt <- proto.RpcEnvelope{
+		Method: "browser.takeover.input",
+		Params: mustJSON(orchestrator.BrowserTakeoverInputParams{SessionID: "bot_1", Action: "text", Text: "好"}),
+	}
+	chTxt <- proto.RpcEnvelope{
+		Method: "browser.takeover.input",
+		Params: mustJSON(orchestrator.BrowserTakeoverInputParams{SessionID: "bot_1", Action: "text", Text: "世界"}),
+	}
+	chTxt <- proto.RpcEnvelope{
+		ID:     "enter_1",
+		Method: "browser.takeover.input",
+		Params: mustJSON(orchestrator.BrowserTakeoverInputParams{SessionID: "bot_1", Action: "key", Key: "Enter"}),
+	}
+	txtMerged, txtNext := coalesceQueuedScrollRPC(chTxt, t1)
+	if txtNext == nil || txtNext.ID != "enter_1" {
+		t.Fatalf("expected carried Enter envelope enter_1 after text coalescing, got %+v", txtNext)
+	}
+	var txtParams orchestrator.BrowserTakeoverInputParams
+	_ = json.Unmarshal(txtMerged.Params, &txtParams)
+	if txtParams.Text != "你好世界" {
+		t.Fatalf("expected coalesced Chinese text %q, got %q", "你好世界", txtParams.Text)
+	}
+
 	// 2. Live WebSocket Noise_NK-v2 e2ee.upgrade with binaryFrames=true delivers OpBinary encrypted frames.
 	srv, hs := setupTestServer(t)
 	wsAddr := strings.TrimPrefix(hs.URL, "http://")

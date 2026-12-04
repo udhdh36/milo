@@ -1,3 +1,4 @@
+use crate::i18n::t;
 use crate::icons::{icon_widget, MiloIcon};
 use crate::theme::MiloPalette;
 use gtk4::glib;
@@ -657,8 +658,8 @@ fn inline_to_pango_inner(input: &str, palette: &MiloPalette, allow_links: bool) 
     let mut out = String::with_capacity(input.len() + 32);
     let mut i = 0;
 
-    let code_bg = if palette.is_dark { "#232530" } else { "#ECEEF4" };
-    let code_fg = if palette.is_dark { "#E4E7EF" } else { "#181920" };
+    let code_bg = if palette.is_dark { "#2F2F2F" } else { "#EFEFEF" };
+    let code_fg = if palette.is_dark { "#ECECEC" } else { "#0D0D0D" };
 
     while i < n {
         // Inline code: `...`
@@ -864,7 +865,7 @@ pub fn render_markdown_box(
                             .unwrap_or(&url)
                             .rsplit('/')
                             .next()
-                            .unwrap_or("查看媒体")
+                            .unwrap_or_else(|| t("查看媒体", "View media"))
                             .to_string()
                     } else {
                         alt.clone()
@@ -873,7 +874,7 @@ pub fn render_markdown_box(
                     lbl.add_css_class("milo-title");
                     lbl.set_xalign(0.0);
                     row.append(&lbl);
-                    let hint = Label::new(Some("点击预览 / 下载"));
+                    let hint = Label::new(Some(t("点击预览 / 下载", "Click to preview / download")));
                     hint.add_css_class("milo-muted");
                     row.append(&hint);
                     inner.append(&row);
@@ -908,10 +909,10 @@ pub fn render_markdown_box(
 
                 let copy_btn = Button::new();
                 copy_btn.add_css_class("milo-icon-btn");
-                copy_btn.set_tooltip_text(Some("复制代码"));
+                copy_btn.set_tooltip_text(Some(t("复制代码", "Copy code")));
                 let btn_row = GtkBox::new(Orientation::Horizontal, 4);
                 btn_row.append(&icon_widget(MiloIcon::Copy, 13, Some("#9CA3AF"), 1.8));
-                let cl = Label::new(Some("复制"));
+                let cl = Label::new(Some(t("复制", "Copy")));
                 cl.add_css_class("milo-code-lang");
                 btn_row.append(&cl);
                 copy_btn.set_child(Some(&btn_row));
@@ -988,6 +989,659 @@ pub fn make_rich_label(markup: &str, on_link: Rc<dyn Fn(&str)>) -> Label {
     lbl
 }
 
+/// Strips Markdown syntax into clean, single-line plain text suitable for
+/// notifications and toast banners while preserving code identifiers (`foo_bar`,
+/// `__init__`), math (`2 * 3`, `2**10`), globs (`*.go`, `**/*.tmp`), and hashtags (`#42`).
+///
+/// Mirrors `daemon/internal/proto/notify_text.go` so notifications stay clean
+/// even when connected to an older daemon or receiving legacy truncated strings.
+pub fn strip_markdown_for_notification(raw: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out_parts: Vec<String> = Vec::new();
+
+    for line in normalized.split('\n') {
+        let mut trimmed = line.trim().to_string();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            continue;
+        }
+        if is_notify_horizontal_rule(&trimmed) {
+            continue;
+        }
+        if is_notify_table_separator(&trimmed) {
+            continue;
+        }
+
+        trimmed = strip_notify_block_prefixes(&trimmed);
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if is_notify_table_data_row(&trimmed) {
+            trimmed = flatten_notify_table_data_row(&trimmed);
+            if trimmed.is_empty() {
+                continue;
+            }
+        }
+
+        let cleaned = collapse_notify_spaces(&strip_notify_inline_markdown(&trimmed));
+        if !cleaned.is_empty() {
+            out_parts.push(cleaned);
+        }
+    }
+
+    collapse_notify_spaces(&out_parts.join(" "))
+}
+
+pub fn format_notification_toast(title: &str, body: &str, sep: &str) -> String {
+    let clean_title = strip_markdown_for_notification(title);
+    let clean_body = strip_markdown_for_notification(body);
+    if clean_title.is_empty() {
+        clean_body
+    } else if clean_body.is_empty() {
+        clean_title
+    } else {
+        format!("{clean_title}{sep}{clean_body}")
+    }
+}
+
+fn is_notify_horizontal_rule(s: &str) -> bool {
+    if s.len() < 3 {
+        return false;
+    }
+    let mut marker: Option<char> = None;
+    let mut count = 0usize;
+    for ch in s.chars() {
+        if ch == ' ' || ch == '\t' {
+            continue;
+        }
+        if ch != '-' && ch != '*' && ch != '_' {
+            return false;
+        }
+        match marker {
+            None => marker = Some(ch),
+            Some(m) if m != ch => return false,
+            _ => {}
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+fn is_notify_table_separator(s: &str) -> bool {
+    s.contains('-')
+        && s.contains('|')
+        && s.chars()
+            .all(|c| c == '|' || c == '-' || c == ':' || c == ' ' || c == '\t')
+}
+
+fn is_notify_table_data_row(s: &str) -> bool {
+    s.contains('|') && (s.starts_with('|') || s.ends_with('|'))
+}
+
+fn flatten_notify_table_data_row(s: &str) -> String {
+    s.trim_matches('|')
+        .split('|')
+        .map(|cell| cell.trim())
+        .filter(|cell| !cell.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn strip_notify_block_prefixes(input: &str) -> String {
+    let mut s = input.to_string();
+    loop {
+        let before = s.clone();
+        while let Some(rest) = s.strip_prefix('>') {
+            s = rest.trim().to_string();
+        }
+        if s.starts_with('#') {
+            let hashes = s.bytes().take(6).take_while(|&b| b == b'#').count();
+            let bytes = s.as_bytes();
+            if hashes > 0
+                && hashes < bytes.len()
+                && (bytes[hashes] == b' ' || bytes[hashes] == b'\t')
+            {
+                s = strip_notify_trailing_heading_hashes(s[hashes..].trim());
+            }
+        }
+        let bytes = s.as_bytes();
+        if bytes.len() >= 2
+            && (bytes[0] == b'-' || bytes[0] == b'*' || bytes[0] == b'+')
+            && (bytes[1] == b' ' || bytes[1] == b'\t')
+        {
+            s = s[2..].trim().to_string();
+            let sb = s.as_bytes();
+            if sb.len() >= 4
+                && sb[0] == b'['
+                && (sb[1] == b' ' || sb[1] == b'x' || sb[1] == b'X')
+                && sb[2] == b']'
+                && (sb[3] == b' ' || sb[3] == b'\t')
+            {
+                s = s[4..].trim().to_string();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+fn strip_notify_trailing_heading_hashes(s: &str) -> String {
+    let trimmed = s.trim_end_matches(|c| c == ' ' || c == '\t');
+    let bytes = trimmed.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && bytes[end - 1] == b'#' {
+        end -= 1;
+    }
+    if end < bytes.len() && end > 0 && (bytes[end - 1] == b' ' || bytes[end - 1] == b'\t') {
+        trimmed[..end].trim().to_string()
+    } else {
+        s.to_string()
+    }
+}
+
+fn strip_notify_inline_markdown(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+
+    while i < n {
+        let ch = chars[i];
+
+        // 1. Backslash-escaped markdown punctuation
+        if ch == '\\' && i + 1 < n && is_escapable_md_punct(chars[i + 1]) {
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+
+        // 2. Inline HTML <br>, <br/>, <br />
+        if ch == '<' {
+            if let Some(next_idx) = match_html_break_tag(&chars, i) {
+                out.push(' ');
+                i = next_idx;
+                continue;
+            }
+        }
+
+        // 3. Inline code span (`code` or ``code``)
+        if ch == '`' {
+            let mut tick_len = 1;
+            while i + tick_len < n && chars[i + tick_len] == '`' {
+                tick_len += 1;
+            }
+            if let Some(close_idx) = find_closing_backticks(&chars, i + tick_len, tick_len) {
+                let mut inner: String = chars[i + tick_len..close_idx].iter().collect();
+                if inner.len() >= 2
+                    && inner.starts_with(' ')
+                    && inner.ends_with(' ')
+                    && !inner.trim().is_empty()
+                {
+                    inner = inner[1..inner.len() - 1].to_string();
+                }
+                out.push_str(&inner);
+                i = close_idx + tick_len;
+                continue;
+            }
+            i += tick_len;
+            continue;
+        }
+
+        // 4. Image ![alt](target) or Link [label](target)
+        if (ch == '!' && i + 1 < n && chars[i + 1] == '[') || ch == '[' {
+            let is_img = ch == '!';
+            let label_start = if is_img { i + 2 } else { i + 1 };
+            if let Some(rb) = find_matching_bracket(&chars, label_start) {
+                if rb + 1 < n && chars[rb + 1] == '(' {
+                    let label: String = chars[label_start..rb].iter().collect();
+                    if let Some(rp) = find_balanced_close_paren(&chars, rb + 1) {
+                        let target: String = chars[rb + 2..rp].iter().collect();
+                        if is_img || looks_like_notify_link_target(&target) {
+                            out.push_str(&strip_notify_inline_markdown(&label));
+                            i = rp + 1;
+                            continue;
+                        }
+                    } else {
+                        let tail: String = chars[rb + 2..].iter().collect();
+                        if looks_like_truncated_link_tail(&tail) {
+                            out.push_str(&strip_notify_inline_markdown(&label));
+                            out.push('…');
+                            i = n;
+                            continue;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Inline ATX headings in legacy already-flattened single-line strings
+        if ch == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+            let mut hashes = 1;
+            while i + hashes < n && hashes < 6 && chars[i + hashes] == '#' {
+                hashes += 1;
+            }
+            if ((2..=6).contains(&hashes) || (hashes == 1 && i == 0))
+                && i + hashes < n
+                && chars[i + hashes].is_whitespace()
+            {
+                i += hashes;
+                continue;
+            }
+        }
+
+        // 6. Strikethrough ~~text~~ (and stray unclosed ~~)
+        if ch == '~' && i + 1 < n && chars[i + 1] == '~' {
+            i += 2;
+            continue;
+        }
+
+        // 7. Bold+Italic ***text***
+        if ch == '*' && i + 2 < n && chars[i + 1] == '*' && chars[i + 2] == '*' {
+            if let Some(close_idx) = find_closing_star_run(&chars, i + 3, 3) {
+                let inner: String = chars[i + 3..close_idx].iter().collect();
+                out.push_str(&strip_notify_inline_markdown(&inner));
+                i = close_idx + 3;
+                continue;
+            }
+        }
+
+        // 8. Bold **text** (and stray unclosed **, preserving globs **/*.go and exponents 2**10)
+        if ch == '*' && i + 1 < n && chars[i + 1] == '*' {
+            let left_is_digit = i > 0 && chars[i - 1].is_ascii_digit();
+            let right_is_digit = i + 2 < n && chars[i + 2].is_ascii_digit();
+            let left_is_slash = i > 0 && (chars[i - 1] == '/' || chars[i - 1] == '\\');
+            let right_is_slash = i + 2 < n && (chars[i + 2] == '/' || chars[i + 2] == '\\');
+
+            if (left_is_digit && right_is_digit) || (left_is_slash && right_is_slash) {
+                out.push_str("**");
+                i += 2;
+                continue;
+            }
+            if let Some(close_idx) = find_closing_star_run(&chars, i + 2, 2) {
+                let inner: String = chars[i + 2..close_idx].iter().collect();
+                out.push_str(&strip_notify_inline_markdown(&inner));
+                i = close_idx + 2;
+                continue;
+            }
+            if left_is_slash || right_is_slash {
+                out.push_str("**");
+                i += 2;
+                continue;
+            }
+            i += 2;
+            continue;
+        }
+
+        // 9. Underscore bold ___text___ / __text__ (preserving __init__ dunders)
+        if ch == '_' && i + 1 < n && chars[i + 1] == '_' {
+            let run_len = if i + 2 < n && chars[i + 2] == '_' { 3 } else { 2 };
+            let left_ok = i == 0 || !chars[i - 1].is_ascii_alphanumeric();
+            if left_ok {
+                if let Some(close_idx) = find_closing_underscore_run(&chars, i + run_len, run_len) {
+                    let inner_slice = &chars[i + run_len..close_idx];
+                    if run_len != 2 || !is_pure_ascii_ident(inner_slice) {
+                        let inner: String = inner_slice.iter().collect();
+                        out.push_str(&strip_notify_inline_markdown(&inner));
+                        i = close_idx + run_len;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 10. Single-delimiter italic: *text* or _text_ (preserving *.go globs & snake_case)
+        if (ch == '*' && (i + 1 >= n || chars[i + 1] != '*') && !is_star_dot_glob(&chars, i))
+            || (ch == '_' && (i + 1 >= n || chars[i + 1] != '_'))
+        {
+            let left_ok = i == 0
+                || (!chars[i - 1].is_ascii_alphanumeric() && (ch != '_' || chars[i - 1] != '_'));
+            if left_ok && i + 1 < n && !chars[i + 1].is_whitespace() && chars[i + 1] != ch {
+                if let Some(close_idx) = find_closing_single_emphasis(&chars, i + 1, ch) {
+                    let inner: String = chars[i + 1..close_idx].iter().collect();
+                    out.push_str(&strip_notify_inline_markdown(&inner));
+                    i = close_idx + 1;
+                    continue;
+                }
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
+fn is_escapable_md_punct(c: char) -> bool {
+    matches!(
+        c,
+        '\\' | '*' | '_' | '`' | '~' | '#' | '[' | ']' | '(' | ')' | '>' | '-' | '!' | '|'
+    )
+}
+
+fn is_pure_ascii_ident(chars: &[char]) -> bool {
+    !chars.is_empty()
+        && chars
+            .iter()
+            .all(|&c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_star_dot_glob(chars: &[char], idx: usize) -> bool {
+    idx + 2 < chars.len()
+        && chars[idx] == '*'
+        && chars[idx + 1] == '.'
+        && chars[idx + 2].is_ascii_alphanumeric()
+}
+
+fn match_html_break_tag(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    if start + 3 >= n || chars[start] != '<' {
+        return None;
+    }
+    if !matches!(chars[start + 1], 'b' | 'B') || !matches!(chars[start + 2], 'r' | 'R') {
+        return None;
+    }
+    let mut j = start + 3;
+    while j < n && (chars[j] == ' ' || chars[j] == '\t') {
+        j += 1;
+    }
+    if j < n && chars[j] == '/' {
+        j += 1;
+        while j < n && (chars[j] == ' ' || chars[j] == '\t') {
+            j += 1;
+        }
+    }
+    if j < n && chars[j] == '>' {
+        Some(j + 1)
+    } else {
+        None
+    }
+}
+
+fn find_closing_backticks(chars: &[char], start: usize, tick_len: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start;
+    while j < n {
+        if chars[j] != '`' {
+            j += 1;
+            continue;
+        }
+        let mut k = j;
+        while k < n && chars[k] == '`' {
+            k += 1;
+        }
+        if k - j == tick_len {
+            return Some(j);
+        }
+        j = k;
+    }
+    None
+}
+
+fn find_matching_bracket(chars: &[char], start: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut depth = 1usize;
+    let mut j = start;
+    while j < n {
+        if chars[j] == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if chars[j] == '[' {
+            depth += 1;
+        } else if chars[j] == ']' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_balanced_close_paren(chars: &[char], open_idx: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut depth = 1usize;
+    let mut j = open_idx + 1;
+    while j < n {
+        if chars[j] == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if chars[j] == '(' {
+            depth += 1;
+        } else if chars[j] == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(j);
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn looks_like_notify_link_target(raw: &str) -> bool {
+    let s = raw.trim();
+    if s.is_empty() {
+        return false;
+    }
+    if s.starts_with('<') {
+        return true;
+    }
+    let first = s.split([' ', '\t']).next().unwrap_or("");
+    let lower = first.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "http://",
+        "https://",
+        "file://",
+        "conversation://",
+        "mailto:",
+        "ftp://",
+        "www.",
+        "/",
+        "./",
+        "../",
+        "#",
+    ];
+    if PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        return true;
+    }
+    if lower.contains("://") {
+        return true;
+    }
+    first.contains('.') || first.contains('/')
+}
+
+fn looks_like_truncated_link_tail(tail: &str) -> bool {
+    let s = tail.trim();
+    if !s.ends_with('…') && !s.ends_with("...") {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    const PREFIXES: &[&str] = &[
+        "http://",
+        "https://",
+        "file://",
+        "conversation://",
+        "mailto:",
+        "/v1/",
+        "<",
+    ];
+    PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn find_closing_star_run(chars: &[char], start: usize, run_len: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start;
+    while j + run_len <= n {
+        if chars[j] == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if chars[j] == '`' {
+            let mut t = 1;
+            while j + t < n && chars[j + t] == '`' {
+                t += 1;
+            }
+            if let Some(close_tick) = find_closing_backticks(chars, j + t, t) {
+                j = close_tick + t;
+            } else {
+                j += t;
+            }
+            continue;
+        }
+        if chars[j] == '*' {
+            let mut k = j;
+            while k < n && chars[k] == '*' {
+                k += 1;
+            }
+            if k - j >= run_len {
+                let left_is_slash = j > 0 && (chars[j - 1] == '/' || chars[j - 1] == '\\');
+                let right_is_slash = k < n && (chars[k] == '/' || chars[k] == '\\');
+                if (left_is_slash && right_is_slash)
+                    || (j > start && chars[j - 1].is_whitespace() && right_is_slash)
+                {
+                    j = k;
+                    continue;
+                }
+                if run_len == 2 && k - j == 3 && j > start && !chars[j - 1].is_whitespace() {
+                    return Some(k - run_len);
+                }
+                return Some(j);
+            }
+            j = k;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_closing_underscore_run(chars: &[char], start: usize, run_len: usize) -> Option<usize> {
+    let n = chars.len();
+    if start >= n || chars[start].is_whitespace() {
+        return None;
+    }
+    let mut j = start;
+    while j + run_len <= n {
+        if chars[j] == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if chars[j] == '`' {
+            let mut t = 1;
+            while j + t < n && chars[j + t] == '`' {
+                t += 1;
+            }
+            if let Some(close_tick) = find_closing_backticks(chars, j + t, t) {
+                j = close_tick + t;
+            } else {
+                j += t;
+            }
+            continue;
+        }
+        if chars[j] == '_' {
+            let mut k = j;
+            while k < n && chars[k] == '_' {
+                k += 1;
+            }
+            if k - j == run_len && j > start && !chars[j - 1].is_whitespace() {
+                let right_ok = k == n || !chars[k].is_ascii_alphanumeric();
+                if right_ok {
+                    return Some(j);
+                }
+            }
+            j = k;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn find_closing_single_emphasis(chars: &[char], start: usize, marker: char) -> Option<usize> {
+    let n = chars.len();
+    let mut j = start;
+    while j < n {
+        if chars[j] == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if chars[j] == '`' {
+            let mut t = 1;
+            while j + t < n && chars[j + t] == '`' {
+                t += 1;
+            }
+            if let Some(close_tick) = find_closing_backticks(chars, j + t, t) {
+                j = close_tick + t;
+            } else {
+                j += t;
+            }
+            continue;
+        }
+        if chars[j] == marker {
+            let mut k = j;
+            while k < n && chars[k] == marker {
+                k += 1;
+            }
+            let run = k - j;
+            if run == 1 {
+                if marker == '*' && is_star_dot_glob(chars, j) {
+                    j = k;
+                    continue;
+                }
+                if j > start && !chars[j - 1].is_whitespace() {
+                    let right_ok = k == n
+                        || (!chars[k].is_ascii_alphanumeric()
+                            && (marker != '_' || chars[k] != '_'));
+                    if right_ok {
+                        return Some(j);
+                    }
+                }
+            } else if run == 3 && marker == '*' && j > start && !chars[j - 1].is_whitespace() {
+                let right_ok = k == n || !chars[k].is_ascii_alphanumeric();
+                if right_ok {
+                    return Some(k - 1);
+                }
+            }
+            j = k;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn collapse_notify_spaces(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_space = false;
+    for ch in s.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() && !in_space {
+                out.push(' ');
+                in_space = true;
+            }
+        } else {
+            out.push(ch);
+            in_space = false;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1048,6 +1702,81 @@ mod tests {
                 ("Chart", "/v1/attachments/up_chart.png"),
                 ("Clip", "/v1/attachments/up_clip.mp4")
             ]
+        );
+    }
+
+    #[test]
+    fn test_strip_markdown_for_notification_and_toast() {
+        let cases = [
+            (
+                "收到，这是截至 **台北时间今天(12月3日) 16:50** 的全员进度汇总：\n\n### 📋 各模块进展\n- **后端**：已完成",
+                "收到，这是截至 台北时间今天(12月3日) 16:50 的全员进度汇总： 📋 各模块进展 后端：已完成",
+            ),
+            (
+                "收到，这是截至 **台北时间今天(12月3日) 16:50** 的全员进度汇总：   ### 📋 ...",
+                "收到，这是截至 台北时间今天(12月3日) 16:50 的全员进度汇总： 📋 ...",
+            ),
+            (
+                "***紧急*** 与 **外层 *内层*** 与 *外层 **内层*** 与 **foo****bar**",
+                "紧急 与 外层 内层 与 外层 内层 与 foobar",
+            ),
+            (
+                "> ## **今日汇报** ##\n---\n- [x] **任务A**\n* *任务B*\n1. ~~旧步骤~~ 新步骤\n| 成员 | 状态 |\n| --- | :---: |\n| Alice | **完成** |",
+                "今日汇报 任务A 任务B 1. 旧步骤 新步骤 成员 状态 Alice 完成",
+            ),
+            (
+                "已修复 `foo_bar` 中的 `2 * 3` 问题：\n```go\nfmt.Println(\"ok\")\n```\n详见 `__init__`",
+                "已修复 foo_bar 中的 2 * 3 问题： fmt.Println(\"ok\") 详见 __init__",
+            ),
+            (
+                "查看 [Rust 文档](https://en.wikipedia.org/wiki/Rust_(programming_language) \"Wiki\")、![架构图](/v1/attachments/arch.png)、![](https://example.com/empty.png) 与 [步骤1](已完成)",
+                "查看 Rust 文档、架构图、 与 [步骤1](已完成)",
+            ),
+            (
+                "已完成检查，**核心改动包括重构认证模块和详见 [完整周报](https://docs.example.com/rep…",
+                "已完成检查，核心改动包括重构认证模块和详见 完整周报…",
+            ),
+            (
+                "结果 2 * 3 = 6，2**10 = 1024，检查 *.go、*.ts、**/*.tmp、src/**/dist、user_profile_id 与 #42 (C#)",
+                "结果 2 * 3 = 6，2**10 = 1024，检查 *.go、*.ts、**/*.tmp、src/**/dist、user_profile_id 与 #42 (C#)",
+            ),
+            (
+                "**注意：**/etc/hosts 和 **/var/log/app.log**",
+                "注意：/etc/hosts 和 /var/log/app.log",
+            ),
+            (
+                "*注：请检查 *.go 文件*",
+                "注：请检查 *.go 文件",
+            ),
+            ("  \n\t  \n---", ""),
+        ];
+
+        for (input, expected) in cases {
+            let actual = strip_markdown_for_notification(input);
+            assert_eq!(actual, expected, "failed for input: {input}");
+            assert_eq!(
+                strip_markdown_for_notification(&actual),
+                actual,
+                "not idempotent for: {actual}"
+            );
+        }
+
+        assert_eq!(
+            strip_markdown_for_notification("这是 __重要__ 与 _斜体_<br/>以及 foo\\_bar 和 \\*星号"),
+            "这是 重要 与 斜体 以及 foo_bar 和 *星号"
+        );
+
+        assert_eq!(
+            format_notification_toast(
+                "**幕僚长** 已回复",
+                "收到，这是截至 **台北时间今天(12月3日) 16:50** 的全员进度汇总：   ### 📋 ...",
+                "：",
+            ),
+            "幕僚长 已回复：收到，这是截至 台北时间今天(12月3日) 16:50 的全员进度汇总： 📋 ..."
+        );
+        assert_eq!(
+            format_notification_toast("幕僚长 已回复", "  ---\n", "："),
+            "幕僚长 已回复"
         );
     }
 }

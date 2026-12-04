@@ -83,23 +83,23 @@ class LiquidGlassDrawable(
             bodyPaint.shader = LinearGradient(
                 left, top, left, bottom,
                 if (hasLiveBackdropBlur) {
-                    intArrayOf(0xDA252732.toInt(), 0xCC1C1E28.toInt(), 0xD621232E.toInt())
+                    intArrayOf(0xE8323232.toInt(), 0xDC2A2A2A.toInt(), 0xE42F2F2F.toInt())
                 } else {
-                    intArrayOf(0xE2242630.toInt(), 0xD41B1D26.toInt(), 0xDD20222C.toInt())
+                    intArrayOf(0xEE323232.toInt(), 0xE22A2A2A.toInt(), 0xEA2F2F2F.toInt())
                 },
                 floatArrayOf(0f, 0.52f, 1f),
                 Shader.TileMode.CLAMP,
             )
             meniscusPaint.shader = LinearGradient(
                 left, top, left, top + h * 0.48f,
-                0x20FFFFFF,
+                0x1AFFFFFF,
                 0x00FFFFFF,
                 Shader.TileMode.CLAMP,
             )
-            innerGlowPaint.color = 0x14FFFFFF
+            innerGlowPaint.color = 0x12FFFFFF
             rimPaint.shader = LinearGradient(
                 left, top, right, bottom,
-                intArrayOf(0x3CFFFFFF, 0x14FFFFFF, 0x2AFFFFFF),
+                intArrayOf(0x30FFFFFF, 0x12FFFFFF, 0x22FFFFFF),
                 floatArrayOf(0f, 0.5f, 1f),
                 Shader.TileMode.CLAMP,
             )
@@ -107,23 +107,23 @@ class LiquidGlassDrawable(
             bodyPaint.shader = LinearGradient(
                 left, top, left, bottom,
                 if (hasLiveBackdropBlur) {
-                    intArrayOf(0xEEFFFFFF.toInt(), 0xE3FCFCFE.toInt(), 0xEAF8F9FB.toInt())
+                    intArrayOf(0xFAFFFFFF.toInt(), 0xF6FFFFFF.toInt(), 0xFAFFFFFF.toInt())
                 } else {
-                    intArrayOf(0xF2FFFFFF.toInt(), 0xE8FCFCFE.toInt(), 0xEEF8F9FB.toInt())
+                    intArrayOf(0xFCFFFFFF.toInt(), 0xF8FFFFFF.toInt(), 0xFCFFFFFF.toInt())
                 },
                 floatArrayOf(0f, 0.52f, 1f),
                 Shader.TileMode.CLAMP,
             )
             meniscusPaint.shader = LinearGradient(
                 left, top, left, top + h * 0.48f,
-                0x60FFFFFF.toInt(),
+                0x48FFFFFF.toInt(),
                 0x00FFFFFF,
                 Shader.TileMode.CLAMP,
             )
-            innerGlowPaint.color = 0x38FFFFFF
+            innerGlowPaint.color = 0x30FFFFFF
             rimPaint.shader = LinearGradient(
                 left, top, right, bottom,
-                intArrayOf(0xDCFFFFFF.toInt(), 0x14000000, 0xB0FFFFFF.toInt()),
+                intArrayOf(0xECFFFFFF.toInt(), 0x0A000000, 0xC8FFFFFF.toInt()),
                 floatArrayOf(0f, 0.5f, 1f),
                 Shader.TileMode.CLAMP,
             )

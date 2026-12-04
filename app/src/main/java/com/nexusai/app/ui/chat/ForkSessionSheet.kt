@@ -23,6 +23,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
+import com.nexusai.app.core.L
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.fontMedium
@@ -54,6 +55,7 @@ object ForkSessionSheet {
         val currentProject = AppStore.projects.firstOrNull { it.id == sourceSession.projectId }
         val defaultNewProjName = sourceSession.title
             .removeSuffix(" · 分叉")
+            .removeSuffix(" · Fork")
             .trim()
             .take(8)
             .ifEmpty { "nexus" } + "-branch"
@@ -92,7 +94,7 @@ object ForkSessionSheet {
             orientation = LinearLayout.VERTICAL
             addView(
                 TextView(context).apply {
-                    text = "分叉会话"
+                    text = L("分叉会话", "Fork Thread")
                     textSize = 18f
                     typeface = fontSemibold
                     setTextColor(p.textPrimary)
@@ -100,7 +102,10 @@ object ForkSessionSheet {
             )
             addView(
                 TextView(context).apply {
-                    text = "保留至此节点共 $sliceCount 条消息 · 继承 ${sourceSession.modelName}"
+                    text = L(
+                        "保留至此节点共 $sliceCount 条消息 · 继承 ${sourceSession.modelName}",
+                        "Keep $sliceCount message${if (sliceCount == 1) "" else "s"} up to here · ${sourceSession.modelName}",
+                    )
                     textSize = 12f
                     typeface = fontRegular
                     setTextColor(p.textMuted)
@@ -113,7 +118,7 @@ object ForkSessionSheet {
         headerRow.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         headerRow.addView(
             TextView(context).apply {
-                text = "取消"
+                text = L("取消", "Cancel")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.textSecondary)
@@ -148,7 +153,6 @@ object ForkSessionSheet {
         fun buildActionOptionCard(
             icon: AppIcon,
             title: String,
-            subtitle: String,
             trailingIcon: AppIcon,
             onClick: () -> Unit,
         ): LinearLayout {
@@ -173,32 +177,15 @@ object ForkSessionSheet {
             }
             card.addView(iconBadge, LinearLayout.LayoutParams(context.dp(38f), context.dp(38f)).apply { marginEnd = context.dp(12f) })
 
-            val textCol = LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(
-                    TextView(context).apply {
-                        text = title
-                        textSize = 15f
-                        typeface = fontSemibold
-                        setTextColor(p.textPrimary)
-                    },
-                )
-                addView(
-                    TextView(context).apply {
-                        text = subtitle
-                        textSize = 12f
-                        typeface = fontRegular
-                        setTextColor(p.textMuted)
-                    },
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ).apply {
-                        topMargin = context.dp(2f)
-                    },
-                )
-            }
-            card.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            card.addView(
+                TextView(context).apply {
+                    text = title
+                    textSize = 15f
+                    typeface = fontSemibold
+                    setTextColor(p.textPrimary)
+                },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+            )
             card.addView(
                 ImageView(context).apply {
                     layoutParams = LinearLayout.LayoutParams(context.dp(16f), context.dp(16f)).apply {
@@ -212,19 +199,13 @@ object ForkSessionSheet {
 
         // Option 1: Fork to new session in current project (or standalone if projectless)
         val sameScopeTitle = if (currentProject != null) {
-            "分叉到当前项目新会话"
+            L("在「${currentProject.name}」新建分叉会话", "Fork to a new chat in \"${currentProject.name}\"")
         } else {
-            "分叉为新独立对话"
-        }
-        val sameScopeSubtitle = if (currentProject != null) {
-            "在当前项目「${currentProject.name}」内新建分支会话"
-        } else {
-            "在「独立会话」中新建分支会话"
+            L("分叉为新独立对话", "Fork as New Standalone Chat")
         }
         val optionCurrentProject = buildActionOptionCard(
             icon = AppIcon.FORK,
             title = sameScopeTitle,
-            subtitle = sameScopeSubtitle,
             trailingIcon = AppIcon.CHEVRON_RIGHT,
         ) {
             AppStore.forkSessionFromMessage(
@@ -232,8 +213,15 @@ object ForkSessionSheet {
                 upToMessageId = upToMessage.id,
                 targetProjectId = sourceSession.projectId,
             )
-            val scopeName = currentProject?.name ?: "独立会话"
-            Toast.makeText(context, "已在「$scopeName」新建分叉会话（$sliceCount 条消息）", Toast.LENGTH_SHORT).show()
+            val scopeName = currentProject?.name ?: L("独立会话", "Standalone")
+            Toast.makeText(
+                context,
+                L(
+                    "已在「$scopeName」新建分叉会话（$sliceCount 条消息）",
+                    "Forked $sliceCount message${if (sliceCount == 1) "" else "s"} in \"$scopeName\"",
+                ),
+                Toast.LENGTH_SHORT,
+            ).show()
             dialog.dismiss()
         }
         contentCol.addView(
@@ -267,30 +255,11 @@ object ForkSessionSheet {
         }
         optionOtherOrNewCard.addView(folderBadge, LinearLayout.LayoutParams(context.dp(38f), context.dp(38f)).apply { marginEnd = context.dp(12f) })
         optionOtherOrNewCard.addView(
-            LinearLayout(context).apply {
-                orientation = LinearLayout.VERTICAL
-                addView(
-                    TextView(context).apply {
-                        text = "分叉到新或其他项目"
-                        textSize = 15f
-                        typeface = fontSemibold
-                        setTextColor(p.textPrimary)
-                    },
-                )
-                addView(
-                    TextView(context).apply {
-                        text = "新建项目承接分支，或选择其他已有项目"
-                        textSize = 12f
-                        typeface = fontRegular
-                        setTextColor(p.textMuted)
-                    },
-                    LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                    ).apply {
-                        topMargin = context.dp(2f)
-                    },
-                )
+            TextView(context).apply {
+                text = L("分叉到新或其他项目", "Fork to New or Another Project")
+                textSize = 15f
+                typeface = fontSemibold
+                setTextColor(p.textPrimary)
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -326,7 +295,10 @@ object ForkSessionSheet {
             setPadding(context.dp(12f), context.dp(8f), context.dp(8f), context.dp(8f))
         }
         val newProjInput = EditText(context).apply {
-            hint = "新项目名称（默认：$defaultNewProjName）"
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                isAutoHandwritingEnabled = false
+            }
+            hint = L("新项目名称（默认：$defaultNewProjName）", "New project name (default: $defaultNewProjName)")
             textSize = 13.5f
             typeface = fontRegular
             background = null
@@ -336,7 +308,7 @@ object ForkSessionSheet {
             setPadding(context.dp(4f), context.dp(6f), context.dp(8f), context.dp(6f))
         }
         val createForkBtn = TextView(context).apply {
-            text = "新建并分叉"
+            text = L("新建并分叉", "Create & Fork")
             textSize = 12.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -350,7 +322,14 @@ object ForkSessionSheet {
                     upToMessageId = upToMessage.id,
                     newProjectName = name,
                 )
-                Toast.makeText(context, "已新建项目「${proj.name}」并分叉 $sliceCount 条消息", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    L(
+                        "已新建项目「${proj.name}」并分叉 $sliceCount 条消息",
+                        "Created project \"${proj.name}\" & forked $sliceCount message${if (sliceCount == 1) "" else "s"}",
+                    ),
+                    Toast.LENGTH_SHORT,
+                ).show()
                 dialog.dismiss()
             }
         }
@@ -359,7 +338,7 @@ object ForkSessionSheet {
 
         targetPickerContainer.addView(
             TextView(context).apply {
-                text = "新建项目承接分支"
+                text = L("新建项目承接分支", "Create New Project")
                 textSize = 12f
                 typeface = fontMedium
                 setTextColor(p.textMuted)
@@ -375,7 +354,7 @@ object ForkSessionSheet {
         if (orderedProjects.isNotEmpty()) {
             targetPickerContainer.addView(
                 TextView(context).apply {
-                    text = "选择已有项目"
+                    text = L("选择已有项目", "Existing Projects")
                     textSize = 12f
                     typeface = fontMedium
                     setTextColor(p.textMuted)
@@ -402,7 +381,7 @@ object ForkSessionSheet {
                             upToMessageId = upToMessage.id,
                             targetProjectId = proj.id,
                         )
-                        Toast.makeText(context, "已分叉到项目「${proj.name}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, L("已分叉到项目「${proj.name}」", "Forked to project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
                         dialog.dismiss()
                     }
                 }
@@ -418,7 +397,7 @@ object ForkSessionSheet {
                     orientation = LinearLayout.VERTICAL
                     addView(
                         TextView(context).apply {
-                            text = if (isCurrentProj) "${proj.name}（当前）" else proj.name
+                            text = if (isCurrentProj) L("${proj.name}（当前）", "${proj.name} (Current)") else proj.name
                             textSize = 14f
                             typeface = fontMedium
                             setTextColor(p.textPrimary)
@@ -440,7 +419,7 @@ object ForkSessionSheet {
                 projRow.addView(projInfoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 projRow.addView(
                     TextView(context).apply {
-                        text = "分叉至此"
+                        text = L("分叉至此", "Fork Here")
                         textSize = 12f
                         typeface = fontMedium
                         setTextColor(p.accent)

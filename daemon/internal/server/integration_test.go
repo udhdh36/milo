@@ -853,4 +853,78 @@ func TestAttachmentHTTPStreamingRangeChunkedAndWSRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPairLandingRespectsAcceptLanguageAndAppLanguage(t *testing.T) {
+	srv, hs := setupTestServer(t)
+
+	// 1. Default ZH_CN without Accept-Language renders Chinese landing page.
+	reqZh, _ := http.NewRequest(http.MethodGet, hs.URL+"/pair", nil)
+	respZh, err := http.DefaultClient.Do(reqZh)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyZh, _ := io.ReadAll(respZh.Body)
+	respZh.Body.Close()
+	if !strings.Contains(string(bodyZh), "连接 Milo 电脑工作区") {
+		t.Fatalf("expected Chinese pair landing page by default, got: %s", string(bodyZh))
+	}
+
+	// 2. English Accept-Language header renders English landing page.
+	reqEnHdr, _ := http.NewRequest(http.MethodGet, hs.URL+"/pair", nil)
+	reqEnHdr.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	respEnHdr, err := http.DefaultClient.Do(reqEnHdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyEnHdr, _ := io.ReadAll(respEnHdr.Body)
+	respEnHdr.Body.Close()
+	if !strings.Contains(string(bodyEnHdr), "Connect to Milo Desktop Workspace") {
+		t.Fatalf("expected English pair landing page for en-US Accept-Language, got: %s", string(bodyEnHdr))
+	}
+
+	// 3. Switching daemon settings.appLanguage to EN switches /pair even without Accept-Language.
+	enParams, _ := json.Marshal(proto.ExecutionSettings{
+		DefaultWorkspaceIsolation: "WORKTREE",
+		DefaultProjectsRootPath:   "~/Workspace",
+		WorktreeLocationMode:      "CENTRAL_CACHE",
+		DefaultBranchPrefix:       "feat/",
+		MidTurnSendMode:           "QUEUE",
+		AppLanguage:               "EN",
+	})
+	rpcRes := srv.executeSyncRPC(proto.RpcEnvelope{Type: "req", ID: "lang_en", Method: "settings.update", Params: enParams})
+	if rpcRes.OK == nil || !*rpcRes.OK {
+		t.Fatalf("settings.update failed: %s", rpcRes.Error)
+	}
+	reqEnSetting, _ := http.NewRequest(http.MethodGet, hs.URL+"/pair", nil)
+	respEnSetting, err := http.DefaultClient.Do(reqEnSetting)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bodyEnSetting, _ := io.ReadAll(respEnSetting.Body)
+	respEnSetting.Body.Close()
+	if !strings.Contains(string(bodyEnSetting), "Connect to Milo Desktop Workspace") {
+		t.Fatalf("expected English pair landing page when daemon appLanguage=EN, got: %s", string(bodyEnSetting))
+	}
+
+	for _, page := range []struct {
+		body []byte
+		open string
+		copy string
+	}{
+		{bodyZh, "打开 Milo App", "复制配对链接"},
+		{bodyEnHdr, "Open Milo App", "Copy Pairing Link"},
+		{bodyEnSetting, "Open Milo App", "Copy Pairing Link"},
+	} {
+		for _, markup := range []string{
+			`id="openBtn" class="btn" href="milo://pair">` + page.open + `</a>`,
+			`id="copyBtn" class="btn sub" type="button">` + page.copy + `</button>`,
+			`"milo://pair" + (window.location.hash || window.location.search || "")`,
+		} {
+			if !bytes.Contains(page.body, []byte(markup)) {
+				t.Errorf("pairing page missing %q", markup)
+			}
+		}
+	}
+}
+
+
 var _ *ecdh.PrivateKey

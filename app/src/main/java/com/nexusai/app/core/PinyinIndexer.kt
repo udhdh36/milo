@@ -157,6 +157,30 @@ object PinyinIndexer {
         return sb.toString()
     }
 
+    /**
+     * Returns compact uppercase ASCII + CJK pinyin initials for fast fuzzy search matching
+     * (e.g. "幕僚长" -> "MLZ", "代码沙盒" -> "DMSH").
+     */
+    fun initialsKey(text: String): String {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return ""
+        val sb = StringBuilder(trimmed.length)
+        for (ch in trimmed) {
+            when {
+                ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' -> sb.append(ch.uppercaseChar())
+                isCjk(ch) -> {
+                    val init = commonInitialMap[ch]
+                        ?: icuTransliterateFn?.invoke(ch.toString())?.trim()?.firstOrNull()?.uppercaseChar()?.toString()
+                        ?: cjkBoundaryBucket(ch.toString())
+                    if (init.isNotEmpty() && init[0] in 'A'..'Z') {
+                        sb.append(init[0])
+                    }
+                }
+            }
+        }
+        return sb.toString()
+    }
+
     private fun isCjk(ch: Char): Boolean {
         val code = ch.code
         return (code in 0x4E00..0x9FFF) || (code in 0x3400..0x4DBF)

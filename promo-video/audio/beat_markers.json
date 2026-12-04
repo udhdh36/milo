@@ -1,0 +1,112 @@
+{
+  "bpm": 128.0,
+  "fps": 60,
+  "durationSec": 45.0,
+  "markers": [
+    {
+      "event": "act1_mascot_blink",
+      "sec": 2.8125,
+      "frame60": 169
+    },
+    {
+      "event": "act1_phone_sweep",
+      "sec": 3.75,
+      "frame60": 225
+    },
+    {
+      "event": "act1_e2ee_lock",
+      "sec": 5.625,
+      "frame60": 338
+    },
+    {
+      "event": "act2_composer_expand",
+      "sec": 7.5,
+      "frame60": 450
+    },
+    {
+      "event": "act2_model_claude",
+      "sec": 8.4375,
+      "frame60": 506
+    },
+    {
+      "event": "act2_model_codex",
+      "sec": 8.90625,
+      "frame60": 534
+    },
+    {
+      "event": "act2_model_gemini",
+      "sec": 9.375,
+      "frame60": 562
+    },
+    {
+      "event": "act2_model_ollama",
+      "sec": 9.84375,
+      "frame60": 591
+    },
+    {
+      "event": "act2_reasoning_expand",
+      "sec": 11.25,
+      "frame60": 675
+    },
+    {
+      "event": "act3_approval_popup",
+      "sec": 15.0,
+      "frame60": 900
+    },
+    {
+      "event": "act3_silence_start",
+      "sec": 22.03125,
+      "frame60": 1322
+    },
+    {
+      "event": "act4_main_drop_allow_click",
+      "sec": 22.5,
+      "frame60": 1350
+    },
+    {
+      "event": "act4a_grokbot_strobe",
+      "sec": 22.5,
+      "frame60": 1350
+    },
+    {
+      "event": "act4a_bot_roundtable",
+      "sec": 24.375,
+      "frame60": 1462
+    },
+    {
+      "event": "act4a_miniprograms_pulldown",
+      "sec": 26.25,
+      "frame60": 1575
+    },
+    {
+      "event": "act4a_browser_takeover",
+      "sec": 28.125,
+      "frame60": 1688
+    },
+    {
+      "event": "act4b_panel_pulldown",
+      "sec": 30.0,
+      "frame60": 1800
+    },
+    {
+      "event": "act4b_tibo_snap",
+      "sec": 32.8125,
+      "frame60": 1969
+    },
+    {
+      "event": "act4b_theme_flips",
+      "sec": 33.75,
+      "frame60": 2025
+    },
+    {
+      "event": "act5_outro_start",
+      "sec": 37.5,
+      "frame60": 2250
+    },
+    {
+      "event": "act5_final_wink",
+      "sec": 43.125,
+      "frame60": 2588
+    }
+  ]
+}

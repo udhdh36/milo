@@ -1767,10 +1767,10 @@ private struct CodeBlockView: View {
             HStack(spacing: 8) {
                 Text(language ?? "code")
                     .font(.system(size: MiloTypography.sm, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Color(hex: "#A6ABB8"))
+                    .foregroundStyle(Color(hex: "#B4B4B4"))
                 Text(L("\(codeEntry.lineCount) 行", codeEntry.lineCount == 1 ? "1 line" : "\(codeEntry.lineCount) lines"))
                     .font(.system(size: MiloTypography.xs))
-                    .foregroundStyle(Color(hex: "#7F8794"))
+                    .foregroundStyle(Color(hex: "#8E8E8E"))
                 Spacer()
                 Button {
                     NSPasteboard.general.clearContents()
@@ -1789,7 +1789,7 @@ private struct CodeBlockView: View {
                         Text(copied ? L("已复制", "Copied") : L("复制", "Copy"))
                             .font(.system(size: MiloTypography.sm, weight: .medium))
                     }
-                    .foregroundStyle(copied ? palette.heroAccent : Color(hex: "#D9E1EB"))
+                    .foregroundStyle(copied ? palette.heroAccent : Color(hex: "#ECECEC"))
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
                     .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
@@ -1962,6 +1962,10 @@ public struct MarkdownContentView: View, Equatable {
         let effectiveAccentHex = accentHex ?? palette.accentHex
         let bodySize = MiloTypography.chat(fontScale)
         let units = groupBlocksIntoRenderUnits(cachedParseMarkdownBlocks(text))
+        let siblingMediaAttachments: [ComposerAttachment] = units.compactMap { unit in
+            guard case .media(let mediaId, let alt, let target) = unit else { return nil }
+            return MarkdownInlineMediaBlockView.makeAttachment(mediaId: mediaId, alt: alt, target: target)
+        }
 
         VStack(alignment: .leading, spacing: 10) {
             ForEach(units) { unit in
@@ -2125,7 +2129,7 @@ public struct MarkdownContentView: View, Equatable {
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
 
                 case .divider, .media:
-                    MarkdownAuxUnitView(unit: unit)
+                    MarkdownAuxUnitView(unit: unit, siblingMedia: siblingMediaAttachments)
 
                 case .table(_, let headers, let rows):
                     let grid = markdownTableGrid(
@@ -2171,11 +2175,12 @@ public struct MarkdownContentView: View, Equatable {
 private struct MarkdownAuxUnitView: View {
     @Environment(\.miloPalette) private var palette
     let unit: MarkdownRenderUnit
+    let siblingMedia: [ComposerAttachment]
 
     var body: some View {
         switch unit {
         case .media(let mediaId, let alt, let target):
-            MarkdownInlineMediaBlockView(mediaId: mediaId, alt: alt, target: target)
+            MarkdownInlineMediaBlockView(mediaId: mediaId, alt: alt, target: target, siblingMedia: siblingMedia)
         default:
             Rectangle()
                 .fill(palette.border)
@@ -2190,14 +2195,15 @@ private struct MarkdownInlineMediaBlockView: View {
     let mediaId: Int
     let alt: String
     let target: String
+    let siblingMedia: [ComposerAttachment]
 
     @State private var showLightbox = false
 
-    private var synthesizedAttachment: ComposerAttachment {
+    static func makeAttachment(mediaId: Int, alt: String, target: String) -> ComposerAttachment {
         let lower = target.lowercased()
         let pathOnly = lower.split(separator: "?").first.map(String.init) ?? lower
         let ext = (pathOnly as NSString).pathExtension
-        let isVid = ["mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp"].contains(ext)
+        let isVid = ["mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "mpeg", "mpg"].contains(ext)
         let isImg = ["png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp", "tiff"].contains(ext)
             || lower.hasPrefix("data:image/")
             || (!isVid && (lower.hasPrefix("http://") || lower.hasPrefix("https://") || lower.contains("/v1/attachments/")))
@@ -2219,8 +2225,14 @@ private struct MarkdownInlineMediaBlockView: View {
         )
     }
 
+    private var synthesizedAttachment: ComposerAttachment {
+        Self.makeAttachment(mediaId: mediaId, alt: alt, target: target)
+    }
+
     var body: some View {
         let att = synthesizedAttachment
+        let gallery = siblingMedia.isEmpty ? [att] : siblingMedia
+        let initialIdx = gallery.firstIndex(where: { $0.id == att.id }) ?? 0
         VStack(alignment: .leading, spacing: 5) {
             CachedAttachmentImageView(
                 attachment: att,
@@ -2238,7 +2250,7 @@ private struct MarkdownInlineMediaBlockView: View {
             }
         }
         .sheet(isPresented: $showLightbox) {
-            AttachmentLightboxSheet(attachment: att) {
+            AttachmentLightboxSheet(attachments: gallery, initialIndex: initialIdx) {
                 showLightbox = false
             }
             .environment(\.miloPalette, palette)

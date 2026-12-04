@@ -70,75 +70,83 @@ enum class BotAvatarEyeStyle(val wireKey: String) {
  * 54 hand-crafted, silky kinetic actions for the 50 borderless animal mascots.
  * Covers both 20+ live work states and text-content emotional expressions, composable with 10 vector eye styles.
  */
-enum class BotAvatarAction(val labelZh: String, val naturalCycleSec: Double, val wireKey: String) {
+enum class BotAvatarAction(
+    val labelZh: String,
+    val labelEn: String,
+    val naturalCycleSec: Double,
+    val wireKey: String,
+) {
     // A. Acknowledge & Greeting (5)
-    PERK_UP("机灵竖耳", 1.5, "perk_up"),
-    WINK_GREET("俏皮眨眼", 1.7, "wink_greet"),
-    HAPPY_NOD("元气点头", 1.4, "happy_nod"),
-    EXCITED_HOP("开心小跳", 1.5, "excited_hop"),
-    BOW_POLITE("礼貌微躬", 1.8, "bow_polite"),
+    PERK_UP("机灵竖耳", "Perking Up", 1.5, "perk_up"),
+    WINK_GREET("俏皮眨眼", "Playful Wink", 1.7, "wink_greet"),
+    HAPPY_NOD("元气点头", "Happy Nod", 1.4, "happy_nod"),
+    EXCITED_HOP("开心小跳", "Excited Hop", 1.5, "excited_hop"),
+    BOW_POLITE("礼貌微躬", "Polite Bow", 1.8, "bow_polite"),
 
     // B. Thinking & Reasoning (8)
-    PONDER_GAZE("托腮沉思", 3.6, "ponder_gaze"),
-    EYES_DART_ANALYZE("高速权衡", 2.8, "eyes_dart_analyze"),
-    HEAD_TILT_CURIOUS("歪头杀", 2.6, "head_tilt_curious"),
-    SQUINT_SUSPICIOUS("眯眼审视", 2.8, "squint_suspicious"),
-    CHIN_SWAY("慢摇琢磨", 3.2, "chin_sway"),
-    DEEP_BREATH("深吸酝酿", 3.4, "deep_breath"),
-    EUREKA_SPARK("灵光一现", 1.8, "eureka_spark"),
-    BRAIN_ORBIT("脑洞转圈", 3.0, "brain_orbit"),
+    PONDER_GAZE("托腮沉思", "Deep Ponder", 3.6, "ponder_gaze"),
+    EYES_DART_ANALYZE("高速权衡", "Quick Analysis", 2.8, "eyes_dart_analyze"),
+    HEAD_TILT_CURIOUS("歪头杀", "Curious Tilt", 2.6, "head_tilt_curious"),
+    SQUINT_SUSPICIOUS("眯眼审视", "Close Inspection", 2.8, "squint_suspicious"),
+    CHIN_SWAY("慢摇琢磨", "Thoughtful Sway", 3.2, "chin_sway"),
+    DEEP_BREATH("深吸酝酿", "Deep Breath", 3.4, "deep_breath"),
+    EUREKA_SPARK("灵光一现", "Eureka Spark", 1.8, "eureka_spark"),
+    BRAIN_ORBIT("脑洞转圈", "Brainstorm Orbit", 3.0, "brain_orbit"),
 
     // C. Tool Craft & Working (9)
-    BOOK_SCAN("逐行翻阅", 2.4, "book_scan"),
-    DETECTIVE_SEARCH("侦探检索", 2.6, "detective_search"),
-    CODE_CRAFT("专注敲码", 2.2, "code_craft"),
-    TERMINAL_RHYTHM("终端节拍", 2.0, "terminal_rhythm"),
-    TEST_LAB_CHECK("实验核对", 2.4, "test_lab_check"),
-    BUILD_HAMMER("精工打磨", 1.9, "build_hammer"),
-    WEB_SURF_FLOAT("冲浪查资料", 2.8, "web_surf_float"),
-    DISPATCH_CONDUCT("指挥调度", 2.6, "dispatch_conduct"),
-    SPEED_ZIP("极速冲刺", 1.8, "speed_zip"),
+    BOOK_SCAN("逐行翻阅", "Line-by-Line Scan", 2.4, "book_scan"),
+    DETECTIVE_SEARCH("侦探检索", "Detective Search", 2.6, "detective_search"),
+    CODE_CRAFT("专注敲码", "Code Crafting", 2.2, "code_craft"),
+    TERMINAL_RHYTHM("终端节拍", "Terminal Rhythm", 2.0, "terminal_rhythm"),
+    TEST_LAB_CHECK("实验核对", "Lab Verification", 2.4, "test_lab_check"),
+    BUILD_HAMMER("精工打磨", "Precision Build", 1.9, "build_hammer"),
+    WEB_SURF_FLOAT("冲浪查资料", "Web Surfing", 2.8, "web_surf_float"),
+    DISPATCH_CONDUCT("指挥调度", "Orchestrating", 2.6, "dispatch_conduct"),
+    SPEED_ZIP("极速冲刺", "Turbo Sprint", 1.8, "speed_zip"),
 
     // D. Typing & Expressing (5)
-    TYPING_GROOVE("丝滑打字", 2.0, "typing_groove"),
-    CHATTER_BOUNCE("娓娓道来", 2.2, "chatter_bounce"),
-    WHISPER_LEAN("悄悄靠近", 2.6, "whisper_lean"),
-    SYNC_WAVE("轻盈哼歌", 2.6, "sync_wave"),
-    DOUBLE_WINK_PLAYFUL("左右电眼", 2.0, "double_wink_playful"),
+    TYPING_GROOVE("丝滑打字", "Smooth Typing", 2.0, "typing_groove"),
+    CHATTER_BOUNCE("娓娓道来", "Lively Chatter", 2.2, "chatter_bounce"),
+    WHISPER_LEAN("悄悄靠近", "Whisper Lean", 2.6, "whisper_lean"),
+    SYNC_WAVE("轻盈哼歌", "Humming Along", 2.6, "sync_wave"),
+    DOUBLE_WINK_PLAYFUL("左右电眼", "Double Wink", 2.0, "double_wink_playful"),
 
     // E. Waiting, Celebration & Playful Reactions (8)
-    WAIT_PEEK("乖巧探头", 2.6, "wait_peek"),
-    WAIT_TAP_SWAY("乖巧晃悠", 2.8, "wait_tap_sway"),
-    CELEBRATE_CHEER("欢呼雀跃", 1.7, "celebrate_cheer"),
-    HAPPY_SPIN_POP("开心摇摆", 1.8, "happy_spin_pop"),
-    LOVE_SWOON("害羞开心", 2.0, "love_swoon"),
-    JELLY_WIGGLE("Q弹果冻晃", 1.6, "jelly_wiggle"),
-    GIGGLE_SHIVER("咯咯偷笑", 1.7, "giggle_shiver"),
-    SURPRISE_BOING("吓一跳弹起", 1.6, "surprise_boing"),
+    WAIT_PEEK("乖巧探头", "Patient Peek", 2.6, "wait_peek"),
+    WAIT_TAP_SWAY("乖巧晃悠", "Gentle Sway", 2.8, "wait_tap_sway"),
+    CELEBRATE_CHEER("欢呼雀跃", "Joyful Cheer", 1.7, "celebrate_cheer"),
+    HAPPY_SPIN_POP("开心摇摆", "Happy Wiggle", 1.8, "happy_spin_pop"),
+    LOVE_SWOON("害羞开心", "Blushing Joy", 2.0, "love_swoon"),
+    JELLY_WIGGLE("Q弹果冻晃", "Jelly Wobble", 1.6, "jelly_wiggle"),
+    GIGGLE_SHIVER("咯咯偷笑", "Playful Giggle", 1.7, "giggle_shiver"),
+    SURPRISE_BOING("吓一跳弹起", "Surprise Boing", 1.6, "surprise_boing"),
 
     // F. Idle Life & Quirks (5)
-    IDLE_BREATHE("静谧呼吸", 4.2, "idle_breathe"),
-    COZY_DOZE("打个小盹", 3.4, "cozy_doze"),
-    SNEEZE_POP("阿嚏！", 2.2, "sneeze_pop"),
-    SHY_PEEK("害羞躲猫猫", 2.6, "shy_peek"),
-    STRETCH_YAWN("伸大懒腰", 2.8, "stretch_yawn"),
+    IDLE_BREATHE("静谧呼吸", "Calm Breathing", 4.2, "idle_breathe"),
+    COZY_DOZE("打个小盹", "Cozy Catnap", 3.4, "cozy_doze"),
+    SNEEZE_POP("阿嚏！", "Achoo!", 2.2, "sneeze_pop"),
+    SHY_PEEK("害羞躲猫猫", "Shy Peekaboo", 2.6, "shy_peek"),
+    STRETCH_YAWN("伸大懒腰", "Big Stretch", 2.8, "stretch_yawn"),
 
     // G. High-Clarity Work & Content Expressions (14)
-    HEAD_SHAKE_NO("明确摇头", 1.6, "head_shake_no"),
-    FACEPALM_SIGH("叹气捂脸", 2.5, "facepalm_sigh"),
-    AWKWARD_SWEAT("尴尬擦汗", 2.0, "awkward_sweat"),
-    COMFORT_SWAY("温柔安慰", 3.2, "comfort_sway"),
-    LAUGH_ROLL("前仰后合大笑", 1.6, "laugh_roll"),
-    MIND_BLOWN("大受震撼", 1.9, "mind_blown"),
-    DEBATE_SEESAW("左右权衡", 2.6, "debate_seesaw"),
-    ALERT_RIGID("警觉紧绷", 1.8, "alert_rigid"),
-    SALUTE_NOD("干脆确认", 1.5, "salute_nod"),
-    TOUCHED_BLINK("暖心感动", 2.4, "touched_blink"),
-    COZY_SWAY("惬意慢晃", 3.0, "cozy_sway"),
-    DIFF_COMPARE("左右审阅", 2.4, "diff_compare"),
-    ART_SKETCH("灵感创作", 2.5, "art_sketch"),
-    ROLLBACK_REWIND("时光回溯", 2.0, "rollback_rewind"),
+    HEAD_SHAKE_NO("明确摇头", "Firm Head Shake", 1.6, "head_shake_no"),
+    FACEPALM_SIGH("叹气捂脸", "Facepalm Sigh", 2.5, "facepalm_sigh"),
+    AWKWARD_SWEAT("尴尬擦汗", "Awkward Sweat", 2.0, "awkward_sweat"),
+    COMFORT_SWAY("温柔安慰", "Warm Comfort", 3.2, "comfort_sway"),
+    LAUGH_ROLL("前仰后合大笑", "Roaring Laugh", 1.6, "laugh_roll"),
+    MIND_BLOWN("大受震撼", "Mind Blown", 1.9, "mind_blown"),
+    DEBATE_SEESAW("左右权衡", "Weighing Options", 2.6, "debate_seesaw"),
+    ALERT_RIGID("警觉紧绷", "High Alert", 1.8, "alert_rigid"),
+    SALUTE_NOD("干脆确认", "Crisp Salute", 1.5, "salute_nod"),
+    TOUCHED_BLINK("暖心感动", "Heartfelt Glow", 2.4, "touched_blink"),
+    COZY_SWAY("惬意慢晃", "Cozy Groove", 3.0, "cozy_sway"),
+    DIFF_COMPARE("左右审阅", "Diff Review", 2.4, "diff_compare"),
+    ART_SKETCH("灵感创作", "Creative Sketch", 2.5, "art_sketch"),
+    ROLLBACK_REWIND("时光回溯", "Time Rewind", 2.0, "rollback_rewind"),
     ;
+
+    val label: String
+        get() = L(labelZh, labelEn)
 
     companion object {
         private val byKey: Map<String, BotAvatarAction> = entries.associateBy { it.wireKey }
@@ -339,17 +347,17 @@ object BotAvatarMotionEngine {
             .orEmpty()
             .lowercase()
         return when {
-            phrase == "已读" || phrase.contains("已读") -> BotAvatarMood.ACKNOWLEDGED
-            phrase.contains("查资料") || phrase.contains("联网") || phrase.contains("网页") || phrase.contains("web") -> BotAvatarMood.BROWSING
+            phrase == "已读" || phrase.contains("已读") || phrase == "seen" -> BotAvatarMood.ACKNOWLEDGED
+            phrase.contains("查资料") || phrase.contains("联网") || phrase.contains("网页") || phrase.contains("web") || phrase.contains("brows") -> BotAvatarMood.BROWSING
             phrase.contains("测试") || phrase.contains("test") -> BotAvatarMood.TESTING
-            phrase.contains("构建") || phrase.contains("编译") || phrase.contains("打包") || phrase.contains("build") -> BotAvatarMood.BUILDING
-            phrase.contains("修改") || phrase.contains("编辑") || phrase.contains("写入") || phrase.contains("edit") -> BotAvatarMood.CODING
+            phrase.contains("构建") || phrase.contains("编译") || phrase.contains("打包") || phrase.contains("build") || phrase.contains("compil") -> BotAvatarMood.BUILDING
+            phrase.contains("修改") || phrase.contains("编辑") || phrase.contains("写入") || phrase.contains("edit") || phrase.contains("write") || phrase.contains("modify") -> BotAvatarMood.CODING
             phrase.contains("翻看") || phrase.contains("读取") || phrase.contains("查看") || phrase.contains("read") -> BotAvatarMood.READING
-            phrase.contains("检索") || phrase.contains("搜索") || phrase.contains("查找") || phrase.contains("search") -> BotAvatarMood.SEARCHING
-            phrase.contains("执行命令") || phrase.contains("终端") || phrase.contains("shell") || phrase.contains("命令") -> BotAvatarMood.COMMAND
-            phrase.contains("拆解") || phrase.contains("派单") || phrase.contains("工单") || phrase.contains("协调") || phrase.contains("汇总") -> BotAvatarMood.DISPATCHING
-            phrase.contains("正在输入") || phrase.contains("回复") -> BotAvatarMood.TYPING
-            phrase.contains("思考") || phrase.contains("梳理") || phrase.contains("分析") || phrase.contains("规划") -> BotAvatarMood.THINKING
+            phrase.contains("检索") || phrase.contains("搜索") || phrase.contains("查找") || phrase.contains("search") || phrase.contains("grep") -> BotAvatarMood.SEARCHING
+            phrase.contains("执行命令") || phrase.contains("终端") || phrase.contains("shell") || phrase.contains("命令") || phrase.contains("command") || phrase.contains("terminal") -> BotAvatarMood.COMMAND
+            phrase.contains("拆解") || phrase.contains("派单") || phrase.contains("工单") || phrase.contains("协调") || phrase.contains("汇总") || phrase.contains("dispatch") || phrase.contains("ticket") -> BotAvatarMood.DISPATCHING
+            phrase.contains("正在输入") || phrase.contains("回复") || phrase.contains("typing") || phrase.contains("replying") -> BotAvatarMood.TYPING
+            phrase.contains("思考") || phrase.contains("梳理") || phrase.contains("分析") || phrase.contains("规划") || phrase.contains("think") || phrase.contains("organiz") || phrase.contains("analyz") || phrase.contains("plan") -> BotAvatarMood.THINKING
             hasThinking -> BotAvatarMood.THINKING
             hasProcessSteps -> BotAvatarMood.CODING
             else -> BotAvatarMood.TYPING

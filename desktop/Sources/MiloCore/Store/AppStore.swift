@@ -12,7 +12,9 @@ public struct StudioArtworkItem: Identifiable, Equatable, Sendable {
     public var accentHex: String
     public var createdAt: String
     public var localImagePath: String?
+    public var downloadPath: String?
     public var providerUsed: String?
+    public var createdAtMs: Int64
 
     public init(
         id: String,
@@ -22,7 +24,9 @@ public struct StudioArtworkItem: Identifiable, Equatable, Sendable {
         accentHex: String,
         createdAt: String,
         localImagePath: String? = nil,
-        providerUsed: String? = nil
+        downloadPath: String? = nil,
+        providerUsed: String? = nil,
+        createdAtMs: Int64 = 0
     ) {
         self.id = id
         self.prompt = prompt
@@ -31,7 +35,9 @@ public struct StudioArtworkItem: Identifiable, Equatable, Sendable {
         self.accentHex = accentHex
         self.createdAt = createdAt
         self.localImagePath = localImagePath
+        self.downloadPath = downloadPath
         self.providerUsed = providerUsed
+        self.createdAtMs = createdAtMs
     }
 }
 
@@ -79,6 +85,7 @@ public final class AppStore {
     public var botNavStack: [BotNavEntry] = []
     public var panelNavResetSeq: Int = 0
     public var chatSearchFocusRequestSeq: Int = 0
+    public var emptyGreetingRefreshSeq: Int = 0
     public var showCreateProjectSheet: Bool = false
     public var createProjectMoveSessionId: String? = nil
     public var botScopeAttachments: [String: [ComposerAttachment]] = [:]
@@ -90,6 +97,9 @@ public final class AppStore {
     public var studioNumbers: [String: Int] = [:]
     public var studioArtworks: [StudioArtworkItem] = []
     public var sketchStrokes: [StudioSketchStroke] = []
+    public var recentSearches: [String] = []
+    public var pendingPanelPreviewTileId: String? = nil
+    public var pendingInChatSearchQuery: String? = nil
     public private(set) var isDaemonConnected: Bool = false
     public private(set) var liveOfferExpiresAtUnix: Int64 = 0
     public private(set) var liveModelCatalog: [ModelOption] = []
@@ -204,6 +214,7 @@ public final class AppStore {
             Self.loadSavedHostCredentials(endpoints: &self.hostEndpoints, tokens: &self.hostTokens, pubKeys: &self.hostPubKeys)
             self.loadBotReadWatermarks()
             self.reconcileLoadedBotConversations()
+            self.recentSearches = UserDefaults.standard.stringArray(forKey: Self.recentSearchesKey) ?? []
             self.state.localCacheBytes = Self.computeLocalCacheBytes()
         }
         if !inMemory || liveDaemonURL != nil {
@@ -415,6 +426,7 @@ public final class AppStore {
             sanitizeSessionReplayDuplicates(&restored.sessions[i])
             if restored.sessions[i].isRunning {
                 restored.sessions[i].isRunning = false
+                restored.sessions[i].activeMessageId = nil
                 if restored.sessions[i].parentSessionId != nil && restored.sessions[i].subagentStatus == .RUNNING {
                     restored.sessions[i].subagentStatus = .COMPLETED
                     restored.sessions[i].durationLabel = "已中断"
@@ -570,7 +582,7 @@ public final class AppStore {
         sessionBackStack.removeAll()
         sessionForwardStack.removeAll()
         flushPersistenceNow()
-        showToast(isTestFixture ? "已恢复默认演示数据" : "已重置为干净工作区")
+        showToast(isTestFixture ? L("已恢复默认演示数据", "Restored default demo data") : L("已重置为干净工作区", "Workspace reset to clean state"))
     }
 
     public func flushPendingSimulatedReplies() {
@@ -842,6 +854,24 @@ public final class AppStore {
     public func isSessionOrChildRunning(_ session: ChatSession) -> Bool {
         session.isRunning
             || subagentsForParent(session.id).contains { $0.isRunning || $0.subagentStatus == .RUNNING }
+    }
+
+    public func displaySessionUpdatedAt(
+        _ session: ChatSession,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> String {
+        BotTimeFormat.formatSessionSidebarTime(
+            session,
+            isRunning: isSessionOrChildRunning(session),
+            nowMs: nowMs
+        )
+    }
+
+    public func displayBotConversationLastTime(
+        _ conv: BotConversation,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> String {
+        BotTimeFormat.formatBotConversationTime(conv, nowMs: nowMs)
     }
 
     public func currentSessionModelConfig(sessionIdOverride: String? = nil) -> SessionModelConfig {
@@ -1385,43 +1415,786 @@ public final class AppStore {
         }.map(\.item)
     }
 
-    public func searchWorkspace(query: String, category: SearchCategory = .ALL) -> WorkspaceSearchResult {
+    private static let recentSearchesKey = "milo_desktop_recent_searches_v1"
+    private static let maxRecentSearches = 8
+    private static let maxStudioArtworks = 200
+    public static let dedicatedTabFeatureTargets: Set<String> = [
+        "feat_projects",
+        "feat_chief",
+        "feat_scheduled_tasks",
+        "feat_miniprograms"
+    ]
+    private static let studioArtPaletteHex = [
+        "#3B82F6", "#8B5CF6", "#10B981", "#F59E0B", "#EC4899", "#06B6D4"
+    ]
+
+    public func recordRecentSearch(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var next = recentSearches.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        next.insert(trimmed, at: 0)
+        if next.count > Self.maxRecentSearches {
+            next = Array(next.prefix(Self.maxRecentSearches))
+        }
+        recentSearches = next
+        if !inMemory {
+            UserDefaults.standard.set(next, forKey: Self.recentSearchesKey)
+        }
+    }
+
+    public func removeRecentSearch(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let next = recentSearches.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
+        recentSearches = next
+        if !inMemory {
+            UserDefaults.standard.set(next, forKey: Self.recentSearchesKey)
+        }
+    }
+
+    public func clearRecentSearches() {
+        recentSearches = []
+        if !inMemory {
+            UserDefaults.standard.removeObject(forKey: Self.recentSearchesKey)
+        }
+    }
+
+    public func consumePendingInChatSearchQuery() -> String? {
+        guard let q = pendingInChatSearchQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty else {
+            pendingInChatSearchQuery = nil
+            return nil
+        }
+        pendingInChatSearchQuery = nil
+        return q
+    }
+
+    public func recordStudioArtworkLocal(_ item: StudioArtworkItem) {
+        let normId = item.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normDl = (item.downloadPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let normLocal = (item.localImagePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        var next = studioArtworks.filter { existing in
+            if !normId.isEmpty && existing.id == normId { return false }
+            if !normDl.isEmpty && (existing.downloadPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == normDl { return false }
+            if !normLocal.isEmpty && (existing.localImagePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == normLocal { return false }
+            return true
+        }
+        next.insert(item, at: 0)
+        if next.count > Self.maxStudioArtworks {
+            next = Array(next.prefix(Self.maxStudioArtworks))
+        }
+        studioArtworks = next
+    }
+
+    private func studioArtworkItem(from wire: WireStudioArtwork, existing: StudioArtworkItem?, fallbackIndex: Int) -> StudioArtworkItem {
+        let dl = wire.downloadPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lp = (wire.localPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedLocal: String? = {
+            if let existingPath = existing?.localImagePath, !existingPath.isEmpty, FileManager.default.fileExists(atPath: existingPath) {
+                return existingPath
+            }
+            if !lp.isEmpty { return lp }
+            return existing?.localImagePath
+        }()
+        let accent = existing?.accentHex ?? Self.studioArtPaletteHex[fallbackIndex % Self.studioArtPaletteHex.count]
+        let createdLabel: String = {
+            if wire.createdAtMs > 0 {
+                return BotTimeFormat.separatorLabel(timestampMs: wire.createdAtMs, fallback: "刚刚")
+            }
+            return existing?.createdAt ?? "刚刚"
+        }()
+        return StudioArtworkItem(
+            id: wire.id.isEmpty ? "art_\(wire.createdAtMs)_\(fallbackIndex)" : wire.id,
+            prompt: wire.prompt.isEmpty ? wire.fileName : wire.prompt,
+            styleLabel: wire.style.isEmpty ? L("默认", "Default") : wire.style,
+            aspectLabel: wire.ratio.isEmpty ? "1:1" : wire.ratio,
+            accentHex: accent,
+            createdAt: createdLabel,
+            localImagePath: resolvedLocal,
+            downloadPath: dl.isEmpty ? existing?.downloadPath : dl,
+            providerUsed: (wire.providerUsed?.isEmpty == false) ? wire.providerUsed : existing?.providerUsed,
+            createdAtMs: wire.createdAtMs > 0 ? wire.createdAtMs : (existing?.createdAtMs ?? 0)
+        )
+    }
+
+    internal func replaceRemoteStudioArtworks(_ list: [WireStudioArtwork]) {
+        let existingById = Dictionary(uniqueKeysWithValues: studioArtworks.map { ($0.id, $0) })
+        let existingByDl = Dictionary(
+            studioArtworks.compactMap { item -> (String, StudioArtworkItem)? in
+                let dl = (item.downloadPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return dl.isEmpty ? nil : (dl, item)
+            },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var mapped: [StudioArtworkItem] = []
+        var seen = Set<String>()
+        for (idx, w) in list.enumerated() {
+            let dl = w.downloadPath.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = !dl.isEmpty ? dl : w.id
+            if !key.isEmpty && !seen.insert(key).inserted { continue }
+            let existing = existingById[w.id] ?? (!dl.isEmpty ? existingByDl[dl] : nil)
+            mapped.append(studioArtworkItem(from: w, existing: existing, fallbackIndex: idx))
+        }
+        mapped.sort { $0.createdAtMs > $1.createdAtMs }
+        if mapped.count > Self.maxStudioArtworks {
+            mapped = Array(mapped.prefix(Self.maxStudioArtworks))
+        }
+        studioArtworks = mapped
+    }
+
+    internal func mergeRemoteStudioArtwork(_ wire: WireStudioArtwork) {
+        let dl = wire.downloadPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existing = studioArtworks.first { item in
+            item.id == wire.id || (!dl.isEmpty && (item.downloadPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines) == dl)
+        }
+        let item = studioArtworkItem(from: wire, existing: existing, fallbackIndex: studioArtworks.count)
+        recordStudioArtworkLocal(item)
+    }
+
+    public func openFeatureTile(_ tile: PinnableTile) {
+        if tile.kind == .PROJECT {
+            openProjectOverview(tile.targetId, fromProjectsHub: false)
+            return
+        }
+        switch tile.targetId {
+        case "feat_projects":
+            openProjectsHub()
+            return
+        case "feat_scheduled_tasks":
+            openScheduledTasks()
+            return
+        case "feat_miniprograms":
+            commit { s in
+                s.activeDockId = SeedData.corePanelId
+                s.activePanelSection = PanelSection.miniPrograms.rawValue
+            }
+            return
+        case "feat_chief":
+            if !openChiefConversation() {
+                showToast(L("未找到幕僚长会话，请先在 Bot 页面创建", "Chief of Staff chat not found — create one in Bot first"))
+            }
+            return
+        default:
+            break
+        }
+        let dockId = "dock_\(tile.targetId)"
+        if state.dockItems.contains(where: { $0.id == dockId }) {
+            selectDockItem(dockId)
+        } else {
+            commit { s in
+                s.activeDockId = SeedData.corePanelId
+                s.activePanelSection = PanelSection.workspaces.rawValue
+            }
+            pendingPanelPreviewTileId = tile.targetId
+        }
+    }
+
+    public func openDrawingStudioWithPrompt(_ prompt: String) {
+        let clean = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !clean.isEmpty {
+            studioStrings["ai_prompt"] = clean
+        }
+        let drawingTile = state.pinnableTiles.first { $0.kind == .FEATURE && $0.targetId == "feat_drawing" }
+            ?? SeedData.defaultFeatureTiles.first { $0.targetId == "feat_drawing" }
+        if let tile = drawingTile {
+            openFeatureTile(tile)
+        }
+    }
+
+    // MARK: - Unified 9-Category Global Search
+
+    private static func isImageAttachment(_ att: ComposerAttachment) -> Bool {
+        if att.kind == .IMAGE || att.kind == .CAMERA_PHOTO { return true }
+        let mime = (att.mimeType ?? "").lowercased()
+        if mime.hasPrefix("image/") { return true }
+        let ext = URL(fileURLWithPath: att.name).pathExtension.lowercased()
+        return ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif", "bmp", "svg"].contains(ext)
+    }
+
+    private static func fileExtensionBadge(for name: String, kind: AttachmentKind? = nil, mime: String? = nil) -> String {
+        let ext = URL(fileURLWithPath: name).pathExtension.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if !ext.isEmpty && ext.count <= 6 { return ext }
+        if kind == .VIDEO || (mime ?? "").lowercased().hasPrefix("video/") { return "VIDEO" }
+        if (mime ?? "").lowercased().hasPrefix("audio/") { return "AUDIO" }
+        return "FILE"
+    }
+
+    private static func normalizedMediaDedupKey(remotePath: String?, localPath: String?, fallbackId: String) -> String {
+        let rp = (remotePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rp.isEmpty { return "remote:\(rp.lowercased())" }
+        let lp = (localPath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !lp.isEmpty { return "local:\(lp.lowercased())" }
+        return "id:\(fallbackId)"
+    }
+
+    private static func searchSnippet(in rawText: String, query: String, radius: Int = 26) -> String {
+        let clean = rawText
+            .replacingOccurrences(of: "\r\n", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return "" }
+        guard !query.isEmpty, let range = clean.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) else {
+            return clean.count > 72 ? String(clean.prefix(72)) + "…" : clean
+        }
+        let startOffset = max(0, clean.distance(from: clean.startIndex, to: range.lowerBound) - radius)
+        let startIdx = clean.index(clean.startIndex, offsetBy: startOffset)
+        let remaining = clean.distance(from: startIdx, to: clean.endIndex)
+        let endIdx = clean.index(startIdx, offsetBy: min(remaining, 84))
+        var snippet = String(clean[startIdx..<endIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if startOffset > 0 { snippet = "…" + snippet }
+        if endIdx < clean.endIndex { snippet += "…" }
+        return snippet
+    }
+
+    private static func pinyinInitials(for text: String) -> String {
+        guard !text.isEmpty, text.count <= 48 else { return "" }
+        guard text.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) else { return "" }
+        guard let latin = text.applyingTransform(.toLatin, reverse: false)?
+            .applyingTransform(.stripDiacritics, reverse: false)?
+            .lowercased() else { return "" }
+        var out = ""
+        for token in latin.split(whereSeparator: { !$0.isLetter && !$0.isNumber }) {
+            if let first = token.first {
+                out.append(first)
+            }
+        }
+        return out
+    }
+
+    private static func matchesSearchQuery(_ q: String, candidate: String, allowFuzzy: Bool = false) -> Bool {
+        guard !q.isEmpty else { return true }
+        guard !candidate.isEmpty else { return false }
+        if candidate.range(of: q, options: [.caseInsensitive, .diacriticInsensitive]) != nil {
+            return true
+        }
+        if allowFuzzy {
+            if q.count <= 24 && candidate.count <= 64 && FuzzyMatcher.score(query: q, candidate: candidate) > 0 {
+                return true
+            }
+            if q.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber) }) {
+                let initials = pinyinInitials(for: candidate)
+                if !initials.isEmpty && initials.contains(q.lowercased()) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private func searchBotConversationTitle(_ conv: BotConversation) -> String {
+        let trimmed = conv.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+        if let bot = state.bots.first(where: { $0.id == conv.botId }) {
+            return bot.name
+        }
+        return L("Bot 对话", "Bot Chat")
+    }
+
+    private static func cadenceSearchText(_ cadence: TaskRepeatCadence) -> String {
+        switch cadence {
+        case .DAILY: return "每天 daily"
+        case .WEEKDAYS: return "工作日 weekdays"
+        case .WEEKLY: return "每周 weekly"
+        case .FOUR_HOURS: return "每 4 小时 4 hours"
+        case .ONCE: return "单次 once"
+        }
+    }
+
+    public func searchWorkspace(
+        query: String,
+        category: SearchCategory = .ALL,
+        filters: SearchFilterOptions = SearchFilterOptions()
+    ) -> WorkspaceSearchResult {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let curHost = currentHostId()
         let taskSessionIds = Set(state.scheduledTasks.map(\.sessionId))
-        let projects: [ProjectItem] = (category == .ALL || category == .PROJECTS)
-            ? state.projects.filter { q.isEmpty || FuzzyMatcher.score(query: q, candidate: $0.name) > 0 || FuzzyMatcher.score(query: q, candidate: $0.subtitle) > 0 }
-                .sorted { $0.isPinned && !$1.isPinned }
-            : []
-        let tasks: [ScheduledTaskItem] = (category == .ALL || category == .SCHEDULED_TASKS)
-            ? state.scheduledTasks.filter { q.isEmpty || FuzzyMatcher.score(query: q, candidate: $0.title) > 0 || FuzzyMatcher.score(query: q, candidate: $0.prompt) > 0 }
-            : []
-        let sessions: [ChatSession] = (category == .ALL || category == .SESSIONS)
-            ? state.sessions.filter { sess in
+        let botById = Dictionary(uniqueKeysWithValues: state.bots.map { ($0.id, $0) })
+
+        // 1. CHATS
+        var sessions: [ChatSession] = []
+        var sessionSnippets: [String: String] = [:]
+        if category == .ALL || category == .CHATS {
+            for sess in state.sessions {
                 let isEmptyPlaceholder = sess.messages.isEmpty && sess.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                if isEmptyPlaceholder && taskSessionIds.contains(sess.id) { return false }
-                return !sess.isArchived && sess.parentSessionId == nil
-                    && (!isEmptyPlaceholder || sess.title != "新对话")
-                    && (q.isEmpty || FuzzyMatcher.score(query: q, candidate: sess.title) > 0
-                        || FuzzyMatcher.score(query: q, candidate: sess.draftText) > 0
-                        || sess.messages.contains {
-                            FuzzyMatcher.score(query: q, candidate: $0.text) > 0
-                            || FuzzyMatcher.score(query: q, candidate: $0.codeSnippet ?? "") > 0
-                            || $0.attachments.contains { FuzzyMatcher.score(query: q, candidate: $0.name) > 0 }
-                        })
+                if isEmptyPlaceholder && taskSessionIds.contains(sess.id) { continue }
+                if sess.parentSessionId != nil { continue }
+                if sess.isArchived && !filters.includeArchivedChats { continue }
+                if isEmptyPlaceholder && sess.title == "新对话" { continue }
+
+                if q.isEmpty {
+                    sessions.append(sess)
+                    if let last = sess.messages.last(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                        sessionSnippets[sess.id] = Self.searchSnippet(in: last.text, query: "")
+                    }
+                    continue
+                }
+
+                let titleHit = Self.matchesSearchQuery(q, candidate: sess.title, allowFuzzy: true)
+                let draftHit = Self.matchesSearchQuery(q, candidate: sess.draftText, allowFuzzy: false)
+                var bodySnippet: String? = nil
+                for msg in sess.messages.reversed() {
+                    if Self.matchesSearchQuery(q, candidate: msg.text, allowFuzzy: false) {
+                        bodySnippet = Self.searchSnippet(in: msg.text, query: q)
+                        break
+                    }
+                    if let code = msg.codeSnippet, Self.matchesSearchQuery(q, candidate: code, allowFuzzy: false) {
+                        bodySnippet = Self.searchSnippet(in: code, query: q)
+                        break
+                    }
+                    if let att = msg.attachments.first(where: { Self.matchesSearchQuery(q, candidate: $0.name, allowFuzzy: true) }) {
+                        bodySnippet = L("附件：\(att.name)", "Attachment: \(att.name)")
+                        break
+                    }
+                }
+                if titleHit || draftHit || bodySnippet != nil {
+                    sessions.append(sess)
+                    if let snip = bodySnippet {
+                        sessionSnippets[sess.id] = snip
+                    } else if draftHit {
+                        sessionSnippets[sess.id] = Self.searchSnippet(in: sess.draftText, query: q)
+                    } else if let last = sess.messages.last(where: { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) {
+                        sessionSnippets[sess.id] = Self.searchSnippet(in: last.text, query: "")
+                    }
+                }
+            }
+            sessions.sort { lhs, rhs in
+                if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+                if lhs.isArchived != rhs.isArchived { return !lhs.isArchived }
+                return false
+            }
+        }
+
+        // 2. BOTS (contacts + conversation messages across main, group topics, and direct sideChats)
+        var bots: [BotContact] = []
+        var botMessages: [SearchBotMessageHit] = []
+        if category == .ALL || category == .BOTS {
+            if filters.botScope != .MESSAGES_ONLY {
+                bots = state.bots.filter { bot in
+                    (state.showOtherDevices || bot.hostId == curHost) && (
+                        q.isEmpty
+                            || Self.matchesSearchQuery(q, candidate: bot.name, allowFuzzy: true)
+                            || Self.matchesSearchQuery(q, candidate: bot.handle, allowFuzzy: true)
+                            || Self.matchesSearchQuery(q, candidate: bot.roleTag, allowFuzzy: true)
+                            || Self.matchesSearchQuery(q, candidate: bot.skills.joined(separator: " "), allowFuzzy: false)
+                    )
+                }
+            }
+            if filters.botScope != .CONTACTS_ONLY {
+                let visibleConvs = state.botConversations.filter { state.showOtherDevices || $0.hostId == curHost }
+                for conv in visibleConvs {
+                    let convTitle = searchBotConversationTitle(conv)
+                    let isGroup = conv.kind == .GROUP
+                    func scanBubbles(
+                        _ bubbles: [BotChatBubble],
+                        topicId: String?,
+                        topicTitle: String?,
+                        sideChatId: String?,
+                        sideChatTitle: String?
+                    ) {
+                        for bubble in bubbles {
+                            if bubble.isContextResetMarker { continue }
+                            let speakerBot = bubble.speakerBotId.flatMap { botById[$0] } ?? (!isGroup ? botById[conv.botId] : nil)
+                            let senderName = bubble.isFromUser ? L("我", "Me") : (speakerBot?.name ?? convTitle)
+                            let forwardCombined = bubble.forwardRecord.map { rec in
+                                ([rec.title] + rec.lines).joined(separator: " ")
+                            } ?? ""
+                            let attNames = bubble.attachments.map(\.name).joined(separator: " ")
+
+                            var matchedText: String? = nil
+                            if q.isEmpty {
+                                if !bubble.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                    matchedText = Self.searchSnippet(in: bubble.text, query: "")
+                                }
+                            } else if Self.matchesSearchQuery(q, candidate: bubble.text, allowFuzzy: false) {
+                                matchedText = Self.searchSnippet(in: bubble.text, query: q)
+                            } else if !forwardCombined.isEmpty && Self.matchesSearchQuery(q, candidate: forwardCombined, allowFuzzy: false) {
+                                matchedText = Self.searchSnippet(in: forwardCombined, query: q)
+                            } else if !attNames.isEmpty && Self.matchesSearchQuery(q, candidate: attNames, allowFuzzy: true) {
+                                matchedText = L("附件：\(attNames)", "Attachment: \(attNames)")
+                            } else if let tt = topicTitle, Self.matchesSearchQuery(q, candidate: tt, allowFuzzy: true), !bubble.text.isEmpty {
+                                matchedText = Self.searchSnippet(in: bubble.text, query: "")
+                            } else if let st = sideChatTitle, Self.matchesSearchQuery(q, candidate: st, allowFuzzy: true), !bubble.text.isEmpty {
+                                matchedText = Self.searchSnippet(in: bubble.text, query: "")
+                            } else if Self.matchesSearchQuery(q, candidate: senderName, allowFuzzy: true) && !bubble.text.isEmpty {
+                                matchedText = Self.searchSnippet(in: bubble.text, query: "")
+                            }
+
+                            if let snippet = matchedText, !snippet.isEmpty {
+                                botMessages.append(SearchBotMessageHit(
+                                    id: "bm_\(conv.id)_\(topicId ?? sideChatId ?? "main")_\(bubble.id)",
+                                    conversationId: conv.id,
+                                    conversationTitle: convTitle,
+                                    isGroup: isGroup,
+                                    topicId: topicId,
+                                    topicTitle: topicTitle,
+                                    sideChatId: sideChatId,
+                                    sideChatTitle: sideChatTitle,
+                                    bubbleId: bubble.id,
+                                    senderName: senderName,
+                                    speakerBot: bubble.isFromUser ? nil : speakerBot,
+                                    snippet: snippet,
+                                    timestamp: bubble.timestamp,
+                                    createdAtMs: bubble.createdAtMs
+                                ))
+                            }
+                        }
+                    }
+
+                    scanBubbles(conv.messages, topicId: nil, topicTitle: nil, sideChatId: nil, sideChatTitle: nil)
+                    for topic in conv.topics {
+                        scanBubbles(topic.messages, topicId: topic.id, topicTitle: topic.title, sideChatId: nil, sideChatTitle: nil)
+                    }
+                    for side in conv.sideChats {
+                        scanBubbles(side.messages, topicId: nil, topicTitle: nil, sideChatId: side.id, sideChatTitle: side.title)
+                    }
+                }
+                botMessages.sort { $0.createdAtMs > $1.createdAtMs }
+                if botMessages.count > 40 {
+                    botMessages = Array(botMessages.prefix(40))
+                }
+            }
+        }
+
+        // 3. IMAGES (studioArtworks + chat & Bot image attachments, deduplicated cleanly)
+        var images: [SearchImageHit] = []
+        if category == .ALL || category == .IMAGES {
+            var seenImgKeys = Set<String>()
+            if filters.imageScope != .CONVERSATION_ONLY {
+                for art in studioArtworks {
+                    let hay = [art.prompt, art.styleLabel, art.aspectLabel, art.providerUsed ?? "", art.localImagePath ?? ""].joined(separator: " ")
+                    if q.isEmpty || Self.matchesSearchQuery(q, candidate: hay, allowFuzzy: true) {
+                        let key = Self.normalizedMediaDedupKey(remotePath: art.downloadPath, localPath: art.localImagePath, fallbackId: art.id)
+                        if seenImgKeys.insert(key).inserted {
+                            let fileName = (art.localImagePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "")
+                            images.append(SearchImageHit(
+                                id: "img_art_\(art.id)",
+                                title: art.prompt.isEmpty ? L("AI 绘画作品", "AI Artwork") : art.prompt,
+                                subtitle: "\(art.styleLabel) · \(art.aspectLabel)",
+                                source: .STUDIO_ARTWORK,
+                                fileName: fileName.isEmpty ? "artwork_\(art.id).png" : fileName,
+                                localPath: art.localImagePath,
+                                remotePath: art.downloadPath,
+                                createdAtMs: art.createdAtMs
+                            ))
+                        }
+                    }
+                }
+            }
+            if filters.imageScope != .STUDIO_ONLY {
+                for sess in state.sessions {
+                    if sess.parentSessionId != nil { continue }
+                    if sess.isArchived && !filters.includeArchivedChats { continue }
+                    for (mIdx, msg) in sess.messages.enumerated() {
+                        for att in msg.attachments where Self.isImageAttachment(att) {
+                            let hay = "\(att.name) \(sess.title) \(msg.text)"
+                            if q.isEmpty || Self.matchesSearchQuery(q, candidate: att.name, allowFuzzy: true)
+                                || Self.matchesSearchQuery(q, candidate: sess.title, allowFuzzy: true)
+                                || Self.matchesSearchQuery(q, candidate: hay, allowFuzzy: false) {
+                                let key = Self.normalizedMediaDedupKey(remotePath: att.remotePath, localPath: att.uriString, fallbackId: "\(sess.id)_\(msg.id)_\(att.id)")
+                                if seenImgKeys.insert(key).inserted {
+                                    images.append(SearchImageHit(
+                                        id: "img_chat_\(sess.id)_\(msg.id)_\(att.id)",
+                                        title: att.name.isEmpty ? L("聊天图片", "Chat Image") : att.name,
+                                        subtitle: sess.title,
+                                        source: .CHAT_ATTACHMENT,
+                                        fileName: att.name,
+                                        localPath: att.uriString,
+                                        remotePath: att.remotePath,
+                                        sessionId: sess.id,
+                                        createdAtMs: BotTimeFormat.parseLabelToMillis(msg.timestamp) + Int64(mIdx)
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+                let visibleConvs = state.botConversations.filter { state.showOtherDevices || $0.hostId == curHost }
+                for conv in visibleConvs {
+                    let convTitle = searchBotConversationTitle(conv)
+                    func scanImgBubbles(_ bubbles: [BotChatBubble], topicId: String?) {
+                        for bubble in bubbles {
+                            for att in bubble.attachments where Self.isImageAttachment(att) {
+                                let hay = "\(att.name) \(convTitle) \(bubble.text)"
+                                if q.isEmpty || Self.matchesSearchQuery(q, candidate: att.name, allowFuzzy: true)
+                                    || Self.matchesSearchQuery(q, candidate: convTitle, allowFuzzy: true)
+                                    || Self.matchesSearchQuery(q, candidate: hay, allowFuzzy: false) {
+                                    let key = Self.normalizedMediaDedupKey(remotePath: att.remotePath, localPath: att.uriString, fallbackId: "\(conv.id)_\(bubble.id)_\(att.id)")
+                                    if seenImgKeys.insert(key).inserted {
+                                        images.append(SearchImageHit(
+                                            id: "img_bot_\(conv.id)_\(bubble.id)_\(att.id)",
+                                            title: att.name.isEmpty ? L("Bot 图片", "Bot Image") : att.name,
+                                            subtitle: convTitle,
+                                            source: .BOT_ATTACHMENT,
+                                            fileName: att.name,
+                                            localPath: att.uriString,
+                                            remotePath: att.remotePath,
+                                            botConversationId: conv.id,
+                                            botTopicId: topicId,
+                                            botBubbleId: bubble.id,
+                                            createdAtMs: bubble.createdAtMs
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    scanImgBubbles(conv.messages, topicId: nil)
+                    for topic in conv.topics { scanImgBubbles(topic.messages, topicId: topic.id) }
+                    for side in conv.sideChats { scanImgBubbles(side.messages, topicId: side.id) }
+                }
+            }
+            images.sort { $0.createdAtMs > $1.createdAtMs }
+        }
+
+        // 4. DOCUMENTS (non-image chat & Bot attachments + runDiffCard files)
+        var documents: [SearchDocumentHit] = []
+        if category == .ALL || category == .DOCUMENTS {
+            var seenDocKeys = Set<String>()
+            for sess in state.sessions {
+                if sess.parentSessionId != nil { continue }
+                if sess.isArchived && !filters.includeArchivedChats { continue }
+                for (mIdx, msg) in sess.messages.enumerated() {
+                    let msgMs = BotTimeFormat.parseLabelToMillis(msg.timestamp) + Int64(mIdx)
+                    for att in msg.attachments where !Self.isImageAttachment(att) {
+                        if q.isEmpty || Self.matchesSearchQuery(q, candidate: att.name, allowFuzzy: true)
+                            || Self.matchesSearchQuery(q, candidate: sess.title, allowFuzzy: true)
+                            || Self.matchesSearchQuery(q, candidate: att.mimeType ?? "", allowFuzzy: false) {
+                            let key = Self.normalizedMediaDedupKey(remotePath: att.remotePath, localPath: att.uriString, fallbackId: "doc_chat_\(sess.id)_\(msg.id)_\(att.id)")
+                            if seenDocKeys.insert(key).inserted {
+                                documents.append(SearchDocumentHit(
+                                    id: "doc_chat_\(sess.id)_\(msg.id)_\(att.id)",
+                                    title: att.name,
+                                    subtitle: sess.title,
+                                    extensionBadge: Self.fileExtensionBadge(for: att.name, kind: att.kind, mime: att.mimeType),
+                                    localPath: att.uriString,
+                                    remotePath: att.remotePath,
+                                    sessionId: sess.id,
+                                    createdAtMs: msgMs
+                                ))
+                            }
+                        }
+                    }
+                    if let diff = msg.runDiffCard {
+                        for df in diff.files {
+                            let fileName = URL(fileURLWithPath: df.path).lastPathComponent
+                            if q.isEmpty || Self.matchesSearchQuery(q, candidate: df.path, allowFuzzy: true)
+                                || Self.matchesSearchQuery(q, candidate: fileName, allowFuzzy: true)
+                                || Self.matchesSearchQuery(q, candidate: df.diffSnippet, allowFuzzy: false) {
+                                let key = "diff:\(sess.id):\(df.path.lowercased())"
+                                if seenDocKeys.insert(key).inserted {
+                                    documents.append(SearchDocumentHit(
+                                        id: "doc_diff_chat_\(sess.id)_\(msg.id)_\(df.path)",
+                                        title: fileName.isEmpty ? df.path : fileName,
+                                        subtitle: "\(sess.title) · +\(df.additions) -\(df.deletions)",
+                                        extensionBadge: Self.fileExtensionBadge(for: df.path),
+                                        diffPath: df.path,
+                                        sessionId: sess.id,
+                                        createdAtMs: msgMs
+                                    ))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let visibleConvs = state.botConversations.filter { state.showOtherDevices || $0.hostId == curHost }
+            for conv in visibleConvs {
+                let convTitle = searchBotConversationTitle(conv)
+                func scanDocBubbles(_ bubbles: [BotChatBubble], topicId: String?) {
+                    for bubble in bubbles {
+                        for att in bubble.attachments where !Self.isImageAttachment(att) {
+                            if q.isEmpty || Self.matchesSearchQuery(q, candidate: att.name, allowFuzzy: true)
+                                || Self.matchesSearchQuery(q, candidate: convTitle, allowFuzzy: true)
+                                || Self.matchesSearchQuery(q, candidate: att.mimeType ?? "", allowFuzzy: false) {
+                                let key = Self.normalizedMediaDedupKey(remotePath: att.remotePath, localPath: att.uriString, fallbackId: "doc_bot_\(conv.id)_\(bubble.id)_\(att.id)")
+                                if seenDocKeys.insert(key).inserted {
+                                    documents.append(SearchDocumentHit(
+                                        id: "doc_bot_\(conv.id)_\(bubble.id)_\(att.id)",
+                                        title: att.name,
+                                        subtitle: convTitle,
+                                        extensionBadge: Self.fileExtensionBadge(for: att.name, kind: att.kind, mime: att.mimeType),
+                                        localPath: att.uriString,
+                                        remotePath: att.remotePath,
+                                        botConversationId: conv.id,
+                                        botTopicId: topicId,
+                                        botBubbleId: bubble.id,
+                                        createdAtMs: bubble.createdAtMs
+                                    ))
+                                }
+                            }
+                        }
+                        if let diff = bubble.runDiffCard {
+                            for df in diff.files {
+                                let fileName = URL(fileURLWithPath: df.path).lastPathComponent
+                                if q.isEmpty || Self.matchesSearchQuery(q, candidate: df.path, allowFuzzy: true)
+                                    || Self.matchesSearchQuery(q, candidate: fileName, allowFuzzy: true)
+                                    || Self.matchesSearchQuery(q, candidate: df.diffSnippet, allowFuzzy: false) {
+                                    let key = "diff_bot:\(conv.id):\(df.path.lowercased())"
+                                    if seenDocKeys.insert(key).inserted {
+                                        documents.append(SearchDocumentHit(
+                                            id: "doc_diff_bot_\(conv.id)_\(bubble.id)_\(df.path)",
+                                            title: fileName.isEmpty ? df.path : fileName,
+                                            subtitle: "\(convTitle) · +\(df.additions) -\(df.deletions)",
+                                            extensionBadge: Self.fileExtensionBadge(for: df.path),
+                                            diffPath: df.path,
+                                            botConversationId: conv.id,
+                                            botTopicId: topicId,
+                                            botBubbleId: bubble.id,
+                                            createdAtMs: bubble.createdAtMs
+                                        ))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                scanDocBubbles(conv.messages, topicId: nil)
+                for topic in conv.topics { scanDocBubbles(topic.messages, topicId: topic.id) }
+                for side in conv.sideChats { scanDocBubbles(side.messages, topicId: side.id) }
+            }
+            documents.sort { $0.createdAtMs > $1.createdAtMs }
+        }
+
+        // 5. PROJECTS
+        let projects: [ProjectItem] = (category == .ALL || category == .PROJECTS)
+            ? state.projects.filter { p in
+                q.isEmpty
+                    || Self.matchesSearchQuery(q, candidate: p.name, allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: p.subtitle, allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: p.branch, allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: p.workspacePath, allowFuzzy: false)
             }.sorted { $0.isPinned && !$1.isPinned }
             : []
-        let bots: [BotContact] = (category == .ALL || category == .BOTS)
-            ? state.bots.filter {
-                (state.showOtherDevices || $0.hostId == curHost)
-                && (q.isEmpty
-                    || FuzzyMatcher.score(query: q, candidate: $0.name) > 0
-                    || FuzzyMatcher.score(query: q, candidate: $0.handle) > 0
-                    || FuzzyMatcher.score(query: q, candidate: $0.roleTag) > 0
-                    || FuzzyMatcher.score(query: q, candidate: $0.skills.joined(separator: " ")) > 0)
+
+        // 6. TASKS
+        let tasks: [ScheduledTaskItem] = (category == .ALL || category == .TASKS)
+            ? state.scheduledTasks.filter { t in
+                q.isEmpty
+                    || Self.matchesSearchQuery(q, candidate: t.title, allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: t.prompt, allowFuzzy: false)
+                    || Self.matchesSearchQuery(q, candidate: Self.cadenceSearchText(t.cadence), allowFuzzy: false)
+                    || Self.matchesSearchQuery(q, candidate: t.timeLabel, allowFuzzy: false)
+                    || Self.matchesSearchQuery(q, candidate: t.modelName, allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: t.nextRunLabel, allowFuzzy: false)
             }
             : []
-        return WorkspaceSearchResult(projects: projects, scheduledTasks: tasks, sessions: sessions, bots: bots)
+
+        // 7. MINI_PROGRAMS
+        let miniPrograms: [MiniProgramItem] = (category == .ALL || category == .MINI_PROGRAMS)
+            ? state.miniPrograms.filter { mp in
+                q.isEmpty
+                    || Self.matchesSearchQuery(q, candidate: mp.name, allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: localizedMiniProgramName(mp), allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: mp.category, allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: localizedMiniProgramCategory(mp.category), allowFuzzy: true)
+                    || Self.matchesSearchQuery(q, candidate: mp.summary, allowFuzzy: false)
+                    || Self.matchesSearchQuery(q, candidate: localizedMiniProgramSummary(mp), allowFuzzy: false)
+            }
+            : []
+
+        // 8. TOOLS (studio features excluding the 4 items with dedicated tabs + plugins)
+        var tools: [SearchToolHit] = []
+        if category == .ALL || category == .TOOLS {
+            if filters.toolScope != .ENABLED_PLUGINS_ONLY {
+                let featureTiles = state.pinnableTiles.filter { tile in
+                    tile.kind == .FEATURE && !Self.dedicatedTabFeatureTargets.contains(tile.targetId)
+                }
+                for tile in featureTiles {
+                    let locTitle = localizedPanelTileTitle(tile)
+                    if q.isEmpty
+                        || Self.matchesSearchQuery(q, candidate: tile.title, allowFuzzy: true)
+                        || Self.matchesSearchQuery(q, candidate: locTitle, allowFuzzy: true)
+                        || Self.matchesSearchQuery(q, candidate: tile.subtitle, allowFuzzy: false)
+                        || Self.matchesSearchQuery(q, candidate: tile.badge, allowFuzzy: true) {
+                        tools.append(SearchToolHit(
+                            id: "tool_studio_\(tile.targetId)",
+                            kind: .STUDIO,
+                            title: locTitle,
+                            subtitle: MiloL10n.localize(tile.subtitle),
+                            badge: L("工具", "Studio"),
+                            icon: tile.icon,
+                            accentHex: tile.accentColor,
+                            tile: tile,
+                            plugin: nil
+                        ))
+                    }
+                }
+            }
+            if filters.toolScope != .STUDIOS_ONLY {
+                for pl in state.plugins {
+                    if filters.toolScope == .ENABLED_PLUGINS_ONLY && !pl.isEnabled { continue }
+                    let locName = localizedPluginName(pl)
+                    let locCat = localizedPluginCategory(pl.category)
+                    let locDesc = localizedPluginDescription(pl)
+                    if q.isEmpty
+                        || Self.matchesSearchQuery(q, candidate: pl.name, allowFuzzy: true)
+                        || Self.matchesSearchQuery(q, candidate: locName, allowFuzzy: true)
+                        || Self.matchesSearchQuery(q, candidate: pl.category, allowFuzzy: true)
+                        || Self.matchesSearchQuery(q, candidate: locCat, allowFuzzy: true)
+                        || Self.matchesSearchQuery(q, candidate: pl.description, allowFuzzy: false)
+                        || Self.matchesSearchQuery(q, candidate: locDesc, allowFuzzy: false) {
+                        tools.append(SearchToolHit(
+                            id: "tool_plugin_\(pl.id)",
+                            kind: .PLUGIN,
+                            title: locName,
+                            subtitle: locDesc,
+                            badge: pl.isEnabled ? L("已启用", "Enabled") : L("插件", "Plugin"),
+                            icon: .PLUGIN,
+                            accentHex: pl.accentColor,
+                            tile: nil,
+                            plugin: pl
+                        ))
+                    }
+                }
+            }
+        }
+
+        return WorkspaceSearchResult(
+            projects: projects,
+            scheduledTasks: tasks,
+            sessions: sessions,
+            sessionSnippets: sessionSnippets,
+            bots: bots,
+            botMessages: botMessages,
+            images: images,
+            documents: documents,
+            miniPrograms: miniPrograms,
+            tools: tools
+        )
+    }
+
+    public func recentMediaAndFiles(limit: Int = 8) -> [RecentMediaCardItem] {
+        let imgRes = searchWorkspace(query: "", category: .IMAGES)
+        let docRes = searchWorkspace(query: "", category: .DOCUMENTS)
+        var cards: [RecentMediaCardItem] = []
+        for img in imgRes.images.prefix(limit) {
+            cards.append(RecentMediaCardItem(
+                id: "rm_\(img.id)",
+                title: img.title,
+                subtitle: img.subtitle,
+                isImage: true,
+                badge: img.source.label,
+                localPath: img.localPath,
+                remotePath: img.remotePath,
+                createdAtMs: img.createdAtMs,
+                imageHit: img,
+                documentHit: nil
+            ))
+        }
+        for doc in docRes.documents.prefix(limit) {
+            cards.append(RecentMediaCardItem(
+                id: "rm_\(doc.id)",
+                title: doc.title,
+                subtitle: doc.subtitle,
+                isImage: false,
+                badge: doc.extensionBadge,
+                localPath: doc.localPath,
+                remotePath: doc.remotePath,
+                createdAtMs: doc.createdAtMs,
+                imageHit: nil,
+                documentHit: doc
+            ))
+        }
+        cards.sort { $0.createdAtMs > $1.createdAtMs }
+        return Array(cards.prefix(limit))
     }
 
     public func archivedSessions() -> [ChatSession] {
@@ -1635,6 +2408,10 @@ public final class AppStore {
         }
         if dockId == SeedData.corePanelId || item.kind == .PINNED_PANEL_SECTION || item.targetId == "feat_miniprograms" {
             panelNavResetSeq += 1
+        }
+        if dockId == SeedData.coreChatId
+            && (state.activeDockId != SeedData.coreChatId || state.chatSubPage != .CHAT || state.viewingProjectId != nil) {
+            emptyGreetingRefreshSeq += 1
         }
         let firstVisibleBotConvId: String? = (dockId == SeedData.coreBotId)
             ? sortedBotConversations(filter: .ALL, query: "").first?.id
@@ -1991,23 +2768,32 @@ public final class AppStore {
     private static func preservingBotConvDrafts(_ incoming: BotConversation, existing: BotConversation?) -> BotConversation {
         var copy = incoming
         copy.draftText = existing?.draftText ?? ""
-        func mergeExpanded(_ incomingBubbles: [BotChatBubble], existingBubbles: [BotChatBubble]?) -> [BotChatBubble] {
+        func mergeBubbles(_ incomingBubbles: [BotChatBubble], existingBubbles: [BotChatBubble]?) -> [BotChatBubble] {
             guard let existingBubbles, !existingBubbles.isEmpty, !incomingBubbles.isEmpty else { return incomingBubbles }
-            let expandedById = Dictionary(uniqueKeysWithValues: existingBubbles.map { ($0.id, $0.isProcessExpanded) })
+            let prevById = Dictionary(uniqueKeysWithValues: existingBubbles.map { ($0.id, $0) })
             return incomingBubbles.map { bubble in
-                guard let wasExpanded = expandedById[bubble.id], wasExpanded != bubble.isProcessExpanded else { return bubble }
+                guard let prev = prevById[bubble.id] else { return bubble }
+                let keepCreated = (!bubble.isFromUser
+                    && bubble.deliveryStatus == .REPLYING
+                    && prev.deliveryStatus == .REPLYING
+                    && prev.createdAtMs > 0)
+                    || (bubble.createdAtMs <= 0 && prev.createdAtMs > 0)
+                let nextCreated = keepCreated ? prev.createdAtMs : bubble.createdAtMs
+                let nextExpanded = prev.isProcessExpanded
+                guard nextCreated != bubble.createdAtMs || nextExpanded != bubble.isProcessExpanded else { return bubble }
                 var next = bubble
-                next.isProcessExpanded = wasExpanded
+                next.createdAtMs = nextCreated
+                next.isProcessExpanded = nextExpanded
                 return next
             }
         }
-        copy.messages = mergeExpanded(copy.messages, existingBubbles: existing?.messages)
+        copy.messages = mergeBubbles(copy.messages, existingBubbles: existing?.messages)
         if !copy.topics.isEmpty {
             let existingTopics = Dictionary(uniqueKeysWithValues: (existing?.topics ?? []).map { ($0.id, $0) })
             for ti in copy.topics.indices {
                 let prev = existingTopics[copy.topics[ti].id]
                 copy.topics[ti].draftText = prev?.draftText ?? ""
-                copy.topics[ti].messages = mergeExpanded(copy.topics[ti].messages, existingBubbles: prev?.messages)
+                copy.topics[ti].messages = mergeBubbles(copy.topics[ti].messages, existingBubbles: prev?.messages)
             }
         }
         if !copy.sideChats.isEmpty {
@@ -2015,8 +2801,17 @@ public final class AppStore {
             for si in copy.sideChats.indices {
                 let prev = existingSides[copy.sideChats[si].id]
                 copy.sideChats[si].draftText = prev?.draftText ?? ""
-                copy.sideChats[si].messages = mergeExpanded(copy.sideChats[si].messages, existingBubbles: prev?.messages)
+                copy.sideChats[si].messages = mergeBubbles(copy.sideChats[si].messages, existingBubbles: prev?.messages)
             }
+        }
+        let embeddedMs = BotTimeFormat.resolveBotConversationUpdatedAtMs(copy)
+        let curUpdated = copy.updatedAtMs ?? 0
+        if curUpdated > 0 && curUpdated >= embeddedMs {
+            copy.updatedAtMs = curUpdated
+        } else if embeddedMs > 0 {
+            copy.updatedAtMs = embeddedMs
+        } else if let prevUpdated = existing?.updatedAtMs, prevUpdated > 0, copy.lastTime != "就绪" {
+            copy.updatedAtMs = prevUpdated
         }
         return copy
     }
@@ -2311,8 +3106,13 @@ public final class AppStore {
         return changedSessions
     }
 
+    public func bumpEmptyGreetingRefresh() {
+        emptyGreetingRefreshSeq += 1
+    }
+
     @discardableResult
     public func openOrReuseBlankStandaloneSession() -> ChatSession {
+        emptyGreetingRefreshSeq += 1
         if let existing = state.sessions.first(where: { sess in
             sess.projectId == nil
                 && !sess.isArchived
@@ -2337,6 +3137,7 @@ public final class AppStore {
 
     @discardableResult
     public func openOrReuseBlankProjectSession(_ projectId: String) -> ChatSession {
+        emptyGreetingRefreshSeq += 1
         if let existing = state.sessions.first(where: { sess in
             sess.projectId == projectId
                 && !sess.isArchived
@@ -2584,6 +3385,7 @@ public final class AppStore {
                     s.sessions[i].isArchived = nextArchived
                     if nextArchived {
                         s.sessions[i].isRunning = false
+                        s.sessions[i].activeMessageId = nil
                         s.sessions[i].isPinned = false
                         s.sessions[i].hasUnreadCompletion = false
                     }
@@ -2595,6 +3397,7 @@ public final class AppStore {
                     s.sessions[i].isArchived = nextArchived
                     if nextArchived {
                         s.sessions[i].isRunning = false
+                        s.sessions[i].activeMessageId = nil
                         s.sessions[i].isPinned = false
                         s.sessions[i].hasUnreadCompletion = false
                     }
@@ -2874,6 +3677,7 @@ public final class AppStore {
                 s.sessions[i].compactedTokensSaved = 0
                 s.sessions[i].updatedAt = "刚刚"
                 s.sessions[i].isRunning = false
+                s.sessions[i].activeMessageId = nil
                 s.sessions[i].hasUnreadCompletion = false
                 s.sessions[i].messageSeq += 1
             }
@@ -2898,6 +3702,7 @@ public final class AppStore {
             for i in s.sessions.indices {
                 if s.sessions[i].id == sessionId {
                     s.sessions[i].isRunning = false
+                    s.sessions[i].activeMessageId = nil
                     s.sessions[i].hasUnreadCompletion = false
                     s.sessions[i].updatedAt = "刚刚"
                     if s.sessions[i].parentSessionId != nil && s.sessions[i].subagentStatus == .RUNNING {
@@ -2906,6 +3711,7 @@ public final class AppStore {
                     }
                 } else if target.parentSessionId == nil && s.sessions[i].parentSessionId == sessionId && s.sessions[i].subagentStatus == .RUNNING {
                     s.sessions[i].isRunning = false
+                    s.sessions[i].activeMessageId = nil
                     s.sessions[i].subagentStatus = .COMPLETED
                     s.sessions[i].durationLabel = "已停止"
                     s.sessions[i].updatedAt = "刚刚"
@@ -3070,16 +3876,16 @@ public final class AppStore {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if hasFailedAttachments(attachments) {
-            showToast("有附件上传失败，请点击重试或移除后再发送")
+            showToast(L("有附件上传失败，请点击重试或移除后再发送", "Some attachments failed to upload. Retry or remove them before sending."))
             return
         }
         if hasUploadingAttachments(attachments) {
-            showToast("附件正在上传中，请等待上传完成后再发送")
+            showToast(L("附件正在上传中，请等待上传完成后再发送", "Attachments are still uploading. Wait for them to finish before sending."))
             return
         }
         if workspaceConnectionGeneration > 0 &&
             (!isDaemonConnected || loadedWorkspaceHostId != (selectedRemoteHostId ?? localHostId)) {
-            showToast("请先连接当前电脑")
+            showToast(L("请先连接当前电脑", "Connect to the active host first"))
             return
         }
         let sid = targetSessionId ?? activeSession()?.id ?? state.activeSessionId
@@ -3160,6 +3966,7 @@ public final class AppStore {
                         )
                         s.sessions[idx].messages.append(contentsOf: [steerUserMsg, asstPlaceholder])
                         s.sessions[idx].isRunning = true
+                        s.sessions[idx].activeMessageId = asstId
                         s.sessions[idx].updatedAt = "进行中"
                     }
                     s.sessions[idx].draftText = ""
@@ -3233,7 +4040,7 @@ public final class AppStore {
                     s.sessions[idx].messageSeq += 1
                 }
             }
-            showToast("守护进程未连接，请先连接主机")
+            showToast(L("守护进程未连接，请先连接主机", "Daemon disconnected. Connect to a host first."))
             return
         }
 
@@ -3487,7 +4294,7 @@ public final class AppStore {
         if !inMemory || liveDaemonURL != nil {
             guard daemonClient.isConnected,
                   workspaceConnectionGeneration == 0 || (isDaemonConnected && loadedWorkspaceHostId == (selectedRemoteHostId ?? localHostId)) else {
-                showToast("请先连接当前电脑")
+                showToast(L("请先连接当前电脑", "Connect to the active host first"))
                 return false
             }
         }
@@ -3498,6 +4305,7 @@ public final class AppStore {
             commit { s in
                 if let si = s.sessions.firstIndex(where: { $0.id == sessionId }) {
                     s.sessions[si].isRunning = true
+                    s.sessions[si].activeMessageId = asstId
                     s.sessions[si].updatedAt = "进行中"
                     s.sessions[si].messageSeq += 1
                     s.sessions[si].messages[idx].text = ""
@@ -3553,7 +4361,7 @@ public final class AppStore {
         if (!inMemory || liveDaemonURL != nil) || workspaceConnectionGeneration > 0 {
             guard daemonClient.isConnected,
                   workspaceConnectionGeneration == 0 || (isDaemonConnected && loadedWorkspaceHostId == (selectedRemoteHostId ?? localHostId)) else {
-                showToast("请先连接当前电脑")
+                showToast(L("请先连接当前电脑", "Connect to the active host first"))
                 return false
             }
         }
@@ -3579,6 +4387,7 @@ public final class AppStore {
                 if let si = s.sessions.firstIndex(where: { $0.id == sessionId }) {
                     s.sessions[si].messages = Array(s.sessions[si].messages.prefix(msgIdx)) + [newUserMsg, asstPlaceholder]
                     s.sessions[si].isRunning = true
+                    s.sessions[si].activeMessageId = asstPlaceholder.id
                     s.sessions[si].updatedAt = "进行中"
                     s.sessions[si].messageSeq += 1
                 }
@@ -4027,7 +4836,7 @@ public final class AppStore {
         guard !trimmed.isEmpty || !attachments.isEmpty else { return nil }
         if workspaceConnectionGeneration > 0 &&
             (!isDaemonConnected || loadedWorkspaceHostId != (selectedRemoteHostId ?? localHostId)) {
-            showToast("请先连接当前电脑")
+            showToast(L("请先连接当前电脑", "Connect to the active host first"))
             return nil
         }
         commit { s in
@@ -4755,6 +5564,18 @@ public final class AppStore {
         if let chief = state.bots.first(where: { $0.id == "bot_chief" }) { return chief.id }
         if let disp = state.bots.first(where: { $0.roleKind == .DISPATCHER }) { return disp.id }
         return state.bots.first?.id
+    }
+
+    public func resolveChiefBot() -> BotContact? {
+        guard let chiefId = resolveChiefBotId() else { return nil }
+        return state.bots.first(where: { $0.id == chiefId })
+    }
+
+    public func chiefAvatarStyleAndColor() -> (style: BotAvatarStyle, color: String) {
+        if let chief = resolveChiefBot() {
+            return (chief.avatarStyle, chief.avatarColor)
+        }
+        return (.WISE_OWL, "#171922")
     }
 
     public func chiefConversationId() -> String? {
@@ -5759,11 +6580,11 @@ public final class AppStore {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return }
         if hasFailedAttachments(attachments) {
-            showToast("有附件上传失败，请点击重试或移除后再发送")
+            showToast(L("有附件上传失败，请点击重试或移除后再发送", "Some attachments failed to upload. Retry or remove them before sending."))
             return
         }
         if hasUploadingAttachments(attachments) {
-            showToast("附件正在上传中，请等待上传完成后再发送")
+            showToast(L("附件正在上传中，请等待上传完成后再发送", "Attachments are still uploading. Wait for them to finish before sending."))
             return
         }
         if attachments.isEmpty && trimmed.lowercased() == "/reset" {
@@ -6315,6 +7136,34 @@ public final class AppStore {
         if isLive {
             struct TakeoverParams: Encodable, Sendable { let conversationId: String; let bubbleId: String }
             daemonClient.fireRPC(method: "bot.resolveTakeover", params: TakeoverParams(conversationId: conversationId, bubbleId: bubbleId))
+        }
+        return true
+    }
+
+    @discardableResult
+    public func dismissBotTakeover(_ conversationId: String, bubbleId: String) -> Bool {
+        guard let conv = state.botConversations.first(where: { $0.id == conversationId }),
+              let tk = activeMessages(of: conv).first(where: { $0.id == bubbleId })?.takeoverCard,
+              !tk.isResolved else { return false }
+        let isLive = daemonClient.isConnected
+        commit { s in
+            guard let ci = s.botConversations.firstIndex(where: { $0.id == conversationId }) else { return }
+            var updated = s.botConversations[ci]
+            if updated.runState == .TAKEOVER_REQUIRED {
+                updated.runState = .IDLE
+            }
+            updated = updateActiveMessages(of: updated) { msgs in
+                msgs.map { m in
+                    var copy = m
+                    if copy.id == bubbleId { copy.takeoverCard?.isResolved = true }
+                    return copy
+                }
+            }
+            s.botConversations[ci] = updated
+        }
+        if isLive {
+            struct DismissParams: Encodable, Sendable { let conversationId: String; let bubbleId: String }
+            daemonClient.fireRPC(method: "bot.dismissTakeover", params: DismissParams(conversationId: conversationId, bubbleId: bubbleId))
         }
         return true
     }
@@ -7041,6 +7890,55 @@ public final class AppStore {
     }
 
     @discardableResult
+    public func updateBotProactiveConfig(
+        _ botId: String,
+        mode: BotProactiveMode? = nil,
+        dailyLimit: Int? = nil,
+        scoutProvider: String? = nil,
+        scoutModel: String? = nil,
+        scoutEffort: ReasoningEffort? = nil,
+        scoutPermission: ModelPermission? = nil,
+        scoutFastMode: Bool? = nil,
+        quietHours: String? = nil
+    ) -> Bool {
+        guard botById(botId) != nil else { return false }
+        commit { s in
+            guard let i = s.bots.firstIndex(where: { $0.id == botId }) else { return }
+            if let mode { s.bots[i].proactiveMode = mode }
+            if let dailyLimit { s.bots[i].proactiveDailyLimit = min(12, max(1, dailyLimit)) }
+            if let scoutModel {
+                let cleanMod = scoutModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                s.bots[i].proactiveScoutModel = cleanMod
+                if cleanMod.isEmpty {
+                    s.bots[i].proactiveScoutProvider = ""
+                } else if let scoutProvider {
+                    s.bots[i].proactiveScoutProvider = scoutProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } else if let scoutProvider {
+                s.bots[i].proactiveScoutProvider = scoutProvider.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let scoutEffort { s.bots[i].proactiveScoutEffort = scoutEffort }
+            if let scoutPermission { s.bots[i].proactiveScoutPermission = scoutPermission }
+            if let scoutFastMode { s.bots[i].proactiveScoutFastMode = scoutFastMode }
+            if let quietHours {
+                let cleanQuiet = quietHours.trimmingCharacters(in: .whitespacesAndNewlines)
+                s.bots[i].proactiveQuietHours = cleanQuiet.isEmpty ? "22:30-08:30" : cleanQuiet
+            }
+        }
+        syncBotToDaemon(botId)
+        return true
+    }
+
+    public func triggerBotProactivePulse(_ botId: String) {
+        struct TriggerParams: Encodable {
+            let botId: String
+            let force: Bool
+        }
+        daemonClient.fireRPC(method: "bot.proactive.trigger", params: TriggerParams(botId: botId, force: true))
+        showToast(L("已触发一轮主动脉搏侦察，高价值发现将直接推送到对话", "Triggered a proactive pulse check — results will appear in chat"))
+    }
+
+    @discardableResult
     public func clearBotConversationMessages(_ conversationId: String) -> Bool {
         guard let conv = state.botConversations.first(where: { $0.id == conversationId }) else { return false }
         commit { s in
@@ -7523,6 +8421,9 @@ public final class AppStore {
     public func syncSystemDarkMode(_ isDark: Bool) {
         if systemIsDark != isDark {
             systemIsDark = isDark
+            if !inMemory {
+                MiloAppIcon.syncRuntimeDockIcon(isDark: effectiveIsDark)
+            }
         }
     }
 
@@ -7544,6 +8445,7 @@ public final class AppStore {
         if state.themeMode == .SYSTEM {
             syncSystemDarkMode(MiloSystemAppearanceMonitor.detectSystemDarkMode())
         }
+        MiloAppIcon.syncRuntimeDockIcon(isDark: effectiveIsDark)
     }
 
     public func refreshSystemAppearanceIfLive() {
@@ -8235,6 +9137,11 @@ public final class AppStore {
                 s.connectedDevices = hosts
             }
         }
+        if let remoteArts = snap.studioArtworks {
+            replaceRemoteStudioArtworks(remoteArts)
+        } else if !sameWorkspace {
+            studioArtworks = []
+        }
         if !markReadSessionIds.isEmpty && daemonClient.isConnected {
             struct MarkReadParams: Encodable, Sendable { let sessionId: String }
             for sid in markReadSessionIds {
@@ -8431,6 +9338,16 @@ public final class AppStore {
             if !step.durationLabel.isEmpty { steps[i].durationLabel = step.durationLabel }
             if !step.outputLog.isEmpty { steps[i].outputLog = step.outputLog }
             if step.isWarning { steps[i].isWarning = true }
+            if !step.status.isEmpty { steps[i].status = step.status }
+            if !step.toolKind.isEmpty { steps[i].toolKind = step.toolKind }
+            if !step.toolName.isEmpty { steps[i].toolName = step.toolName }
+            if !step.target.isEmpty { steps[i].target = step.target }
+            if !step.argsSummary.isEmpty { steps[i].argsSummary = step.argsSummary }
+            if steps[i].startedAtMs == 0 && step.startedAtMs > 0 { steps[i].startedAtMs = step.startedAtMs }
+            if step.durationMs > 0 { steps[i].durationMs = step.durationMs }
+            if steps[i].afterTextOffset == nil, let off = step.afterTextOffset {
+                steps[i].afterTextOffset = off
+            }
             return
         }
         steps.append(step)
@@ -8826,6 +9743,15 @@ public final class AppStore {
                 s.quota = q
             }
         }
+        if let remoteArts = delta.studioArtworks {
+            replaceRemoteStudioArtworks(remoteArts)
+        }
+        if let art = delta.studioArtwork {
+            mergeRemoteStudioArtwork(art)
+        }
+        if let delArtId = delta.deletedArtworkId, !delArtId.isEmpty {
+            studioArtworks.removeAll { $0.id == delArtId }
+        }
         if !markReadSessionIds.isEmpty && daemonClient.isConnected {
             struct MarkReadParams: Encodable, Sendable { let sessionId: String }
             for sid in markReadSessionIds {
@@ -8846,9 +9772,10 @@ public final class AppStore {
         }
     }
 
-    private func handleRemoteNotify(_ note: WireNotifyEvent) {
+    func handleRemoteNotify(_ note: WireNotifyEvent) {
+        let toastText = NotificationTextSanitizer.formatToastMessage(title: note.title, body: note.body)
         if note.kind == "deviceApprovalRequired" {
-            showToast("\(note.title)：\(note.body)")
+            showToast(toastText)
             return
         }
         if !note.targetId.isEmpty {
@@ -8860,9 +9787,9 @@ public final class AppStore {
             }
         }
         if note.kind == "approval_required" && state.notifyOnApprovalRequired {
-            showToast("\(note.title)：\(note.body)")
-        } else if (note.kind == "task_complete" || note.kind == "routine_alert" || note.kind == "subagent_complete") && state.notifyOnTaskComplete {
-            showToast("\(note.title)：\(note.body)")
+            showToast(toastText)
+        } else if (note.kind == "task_complete" || note.kind == "routine_alert" || note.kind == "proactive_spark" || note.kind == "subagent_complete") && state.notifyOnTaskComplete {
+            showToast(toastText)
         }
     }
 
@@ -9199,9 +10126,9 @@ public final class AppStore {
             mutateStagedAttachment(attachmentId: attachment.id, sessionId: sessionId, viewingProjId: viewingProjId, botScopeKey: botScopeKey) { cur in
                 cur.uploadStatus = .failed
                 cur.uploadProgress = 0
-                cur.uploadError = "超过 512 MB 上限"
+                cur.uploadError = L("超过 512 MB 上限", "Exceeds 512 MB limit")
             }
-            showToast("附件「\(attachment.name)」超过 512 MB 上限")
+            showToast(L("附件「\(attachment.name)」超过 512 MB 上限", "Attachment \"\(attachment.name)\" exceeds the 512 MB limit"))
             return
         }
         guard daemonClient.isConnected else {
@@ -9209,7 +10136,7 @@ public final class AppStore {
                 mutateStagedAttachment(attachmentId: attachment.id, sessionId: sessionId, viewingProjId: viewingProjId, botScopeKey: botScopeKey) { cur in
                     cur.uploadStatus = .failed
                     cur.uploadProgress = 0
-                    cur.uploadError = "未连接宿主机"
+                    cur.uploadError = L("未连接宿主机", "Host disconnected")
                 }
             }
             return
@@ -9305,7 +10232,7 @@ public final class AppStore {
                     cur.uploadProgress = 0
                     cur.uploadError = reason
                 }
-                self.showToast("附件「\(attName)」上传失败：\(reason)")
+                self.showToast(L("附件「\(attName)」上传失败：\(reason)", "Failed to upload \"\(attName)\": \(reason)"))
             }
         }
         activeAttachmentUploadTasks[attID] = task
@@ -9382,7 +10309,7 @@ public final class AppStore {
             case .cancelled:
                 out.append(enriched)
             case .failure(let reason):
-                showToast("附件「\(enriched.name)」上传失败：\(reason)")
+                showToast(L("附件「\(enriched.name)」上传失败：\(reason)", "Failed to upload \"\(enriched.name)\": \(reason)"))
                 enriched.uploadStatus = .failed
                 enriched.uploadError = reason
                 out.append(enriched)
@@ -9395,11 +10322,11 @@ public final class AppStore {
         guard url.scheme?.lowercased() == "milo" else { return }
         let raw = url.absoluteString
         guard let decoded = MiloDaemonClient.decodePairingOfferURI(raw, rejectExpired: false) else {
-            showToast("无效的配对链接")
+            showToast(L("无效的配对链接", "Invalid pairing link"))
             return
         }
         if decoded.isExpired {
-            showToast("该配对链接已过期，请重新生成二维码")
+            showToast(L("该配对链接已过期，请重新生成二维码", "Pairing link expired. Generate a new QR code."))
             return
         }
         pendingDeepLinkOfferURI = raw
@@ -9428,23 +10355,23 @@ public final class AppStore {
         let candidates: [String]
         if input.contains("milo://") || input.contains("offer=") {
             guard let decoded = MiloDaemonClient.decodePairingOfferURI(input, rejectExpired: false) else {
-                return (false, "无效的连接链接")
+                return (false, L("无效的连接链接", "Invalid pairing link"))
             }
             guard !decoded.isExpired else {
-                return (false, "连接链接已过期，请在目标电脑刷新二维码")
+                return (false, L("连接链接已过期，请在目标电脑刷新二维码", "Pairing link expired. Refresh the QR code on the target computer."))
             }
             offer = decoded
             candidates = (decoded.ep ?? []) + (decoded.ts ?? []) + (decoded.tu.map { [$0] } ?? [])
         } else {
             offer = nil
-            guard Self.normalizeWSURL(from: input) != nil else { return (false, "无效主机地址") }
+            guard Self.normalizeWSURL(from: input) != nil else { return (false, L("无效主机地址", "Invalid host address")) }
             candidates = [input]
         }
 
         let localName = Host.current().localizedName ?? "Milo-Desktop"
-        var lastError = "目标电脑不可达，请检查地址与网络"
+        var lastError = L("目标电脑不可达，请检查地址与网络", "Target computer unreachable. Check address and network.")
         for candidate in candidates {
-            guard !Task.isCancelled else { return (false, "已取消连接") }
+            guard !Task.isCancelled else { return (false, L("已取消连接", "Connection cancelled")) }
             guard let wsURL = Self.normalizeWSURL(from: candidate),
                   var components = URLComponents(url: wsURL, resolvingAgainstBaseURL: false),
                   components.host?.isEmpty == false else { continue }
@@ -9461,7 +10388,7 @@ public final class AppStore {
                 guard let approved = approval.result else { return (false, approval.message) }
                 result = approved
             }
-            guard !Task.isCancelled else { return (false, "已取消连接") }
+            guard !Task.isCancelled else { return (false, L("已取消连接", "Connection cancelled")) }
             guard result.ok == true else {
                 lastError = result.error ?? lastError
                 continue
@@ -9469,22 +10396,22 @@ public final class AppStore {
             guard let hostKey = result.hostPubKey, !hostKey.isEmpty,
                   let token = result.deviceToken, !token.isEmpty,
                   let serverId = result.serverId, !serverId.isEmpty else {
-                return (false, "目标电脑未返回完整的连接凭据")
+                return (false, L("目标电脑未返回完整的连接凭据", "Target computer did not return complete pairing credentials"))
             }
             if let expected = offer?.pk, !expected.isEmpty, expected != hostKey {
-                return (false, "目标电脑公钥与连接链接不匹配")
+                return (false, L("目标电脑公钥与连接链接不匹配", "Target computer public key does not match pairing link"))
             }
-            guard serverId != localHostId else { return (false, "这是当前 Mac，无需添加") }
+            guard serverId != localHostId else { return (false, L("这是当前 Mac，无需添加", "This is the current Mac — no need to add")) }
             let name = customName.trimmingCharacters(in: .whitespacesAndNewlines)
             let dev = addHostDevice(
-                name: name.isEmpty ? (result.hostName ?? offer?.n ?? httpBase.host ?? "远程电脑") : name,
+                name: name.isEmpty ? (result.hostName ?? offer?.n ?? httpBase.host ?? L("远程电脑", "Remote Computer")) : name,
                 endpoint: wsURL.absoluteString,
                 osKind: HostOsKind(rawValue: result.osKind ?? offer?.os ?? "MACOS") ?? .MACOS,
                 authToken: token,
                 hostPubKey: hostKey,
                 serverId: serverId
             )
-            return (true, "正在连接「\(dev.name)」…")
+            return (true, L("正在连接「\(dev.name)」…", "Connecting to \"\(dev.name)\"…"))
         }
         return (false, lastError)
     }
@@ -9493,25 +10420,25 @@ public final class AppStore {
         _ exchange: MiloDaemonClient.PairExchangeResult, at httpBase: URL
     ) async -> (result: MiloDaemonClient.PairExchangeResult?, message: String) {
         guard let deviceId = exchange.deviceId, let approvalCode = exchange.approvalCode else {
-            return (nil, "目标电脑未返回审批信息")
+            return (nil, L("目标电脑未返回审批信息", "Target computer did not return approval details"))
         }
-        showToast("请在目标电脑上点击「允许」…")
+        showToast(L("请在目标电脑上点击「允许」…", "Click \"Allow\" on the target computer…"))
         let deadline = ContinuousClock.now + .seconds(35)
         while ContinuousClock.now < deadline {
             do {
                 try await Task.sleep(for: .milliseconds(800))
             } catch {
-                return (nil, "已取消连接")
+                return (nil, L("已取消连接", "Connection cancelled"))
             }
             guard let status = await daemonClient.pollPairApprovalStatus(
                 baseHTTP: httpBase, deviceId: deviceId, approvalCode: approvalCode
             ) else { continue }
             if status.ok == true { return (status, "") }
             if status.status == "REVOKED" || status.status == "REJECTED" || status.status == "NOT_FOUND" {
-                return (nil, "目标电脑已拒绝或撤销此连接请求")
+                return (nil, L("目标电脑已拒绝或撤销此连接请求", "Connection request declined or revoked by target computer"))
             }
         }
-        return (nil, "等待目标电脑确认超时，请重试")
+        return (nil, L("等待目标电脑确认超时，请重试", "Timed out waiting for host confirmation. Please retry."))
     }
 
     public func approvePairedDevice(idOrCode: String) async -> Bool {

@@ -38,8 +38,10 @@ import com.nexusai.app.core.BotAvatarMood
 import com.nexusai.app.core.BotAvatarMotionEngine
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.LiquidGlassLinearLayout
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.PinyinIndexer
 import com.nexusai.app.core.applyLiquidGlass
@@ -66,18 +68,51 @@ import com.nexusai.app.ui.chat.TopFadeScrimView
 import com.nexusai.app.ui.components.AnchoredPopover
 import com.nexusai.app.ui.components.MonochromeDialog
 import com.nexusai.app.ui.components.PullDownRevealLayout
+import com.nexusai.app.ui.miniprogram.localizedName
 import java.util.WeakHashMap
 import kotlin.math.abs
 import com.nexusai.app.ui.components.MiloToast
 
+internal data class BotTopBarSegmentedBounds(
+    val leftPx: Int,
+    val widthPx: Int,
+)
+
+internal object BotTopBarMath {
+    /**
+     * Computes collision-free horizontal bounds for the Bot top-bar segmented control when the
+     * left side hosts the circular drawer button and the right side hosts [Search + Plus].
+     * Centers the capsule horizontally whenever room allows, and otherwise shifts/shrinks smoothly
+     * inside [leftReservedPx + minGapPx, contentWidthPx - rightReservedPx - minGapPx].
+     */
+    fun computeSegmentedBounds(
+        contentWidthPx: Int,
+        leftReservedPx: Int,
+        rightReservedPx: Int,
+        preferredWidthPx: Int,
+        minGapPx: Int,
+    ): BotTopBarSegmentedBounds {
+        val safeContent = contentWidthPx.coerceAtLeast(0)
+        val minLeft = (leftReservedPx + minGapPx).coerceIn(0, safeContent)
+        val maxRight = (safeContent - rightReservedPx - minGapPx).coerceIn(minLeft, safeContent)
+        val availWidth = (maxRight - minLeft).coerceAtLeast(0)
+        val segWidth = preferredWidthPx.coerceIn(0, availWidth)
+        val idealLeft = (safeContent - segWidth) / 2
+        val maxLeft = (maxRight - segWidth).coerceAtLeast(minLeft)
+        val clampedLeft = idealLeft.coerceIn(minLeft, maxLeft)
+        return BotTopBarSegmentedBounds(leftPx = clampedLeft, widthPx = segWidth)
+    }
+}
+
 /**
  * Tab 2: Quiet Luxury Agentic IM Workspace.
- * - Floating Liquid Glass [ 消息 | 联系人 ] top bar synchronized with PullDownRevealLayout so mini-programs are never occluded
+ * - Floating Liquid Glass [ Sidebar | 消息 · 联系人 | 搜索 + ] top bar synchronized with PullDownRevealLayout so mini-programs are never occluded
  * - WeChat-style A-Z / # Pinyin-sorted Contacts directory with fast vertical alphabet sidebar + floating letter HUD
  * - Codex-generated designer-toy vinyl BotAvatarDrawable across messages, group mosaics, and contacts
  */
 class BotTabView(
     context: Context,
+    private val onOpenDrawer: () -> Unit = {},
     private val onOpenBotChat: (String) -> Unit,
     private val onOpenBotConversation: (String) -> Unit,
     private val onOpenBotProfile: (String) -> Unit,
@@ -85,6 +120,7 @@ class BotTabView(
 ) : FrameLayout(context) {
 
     private var isSearchExpanded = false
+    val isSearchBarExpanded: Boolean get() = isSearchExpanded
     private var currentPageProgress = 0f
     private var springTargetProgress = 0f
     private var isDraggingPager = false
@@ -93,6 +129,7 @@ class BotTabView(
     private var bottomSafeInsetPx = 0
     var onPageBackgroundChanged: ((Int) -> Unit)? = null
     var onDarkShelfVisibilityChanged: (() -> Unit)? = null
+    var onSearchExpandedChanged: ((Boolean) -> Unit)? = null
     val isDarkShelfOpen: Boolean get() = pullRevealLayout.isDarkShelfVisible
     private var lastDarkShelfVisible = false
     private var lastMiniShelfSig = ""
@@ -113,16 +150,65 @@ class BotTabView(
         isClickable = false
         isFocusable = false
     }
-    private val floatingTopBar = FrameLayout(context).apply {
-        setPadding(dp(14f), dp(10f), dp(14f), dp(6f))
+    private val floatingTopBar = object : FrameLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            val contentW = (measuredWidth - paddingLeft - paddingRight).coerceAtLeast(0)
+            if (contentW > 0 && segmentedTabs.visibility != View.GONE) {
+                val leftReserved = drawerBtn.measuredWidth.takeIf { it > 0 } ?: dp(40f)
+                val rightReserved = topRightActionsRow.measuredWidth.takeIf { it > 0 } ?: dp(86f)
+                val bounds = BotTopBarMath.computeSegmentedBounds(
+                    contentWidthPx = contentW,
+                    leftReservedPx = leftReserved,
+                    rightReservedPx = rightReserved,
+                    preferredWidthPx = dp(172f),
+                    minGapPx = dp(8f),
+                )
+                val targetH = dp(40f)
+                segmentedTabs.measure(
+                    MeasureSpec.makeMeasureSpec(bounds.widthPx, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(targetH, MeasureSpec.EXACTLY),
+                )
+            }
+        }
+
+        override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+            super.onLayout(changed, left, top, right, bottom)
+            if (segmentedTabs.visibility == View.GONE) return
+            val contentW = (right - left - paddingLeft - paddingRight).coerceAtLeast(0)
+            val contentH = (bottom - top - paddingTop - paddingBottom).coerceAtLeast(0)
+            val leftReserved = drawerBtn.measuredWidth.takeIf { it > 0 } ?: dp(40f)
+            val rightReserved = topRightActionsRow.measuredWidth.takeIf { it > 0 } ?: dp(86f)
+            val bounds = BotTopBarMath.computeSegmentedBounds(
+                contentWidthPx = contentW,
+                leftReservedPx = leftReserved,
+                rightReservedPx = rightReserved,
+                preferredWidthPx = dp(172f),
+                minGapPx = dp(8f),
+            )
+            val segL = paddingLeft + bounds.leftPx
+            val segH = segmentedTabs.measuredHeight.coerceAtLeast(dp(40f))
+            val segT = paddingTop + ((contentH - segH) / 2).coerceAtLeast(0)
+            segmentedTabs.layout(segL, segT, segL + bounds.widthPx, segT + segH)
+        }
+    }.apply {
+        setPadding(dp(14f), dp(8f), dp(14f), dp(6f))
+        clipChildren = false
+        clipToPadding = false
+    }
+    private val drawerBtn = LiquidGlassFrameLayout(context)
+    private val drawerIcon = ImageView(context)
+    private val segmentedTabs = LiquidSegmentedTabsView(context) { subTab ->
+        AppStore.selectBotSubTab(subTab)
+    }
+    private val topRightActionsRow = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
         clipChildren = false
         clipToPadding = false
     }
     private val searchBtn = LiquidGlassFrameLayout(context)
     private val searchIcon = ImageView(context)
-    private val segmentedTabs = LiquidSegmentedTabsView(context) { subTab ->
-        AppStore.selectBotSubTab(subTab)
-    }
     private val plusBtn = LiquidGlassFrameLayout(context)
     private val plusIcon = ImageView(context)
 
@@ -138,7 +224,7 @@ class BotTabView(
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             isAutoHandwritingEnabled = false
         }
-        hint = "搜索消息、联系人或技能…"
+        hint = L("搜索消息、联系人或技能…", "Search messages, contacts, or skills…")
         textSize = 13.5f
         typeface = fontRegular
         background = null
@@ -187,6 +273,13 @@ class BotTabView(
     }
 
     init {
+        drawerBtn.addView(drawerIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+        drawerBtn.setOnClickListener {
+            HapticsEngine.selectionTick(it)
+            if (pullRevealLayout.isOpen) pullRevealLayout.close(false)
+            onOpenDrawer()
+        }
+
         searchBtn.addView(searchIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
         searchBtn.setOnClickListener {
             HapticsEngine.selectionTick(it)
@@ -199,9 +292,20 @@ class BotTabView(
             showTopPlusPopover(btn)
         }
 
-        floatingTopBar.addView(searchBtn, LayoutParams(dp(40f), dp(40f), Gravity.START or Gravity.CENTER_VERTICAL))
-        floatingTopBar.addView(segmentedTabs, LayoutParams(dp(208f), dp(40f), Gravity.CENTER))
-        floatingTopBar.addView(plusBtn, LayoutParams(dp(40f), dp(40f), Gravity.END or Gravity.CENTER_VERTICAL))
+        topRightActionsRow.addView(searchBtn, LinearLayout.LayoutParams(dp(40f), dp(40f)))
+        topRightActionsRow.addView(
+            plusBtn,
+            LinearLayout.LayoutParams(dp(40f), dp(40f)).apply {
+                marginStart = dp(6f)
+            },
+        )
+
+        floatingTopBar.addView(drawerBtn, LayoutParams(dp(40f), dp(40f), Gravity.START or Gravity.CENTER_VERTICAL))
+        floatingTopBar.addView(segmentedTabs, LayoutParams(dp(172f), dp(40f), Gravity.CENTER))
+        floatingTopBar.addView(
+            topRightActionsRow,
+            LayoutParams(LayoutParams.WRAP_CONTENT, dp(40f), Gravity.END or Gravity.CENTER_VERTICAL),
+        )
 
         inlineSearchBar.addView(inlineSearchIcon, LinearLayout.LayoutParams(dp(15f), dp(15f)).apply { marginEnd = dp(8f) })
         inlineSearchBar.addView(inlineSearchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -235,8 +339,8 @@ class BotTabView(
         )
 
         msgRecycler.adapter = msgAdapter
-        pullRevealLayout.hintIdleText = "下拉打开小程序"
-        pullRevealLayout.hintReadyText = "松手打开小程序"
+        pullRevealLayout.hintIdleText = L("下拉打开小程序", "Pull down for mini apps")
+        pullRevealLayout.hintReadyText = L("松手打开小程序", "Release to open mini apps")
         pullRevealLayout.onOffsetChanged = { offsetPx, _ ->
             if (!isDraggingPager &&
                 !pagerSpring.isRunning &&
@@ -353,9 +457,9 @@ class BotTabView(
     private fun toggleSearch(open: Boolean) {
         isSearchExpanded = open
         inlineSearchBar.visibility = if (open) View.VISIBLE else View.GONE
-        searchBtn.visibility = if (open) View.INVISIBLE else View.VISIBLE
+        drawerBtn.visibility = if (open) View.INVISIBLE else View.VISIBLE
         segmentedTabs.visibility = if (open) View.INVISIBLE else View.VISIBLE
-        plusBtn.visibility = if (open) View.INVISIBLE else View.VISIBLE
+        topRightActionsRow.visibility = if (open) View.INVISIBLE else View.VISIBLE
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         if (open) {
             inlineSearchInput.requestFocus()
@@ -366,6 +470,7 @@ class BotTabView(
             AppStore.setBotSearchQuery("")
             imm?.hideSoftInputFromWindow(inlineSearchInput.windowToken, 0)
         }
+        onSearchExpandedChanged?.invoke(open)
     }
 
     private fun showTopPlusPopover(anchor: View) {
@@ -407,10 +512,10 @@ class BotTabView(
                 card.addView(row)
             }
 
-            addItem(AppIcon.BOT, "创建助手") {
+            addItem(AppIcon.BOT, L("创建助手", "New Bot")) {
                 AppStore.openCreateBotPage()
             }
-            addItem(AppIcon.USERS, "创建群聊") {
+            addItem(AppIcon.USERS, L("创建群聊", "New Group")) {
                 AppStore.openCreateGroupPage()
             }
 
@@ -422,7 +527,7 @@ class BotTabView(
             )
             card.addView(
                 TextView(context).apply {
-                    text = "消息视图筛选"
+                    text = L("消息视图筛选", "Filter Messages")
                     textSize = 11f
                     typeface = fontMedium
                     setTextColor(p.textMuted)
@@ -438,7 +543,7 @@ class BotTabView(
                 val isSel = f == AppStore.botListFilter
                 filterRow.addView(
                     TextView(context).apply {
-                        text = if (f == BotListFilter.ALL) "全部" else f.label
+                        text = if (f == BotListFilter.ALL) L("全部", "All") else f.label
                         textSize = 11f
                         typeface = if (isSel) fontMedium else fontRegular
                         gravity = Gravity.CENTER
@@ -490,21 +595,29 @@ class BotTabView(
 
         val botPullActive = AppStore.miniProgramScheme != MiniProgramScheme.SCHEME_2_PANEL_FIXED
         pullRevealLayout.isPullEnabled = botPullActive
+        pullRevealLayout.hintIdleText = L("下拉打开小程序", "Pull down for mini apps")
+        pullRevealLayout.hintReadyText = L("松手打开小程序", "Release to open mini apps")
         pullRevealLayout.applyTheme()
 
-        msgRecycler.setBackgroundColor(p.bgSurface)
+        msgRecycler.setBackgroundColor(p.bgChat)
         contactsRecycler.setBackgroundColor(p.bgPrimary)
-        val currentBg = ColorUtils.blendARGB(p.bgSurface, p.bgPrimary, currentPageProgress)
+        val currentBg = ColorUtils.blendARGB(p.bgChat, p.bgPrimary, currentPageProgress)
         setBackgroundColor(currentBg)
         topScrim.baseColor = currentBg
 
-        searchBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 6f)
+        drawerBtn.contentDescription = L("打开会话列表", "Open sidebar")
+        drawerBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
+        drawerIcon.setImageDrawable(AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary, dpF(1.9f)))
+        searchBtn.contentDescription = L("搜索消息或联系人", "Search messages or contacts")
+        searchBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
         searchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, dpF(1.9f)))
-        plusBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 6f)
+        plusBtn.contentDescription = L("新建助手、群聊或筛选", "New bot, group, or filter")
+        plusBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
         plusIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.95f)))
 
         inlineSearchBar.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 8f)
         inlineSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textMuted, dpF(1.85f)))
+        inlineSearchInput.hint = L("搜索消息、联系人或技能…", "Search messages, contacts, or skills…")
         inlineSearchInput.setTextColor(p.textPrimary)
         inlineSearchInput.setHintTextColor(p.textMuted)
         inlineSearchClose.setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textSecondary, dpF(1.9f)))
@@ -562,7 +675,7 @@ class BotTabView(
         currentPageProgress = clamped
         val w = pagerContainer.width.toFloat()
         val p = AppStore.palette
-        val blendedBg = ColorUtils.blendARGB(p.bgSurface, p.bgPrimary, clamped)
+        val blendedBg = ColorUtils.blendARGB(p.bgChat, p.bgPrimary, clamped)
         setBackgroundColor(blendedBg)
         topScrim.baseColor = blendedBg
         onPageBackgroundChanged?.invoke(blendedBg)
@@ -592,7 +705,7 @@ class BotTabView(
         val isMessages = clamped < 0.5f
         val w = pagerContainer.width.toFloat()
         val p = AppStore.palette
-        val pageBg = if (isMessages) p.bgSurface else p.bgPrimary
+        val pageBg = if (isMessages) p.bgChat else p.bgPrimary
         setBackgroundColor(pageBg)
         topScrim.baseColor = pageBg
         onPageBackgroundChanged?.invoke(pageBg)
@@ -676,17 +789,38 @@ class BotTabView(
         Choreographer.getInstance().removeFrameCallback(listAvatarFrameCb)
     }
 
+    private val timeTickRunnable = object : Runnable {
+        override fun run() {
+            if (!isAttachedToWindow || !isShown) return
+            msgAdapter.submit(buildFeedRows())
+            postDelayed(this, 30_000L)
+        }
+    }
+
+    private fun updateTimeTickerState(refreshNow: Boolean = false) {
+        removeCallbacks(timeTickRunnable)
+        if (isAttachedToWindow && isShown) {
+            if (refreshNow) {
+                msgAdapter.submit(buildFeedRows())
+            }
+            postDelayed(timeTickRunnable, 30_000L)
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         startListAvatarAnimIfNeeded()
+        updateTimeTickerState(refreshNow = true)
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
         if (visibility == View.VISIBLE && isShown) {
             startListAvatarAnimIfNeeded()
+            updateTimeTickerState(refreshNow = true)
         } else {
             stopListAvatarAnim()
+            removeCallbacks(timeTickRunnable)
         }
     }
 
@@ -694,12 +828,15 @@ class BotTabView(
         super.onWindowVisibilityChanged(visibility)
         if (visibility == View.VISIBLE && isShown) {
             startListAvatarAnimIfNeeded()
+            updateTimeTickerState(refreshNow = true)
         } else {
             stopListAvatarAnim()
+            removeCallbacks(timeTickRunnable)
         }
     }
 
     override fun onDetachedFromWindow() {
+        removeCallbacks(timeTickRunnable)
         stopListAvatarAnim()
         super.onDetachedFromWindow()
         pagerSpring.stop()
@@ -726,6 +863,18 @@ class BotTabView(
                 } else {
                     applyPageSettled(currentPageProgress, notifyPill = false)
                 }
+            }
+        }
+
+        override fun canScrollHorizontally(direction: Int): Boolean {
+            if (isSearchExpanded || pullRevealLayout.isOpen) return false
+            // direction < 0 means dragging finger rightward (back from Contacts -> Messages);
+            // when already on Messages (progress == 0), return false so FullScreenPushDrawerLayout
+            // smoothly intercepts rightward swipes to slide out the Session Drawer.
+            return when {
+                direction < 0 -> currentPageProgress > 0.001f
+                direction > 0 -> currentPageProgress < 0.999f
+                else -> false
             }
         }
 
@@ -928,20 +1077,31 @@ class BotTabView(
         val convs = AppStore.sortedBotConversations()
         if (convs.isEmpty()) {
             val isFiltered = AppStore.botSearchQuery.isNotBlank() || AppStore.botListFilter != BotListFilter.ALL
-            rows.add(FeedRow.EmptyNotice(if (isFiltered) "未找到匹配的对话或联系人" else "暂无助手对话"))
+            rows.add(
+                FeedRow.EmptyNotice(
+                    if (isFiltered) L("未找到匹配的对话或联系人", "No matching chats or contacts") else L("暂无助手对话", "No bot chats yet"),
+                ),
+            )
             return rows
         }
+        val nowMs = System.currentTimeMillis()
         var lastHostId: String? = null
         convs.forEachIndexed { idx, conv ->
             if (AppStore.botListFilter == BotListFilter.BY_HOST && conv.hostId != lastHostId) {
                 lastHostId = conv.hostId
                 val host = AppStore.hostById(conv.hostId)
-                rows.add(FeedRow.HostHeader(host?.name ?: "宿主机", host?.statusLabel ?: "在线"))
+                rows.add(FeedRow.HostHeader(host?.name ?: L("宿主机", "Host"), MiloL10n.localize(host?.statusLabel ?: "在线")))
             }
             val nextIsSameHost = idx == convs.lastIndex ||
                 AppStore.botListFilter != BotListFilter.BY_HOST ||
                 convs[idx + 1].hostId == conv.hostId
-            rows.add(FeedRow.ConversationItem(conv, isLast = idx == convs.lastIndex || !nextIsSameHost))
+            rows.add(
+                FeedRow.ConversationItem(
+                    conv = conv,
+                    isLast = idx == convs.lastIndex || !nextIsSameHost,
+                    displayTime = AppStore.displayBotConversationLastTime(conv, nowMs),
+                ),
+            )
         }
         return rows
     }
@@ -953,7 +1113,7 @@ class BotTabView(
                 ContactRow.ActionEntry(
                     key = "create_bot",
                     icon = AppIcon.BOT,
-                    title = "创建助手",
+                    title = L("创建助手", "New Bot"),
                     isLast = false,
                 ) {
                     AppStore.openCreateBotPage()
@@ -963,7 +1123,7 @@ class BotTabView(
                 ContactRow.ActionEntry(
                     key = "create_group",
                     icon = AppIcon.USERS,
-                    title = "创建群聊",
+                    title = L("创建群聊", "New Group"),
                     isLast = true,
                 ) {
                     AppStore.openCreateGroupPage()
@@ -980,7 +1140,7 @@ class BotTabView(
         if (AppStore.botSearchQuery.isBlank()) {
             val starred = filtered.filter { it.isStarred }
             if (starred.isNotEmpty()) {
-                rows.add(ContactRow.LetterHeader("★ 星标"))
+                rows.add(ContactRow.LetterHeader(L("★ 星标", "★ Starred")))
                 starred.forEachIndexed { idx, bot ->
                     val remoteLabel = if (showRemoteTag && bot.hostId != curHostId) {
                         AppStore.hostById(bot.hostId)?.name
@@ -1036,6 +1196,7 @@ class BotTabView(
     private fun rebuildMiniProgramShelf() {
         val p = AppStore.palette
         val sig = buildString {
+            append(MiloL10n.isEnglish).append('|')
             append(p.isDark).append('|').append(p.miniShelfBg).append('|')
             AppStore.miniPrograms.forEach { mp ->
                 append(mp.id).append(':').append(mp.name).append(':').append(mp.icon.name).append(',')
@@ -1052,7 +1213,7 @@ class BotTabView(
         }
         topRow.addView(
             TextView(context).apply {
-                text = "最近使用的小程序"
+                text = L("最近使用的小程序", "Recent Mini Apps")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(0xFFE5E7EB.toInt())
@@ -1061,7 +1222,7 @@ class BotTabView(
         )
         topRow.addView(
             TextView(context).apply {
-                text = "收起"
+                text = L("收起", "Close")
                 textSize = 11.5f
                 typeface = fontMedium
                 setTextColor(0x99FFFFFF.toInt())
@@ -1093,21 +1254,21 @@ class BotTabView(
                         }
                     }
                     val iconBox = FrameLayout(context).apply {
-                        background = roundedBg(0xFF242630.toInt(), dpF(16f))
+                        background = roundedBg(0xFF262626.toInt(), dpF(16f))
                         addView(
                             ImageView(context).apply {
                                 layoutParams = LayoutParams(dp(20f), dp(20f), Gravity.CENTER)
-                                setImageDrawable(AppIconDrawable(mp.icon, 0xFFF3F4F6.toInt(), dpF(1.8f)))
+                                setImageDrawable(AppIconDrawable(mp.icon, 0xFFECECEC.toInt(), dpF(1.8f)))
                             },
                         )
                     }
                     cell.addView(iconBox, LinearLayout.LayoutParams(dp(46f), dp(46f)))
                     cell.addView(
                         TextView(context).apply {
-                            text = mp.name
+                            text = mp.localizedName()
                             textSize = 11f
                             typeface = fontRegular
-                            setTextColor(0xFFD1D5DB.toInt())
+                            setTextColor(0xFFD4D4D4.toInt())
                             gravity = Gravity.CENTER
                             maxLines = 1
                             ellipsize = TextUtils.TruncateAt.END
@@ -1131,7 +1292,7 @@ class BotTabView(
     private sealed class FeedRow {
         data class ActiveFilterBanner(val filter: BotListFilter) : FeedRow()
         data class HostHeader(val hostName: String, val latency: String) : FeedRow()
-        data class ConversationItem(val conv: BotConversation, val isLast: Boolean) : FeedRow()
+        data class ConversationItem(val conv: BotConversation, val isLast: Boolean, val displayTime: String) : FeedRow()
         data class EmptyNotice(val text: String) : FeedRow()
 
         fun stableKey(): String = when (this) {
@@ -1146,10 +1307,10 @@ class BotTabView(
         private var rows: List<FeedRow> = emptyList()
         private var sigs: List<String> = emptyList()
 
-        private fun rowSignature(row: FeedRow, isDark: Boolean): String = when (row) {
-            is FeedRow.ActiveFilterBanner -> "f:${row.filter.name}:$isDark"
-            is FeedRow.HostHeader -> "h:${row.hostName}:${row.latency}:$isDark"
-            is FeedRow.EmptyNotice -> "e:${row.text}:$isDark"
+        private fun rowSignature(row: FeedRow, isDark: Boolean, isEnglish: Boolean): String = when (row) {
+            is FeedRow.ActiveFilterBanner -> "f:${row.filter.name}:$isDark:$isEnglish"
+            is FeedRow.HostHeader -> "h:${row.hostName}:${row.latency}:$isDark:$isEnglish"
+            is FeedRow.EmptyNotice -> "e:${row.text}:$isDark:$isEnglish"
             is FeedRow.ConversationItem -> {
                 val c = row.conv
                 val bot = AppStore.botById(c.botId)
@@ -1167,7 +1328,7 @@ class BotTabView(
                     append(c.isPinned).append('|')
                     append(c.isMuted).append('|')
                     append(c.unreadCount).append('|')
-                    append(c.lastTime).append('|')
+                    append(row.displayTime).append('|')
                     append(c.runState.name).append('|')
                     append(c.liveStatusText.orEmpty()).append('|')
                     append(c.liveEmoji.orEmpty()).append('|')
@@ -1179,14 +1340,16 @@ class BotTabView(
                     append(AppStore.showOtherDevices).append('|')
                     append(AppStore.currentHostId()).append('|')
                     append(row.isLast).append('|')
-                    append(isDark)
+                    append(isDark).append('|')
+                    append(isEnglish)
                 }
             }
         }
 
         fun submit(next: List<FeedRow>) {
             val isDark = AppStore.palette.isDark
-            val nextSigs = next.map { rowSignature(it, isDark) }
+            val isEnglish = MiloL10n.isEnglish
+            val nextSigs = next.map { rowSignature(it, isDark, isEnglish) }
             val old = rows
             val oldSigs = sigs
             val diff = DiffUtil.calculateDiff(
@@ -1226,7 +1389,7 @@ class BotTabView(
             when (val r = rows[position]) {
                 is FeedRow.ActiveFilterBanner -> (holder as FilterBannerHolder).bind(r.filter)
                 is FeedRow.HostHeader -> (holder as HostHeaderHolder).bind(r.hostName, r.latency)
-                is FeedRow.ConversationItem -> (holder as ConvHolder).bind(r.conv, r.isLast)
+                is FeedRow.ConversationItem -> (holder as ConvHolder).bind(r.conv, r.isLast, r.displayTime)
                 is FeedRow.EmptyNotice -> (holder as EmptyHolder).bind(r.text)
             }
         }
@@ -1237,7 +1400,7 @@ class BotTabView(
                 typeface = fontMedium
             }
             private val resetView = TextView(context).apply {
-                text = "显示全部"
+                text = L("显示全部", "Show All")
                 textSize = 12f
                 typeface = fontMedium
                 setPadding(dp(8f), dp(3f), dp(4f), dp(3f))
@@ -1258,8 +1421,9 @@ class BotTabView(
 
             fun bind(filter: BotListFilter) {
                 val p = AppStore.palette
-                labelView.text = "当前视图 · ${filter.label}"
+                labelView.text = L("当前视图 · ${filter.label}", "Filter · ${filter.label}")
                 labelView.setTextColor(p.textMuted)
+                resetView.text = L("显示全部", "Show All")
                 resetView.setTextColor(p.accent)
             }
         }
@@ -1356,12 +1520,12 @@ class BotTabView(
                 root.addView(divider)
             }
 
-            fun bind(conv: BotConversation, isLast: Boolean) {
+            fun bind(conv: BotConversation, isLast: Boolean, displayTime: String) {
                 val p = AppStore.palette
                 val bot = AppStore.botById(conv.botId) ?: AppStore.bots.firstOrNull()
                 if (conv.kind != BotConvKind.GROUP && bot == null) return
                 root.setBackgroundColor(
-                    if (conv.isPinned) ColorUtils.setAlphaComponent(p.bgElevated, if (p.isDark) 90 else 120) else p.bgSurface,
+                    if (conv.isPinned) ColorUtils.setAlphaComponent(p.bgElevated, if (p.isDark) 90 else 120) else p.bgChat,
                 )
 
                 avatarHolder.removeAllViews()
@@ -1404,11 +1568,11 @@ class BotTabView(
 
                 if (conv.unreadCount > 0) {
                     if (conv.isMuted) {
-                        mutedDot.background = roundedBg(p.textMuted, dpF(4f), dp(1.5f), p.bgSurface)
+                        mutedDot.background = roundedBg(p.textMuted, dpF(4f), dp(1.5f), p.bgChat)
                         avatarHolder.addView(mutedDot, LayoutParams(dp(8f), dp(8f), Gravity.TOP or Gravity.END))
                     } else {
                         unreadBadge.text = conv.unreadCount.toString()
-                        unreadBadge.background = roundedBg(p.danger, dpF(8f), dp(1.5f), p.bgSurface)
+                        unreadBadge.background = roundedBg(p.danger, dpF(8f), dp(1.5f), p.bgChat)
                         avatarHolder.addView(unreadBadge, LayoutParams(LayoutParams.WRAP_CONTENT, dp(16f), Gravity.TOP or Gravity.END))
                     }
                 }
@@ -1425,7 +1589,7 @@ class BotTabView(
 
                 val isRemote = AppStore.showOtherDevices && conv.hostId != AppStore.currentHostId() && conv.kind != BotConvKind.GROUP
                 val remoteHostName = if (isRemote) AppStore.hostById(conv.hostId)?.name?.substringBefore("-") else null
-                timeView.text = if (!remoteHostName.isNullOrBlank()) "$remoteHostName · ${conv.lastTime}" else conv.lastTime
+                timeView.text = if (!remoteHostName.isNullOrBlank()) "$remoteHostName · $displayTime" else displayTime
                 timeView.setTextColor(p.textMuted)
 
                 previewView.text = formatCleanPreview(conv)
@@ -1450,29 +1614,31 @@ class BotTabView(
                 if (conv.kind != BotConvKind.GROUP) {
                     val mainDraft = conv.draftText.trim()
                     if (mainDraft.isNotEmpty()) {
-                        return prefixedPreview("草稿 · ", mainDraft, p.danger)
+                        return prefixedPreview(L("草稿 · ", "Draft · "), mainDraft, p.danger)
                     }
                     val side = conv.activeSideChat()
                     val sideDraft = side?.draftText?.trim().orEmpty()
                     if (side != null && sideDraft.isNotEmpty()) {
-                        return prefixedPreview("草稿 [#${side.title}] · ", sideDraft, p.danger)
+                        return prefixedPreview(L("草稿 [#${side.title}] · ", "Draft [#${side.title}] · "), sideDraft, p.danger)
                     }
                 } else {
                     val draft = conv.currentDraft().trim()
                     if (draft.isNotEmpty()) {
-                        return prefixedPreview("草稿 · ", draft, p.danger)
+                        return prefixedPreview(L("草稿 · ", "Draft · "), draft, p.danger)
                     }
                 }
-                val body = conv.cleanPreviewBody()
+                val bodyRaw = conv.cleanPreviewBody()
+                val body = MiloL10n.localize(bodyRaw)
                 return when (conv.runState) {
-                    BotRunState.APPROVAL_PAUSED -> prefixedPreview("待批准 · ", body, p.warning)
-                    BotRunState.TAKEOVER_REQUIRED -> prefixedPreview("需接管 · ", body, p.danger)
-                    BotRunState.QUESTION_PENDING -> prefixedPreview("待确认 · ", body, p.accent)
+                    BotRunState.APPROVAL_PAUSED -> prefixedPreview(L("待批准 · ", "Approval · "), body, p.warning)
+                    BotRunState.TAKEOVER_REQUIRED -> prefixedPreview(L("需接管 · ", "Takeover · "), body, p.danger)
+                    BotRunState.QUESTION_PENDING -> prefixedPreview(L("待确认 · ", "Question · "), body, p.accent)
                     BotRunState.RUNNING -> {
-                        val live = conv.liveStatusText?.trim().orEmpty().ifEmpty { "正在输入…" }
+                        val liveRaw = conv.liveStatusText?.trim().orEmpty().ifEmpty { "正在输入…" }
+                        val live = if (liveRaw == "正在输入…") L("正在输入…", "Typing…") else MiloL10n.localize(liveRaw)
                         val emojiPrefix = conv.liveEmoji?.trim()?.takeIf { it.isNotEmpty() }?.let { "$it " }.orEmpty()
                         val fullLive = "$emojiPrefix$live"
-                        if (body == live || body == "正在输入…") {
+                        if (bodyRaw == liveRaw || bodyRaw == "正在输入…" || body == live) {
                             prefixedPreview(fullLive, "", p.accent)
                         } else {
                             prefixedPreview("$fullLive · ", body, p.accent)
@@ -1481,7 +1647,7 @@ class BotTabView(
                     else -> {
                         val pendingQueued = conv.queuedPrompts.count { !it.isLockedDispatched }
                         if (pendingQueued > 0) {
-                            prefixedPreview("队列 $pendingQueued · ", body, p.textPrimary)
+                            prefixedPreview(L("队列 $pendingQueued · ", "Queued $pendingQueued · "), body, p.textPrimary)
                         } else if (conv.kind == BotConvKind.GROUP) {
                             val lastMsg = conv.activeMessages().lastOrNull { !it.isContextResetMarker }
                                 ?: conv.topics.asSequence()
@@ -1586,54 +1752,55 @@ class BotTabView(
                 )
                 card.addView(row)
             }
-            item(AppIcon.CHAT, if (conv.unreadCount > 0) "标为已读" else "标为未读") {
+            item(AppIcon.CHAT, if (conv.unreadCount > 0) L("标为已读", "Mark as Read") else L("标为未读", "Mark as Unread")) {
                 AppStore.toggleBotConversationUnread(conv.id)
             }
-            item(if (conv.isPinned) AppIcon.UNPIN else AppIcon.PIN, if (conv.isPinned) "取消置顶" else "置顶对话") {
+            item(if (conv.isPinned) AppIcon.UNPIN else AppIcon.PIN, if (conv.isPinned) L("取消置顶", "Unpin") else L("置顶对话", "Pin Chat")) {
                 AppStore.toggleBotConversationPinned(conv.id)
             }
-            item(AppIcon.LOCK, if (conv.isMuted) "恢复消息提醒" else "消息免打扰") {
+            item(AppIcon.LOCK, if (conv.isMuted) L("恢复消息提醒", "Unmute") else L("消息免打扰", "Mute Notifications")) {
                 AppStore.toggleBotConversationMuted(conv.id)
             }
             if (conv.kind == BotConvKind.GROUP) {
-                item(AppIcon.EDIT, "重命名对话") {
+                item(AppIcon.EDIT, L("重命名对话", "Rename Chat")) {
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "重命名对话",
-                        fieldLabel = "对话名称",
+                        title = L("重命名对话", "Rename Chat"),
+                        fieldLabel = L("对话名称", "Chat Name"),
                         initialText = AppStore.conversationDisplayName(conv),
-                        hintText = "输入对话名称",
+                        hintText = L("输入对话名称", "Enter chat name"),
                     ) { nextName ->
                         AppStore.renameBotConversation(conv.id, nextName)
                     }
                 }
-                item(AppIcon.USERS, "群聊资料") {
+                item(AppIcon.USERS, L("群聊资料", "Group Info")) {
                     AppStore.openBotGroupProfile(conv.id, fromChat = false)
                 }
             } else {
-                item(AppIcon.PLUS, "新建旁聊") {
+                item(AppIcon.PLUS, L("新建旁聊", "New Side Chat")) {
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "新建旁聊",
-                        fieldLabel = "旁聊名称",
-                        initialText = "旁聊 #${conv.sideChats.size + 1}",
-                        hintText = "输入旁聊名称（不计入主聊记忆）",
-                        confirmLabel = "创建",
+                        title = L("新建旁聊", "New Side Chat"),
+                        fieldLabel = L("旁聊名称", "Side Chat Name"),
+                        initialText = L("旁聊 #${conv.sideChats.size + 1}", "Side Chat #${conv.sideChats.size + 1}"),
+                        hintText = L("输入旁聊名称（不计入主聊记忆）", "Side chat name (excluded from main memory)"),
+                        confirmLabel = L("创建", "Create"),
                     ) { title ->
                         AppStore.createBotSideChat(conv.id, title)
                         onOpenBotConversation(conv.id)
                     }
                 }
-                item(AppIcon.USERS, "查看联系人资料") {
+                item(AppIcon.USERS, L("查看联系人资料", "View Contact Info")) {
                     onOpenBotProfile(conv.botId)
                 }
             }
-            item(AppIcon.TRASH, "删除对话", isDanger = true) {
+            item(AppIcon.TRASH, L("删除对话", "Delete Chat"), isDanger = true) {
+                val convName = AppStore.conversationDisplayName(conv)
                 MonochromeDialog.showConfirmDestructive(
                     context = context,
-                    title = if (conv.kind == BotConvKind.GROUP) "解散并删除群聊" else "删除对话",
-                    message = "确定删除「${AppStore.conversationDisplayName(conv)}」吗？消息记录将被移除。",
-                    confirmLabel = "删除",
+                    title = if (conv.kind == BotConvKind.GROUP) L("解散并删除群聊", "Delete Group Chat") else L("删除对话", "Delete Chat"),
+                    message = L("确定删除「$convName」吗？消息记录将被移除。", "Delete \"$convName\"? Message history will be removed."),
+                    confirmLabel = L("删除", "Delete"),
                 ) {
                     AppStore.deleteBotConversation(conv.id)
                 }
@@ -1679,45 +1846,45 @@ class BotTabView(
                 )
                 card.addView(row)
             }
-            item(AppIcon.CHAT, "发消息") { onOpenBotChat(bot.id) }
-            item(AppIcon.PLUS, "新建旁聊") {
+            item(AppIcon.CHAT, L("发消息", "Send Message")) { onOpenBotChat(bot.id) }
+            item(AppIcon.PLUS, L("新建旁聊", "New Side Chat")) {
                 val existingCount = AppStore.botConversations
                     .firstOrNull { it.kind != BotConvKind.GROUP && it.botId == bot.id }
                     ?.sideChats
                     ?.size ?: 0
                 MonochromeDialog.showTextInput(
                     context = context,
-                    title = "新建旁聊",
-                    fieldLabel = "旁聊名称",
-                    initialText = "旁聊 #${existingCount + 1}",
-                    hintText = "输入旁聊名称（不计入主聊记忆）",
-                    confirmLabel = "创建",
+                    title = L("新建旁聊", "New Side Chat"),
+                    fieldLabel = L("旁聊名称", "Side Chat Name"),
+                    initialText = L("旁聊 #${existingCount + 1}", "Side Chat #${existingCount + 1}"),
+                    hintText = L("输入旁聊名称（不计入主聊记忆）", "Side chat name (excluded from main memory)"),
+                    confirmLabel = L("创建", "Create"),
                 ) { title ->
                     AppStore.createBotSideChatForBot(bot.id, title, fromProfile = false)
                 }
             }
-            item(AppIcon.USERS, "查看资料") { onOpenBotProfile(bot.id) }
-            item(if (bot.isStarred) AppIcon.UNPIN else AppIcon.PIN, if (bot.isStarred) "取消星标" else "设为星标") {
+            item(AppIcon.USERS, L("查看资料", "View Profile")) { onOpenBotProfile(bot.id) }
+            item(if (bot.isStarred) AppIcon.UNPIN else AppIcon.PIN, if (bot.isStarred) L("取消星标", "Unstar") else L("设为星标", "Star")) {
                 AppStore.toggleBotStarred(bot.id)
             }
-            item(AppIcon.EDIT, "修改名称") {
+            item(AppIcon.EDIT, L("修改名称", "Rename")) {
                 MonochromeDialog.showTextInput(
                     context = context,
-                    title = "修改助手名称",
-                    fieldLabel = "助手名称",
+                    title = L("修改助手名称", "Rename Bot"),
+                    fieldLabel = L("助手名称", "Bot Name"),
                     initialText = bot.name,
-                    hintText = "输入助手名称",
+                    hintText = L("输入助手名称", "Enter bot name"),
                 ) { nextName ->
                     AppStore.renameBot(bot.id, nextName)
                 }
             }
             if (AppStore.canDeleteBot(bot.id)) {
-                item(AppIcon.TRASH, "删除助手", isDanger = true) {
+                item(AppIcon.TRASH, L("删除助手", "Delete Bot"), isDanger = true) {
                     MonochromeDialog.showConfirmDestructive(
                         context = context,
-                        title = "删除助手",
-                        message = "确定删除「${bot.name}」及其单聊对话吗？群聊中的该成员也会被移除。",
-                        confirmLabel = "删除",
+                        title = L("删除助手", "Delete Bot"),
+                        message = L("确定删除「${bot.name}」及其单聊对话吗？群聊中的该成员也会被移除。", "Delete \"${bot.name}\" and its direct chat? It will also be removed from groups."),
+                        confirmLabel = L("删除", "Delete"),
                     ) {
                         AppStore.deleteBot(bot.id)
                     }
@@ -1758,19 +1925,20 @@ class BotTabView(
         private var rows: List<ContactRow> = emptyList()
         private var sigs: List<String> = emptyList()
 
-        private fun contactRowSig(row: ContactRow, isDark: Boolean): String = when (row) {
-            is ContactRow.ActionEntry -> "a:${row.key}:${row.title}:${row.isLast}:$isDark"
-            is ContactRow.LetterHeader -> "l:${row.letter}:$isDark"
-            is ContactRow.FooterCount -> "f:${row.totalContacts}:${row.isFiltered}:$isDark"
+        private fun contactRowSig(row: ContactRow, isDark: Boolean, isEnglish: Boolean): String = when (row) {
+            is ContactRow.ActionEntry -> "a:${row.key}:${row.title}:${row.isLast}:$isDark:$isEnglish"
+            is ContactRow.LetterHeader -> "l:${row.letter}:$isDark:$isEnglish"
+            is ContactRow.FooterCount -> "f:${row.totalContacts}:${row.isFiltered}:$isDark:$isEnglish"
             is ContactRow.ContactItem -> {
                 val b = row.bot
-                "c:${row.keyPrefix}:${b.name}:${b.avatarStyle.name}:${b.avatarColor}:${b.isStarred}:${row.isLastInSection}:${row.remoteHostLabel}:$isDark"
+                "c:${row.keyPrefix}:${b.name}:${b.avatarStyle.name}:${b.avatarColor}:${b.isStarred}:${row.isLastInSection}:${row.remoteHostLabel}:$isDark:$isEnglish"
             }
         }
 
         fun submit(next: List<ContactRow>) {
             val isDark = AppStore.palette.isDark
-            val nextSigs = next.map { contactRowSig(it, isDark) }
+            val isEnglish = MiloL10n.isEnglish
+            val nextSigs = next.map { contactRowSig(it, isDark, isEnglish) }
             val old = rows
             val oldSigs = sigs
             val diff = DiffUtil.calculateDiff(
@@ -1971,9 +2139,9 @@ class BotTabView(
             fun bind(total: Int, isFiltered: Boolean) {
                 val p = AppStore.palette
                 label.text = when {
-                    total > 0 -> "${total} 位联系人"
-                    isFiltered -> "无匹配的联系人"
-                    else -> "暂无助手联系人"
+                    total > 0 -> L("${total} 位联系人", "$total contacts")
+                    isFiltered -> L("无匹配的联系人", "No matching contacts")
+                    else -> L("暂无助手联系人", "No bot contacts yet")
                 }
                 label.setTextColor(p.textMuted)
             }
@@ -2072,11 +2240,13 @@ private class LiquidSegmentedTabsView(
         textSize = 13f
         gravity = Gravity.CENTER
         maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
     }
     private val contactLabel = TextView(context).apply {
         textSize = 13f
         gravity = Gravity.CENTER
         maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
     }
 
     private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
@@ -2129,8 +2299,8 @@ private class LiquidSegmentedTabsView(
         val p = AppStore.palette
         applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 8f)
         currentSubTab = if (activeMsg) BotSubTab.MESSAGES else BotSubTab.CONTACTS
-        msgLabel.text = if (unreadTotal > 0) "消息 · $unreadTotal" else "消息"
-        contactLabel.text = "联系人"
+        msgLabel.text = if (unreadTotal > 0) L("消息 · $unreadTotal", "Chats · $unreadTotal") else L("消息", "Chats")
+        contactLabel.text = L("联系人", "Contacts")
         applyLabelColorsForProgress(springPos.coerceIn(0f, 1f))
         invalidate()
     }
@@ -2156,8 +2326,8 @@ private class LiquidSegmentedTabsView(
             springPos = target
         }
 
-        msgLabel.text = if (unreadTotal > 0) "消息 · $unreadTotal" else "消息"
-        contactLabel.text = "联系人"
+        msgLabel.text = if (unreadTotal > 0) L("消息 · $unreadTotal", "Chats · $unreadTotal") else L("消息", "Chats")
+        contactLabel.text = L("联系人", "Contacts")
         applyLabelColorsForProgress(if (subTab == BotSubTab.MESSAGES) 0f else 1f)
         invalidate()
     }

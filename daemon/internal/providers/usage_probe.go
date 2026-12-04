@@ -42,34 +42,112 @@ func InvalidateSubscriptionCache() {
 }
 
 func formatResetCountdown(resetAt time.Time, now time.Time) string {
-	if resetAt.IsZero() {
-		return "待刷新"
+	if resetAt.IsZero() || resetAt.Unix() <= 0 {
+		return ""
 	}
 	diff := resetAt.Sub(now)
 	if diff <= 0 {
-		return "即将重置"
+		return ""
+	}
+	if diff < time.Minute {
+		secs := int(math.Ceil(diff.Seconds()))
+		if secs >= 60 {
+			return "1m"
+		}
+		if secs < 1 {
+			return ""
+		}
+		return fmt.Sprintf("%ds", secs)
 	}
 	mins := int(diff.Minutes())
 	if mins < 60 {
-		if mins < 1 {
-			mins = 1
-		}
-		return fmt.Sprintf("%d 分钟后重置", mins)
+		return fmt.Sprintf("%dm", mins)
 	}
 	hours := mins / 60
 	remMins := mins % 60
 	if hours < 24 {
 		if remMins == 0 {
-			return fmt.Sprintf("%d 小时后重置", hours)
+			return fmt.Sprintf("%dh", hours)
 		}
-		return fmt.Sprintf("%d 小时 %d 分后重置", hours, remMins)
+		return fmt.Sprintf("%dh %dm", hours, remMins)
 	}
 	days := hours / 24
 	remHours := hours % 24
 	if remHours == 0 {
-		return fmt.Sprintf("%d 天后重置", days)
+		return fmt.Sprintf("%dd", days)
 	}
-	return fmt.Sprintf("%d 天 %d 小时后重置", days, remHours)
+	return fmt.Sprintf("%dd %dh", days, remHours)
+}
+
+func formatWindowSummaryPart(prefix string, pct int, countdown string) string {
+	cd := strings.TrimSpace(countdown)
+	if cd == "" {
+		return fmt.Sprintf("%s %d%%", prefix, pct)
+	}
+	return fmt.Sprintf("%s %d%% (%s)", prefix, pct, cd)
+}
+
+// CompactPlanLabel strips redundant provider/brand prefixes from a subscription plan label
+// so that UI rows displaying `[Logo] Provider  Tier` show only concise tier names like
+// "Pro", "Plus", "Ultra", "Max 20x", "免费", or "API".
+func CompactPlanLabel(provider, raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	switch lower {
+	case "api key 按需", "api key on-demand":
+		return "API"
+	case "cli 已登录", "cli signed in", "codex cli", "gemini cli":
+		return "CLI"
+	case "本地 ollama", "local ollama":
+		return "本地"
+	case "byom 自定义", "custom byom":
+		return "BYOM"
+	case "opencode 免费", "opencode free":
+		return "免费"
+	}
+
+	prefixes := []string{
+		"google one ai ",
+		"google ai ",
+		"google ",
+		"antigravity ",
+		"chatgpt ",
+		"openai ",
+		"claude ",
+		"anthropic ",
+		"opencode ",
+		"deepseek ",
+		"codex ",
+		"gemini ",
+		"ollama ",
+	}
+	if p := strings.ToLower(strings.TrimSpace(provider)); p != "" {
+		prefixes = append([]string{p + " "}, prefixes...)
+	}
+	for {
+		trimmedLower := strings.ToLower(s)
+		stripped := false
+		for _, pref := range prefixes {
+			if strings.HasPrefix(trimmedLower, pref) && len(s) > len(pref) {
+				s = strings.TrimSpace(s[len(pref):])
+				stripped = true
+				break
+			}
+		}
+		if !stripped {
+			break
+		}
+	}
+	if strings.EqualFold(s, strings.TrimSpace(provider)) {
+		return ""
+	}
+	if strings.EqualFold(s, "free") {
+		return "免费"
+	}
+	return s
 }
 
 func clampPercent(v float64) int {
@@ -94,12 +172,70 @@ func formatTokenCompact(tokens int64) string {
 	}
 }
 
+func isWeeklyQuotaWindow(w proto.QuotaWindow) bool {
+	id := strings.ToLower(strings.TrimSpace(w.ID))
+	label := strings.ToLower(strings.TrimSpace(w.Label))
+	shortLabel := strings.ToLower(strings.TrimSpace(w.ShortLabel))
+	return strings.Contains(id, "weekly") ||
+		strings.Contains(id, "7d") ||
+		strings.Contains(id, "week") ||
+		strings.Contains(label, "周") ||
+		strings.Contains(label, "7 天") ||
+		strings.Contains(label, "7天") ||
+		strings.Contains(label, "week") ||
+		strings.Contains(shortLabel, "周") ||
+		strings.Contains(shortLabel, "7d")
+}
+
+// WeeklyQuotaWindow returns the primary weekly quota window for a subscription, if present.
+func WeeklyQuotaWindow(sub proto.ProviderSubscription) (proto.QuotaWindow, bool) {
+	for _, w := range sub.QuotaWindows {
+		id := strings.ToLower(strings.TrimSpace(w.ID))
+		if id == "weekly" || id == "gemini_weekly" {
+			return w, true
+		}
+	}
+	var fallback *proto.QuotaWindow
+	for i := range sub.QuotaWindows {
+		w := sub.QuotaWindows[i]
+		if !isWeeklyQuotaWindow(w) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(w.ID), "3p_weekly") {
+			return w, true
+		}
+		if fallback == nil {
+			copyW := w
+			fallback = &copyW
+		}
+	}
+	if fallback != nil {
+		return *fallback, true
+	}
+	return proto.QuotaWindow{}, false
+}
+
+// WeeklyRemainingPercent returns the provider's weekly remaining quota percentage,
+// falling back to WindowRemainingPercent when no explicit weekly window is reported.
+func WeeklyRemainingPercent(sub proto.ProviderSubscription) int {
+	if w, ok := WeeklyQuotaWindow(sub); ok {
+		return clampPercent(float64(w.RemainingPercent))
+	}
+	return clampPercent(float64(sub.WindowRemainingPercent))
+}
+
 func primaryWindowResetLabel(sub proto.ProviderSubscription) string {
+	if w, ok := WeeklyQuotaWindow(sub); ok {
+		label := strings.TrimSpace(w.ResetLabel)
+		if label != "" && label != "待刷新" && label != "即将重置" {
+			return label
+		}
+	}
 	bestReset := ""
 	bestPct := 101
 	for _, w := range sub.QuotaWindows {
 		label := strings.TrimSpace(w.ResetLabel)
-		if label == "" || label == "待刷新" {
+		if label == "" || label == "待刷新" || label == "即将重置" {
 			continue
 		}
 		if w.RemainingPercent < bestPct || bestReset == "" {
@@ -141,23 +277,30 @@ func ComputeAggregateQuota(subs []proto.ProviderSubscription, prev proto.QuotaSn
 	switch {
 	case len(windowed) == 1:
 		w := windowed[0]
-		out.RemainingPercent = clampPercent(float64(w.WindowRemainingPercent))
-		out.PlanName = strings.TrimSpace(w.PlanLabel)
-		if out.PlanName == "" {
-			out.PlanName = strings.TrimSpace(w.Provider)
-		}
-		if out.PlanName == "" {
+		out.RemainingPercent = WeeklyRemainingPercent(w)
+		plan := strings.TrimSpace(w.PlanLabel)
+		prov := strings.TrimSpace(w.Provider)
+		switch {
+		case plan != "" && prov != "" && !strings.HasPrefix(strings.ToLower(plan), strings.ToLower(prov)):
+			out.PlanName = prov + " " + plan
+		case plan != "":
+			out.PlanName = plan
+		case prov != "":
+			out.PlanName = prov
+		default:
 			out.PlanName = "本机订阅通道"
 		}
 		out.ResetCountdown = primaryWindowResetLabel(w)
 	case len(windowed) > 1:
-		sumPct := 0
-		for _, w := range windowed {
-			sumPct += w.WindowRemainingPercent
+		minPct := WeeklyRemainingPercent(windowed[0])
+		for _, w := range windowed[1:] {
+			if p := WeeklyRemainingPercent(w); p < minPct {
+				minPct = p
+			}
 		}
-		out.RemainingPercent = int(math.Round(float64(sumPct) / float64(len(windowed))))
+		out.RemainingPercent = minPct
 		out.PlanName = fmt.Sprintf("%d 个订阅", len(windowed))
-		out.ResetCountdown = "多订阅综合均值"
+		out.ResetCountdown = "各模型周余量"
 	case enabledReady > 0:
 		out.RemainingPercent = 100
 		out.PlanName = "按需通道"
@@ -205,22 +348,22 @@ func startProcessGroupCmdWithStdin(ctx context.Context, bin string, args []strin
 }
 
 func parseCodexPlanLabel(planType string) string {
-	switch strings.ToLower(strings.TrimSpace(planType)) {
+	s := strings.TrimSpace(planType)
+	switch strings.ToLower(s) {
 	case "plus":
-		return "ChatGPT Plus"
+		return "Plus"
 	case "pro":
-		return "ChatGPT Pro"
+		return "Pro"
 	case "team":
-		return "ChatGPT Team"
+		return "Team"
 	case "enterprise":
 		return "Enterprise"
 	case "free":
-		return "ChatGPT Free"
+		return "免费"
+	case "":
+		return "CLI"
 	default:
-		if strings.TrimSpace(planType) == "" {
-			return "Codex CLI"
-		}
-		return "ChatGPT " + planType
+		return strings.ToUpper(s[:1]) + s[1:]
 	}
 }
 
@@ -279,7 +422,7 @@ func parseCodexUsagePayloads(accountJSON, rateLimitsJSON []byte, now time.Time) 
 		}
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "5h",
-			Label:            "5 小时余量",
+			Label:            "5 小时",
 			ShortLabel:       "5h",
 			RemainingPercent: rem5h,
 			ResetLabel:       formatResetCountdown(reset5h, now),
@@ -294,7 +437,7 @@ func parseCodexUsagePayloads(accountJSON, rateLimitsJSON []byte, now time.Time) 
 		}
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "weekly",
-			Label:            "周余量",
+			Label:            "每周",
 			ShortLabel:       "周",
 			RemainingPercent: remWeek,
 			ResetLabel:       formatResetCountdown(resetWeek, now),
@@ -306,11 +449,11 @@ func parseCodexUsagePayloads(accountJSON, rateLimitsJSON []byte, now time.Time) 
 	}
 	switch {
 	case hasPrimary && hasSecondary:
-		res.ResetLabel = fmt.Sprintf("5h 余 %d%% (%s) · 周余 %d%%", rem5h, formatResetCountdown(reset5h, now), remWeek)
+		res.ResetLabel = fmt.Sprintf("%s · 周余 %d%%", formatWindowSummaryPart("5h 余", rem5h, formatResetCountdown(reset5h, now)), remWeek)
 	case hasPrimary:
-		res.ResetLabel = fmt.Sprintf("5h 余 %d%% (%s)", rem5h, formatResetCountdown(reset5h, now))
+		res.ResetLabel = formatWindowSummaryPart("5h 余", rem5h, formatResetCountdown(reset5h, now))
 	default:
-		res.ResetLabel = fmt.Sprintf("周余 %d%% (%s)", remWeek, formatResetCountdown(resetWeek, now))
+		res.ResetLabel = formatWindowSummaryPart("周余", remWeek, formatResetCountdown(resetWeek, now))
 	}
 	res.Detail = "Codex CLI 实时用量"
 	return res
@@ -333,7 +476,7 @@ func probeCodexUsage(ctx context.Context, bin string) codexUsageResult {
 	}()
 
 	reqs := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"milo","version":"2.35.2"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"milo","version":"2.35.8"}}}`,
 		`{"jsonrpc":"2.0","method":"initialized","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}`,
@@ -410,7 +553,7 @@ func buildAgyUsageResult(
 	if hasGemini5h {
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "gemini_5h",
-			Label:            "Gemini 5 小时",
+			Label:            "Gemini 5h",
 			ShortLabel:       "5h",
 			RemainingPercent: gemini5h,
 			ResetLabel:       formatResetCountdown(gemini5hReset, now),
@@ -419,7 +562,7 @@ func buildAgyUsageResult(
 	if hasGeminiWeek {
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "gemini_weekly",
-			Label:            "Gemini 周余量",
+			Label:            "Gemini 周",
 			ShortLabel:       "周",
 			RemainingPercent: geminiWeek,
 			ResetLabel:       formatResetCountdown(geminiWeekReset, now),
@@ -428,7 +571,7 @@ func buildAgyUsageResult(
 	if hasTPWeek {
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "3p_weekly",
-			Label:            "Claude/GPT 周余量",
+			Label:            "Claude/GPT 周",
 			ShortLabel:       "3P 周",
 			RemainingPercent: tpWeek,
 			ResetLabel:       formatResetCountdown(tpWeekReset, now),
@@ -440,23 +583,23 @@ func buildAgyUsageResult(
 			res.RemainingPct = gemini5h
 		}
 		resetRef := geminiWeekReset
-		if gemini5h < geminiWeek && !gemini5hReset.IsZero() {
+		if gemini5h < geminiWeek && !gemini5hReset.IsZero() && gemini5hReset.Unix() > 0 {
 			resetRef = gemini5hReset
 		}
-		base := fmt.Sprintf("Gemini 周余 %d%% (%s) · 5h 余 %d%%", geminiWeek, formatResetCountdown(resetRef, now), gemini5h)
+		base := fmt.Sprintf("%s · 5h 余 %d%%", formatWindowSummaryPart("Gemini 周余", geminiWeek, formatResetCountdown(resetRef, now)), gemini5h)
 		if hasTPWeek {
 			base += fmt.Sprintf(" · Claude/GPT 周余 %d%%", tpWeek)
 		}
 		res.ResetLabel = base
 	} else if hasGeminiWeek {
 		res.RemainingPct = geminiWeek
-		res.ResetLabel = fmt.Sprintf("Gemini 周余 %d%% (%s)", geminiWeek, formatResetCountdown(geminiWeekReset, now))
+		res.ResetLabel = formatWindowSummaryPart("Gemini 周余", geminiWeek, formatResetCountdown(geminiWeekReset, now))
 		if hasTPWeek {
 			res.ResetLabel += fmt.Sprintf(" · Claude/GPT 周余 %d%%", tpWeek)
 		}
 	} else {
 		res.RemainingPct = gemini5h
-		res.ResetLabel = fmt.Sprintf("Gemini 5h 余 %d%% (%s)", gemini5h, formatResetCountdown(gemini5hReset, now))
+		res.ResetLabel = formatWindowSummaryPart("Gemini 5h 余", gemini5h, formatResetCountdown(gemini5hReset, now))
 	}
 	return res
 }
@@ -851,7 +994,7 @@ func probeAgyACP(ctx context.Context, agyBin string) agyACPInfo {
 	if cwd == "" {
 		cwd = "/tmp"
 	}
-	_, _ = io.WriteString(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"milo","version":"2.35.2"}}}`+"\n")
+	_, _ = io.WriteString(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"milo","version":"2.35.8"}}}`+"\n")
 	req2, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -1033,19 +1176,19 @@ func formatClaudePlanLabel(subType, rateLimitTier string) string {
 	tier := strings.ToLower(strings.TrimSpace(rateLimitTier))
 	switch {
 	case strings.Contains(tier, "20x"):
-		return "Claude Max 20x"
+		return "Max 20x"
 	case strings.Contains(tier, "5x"):
-		return "Claude Max 5x"
+		return "Max 5x"
 	case s == "max" || strings.Contains(s, "max"):
-		return "Claude Max"
+		return "Max"
 	case s == "pro" || strings.Contains(s, "pro"):
-		return "Claude Pro"
+		return "Pro"
 	case s == "team" || strings.Contains(s, "team"):
-		return "Claude Team"
+		return "Team"
 	case s == "enterprise" || strings.Contains(s, "enterprise"):
-		return "Claude Enterprise"
+		return "Enterprise"
 	case s != "":
-		return "Claude " + strings.ToUpper(s[:1]) + s[1:]
+		return strings.ToUpper(s[:1]) + s[1:]
 	default:
 		return ""
 	}
@@ -1137,6 +1280,7 @@ func parseClaudeUsagePayload(raw []byte, now time.Time, fromCache bool) claudeUs
 		if fromCache && !resetAt.IsZero() && !resetAt.After(now) {
 			// Cached window already rolled over; treat as refreshed.
 			used = 0
+			resetAt = time.Time{}
 		}
 		return clampPercent(100.0 - used), resetAt, true
 	}
@@ -1145,7 +1289,7 @@ func parseClaudeUsagePayload(raw []byte, now time.Time, fromCache bool) claudeUs
 	if has5h {
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "5h",
-			Label:            "5 小时余量",
+			Label:            "5 小时",
 			ShortLabel:       "5h",
 			RemainingPercent: rem5h,
 			ResetLabel:       formatResetCountdown(reset5h, now),
@@ -1155,7 +1299,7 @@ func parseClaudeUsagePayload(raw []byte, now time.Time, fromCache bool) claudeUs
 	if hasWeek {
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "weekly",
-			Label:            "周余量",
+			Label:            "每周",
 			ShortLabel:       "周",
 			RemainingPercent: remWeek,
 			ResetLabel:       formatResetCountdown(resetWeek, now),
@@ -1164,7 +1308,7 @@ func parseClaudeUsagePayload(raw []byte, now time.Time, fromCache bool) claudeUs
 	if remOpus, resetOpus, hasOpus := calcWindow(payload.SevenDayOpus); hasOpus {
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "opus_weekly",
-			Label:            "Opus 周余量",
+			Label:            "Opus 周",
 			ShortLabel:       "Opus",
 			RemainingPercent: remOpus,
 			ResetLabel:       formatResetCountdown(resetOpus, now),
@@ -1173,7 +1317,7 @@ func parseClaudeUsagePayload(raw []byte, now time.Time, fromCache bool) claudeUs
 	if remSonnet, resetSonnet, hasSonnet := calcWindow(payload.SevenDaySonnet); hasSonnet {
 		res.Windows = append(res.Windows, proto.QuotaWindow{
 			ID:               "sonnet_weekly",
-			Label:            "Sonnet 周余量",
+			Label:            "Sonnet 周",
 			ShortLabel:       "Sonnet",
 			RemainingPercent: remSonnet,
 			ResetLabel:       formatResetCountdown(resetSonnet, now),
@@ -1192,13 +1336,13 @@ func parseClaudeUsagePayload(raw []byte, now time.Time, fromCache bool) claudeUs
 	res.RemainingPct = minPct
 	switch {
 	case has5h && hasWeek:
-		res.ResetLabel = fmt.Sprintf("5h 余 %d%% (%s) · 周余 %d%%", rem5h, formatResetCountdown(reset5h, now), remWeek)
+		res.ResetLabel = fmt.Sprintf("%s · 周余 %d%%", formatWindowSummaryPart("5h 余", rem5h, formatResetCountdown(reset5h, now)), remWeek)
 	case has5h:
-		res.ResetLabel = fmt.Sprintf("5h 余 %d%% (%s)", rem5h, formatResetCountdown(reset5h, now))
+		res.ResetLabel = formatWindowSummaryPart("5h 余", rem5h, formatResetCountdown(reset5h, now))
 	case hasWeek:
-		res.ResetLabel = fmt.Sprintf("周余 %d%% (%s)", remWeek, formatResetCountdown(resetWeek, now))
+		res.ResetLabel = formatWindowSummaryPart("周余", remWeek, formatResetCountdown(resetWeek, now))
 	default:
-		res.ResetLabel = fmt.Sprintf("%s 余 %d%% (%s)", res.Windows[0].ShortLabel, res.Windows[0].RemainingPercent, res.Windows[0].ResetLabel)
+		res.ResetLabel = formatWindowSummaryPart(res.Windows[0].ShortLabel+" 余", res.Windows[0].RemainingPercent, res.Windows[0].ResetLabel)
 	}
 	if fromCache {
 		res.Detail = "Claude CLI 缓存用量"

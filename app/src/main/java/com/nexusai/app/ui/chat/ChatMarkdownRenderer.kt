@@ -57,6 +57,8 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.AttachmentMediaPreview
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.core.applyReadableBodyStyle
 import com.nexusai.app.core.dp
@@ -914,6 +916,7 @@ object ChatMarkdownRenderer {
         val highlightQuery: String?,
         val selectableText: Boolean,
         val askLabel: String,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
         var codeHolder: CodeCardHolder? = null,
     ) {
         fun sameFullRender(other: RenderedUnitTag): Boolean =
@@ -925,14 +928,16 @@ object ChatMarkdownRenderer {
                 wrapCode == other.wrapCode &&
                 highlightQuery == other.highlightQuery &&
                 selectableText == other.selectableText &&
-                askLabel == other.askLabel
+                askLabel == other.askLabel &&
+                isEnglish == other.isEnglish
 
         fun sameVisualConfig(other: RenderedUnitTag): Boolean =
             isDark == other.isDark &&
                 accentColor == other.accentColor &&
                 scale == other.scale &&
                 wrapCode == other.wrapCode &&
-                highlightQuery == other.highlightQuery
+                highlightQuery == other.highlightQuery &&
+                isEnglish == other.isEnglish
     }
 
     internal fun computeReusableMarkdownPrefixCount(
@@ -1106,7 +1111,7 @@ object ChatMarkdownRenderer {
         extraCodeLang: String? = null,
         highlightQuery: String? = null,
         selectableText: Boolean = true,
-        askLabel: String = "询问 Milo",
+        askLabel: String = L("询问 Milo", "Ask Milo"),
         onAskAboutSelection: ((String) -> Unit)? = null,
         onCopyCode: (String) -> Unit,
     ) {
@@ -1126,6 +1131,9 @@ object ChatMarkdownRenderer {
         }
 
         val units = groupBlocksIntoRenderUnits(blocks)
+        val siblingMediaAttachments = blocks
+            .filterIsInstance<MdBlock.MediaBlock>()
+            .map { mediaBlockToAttachment(it) }
         if (container.childCount > units.size) {
             container.removeViews(units.size, container.childCount - units.size)
         }
@@ -1226,7 +1234,7 @@ object ChatMarkdownRenderer {
                     }
                     is MdBlock.MediaBlock -> {
                         createdHolder = null
-                        buildMediaBlockView(context, block, p, scale)
+                        buildMediaBlockView(context, block, p, scale, siblingMediaAttachments)
                     }
                 }
             }
@@ -1331,7 +1339,10 @@ object ChatMarkdownRenderer {
                         val holder = oldTag.codeHolder ?: return false
                         holder.currentCode = newBlock.code
                         val lineCount = newBlock.code.split('\n').size
-                        holder.headerTv.text = "${newBlock.language} · $lineCount 行"
+                        holder.headerTv.text = L(
+                            "${newBlock.language} · $lineCount 行",
+                            "${newBlock.language} · $lineCount ${if (lineCount == 1) "line" else "lines"}",
+                        )
                         val highlighted = highlightCode(newBlock.code, desiredTag.highlightQuery, p.isDark, p.accent)
                         configureTextViewSelection(
                             tv = holder.codeTv,
@@ -1868,26 +1879,33 @@ object ChatMarkdownRenderer {
         return row
     }
 
-    private fun buildMediaBlockView(
-        context: Context,
-        block: MdBlock.MediaBlock,
-        p: ThemePalette,
-        scale: Float,
-    ): View {
+    private fun mediaBlockToAttachment(block: MdBlock.MediaBlock): ComposerAttachment {
         val target = block.url.trim()
         val lower = target.substringBefore('?').lowercase(java.util.Locale.US)
         val ext = lower.substringAfterLast('.', "")
-        val isVideo = ext in setOf("mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp")
+        val isVideo = ext in setOf("mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "mpeg", "mpg")
         val fallbackName = block.alt.trim().ifEmpty {
             target.substringBefore('?').substringAfterLast('/').ifEmpty { "media" }
         }
-        val att = ComposerAttachment(
+        return ComposerAttachment(
             id = "md_${target.hashCode()}",
             kind = if (isVideo) AttachmentKind.VIDEO else AttachmentKind.IMAGE,
             name = fallbackName,
             uriString = target,
             remotePath = if (target.contains("/v1/attachments/")) target else null,
         )
+    }
+
+    private fun buildMediaBlockView(
+        context: Context,
+        block: MdBlock.MediaBlock,
+        p: ThemePalette,
+        scale: Float,
+        siblingMedia: List<ComposerAttachment> = emptyList(),
+    ): View {
+        val att = mediaBlockToAttachment(block)
+        val isVideo = att.kind == AttachmentKind.VIDEO
+        val galleryItems = siblingMedia.ifEmpty { listOf(att) }
         val wrapper = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
         }
@@ -1903,7 +1921,7 @@ object ChatMarkdownRenderer {
             }
             setOnClickListener {
                 HapticsEngine.selectionTick(it)
-                AttachmentMediaPreview.openOrPreviewAttachment(context, att)
+                AttachmentMediaPreview.openOrPreviewAttachment(context, att, galleryItems)
             }
         }
         val thumbIv = ImageView(context).apply {
@@ -1916,7 +1934,7 @@ object ChatMarkdownRenderer {
         }
         card.addView(spinner, FrameLayout.LayoutParams(context.dp(24f), context.dp(24f), Gravity.CENTER))
         val retryBadge = TextView(context).apply {
-            text = "加载失败 · 点按重试"
+            text = L("加载失败 · 点按重试", "Failed to load · Tap to retry")
             textSize = 12f
             typeface = fontMedium
             setTextColor(p.textSecondary)
@@ -1940,11 +1958,38 @@ object ChatMarkdownRenderer {
                 card.addView(it, FrameLayout.LayoutParams(context.dp(34f), context.dp(34f), Gravity.CENTER))
             }
         } else null
+        val durBadge = if (isVideo) {
+            TextView(context).apply {
+                textSize = 10.5f
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextColor(0xFFFFFFFF.toInt())
+                setPadding(context.dp(6f), context.dp(2f), context.dp(6f), context.dp(2f))
+                background = roundedBg(0xAE000000.toInt(), context.dpF(8f))
+                visibility = View.GONE
+            }.also {
+                card.addView(
+                    it,
+                    FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply {
+                        bottomMargin = context.dp(6f)
+                        marginEnd = context.dp(6f)
+                    },
+                )
+            }
+        } else null
         fun loadThumb() {
             spinner.visibility = View.VISIBLE
             retryBadge.visibility = View.GONE
             playOverlay?.visibility = View.GONE
-            AttachmentMediaPreview.bindThumbnail(thumbIv, att, cardW * 2, cardH * 2) { ok ->
+            AttachmentMediaPreview.bindThumbnail(
+                imageView = thumbIv,
+                attachment = att,
+                reqWidthPx = cardW * 2,
+                reqHeightPx = cardH * 2,
+                onDurationLoaded = { dur ->
+                    durBadge?.text = dur
+                    durBadge?.visibility = View.VISIBLE
+                },
+            ) { ok ->
                 spinner.visibility = View.GONE
                 if (ok) {
                     retryBadge.visibility = View.GONE
@@ -2066,7 +2111,7 @@ object ChatMarkdownRenderer {
             )
         }
         val swipeHintPill = TextView(context).apply {
-            text = "滑动 →"
+            text = L("滑动 →", "Scroll →")
             textSize = 10f
             typeface = fontMedium
             setTextColor(p.textSecondary)
@@ -2149,7 +2194,10 @@ object ChatMarkdownRenderer {
             setPadding(context.dp(14f), context.dp(9f), context.dp(10f), context.dp(8f))
         }
         val headerTv = TextView(context).apply {
-            text = "${block.language} · $lineCount 行"
+            text = L(
+                "${block.language} · $lineCount 行",
+                "${block.language} · $lineCount ${if (lineCount == 1) "line" else "lines"}",
+            )
             textSize = 11.5f
             typeface = fontMedium
             setTextColor(0xFF9CA3AF.toInt())
@@ -2171,7 +2219,7 @@ object ChatMarkdownRenderer {
             setImageDrawable(AppIconDrawable(AppIcon.COPY, 0xFFD1D5DB.toInt(), context.dpF(1.8f)))
         }
         val copyLabel = TextView(context).apply {
-            text = "复制"
+            text = L("复制", "Copy")
             textSize = 11f
             typeface = fontMedium
             setTextColor(0xFFD1D5DB.toInt())
@@ -2213,12 +2261,12 @@ object ChatMarkdownRenderer {
         copyChip.setOnClickListener { btn ->
             HapticsEngine.confirmAction(btn)
             onCopyCode(holder.currentCode)
-            copyLabel.text = "已复制"
+            copyLabel.text = L("已复制", "Copied")
             copyLabel.setTextColor(copiedAccent)
             copyIconView.setImageDrawable(AppIconDrawable(AppIcon.CHECK, copiedAccent, context.dpF(2.0f)))
             resetRunnable?.let { btn.removeCallbacks(it) }
             val restore = Runnable {
-                copyLabel.text = "复制"
+                copyLabel.text = L("复制", "Copy")
                 copyLabel.setTextColor(0xFFD1D5DB.toInt())
                 copyIconView.setImageDrawable(AppIconDrawable(AppIcon.COPY, 0xFFD1D5DB.toInt(), context.dpF(1.8f)))
             }
@@ -2266,9 +2314,9 @@ object ChatMarkdownRenderer {
         val lightInkOnDark = !palette.isDark && lightInk
         val inlineFill = when {
             onBubbleSurface -> if (lightInk) 0x28FFFFFF else 0x16000000
-            palette.isDark -> 0xFF282A36.toInt()
+            palette.isDark -> 0xFF2F2F2F.toInt()
             lightInkOnDark -> 0x28FFFFFF
-            else -> 0xFFEFEFF4.toInt()
+            else -> 0xFFEFEFEF.toInt()
         }
         val inlineBorder = when {
             onBubbleSurface -> if (lightInk) 0x3DFFFFFF else 0x24000000
@@ -2277,20 +2325,20 @@ object ChatMarkdownRenderer {
         }
         val inlineTextColor = when {
             onBubbleSurface -> baseTextColor
-            palette.isDark -> 0xFFE6EAF0.toInt()
+            palette.isDark -> 0xFFECECEC.toInt()
             else -> baseTextColor
         }
 
         fun openLink(ctx: Context, label: String, rawUrl: String) {
             val url = normalizeLinkUrl(rawUrl)
             if (url == null) {
-                Toast.makeText(ctx, "已拦截不安全的链接", Toast.LENGTH_SHORT).show()
+                Toast.makeText(ctx, L("已拦截不安全的链接", "Blocked unsafe link"), Toast.LENGTH_SHORT).show()
                 return
             }
             try {
                 if (url.startsWith("conversation://")) {
                     if (!AppStore.openConversationLink(url)) {
-                        Toast.makeText(ctx, "未找到对应的子代理会话", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(ctx, L("未找到对应的子代理会话", "Subagent session not found"), Toast.LENGTH_SHORT).show()
                     }
                 } else if (url.startsWith("/v1/attachments/")) {
                     val lower = url.substringBefore('?').lowercase(Locale.US)
@@ -2318,21 +2366,26 @@ object ChatMarkdownRenderer {
                         .substringBefore("#")
                         .replace(Regex(":\\d+(?::\\d+)?$"), "")
                     val file = if (fsPath.isNotBlank()) File(fsPath) else null
-                    val contentUri = if (file != null && file.exists() && AttachmentMediaPreview.isAllowedShareableFile(ctx, file)) {
-                        runCatching {
-                            FileProvider.getUriForFile(ctx, "${ctx.packageName}.fileprovider", file)
-                        }.getOrNull()
-                    } else null
-                    if (contentUri != null) {
-                        val intent = Intent(Intent.ACTION_VIEW, contentUri).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    if (file != null && file.exists() && AttachmentMediaPreview.isAllowedShareableFile(ctx, file)) {
+                        val ext = file.extension.lowercase(Locale.US)
+                        val attKind = when {
+                            ext in setOf("png", "jpg", "jpeg", "gif", "webp", "heic", "heif", "bmp") -> AttachmentKind.IMAGE
+                            ext in setOf("mp4", "mov", "m4v", "webm", "mkv", "avi", "3gp", "mpeg", "mpg") -> AttachmentKind.VIDEO
+                            else -> AttachmentKind.FILE
                         }
-                        ctx.startActivity(intent)
+                        val localAtt = ComposerAttachment(
+                            id = "local_${file.absolutePath.hashCode()}",
+                            kind = attKind,
+                            name = label.ifBlank { file.name },
+                            uriString = Uri.fromFile(file).toString(),
+                            sizeBytes = file.length(),
+                        )
+                        AttachmentMediaPreview.openOrPreviewAttachment(ctx, localAtt)
                     } else {
                         val displayPath = rawPath.ifBlank { url }
                         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("path", displayPath))
-                        Toast.makeText(ctx, "已复制文件路径：$displayPath", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(ctx, L("已复制文件路径：$displayPath", "Copied file path: $displayPath"), Toast.LENGTH_SHORT).show()
                     }
                 } else if (url.startsWith("http://") || url.startsWith("https://")) {
                     val uri = Uri.parse(url)
@@ -2356,12 +2409,12 @@ object ChatMarkdownRenderer {
                 } else {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("link", url))
-                    Toast.makeText(ctx, "已复制链接：$url", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, L("已复制链接：$url", "Copied link: $url"), Toast.LENGTH_SHORT).show()
                 }
             } catch (_: Throwable) {
                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("link", url))
-                Toast.makeText(ctx, "无法打开浏览器，已复制链接：$url", Toast.LENGTH_SHORT).show()
+                Toast.makeText(ctx, L("无法打开浏览器，已复制链接：$url", "Cannot open browser, copied link: $url"), Toast.LENGTH_SHORT).show()
             }
         }
 

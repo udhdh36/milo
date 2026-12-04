@@ -24,6 +24,8 @@ import com.nexusai.app.core.ActivityStatusView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -42,6 +44,7 @@ private data class ProjectHubCardItem(
     val sessionCount: Int,
     val activityState: ActivityIndicatorState,
     val isDark: Boolean,
+    val isEnglish: Boolean = MiloL10n.isEnglish,
 )
 
 /**
@@ -60,6 +63,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
 
     private var currentCards: List<ProjectHubCardItem> = emptyList()
     private var currentIsDark: Boolean = false
+    private var currentIsEnglish: Boolean = MiloL10n.isEnglish
     private var searchQuery: String = ""
     private var topSafeInsetPx: Int = 0
     private var currentBottomInset: Int = 0
@@ -87,7 +91,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             isAutoHandwritingEnabled = false
         }
-        hint = "搜索"
+        hint = L("搜索", "Search")
         textSize = 15f
         typeface = fontRegular
         background = null
@@ -107,20 +111,13 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
         visibility = View.GONE
     }
     private val emptyTitle = TextView(context).apply {
-        text = "暂无项目"
+        text = L("暂无项目", "No Projects Yet")
         textSize = 16f
         typeface = fontSemibold
         gravity = Gravity.CENTER
     }
-    private val emptySub = TextView(context).apply {
-        text = "把长期代码、文档或设计调研归入独立项目，保持聊天列表清爽有序。"
-        textSize = 13f
-        typeface = fontRegular
-        gravity = Gravity.CENTER
-        setLineSpacing(dpF(4f), 1f)
-    }
     private val emptyCreateBtn = TextView(context).apply {
-        text = "+ 新建项目"
+        text = L("+ 新建项目", "+ New Project")
         textSize = 13.5f
         typeface = fontMedium
         gravity = Gravity.CENTER
@@ -135,7 +132,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
                     fromProjectsHub = !embeddedInWorkspace,
                     preserveCurrentDock = embeddedInWorkspace,
                 )
-                Toast.makeText(context, "已创建项目「${proj.name}」", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -145,16 +142,12 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
     init {
         emptyBox.addView(emptyTitle)
         emptyBox.addView(
-            emptySub,
+            emptyCreateBtn,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
-            ).apply {
-                topMargin = dp(8f)
-                bottomMargin = dp(18f)
-            },
+            ).apply { topMargin = dp(14f) },
         )
-        emptyBox.addView(emptyCreateBtn)
 
         searchBar.addView(searchIcon, LinearLayout.LayoutParams(dp(17f), dp(17f)))
         searchBar.addView(searchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -262,6 +255,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
             searchBar.elevation = 0f
         }
         searchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textMuted, dpF(1.85f)))
+        searchInput.hint = L("搜索", "Search")
         searchInput.setTextColor(p.textPrimary)
         searchInput.setHintTextColor(p.textMuted)
         clearSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.CLEAR_CIRCLE, p.textMuted, dpF(1.8f)))
@@ -279,32 +273,30 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
                 }
                 .sortedByDescending { it.isPinned }
         }
+        val isEnglish = MiloL10n.isEnglish
         val newList = baseProjects.map { proj ->
             ProjectHubCardItem(
                 project = proj,
                 sessionCount = activeSessions.count { it.projectId == proj.id },
                 activityState = AppStore.projectActivityState(proj.id),
                 isDark = p.isDark,
+                isEnglish = isEnglish,
             )
         }
         val oldList = currentCards
-        val themeChanged = currentIsDark != p.isDark
+        val themeChanged = currentIsDark != p.isDark || currentIsEnglish != isEnglish
         currentIsDark = p.isDark
+        currentIsEnglish = isEnglish
 
         if (newList.isEmpty()) {
             currentCards = emptyList()
             adapter.notifyDataSetChanged()
             recyclerView.visibility = View.GONE
             emptyBox.visibility = View.VISIBLE
-            emptyTitle.text = if (q.isEmpty()) "暂无项目" else "未找到匹配项目"
-            emptySub.text = if (q.isEmpty()) {
-                "把长期代码、文档或设计调研归入独立项目，保持聊天列表清爽有序。"
-            } else {
-                "换个关键词试试，或点击下方按钮新建项目。"
-            }
+            emptyTitle.text = if (q.isEmpty()) L("暂无项目", "No Projects Yet") else L("未找到匹配项目", "No Matching Projects")
+            emptyCreateBtn.text = L("+ 新建项目", "+ New Project")
             emptyCreateBtn.visibility = View.VISIBLE
             emptyTitle.setTextColor(p.textPrimary)
-            emptySub.setTextColor(p.textMuted)
             emptyCreateBtn.setTextColor(p.bgSurface)
             emptyCreateBtn.background = roundedBg(p.textPrimary, dpF(16f))
         } else {
@@ -460,7 +452,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
                 val p = AppStore.palette
                 val proj = item.project
                 val baseFill = p.bgSurface
-                val pressedFill = if (p.isDark) 0xFF252630.toInt() else 0xFFEAEBF0.toInt()
+                val pressedFill = if (p.isDark) 0xFF2F2F2F.toInt() else 0xFFEAEAEA.toInt()
                 val strokeWidth = dp(0.5f).coerceAtLeast(1)
                 val cardBg: GradientDrawable = roundedBg(
                     fillColor = baseFill,
@@ -495,23 +487,29 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
                     pinIcon.visibility = View.GONE
                 }
 
-                branchView.text = "· ${proj.branch}"
+                branchView.text = proj.branch
+                branchView.visibility = if (proj.branch.isBlank()) View.GONE else View.VISIBLE
                 branchView.setTextColor(p.textMuted)
 
-                subtitleView.text = proj.subtitle.ifBlank { "轻触进入项目全部会话" }
+                subtitleView.text = proj.subtitle
+                subtitleView.visibility = if (proj.subtitle.isBlank()) View.GONE else View.VISIBLE
                 subtitleView.setTextColor(p.textSecondary)
 
                 val statusSuffix = when (item.activityState) {
-                    ActivityIndicatorState.RUNNING -> " · 进行中"
-                    ActivityIndicatorState.COMPLETED_DOT -> " · 有新完成"
-                    ActivityIndicatorState.NEEDS_INPUT -> " · 待输入"
-                    ActivityIndicatorState.FAILED -> " · 有异常"
+                    ActivityIndicatorState.RUNNING -> L(" · 进行中", " · Running")
+                    ActivityIndicatorState.COMPLETED_DOT -> L(" · 有新完成", " · Completed")
+                    ActivityIndicatorState.NEEDS_INPUT -> L(" · 待输入", " · Needs Input")
+                    ActivityIndicatorState.FAILED -> L(" · 有异常", " · Error")
                     ActivityIndicatorState.NONE -> ""
                 }
+                val sessionCountLabel = L(
+                    "${item.sessionCount} 个会话",
+                    if (item.sessionCount == 1) "1 chat" else "${item.sessionCount} chats",
+                )
                 metaView.text = if (proj.workspacePath.isNotBlank()) {
-                    "${item.sessionCount} 个会话 · ${proj.workspacePath}$statusSuffix"
+                    "$sessionCountLabel · ${proj.workspacePath}$statusSuffix"
                 } else {
-                    "${item.sessionCount} 个会话$statusSuffix"
+                    "$sessionCountLabel$statusSuffix"
                 }
                 metaView.setTextColor(
                     when (item.activityState) {

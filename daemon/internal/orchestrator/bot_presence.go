@@ -45,6 +45,10 @@ func HumanizeBotProcessActivity(step proto.BotProcessStep) string {
 		return "正在与队友协同处理…"
 	case containsAny(combined, "browser_open", "browser_snapshot", "browser_act", "浏览器"):
 		return "正在操作浏览器…"
+	case containsAny(combined, "team_intel", "team_memory_search", "team_conversation_read", "全员团队情报", "团队记忆", "队友主线对话"):
+		return "正在汇集全员团队情报…"
+	case containsAny(combined, "proactive_config", "proactive_preview", "主动脉搏"):
+		return "正在调整主动脉搏…"
 	case containsAny(combined, "routine_upsert", "routine_list", "routine_delete", "定时例程"):
 		return "正在配置定时例程…"
 	case containsAny(combined, "workspace_rollback", "回滚", "快照恢复"):
@@ -454,8 +458,11 @@ func (e *Engine) ToggleBotBubbleReaction(convID, bubbleID, emoji string, topicID
 		return proto.DeltaPatch{}
 	})
 
-	if found && added && targetIsBot && !inSideChat && leadBot.ID != "" && leadBot.AutoUpdateMemory && memEnabled && targetExcerpt != "" {
-		go e.distillReactionPreference(leadBot.ID, cleanEmoji, targetExcerpt)
+	if found && added && targetIsBot && !inSideChat && leadBot.ID != "" {
+		go e.RecordProactiveReaction(leadBot.ID, bubbleID, cleanEmoji)
+		if leadBot.AutoUpdateMemory && memEnabled && targetExcerpt != "" {
+			go e.distillReactionPreference(leadBot.ID, cleanEmoji, targetExcerpt)
+		}
 	}
 	return outConv, found
 }

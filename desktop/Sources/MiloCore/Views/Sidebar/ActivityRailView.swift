@@ -7,6 +7,7 @@ public struct ActivityRailView: View {
 
     @State private var dropTargeted = false
     @State private var showUsagePopover = false
+    @Namespace private var activePillNamespace
 
     public init(store: AppStore) {
         self.store = store
@@ -41,8 +42,9 @@ public struct ActivityRailView: View {
             // center line as the 52pt page headers.
             VStack(spacing: 6) {
                 let dockSlice = Array(state.dockItems.prefix(SeedData.maxDockItems))
+                let matchedActiveId = dockSlice.first(where: { isDockItemActive($0) })?.id
                 ForEach(dockSlice) { item in
-                    railDockButton(for: item)
+                    railDockButton(for: item, isMatchedPillOwner: item.id == matchedActiveId)
                 }
 
                 if dropTargeted && state.dockItems.count < SeedData.maxDockItems {
@@ -140,51 +142,48 @@ public struct ActivityRailView: View {
         .frame(width: 52)
         .frame(maxHeight: .infinity)
         .background(railBackgroundColor.ignoresSafeArea(.container, edges: .top))
-        .overlay(alignment: .trailing) {
-            if !state.sidebarOpen {
-                Rectangle()
-                    .fill(palette.border)
-                    .frame(width: 1)
-                    .padding(.top, 8)
-            }
-        }
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: state.activeDockId)
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: state.chatSubPage)
+        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: state.searchModalOpen)
         .contentShape(Rectangle())
         .onDrop(of: [.utf8PlainText, .plainText, .text], isTargeted: $dropTargeted) { providers in
             handleRailDrop(providers)
         }
     }
 
-    @ViewBuilder
-    private func railDockButton(for item: DockBarItem) -> some View {
-        let isCore = item.kind == .CORE_CHAT || item.kind == .CORE_BOT || item.kind == .CORE_PANEL
-        let isActive: Bool = {
-            if item.id == SeedData.coreChatId {
-                return state.activeDockId == SeedData.coreChatId && state.chatSubPage == .CHAT
-            }
-            if item.kind == .PINNED_PROJECT {
-                return state.activeDockId == item.id
-                    || (state.chatSubPage == .PROJECT_OVERVIEW && state.viewingProjectId == item.targetId)
-            }
-            if item.kind == .PINNED_FEATURE {
-                switch item.targetId {
-                case "feat_projects":
-                    return state.activeDockId == SeedData.coreChatId && state.chatSubPage == .PROJECTS_HUB
-                case "feat_scheduled_tasks":
-                    return state.activeDockId == SeedData.coreChatId && state.chatSubPage == .SCHEDULED_TASKS
-                case "feat_chief":
-                    return state.activeDockId == SeedData.coreBotId
-                        && state.botViewMode == .CHAT
-                        && state.activeBotConversationId != nil
-                        && state.activeBotConversationId == store.chiefConversationId()
-                case "feat_miniprograms":
-                    return state.activeDockId == item.id
-                        || (state.activeDockId == SeedData.corePanelId && state.activePanelSection == PanelSection.miniPrograms.rawValue)
-                default:
-                    return state.activeDockId == item.id
-                }
-            }
+    private func isDockItemActive(_ item: DockBarItem) -> Bool {
+        if item.id == SeedData.coreChatId {
+            return state.activeDockId == SeedData.coreChatId && state.chatSubPage == .CHAT
+        }
+        if item.kind == .PINNED_PROJECT {
             return state.activeDockId == item.id
-        }()
+                || (state.chatSubPage == .PROJECT_OVERVIEW && state.viewingProjectId == item.targetId)
+        }
+        if item.kind == .PINNED_FEATURE {
+            switch item.targetId {
+            case "feat_projects":
+                return state.activeDockId == SeedData.coreChatId && state.chatSubPage == .PROJECTS_HUB
+            case "feat_scheduled_tasks":
+                return state.activeDockId == SeedData.coreChatId && state.chatSubPage == .SCHEDULED_TASKS
+            case "feat_chief":
+                return state.activeDockId == SeedData.coreBotId
+                    && state.botViewMode == .CHAT
+                    && state.activeBotConversationId != nil
+                    && state.activeBotConversationId == store.chiefConversationId()
+            case "feat_miniprograms":
+                return state.activeDockId == item.id
+                    || (state.activeDockId == SeedData.corePanelId && state.activePanelSection == PanelSection.miniPrograms.rawValue)
+            default:
+                return state.activeDockId == item.id
+            }
+        }
+        return state.activeDockId == item.id
+    }
+
+    @ViewBuilder
+    private func railDockButton(for item: DockBarItem, isMatchedPillOwner: Bool) -> some View {
+        let isCore = item.kind == .CORE_CHAT || item.kind == .CORE_BOT || item.kind == .CORE_PANEL
+        let isActive = isDockItemActive(item)
 
         let activity: ActivityIndicatorState = {
             if item.id == SeedData.coreChatId {
@@ -223,13 +222,21 @@ public struct ActivityRailView: View {
             return title
         }()
 
+        let chiefAvatar: (style: BotAvatarStyle, color: String)? =
+            (item.kind == .PINNED_FEATURE && item.targetId == "feat_chief")
+            ? store.chiefAvatarStyleAndColor()
+            : nil
+
         RailDockItemButton(
             item: item,
+            chiefAvatar: chiefAvatar,
             isActive: isActive,
+            isMatchedPillOwner: isMatchedPillOwner,
             isCore: isCore,
             activity: activity,
             unreadBadgeCount: unreadBadge,
             badgeCutoutColor: railBackgroundColor,
+            activePillNamespace: activePillNamespace,
             helpText: tip,
             onSelect: { store.selectDockItem(item.id) },
             onUnpin: { store.unpinDockItem(item.id) },
@@ -285,11 +292,14 @@ public struct ActivityRailView: View {
 private struct RailDockItemButton: View {
     @Environment(\.miloPalette) private var palette
     let item: DockBarItem
+    var chiefAvatar: (style: BotAvatarStyle, color: String)? = nil
     let isActive: Bool
+    let isMatchedPillOwner: Bool
     let isCore: Bool
     let activity: ActivityIndicatorState
     let unreadBadgeCount: Int
     let badgeCutoutColor: Color
+    let activePillNamespace: Namespace.ID
     let helpText: String
     let onSelect: () -> Void
     let onUnpin: () -> Void
@@ -299,7 +309,11 @@ private struct RailDockItemButton: View {
     @State private var isHovered = false
     @State private var isDropTargeted = false
 
-    /// Same as the Android bottom dock: draw the item's own icon, bolder when active.
+    private var borderlessActivePillFill: Color {
+        palette.isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.068)
+    }
+
+    /// Same as the Android borderless dock: draw the item's own icon, bolder when active.
     private var iconColor: Color {
         if isActive { return isCore ? palette.textPrimary : Color(hex: item.accentColor) }
         return isHovered ? palette.textPrimary : palette.textSecondary
@@ -308,28 +322,39 @@ private struct RailDockItemButton: View {
     var body: some View {
         let baseButton = Button(action: onSelect) {
             ZStack(alignment: .topTrailing) {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(
-                        isDropTargeted
-                            ? palette.accentSoft
-                            : (isActive
-                                ? (palette.isDark ? Color.white.opacity(0.14) : palette.bgSurface)
-                                : (isHovered ? palette.bgHover : Color.clear))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .stroke(
-                                isDropTargeted
-                                    ? palette.accent
-                                    : (isActive && !palette.isDark ? palette.border : Color.clear),
-                                lineWidth: 1
+                ZStack {
+                    if isDropTargeted {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(palette.accentSoft)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(palette.accent, lineWidth: 1.2)
                             )
-                    )
-                    .frame(width: 38, height: 38)
-                    .overlay {
-                        MiloIconView(item.icon.miloIcon, size: 20, lineWidth: isActive ? 2.0 : 1.75)
+                    } else if isActive && isMatchedPillOwner {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(borderlessActivePillFill)
+                            .matchedGeometryEffect(id: "miloRailActivePill", in: activePillNamespace)
+                    } else if isActive {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(borderlessActivePillFill)
+                    } else if isHovered {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(palette.bgHover)
+                    }
+
+                    if let chiefAvatar {
+                        BotAvatarView(
+                            style: chiefAvatar.style,
+                            color: chiefAvatar.color,
+                            size: 24,
+                            compactReadabilityBoost: true
+                        )
+                    } else {
+                        MiloIconView(item.icon.miloIcon, size: 20, lineWidth: isActive ? 2.1 : 1.75)
                             .foregroundStyle(iconColor)
                     }
+                }
+                .frame(width: 38, height: 38)
 
                 if unreadBadgeCount > 0 {
                     Text(unreadBadgeCount > 99 ? "99+" : "\(unreadBadgeCount)")
@@ -349,7 +374,7 @@ private struct RailDockItemButton: View {
                 }
             }
             .frame(width: 38, height: 38)
-            .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -395,18 +420,25 @@ private struct RailShortcutButton: View {
 
     @State private var isHovered = false
 
+    private var borderlessActivePillFill: Color {
+        palette.isDark ? Color.white.opacity(0.11) : Color.black.opacity(0.068)
+    }
+
     var body: some View {
         Button(action: action) {
-            MiloIconView(icon, size: 19, lineWidth: isActive ? 2.0 : 1.75)
-                .foregroundStyle(isActive ? palette.textPrimary : (isHovered ? palette.textPrimary : palette.textSecondary))
-                .frame(width: 38, height: 38)
-                .background(
-                    isActive
-                        ? (palette.isDark ? Color.white.opacity(0.14) : palette.bgSurface)
-                        : (isHovered ? palette.bgHover : Color.clear),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
-                )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            ZStack {
+                if isActive {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(borderlessActivePillFill)
+                } else if isHovered {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(palette.bgHover)
+                }
+                MiloIconView(icon, size: 19, lineWidth: isActive ? 2.1 : 1.75)
+                    .foregroundStyle(isActive ? palette.textPrimary : (isHovered ? palette.textPrimary : palette.textSecondary))
+            }
+            .frame(width: 38, height: 38)
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -475,38 +507,22 @@ private struct RailUsagePopoverView: View {
         store.state.providerSubscriptions.filter { $0.authenticated }
     }
 
-    private func windowColor(_ pct: Int) -> Color {
-        if pct <= 20 { return palette.danger }
-        if pct <= 45 { return palette.warning }
-        return palette.accent
-    }
-
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 8) {
-                Text(L("已登录通道用量", "Signed-In Usage"))
-                    .font(.system(size: MiloTypography.base, weight: .semibold))
+                Text(L("用量", "Usage"))
+                    .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
-                Text(L("\(loggedInSubs.count) 个", "\(loggedInSubs.count)"))
-                    .font(.system(size: MiloTypography.xs, weight: .medium).monospacedDigit())
-                    .foregroundStyle(palette.textSecondary)
-                    .padding(.horizontal, 7)
-                    .frame(height: 20)
-                    .background(palette.bgElevated, in: Capsule())
                 Spacer()
-                MiloIconButton(icon: .REFRESH, size: 13, helpText: L("刷新实时用量", "Refresh live usage")) {
+                MiloIconButton(icon: .REFRESH, size: 15, helpText: L("刷新用量", "Refresh usage")) {
                     _ = store.refreshHostSubscriptions()
                     store.showToast(L("正在刷新本机实时用量…", "Refreshing live usage…"))
                 }
             }
 
-            Rectangle()
-                .fill(palette.border)
-                .frame(height: 1)
-
             if loggedInSubs.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L("当前暂无已登录的订阅通道", "No signed-in subscriptions yet"))
+                    Text(L("暂无已登录订阅", "No signed-in subscriptions"))
                         .font(.system(size: MiloTypography.sm, weight: .medium))
                         .foregroundStyle(palette.textPrimary)
                     Text(L("请在终端登录 CLI 或前往设置填入 API Key。", "Sign in to a CLI in Terminal or configure an API Key in Settings."))
@@ -516,97 +532,61 @@ private struct RailUsagePopoverView: View {
                 .padding(.vertical, 6)
             } else {
                 ScrollView(.vertical, showsIndicators: true) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(Array(loggedInSubs.enumerated()), id: \.element.id) { idx, sub in
-                            VStack(alignment: .leading, spacing: 7) {
-                                HStack(spacing: 8) {
-                                    ProviderLogoView(provider: sub.provider, size: 16)
+                    VStack(alignment: .leading, spacing: 14) {
+                        ForEach(loggedInSubs) { sub in
+                            let tier = MiloQuotaFormatter.compactPlanTier(provider: sub.provider, rawPlan: sub.planLabel)
+                            let showBars = sub.isEnabled && sub.hasQuotaWindow
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 7) {
+                                    ProviderLogoView(provider: sub.provider, size: 17)
                                     Text(sub.provider)
-                                        .font(.system(size: MiloTypography.sm, weight: .semibold))
+                                        .font(.system(size: MiloTypography.base, weight: .semibold))
                                         .foregroundStyle(palette.textPrimary)
                                         .lineLimit(1)
-                                    Text(MiloL10n.localize(sub.planLabel))
-                                        .font(.system(size: MiloTypography.xs))
-                                        .foregroundStyle(palette.textMuted)
-                                        .lineLimit(1)
+                                    if !tier.isEmpty {
+                                        Text(tier)
+                                            .font(.system(size: MiloTypography.xs))
+                                            .foregroundStyle(palette.textMuted)
+                                            .lineLimit(1)
+                                    }
                                     Spacer(minLength: 6)
-                                    if !sub.isEnabled || !sub.hasQuotaWindow || sub.quotaWindows.isEmpty {
-                                        Text(
-                                            !sub.isEnabled
-                                                ? L("已停用", "Disabled")
-                                                : (sub.hasQuotaWindow ? "\(sub.windowRemainingPercent)%" : L("按需", "On-Demand"))
-                                        )
-                                            .font(.system(size: MiloTypography.xs, weight: .semibold).monospacedDigit())
-                                            .foregroundStyle(
-                                                !sub.isEnabled
-                                                    ? palette.textMuted
-                                                    : (sub.hasQuotaWindow ? windowColor(sub.windowRemainingPercent) : palette.accent)
-                                            )
+                                    if !showBars {
+                                        Text(!sub.isEnabled ? L("已停用", "Disabled") : L("按需", "On-Demand"))
+                                            .font(.system(size: MiloTypography.xs))
+                                            .foregroundStyle(palette.textMuted)
                                     }
                                 }
 
-                                if sub.isEnabled && sub.hasQuotaWindow && !sub.quotaWindows.isEmpty {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        ForEach(sub.quotaWindows) { win in
-                                            let color = windowColor(win.remainingPercent)
-                                            VStack(alignment: .leading, spacing: 3) {
-                                                HStack(spacing: 6) {
-                                                    Text(MiloL10n.localize(win.label))
-                                                        .font(.system(size: MiloTypography.xs, weight: .medium))
-                                                        .foregroundStyle(palette.textSecondary)
-                                                        .lineLimit(1)
-                                                    Spacer(minLength: 4)
-                                                    if !win.resetLabel.isEmpty {
-                                                        Text(MiloL10n.localize(win.resetLabel))
-                                                            .font(.system(size: MiloTypography.xs))
-                                                            .foregroundStyle(palette.textMuted)
-                                                            .lineLimit(1)
-                                                    }
-                                                    Text("\(win.remainingPercent)%")
-                                                        .font(.system(size: MiloTypography.xs, weight: .semibold).monospacedDigit())
-                                                        .foregroundStyle(color)
-                                                        .frame(minWidth: 36, alignment: .trailing)
-                                                }
-                                                MiloProgressBar(
-                                                    fraction: Double(max(0, min(100, win.remainingPercent))) / 100.0,
-                                                    height: 5,
-                                                    trackColor: palette.bgElevated,
-                                                    fillStyle: AnyShapeStyle(color)
+                                if showBars {
+                                    if !sub.quotaWindows.isEmpty {
+                                        VStack(spacing: 6) {
+                                            ForEach(sub.quotaWindows) { win in
+                                                MiloQuotaWindowBar(
+                                                    label: MiloQuotaFormatter.compactWindowLabel(windowId: win.id, rawLabel: win.label),
+                                                    resetLabel: MiloQuotaFormatter.compactResetCountdown(win.resetLabel),
+                                                    remainingPercent: win.remainingPercent,
+                                                    isEnabled: true,
+                                                    height: 34
                                                 )
                                             }
                                         }
-                                    }
-                                } else {
-                                    MiloProgressBar(
-                                        fraction: sub.isEnabled ? (sub.hasQuotaWindow ? Double(sub.windowRemainingPercent) / 100.0 : 1.0) : 0,
-                                        height: 5,
-                                        trackColor: palette.bgElevated,
-                                        fillStyle: AnyShapeStyle(
-                                            !sub.isEnabled
-                                                ? palette.textMuted
-                                                : (sub.hasQuotaWindow ? windowColor(sub.windowRemainingPercent) : palette.accent)
+                                    } else {
+                                        MiloQuotaWindowBar(
+                                            label: L("额度", "Quota"),
+                                            resetLabel: MiloQuotaFormatter.compactResetCountdown(sub.windowResetLabel),
+                                            remainingPercent: sub.windowRemainingPercent,
+                                            isEnabled: true,
+                                            height: 34
                                         )
-                                    )
-                                    if !sub.windowResetLabel.isEmpty {
-                                        Text(MiloL10n.localize(sub.windowResetLabel))
-                                            .font(.system(size: MiloTypography.xs))
-                                            .foregroundStyle(palette.textMuted)
-                                            .lineLimit(2)
                                     }
                                 }
                             }
-                            .opacity(sub.isEnabled ? 1.0 : 0.6)
-
-                            if idx < loggedInSubs.count - 1 {
-                                Rectangle()
-                                    .fill(palette.border)
-                                    .frame(height: 1)
-                            }
+                            .opacity(sub.isEnabled ? 1.0 : 0.56)
                         }
                     }
                     .padding(.trailing, 2)
                 }
-                .frame(maxHeight: 360)
+                .frame(maxHeight: 440)
             }
 
             Rectangle()
@@ -615,7 +595,7 @@ private struct RailUsagePopoverView: View {
 
             HStack {
                 Button(action: onOpenQuotaPanel) {
-                    Text(L("额度面板", "Quota Panel"))
+                    Text(L("额度面板", "Quota"))
                         .font(.system(size: MiloTypography.xs, weight: .medium))
                         .foregroundStyle(palette.textSecondary)
                         .contentShape(Rectangle())
@@ -626,17 +606,17 @@ private struct RailUsagePopoverView: View {
 
                 Button(action: onOpenSettings) {
                     HStack(spacing: 3) {
-                        Text(L("订阅设置", "Subscriptions"))
+                        Text(L("设置与管理", "Settings"))
                             .font(.system(size: MiloTypography.xs, weight: .medium))
                         MiloIconView(.CHEVRON_RIGHT, size: 13)
                     }
-                    .foregroundStyle(palette.textPrimary)
+                    .foregroundStyle(palette.textSecondary)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.miloPlain)
             }
         }
-        .padding(14)
-        .frame(width: 320)
+        .padding(16)
+        .frame(width: 336)
     }
 }

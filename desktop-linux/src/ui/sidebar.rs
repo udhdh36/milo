@@ -1,4 +1,5 @@
 use crate::avatars::{bot_avatar_widget, group_mosaic_avatar_widget};
+use crate::i18n::{localize_dynamic, t};
 use crate::icons::{icon_widget, MiloIcon};
 use crate::models::*;
 use crate::ui::projects_tasks;
@@ -27,7 +28,7 @@ fn build_chat_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
     // Header: Title + New Chat button
     let header = GtkBox::new(Orientation::Horizontal, 6);
     header.add_css_class("milo-sidebar-header");
-    let title = Label::new(Some("对话"));
+    let title = Label::new(Some(t("对话", "Chats")));
     title.add_css_class("milo-title");
     title.set_halign(Align::Start);
     title.set_hexpand(true);
@@ -35,7 +36,7 @@ fn build_chat_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     let new_proj_btn = Button::new();
     new_proj_btn.add_css_class("milo-icon-btn");
-    new_proj_btn.set_tooltip_text(Some("新建项目工作区"));
+    new_proj_btn.set_tooltip_text(Some(t("新建项目工作区", "New Project Workspace")));
     new_proj_btn.set_child(Some(&icon_widget(MiloIcon::Folder, 16, None, 1.85)));
     let c_np = ctrl.clone();
     new_proj_btn.connect_clicked(move |_| projects_tasks::open_project_form_dialog(&c_np, None));
@@ -43,7 +44,7 @@ fn build_chat_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     let new_btn = Button::new();
     new_btn.add_css_class("milo-icon-btn");
-    new_btn.set_tooltip_text(Some("新建对话 (Ctrl+N)"));
+    new_btn.set_tooltip_text(Some(t("新建对话 (Ctrl+N)", "New Chat (Ctrl+N)")));
     new_btn.set_child(Some(&icon_widget(MiloIcon::NewChat, 16, None, 1.85)));
     let c_new = ctrl.clone();
     new_btn.connect_clicked(move |_| c_new.create_new_chat(None));
@@ -65,7 +66,7 @@ fn build_chat_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     let search_entry = Entry::new();
     search_entry.add_css_class("milo-entry");
-    search_entry.set_placeholder_text(Some("筛选对话…"));
+    search_entry.set_placeholder_text(Some(t("筛选对话…", "Filter chats…")));
     search_entry.set_hexpand(true);
     search_entry.set_text(&ctrl.state.borrow().sidebar_search);
     let c_s = ctrl.clone();
@@ -83,9 +84,9 @@ fn build_chat_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
         arch_btn.add_css_class("active");
     }
     arch_btn.set_tooltip_text(Some(if show_arch {
-        "隐藏已归档对话"
+        t("隐藏已归档对话", "Hide archived chats")
     } else {
-        "显示已归档对话"
+        t("显示已归档对话", "Show archived chats")
     }));
     arch_btn.set_child(Some(&icon_widget(MiloIcon::Archive, 15, None, 1.8)));
     let c_a = ctrl.clone();
@@ -99,10 +100,10 @@ fn build_chat_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
         };
         if now_show {
             btn.add_css_class("active");
-            btn.set_tooltip_text(Some("隐藏已归档对话"));
+            btn.set_tooltip_text(Some(t("隐藏已归档对话", "Hide archived chats")));
         } else {
             btn.remove_css_class("active");
-            btn.set_tooltip_text(Some("显示已归档对话"));
+            btn.set_tooltip_text(Some(t("显示已归档对话", "Show archived chats")));
         }
         populate_chat_sidebar_list(&c_a, &lb_a);
     });
@@ -149,7 +150,7 @@ fn populate_chat_sidebar_list(ctrl: &Rc<AppController>, list_box: &GtkBox) {
         .filter(|s| s.is_pinned && matches(s))
         .collect();
     if !pinned.is_empty() {
-        let sec = Label::new(Some("置顶"));
+        let sec = Label::new(Some(t("置顶", "Pinned")));
         sec.add_css_class("milo-section-title");
         sec.set_xalign(0.0);
         list_box.append(&sec);
@@ -212,7 +213,7 @@ fn populate_chat_sidebar_list(ctrl: &Rc<AppController>, list_box: &GtkBox) {
 
         let add_chat = Button::new();
         add_chat.add_css_class("milo-icon-btn");
-        add_chat.set_tooltip_text(Some("在此项目中新建对话"));
+        add_chat.set_tooltip_text(Some(t("在此项目中新建对话", "New chat in this project")));
         add_chat.set_child(Some(&icon_widget(MiloIcon::Plus, 13, None, 2.0)));
         let c_pc = ctrl.clone();
         let pid_c = proj.id.clone();
@@ -231,7 +232,7 @@ fn populate_chat_sidebar_list(ctrl: &Rc<AppController>, list_box: &GtkBox) {
         .filter(|s| !s.is_pinned && s.project_id.is_none() && matches(s))
         .collect();
     if !standalone.is_empty() {
-        let sec = Label::new(Some("最近对话"));
+        let sec = Label::new(Some(t("最近对话", "Recent Chats")));
         sec.add_css_class("milo-section-title");
         sec.set_xalign(0.0);
         list_box.append(&sec);
@@ -241,7 +242,10 @@ fn populate_chat_sidebar_list(ctrl: &Rc<AppController>, list_box: &GtkBox) {
     }
 
     if list_box.first_child().is_none() {
-        let empty = Label::new(Some("点击右上角「新建对话」开始"));
+        let empty = Label::new(Some(t(
+            "点击右上角「新建对话」开始",
+            "Click \"New Chat\" above to get started",
+        )));
         empty.add_css_class("milo-muted");
         empty.set_margin_top(28);
         list_box.append(&empty);
@@ -290,18 +294,18 @@ fn build_session_row(
     }
 
     let title_str = if s.title.trim().is_empty() {
-        "新对话"
+        t("新对话", "New Chat").to_string()
     } else {
-        s.title.as_str()
+        localize_dynamic(&s.title)
     };
-    let title = Label::new(Some(title_str));
+    let title = Label::new(Some(&title_str));
     title.set_xalign(0.0);
     title.set_hexpand(true);
     title.set_ellipsize(pango::EllipsizeMode::End);
     top.append(&title);
 
     if s.is_running {
-        let badge = Label::new(Some("运行"));
+        let badge = Label::new(Some(t("运行", "Running")));
         badge.add_css_class("milo-badge-accent");
         top.append(&badge);
     } else if s.has_unread_completion && !active {
@@ -313,10 +317,19 @@ fn build_session_row(
     col.append(&top);
 
     let meta = GtkBox::new(Orientation::Horizontal, 6);
+    let now_ms = chrono::Utc::now().timestamp_millis();
     let sub_txt = if let Some(ref role) = s.subagent_role_badge {
-        format!("{role} · {}", s.subagent_status)
+        format!(
+            "{} · {}",
+            localize_dynamic(role),
+            localize_dynamic(&s.subagent_status)
+        )
     } else {
-        format!("{} · {}", s.model_name, s.updated_at)
+        format!(
+            "{} · {}",
+            s.model_name,
+            format_session_sidebar_time(s, s.is_running, now_ms)
+        )
     };
     let sub = Label::new(Some(&sub_txt));
     sub.add_css_class("milo-muted");
@@ -342,7 +355,7 @@ fn build_session_row(
     let more_btn = Button::new();
     more_btn.add_css_class("milo-icon-btn");
     more_btn.set_valign(Align::Center);
-    more_btn.set_tooltip_text(Some("会话操作"));
+    more_btn.set_tooltip_text(Some(t("会话操作", "Chat actions")));
     more_btn.set_child(Some(&icon_widget(MiloIcon::MoreDots, 14, None, 2.0)));
     let c_menu = ctrl.clone();
     let sess_clone = s.clone();
@@ -363,7 +376,11 @@ fn build_session_actions_popover(ctrl: &Rc<AppController>, sess: &ChatSession) -
     menu.set_width_request(160);
 
     // Pin / Unpin
-    let pin_btn = Button::with_label(if sess.is_pinned { "取消置顶" } else { "置顶对话" });
+    let pin_btn = Button::with_label(if sess.is_pinned {
+        t("取消置顶", "Unpin")
+    } else {
+        t("置顶对话", "Pin Chat")
+    });
     pin_btn.add_css_class("milo-sidebar-row");
     let c1 = ctrl.clone();
     let s1 = sess.clone();
@@ -377,7 +394,7 @@ fn build_session_actions_popover(ctrl: &Rc<AppController>, sess: &ChatSession) -
     menu.append(&pin_btn);
 
     // Fork
-    let fork_btn = Button::with_label("分叉此对话");
+    let fork_btn = Button::with_label(t("分叉此对话", "Fork Chat"));
     fork_btn.add_css_class("milo-sidebar-row");
     let c2 = ctrl.clone();
     let sid2 = sess.id.clone();
@@ -386,12 +403,16 @@ fn build_session_actions_popover(ctrl: &Rc<AppController>, sess: &ChatSession) -
         p2.popdown();
         c2.daemon
             .fire_rpc("chat.fork", json!({ "sourceSessionId": sid2 }));
-        c2.show_toast("已分叉新对话");
+        c2.show_toast(t("已分叉新对话", "Forked into a new chat"));
     });
     menu.append(&fork_btn);
 
     // Archive / Unarchive
-    let arch_btn = Button::with_label(if sess.is_archived { "取消归档" } else { "归档对话" });
+    let arch_btn = Button::with_label(if sess.is_archived {
+        t("取消归档", "Unarchive")
+    } else {
+        t("归档对话", "Archive Chat")
+    });
     arch_btn.add_css_class("milo-sidebar-row");
     let c3 = ctrl.clone();
     let s3 = sess.clone();
@@ -405,7 +426,7 @@ fn build_session_actions_popover(ctrl: &Rc<AppController>, sess: &ChatSession) -
     menu.append(&arch_btn);
 
     // Delete
-    let del_btn = Button::with_label("删除对话");
+    let del_btn = Button::with_label(t("删除对话", "Delete Chat"));
     del_btn.add_css_class("milo-sidebar-row");
     let c4 = ctrl.clone();
     let sid4 = sess.id.clone();
@@ -414,7 +435,7 @@ fn build_session_actions_popover(ctrl: &Rc<AppController>, sess: &ChatSession) -
         p4.popdown();
         c4.daemon
             .fire_rpc("session.delete", json!({ "sessionId": sid4 }));
-        c4.show_toast("已删除对话");
+        c4.show_toast(t("已删除对话", "Chat deleted"));
     });
     menu.append(&del_btn);
 
@@ -430,7 +451,7 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     let header = GtkBox::new(Orientation::Horizontal, 6);
     header.add_css_class("milo-sidebar-header");
-    let title = Label::new(Some("助手"));
+    let title = Label::new(Some(t("助手", "Bots")));
     title.add_css_class("milo-title");
     title.set_halign(Align::Start);
     title.set_hexpand(true);
@@ -438,7 +459,7 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     let add_bot = Button::new();
     add_bot.add_css_class("milo-icon-btn");
-    add_bot.set_tooltip_text(Some("新建助手"));
+    add_bot.set_tooltip_text(Some(t("新建助手", "New Bot")));
     add_bot.set_child(Some(&icon_widget(MiloIcon::Plus, 16, None, 1.9)));
     let c_ab = ctrl.clone();
     add_bot.connect_clicked(move |_| {
@@ -449,7 +470,7 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     let add_grp = Button::new();
     add_grp.add_css_class("milo-icon-btn");
-    add_grp.set_tooltip_text(Some("新建团队群"));
+    add_grp.set_tooltip_text(Some(t("新建团队群", "New Team Group")));
     add_grp.set_child(Some(&icon_widget(MiloIcon::Users, 16, None, 1.85)));
     let c_ag = ctrl.clone();
     add_grp.connect_clicked(move |_| {
@@ -459,14 +480,17 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
     header.append(&add_grp);
     root.append(&header);
 
-    // Sub-tabs: 消息 / 通讯录
+    // Sub-tabs: Messages / Contacts
     let tabs = GtkBox::new(Orientation::Horizontal, 6);
     tabs.set_margin_top(8);
     tabs.set_margin_bottom(6);
     tabs.set_margin_start(10);
     tabs.set_margin_end(10);
     let cur_tab = ctrl.state.borrow().bot_sub_tab;
-    for (tab, lbl) in [(BotSubTab::Messages, "消息"), (BotSubTab::Contacts, "通讯录")] {
+    for (tab, lbl) in [
+        (BotSubTab::Messages, t("消息", "Messages")),
+        (BotSubTab::Contacts, t("通讯录", "Contacts")),
+    ] {
         let b = Button::with_label(lbl);
         b.add_css_class("milo-pill-btn");
         if cur_tab == tab {
@@ -498,6 +522,7 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
     };
 
     if cur_tab == BotSubTab::Messages {
+        let now_ms = chrono::Utc::now().timestamp_millis();
         for conv in &convs {
             let btn = Button::new();
             btn.add_css_class("milo-sidebar-row");
@@ -522,29 +547,33 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
             let meta = GtkBox::new(Orientation::Vertical, 2);
             meta.set_hexpand(true);
             let top = GtkBox::new(Orientation::Horizontal, 4);
-            let t = Label::new(Some(if conv.title.is_empty() {
-                "助手对话"
+            let conv_title = if conv.title.is_empty() {
+                t("助手对话", "Bot Chat").to_string()
             } else {
-                &conv.title
-            }));
-            t.set_xalign(0.0);
-            t.set_hexpand(true);
-            t.set_ellipsize(pango::EllipsizeMode::End);
-            top.append(&t);
+                localize_dynamic(&conv.title)
+            };
+            let title_lbl = Label::new(Some(&conv_title));
+            title_lbl.set_xalign(0.0);
+            title_lbl.set_hexpand(true);
+            title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            top.append(&title_lbl);
             if conv.unread_count > 0 {
                 let b = Label::new(Some(&conv.unread_count.to_string()));
                 b.add_css_class("milo-badge-danger");
                 top.append(&b);
             }
+            let time_lbl = Label::new(Some(&format_bot_conv_sidebar_time(conv, now_ms)));
+            time_lbl.add_css_class("milo-muted");
+            top.append(&time_lbl);
             meta.append(&top);
 
             let last_preview = if !conv.live_status_text.is_empty() {
-                conv.live_status_text.clone()
+                localize_dynamic(&conv.live_status_text)
             } else {
                 conv.messages
                     .last()
                     .map(|m| m.text.lines().next().unwrap_or("").to_string())
-                    .unwrap_or_else(|| "暂无消息".into())
+                    .unwrap_or_else(|| t("暂无消息", "No messages yet").into())
             };
             let sub = Label::new(Some(&last_preview));
             sub.add_css_class("milo-muted");
@@ -569,10 +598,15 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
             row.append(&bot_avatar_widget(&bot.avatar_style, &bot.avatar_color, 34, is_dark));
             let col = GtkBox::new(Orientation::Vertical, 2);
             col.set_hexpand(true);
-            let name = Label::new(Some(&bot.name));
+            let bot_name = localize_dynamic(&bot.name);
+            let name = Label::new(Some(&bot_name));
             name.set_xalign(0.0);
             name.set_ellipsize(pango::EllipsizeMode::End);
-            let tag = Label::new(Some(&format!("{} · {}", bot.role_tag, bot.model)));
+            let tag = Label::new(Some(&format!(
+                "{} · {}",
+                localize_dynamic(&bot.role_tag),
+                bot.model
+            )));
             tag.add_css_class("milo-muted");
             tag.set_xalign(0.0);
             tag.set_ellipsize(pango::EllipsizeMode::End);
@@ -607,7 +641,7 @@ fn build_panel_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     let header = GtkBox::new(Orientation::Horizontal, 6);
     header.add_css_class("milo-sidebar-header");
-    let title = Label::new(Some("控制面板"));
+    let title = Label::new(Some(t("控制面板", "Panel")));
     title.add_css_class("milo-title");
     title.set_halign(Align::Start);
     header.append(&title);
@@ -620,10 +654,22 @@ fn build_panel_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     let cur = ctrl.state.borrow().panel_section;
     let items = [
-        (PanelSection::Overview, "总览", MiloIcon::Panel),
-        (PanelSection::Quota, "额度与订阅", MiloIcon::Usage),
-        (PanelSection::Workspaces, "工作台与工具", MiloIcon::Drawing),
-        (PanelSection::Plugins, "扩展插件", MiloIcon::Plugin),
+        (PanelSection::Overview, t("总览", "Overview"), MiloIcon::Panel),
+        (
+            PanelSection::Quota,
+            t("额度与订阅", "Quota & Subscriptions"),
+            MiloIcon::Usage,
+        ),
+        (
+            PanelSection::Workspaces,
+            t("工作台与工具", "Workspace & Tools"),
+            MiloIcon::Drawing,
+        ),
+        (
+            PanelSection::Plugins,
+            t("扩展插件", "Extensions"),
+            MiloIcon::Plugin,
+        ),
     ];
     for (sec, label, ic) in items {
         let btn = Button::new();

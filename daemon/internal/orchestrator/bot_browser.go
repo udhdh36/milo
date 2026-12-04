@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -174,9 +175,44 @@ func (e *Engine) consumePendingBrowserTakeover(botID string) *proto.BotTakeoverC
 	return card
 }
 
+func registrableSiteKey(rawURL string) string {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Hostname() == "" {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
+	parts := strings.Split(host, ".")
+	if len(parts) <= 2 {
+		return host
+	}
+	last2 := parts[len(parts)-2] + "." + parts[len(parts)-1]
+	switch last2 {
+	case "com.cn", "net.cn", "org.cn", "gov.cn", "co.uk", "co.jp", "com.hk", "com.tw":
+		if len(parts) >= 3 {
+			return parts[len(parts)-3] + "." + last2
+		}
+	}
+	return last2
+}
+
+func urlsShareSite(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(a), strings.TrimSpace(b)) {
+		return true
+	}
+	ka, kb := registrableSiteKey(a), registrableSiteKey(b)
+	return ka != "" && ka == kb
+}
+
 // enrichTakeoverCardWithBrowser upgrades a generic <milo_takeover> card into a live portrait
 // browser takeover card whenever the Bot has an active browser tab or specified a target URL.
 func (e *Engine) enrichTakeoverCardWithBrowser(ctx context.Context, botID string, card *proto.BotTakeoverCard) *proto.BotTakeoverCard {
+	return e.enrichTakeoverCardWithBrowserMode(ctx, botID, card, false)
+}
+
+func (e *Engine) enrichTakeoverCardWithBrowserMode(ctx context.Context, botID string, card *proto.BotTakeoverCard, forceNavigate bool) *proto.BotTakeoverCard {
 	if card == nil {
 		return nil
 	}
@@ -185,7 +221,8 @@ func (e *Engine) enrichTakeoverCardWithBrowser(ctx context.Context, botID string
 		sid = normalizeBrowserSessionID(botID)
 	}
 
-	targetURL := strings.TrimSpace(card.PageURL)
+	explicitURL := strings.TrimSpace(card.PageURL)
+	targetURL := explicitURL
 	if targetURL == "" {
 		if u, _ := e.ActiveBrowserPageInfo(sid); u != "" {
 			targetURL = u
@@ -222,24 +259,41 @@ func (e *Engine) enrichTakeoverCardWithBrowser(ctx context.Context, botID string
 		return card
 	}
 
-	_ = tab.applyViewport(cctx, "MOBILE", defaultMobileViewportW, defaultMobileViewportH)
+	// Switch ownership to USER immediately when pushing a takeover card so concurrent Bot tools yield cleanly.
+	tab.mu.Lock()
+	tab.controlMode = "USER"
+	cur := tab.currentURL
+	curMode, curW, curH := tab.viewportMode, tab.viewportW, tab.viewportH
+	tab.mu.Unlock()
+
+	if curMode != "MOBILE" || curW <= 0 || curH <= 0 {
+		_ = tab.applyViewport(cctx, "MOBILE", defaultMobileViewportW, defaultMobileViewportH)
+	}
 	if targetURL != "" {
-		tab.mu.Lock()
-		cur := tab.currentURL
-		tab.mu.Unlock()
-		if cur != targetURL {
+		shouldNav := cur == "" || cur == "about:blank"
+		if !shouldNav && explicitURL != "" && cur != targetURL {
+			// Preserve active same-site login redirects (e.g. mail.qq.com -> xui.ptlogin2.qq.com) unless forced.
+			if forceNavigate || !urlsShareSite(cur, targetURL) {
+				shouldNav = true
+			}
+		}
+		if shouldNav {
 			if norm, vErr := e.validateBrowserNavigationURL(cctx, targetURL); vErr == nil {
 				_ = tab.navigateAndSettle(cctx, norm, false)
 			}
 		}
 	}
-	tab.refreshPageMetadata(cctx)
-	poster := tab.captureCompactPoster(cctx)
-	st := tab.snapshotState(false, cctx)
+	mctx, mcancel := context.WithTimeout(cctx, 900*time.Millisecond)
+	tab.refreshPageMetadata(mctx)
+	mcancel()
+	pctx, pcancel := context.WithTimeout(cctx, 1500*time.Millisecond)
+	poster := tab.captureCompactPoster(pctx)
+	pcancel()
+	st := tab.snapshotState(false, nil)
 
 	card.Kind = "BROWSER"
 	card.SessionID = sid
-	if st.PageURL != "" {
+	if st.PageURL != "" && st.PageURL != "about:blank" {
 		card.PageURL = st.PageURL
 	} else if targetURL != "" {
 		card.PageURL = targetURL
@@ -401,9 +455,6 @@ func (e *Engine) BotBrowserSnapshot(ctx context.Context, botID, optionalURL stri
 	existingTab := mgr.tabs[sid]
 	mgr.mu.Unlock()
 	if existingTab != nil && !existingTab.cdp.IsClosed() {
-		if existingTab.hasActiveUserTakeover() {
-			return "", fmt.Errorf("用户正在实时网页卡片中手动操作/登录，请等待用户点击「登好了，交给 Bot 继续」交还控制权后再抓取页面")
-		}
 		cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
 		if snap, err := existingTab.extractDOMSnapshot(cctx); err == nil && snap.URL != "" && snap.URL != "about:blank" {
@@ -602,21 +653,42 @@ func (e *Engine) AttachBrowserTakeoverStream(
 		_ = tab.applyViewport(cctx, vpMode, vpW, vpH)
 	}
 
-	if target := strings.TrimSpace(params.URL); target != "" && target != curURL {
+	// Apply explicit controlMode or automatically grant USER control on fullscreen takeover
+	// (fixing the bug where BotBrowserOpen left tab.controlMode=="BOT" during user takeover).
+	reqCtrl := strings.ToUpper(strings.TrimSpace(params.ControlMode))
+	isFullscreen := strings.EqualFold(strings.TrimSpace(params.Mode), "fullscreen")
+	tab.mu.Lock()
+	if reqCtrl == "BOT" || reqCtrl == "USER" {
+		tab.controlMode = reqCtrl
+	} else if isFullscreen || tab.controlMode == "" {
+		tab.controlMode = "USER"
+	}
+	tab.mu.Unlock()
+
+	// CRITICAL: Only navigate to params.URL when the persistent tab has NO live page open yet
+	// (curURL == "" || curURL == "about:blank"). Never clobber/reload an already-open Bot login page,
+	// OAuth redirect (e.g. mail.qq.com -> xui.ptlogin2.qq.com), or user in-page state on attach/reconnect!
+	needInitialNav := ""
+	if target := strings.TrimSpace(params.URL); target != "" && (curURL == "" || curURL == "about:blank") {
 		if norm, vErr := e.validateBrowserNavigationURL(cctx, target); vErr == nil {
-			_ = tab.navigateAndSettle(cctx, norm, false)
+			needInitialNav = norm
 		}
 	}
 
-	if strings.EqualFold(strings.TrimSpace(params.Mode), "fullscreen") {
-		tab.mu.Lock()
-		if tab.controlMode == "" {
-			tab.controlMode = "USER"
-		}
-		tab.mu.Unlock()
-	}
 	tab.attachSubscriber(cctx, clientID, params.Mode, params.TransportHint, sendFn, sendBinaryFn)
-	tab.refreshPageMetadata(cctx)
+	if needInitialNav != "" {
+		if sendBinaryFn != nil {
+			tab.startAsyncNavigate(needInitialNav)
+		} else {
+			_ = tab.navigateAndSettle(cctx, needInitialNav, false)
+		}
+	} else {
+		mctx, mcancel := context.WithTimeout(cctx, 250*time.Millisecond)
+		tab.refreshPageMetadata(mctx)
+		mcancel()
+		tab.triggerAsyncMetadataRefresh(160 * time.Millisecond)
+	}
+
 	if sendBinaryFn != nil {
 		// Binary stream clients receive frames with zero Base64 overhead via OpBinary / relay.msg2;
 		// avoid blocking attach RPC or clogging slow WAN TCP cwnd with a duplicate Base64 Retina screenshot.
@@ -692,10 +764,9 @@ func (e *Engine) ResizeBrowserTakeover(ctx context.Context, sessionID, viewportM
 	// Reload cleanly when flipping MOBILE <-> DESKTOP so server-side UA responsive login pages switch layout.
 	if prevMode != nextMode && curURL != "" && curURL != "about:blank" {
 		_, _ = tab.cdp.Call(cctx, "Page.reload", map[string]any{"ignoreCache": false})
-		time.Sleep(180 * time.Millisecond)
 	}
-	tab.refreshPageMetadata(cctx)
-	tab.scheduleSettleFrame(160 * time.Millisecond)
+	tab.triggerAsyncMetadataRefresh(160 * time.Millisecond)
+	tab.scheduleSettleFrame(220 * time.Millisecond)
 	return tab.snapshotState(!tab.hasBinarySubscribers(), cctx), nil
 }
 
@@ -703,6 +774,14 @@ func (e *Engine) HandleBrowserTakeoverInput(ctx context.Context, params BrowserT
 	sid := normalizeBrowserSessionID(params.SessionID)
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
+	act := strings.ToLower(strings.TrimSpace(params.Action))
+	if act == "navigate" || act == "goto" {
+		normURL, vErr := e.validateBrowserNavigationURL(cctx, params.URL)
+		if vErr != nil {
+			return BrowserTakeoverState{}, vErr
+		}
+		params.URL = normURL
+	}
 	mgr := e.getBrowserManager()
 	tab, err := mgr.getOrCreateTab(cctx, sid)
 	if err != nil {
@@ -773,8 +852,9 @@ func (e *Engine) SetBrowserTakeoverControl(
 		// Hand control back to Bot while keeping live screencast alive so user can watch the Bot work!
 		e.ResolveTakeoverWithOptions(convID, bubbleID, true)
 	}
-	tab.refreshPageMetadata(cctx)
-	tab.scheduleSettleFrame(160 * time.Millisecond)
+	tab.publishMetadataOnlyIfSubscribed()
+	tab.triggerAsyncMetadataRefresh(120 * time.Millisecond)
+	tab.scheduleSettleFrame(200 * time.Millisecond)
 	return tab.snapshotState(!tab.hasBinarySubscribers(), cctx), nil
 }
 
@@ -808,9 +888,7 @@ func (e *Engine) StopBrowserScreencastForSession(sessionID string) {
 	tab.subMu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
 	defer cancel()
-	tab.mu.Lock()
-	tab.ensureScreencastLocked(ctx)
-	tab.mu.Unlock()
+	tab.syncScreencast(ctx)
 }
 
 func (e *Engine) ActiveBrowserPageInfo(sessionID string) (pageURL, pageTitle string) {
@@ -877,7 +955,7 @@ func (e *Engine) PushProactiveBrowserTakeoverCard(ctx context.Context, convID, r
 		ViewportWidth:  defaultMobileViewportW,
 		ViewportHeight: defaultMobileViewportH,
 	}
-	card = e.enrichTakeoverCardWithBrowser(ctx, sid, card)
+	card = e.enrichTakeoverCardWithBrowserMode(ctx, sid, card, normURL != "")
 
 	nowMs := time.Now().UnixMilli()
 	speakerID := targetConv.BotID
@@ -898,6 +976,7 @@ func (e *Engine) PushProactiveBrowserTakeoverCard(ctx context.Context, convID, r
 				c := d.BotConversations[i]
 				c.Messages = append(c.Messages, bubble)
 				c.LastTime = "刚刚"
+				c.UpdatedAtMs = nowMs
 				c.RunState = "TAKEOVER_REQUIRED"
 				d.BotConversations[i] = c
 				return proto.DeltaPatch{BotConv: &c}

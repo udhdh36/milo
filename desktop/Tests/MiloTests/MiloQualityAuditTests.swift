@@ -402,7 +402,20 @@ final class MiloQualityAuditTests: XCTestCase {
     }
 
     func testUnifiedThemeColorPresetsAndCustomHexUpdateBubbleAndAccent() throws {
-        // 1. Verify non-emerald presets never fall back to legacy green accents and update both accent & bubble
+        // 1. Verify New ChatGPT neutral canvas tokens & non-emerald presets never fall back to legacy green
+        let lightDefault = MiloPalette.resolve(isDark: false, preset: .OBSIDIAN)
+        XCTAssertEqual(lightDefault.bgChatHex, "#F9F9F9")
+        XCTAssertEqual(lightDefault.accentHex, "#0D0D0D")
+        XCTAssertEqual(lightDefault.userBubbleHex, "#171717")
+        XCTAssertEqual(lightDefault.botBubbleIn, Color(hex: "#F3F3F3"))
+        XCTAssertTrue(MiloColorMath.bubbleNeedsContrastOutline(bubbleHex: "#FFFFFF", canvasHex: lightDefault.bgChatHex))
+
+        let darkDefault = MiloPalette.resolve(isDark: true, preset: .OBSIDIAN)
+        XCTAssertEqual(darkDefault.bgChatHex, "#212121")
+        XCTAssertEqual(darkDefault.accentHex, "#ECECEC")
+        XCTAssertEqual(darkDefault.userBubbleHex, "#2F2F2F")
+        XCTAssertEqual(darkDefault.botBubbleIn, Color(hex: "#2A2A2A"))
+
         for isDark in [false, true] {
             for preset in ThemeColorPreset.allCases where preset != .EMERALD {
                 let pal = MiloPalette.resolve(isDark: isDark, preset: preset, customHex: "#2563EB")
@@ -955,6 +968,38 @@ final class MiloQualityAuditTests: XCTestCase {
         XCTAssertTrue(MiloAttachmentResolver.isBlockedPublicDownloadHost("64:ff9b::7f00:1"))
         XCTAssertTrue(MiloAttachmentResolver.isBlockedPublicDownloadHost("100.100.100.200"))
         XCTAssertFalse(MiloAttachmentResolver.isBlockedPublicDownloadHost("93.184.216.34"))
+
+        // 3. Verify live browser.frame push envelope & WireBrowserTakeoverState wire parity
+        let frameEnvJSON = """
+        {
+            "type": "browser.frame",
+            "sessionId": "bot_mail",
+            "seq": 108,
+            "data": "dGVzdA==",
+            "width": 390,
+            "height": 760,
+            "viewportWidth": 390,
+            "viewportHeight": 760,
+            "viewportMode": "MOBILE",
+            "controlMode": "USER",
+            "pageUrl": "https://xui.ptlogin2.qq.com/cgi-bin/xlogin",
+            "pageTitle": "QQ 授权登录",
+            "focusedInputKind": "password",
+            "focusedInputLabel": "密码",
+            "hasPasswordField": true,
+            "canGoBack": true,
+            "canGoForward": false,
+            "isLoading": false,
+            "timestampMs": 1733250000000
+        }
+        """
+        let frameEnv = try JSONDecoder().decode(WireRpcEnvelope.self, from: Data(frameEnvJSON.utf8))
+        XCTAssertEqual(frameEnv.type, "browser.frame")
+        XCTAssertEqual(frameEnv.browserFrame?.sessionId, "bot_mail")
+        XCTAssertEqual(frameEnv.browserFrame?.seq, 108)
+        XCTAssertEqual(frameEnv.browserFrame?.controlMode, "USER")
+        XCTAssertEqual(frameEnv.browserFrame?.focusedInputKind, "password")
+        XCTAssertEqual(frameEnv.browserFrame?.hasPasswordField, true)
     }
 
     private func pickFreeTCPPort() -> Int {

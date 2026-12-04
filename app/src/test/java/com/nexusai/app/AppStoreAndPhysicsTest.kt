@@ -15,6 +15,7 @@ import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.BotAvatarCategory
 import com.nexusai.app.model.BotAvatarStyle
 import com.nexusai.app.model.BotConvKind
+import com.nexusai.app.model.BotConversation
 import com.nexusai.app.model.BotOverlayForm
 import com.nexusai.app.model.BotProcessStep
 import com.nexusai.app.model.BotQueuedPrompt
@@ -35,9 +36,21 @@ import com.nexusai.app.model.MidTurnSendMode
 import com.nexusai.app.model.MiniProgramScheme
 import com.nexusai.app.model.ModelPermission
 import com.nexusai.app.model.PinnableKind
+import com.nexusai.app.model.BotChatBubble
+import com.nexusai.app.model.BotDiffFile
+import com.nexusai.app.model.BotGroupTopic
+import com.nexusai.app.model.BotRunDiffCard
+import com.nexusai.app.model.BotSideChat
 import com.nexusai.app.model.ReasoningEffort
+import com.nexusai.app.model.SearchBotScopeFilter
 import com.nexusai.app.model.SearchCategory
+import com.nexusai.app.model.SearchFilterOptions
+import com.nexusai.app.model.SearchImageScopeFilter
+import com.nexusai.app.model.SearchImageSource
+import com.nexusai.app.model.SearchToolKind
+import com.nexusai.app.model.SearchToolScopeFilter
 import com.nexusai.app.model.SettingsRoute
+import com.nexusai.app.model.StudioArtwork
 import com.nexusai.app.model.SlashCommandId
 import com.nexusai.app.model.SubAgentStatus
 import com.nexusai.app.model.TaskRepeatCadence
@@ -497,32 +510,233 @@ class AppStoreAndPhysicsTest {
 
     @Test
     fun workspaceCategorizedSearchWorksAccurately() {
-        assertEquals(listOf("全部", "项目", "定时任务"), SearchCategory.entries.map { it.label })
+        assertEquals(
+            listOf("全部", "聊天", "Bot", "图像", "文档", "项目", "任务", "小程序", "工具"),
+            SearchCategory.entries.map { it.label }
+        )
 
         // Empty query returns matching items for each selected category
         val allResult = AppStore.searchWorkspace("", SearchCategory.ALL)
         assertTrue(allResult.projects.isNotEmpty())
         assertTrue(allResult.scheduledTasks.isNotEmpty())
         assertTrue(allResult.sessions.isNotEmpty())
+        assertTrue(allResult.bots.isNotEmpty())
+        assertTrue(allResult.miniPrograms.isNotEmpty())
+        assertTrue(allResult.tools.isNotEmpty())
 
         val projectsOnly = AppStore.searchWorkspace("", SearchCategory.PROJECTS)
         assertTrue(projectsOnly.projects.isNotEmpty())
         assertTrue(projectsOnly.scheduledTasks.isEmpty())
         assertTrue(projectsOnly.sessions.isEmpty())
+        assertTrue(projectsOnly.tools.isEmpty())
 
-        val tasksOnly = AppStore.searchWorkspace("", SearchCategory.SCHEDULED_TASKS)
+        val tasksOnly = AppStore.searchWorkspace("", SearchCategory.TASKS)
         assertTrue(tasksOnly.projects.isEmpty())
         assertTrue(tasksOnly.scheduledTasks.isNotEmpty())
         assertTrue(tasksOnly.sessions.isEmpty())
+        assertTrue(tasksOnly.miniPrograms.isEmpty())
+
+        val miniAppsOnly = AppStore.searchWorkspace("", SearchCategory.MINI_PROGRAMS)
+        assertTrue(miniAppsOnly.miniPrograms.isNotEmpty())
+        assertTrue(miniAppsOnly.scheduledTasks.isEmpty())
+        assertTrue(miniAppsOnly.tools.isEmpty())
+
+        // Tools must strictly exclude the 4 dedicated-tab targets (no logical overlap)
+        val toolsOnly = AppStore.searchWorkspace("", SearchCategory.TOOLS)
+        val studioTargetIds = toolsOnly.tools.mapNotNull { it.tile?.targetId }.toSet()
+        assertFalse("feat_projects" in studioTargetIds)
+        assertFalse("feat_chief" in studioTargetIds)
+        assertFalse("feat_scheduled_tasks" in studioTargetIds)
+        assertFalse("feat_miniprograms" in studioTargetIds)
+        assertTrue("feat_drawing" in studioTargetIds)
+        assertTrue(toolsOnly.tools.any { it.kind == SearchToolKind.PLUGIN })
 
         // Query filtering works inside each category
-        val filteredTask = AppStore.searchWorkspace("简报", SearchCategory.SCHEDULED_TASKS)
+        val filteredTask = AppStore.searchWorkspace("简报", SearchCategory.TASKS)
         assertTrue(filteredTask.scheduledTasks.any { it.title.contains("简报") })
         assertTrue(filteredTask.projects.isEmpty())
 
         val filteredProject = AppStore.searchWorkspace("new-app-ai", SearchCategory.PROJECTS)
         assertTrue(filteredProject.projects.any { it.name.contains("new-app-ai", ignoreCase = true) })
         assertTrue(filteredProject.scheduledTasks.isEmpty())
+
+        // Pinyin initials matching works (e.g. mlz -> 幕僚长 -> MLZ)
+        assertTrue(PinyinIndexer.initialsKey("幕僚长").contains("MLZ"))
+        val pinyinBot = AppStore.searchWorkspace("mlz", SearchCategory.BOTS)
+        assertTrue(pinyinBot.bots.any { it.name.contains("幕僚长") })
+
+        // Studio artwork + chat image attachment deduplication (prefers AI 绘画 metadata)
+        val savedArtworks = AppStore.studioArtworks.toList()
+        val savedSessions = AppStore.sessions.toList()
+        val savedConvs = AppStore.botConversations.toList()
+        try {
+            val sharedRemote = "/v1/attachments/test_cyber_cat_dedup.png"
+            AppStore.recordStudioArtworkLocal(
+                StudioArtwork(
+                    id = "art_test_dedup",
+                    prompt = "赛博朋克雨夜猫测试",
+                    style = "电影感",
+                    ratio = "16:9",
+                    fileName = "test_cyber_cat_dedup.png",
+                    downloadPath = sharedRemote,
+                    createdAtMs = 99_999_000L
+                )
+            )
+            AppStore.sessions.add(
+                0,
+                ChatSession(
+                    id = "sess_search_test_media",
+                    title = "媒体与文档检索测试",
+                    projectId = null,
+                    groupLabel = "今天",
+                    modelName = "Claude 4.6 Opus",
+                    updatedAt = "刚刚",
+                    messages = mutableListOf(
+                        ChatMessage(
+                            id = "msg_search_media_1",
+                            isUser = true,
+                            text = "附件包含雨夜猫图片和架构白皮书",
+                            timestamp = "刚刚",
+                            attachments = listOf(
+                                ComposerAttachment(
+                                    id = "att_img_dup",
+                                    kind = AttachmentKind.IMAGE,
+                                    name = "test_cyber_cat_dedup.png",
+                                    remotePath = sharedRemote
+                                ),
+                                ComposerAttachment(
+                                    id = "att_doc_pdf",
+                                    kind = AttachmentKind.FILE,
+                                    name = "milo_architecture_spec.pdf",
+                                    mimeType = "application/pdf"
+                                )
+                            ),
+                            runDiffCard = BotRunDiffCard(
+                                summary = "search engine update",
+                                files = listOf(
+                                    BotDiffFile(
+                                        path = "app/src/GlobalSearchEngine.kt",
+                                        additions = 42,
+                                        deletions = 5,
+                                        diffSnippet = "+fun searchWorkspace()"
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+            val conv = AppStore.botConversations.first()
+            val topicCopy = conv.topics.toMutableList()
+            topicCopy.add(
+                BotGroupTopic(
+                    id = "topic_search_test",
+                    title = "量子压测专题",
+                    messages = mutableListOf(
+                        BotChatBubble(
+                            id = "bubble_topic_hit",
+                            isFromUser = false,
+                            text = "量子压测吞吐达到 9980 QPS",
+                            timestamp = "刚刚",
+                            createdAtMs = 88_888_000L
+                        )
+                    )
+                )
+            )
+            val sideCopy = conv.sideChats.toMutableList()
+            sideCopy.add(
+                BotSideChat(
+                    id = "side_search_test",
+                    title = "私密复盘分支",
+                    messages = mutableListOf(
+                        BotChatBubble(
+                            id = "bubble_side_hit",
+                            isFromUser = false,
+                            text = "私密复盘记录：零回归通过",
+                            timestamp = "刚刚",
+                            createdAtMs = 88_889_000L
+                        )
+                    )
+                )
+            )
+            AppStore.botConversations[0] = conv.copy(topics = topicCopy, sideChats = sideCopy)
+
+            val imgHits = AppStore.searchWorkspace("雨夜猫", SearchCategory.IMAGES)
+            assertEquals(1, imgHits.images.size)
+            assertEquals(SearchImageSource.STUDIO_ARTWORK, imgHits.images.first().source)
+
+            val imgConvOnly = AppStore.searchWorkspace(
+                "雨夜猫",
+                SearchCategory.IMAGES,
+                SearchFilterOptions(imageScope = SearchImageScopeFilter.CONVERSATION_ONLY)
+            )
+            assertEquals(1, imgConvOnly.images.size)
+            assertEquals(SearchImageSource.CHAT_ATTACHMENT, imgConvOnly.images.first().source)
+
+            val docPdf = AppStore.searchWorkspace("milo_architecture_spec.pdf", SearchCategory.DOCUMENTS)
+            assertEquals(1, docPdf.documents.size)
+            assertEquals("PDF", docPdf.documents.first().extensionBadge)
+
+            val docDiff = AppStore.searchWorkspace("GlobalSearchEngine.kt", SearchCategory.DOCUMENTS)
+            assertEquals(1, docDiff.documents.size)
+
+            val botTopicHit = AppStore.searchWorkspace("9980 QPS", SearchCategory.BOTS)
+            assertTrue(botTopicHit.botMessages.any { it.topicId == "topic_search_test" && it.bubbleId == "bubble_topic_hit" })
+
+            val botSideHit = AppStore.searchWorkspace("零回归通过", SearchCategory.BOTS)
+            assertTrue(botSideHit.botMessages.any { it.sideChatId == "side_search_test" && it.bubbleId == "bubble_side_hit" })
+
+            val botContactsOnly = AppStore.searchWorkspace(
+                "9980 QPS",
+                SearchCategory.BOTS,
+                SearchFilterOptions(botScope = SearchBotScopeFilter.CONTACTS_ONLY)
+            )
+            assertTrue(botContactsOnly.botMessages.isEmpty())
+
+            val toolStudiosOnly = AppStore.searchWorkspace(
+                "",
+                SearchCategory.TOOLS,
+                SearchFilterOptions(toolScope = SearchToolScopeFilter.STUDIOS_ONLY)
+            )
+            assertTrue(toolStudiosOnly.tools.all { it.kind == SearchToolKind.STUDIO })
+
+            // Recent searches dedup & cap
+            AppStore.clearRecentSearches()
+            repeat(10) { i -> AppStore.recordRecentSearch("query_$i") }
+            assertEquals(8, AppStore.recentSearches.size)
+            assertEquals("query_9", AppStore.recentSearches.first())
+            AppStore.recordRecentSearch("QUERY_5")
+            assertEquals("QUERY_5", AppStore.recentSearches.first())
+            assertEquals(8, AppStore.recentSearches.size)
+            AppStore.removeRecentSearch("query_5")
+            assertFalse(AppStore.recentSearches.any { it.equals("query_5", ignoreCase = true) })
+            AppStore.clearRecentSearches()
+            assertTrue(AppStore.recentSearches.isEmpty())
+
+            // Drawing studio prompt handoff
+            AppStore.openDrawingStudioWithPrompt("极简瓷白建筑")
+            assertEquals("极简瓷白建筑", AppStore.consumePendingDrawingPrompt())
+            assertEquals(null, AppStore.consumePendingDrawingPrompt())
+        } finally {
+            AppStore.studioArtworks.clear()
+            AppStore.studioArtworks.addAll(savedArtworks)
+            AppStore.sessions.clear()
+            AppStore.sessions.addAll(savedSessions)
+            AppStore.botConversations.clear()
+            AppStore.botConversations.addAll(savedConvs)
+        }
+
+        // Source-level invariants: Panel minimalist search pill & Drawer unified global search
+        val repoRoot = java.io.File(System.getProperty("user.dir") ?: ".").let { cwd ->
+            if (java.io.File(cwd, "src/main/java").exists()) cwd else java.io.File(cwd, "app")
+        }
+        val panelSrc = java.io.File(repoRoot, "src/main/java/com/nexusai/app/ui/panel/PanelTabView.kt").readText()
+        assertTrue(panelSrc.contains("L(\"搜索\", \"Search\")"))
+        assertTrue(panelSrc.contains("onOpenGlobalSearch"))
+
+        val drawerSrc = java.io.File(repoRoot, "src/main/java/com/nexusai/app/ui/chat/SessionDrawerView.kt").readText()
+        assertTrue(drawerSrc.contains("onOpenGlobalSearch"))
+        assertFalse(drawerSrc.contains("searchHeaderContainer"))
 
         // Connected devices list and signOutOtherDevices preserve current device
         val savedDevices = AppStore.connectedDevices.toList()
@@ -1904,20 +2118,26 @@ class AppStoreAndPhysicsTest {
         val savedCustom = AppStore.customUserBubbleColor
         val savedTheme = AppStore.themeMode
         try {
-            // Black defaults for voice circle and user chat bubble
+            // New ChatGPT neutral palette defaults for canvas, voice circle, and user chat bubble
             AppStore.setThemeMode(ThemeMode.LIGHT)
             assertEquals(UserBubblePreset.OBSIDIAN, AppStore.userBubblePreset)
-            assertEquals(0xFF141519.toInt(), AppTheme.Light.voiceCircleBg)
-            assertEquals(0xFF121318.toInt(), AppTheme.Dark.voiceCircleBg)
-            assertEquals(0xFF16171D.toInt(), AppStore.palette.userChatBubble)
-            assertEquals(0xFFF9FAFB.toInt(), AppStore.palette.userChatBubbleText)
+            assertEquals(0xFFF9F9F9.toInt(), AppTheme.Light.bgChat)
+            assertEquals(0xFFF3F3F3.toInt(), AppTheme.Light.botBubbleIn)
+            assertEquals(0xFFFFFFFF.toInt(), AppTheme.Light.composerBg)
+            assertEquals(0xFF212121.toInt(), AppTheme.Dark.bgChat)
+            assertEquals(0xFF2A2A2A.toInt(), AppTheme.Dark.botBubbleIn)
+            assertEquals(0xFF303030.toInt(), AppTheme.Dark.composerBg)
+            assertEquals(0xFF0D0D0D.toInt(), AppTheme.Light.voiceCircleBg)
+            assertEquals(0xFF171717.toInt(), AppTheme.Dark.voiceCircleBg)
+            assertEquals(0xFF171717.toInt(), AppStore.palette.userChatBubble)
+            assertEquals(0xFFFFFFFF.toInt(), AppStore.palette.userChatBubbleText)
             assertTrue(AppStore.palette.userChatBubble != AppStore.palette.bgChat)
 
             // Preset switching updates both primary chat and Bot out bubbles
             AppStore.setUserBubblePreset(UserBubblePreset.OCEAN_BLUE)
             assertEquals(UserBubblePreset.OCEAN_BLUE.lightFill, AppStore.palette.userChatBubble)
             assertEquals(UserBubblePreset.OCEAN_BLUE.lightFill, AppStore.palette.wechatBubbleOut)
-            assertEquals(0xFFF9FAFB.toInt(), AppStore.palette.userChatBubbleText)
+            assertEquals(0xFFFFFFFF.toInt(), AppStore.palette.userChatBubbleText)
 
             // Custom hex parsing + automatic contrasting ink
             val warmCream = parseBubbleHexColor("#FDE68A")!!
@@ -1927,12 +2147,12 @@ class AppStoreAndPhysicsTest {
             AppStore.setCustomUserBubbleColor(warmCream)
             assertEquals(UserBubblePreset.CUSTOM, AppStore.userBubblePreset)
             assertEquals(warmCream, AppStore.palette.userChatBubble)
-            assertEquals(0xFF0D0D0F.toInt(), AppStore.palette.userChatBubbleText)
+            assertEquals(0xFF0D0D0D.toInt(), AppStore.palette.userChatBubbleText)
 
             val deepSlate = parseBubbleHexColor("1E293B")!!
-            assertEquals(0xFFF9FAFB.toInt(), computeContrastingBubbleTextColor(deepSlate))
+            assertEquals(0xFFFFFFFF.toInt(), computeContrastingBubbleTextColor(deepSlate))
             assertTrue(bubbleNeedsContrastOutline(0xFFFFFFFF.toInt(), AppTheme.Light.bgChat))
-            assertFalse(bubbleNeedsContrastOutline(0xFF16171D.toInt(), AppTheme.Light.bgChat))
+            assertFalse(bubbleNeedsContrastOutline(0xFF171717.toInt(), AppTheme.Light.bgChat))
 
             // Persistence v3 round-trip preserves preset and custom color
             AppStore.setCustomUserBubbleColor(deepSlate)
@@ -2329,6 +2549,112 @@ class AppStoreAndPhysicsTest {
     }
 
     @Test
+    fun botConversationTimeFormatterPreventsStaleJustNowAndPreservesReadyState() {
+        val zone = TimeZone.getTimeZone("Asia/Shanghai")
+        val nowMs = Instant.parse("2026-12-04T03:40:00+08:00").toEpochMilli()
+        val yesterday1100 = Instant.parse("2026-12-03T11:00:00+08:00").toEpochMilli()
+        val today0115 = Instant.parse("2026-12-04T01:15:00+08:00").toEpochMilli()
+        val dec01 = Instant.parse("2026-12-01T19:30:00+08:00").toEpochMilli()
+
+        // 1. Historical Bot conversation whose raw lastTime was frozen at "刚刚" resolves real bubble time
+        val chiefConv = BotConversation(
+            botId = "bot_chief",
+            unreadCount = 0,
+            lastTime = "刚刚",
+            messages = mutableListOf(
+                BotChatBubble(
+                    id = "ba_1_$yesterday1100",
+                    isFromUser = false,
+                    text = "妥妥的！已经定好 今天上午11:00",
+                    timestamp = "刚刚",
+                    createdAtMs = yesterday1100,
+                ),
+            ),
+        )
+        assertEquals(
+            "昨天 11:00",
+            SessionTimeFormatter.formatBotConversationTime(chiefConv, nowMs = nowMs, zone = zone),
+        )
+
+        // 2. Group conversation resolves latest message across topics even when main messages list is empty
+        val groupConv = BotConversation(
+            botId = "bot_chief",
+            unreadCount = 0,
+            lastTime = "刚刚",
+            kind = BotConvKind.GROUP,
+            messages = mutableListOf(),
+            topics = mutableListOf(
+                BotGroupTopic(
+                    id = "tp_1",
+                    title = "闲聊",
+                    messages = mutableListOf(
+                        BotChatBubble(
+                            id = "bg_1_$today0115",
+                            isFromUser = false,
+                            text = "最终拍板的是你",
+                            timestamp = "刚刚",
+                            createdAtMs = today0115,
+                        ),
+                    ),
+                ),
+            ),
+        )
+        assertEquals(
+            "01:15",
+            SessionTimeFormatter.formatBotConversationTime(groupConv, nowMs = nowMs, zone = zone),
+        )
+
+        // 3. Wire decode with missing/zero createdAtMs recovers embedded epoch ms from ID (never stamps nowMs)
+        val wireJson = org.json.JSONObject().apply {
+            put("id", "bconv_pdf")
+            put("botId", "bot_pdf")
+            put("lastTime", "刚刚")
+            put(
+                "messages",
+                org.json.JSONArray().put(
+                    org.json.JSONObject().apply {
+                        put("id", "ba_77_$dec01")
+                        put("isFromUser", false)
+                        put("text", "整篇文章翻来覆去")
+                        put("timestamp", "刚刚")
+                        put("createdAtMs", 0L)
+                    },
+                ),
+            )
+        }
+        val decodedConv = MiloWireCodec.decodeBotConversation(wireJson)
+        assertEquals(dec01, decodedConv.messages[0].createdAtMs)
+        assertEquals(
+            "12月1日",
+            SessionTimeFormatter.formatBotConversationTime(decodedConv, nowMs = nowMs, zone = zone),
+        )
+
+        // 4. Empty seeded conversation with "就绪" or offline "未连接" preserves its status label
+        val readyConv = BotConversation(
+            botId = "bot_arch",
+            unreadCount = 0,
+            lastTime = "就绪",
+            messages = mutableListOf(),
+        )
+        assertEquals("就绪", SessionTimeFormatter.formatBotConversationTime(readyConv, nowMs = nowMs, zone = zone))
+
+        val offlineConv = BotConversation(
+            botId = "bot_arch",
+            unreadCount = 0,
+            lastTime = "未连接",
+            messages = mutableListOf(),
+        )
+        assertEquals("未连接", SessionTimeFormatter.formatBotConversationTime(offlineConv, nowMs = nowMs, zone = zone))
+
+        // 5. BotPersistence v11 round-trip preserves updatedAtMs
+        val persistConv = chiefConv.copy(id = "bconv_persist_ts", updatedAtMs = yesterday1100)
+        val baos = ByteArrayOutputStream()
+        com.nexusai.app.state.BotPersistence.saveToStream(baos, AppStore.bots.take(1), listOf(persistConv))
+        val restored = com.nexusai.app.state.BotPersistence.loadFromStream(ByteArrayInputStream(baos.toByteArray()))!!
+        assertEquals(yesterday1100, restored.second.first().updatedAtMs)
+    }
+
+    @Test
     fun traceHeaderSuppressesFalseFailureWhenAssistantRespondedNormally() {
         val exploratorySteps = listOf(
             BotProcessStep(
@@ -2358,7 +2684,7 @@ class AppStoreAndPhysicsTest {
         )
         assertFalse(answered.isFatalError)
         assertTrue(answered.hasStepWarning)
-        assertEquals("已思考 · 执行 2 步", answered.title)
+        assertEquals("已思考 · 运行 1 条命令 · 读取 1 个文件", answered.title)
         assertEquals("", answered.rightMeta)
 
         // When final answer is empty or is a fatal execution error prefix, header surfaces failure
@@ -2485,7 +2811,7 @@ class AppStoreAndPhysicsTest {
             steps = listOf(step1, step2),
         )
         assertFalse(completedExitZero.isFatalError)
-        assertEquals("已思考 · 执行 2 步", completedExitZero.title)
+        assertEquals("已思考 · 运行 2 条命令", completedExitZero.title)
         assertEquals("", completedExitZero.rightMeta)
     }
 
@@ -2704,15 +3030,25 @@ class AppStoreAndPhysicsTest {
             assertTrue("feat_research" in featureTargets)
             assertTrue(AppStore.miniPrograms.none { it.id == "mp_bench" })
 
-            // Previewing an unpinned tile does not mutate dock items
+            // Previewing an unpinned tile does not mutate dock items and tracks exit direction
             val mpTile = AppStore.pinnableTiles.first { it.targetId == "feat_miniprograms" }
             val dockSizeBefore = AppStore.dockItems.size
             AppStore.openPanelFeaturePreview(mpTile)
             assertEquals(AppStore.CORE_PANEL_ID, AppStore.activeDockId)
             assertEquals("feat_miniprograms", AppStore.previewFeatureTile?.targetId)
+            assertFalse(AppStore.lastPanelPreviewExitWasBack)
             assertEquals(dockSizeBefore, AppStore.dockItems.size)
             assertTrue(AppStore.closePanelFeaturePreview())
             assertNull(AppStore.previewFeatureTile)
+            assertTrue(AppStore.lastPanelPreviewExitWasBack)
+
+            // Leaving preview via dock selection (e.g. pinning or sending to chat) clears back-exit flag
+            AppStore.openPanelFeaturePreview(mpTile)
+            assertFalse(AppStore.lastPanelPreviewExitWasBack)
+            AppStore.selectDockItem(AppStore.CORE_CHAT_ID)
+            assertNull(AppStore.previewFeatureTile)
+            assertFalse(AppStore.lastPanelPreviewExitWasBack)
+            AppStore.selectDockItem(AppStore.CORE_PANEL_ID)
 
             // Pinning & selecting Mini-Programs and Scheduled Tasks
             val tasksTile = AppStore.pinnableTiles.first { it.targetId == "feat_scheduled_tasks" }
@@ -2740,24 +3076,112 @@ class AppStoreAndPhysicsTest {
             assertFalse(AppStore.isPushedWorkspaceDockActive())
             assertTrue(AppStore.unpinDockItem("dock_feat_projects"))
 
-            // Pinning & selecting Chief of Staff opens dispatcher conversation preserving underlying dock
+            // Pinning & selecting Chief of Staff switches directly to a docked bottom-bar tab (no push overlay)
             val chiefTile = AppStore.pinnableTiles.first { it.targetId == "feat_chief" }
+            val chiefConv = AppStore.resolveChiefConversation()!!
+            chiefConv.unreadCount = 2
             assertTrue(AppStore.pinTileToDock(chiefTile, AppStore.dockItems.size))
             AppStore.selectDockItem(AppStore.CORE_PANEL_ID)
-            AppStore.selectDockItem("dock_feat_chief")
-            assertTrue(AppStore.isBotPushedActive)
+            AppStore.selectDockItem(AppStore.DOCK_CHIEF_ID)
+            assertEquals(AppStore.DOCK_CHIEF_ID, AppStore.activeDockId)
+            assertFalse("Pinned Chief tab must not trigger pushed overlay animation", AppStore.isBotPushedActive)
+            assertTrue(AppStore.isDockedChiefTabActive)
             assertTrue(AppStore.isBotChatForeground)
+            assertEquals(chiefConv.id, AppStore.activeBotConversationId)
+            assertEquals(0, chiefConv.unreadCount)
+            assertTrue(AppStore.isBotConversationActivelyViewed(chiefConv.id))
+
+            // Opening Chief profile from docked tab preserves dock_feat_chief, and returning restores docked tab
+            AppStore.openBotProfile(chiefConv.botId, fromChat = true)
+            assertEquals(AppStore.DOCK_CHIEF_ID, AppStore.activeDockId)
+            assertTrue(AppStore.isBotPushedActive)
+            assertFalse(AppStore.isDockedChiefTabActive)
+            AppStore.openBotConversation(chiefConv.id, fromProfile = true)
+            assertEquals(AppStore.DOCK_CHIEF_ID, AppStore.activeDockId)
+            assertFalse(AppStore.isBotPushedActive)
+            assertTrue(AppStore.isDockedChiefTabActive)
+
+            AppStore.openBotProfile(chiefConv.botId, fromChat = true)
+            assertTrue(AppStore.navigateBackInBotStack())
+            assertEquals(AppStore.DOCK_CHIEF_ID, AppStore.activeDockId)
+            assertFalse(AppStore.isBotPushedActive)
+            assertTrue(AppStore.isDockedChiefTabActive)
+
+            // Unpinning active docked Chief tab returns to Panel
+            assertTrue(AppStore.unpinDockItem(AppStore.DOCK_CHIEF_ID))
             assertEquals(AppStore.CORE_PANEL_ID, AppStore.activeDockId)
-            assertEquals(AppStore.resolveChiefConversation()?.id, AppStore.activeBotConversationId)
+            assertFalse(AppStore.isDockedChiefTabActive)
+
+            // Unpinned Chief preview from Panel still opens on pushed bot stack with back to Panel
+            AppStore.openPanelFeaturePreview(chiefTile)
+            assertTrue(AppStore.isBotPushedActive)
+            assertEquals(AppStore.CORE_PANEL_ID, AppStore.activeDockId)
             assertTrue(AppStore.navigateBackInBotStack())
             assertFalse(AppStore.isBotPushedActive)
             assertEquals(AppStore.CORE_PANEL_ID, AppStore.activeDockId)
-            assertTrue(AppStore.unpinDockItem("dock_feat_chief"))
         } finally {
             AppStore.closePanelFeaturePreview()
             AppStore.dockItems.apply { clear(); addAll(savedDock) }
             AppStore.selectDockItem(savedActiveDock)
             AppStore.selectSession(savedActiveSession)
         }
+    }
+
+    @Test
+    fun chiefAvatarStyleAndColorTracksLiveChiefBotAndFallback() {
+        val savedBots = AppStore.bots.map { it.copy() }
+        try {
+            val chief = AppStore.resolveChiefBot()
+            assertNotNull(chief)
+            assertEquals(chief!!.avatarStyle to chief.avatarColor, AppStore.chiefAvatarStyleAndColor())
+
+            AppStore.updateBotAvatar(chief.id, BotAvatarStyle.KITSUNE_FOX, 0xFF7357FF.toInt())
+            assertEquals(BotAvatarStyle.KITSUNE_FOX to 0xFF7357FF.toInt(), AppStore.chiefAvatarStyleAndColor())
+
+            AppStore.bots.clear()
+            assertEquals(BotAvatarStyle.WISE_OWL to 0xFF171922.toInt(), AppStore.chiefAvatarStyleAndColor())
+        } finally {
+            AppStore.bots.clear()
+            AppStore.bots.addAll(savedBots)
+        }
+    }
+
+    @Test
+    fun panelTilesOmitSubtitlesAndDockUsesChiefAvatarWithoutPinnedDot() {
+        fun readSrc(rel: String): String {
+            val direct = java.io.File("src/main/java/com/nexusai/app/$rel")
+            val fromRoot = java.io.File("app/src/main/java/com/nexusai/app/$rel")
+            val f = if (direct.exists()) direct else fromRoot
+            assertTrue("Source file must exist: ${f.path}", f.exists())
+            return f.readText()
+        }
+
+        val panelSrc = readSrc("ui/panel/PanelTabView.kt")
+        assertTrue(panelSrc.contains("BotAvatarDrawable(chiefStyle, chiefColor)"))
+        assertFalse("Panel tile cards must not render subtitles", panelSrc.contains("resolveTileSubtitle"))
+        assertFalse("Panel tile cards must not render tile.subtitle", panelSrc.contains("MiloL10n.localize(tile.subtitle)"))
+        assertTrue("Panel top bar must be fixed outside scrollView", panelSrc.contains("contentContainer.addView(floatingTopBar"))
+        assertTrue("Panel top bar must render unified sidebar drawer icon", panelSrc.contains("AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary"))
+        assertFalse("Panel top bar must not render literal 面板 TextView title", panelSrc.contains("text = L(\"面板\", \"Panel\")"))
+        assertFalse("Obsidian quota card must not render subscription average text", panelSrc.contains("项订阅均值"))
+        assertFalse("Obsidian quota card must not render verbose 剩余额度 header", panelSrc.contains("L(\"剩余额度\", \"Remaining Quota\")"))
+        assertFalse("Obsidian quota card must not render bottom token/lanes metrics", panelSrc.contains("L(\"累计 Token\", \"Total Tokens\")"))
+        assertTrue("Obsidian quota card must select weekly remaining quota", panelSrc.contains("resolveWeeklyRemainingPercent(sub)"))
+
+        val dockSrc = readSrc("ui/components/PrimaryBottomDockView.kt")
+        assertTrue(dockSrc.contains("BotAvatarDrawable(chiefStyle, chiefColor)"))
+        assertFalse("Dock tabs and drop targets must not render text", dockSrc.contains("TextView"))
+        assertTrue("Icon-only dock tabs must have accessible labels", dockSrc.contains("contentDescription ="))
+        assertTrue("Dock tabs must expose the selected state", dockSrc.contains("isSelected = isActive"))
+        assertFalse("Pinned dock items must not render decorative top-right dots", dockSrc.contains("val dot = View(context)"))
+        assertFalse("Pinned dock items must not render decorative 2.5dp radius dots", dockSrc.contains("dpF(2.5f)"))
+        assertFalse("Pinned non-core dock items must not have fallback dot branch", dockSrc.contains("else if (!item.isCore)"))
+
+        val dragSrc = readSrc("ui/components/TiboDragController.kt")
+        assertTrue(dragSrc.contains("BotAvatarDrawable(chiefStyle, chiefColor)"))
+
+        val mainSrc = readSrc("MainActivity.kt")
+        assertTrue("MainActivity must mount dockedChiefChatView in screenHost with isDockedTab = true", mainSrc.contains("isDockedTab = true"))
+        assertTrue("MainActivity must add dockedChiefChatView to screenHost", mainSrc.contains("screenHost.addView(dockedChiefChatView"))
     }
 }

@@ -10,6 +10,7 @@ import android.widget.TextView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -110,22 +111,22 @@ object ComposerPlusSheet {
                 )
             }
 
-            addActionRow(AppIcon.IMAGE, "图片") {
+            addActionRow(AppIcon.IMAGE, L("图片", "Image")) {
                 HapticsEngine.selectionTick(it)
                 dismiss()
                 onMediaAction(ComposerMediaAction.PICK_IMAGE)
             }
-            addActionRow(AppIcon.FILE, "文件") {
+            addActionRow(AppIcon.FILE, L("文件", "File")) {
                 HapticsEngine.selectionTick(it)
                 dismiss()
                 onMediaAction(ComposerMediaAction.PICK_FILE)
             }
-            addActionRow(AppIcon.VIDEO, "视频") {
+            addActionRow(AppIcon.VIDEO, L("视频", "Video")) {
                 HapticsEngine.selectionTick(it)
                 dismiss()
                 onMediaAction(ComposerMediaAction.PICK_VIDEO)
             }
-            addActionRow(AppIcon.CAMERA, "拍照") {
+            addActionRow(AppIcon.CAMERA, L("拍照", "Camera")) {
                 HapticsEngine.selectionTick(it)
                 dismiss()
                 onMediaAction(ComposerMediaAction.TAKE_PHOTO)
@@ -144,7 +145,7 @@ object ComposerPlusSheet {
                 },
             )
 
-            addActionRow(AppIcon.PLAN, "计划模式", isActive = isPlanMode) {
+            addActionRow(AppIcon.PLAN, L("计划模式", "Plan Mode"), isActive = isPlanMode) {
                 val next = AppStore.toggleSessionPlanMode(targetSessionId)
                 if (next) {
                     HapticsEngine.confirmAction(it)
@@ -155,7 +156,7 @@ object ComposerPlusSheet {
                 onPlanModeToggled(next)
             }
 
-            addActionRow(AppIcon.USERS, "多 Agent 协同", isActive = isMultiAgentMode) {
+            addActionRow(AppIcon.USERS, L("多 Agent 协同", "Multi-Agent"), isActive = isMultiAgentMode) {
                 val next = AppStore.toggleSessionMultiAgentMode(targetSessionId)
                 if (next) {
                     HapticsEngine.confirmAction(it)

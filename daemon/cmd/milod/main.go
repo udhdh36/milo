@@ -108,7 +108,7 @@ func newRelayOnlyHandler() http.Handler {
 	mux.HandleFunc("/v1/relay/client", hub.HandleClientWS)
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"mode":"relay-only","version":"2.35.2"}`))
+		_, _ = w.Write([]byte(`{"ok":true,"mode":"relay-only","version":"2.35.8"}`))
 	})
 	return mux
 }
@@ -129,7 +129,7 @@ func runRelayOnly(addr string) int {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("milod relay-only hub v2.35.2 listening on %s", ln.Addr().String())
+	log.Printf("milod relay-only hub v2.35.8 listening on %s", ln.Addr().String())
 
 	shutdownDone := make(chan struct{})
 	go func() {

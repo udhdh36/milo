@@ -139,6 +139,39 @@ func UpsertProcessStep(steps []proto.BotProcessStep, incoming proto.BotProcessSt
 			if incoming.IsWarning {
 				steps[i].IsWarning = true
 			}
+			if incoming.Status != "" {
+				steps[i].Status = incoming.Status
+			} else if incoming.DurationLabel != "" {
+				steps[i].Status = InferStepStatus("", incoming.DurationLabel, steps[i].Title, steps[i].IsWarning)
+			}
+			if incoming.ToolKind != "" {
+				steps[i].ToolKind = incoming.ToolKind
+			}
+			if incoming.ToolName != "" {
+				steps[i].ToolName = incoming.ToolName
+			}
+			if incoming.Target != "" {
+				steps[i].Target = incoming.Target
+			}
+			if len(incoming.ArgsSummary) > 0 {
+				args := make([]proto.ProcessStepArg, len(incoming.ArgsSummary))
+				copy(args, incoming.ArgsSummary)
+				steps[i].ArgsSummary = args
+			}
+			if steps[i].StartedAtMs == 0 && incoming.StartedAtMs > 0 {
+				steps[i].StartedAtMs = incoming.StartedAtMs
+			}
+			if incoming.DurationMs > 0 {
+				steps[i].DurationMs = incoming.DurationMs
+			} else if steps[i].DurationMs == 0 && steps[i].StartedAtMs > 0 && steps[i].Status != "" && steps[i].Status != "running" {
+				if elapsed := time.Now().UnixMilli() - steps[i].StartedAtMs; elapsed > 0 {
+					steps[i].DurationMs = elapsed
+				}
+			}
+			if steps[i].AfterTextOffset == nil && incoming.AfterTextOffset != nil {
+				v := *incoming.AfterTextOffset
+				steps[i].AfterTextOffset = &v
+			}
 			return steps
 		}
 	}
@@ -1548,7 +1581,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					if authSt.LoggedIn && bin != "" {
 						ver = probeVersion(ctx, bin, "--version")
 						label = fmt.Sprintf("claude (%s)", ver)
-						plan = "CLI 已登录"
+						plan = "CLI"
 						if authSt.SubscriptionType != "" {
 							plan = formatClaudePlanLabel(authSt.SubscriptionType, "")
 						}
@@ -1556,7 +1589,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 						detail = plan
 						cRes := probeClaudeUsage(ctx, home, ver)
 						if cRes.PlanLabel != "" {
-							plan = cRes.PlanLabel
+							plan = CompactPlanLabel("Claude", cRes.PlanLabel)
 						}
 						if cRes.HasQuota {
 							hasQuota = true
@@ -1571,14 +1604,14 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 							detail = prevSub.AuthDetail
 							quotaWindows = prevSub.QuotaWindows
 							if cRes.PlanLabel == "" && prevSub.PlanLabel != "" {
-								plan = prevSub.PlanLabel
+								plan = CompactPlanLabel("Claude", prevSub.PlanLabel)
 							}
 						}
 					}
 					if hasKey {
 						if bin == "" || !authSt.LoggedIn {
 							label = "Anthropic API 直连"
-							plan = "API Key 按需"
+							plan = "API"
 							reset = "Anthropic 按需计量 · 无固定窗口上限"
 							detail = "Anthropic API Key"
 							pct = 100
@@ -1634,12 +1667,12 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					if bin != "" && hasAuthFile {
 						ver = probeVersion(ctx, bin, "--version")
 						label = fmt.Sprintf("codex (%s)", ver)
-						plan = "Codex CLI"
+						plan = "CLI"
 						reset = "本地 Codex 订阅直连"
 						detail = "ChatGPT CLI"
 						uRes := probeCodexUsage(ctx, bin)
 						if uRes.PlanLabel != "" {
-							plan = uRes.PlanLabel
+							plan = CompactPlanLabel("ChatGPT", uRes.PlanLabel)
 						}
 						if uRes.HasQuota {
 							hasQuota = true
@@ -1654,7 +1687,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 							detail = prevSub.AuthDetail
 							quotaWindows = prevSub.QuotaWindows
 							if uRes.PlanLabel == "" && prevSub.PlanLabel != "" {
-								plan = prevSub.PlanLabel
+								plan = CompactPlanLabel("ChatGPT", prevSub.PlanLabel)
 							}
 						}
 						if ver == "installed" {
@@ -1667,7 +1700,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					if hasKey {
 						if bin == "" || !hasAuthFile {
 							label = "OpenAI API 直连"
-							plan = "API Key 按需"
+							plan = "API"
 							reset = "OpenAI 按需计量 · 无固定窗口上限"
 							detail = "OpenAI API Key"
 							pct = 100
@@ -1736,7 +1769,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					if agyBin != "" && hasAgyAuth {
 						ver = probeVersion(ctx, agyBin, "--version")
 						label = fmt.Sprintf("agy (%s)", ver)
-						plan = "Antigravity"
+						plan = ""
 						reset = "本地 Antigravity CLI"
 
 						var agyWg sync.WaitGroup
@@ -1753,7 +1786,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 						agyWg.Wait()
 
 						if acpInfo.TierName != "" {
-							plan = acpInfo.TierName
+							plan = CompactPlanLabel("Antigravity", acpInfo.TierName)
 						}
 						if gotAgyUsage && agyUsage.HasQuota {
 							hasQuota = true
@@ -1768,7 +1801,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 							quotaWindows = prevSub.QuotaWindows
 							detail = prevSub.AuthDetail
 							if acpInfo.TierName == "" && prevSub.PlanLabel != "" {
-								plan = prevSub.PlanLabel
+								plan = CompactPlanLabel("Antigravity", prevSub.PlanLabel)
 							}
 						}
 						if ver == "installed" {
@@ -1794,13 +1827,13 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					} else if geminiBin != "" && hasGeminiAuth {
 						ver = probeVersion(ctx, geminiBin, "--version")
 						label = fmt.Sprintf("gemini (%s)", ver)
-						plan = "Gemini CLI"
+						plan = "CLI"
 						reset = "本地 Gemini CLI 已就绪"
 					}
 					if hasKey {
 						if ver == "" {
 							label = "Gemini API 直连"
-							plan = "API Key 按需"
+							plan = "API"
 							reset = "Gemini 按需计量 · 无固定窗口上限"
 							detail = "Gemini API Key"
 							hasQuota = false
@@ -1856,7 +1889,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					pct = 100
 					ver = probeVersion(ctx, bin, "--version")
 					label = fmt.Sprintf("opencode (%s)", ver)
-					plan = "OpenCode 免费"
+					plan = "免费"
 					if stLabel := probeOpenCodeStats(ctx, bin); stLabel != "" {
 						reset = stLabel
 					} else {
@@ -1900,7 +1933,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				if ok && apiKey != "" {
 					pct = 100
 					label = "DeepSeek API 直连"
-					plan = "API Key 按需"
+					plan = "API"
 					avail, balLabel := probeDeepSeekBalance(ctx, apiKey)
 					if balLabel != "" {
 						reset = balLabel
@@ -1967,7 +2000,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 		subsOut = append(subsOut, proto.ProviderSubscription{
 			Provider:               "Ollama",
 			CLILabel:               fmt.Sprintf("Ollama (%d 个本地模型)", len(ollamaModels)),
-			PlanLabel:              "本地 Ollama",
+			PlanLabel:              "本地",
 			WindowRemainingPercent: 100,
 			WindowResetLabel:       ollamaURL + " · 本地无限制",
 			IsEnabled:              enabled,
@@ -2004,7 +2037,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 		subsOut = append(subsOut, proto.ProviderSubscription{
 			Provider:               "Custom",
 			CLILabel:               "Custom OpenAI API",
-			PlanLabel:              "BYOM 自定义",
+			PlanLabel:              "BYOM",
 			WindowRemainingPercent: 100,
 			WindowResetLabel:       customSec.BaseURL + " · 按需计量",
 			IsEnabled:              enabled,
@@ -2799,12 +2832,15 @@ func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, s
 	if root.Type == "stream_event" && root.Event != nil {
 		if root.Event.Type == "content_block_start" && root.Event.ContentBlock != nil && root.Event.ContentBlock.Type == "tool_use" {
 			cb := root.Event.ContentBlock
-			return "", "", []proto.BotProcessStep{{
+			st := EnrichToolStep(proto.BotProcessStep{
 				UID:           cb.ID,
 				Title:         "调用工具 · " + cb.Name,
 				Command:       cb.Name,
 				DurationLabel: "运行中",
-			}}, sessionID, true
+				Status:        "running",
+				ToolName:      cb.Name,
+			}, cb.Name, nil, nil)
+			return "", "", []proto.BotProcessStep{st}, sessionID, true
 		}
 		if root.Event.Delta != nil {
 			switch root.Event.Delta.Type {
@@ -2826,12 +2862,15 @@ func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, s
 				think.WriteString(c.Thinking)
 			case "tool_use":
 				cmdPreview := extractToolArgsPreview(c.Input, nil)
-				steps = append(steps, proto.BotProcessStep{
+				st := EnrichToolStep(proto.BotProcessStep{
 					UID:           c.ID,
 					Title:         "调用工具 · " + c.Name,
 					Command:       strings.TrimSpace(c.Name + " " + cmdPreview),
-					DurationLabel: "执行中",
-				})
+					DurationLabel: "运行中",
+					Status:        "running",
+					ToolName:      c.Name,
+				}, c.Name, c.Input, nil)
+				steps = append(steps, st)
 			}
 		}
 		return txt.String(), think.String(), steps, sessionID, false
@@ -2840,14 +2879,17 @@ func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, s
 		for _, c := range root.Message.Content {
 			if c.Type == "tool_result" {
 				dur := "已完成"
+				status := "completed"
 				if c.IsError {
 					dur = "失败"
+					status = "failed"
 				}
 				steps = append(steps, proto.BotProcessStep{
 					UID:           c.ToolUseID,
 					DurationLabel: dur,
 					OutputLog:     clipProcessLog(extractTextContent(c.Content), 240),
 					IsWarning:     c.IsError,
+					Status:        status,
 				})
 			}
 		}
@@ -3215,28 +3257,42 @@ func ParseCodexStreamLineDetailed(line string) (text string, thinking string, st
 			return "", ev.Item.Text, nil, threadID
 		case "command_execution":
 			if started {
-				step = &proto.BotProcessStep{
+				st := EnrichToolStep(proto.BotProcessStep{
 					UID:           ev.Item.ID,
 					Title:         "终端命令执行",
 					Command:       ev.Item.Command,
 					DurationLabel: "运行中",
-				}
+					Status:        "running",
+					ToolKind:      "shell",
+					ToolName:      "command_execution",
+					Target:        clipProcessLog(ev.Item.Command, 80),
+				}, "command_execution", nil, nil)
+				step = &st
 			} else if completed {
 				out := clipProcessLog(ev.Item.AggregatedOutput, 240)
 				exitStr := "0"
 				warn := false
+				status := "completed"
 				if ev.Item.ExitCode != nil {
 					exitStr = fmt.Sprintf("%d", *ev.Item.ExitCode)
 					warn = *ev.Item.ExitCode != 0
+					if warn {
+						status = "failed"
+					}
 				}
-				step = &proto.BotProcessStep{
+				st := EnrichToolStep(proto.BotProcessStep{
 					UID:           ev.Item.ID,
 					Title:         "终端命令执行",
 					Command:       ev.Item.Command,
 					DurationLabel: "exit " + exitStr,
 					OutputLog:     out,
 					IsWarning:     warn,
-				}
+					Status:        status,
+					ToolKind:      "shell",
+					ToolName:      "command_execution",
+					Target:        clipProcessLog(ev.Item.Command, 80),
+				}, "command_execution", nil, nil)
+				step = &st
 			}
 		case "file_change":
 			if started || completed {
@@ -3247,42 +3303,65 @@ func ParseCodexStreamLineDetailed(line string) (text string, thinking string, st
 					}
 				}
 				dur := "运行中"
+				status := "running"
 				if completed {
 					dur = "已完成"
+					status = "completed"
 				}
-				step = &proto.BotProcessStep{
+				joinedPaths := clipProcessLog(strings.Join(paths, ", "), 150)
+				st := EnrichToolStep(proto.BotProcessStep{
 					UID:           ev.Item.ID,
 					Title:         "文件变更",
-					Command:       clipProcessLog(strings.Join(paths, ", "), 150),
+					Command:       joinedPaths,
 					DurationLabel: dur,
-				}
+					Status:        status,
+					ToolKind:      "edit",
+					ToolName:      "file_change",
+					Target:        clipProcessLog(scrubHomeShortPath(joinedPaths), 72),
+				}, "file_change", nil, nil)
+				step = &st
 			}
 		case "mcp_tool_call", "web_search":
 			if started || completed {
 				title := "检索网页"
 				cmd := ev.Item.Query
+				toolKind := "web"
+				toolName := "web_search"
+				target := clipProcessLog(ev.Item.Query, 72)
 				if ev.Item.Type == "mcp_tool_call" {
+					toolKind = "mcp"
+					toolName = "mcp__" + strings.TrimSpace(ev.Item.Server) + "__" + strings.TrimSpace(ev.Item.Tool)
+					target = strings.TrimSpace(ev.Item.Tool)
 					if strings.EqualFold(ev.Item.Server, "milo") {
 						if friendly := formatMiloMCPToolTitle("mcp_milo_"+ev.Item.Tool, nil); friendly != "" {
 							title = friendly
 						} else {
-							title = "调用工具 · " + strings.TrimSpace(ev.Item.Server+" "+ev.Item.Tool)
+							title = "调用 " + prettifyMCPServerName(ev.Item.Server)
 						}
+					} else if strings.TrimSpace(ev.Item.Server) != "" {
+						title = "调用 " + prettifyMCPServerName(ev.Item.Server)
 					} else {
-						title = "调用工具 · " + strings.TrimSpace(ev.Item.Server+" "+ev.Item.Tool)
+						title = "调用工具 · " + strings.TrimSpace(ev.Item.Tool)
 					}
 					cmd = ev.Item.Tool
 				}
 				dur := "运行中"
+				status := "running"
 				if completed {
 					dur = "已完成"
+					status = "completed"
 				}
-				step = &proto.BotProcessStep{
+				st := EnrichToolStep(proto.BotProcessStep{
 					UID:           ev.Item.ID,
 					Title:         strings.TrimSpace(title),
 					Command:       cmd,
 					DurationLabel: dur,
-				}
+					Status:        status,
+					ToolKind:      toolKind,
+					ToolName:      toolName,
+					Target:        target,
+				}, toolName, nil, nil)
+				step = &st
 			}
 		}
 	}
@@ -3413,6 +3492,12 @@ func isMiloOrchestratorTool(name string) bool {
 		"mcp_milo_routine_list",
 		"mcp_milo_routine_upsert",
 		"mcp_milo_routine_delete",
+		"mcp_milo_proactive_config_get",
+		"mcp_milo_proactive_config_update",
+		"mcp_milo_proactive_preview_now",
+		"mcp_milo_team_intel_overview",
+		"mcp_milo_team_memory_search",
+		"mcp_milo_team_conversation_read",
 		"mcp_milo_generate_image",
 		"mcp_milo_send_attachment",
 		"mcp_milo_http_request",
@@ -3607,6 +3692,8 @@ func buildCodexMCPConfigArgsWithExternal(cfg *MiloMCPConfig, external []External
 				"workspace_rollback", "git_status", "git_diff", "gh_list_prs", "gh_list_issues",
 				"workspace_rag_search", "workspace_scripts_list", "workspace_script_run", "sandbox_eval",
 				"routine_list", "routine_upsert", "routine_delete",
+				"proactive_config_get", "proactive_config_update", "proactive_preview_now",
+				"team_intel_overview", "team_memory_search", "team_conversation_read",
 				"generate_image", "http_request", "macos_local_tool",
 				"external_mcp_list", "external_mcp_call",
 			)
@@ -3767,6 +3854,10 @@ func formatMiloMCPToolTitle(name string, argRaw json.RawMessage) string {
 		return "沙盒执行验证代码"
 	case "mcp_milo_routine_list", "mcp_milo_routine_upsert", "mcp_milo_routine_delete":
 		return "管理主动定时例程"
+	case "mcp_milo_proactive_config_get", "mcp_milo_proactive_config_update", "mcp_milo_proactive_preview_now":
+		return "管理主动脉搏"
+	case "mcp_milo_team_intel_overview", "mcp_milo_team_memory_search", "mcp_milo_team_conversation_read":
+		return "汇总全员团队情报"
 	case "mcp_milo_generate_image":
 		return "生成配图"
 	case "mcp_milo_send_attachment":
@@ -3876,12 +3967,19 @@ func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step 
 			cmdPreview = u.Name + " " + cmdPreview
 		}
 		dur := "运行中"
+		status := "running"
 		warn := false
 		switch strings.ToLower(strings.TrimSpace(u.Status)) {
 		case "completed", "done", "success":
 			dur = "已完成"
-		case "failed", "error", "rejected", "cancelled":
+			status = "completed"
+		case "rejected":
+			dur = "已拒绝"
+			status = "blocked"
+			warn = true
+		case "failed", "error", "cancelled":
 			dur = "失败"
+			status = "failed"
 			warn = true
 		}
 		outLog := extractTextContent(u.RawOutput)
@@ -3910,15 +4008,19 @@ func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step 
 		if dur == "已完成" && strings.Contains(outLog, "Command failed to run:") {
 			warn = true
 			dur = "未就绪"
+			status = "failed"
 		}
-		step = &proto.BotProcessStep{
+		enriched := EnrichToolStep(proto.BotProcessStep{
 			UID:           u.ToolCallID,
 			Title:         title,
 			Command:       strings.TrimSpace(cmdPreview),
 			DurationLabel: dur,
 			OutputLog:     clipProcessLog(outLog, 240),
 			IsWarning:     warn,
-		}
+			Status:        status,
+			ToolName:      u.Name,
+		}, u.Name, argRaw, nil)
+		step = &enriched
 		return "", "", step
 	case "plan":
 		if len(u.Entries) > 0 {
@@ -3941,6 +4043,9 @@ func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step 
 					Title:         "任务执行计划",
 					DurationLabel: fmt.Sprintf("%d 步", len(u.Entries)),
 					OutputLog:     clipProcessLog(sb.String(), 240),
+					Status:        "completed",
+					ToolKind:      "plan",
+					ToolName:      "plan",
 				}
 			}
 		}
@@ -4463,19 +4568,6 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		rpcErr = fmt.Errorf("agy acp exited unexpectedly before completing prompt: %s", strings.TrimSpace(errBuf.String()))
 	}
 
-	if thoughtTok > 0 && strings.TrimSpace(thinking.String()) == "" {
-		step := proto.BotProcessStep{
-			UID:           "agy_thought_usage",
-			Title:         "模型内部深度思考",
-			Command:       fmt.Sprintf("已消耗 %d thought tokens", thoughtTok),
-			DurationLabel: "已完成",
-		}
-		steps = UpsertProcessStep(steps, step)
-		if cb.OnProcessStep != nil {
-			cb.OnProcessStep(step)
-		}
-	}
-
 	if ctx.Err() != nil {
 		return TurnResult{
 			FullText:          strings.TrimSpace(full.String()),
@@ -4654,18 +4746,6 @@ func runAgyOnce(ctx context.Context, bin string, req TurnRequest, useModelAndRes
 	}
 	<-errDone
 	waitErr := cmd.Wait()
-	if thoughtTok > 0 && strings.TrimSpace(thinking.String()) == "" {
-		step := proto.BotProcessStep{
-			UID:           "agy_thought_usage",
-			Title:         "模型内部深度思考",
-			Command:       fmt.Sprintf("已消耗 %d thought tokens", thoughtTok),
-			DurationLabel: "已完成",
-		}
-		steps = UpsertProcessStep(steps, step)
-		if cb.OnProcessStep != nil {
-			cb.OnProcessStep(step)
-		}
-	}
 	if ctx.Err() != nil {
 		return TurnResult{
 			FullText:          strings.TrimSpace(full.String()),
@@ -4790,37 +4870,52 @@ func ParseAgyStreamLineDetailed(line string) (text string, thinking string, step
 					cmdStr = strings.TrimSpace(toolName + " " + cmdStr)
 				}
 				dur := su.State
+				status := "running"
+				var durMs int64
 				warn := false
 				switch strings.ToUpper(strings.TrimSpace(su.State)) {
 				case "ACTIVE", "RUNNING":
 					dur = "运行中"
+					status = "running"
 				case "DONE":
+					status = "completed"
 					if su.DurationSeconds > 0 {
 						dur = fmt.Sprintf("%.2fs", su.DurationSeconds)
+						durMs = int64(su.DurationSeconds * 1000)
 					} else {
 						dur = "已完成"
 					}
 				case "ERROR", "FAILED":
 					dur = "失败"
+					status = "failed"
 					warn = true
 				}
 				outLog := su.TextDelta
 				if su.ToolInfo != nil && su.ToolInfo.Error != nil && su.ToolInfo.Error.Message != "" {
 					outLog = clipProcessLog(su.ToolInfo.Error.Message, 240)
 					warn = true
+					status = "failed"
 				}
 				uid := ""
 				if su.StepIndex > 0 {
 					uid = fmt.Sprintf("agy_step_%d", su.StepIndex)
 				}
-				step = &proto.BotProcessStep{
+				var params map[string]any
+				if su.ToolInfo != nil {
+					params = su.ToolInfo.Parameters
+				}
+				enriched := EnrichToolStep(proto.BotProcessStep{
 					UID:           uid,
 					Title:         "调用工具 · " + toolName,
 					Command:       cmdStr,
 					DurationLabel: dur,
 					OutputLog:     outLog,
 					IsWarning:     warn,
-				}
+					Status:        status,
+					ToolName:      toolName,
+					DurationMs:    durMs,
+				}, toolName, nil, params)
+				step = &enriched
 				return "", su.ThoughtDelta, step, thoughtTokens, conversationID, false
 			}
 		}
@@ -4878,6 +4973,7 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 	}()
 
 	var full strings.Builder
+	var steps []proto.BotProcessStep
 	var sid string
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -4887,11 +4983,16 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			continue
 		}
 		var ev struct {
-			Type      string `json:"type"`
-			Role      string `json:"role"`
-			Content   string `json:"content"`
-			Delta     bool   `json:"delta"`
-			SessionID string `json:"session_id"`
+			Type       string          `json:"type"`
+			Role       string          `json:"role"`
+			Content    string          `json:"content"`
+			Delta      bool            `json:"delta"`
+			SessionID  string          `json:"session_id"`
+			ToolName   string          `json:"tool_name"`
+			ToolID     string          `json:"tool_id"`
+			Parameters json.RawMessage `json:"parameters"`
+			Output     json.RawMessage `json:"output"`
+			Status     string          `json:"status"`
 		}
 		if json.Unmarshal([]byte(line), &ev) != nil {
 			continue
@@ -4901,6 +5002,41 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			if cb.OnSessionBound != nil {
 				cb.OnSessionBound(sid)
 			}
+		}
+		if ev.Type == "tool_use" && strings.TrimSpace(ev.ToolName) != "" {
+			cmdPreview := extractToolArgsPreview(ev.Parameters, nil)
+			st := EnrichToolStep(proto.BotProcessStep{
+				UID:           firstNonEmpty(ev.ToolID, fmt.Sprintf("gem_%d", len(steps)+1)),
+				Title:         "调用工具 · " + ev.ToolName,
+				Command:       strings.TrimSpace(ev.ToolName + " " + cmdPreview),
+				DurationLabel: "运行中",
+				Status:        "running",
+				ToolName:      ev.ToolName,
+			}, ev.ToolName, ev.Parameters, nil)
+			steps = UpsertProcessStep(steps, st)
+			if cb.OnProcessStep != nil {
+				cb.OnProcessStep(st)
+			}
+			continue
+		}
+		if ev.Type == "tool_result" && strings.TrimSpace(ev.ToolID) != "" {
+			isErr := strings.EqualFold(strings.TrimSpace(ev.Status), "error") || strings.EqualFold(strings.TrimSpace(ev.Status), "failed")
+			dur, status := "已完成", "completed"
+			if isErr {
+				dur, status = "失败", "failed"
+			}
+			st := proto.BotProcessStep{
+				UID:           ev.ToolID,
+				DurationLabel: dur,
+				OutputLog:     clipProcessLog(extractTextContent(ev.Output), 240),
+				IsWarning:     isErr,
+				Status:        status,
+			}
+			steps = UpsertProcessStep(steps, st)
+			if cb.OnProcessStep != nil {
+				cb.OnProcessStep(st)
+			}
+			continue
 		}
 		if ev.Type == "message" && ev.Role == "assistant" && ev.Content != "" {
 			if ev.Delta {
@@ -4939,6 +5075,7 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			ProviderSessionID: sid,
 			ProviderUsed:      "Antigravity",
 			ModelUsed:         req.Model,
+			Steps:             steps,
 			Error:             ctx.Err(),
 		}
 	}
@@ -4948,6 +5085,7 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			ProviderSessionID: sid,
 			ProviderUsed:      "Antigravity",
 			ModelUsed:         req.Model,
+			Steps:             steps,
 			Error:             fmt.Errorf("gemini exited: %v (%s)", waitErr, strings.TrimSpace(errBuf.String())),
 		}
 	}
@@ -4957,6 +5095,7 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			ProviderSessionID: sid,
 			ProviderUsed:      "Antigravity",
 			ModelUsed:         req.Model,
+			Steps:             steps,
 			Error:             fmt.Errorf("gemini stream error: %w", scanErr),
 		}
 	}
@@ -4965,6 +5104,7 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		ProviderSessionID: sid,
 		ProviderUsed:      "Antigravity",
 		ModelUsed:         req.Model,
+		Steps:             steps,
 	}
 }
 
@@ -5067,6 +5207,7 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 	}()
 
 	var full strings.Builder
+	var steps []proto.BotProcessStep
 	var sid string
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
@@ -5079,8 +5220,17 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 			Type      string `json:"type"`
 			SessionID string `json:"sessionID"`
 			Part      *struct {
-				Type string `json:"type"`
-				Text string `json:"text"`
+				Type   string          `json:"type"`
+				ID     string          `json:"id"`
+				CallID string          `json:"callID"`
+				Tool   string          `json:"tool"`
+				Text   string          `json:"text"`
+				State  *struct {
+					Status string          `json:"status"`
+					Input  json.RawMessage `json:"input"`
+					Output json.RawMessage `json:"output"`
+					Error  string          `json:"error"`
+				} `json:"state"`
 			} `json:"part"`
 		}
 		if json.Unmarshal([]byte(line), &ev) != nil {
@@ -5091,6 +5241,43 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 			if cb.OnSessionBound != nil {
 				cb.OnSessionBound(sid)
 			}
+		}
+		if (ev.Type == "tool_use" || ev.Type == "tool") && ev.Part != nil && strings.TrimSpace(ev.Part.Tool) != "" {
+			uid := firstNonEmpty(ev.Part.CallID, ev.Part.ID, fmt.Sprintf("oc_%d", len(steps)+1))
+			var rawIn, rawOut json.RawMessage
+			dur, status, warn := "运行中", "running", false
+			errTxt := ""
+			if ev.Part.State != nil {
+				rawIn = ev.Part.State.Input
+				rawOut = ev.Part.State.Output
+				errTxt = strings.TrimSpace(ev.Part.State.Error)
+				switch strings.ToLower(strings.TrimSpace(ev.Part.State.Status)) {
+				case "completed", "done", "success":
+					dur, status = "已完成", "completed"
+				case "error", "failed":
+					dur, status, warn = "失败", "failed", true
+				}
+			}
+			outLog := extractTextContent(rawOut)
+			if outLog == "" {
+				outLog = errTxt
+			}
+			cmdPreview := extractToolArgsPreview(rawIn, nil)
+			st := EnrichToolStep(proto.BotProcessStep{
+				UID:           uid,
+				Title:         "调用工具 · " + ev.Part.Tool,
+				Command:       strings.TrimSpace(ev.Part.Tool + " " + cmdPreview),
+				DurationLabel: dur,
+				OutputLog:     clipProcessLog(outLog, 240),
+				IsWarning:     warn,
+				Status:        status,
+				ToolName:      ev.Part.Tool,
+			}, ev.Part.Tool, rawIn, nil)
+			steps = UpsertProcessStep(steps, st)
+			if cb.OnProcessStep != nil {
+				cb.OnProcessStep(st)
+			}
+			continue
 		}
 		if ev.Type == "text" && ev.Part != nil && ev.Part.Text != "" {
 			full.WriteString(ev.Part.Text)
@@ -5110,6 +5297,7 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 			FullText:          strings.TrimSpace(full.String()),
 			ProviderSessionID: sid,
 			ProviderUsed:      "OpenCode",
+			Steps:             steps,
 			Error:             ctx.Err(),
 		}
 	}
@@ -5118,6 +5306,7 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 			FullText:          strings.TrimSpace(full.String()),
 			ProviderSessionID: sid,
 			ProviderUsed:      "OpenCode",
+			Steps:             steps,
 			Error:             fmt.Errorf("opencode exited: %v (%s)", waitErr, strings.TrimSpace(errBuf.String())),
 		}
 	}
@@ -5126,6 +5315,7 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 			FullText:          strings.TrimSpace(full.String()),
 			ProviderSessionID: sid,
 			ProviderUsed:      "OpenCode",
+			Steps:             steps,
 			Error:             fmt.Errorf("opencode stream error: %w", scanErr),
 		}
 	}
@@ -5133,6 +5323,7 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 		FullText:          strings.TrimSpace(full.String()),
 		ProviderSessionID: sid,
 		ProviderUsed:      "OpenCode",
+		Steps:             steps,
 	}
 }
 

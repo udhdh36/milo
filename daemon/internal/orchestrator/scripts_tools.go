@@ -400,6 +400,17 @@ func (e *Engine) GenerateStudioImage(ctx context.Context, prompt, style, ratio, 
 		return nil, err
 	}
 	e.store.RecordUsage(400, false, true)
+	downloadPath := "/v1/attachments/" + fileName
+	artwork := e.store.AddStudioArtwork(proto.StudioArtwork{
+		Prompt:       strings.TrimSpace(prompt),
+		Style:        strings.TrimSpace(style),
+		Ratio:        strings.TrimSpace(ratio),
+		FileName:     fileName,
+		DownloadPath: downloadPath,
+		LocalPath:    filePath,
+		ProviderUsed: provUsed,
+		CreatedAtMs:  time.Now().UnixMilli(),
+	})
 	raw, rErr := os.ReadFile(filePath)
 	b64 := ""
 	if rErr == nil && len(raw) <= 6*1024*1024 {
@@ -409,9 +420,10 @@ func (e *Engine) GenerateStudioImage(ctx context.Context, prompt, style, ratio, 
 		"ok":           true,
 		"fileName":     fileName,
 		"localPath":    filePath,
-		"downloadPath": "/v1/attachments/" + fileName,
+		"downloadPath": downloadPath,
 		"providerUsed": provUsed,
 		"dataBase64":   b64,
+		"artwork":      artwork,
 	}, nil
 }
 

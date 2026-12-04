@@ -12,6 +12,7 @@ import android.net.Uri
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -23,7 +24,11 @@ import android.widget.Toast
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.LiquidGlassFrameLayout
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.MiloSpeechController
+import com.nexusai.app.core.applyLiquidGlass
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -37,10 +42,15 @@ import com.nexusai.app.model.PinnableTile
 import com.nexusai.app.model.ensureReadableAccentArgb
 import com.nexusai.app.runtime.MiloRemoteClient
 import com.nexusai.app.state.AppStore
+import com.nexusai.app.ui.chat.ProjectOverviewView
 import com.nexusai.app.ui.chat.ProjectsHubView
 import com.nexusai.app.ui.chat.ScheduledTasksView
 import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
+import com.nexusai.app.ui.miniprogram.localizeMiniProgramCategory
+import com.nexusai.app.ui.miniprogram.localizedCategory
+import com.nexusai.app.ui.miniprogram.localizedName
+import com.nexusai.app.ui.miniprogram.localizedSummary
 import java.io.File
 import java.io.FileOutputStream
 
@@ -52,9 +62,12 @@ class PinnedFeatureWorkspaceView(
     context: Context,
     private val onSendToChat: (String) -> Unit,
     private val onUnpinSelf: (String) -> Unit,
+    private val onOpenDrawer: () -> Unit = {},
     private val onBackFromPreview: () -> Unit = {},
     private val onPinFromPreview: (PinnableTile) -> Unit = {},
 ) : LinearLayout(context) {
+
+    var isFrozenForExit: Boolean = false
 
     private var currentDockId: String = ""
     private var currentTargetId: String = ""
@@ -76,21 +89,30 @@ class PinnedFeatureWorkspaceView(
     private var isEvaluatingSandbox = false
     private var isRunningResearch = false
     private var lastBoundDark: Boolean? = null
+    private var lastBoundEnglish: Boolean? = null
     private var topSafeInsetPx = 0
     private var bottomSafeInsetPx = 0
     private var lastImeBottomPx = 0
-    private var voiceStatusText = "实时双工语音工作台"
-    private var voiceTranscriptText = "点击下方「开始语音对话」，识别后将调用 AI 并语音朗读回复。"
+    private var voiceStatusText: String? = null
+    private var voiceTranscriptText: String? = null
+
+    private fun defaultVoiceStatusText(): String = L("实时双工语音工作台", "Live Duplex Voice Studio")
+    private fun defaultVoiceTranscriptText(): String = L(
+        "点击下方「开始语音对话」，识别后将调用 AI 并语音朗读回复。",
+        "Tap \"Start Voice Chat\" below. Speech is transcribed, sent to AI, and read aloud.",
+    )
 
     private val headerBar = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(16f), dp(12f), dp(16f), dp(10f))
+        setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+        clipChildren = false
+        clipToPadding = false
     }
     private val backIcon = ImageView(context)
-    private val backBtn = FrameLayout(context).apply {
-        visibility = View.GONE
-        contentDescription = "返回面板"
+    private val backBtn = LiquidGlassFrameLayout(context).apply {
+        visibility = View.VISIBLE
+        contentDescription = L("打开会话列表", "Open sidebar")
         addView(backIcon, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
     }
     private val titleView = TextView(context).apply {
@@ -105,7 +127,7 @@ class PinnedFeatureWorkspaceView(
         addView(addActionIcon, FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
     }
     private val unpinChip = TextView(context).apply {
-        text = "移出底栏"
+        text = L("移出底栏", "Unpin")
         textSize = 12f
         typeface = fontMedium
         gravity = Gravity.CENTER
@@ -128,18 +150,31 @@ class PinnedFeatureWorkspaceView(
         embeddedInWorkspace = true
         visibility = View.GONE
     }
+    private val embeddedProjectOverviewView = ProjectOverviewView(
+        context = context,
+        onCollapseComposer = { clearEmbeddedFocusAndHideIme() },
+    ).apply {
+        embeddedInWorkspace = true
+        visibility = View.GONE
+    }
 
     init {
         orientation = VERTICAL
-        headerBar.addView(backBtn, LayoutParams(dp(40f), dp(40f)).apply { marginEnd = dp(6f) })
+        clipChildren = false
+        clipToPadding = false
+        headerBar.addView(backBtn, LayoutParams(dp(40f), dp(40f)).apply { marginEnd = dp(10f) })
         headerBar.addView(titleView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         headerBar.addView(addActionBtn, LayoutParams(dp(40f), dp(40f)).apply { marginEnd = dp(8f) })
         headerBar.addView(unpinChip)
 
         backBtn.setOnClickListener {
             HapticsEngine.selectionTick(it)
-            embeddedProjectsHubView.clearSearchFocusAndHideIme()
-            onBackFromPreview()
+            clearEmbeddedFocusAndHideIme()
+            if (currentPreviewTile != null) {
+                onBackFromPreview()
+            } else {
+                onOpenDrawer()
+            }
         }
 
         addActionBtn.setOnClickListener {
@@ -154,13 +189,18 @@ class PinnedFeatureWorkspaceView(
                             fromProjectsHub = false,
                             preserveCurrentDock = true,
                         )
-                        Toast.makeText(context, "已创建项目「${proj.name}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
                     }
                 }
                 "feat_scheduled_tasks" -> {
                     MonochromeDialog.showScheduledTaskEditor(context) { title, prompt, cadence, timeLabel, targetSessionId ->
                         val task = AppStore.createScheduledTask(title, prompt, cadence, timeLabel, targetSessionId)
-                        Toast.makeText(context, "已创建定时任务「${task.title}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, L("已创建定时任务「${task.title}」", "Created scheduled task \"${task.title}\""), Toast.LENGTH_SHORT).show()
+                    }
+                }
+                else -> {
+                    if (AppStore.projects.any { it.id == currentTargetId }) {
+                        AppStore.openOrReuseBlankProjectSession(currentTargetId)
                     }
                 }
             }
@@ -180,6 +220,7 @@ class PinnedFeatureWorkspaceView(
         contentContainer.addView(scrollView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         contentContainer.addView(embeddedProjectsHubView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         contentContainer.addView(embeddedScheduledTasksView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        contentContainer.addView(embeddedProjectOverviewView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(headerBar)
         addView(contentContainer, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
     }
@@ -187,7 +228,7 @@ class PinnedFeatureWorkspaceView(
     fun setTopSafeInset(topPx: Int) {
         if (topSafeInsetPx != topPx) {
             topSafeInsetPx = topPx
-            headerBar.setPadding(dp(16f), topPx + dp(12f), dp(16f), dp(10f))
+            headerBar.setPadding(dp(14f), topPx + dp(8f), dp(14f), dp(8f))
         }
     }
 
@@ -203,15 +244,37 @@ class PinnedFeatureWorkspaceView(
             body.setPadding(dp(16f), dp(6f), dp(16f), effectiveBottom)
             embeddedProjectsHubView.updateImeAndBottomInsets(navDockBottomPx, imeBottomPx)
             embeddedScheduledTasksView.updateBottomPadding(effectiveBottom)
+            embeddedProjectOverviewView.updateBottomPadding(effectiveBottom)
         }
     }
 
+    fun hasDismissibleEmbeddedSearch(): Boolean =
+        currentTargetId == "feat_projects" && embeddedProjectsHubView.hasDismissibleSearch()
+
     fun dismissEmbeddedSearchIfNeeded(): Boolean {
-        if (currentTargetId == "feat_projects" && embeddedProjectsHubView.hasDismissibleSearch()) {
+        if (hasDismissibleEmbeddedSearch()) {
             embeddedProjectsHubView.resetSearch()
             return true
         }
         return false
+    }
+
+    fun clearEmbeddedFocusAndHideIme() {
+        embeddedProjectsHubView.clearSearchFocusAndHideIme()
+        val focused = findFocus()
+        if (focused != null) {
+            focused.clearFocus()
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(focused.windowToken, 0)
+        } else {
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.hideSoftInputFromWindow(windowToken, 0)
+        }
+    }
+
+    fun prepareForExit() {
+        clearEmbeddedFocusAndHideIme()
+        stopVoiceAndTtsSilently()
     }
 
     fun bind(
@@ -220,35 +283,48 @@ class PinnedFeatureWorkspaceView(
         title: String,
         previewTile: PinnableTile? = null,
     ) {
+        if (isFrozenForExit) return
         val p = AppStore.palette
-        val isEmbeddedList = targetId == "feat_projects" || targetId == "feat_scheduled_tasks"
+        val curEnglish = MiloL10n.isEnglish
+        val boundProject = if (previewTile == null) AppStore.projects.firstOrNull { it.id == targetId } else null
+        val isEmbeddedList = targetId == "feat_projects" || targetId == "feat_scheduled_tasks" || boundProject != null
         val sameFeatureAndTheme =
             currentDockId == dockId &&
                 currentTargetId == targetId &&
                 (isEmbeddedList || body.childCount > 0) &&
-                lastBoundDark == p.isDark
+                lastBoundDark == p.isDark &&
+                lastBoundEnglish == curEnglish
         currentDockId = dockId
         currentTargetId = targetId
         currentPreviewTile = previewTile
         lastBoundDark = p.isDark
+        lastBoundEnglish = curEnglish
 
         val headerBg = if (isEmbeddedList) p.bgChat else p.bgPrimary
         setBackgroundColor(headerBg)
         headerBar.setBackgroundColor(headerBg)
-        titleView.text = title
+        titleView.text = boundProject?.name ?: MiloL10n.localize(title)
         titleView.setTextColor(p.textPrimary)
 
         val isPreview = previewTile != null
-        backBtn.visibility = if (isPreview) View.VISIBLE else View.GONE
+        backBtn.visibility = View.VISIBLE
+        backBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
         if (isPreview) {
-            backBtn.background = roundedBg(p.bgSurface, dpF(20f))
+            backBtn.contentDescription = L("返回面板", "Back to panel")
             backIcon.setImageDrawable(AppIconDrawable(AppIcon.BACK, p.textPrimary, dpF(1.9f)))
+        } else {
+            backBtn.contentDescription = L("打开会话列表", "Open sidebar")
+            backIcon.setImageDrawable(AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary, dpF(1.9f)))
         }
 
-        val showAddAction = targetId == "feat_projects" || targetId == "feat_scheduled_tasks"
+        val showAddAction = targetId == "feat_projects" || targetId == "feat_scheduled_tasks" || boundProject != null
         addActionBtn.visibility = if (showAddAction) View.VISIBLE else View.GONE
         if (showAddAction) {
-            addActionBtn.contentDescription = if (targetId == "feat_projects") "新建项目" else "新建定时任务"
+            addActionBtn.contentDescription = when {
+                targetId == "feat_projects" -> L("新建项目", "New project")
+                targetId == "feat_scheduled_tasks" -> L("新建定时任务", "New scheduled task")
+                else -> L("新建项目对话", "New project chat")
+            }
             addActionBtn.background = roundedBg(p.bgSurface, dpF(20f))
             addActionIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.95f)))
         }
@@ -256,12 +332,12 @@ class PinnedFeatureWorkspaceView(
         val isPinned = AppStore.dockItems.any { it.id == dockId && !it.isCore }
         if (isPreview) {
             unpinChip.visibility = View.VISIBLE
-            unpinChip.text = "固定到底栏"
+            unpinChip.text = L("固定到底栏", "Pin to Dock")
             unpinChip.setTextColor(p.bgSurface)
             unpinChip.background = roundedBg(p.textPrimary, dpF(14f))
         } else {
             unpinChip.visibility = if (isPinned) View.VISIBLE else View.GONE
-            unpinChip.text = "移出底栏"
+            unpinChip.text = L("移出底栏", "Unpin")
             unpinChip.setTextColor(p.textSecondary)
             unpinChip.background = roundedBg(p.bgSurface, dpF(14f))
         }
@@ -269,6 +345,7 @@ class PinnedFeatureWorkspaceView(
         scrollView.visibility = if (isEmbeddedList) View.GONE else View.VISIBLE
         embeddedProjectsHubView.visibility = if (targetId == "feat_projects") View.VISIBLE else View.GONE
         embeddedScheduledTasksView.visibility = if (targetId == "feat_scheduled_tasks") View.VISIBLE else View.GONE
+        embeddedProjectOverviewView.visibility = if (boundProject != null) View.VISIBLE else View.GONE
 
         if (targetId == "feat_projects") {
             embeddedProjectsHubView.refresh()
@@ -277,6 +354,9 @@ class PinnedFeatureWorkspaceView(
         }
         if (targetId == "feat_scheduled_tasks") {
             embeddedScheduledTasksView.refresh()
+        }
+        if (boundProject != null) {
+            embeddedProjectOverviewView.bind(boundProject)
         }
 
         if (sameFeatureAndTheme) {
@@ -289,12 +369,13 @@ class PinnedFeatureWorkspaceView(
         voiceActionBtnRef = null
         voiceStatusTitleRef = null
         body.removeAllViews()
-        when (targetId) {
-            "feat_projects", "feat_scheduled_tasks" -> Unit
-            "feat_miniprograms" -> buildMiniProgramsStudio()
-            "feat_drawing" -> buildDrawingStudio()
-            "feat_voice" -> buildVoiceStudio()
-            "feat_sandbox" -> buildSandboxStudio()
+        when {
+            boundProject != null -> Unit
+            targetId == "feat_projects" || targetId == "feat_scheduled_tasks" -> Unit
+            targetId == "feat_miniprograms" -> buildMiniProgramsStudio()
+            targetId == "feat_drawing" -> buildDrawingStudio()
+            targetId == "feat_voice" -> buildVoiceStudio()
+            targetId == "feat_sandbox" -> buildSandboxStudio()
             else -> buildResearchStudio(title)
         }
     }
@@ -330,10 +411,13 @@ class PinnedFeatureWorkspaceView(
             items.forEach { mp ->
                 val readableAccent = ensureReadableAccentArgb(mp.accentColor, pal.isDark)
                 val softTint = (readableAccent and 0x00FFFFFF) or (if (pal.isDark) 0x26000000 else 0x16000000)
+                val mpName = mp.localizedName()
+                val mpCategory = mp.localizedCategory()
+                val mpSummary = mp.localizedSummary()
                 val card = LinearLayout(context).apply {
                     orientation = HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
-                    contentDescription = "${mp.name}，${mp.summary}"
+                    contentDescription = L("$mpName，$mpSummary", "$mpName, $mpSummary")
                     setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
                     background = roundedBg(pal.bgSurface, dpF(18f))
                     applySoftShadow(this, 3f)
@@ -360,7 +444,7 @@ class PinnedFeatureWorkspaceView(
                 }
                 titleRow.addView(
                     TextView(context).apply {
-                        text = mp.name
+                        text = mpName
                         textSize = 15f
                         typeface = fontMedium
                         setTextColor(pal.textPrimary)
@@ -370,7 +454,7 @@ class PinnedFeatureWorkspaceView(
                 )
                 titleRow.addView(
                     TextView(context).apply {
-                        text = mp.category
+                        text = mpCategory
                         textSize = 10.5f
                         typeface = fontRegular
                         setTextColor(pal.textMuted)
@@ -384,7 +468,7 @@ class PinnedFeatureWorkspaceView(
                 infoCol.addView(titleRow)
                 infoCol.addView(
                     TextView(context).apply {
-                        text = mp.summary
+                        text = mpSummary
                         textSize = 12f
                         typeface = fontRegular
                         setTextColor(pal.textSecondary)
@@ -413,7 +497,7 @@ class PinnedFeatureWorkspaceView(
 
         categories.forEach { cat ->
             val chip = TextView(context).apply {
-                text = cat
+                text = localizeMiniProgramCategory(cat)
                 textSize = 12.5f
                 setPadding(dp(13f), dp(7f), dp(13f), dp(7f))
                 setOnClickListener {
@@ -456,10 +540,10 @@ class PinnedFeatureWorkspaceView(
             speechController.cancelListening()
         }
         speechController.stopSpeaking()
-        voiceActionBtnRef?.text = "开始语音对话"
+        voiceActionBtnRef?.text = L("开始语音对话", "Start Voice Chat")
         if (wasListening) {
-            voiceStatusText = "实时双工语音工作台"
-            voiceStatusTitleRef?.text = voiceStatusText
+            voiceStatusText = null
+            voiceStatusTitleRef?.text = defaultVoiceStatusText()
         }
     }
 
@@ -514,9 +598,15 @@ class PinnedFeatureWorkspaceView(
                 tv.background = roundedBg(if (selected) pal.textPrimary else pal.bgSurface, dpF(14f))
             }
         }
-        listOf("极简玻璃拟态", "暗夜光影", "建筑线稿").forEach { style ->
+        val styleOptions = listOf(
+            "极简玻璃拟态" to L("极简玻璃拟态", "Minimal Glass"),
+            "暗夜光影" to L("暗夜光影", "Noir Lighting"),
+            "建筑线稿" to L("建筑线稿", "Architectural Sketch"),
+        )
+        fun displayStyleLabel(key: String): String = styleOptions.firstOrNull { it.first == key }?.second ?: key
+        styleOptions.forEach { (style, label) ->
             val chip = TextView(context).apply {
-                text = style
+                text = label
                 textSize = 12.5f
                 setPadding(dp(13f), dp(7f), dp(13f), dp(7f))
                 setOnClickListener {
@@ -564,7 +654,11 @@ class PinnedFeatureWorkspaceView(
             if (android.os.Build.VERSION.SDK_INT >= 34) {
                 isAutoHandwritingEnabled = false
             }
-            hint = "描述你想创作的画面（调用宿主机 SVG/Imagen 渲染真实 PNG）…"
+            hint = L("描述你想创作的画面（调用宿主机 SVG/Imagen 渲染真实 PNG）…", "Describe what you want to create (rendered as PNG on host)…")
+            AppStore.consumePendingDrawingPrompt()?.let { preset ->
+                setText(preset)
+                setSelection(preset.length)
+            }
             textSize = 15f
             typeface = fontRegular
             setTextColor(p.textPrimary)
@@ -578,7 +672,7 @@ class PinnedFeatureWorkspaceView(
 
         val btnRow = LinearLayout(context).apply { orientation = HORIZONTAL }
         val renderBtn = TextView(context).apply {
-            text = "真实渲染生成"
+            text = L("真实渲染生成", "Render Image")
             textSize = 14.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -587,18 +681,18 @@ class PinnedFeatureWorkspaceView(
             background = roundedBg(p.textPrimary, dpF(16f))
             setOnClickListener { btn ->
                 if (isGeneratingImage) return@setOnClickListener
-                val prompt = promptInput.text?.toString()?.trim()?.ifEmpty { "极简玻璃拟态建筑概念" } ?: "概念图"
+                val prompt = promptInput.text?.toString()?.trim()?.ifEmpty { L("极简玻璃拟态建筑概念", "Minimal glass architectural concept") } ?: L("概念图", "Concept art")
                 if (!MiloRemoteClient.isConnected) {
-                    MiloToast.show(context, "请先在「设置 → 主机」配对电脑以生成真实图像")
+                    MiloToast.show(context, L("请先在「设置 → 主机」配对电脑以生成真实图像", "Pair a host computer in Settings → Hosts first to render images"))
                     return@setOnClickListener
                 }
                 isGeneratingImage = true
-                (btn as TextView).text = "生成中…"
+                (btn as TextView).text = L("生成中…", "Generating…")
                 AppStore.generateStudioImageAsync(prompt, selectedStyle, selectedRatio) { res ->
                     if (res == null) {
                         isGeneratingImage = false
-                        btn.text = "真实渲染生成"
-                        MiloToast.show(context, "图像生成失败，请检查宿主机连接")
+                        btn.text = L("真实渲染生成", "Render Image")
+                        MiloToast.show(context, L("图像生成失败，请检查宿主机连接", "Image generation failed. Check host connection"))
                         return@generateStudioImageAsync
                     }
                     val (_, dlUrl, engine) = res
@@ -615,16 +709,16 @@ class PinnedFeatureWorkspaceView(
                         val bmp = bytes?.let { BitmapFactory.decodeByteArray(it, 0, it.size) }
                         post {
                             isGeneratingImage = false
-                            btn.text = "真实渲染生成"
+                            btn.text = L("真实渲染生成", "Render Image")
                             if (bmp != null && outFile != null) {
                                 generatedBitmap = bmp
                                 generatedImageFile = outFile
                                 artCanvas.visibility = View.GONE
                                 realArtImage.visibility = View.VISIBLE
                                 realArtImage.setImageBitmap(bmp)
-                                MiloToast.show(context, "已生成图像（$engine）")
+                                MiloToast.show(context, L("已生成图像（$engine）", "Image generated ($engine)"))
                             } else {
-                                MiloToast.show(context, "图片下载失败")
+                                MiloToast.show(context, L("图片下载失败", "Failed to download image"))
                             }
                         }
                     }.start()
@@ -632,7 +726,7 @@ class PinnedFeatureWorkspaceView(
             }
         }
         val sendBtn = TextView(context).apply {
-            text = "发到会话"
+            text = L("发到会话", "Send to Chat")
             textSize = 14f
             typeface = fontMedium
             setTextColor(p.textPrimary)
@@ -640,7 +734,8 @@ class PinnedFeatureWorkspaceView(
             setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
             background = roundedBg(p.bgSurface, dpF(16f))
             setOnClickListener {
-                val prompt = promptInput.text?.toString()?.trim()?.ifEmpty { "极简玻璃拟态概念图" } ?: "概念图"
+                val prompt = promptInput.text?.toString()?.trim()?.ifEmpty { L("极简玻璃拟态概念图", "Minimal glass concept art") } ?: L("概念图", "Concept art")
+                val styleLabel = displayStyleLabel(selectedStyle)
                 val imgFile = generatedImageFile
                 if (imgFile != null && imgFile.exists()) {
                     val att = ComposerAttachment(
@@ -649,11 +744,14 @@ class PinnedFeatureWorkspaceView(
                         name = imgFile.name,
                         uriString = Uri.fromFile(imgFile).toString(),
                     )
-                    AppStore.sendChatMessage("【AI 绘画】风格：$selectedStyle · 比例：$selectedRatio · $prompt", listOf(att))
+                    AppStore.sendChatMessage(
+                        L("【AI 绘画】风格：$styleLabel · 比例：$selectedRatio · $prompt", "[AI Drawing] Style: $styleLabel · Ratio: $selectedRatio · $prompt"),
+                        listOf(att),
+                    )
                     AppStore.selectDockItem(AppStore.CORE_CHAT_ID)
-                    MiloToast.show(context, "图像与描述已发到当前会话")
+                    MiloToast.show(context, L("图像与描述已发到当前会话", "Image and prompt sent to chat"))
                 } else {
-                    onSendToChat("【AI 绘画】风格：$selectedStyle · 比例：$selectedRatio · 描述：$prompt")
+                    onSendToChat(L("【AI 绘画】风格：$styleLabel · 比例：$selectedRatio · 描述：$prompt", "[AI Drawing] Style: $styleLabel · Ratio: $selectedRatio · Prompt: $prompt"))
                 }
             }
         }
@@ -672,14 +770,14 @@ class PinnedFeatureWorkspaceView(
             applySoftShadow(this, 3f)
         }
         val statusTitle = TextView(context).apply {
-            text = if (voiceStudioActive) "正在聆听你的提问…" else voiceStatusText
+            text = if (voiceStudioActive) L("正在聆听你的提问…", "Listening for your question…") else (voiceStatusText ?: defaultVoiceStatusText())
             textSize = 17f
             typeface = fontMedium
             setTextColor(p.textPrimary)
         }
         voiceStatusTitleRef = statusTitle
         val transcriptBox = TextView(context).apply {
-            text = voiceTranscriptText
+            text = voiceTranscriptText ?: defaultVoiceTranscriptText()
             textSize = 13.5f
             typeface = fontRegular
             setTextColor(p.textSecondary)
@@ -687,7 +785,7 @@ class PinnedFeatureWorkspaceView(
             background = roundedBg(p.bgElevated, dpF(14f))
         }
         val actionBtn = TextView(context).apply {
-            text = if (voiceStudioActive) "停止收音并提问" else "开始语音对话"
+            text = if (voiceStudioActive) L("停止收音并提问", "Stop & Ask") else L("开始语音对话", "Start Voice Chat")
             textSize = 14.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -702,26 +800,26 @@ class PinnedFeatureWorkspaceView(
             voiceStudioActive = false
             voiceStopRequested = false
             liveVoicePartial = ""
-            actionBtn.text = "继续语音对话"
+            actionBtn.text = L("继续语音对话", "Continue Voice Chat")
             if (finalText.isBlank()) {
-                voiceStatusText = "未识别到语音"
+                voiceStatusText = L("未识别到语音", "No speech detected")
                 statusTitle.text = voiceStatusText
                 return
             }
-            voiceStatusText = "AI 思考并合成语音中…"
-            voiceTranscriptText = "你：$finalText\n\nMilo：正在生成回答…"
+            voiceStatusText = L("AI 思考并合成语音中…", "Thinking & preparing voice reply…")
+            voiceTranscriptText = L("你：$finalText\n\nMilo：正在生成回答…", "You: $finalText\n\nMilo: Generating reply…")
             statusTitle.text = voiceStatusText
             transcriptBox.text = voiceTranscriptText
             AppStore.runQuickLLMAsync("chat", finalText) { (ok, answer, _) ->
                 if (!isAttachedToWindow || visibility != View.VISIBLE) return@runQuickLLMAsync
-                voiceStatusText = if (ok) "双工播报中" else "调用失败"
-                voiceTranscriptText = "你：$finalText\n\nMilo：$answer"
+                voiceStatusText = if (ok) L("双工播报中", "Speaking reply") else L("调用失败", "Request failed")
+                voiceTranscriptText = L("你：$finalText\n\nMilo：$answer", "You: $finalText\n\nMilo: $answer")
                 statusTitle.text = voiceStatusText
                 transcriptBox.text = voiceTranscriptText
                 if (ok && answer.isNotBlank()) {
                     speechController.speak(answer) {
                         if (isAttachedToWindow) {
-                            voiceStatusText = "播报完成"
+                            voiceStatusText = L("播报完成", "Finished speaking")
                             statusTitle.text = voiceStatusText
                         }
                     }
@@ -733,8 +831,8 @@ class PinnedFeatureWorkspaceView(
             if (voiceStudioActive) {
                 voiceStudioActive = false
                 voiceStopRequested = true
-                actionBtn.text = "正在转写…"
-                voiceStatusText = "正在转写并提问…"
+                actionBtn.text = L("正在转写…", "Transcribing…")
+                voiceStatusText = L("正在转写并提问…", "Transcribing & asking…")
                 statusTitle.text = voiceStatusText
                 speechController.stopListening()
                 return@setOnClickListener
@@ -742,21 +840,21 @@ class PinnedFeatureWorkspaceView(
             if (voiceStopRequested) return@setOnClickListener
             com.nexusai.app.MainActivity.ensurePermission(context, android.Manifest.permission.RECORD_AUDIO) { granted ->
                 if (!granted) {
-                    MiloToast.show(context, "需要麦克风权限")
+                    MiloToast.show(context, L("需要麦克风权限", "Microphone permission required"))
                     return@ensurePermission
                 }
                 speechController.stopSpeaking()
                 voiceStudioActive = true
                 voiceStopRequested = false
                 liveVoicePartial = ""
-                actionBtn.text = "停止收音并提问"
-                voiceStatusText = "正在聆听…"
+                actionBtn.text = L("停止收音并提问", "Stop & Ask")
+                voiceStatusText = L("正在聆听…", "Listening…")
                 statusTitle.text = voiceStatusText
                 speechController.startListening(
                     onPartial = { partial ->
                         if (partial.isNotBlank()) {
                             liveVoicePartial = partial
-                            voiceTranscriptText = "你：$partial"
+                            voiceTranscriptText = L("你：$partial", "You: $partial")
                             transcriptBox.text = voiceTranscriptText
                         }
                     },
@@ -771,7 +869,7 @@ class PinnedFeatureWorkspaceView(
                             voiceStudioActive = false
                             voiceStopRequested = false
                             liveVoicePartial = ""
-                            actionBtn.text = "开始语音对话"
+                            actionBtn.text = L("开始语音对话", "Start Voice Chat")
                             voiceStatusText = err
                             statusTitle.text = err
                         }
@@ -780,7 +878,7 @@ class PinnedFeatureWorkspaceView(
             }
         }
         val stopTtsBtn = TextView(context).apply {
-            text = "静音打断朗读"
+            text = L("静音打断朗读", "Stop Speaking")
             textSize = 13f
             typeface = fontMedium
             setTextColor(p.textSecondary)
@@ -845,7 +943,7 @@ class PinnedFeatureWorkspaceView(
             background = roundedBg(p.codeBg, dpF(16f))
         }
         val outBox = TextView(context).apply {
-            text = "点击「运行代码」将在宿主机安全沙盒真实执行并返回 stdout/stderr"
+            text = L("点击「运行代码」将在宿主机安全沙盒真实执行并返回 stdout/stderr", "Tap \"Run Code\" to execute in the host sandbox and view stdout/stderr")
             textSize = 12f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(p.textSecondary)
@@ -855,7 +953,7 @@ class PinnedFeatureWorkspaceView(
         }
         val btnRow = LinearLayout(context).apply { orientation = HORIZONTAL }
         val runBtn = TextView(context).apply {
-            text = "运行代码"
+            text = L("运行代码", "Run Code")
             textSize = 14f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -866,21 +964,21 @@ class PinnedFeatureWorkspaceView(
                 if (isEvaluatingSandbox) return@setOnClickListener
                 val code = codeInput.text?.toString().orEmpty()
                 if (!MiloRemoteClient.isConnected) {
-                    MiloToast.show(context, "请先在「设置 → 主机」配对电脑以执行代码沙盒")
+                    MiloToast.show(context, L("请先在「设置 → 主机」配对电脑以执行代码沙盒", "Pair a host computer in Settings → Hosts first to run code"))
                     return@setOnClickListener
                 }
                 isEvaluatingSandbox = true
-                (btn as TextView).text = "执行中…"
+                (btn as TextView).text = L("执行中…", "Running…")
                 Thread {
                     val res = MiloRemoteClient.evalSandboxBlocking(selectedSandboxLang, code)
                     post {
                         isEvaluatingSandbox = false
-                        btn.text = "运行代码"
+                        btn.text = L("运行代码", "Run Code")
                         if (res == null) {
-                            outBox.text = "沙盒无响应，请确认宿主机在线"
+                            outBox.text = L("沙盒无响应，请确认宿主机在线", "Sandbox did not respond. Check that the host is online")
                             outBox.setTextColor(p.danger)
                         } else {
-                            outBox.text = "⏱ ${res.second} ms\n${res.first.ifBlank { "(无标准输出)" }}"
+                            outBox.text = "⏱ ${res.second} ms\n${res.first.ifBlank { L("(无标准输出)", "(no stdout)") }}"
                             outBox.setTextColor(p.textPrimary)
                         }
                     }
@@ -888,7 +986,7 @@ class PinnedFeatureWorkspaceView(
             }
         }
         val sendBtn = TextView(context).apply {
-            text = "发到会话"
+            text = L("发到会话", "Send to Chat")
             textSize = 14f
             typeface = fontMedium
             setTextColor(p.textPrimary)
@@ -896,7 +994,12 @@ class PinnedFeatureWorkspaceView(
             setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
             background = roundedBg(p.bgSurface, dpF(16f))
             setOnClickListener {
-                onSendToChat("【沙盒执行 · $selectedSandboxLang】\n```$selectedSandboxLang\n${codeInput.text}\n```\n输出：\n${outBox.text}")
+                onSendToChat(
+                    L(
+                        "【沙盒执行 · $selectedSandboxLang】\n```$selectedSandboxLang\n${codeInput.text}\n```\n输出：\n${outBox.text}",
+                        "[Sandbox · $selectedSandboxLang]\n```$selectedSandboxLang\n${codeInput.text}\n```\nOutput:\n${outBox.text}",
+                    ),
+                )
             }
         }
         btnRow.addView(runBtn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.3f).apply { marginEnd = dp(8f) })
@@ -909,6 +1012,7 @@ class PinnedFeatureWorkspaceView(
 
     private fun buildResearchStudio(title: String) {
         val p = AppStore.palette
+        val localizedTitle = MiloL10n.localize(title)
         val card = LinearLayout(context).apply {
             orientation = VERTICAL
             setPadding(dp(18f), dp(18f), dp(18f), dp(18f))
@@ -919,7 +1023,7 @@ class PinnedFeatureWorkspaceView(
             if (android.os.Build.VERSION.SDK_INT >= 34) {
                 isAutoHandwritingEnabled = false
             }
-            hint = "输入你要深度检索与分析的技术主题…"
+            hint = L("输入你要深度检索与分析的技术主题…", "Enter a technical topic for deep research & analysis…")
             textSize = 14.5f
             typeface = fontRegular
             minLines = 2
@@ -930,7 +1034,10 @@ class PinnedFeatureWorkspaceView(
             background = roundedBg(p.bgElevated, dpF(14f))
         }
         val reportBox = TextView(context).apply {
-            text = "$title 已就绪。输入研究课题后，将汇总结构化分析报告，并可直接发送至会话继续推进。"
+            text = L(
+                "$localizedTitle 已就绪。输入研究课题后，将汇总结构化分析报告，并可直接发送至会话继续推进。",
+                "$localizedTitle is ready. Enter a topic to generate a structured brief and send it to Chat.",
+            )
             textSize = 13f
             typeface = fontRegular
             setTextColor(p.textSecondary)
@@ -940,7 +1047,7 @@ class PinnedFeatureWorkspaceView(
         }
         val btnRow = LinearLayout(context).apply { orientation = HORIZONTAL }
         val researchBtn = TextView(context).apply {
-            text = "生成研究报告"
+            text = L("生成研究报告", "Generate Brief")
             textSize = 14f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -951,21 +1058,21 @@ class PinnedFeatureWorkspaceView(
                 if (isRunningResearch) return@setOnClickListener
                 val topic = topicInput.text?.toString()?.trim().orEmpty()
                 if (topic.isEmpty()) {
-                    MiloToast.show(context, "请输入研究主题")
+                    MiloToast.show(context, L("请输入研究主题", "Please enter a research topic"))
                     return@setOnClickListener
                 }
                 isRunningResearch = true
-                (btn as TextView).text = "研究中…"
+                (btn as TextView).text = L("研究中…", "Researching…")
                 AppStore.runQuickLLMAsync("research", topic) { (ok, report, _) ->
                     isRunningResearch = false
-                    btn.text = "生成研究报告"
+                    btn.text = L("生成研究报告", "Generate Brief")
                     reportBox.text = report
                     reportBox.setTextColor(if (ok) p.textPrimary else p.danger)
                 }
             }
         }
         val sendBtn = TextView(context).apply {
-            text = "发到会话"
+            text = L("发到会话", "Send to Chat")
             textSize = 14f
             typeface = fontMedium
             setTextColor(p.textPrimary)
@@ -973,7 +1080,7 @@ class PinnedFeatureWorkspaceView(
             setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
             background = roundedBg(p.bgElevated, dpF(14f))
             setOnClickListener {
-                onSendToChat("【深度研究 · ${topicInput.text}】\n\n${reportBox.text}")
+                onSendToChat(L("【深度研究 · ${topicInput.text}】\n\n${reportBox.text}", "[Deep Research · ${topicInput.text}]\n\n${reportBox.text}"))
             }
         }
         btnRow.addView(researchBtn, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1.3f).apply { marginEnd = dp(8f) })

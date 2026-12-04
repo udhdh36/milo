@@ -332,6 +332,7 @@ func (t *nativeSubagentTracker) updateChildSession(
 			case "completed":
 				if s.IsRunning {
 					s.IsRunning = false
+					s.ActiveMessageID = nil
 					changed = true
 				}
 				if s.SubagentStatus == "RUNNING" {
@@ -351,6 +352,7 @@ func (t *nativeSubagentTracker) updateChildSession(
 			case "failed":
 				if s.IsRunning {
 					s.IsRunning = false
+					s.ActiveMessageID = nil
 					changed = true
 				}
 				if s.SubagentStatus != "FAILED" {
@@ -421,6 +423,7 @@ func (t *nativeSubagentTracker) Finalize(cancelled bool) {
 				continue
 			}
 			d.Sessions[i].IsRunning = false
+			d.Sessions[i].ActiveMessageID = nil
 			d.Sessions[i].UpdatedAt = "刚刚"
 			d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
 			if cancelled {
@@ -448,8 +451,30 @@ func equalProcessSteps(a, b []proto.BotProcessStep) bool {
 		return false
 	}
 	for i := range a {
-		if a[i] != b[i] {
+		x, y := a[i], b[i]
+		if x.UID != y.UID ||
+			x.Title != y.Title ||
+			x.Command != y.Command ||
+			x.DurationLabel != y.DurationLabel ||
+			x.OutputLog != y.OutputLog ||
+			x.IsWarning != y.IsWarning ||
+			x.Status != y.Status ||
+			x.ToolKind != y.ToolKind ||
+			x.ToolName != y.ToolName ||
+			x.Target != y.Target ||
+			x.StartedAtMs != y.StartedAtMs ||
+			x.DurationMs != y.DurationMs ||
+			len(x.ArgsSummary) != len(y.ArgsSummary) {
 			return false
+		}
+		if (x.AfterTextOffset == nil) != (y.AfterTextOffset == nil) ||
+			(x.AfterTextOffset != nil && *x.AfterTextOffset != *y.AfterTextOffset) {
+			return false
+		}
+		for j := range x.ArgsSummary {
+			if x.ArgsSummary[j] != y.ArgsSummary[j] {
+				return false
+			}
 		}
 	}
 	return true

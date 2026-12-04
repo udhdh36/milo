@@ -48,14 +48,80 @@ func TestParseAgyUsageJSONAndCountdown(t *testing.T) {
 	if len(got.Windows) != 3 {
 		t.Fatalf("expected 3 agy quota windows, got %d (%+v)", len(got.Windows), got.Windows)
 	}
-	if got.Windows[0].ID != "gemini_5h" || got.Windows[0].RemainingPercent != 99 {
+	if got.Windows[0].ID != "gemini_5h" || got.Windows[0].RemainingPercent != 99 || got.Windows[0].Label != "Gemini 5h" || got.Windows[0].ResetLabel != "1h 49m" {
 		t.Fatalf("unexpected gemini_5h window: %+v", got.Windows[0])
 	}
-	if got.Windows[1].ID != "gemini_weekly" || got.Windows[1].RemainingPercent != 75 {
+	if got.Windows[1].ID != "gemini_weekly" || got.Windows[1].RemainingPercent != 75 || got.Windows[1].Label != "Gemini 周" || got.Windows[1].ResetLabel != "3d 9h" {
 		t.Fatalf("unexpected gemini_weekly window: %+v", got.Windows[1])
 	}
-	if got.Windows[2].ID != "3p_weekly" || got.Windows[2].RemainingPercent != 0 {
+	if got.Windows[2].ID != "3p_weekly" || got.Windows[2].RemainingPercent != 0 || got.Windows[2].Label != "Claude/GPT 周" || got.Windows[2].ResetLabel != "2d 16h" {
 		t.Fatalf("unexpected 3p_weekly window: %+v", got.Windows[2])
+	}
+}
+
+func TestFormatResetCountdownNeverShowsResettingSoonAndHandlesEpochZero(t *testing.T) {
+	now := time.Date(2026, 12, 3, 16, 0, 0, 0, time.UTC)
+
+	if got := formatResetCountdown(time.Time{}, now); got != "" {
+		t.Fatalf("expected empty countdown for zero time, got %q", got)
+	}
+	epochZero, _ := time.Parse(time.RFC3339, "1970-01-01T00:00:00Z")
+	if got := formatResetCountdown(epochZero, now); got != "" {
+		t.Fatalf("expected empty countdown for Unix epoch 0 (unset 100%% bucket), got %q", got)
+	}
+	if got := formatResetCountdown(now.Add(-5*time.Second), now); got != "" {
+		t.Fatalf("expected empty countdown for past reset time (never 即将重置), got %q", got)
+	}
+	if got := formatResetCountdown(now.Add(42*time.Second), now); got != "42s" {
+		t.Fatalf("expected exact seconds 42s, got %q", got)
+	}
+	if got := formatResetCountdown(now.Add(15*time.Minute), now); got != "15m" {
+		t.Fatalf("expected 15m, got %q", got)
+	}
+	if got := formatResetCountdown(now.Add(2*time.Hour+59*time.Minute), now); got != "2h 59m" {
+		t.Fatalf("expected 2h 59m, got %q", got)
+	}
+	if got := formatResetCountdown(now.Add(4*24*time.Hour+14*time.Hour), now); got != "4d 14h" {
+		t.Fatalf("expected 4d 14h, got %q", got)
+	}
+	// Verify Antigravity 3p-weekly with 1970-01-01T00:00:00Z never emits "即将重置"
+	raw := []byte(`{
+	  "status":"SUCCESS",
+	  "command":{"name":"usage","data":{"groups":[
+	    {"name":"Gemini Models","buckets":[
+	      {"window":"weekly","remaining_fraction":0.44,"reset_time":"2026-12-08T06:00:00Z"},
+	      {"window":"5h","remaining_fraction":0.95,"reset_time":"2026-12-03T18:06:00Z"}
+	    ]},
+	    {"name":"Claude and GPT models","buckets":[
+	      {"window":"weekly","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"}
+	    ]}
+	  ]}}
+	}`)
+	got, ok := parseAgyUsageJSON(raw, now)
+	if !ok || len(got.Windows) != 3 {
+		t.Fatalf("expected 3 windows, got ok=%v %+v", ok, got)
+	}
+	if got.Windows[2].ResetLabel != "" {
+		t.Fatalf("expected empty reset label for epoch-0 unused bucket, got %q", got.Windows[2].ResetLabel)
+	}
+}
+
+func TestCompactPlanLabel(t *testing.T) {
+	cases := [][3]string{
+		{"Claude", "Claude Pro", "Pro"},
+		{"Claude", "Claude Max 20x", "Max 20x"},
+		{"ChatGPT", "ChatGPT Plus", "Plus"},
+		{"Antigravity", "Google AI Ultra", "Ultra"},
+		{"Antigravity", "Google AI Pro", "Pro"},
+		{"Antigravity", "Antigravity", ""},
+		{"OpenCode", "OpenCode 免费", "免费"},
+		{"DeepSeek", "API Key 按需", "API"},
+		{"Ollama", "本地 Ollama", "本地"},
+	}
+	for _, tc := range cases {
+		if got := CompactPlanLabel(tc[0], tc[1]); got != tc[2] {
+			t.Fatalf("CompactPlanLabel(%q, %q) = %q, want %q", tc[0], tc[1], got, tc[2])
+		}
 	}
 }
 
@@ -64,16 +130,16 @@ func TestParseCodexUsagePayloads(t *testing.T) {
 	acc := []byte(`{"account":{"type":"chatgpt","planType":"plus"}}`)
 	rl := []byte(`{"rateLimits":{"planType":"plus","primary":{"usedPercent":3,"windowDurationMins":300,"resetsAt":1796010600},"secondary":{"usedPercent":1,"windowDurationMins":10080,"resetsAt":1796557154}}}`)
 	got := parseCodexUsagePayloads(acc, rl, now)
-	if !got.HasQuota || got.RemainingPct != 97 || got.PlanLabel != "ChatGPT Plus" {
+	if !got.HasQuota || got.RemainingPct != 97 || got.PlanLabel != "Plus" {
 		t.Fatalf("unexpected codex usage parse: %+v", got)
 	}
 	if len(got.Windows) != 2 {
 		t.Fatalf("expected 2 codex quota windows, got %d (%+v)", len(got.Windows), got.Windows)
 	}
-	if got.Windows[0].ID != "5h" || got.Windows[0].RemainingPercent != 97 || got.Windows[0].ResetLabel == "" {
+	if got.Windows[0].ID != "5h" || got.Windows[0].Label != "5 小时" || got.Windows[0].RemainingPercent != 97 || got.Windows[0].ResetLabel == "" {
 		t.Fatalf("unexpected codex 5h window: %+v", got.Windows[0])
 	}
-	if got.Windows[1].ID != "weekly" || got.Windows[1].RemainingPercent != 99 || got.Windows[1].ResetLabel == "" {
+	if got.Windows[1].ID != "weekly" || got.Windows[1].Label != "每周" || got.Windows[1].RemainingPercent != 99 || got.Windows[1].ResetLabel == "" {
 		t.Fatalf("unexpected codex weekly window: %+v", got.Windows[1])
 	}
 }
@@ -81,15 +147,44 @@ func TestParseCodexUsagePayloads(t *testing.T) {
 func TestComputeAggregateQuota(t *testing.T) {
 	subs := []proto.ProviderSubscription{
 		{Provider: "Claude", IsEnabled: false, Authenticated: false, HasQuotaWindow: false, WindowRemainingPercent: 0},
-		{Provider: "ChatGPT", PlanLabel: "ChatGPT Plus", IsEnabled: true, Authenticated: true, HasQuotaWindow: true, WindowRemainingPercent: 97},
-		{Provider: "Antigravity", PlanLabel: "Google AI Ultra", IsEnabled: true, Authenticated: true, HasQuotaWindow: true, WindowRemainingPercent: 75},
+		{
+			Provider:               "ChatGPT",
+			PlanLabel:              "ChatGPT Plus",
+			IsEnabled:              true,
+			Authenticated:          true,
+			HasQuotaWindow:         true,
+			WindowRemainingPercent: 60,
+			QuotaWindows: []proto.QuotaWindow{
+				{ID: "5h", Label: "5 小时余量", RemainingPercent: 60, ResetLabel: "2 小时后重置"},
+				{ID: "weekly", Label: "周余量", RemainingPercent: 97, ResetLabel: "5 天后重置"},
+			},
+		},
+		{
+			Provider:               "Antigravity",
+			PlanLabel:              "Google AI Ultra",
+			IsEnabled:              true,
+			Authenticated:          true,
+			HasQuotaWindow:         true,
+			WindowRemainingPercent: 40,
+			QuotaWindows: []proto.QuotaWindow{
+				{ID: "gemini_5h", Label: "Gemini 5 小时", RemainingPercent: 40, ResetLabel: "1 小时后重置"},
+				{ID: "gemini_weekly", Label: "Gemini 周余量", RemainingPercent: 75, ResetLabel: "4 天后重置"},
+				{ID: "3p_weekly", Label: "Claude/GPT 周余量", RemainingPercent: 20, ResetLabel: "4 天后重置"},
+			},
+		},
 		{Provider: "OpenCode", PlanLabel: "OpenCode 免费", IsEnabled: true, Authenticated: true, HasQuotaWindow: false, WindowRemainingPercent: 100},
 		{Provider: "DeepSeek", PlanLabel: "未配置", IsEnabled: false, Authenticated: false, HasQuotaWindow: false, WindowRemainingPercent: 0},
 	}
+	if got := WeeklyRemainingPercent(subs[1]); got != 97 {
+		t.Fatalf("expected ChatGPT weekly quota 97 (not 5h 60), got %d", got)
+	}
+	if got := WeeklyRemainingPercent(subs[2]); got != 75 {
+		t.Fatalf("expected Antigravity primary gemini_weekly quota 75 (not 5h 40 or 3p 20), got %d", got)
+	}
 	prev := proto.QuotaSnapshot{TokensUsed: 0, DrawingCredits: 0}
 	q := ComputeAggregateQuota(subs, prev)
-	if q.RemainingPercent != 86 {
-		t.Fatalf("expected average of windowed quotas (97+75)/2 = 86, got %d", q.RemainingPercent)
+	if q.RemainingPercent != 75 {
+		t.Fatalf("expected bottleneck weekly quota min(97, 75) = 75 without averaging, got %d", q.RemainingPercent)
 	}
 	if q.FastRequestsRemaining != 3 || q.FastRequestsTotal != 3 {
 		t.Fatalf("expected online 3/3 authenticated channels, got %d/%d", q.FastRequestsRemaining, q.FastRequestsTotal)
@@ -97,8 +192,8 @@ func TestComputeAggregateQuota(t *testing.T) {
 	if q.TokenBalanceLabel != "0" || q.DrawingCredits != 0 {
 		t.Fatalf("expected preserved counters 0/0, got %+v", q)
 	}
-	if q.PlanName != "2 个订阅" || q.ResetCountdown != "多订阅综合均值" {
-		t.Fatalf("expected concise non-duplicate multi-sub labels, got plan=%q countdown=%q", q.PlanName, q.ResetCountdown)
+	if q.PlanName != "2 个订阅" || q.ResetCountdown != "各模型周余量" {
+		t.Fatalf("expected weekly non-average multi-sub labels, got plan=%q countdown=%q", q.PlanName, q.ResetCountdown)
 	}
 
 	single := ComputeAggregateQuota([]proto.ProviderSubscription{
@@ -115,8 +210,8 @@ func TestComputeAggregateQuota(t *testing.T) {
 			},
 		},
 	}, prev)
-	if single.PlanName != "Claude Pro" || single.ResetCountdown != "2 小时后重置" || single.RemainingPercent != 84 {
-		t.Fatalf("unexpected single-sub aggregate quota: %+v", single)
+	if single.PlanName != "Claude Pro" || single.ResetCountdown != "4 天后重置" || single.RemainingPercent != 95 {
+		t.Fatalf("unexpected single-sub weekly aggregate quota: %+v", single)
 	}
 }
 
@@ -233,10 +328,10 @@ func TestParseClaudeUsagePayloadAndPlanLabels(t *testing.T) {
 	if !strings.Contains(res.ResetLabel, "5h 余 99%") || !strings.Contains(res.ResetLabel, "周余 84%") {
 		t.Fatalf("unexpected ResetLabel: %s", res.ResetLabel)
 	}
-	if got := formatClaudePlanLabel("pro", ""); got != "Claude Pro" {
-		t.Fatalf("expected Claude Pro, got %q", got)
+	if got := formatClaudePlanLabel("pro", ""); got != "Pro" {
+		t.Fatalf("expected Pro, got %q", got)
 	}
-	if got := formatClaudePlanLabel("max", "default_claude_max_20x"); got != "Claude Max 20x" {
-		t.Fatalf("expected Claude Max 20x, got %q", got)
+	if got := formatClaudePlanLabel("max", "default_claude_max_20x"); got != "Max 20x" {
+		t.Fatalf("expected Max 20x, got %q", got)
 	}
 }

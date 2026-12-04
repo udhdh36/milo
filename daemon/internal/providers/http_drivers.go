@@ -1510,17 +1510,31 @@ func executeHTTPDriverTool(
 	cb StreamCallbacks,
 	repeatTracker map[string]int,
 ) (string, proto.BotProcessStep) {
+	return executeHTTPDriverToolWithID(ctx, req, "", name, rawArgs, allowWrite, allowShell, askApproval, cb, repeatTracker)
+}
+
+func executeHTTPDriverToolWithID(
+	ctx context.Context,
+	req TurnRequest,
+	callID, name, rawArgs string,
+	allowWrite, allowShell, askApproval bool,
+	cb StreamCallbacks,
+	repeatTracker map[string]int,
+) (string, proto.BotProcessStep) {
 	sig := name + "::" + strings.TrimSpace(rawArgs)
 	if repeatTracker != nil {
 		repeatTracker[sig]++
 		if repeatTracker[sig] >= 3 {
 			msg := fmt.Sprintf("检测到重复调用 %s（已连续第 %d 次相同参数），请勿循环重试，请直接基于已有信息总结或换一种思路。", name, repeatTracker[sig])
-			step := proto.BotProcessStep{
+			step := EnrichToolStep(proto.BotProcessStep{
+				UID:       callID,
 				Title:     "已阻止重复调用 · " + name,
 				Command:   truncateUTF8WithSuffix(rawArgs, 120, "…"),
 				OutputLog: msg,
 				IsWarning: true,
-			}
+				Status:    "blocked",
+				ToolName:  name,
+			}, name, json.RawMessage(rawArgs), nil)
 			if cb.OnProcessStep != nil {
 				cb.OnProcessStep(step)
 			}
@@ -1528,11 +1542,43 @@ func executeHTTPDriverTool(
 		}
 	}
 
+	startedAt := time.Now()
+	emitStart := func() {
+		if cb.OnProcessStep == nil || strings.TrimSpace(callID) == "" {
+			return
+		}
+		cmdPreview := extractToolArgsPreview(json.RawMessage(rawArgs), nil)
+		startStep := EnrichToolStep(proto.BotProcessStep{
+			UID:           callID,
+			Title:         "调用工具 · " + name,
+			Command:       strings.TrimSpace(name + " " + cmdPreview),
+			DurationLabel: "运行中",
+			Status:        "running",
+			ToolName:      name,
+			StartedAtMs:   startedAt.UnixMilli(),
+		}, name, json.RawMessage(rawArgs), nil)
+		cb.OnProcessStep(startStep)
+	}
+	finalizeStep := func(step proto.BotProcessStep) proto.BotProcessStep {
+		if step.UID == "" {
+			step.UID = callID
+		}
+		if step.StartedAtMs == 0 {
+			step.StartedAtMs = startedAt.UnixMilli()
+		}
+		if step.DurationMs == 0 {
+			if ms := time.Since(startedAt).Milliseconds(); ms > 0 {
+				step.DurationMs = ms
+			}
+		}
+		return EnrichToolStep(step, name, json.RawMessage(rawArgs), nil)
+	}
+
 	if req.ExecuteCustomTool != nil {
 		if spec, isCustom := findCustomToolSpec(req.CustomTools, name); isCustom {
 			if spec.RequiresShell && !allowShell {
 				msg := fmt.Sprintf("%s 需要宿主机命令执行权限（当前权限模式仅允许读/改文件）", name)
-				step := proto.BotProcessStep{Title: "已拦截 · " + name, OutputLog: msg, IsWarning: true}
+				step := finalizeStep(proto.BotProcessStep{Title: "已拦截 · " + name, OutputLog: msg, IsWarning: true, Status: "blocked"})
 				if cb.OnProcessStep != nil {
 					cb.OnProcessStep(step)
 				}
@@ -1540,7 +1586,7 @@ func executeHTTPDriverTool(
 			}
 			if spec.IsMutating && !allowWrite {
 				msg := fmt.Sprintf("只读模式禁止调用写入工具 %s", name)
-				step := proto.BotProcessStep{Title: "已拦截 · " + name, OutputLog: msg, IsWarning: true}
+				step := finalizeStep(proto.BotProcessStep{Title: "已拦截 · " + name, OutputLog: msg, IsWarning: true, Status: "blocked"})
 				if cb.OnProcessStep != nil {
 					cb.OnProcessStep(step)
 				}
@@ -1565,19 +1611,22 @@ func executeHTTPDriverTool(
 					if cb.OnPermissionRequest == nil {
 						msg = "需审批模式：当前无法弹出审批，已拒绝此操作"
 					}
-					step := proto.BotProcessStep{
+					step := finalizeStep(proto.BotProcessStep{
 						Title:     "已拦截 · " + name,
 						Command:   truncateUTF8WithSuffix(rawArgs, 160, "…"),
 						OutputLog: msg,
 						IsWarning: true,
-					}
+						Status:    "blocked",
+					})
 					if cb.OnProcessStep != nil {
 						cb.OnProcessStep(step)
 					}
 					return "Error: " + msg, step
 				}
 			}
+			emitStart()
 			if out, step, handled := req.ExecuteCustomTool(ctx, name, rawArgs); handled {
+				step = finalizeStep(step)
 				if cb.OnProcessStep != nil && strings.TrimSpace(step.Title) != "" {
 					cb.OnProcessStep(step)
 				}
@@ -1585,7 +1634,21 @@ func executeHTTPDriverTool(
 			}
 		}
 	}
-	return runBuiltInToolGatedWithUploads(ctx, req.Workdir, req.UploadsDir, name, rawArgs, allowWrite, allowShell, askApproval, cb)
+	emitStart()
+	emittedFinal := false
+	wrappedCB := cb
+	if cb.OnProcessStep != nil {
+		wrappedCB.OnProcessStep = func(st proto.BotProcessStep) {
+			emittedFinal = true
+			cb.OnProcessStep(finalizeStep(st))
+		}
+	}
+	out, step := runBuiltInToolGatedWithUploads(ctx, req.Workdir, req.UploadsDir, name, rawArgs, allowWrite, allowShell, askApproval, wrappedCB)
+	finalStep := finalizeStep(step)
+	if !emittedFinal && cb.OnProcessStep != nil {
+		cb.OnProcessStep(finalStep)
+	}
+	return out, finalStep
 }
 
 // ---------- OpenAI-Compatible Multi-Turn + Vision + Tool SSE Driver ----------
@@ -1881,7 +1944,7 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 					"arguments": tArgs,
 				},
 			})
-			out, step := executeHTTPDriverTool(ctx, req, tName, tArgs, allowWrite, allowShell, askApproval, cb, repeatTracker)
+			out, step := executeHTTPDriverToolWithID(ctx, req, tid, tName, tArgs, allowWrite, allowShell, askApproval, cb, repeatTracker)
 			allSteps = append(allSteps, step)
 			toolReplies = append(toolReplies, map[string]any{
 				"role":         "tool",
@@ -2283,7 +2346,7 @@ func runAnthropicSSE(ctx context.Context, url, apiKey, model string, req TurnReq
 				"name":  tu.name,
 				"input": parsedInput,
 			})
-			out, step := executeHTTPDriverTool(ctx, req, tu.name, argsRaw, allowWrite, allowShell, askApproval, cb, repeatTracker)
+			out, step := executeHTTPDriverToolWithID(ctx, req, tid, tu.name, argsRaw, allowWrite, allowShell, askApproval, cb, repeatTracker)
 			allSteps = append(allSteps, step)
 			resultBlocks = append(resultBlocks, map[string]any{
 				"type":        "tool_result",
@@ -2559,7 +2622,7 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 			modelParts = append(modelParts, map[string]any{"text": roundText.String()})
 		}
 		var responseParts []map[string]any
-		for _, fc := range roundCalls {
+		for fcIdx, fc := range roundCalls {
 			argsMap := fc.Args
 			if argsMap == nil {
 				argsMap = map[string]any{}
@@ -2571,7 +2634,8 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 					"args": argsMap,
 				},
 			})
-			out, step := executeHTTPDriverTool(ctx, req, fc.Name, string(argsRaw), allowWrite, allowShell, askApproval, cb, repeatTracker)
+			fcID := fmt.Sprintf("gem_fc_%d_%d", round, fcIdx)
+			out, step := executeHTTPDriverToolWithID(ctx, req, fcID, fc.Name, string(argsRaw), allowWrite, allowShell, askApproval, cb, repeatTracker)
 			allSteps = append(allSteps, step)
 			responseParts = append(responseParts, map[string]any{
 				"functionResponse": map[string]any{

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"milo.nexusai/daemon/internal/discovery"
 	"milo.nexusai/daemon/internal/gitops"
@@ -43,6 +44,7 @@ type Engine struct {
 	mu                 sync.Mutex
 	memoryMu           sync.Mutex
 	routineMu          sync.Mutex
+	proactiveMu        sync.Mutex
 	browserMu          sync.Mutex
 	sessionCancels     map[string]context.CancelFunc
 	activeChatRuns     map[string]string
@@ -61,6 +63,9 @@ type Engine struct {
 	browserMgr              *browserHostManager
 	pendingBrowserTakeovers map[string]*proto.BotTakeoverCard
 	lastBotCheckpoints      map[string]botTurnCheckpoint
+	proactiveInFlight       map[string]bool
+	proactiveScoutFn        proactiveScoutFunc
+	proactiveWriterFn       proactiveWriterFunc
 	memoryReflectorFn  memoryReflectorFunc
 	schedulerStop      context.CancelFunc
 	engineCtx          context.Context
@@ -84,6 +89,7 @@ func New(st *store.Store) *Engine {
 		browserSessions:         make(map[string]*botBrowserSession),
 		pendingBrowserTakeovers: make(map[string]*proto.BotTakeoverCard),
 		lastBotCheckpoints:      make(map[string]botTurnCheckpoint),
+		proactiveInFlight:       make(map[string]bool),
 	}
 }
 
@@ -91,6 +97,7 @@ func (e *Engine) Start(ctx context.Context) {
 	e.SyncRuntimeSecrets()
 	providers.SeedModelCatalogIfEmpty(e.store.Snapshot().ModelCatalog)
 	e.recoverOrchStateOnStart()
+	e.NormalizeLegacyCronLabels()
 	sctx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
 	e.schedulerStop = cancel
@@ -558,6 +565,7 @@ func (e *Engine) ImportMissingSeeds(snap *proto.WorkspaceSyncSnapshot) {
 			if s.ID != "" && !sessSeen[s.ID] && !isDemoSessionID(s.ID) {
 				sessSeen[s.ID] = true
 				s.IsRunning = false
+				s.ActiveMessageID = nil
 				d.Sessions = append(d.Sessions, s)
 			}
 		}
@@ -997,7 +1005,9 @@ func (e *Engine) SendChat(ctx context.Context, p ChatSendParams) (proto.ChatSess
 			})
 		}
 
+		activeMsgCopy := aID
 		sess.IsRunning = true
+		sess.ActiveMessageID = &activeMsgCopy
 		sess.UpdatedAt = "进行中"
 		sess.UpdatedAtMs = time.Now().UnixMilli()
 		sess.DraftText = ""
@@ -1256,8 +1266,12 @@ func (e *Engine) StopChat(sessionID string) bool {
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == sessionID {
 				d.Sessions[i].IsRunning = false
+				d.Sessions[i].ActiveMessageID = nil
 				d.Sessions[i].UpdatedAt = "刚刚"
 				d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
+				for mi := range d.Sessions[i].Messages {
+					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, true)
+				}
 				if d.Sessions[i].ParentSessionID != nil && d.Sessions[i].SubagentStatus == "RUNNING" {
 					d.Sessions[i].SubagentStatus = "COMPLETED"
 					lbl := "已停止"
@@ -1268,8 +1282,12 @@ func (e *Engine) StopChat(sessionID string) bool {
 				changed = true
 			} else if d.Sessions[i].ParentSessionID != nil && *d.Sessions[i].ParentSessionID == sessionID && d.Sessions[i].IsRunning {
 				d.Sessions[i].IsRunning = false
+				d.Sessions[i].ActiveMessageID = nil
 				d.Sessions[i].UpdatedAt = "刚刚"
 				d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
+				for mi := range d.Sessions[i].Messages {
+					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, true)
+				}
 				d.Sessions[i].SubagentStatus = "COMPLETED"
 				lbl := "已停止"
 				d.Sessions[i].DurationLabel = &lbl
@@ -1406,10 +1424,14 @@ func (e *Engine) executeSingleChat(
 				for i := range d.Sessions {
 					if d.Sessions[i].ID == sid {
 						d.Sessions[i].IsRunning = false
+						d.Sessions[i].ActiveMessageID = nil
 						d.Sessions[i].UpdatedAt = "出错"
 						for mi := range d.Sessions[i].Messages {
-							if d.Sessions[i].Messages[mi].ID == aID && strings.TrimSpace(d.Sessions[i].Messages[mi].Text) == "" {
-								d.Sessions[i].Messages[mi].Text = fmt.Sprintf("_（执行异常已自动恢复：%v）_", r)
+							if d.Sessions[i].Messages[mi].ID == aID {
+								d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, true)
+								if strings.TrimSpace(d.Sessions[i].Messages[mi].Text) == "" {
+									d.Sessions[i].Messages[mi].Text = fmt.Sprintf("_（执行异常已自动恢复：%v）_", r)
+								}
 							}
 						}
 						cp := d.Sessions[i]
@@ -1549,6 +1571,7 @@ func (e *Engine) executeSingleChat(
 			thinkCoal.Append(delta)
 		},
 		OnProcessStep: func(st proto.BotProcessStep) {
+			coal.Flush()
 			stepsMu.Lock()
 			steps = providers.UpsertProcessStep(steps, st)
 			stepsMu.Unlock()
@@ -1630,6 +1653,7 @@ func (e *Engine) executeSingleChat(
 					}
 				}
 				d.Sessions[i].IsRunning = false
+				d.Sessions[i].ActiveMessageID = nil
 				d.Sessions[i].HasUnreadCompletion = true
 				d.Sessions[i].UpdatedAt = "刚刚"
 				d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
@@ -1659,7 +1683,9 @@ func (e *Engine) executeSingleChat(
 							for _, st := range steps {
 								mergedSteps = providers.UpsertProcessStep(mergedSteps, st)
 							}
-							d.Sessions[i].Messages[mi].ProcessSteps = mergedSteps
+							d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(mergedSteps, ctx.Err() != nil)
+						} else if len(d.Sessions[i].Messages[mi].ProcessSteps) > 0 {
+							d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, ctx.Err() != nil)
 						}
 						if len(finalAttachments) > 0 {
 							d.Sessions[i].Messages[mi].Attachments = providers.DeduplicateAttachments(d.Sessions[i].Messages[mi].Attachments, finalAttachments...)
@@ -1710,8 +1736,8 @@ func (e *Engine) executeSingleChat(
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
 			Kind:     "task_complete",
-			Title:    sess.Title,
-			Body:     truncateOneLine(finalText, 90),
+			Title:    proto.StripMarkdownForNotification(sess.Title),
+			Body:     proto.FormatNotificationText(finalText, 90),
 			TargetID: sid,
 		},
 		TimestampMs: time.Now().UnixMilli(),
@@ -1991,6 +2017,7 @@ func (e *Engine) executeMultiAgentChat(
 				OnTextDelta:     func(delta string) { coal.Append(delta) },
 				OnThinkingDelta: func(delta string) { thinkCoal.Append(delta) },
 				OnProcessStep: func(st proto.BotProcessStep) {
+					coal.Flush()
 					subStepsMu.Lock()
 					subSteps = providers.UpsertProcessStep(subSteps, st)
 					subStepsMu.Unlock()
@@ -2028,6 +2055,7 @@ func (e *Engine) executeMultiAgentChat(
 				for si := range d.Sessions {
 					if d.Sessions[si].ID == cid {
 						d.Sessions[si].IsRunning = false
+						d.Sessions[si].ActiveMessageID = nil
 						d.Sessions[si].WorktreePath = workdir
 						d.Sessions[si].WorktreeBranch = wtBr
 						d.Sessions[si].DiffAdded = addN
@@ -2105,6 +2133,7 @@ func (e *Engine) executeMultiAgentChat(
 		OnTextDelta:     func(d string) { coal.Append(d) },
 		OnThinkingDelta: func(d string) { thinkCoal.Append(d) },
 		OnProcessStep: func(st proto.BotProcessStep) {
+			coal.Flush()
 			emitSessionProcessStep(e.store, parentID, parentAsstID, st)
 		},
 	})
@@ -2133,6 +2162,7 @@ func (e *Engine) executeMultiAgentChat(
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == parentID {
 				d.Sessions[i].IsRunning = false
+				d.Sessions[i].ActiveMessageID = nil
 				d.Sessions[i].HasUnreadCompletion = true
 				d.Sessions[i].UpdatedAt = "刚刚"
 				d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
@@ -2409,6 +2439,7 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 				})
 			}
 			c.LastTime = "刚刚"
+			c.UpdatedAtMs = nowMs
 			c.OrderSeq = e.store.NextBotOrderSeq()
 			store.ClearBotConvDrafts(&c)
 			store.ClearBotConvUnread(&c, origTopicID, origSideID, false)
@@ -2484,6 +2515,7 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 			}
 		}
 		c.LastTime = "刚刚"
+		c.UpdatedAtMs = nowMs
 		c.OrderSeq = e.store.NextBotOrderSeq()
 		store.ClearBotConvDrafts(&c)
 		store.ClearBotConvUnread(&c, origTopicID, origSideID, false)
@@ -2491,6 +2523,16 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 		convSnap = c
 		return proto.DeltaPatch{BotConv: &c}
 	})
+
+	if convSnap.ID != "" && origSideID == nil && !strings.EqualFold(convSnap.Kind, "GROUP") && trimmed != "" {
+		replyBotID := leadBot.ID
+		if replyBotID == "" {
+			replyBotID = convSnap.BotID
+		}
+		if replyBotID != "" {
+			go e.RecordProactiveUserReply(replyBotID, convSnap.ID, trimmed)
+		}
+	}
 
 	if queuedOnly || convSnap.ID == "" {
 		return convSnap, ""
@@ -2559,7 +2601,9 @@ func (e *Engine) StopBotRun(convID string) bool {
 				c := d.BotConversations[i]
 				c.RunState = "IDLE"
 				clearBotLiveExpression(&c)
+				stopNowMs := time.Now().UnixMilli()
 				c.LastTime = "刚刚"
+				c.UpdatedAtMs = stopNowMs
 				targetTopic := c.ActiveTopicID
 				targetSide := c.ActiveSideChatID
 				if hasScope {
@@ -2588,7 +2632,7 @@ func (e *Engine) StopBotRun(convID string) bool {
 					Timestamp:            "刚刚",
 					DeliveryStatus:       "INTERRUPTED",
 					IsContextResetMarker: true,
-					CreatedAtMs:          time.Now().UnixMilli(),
+					CreatedAtMs:          stopNowMs,
 				})
 				store.ClearBotConvUnread(&c, targetTopic, targetSide, false)
 				d.BotConversations[i] = c
@@ -2683,6 +2727,18 @@ func (e *Engine) ResolveTakeoverWithOptions(convID, bubbleID string, keepStream 
 	if okFound {
 		var livePageNote string
 		if isBrowserCard && browserSessionID != "" {
+			if mgr := e.peekBrowserManager(); mgr != nil {
+				sid := normalizeBrowserSessionID(browserSessionID)
+				mgr.mu.Lock()
+				tab := mgr.tabs[sid]
+				mgr.mu.Unlock()
+				if tab != nil {
+					tab.mu.Lock()
+					tab.controlMode = "BOT"
+					tab.mu.Unlock()
+					tab.publishMetadataOnlyIfSubscribed()
+				}
+			}
 			if !keepStream {
 				e.StopBrowserScreencastForSession(browserSessionID)
 			}
@@ -2858,6 +2914,7 @@ func (e *Engine) AcceptTicket(convID, ticketID string) bool {
 					if res.FullText != "" {
 						botID := leadBot.ID
 						mod := leadBot.Model
+						tkNowMs := time.Now().UnixMilli()
 						c = appendActiveBotBubble(c, proto.BotChatBubble{
 							ID:             e.store.NextID("ba_tk"),
 							IsFromUser:     false,
@@ -2866,8 +2923,10 @@ func (e *Engine) AcceptTicket(convID, ticketID string) bool {
 							SpeakerBotID:   &botID,
 							EngineBadge:    &mod,
 							DeliveryStatus: "REPLIED",
-							CreatedAtMs:    time.Now().UnixMilli(),
+							CreatedAtMs:    tkNowMs,
 						})
+						c.LastTime = "刚刚"
+						c.UpdatedAtMs = tkNowMs
 					}
 					d.BotConversations[i] = c
 					return proto.DeltaPatch{BotConv: &c}
@@ -3024,8 +3083,8 @@ func (e *Engine) requestBotApproval(
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
 			Kind:     "approval_required",
-			Title:    botName + i18n.T(lang, " 等待审批", " awaiting approval"),
-			Body:     title + " · " + truncateOneLine(preview, 70),
+			Title:    proto.StripMarkdownForNotification(botName + i18n.T(lang, " 等待审批", " awaiting approval")),
+			Body:     proto.StripMarkdownForNotification(title) + " · " + proto.FormatNotificationText(preview, 70),
 			TargetID: convID,
 		},
 		TimestampMs: time.Now().UnixMilli(),
@@ -3314,9 +3373,13 @@ func (e *Engine) executeBotTurn(
 	authPeers := e.ListAuthorizedTeammates(leadBot, snapNow)
 	teammateCards := e.BuildTeammateCapabilityCards(leadBot, snapNow)
 	var routingHint *RoutingRecommendation
+	var teamIntelBrief string
 	if strings.EqualFold(strings.TrimSpace(leadBot.RoleKind), "DISPATCHER") || conv.Kind == "DISPATCHER" {
 		rec := e.RecommendTeammatesForTask(leadBot, prompt, snapNow)
 		routingHint = &rec
+		if !inSideChat {
+			teamIntelBrief = e.BuildTeamIntelBrief(leadBot, snapNow, 1400)
+		}
 	}
 	memEnabled := e.isPluginEnabled(snapNow.Plugins, "pl_memory")
 	var recalled []string
@@ -3339,6 +3402,7 @@ func (e *Engine) executeBotTurn(
 		EffectivePermission:  perm,
 		UserProfileMD:        e.ReadUserProfileMD(),
 		RecalledMemories:     recalled,
+		TeamIntelBrief:       teamIntelBrief,
 		MatchedSkills:        matchedSkills,
 		AvailableToolNames:   toolNames,
 		EnabledModelsSummary: formatCompactEnabledModelsSummary(e.ListOrchestratorModels()),
@@ -3656,11 +3720,15 @@ func (e *Engine) executeBotTurn(
 					setBotLiveExpression(&c, nextLiveStatus, nextLiveExpr)
 				}
 				c.LastTime = "刚刚"
+				c.UpdatedAtMs = nowDoneMs
 				c = mapScopedBotBubbles(c, origTopicID, origSideID, func(b proto.BotChatBubble) proto.BotChatBubble {
 					if b.ID == bID {
 						b.Text = finalText
 						b.DeliveryStatus = status
 						b.ActivityLabel = ""
+						if nowDoneMs > b.CreatedAtMs {
+							b.CreatedAtMs = nowDoneMs
+						}
 						if strings.TrimSpace(res.ThinkingText) != "" {
 							b.ThinkingText = res.ThinkingText
 						}
@@ -3721,8 +3789,8 @@ func (e *Engine) executeBotTurn(
 			Type: proto.EventNotify,
 			Notify: &proto.NotifyEvent{
 				Kind:     notifyKind,
-				Title:    notifyTitle,
-				Body:     truncateOneLine(finalText, 90),
+				Title:    proto.StripMarkdownForNotification(notifyTitle),
+				Body:     proto.FormatNotificationText(finalText, 90),
 				TargetID: conv.ID,
 			},
 			TimestampMs: nowDoneMs,
@@ -3900,9 +3968,11 @@ func (e *Engine) executeGroupTurn(
 		}
 		groupCards := e.BuildTeammateCapabilityCards(m, snapNow)
 		var groupRoutingHint *RoutingRecommendation
+		var groupTeamIntel string
 		if strings.EqualFold(strings.TrimSpace(m.RoleKind), "DISPATCHER") {
 			rec := e.RecommendTeammatesForTask(m, pText, snapNow)
 			groupRoutingHint = &rec
+			groupTeamIntel = e.BuildTeamIntelBrief(m, snapNow, 1200)
 		}
 		sysPrompt := BuildBotSystemContext(BotPromptContext{
 			Bot:                  m,
@@ -3918,6 +3988,7 @@ func (e *Engine) executeGroupTurn(
 			EffectivePermission:  m.Permission,
 			UserProfileMD:        e.ReadUserProfileMD(),
 			RecalledMemories:     recalled,
+			TeamIntelBrief:       groupTeamIntel,
 			MatchedSkills:        e.MatchRelevantSkills(m.ID, pText, 2),
 			AvailableToolNames:   toolNames,
 			EnabledModelsSummary: modelsSummary,
@@ -4060,6 +4131,7 @@ func (e *Engine) executeGroupTurn(
 		stepsMu.Lock()
 		finalSteps := append([]proto.BotProcessStep(nil), steps...)
 		stepsMu.Unlock()
+		grpDoneMs := time.Now().UnixMilli()
 		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			if !e.isActiveBotRun(conv.ID, runID) {
 				return proto.DeltaPatch{}
@@ -4071,6 +4143,9 @@ func (e *Engine) executeGroupTurn(
 							b.Text = cleanedOut
 							b.DeliveryStatus = status
 							b.ActivityLabel = ""
+							if grpDoneMs > b.CreatedAtMs {
+								b.CreatedAtMs = grpDoneMs
+							}
 							if strings.TrimSpace(res.ThinkingText) != "" {
 								b.ThinkingText = res.ThinkingText
 							}
@@ -4089,6 +4164,8 @@ func (e *Engine) executeGroupTurn(
 						}
 						return b
 					})
+					c.LastTime = "刚刚"
+					c.UpdatedAtMs = grpDoneMs
 					d.BotConversations[i] = c
 					return proto.DeltaPatch{BotConv: &c}
 				}
@@ -4453,6 +4530,8 @@ func (e *Engine) tickSchedules(now time.Time) {
 
 	// Execute custom Bot routines (with silent-unless-actionable & wake catch-up) and legacy CronLabels.
 	e.tickBotRoutines(prevTick, now, snap)
+	// Execute CEO / Bot Proactive Pulse (Muse-inspired useful & interesting outreach with strict gating).
+	e.tickBotProactivePulse(prevTick, now, snap)
 }
 
 func matchBotCronLabel(label string, now time.Time) bool {
@@ -4852,14 +4931,78 @@ func (c *sessionDeltaCoalescer) flushInternal(closing bool) {
 	})
 }
 
+func settleRunningSteps(steps []proto.BotProcessStep, cancelled bool) []proto.BotProcessStep {
+	if len(steps) == 0 {
+		return steps
+	}
+	nowMs := time.Now().UnixMilli()
+	for i := range steps {
+		st := &steps[i]
+		status := providers.InferStepStatus(st.Status, st.DurationLabel, st.Title, st.IsWarning)
+		if status == "running" {
+			if cancelled {
+				st.Status = "failed"
+				st.DurationLabel = "已停止"
+				st.IsWarning = true
+			} else {
+				st.Status = "completed"
+				if st.DurationLabel == "运行中" || st.DurationLabel == "执行中" || st.DurationLabel == "" {
+					st.DurationLabel = "已完成"
+				}
+			}
+			if st.DurationMs == 0 && st.StartedAtMs > 0 {
+				if el := nowMs - st.StartedAtMs; el > 0 {
+					st.DurationMs = el
+				}
+			}
+		} else if st.Status == "" {
+			st.Status = status
+		}
+	}
+	return steps
+}
+
 func emitSessionProcessStep(st *store.Store, sid, mid string, step proto.BotProcessStep) {
+	if providers.IsSyntheticThoughtUsageStep(step) {
+		return
+	}
 	stCp := step
+	if stCp.Status == "" || stCp.ToolKind == "" {
+		stCp = providers.EnrichToolStep(stCp, stCp.ToolName, nil, nil)
+	}
+	nowMs := time.Now().UnixMilli()
 	st.MutateAndEmit("sessionProcessStep", func(d *store.DiskState) proto.DeltaPatch {
+		emitted := stCp
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == sid {
 				for mi := range d.Sessions[i].Messages {
 					if d.Sessions[i].Messages[mi].ID == mid {
-						d.Sessions[i].Messages[mi].ProcessSteps = providers.UpsertProcessStep(d.Sessions[i].Messages[mi].ProcessSteps, stCp)
+						msg := &d.Sessions[i].Messages[mi]
+						existingIdx := -1
+						if stCp.UID != "" {
+							for si := range msg.ProcessSteps {
+								if msg.ProcessSteps[si].UID == stCp.UID {
+									existingIdx = si
+									break
+								}
+							}
+						}
+						if existingIdx < 0 {
+							if stCp.AfterTextOffset == nil {
+								trimmedLead := strings.TrimLeft(msg.Text, " \t\r\n")
+								off := utf8.RuneCountInString(trimmedLead)
+								stCp.AfterTextOffset = &off
+							}
+							if stCp.StartedAtMs == 0 && stCp.Status == "running" {
+								stCp.StartedAtMs = nowMs
+							}
+						}
+						msg.ProcessSteps = providers.UpsertProcessStep(msg.ProcessSteps, stCp)
+						if existingIdx >= 0 && existingIdx < len(msg.ProcessSteps) {
+							emitted = msg.ProcessSteps[existingIdx]
+						} else if len(msg.ProcessSteps) > 0 {
+							emitted = msg.ProcessSteps[len(msg.ProcessSteps)-1]
+						}
 						break
 					}
 				}
@@ -4870,7 +5013,7 @@ func emitSessionProcessStep(st *store.Store, sid, mid string, step proto.BotProc
 			Kind:        "sessionProcessStep",
 			SessionID:   sid,
 			MessageID:   mid,
-			ProcessStep: &stCp,
+			ProcessStep: &emitted,
 		}
 	})
 }
@@ -5112,6 +5255,9 @@ func (c *botDeltaCoalescer) flushInternal(closing bool) {
 }
 
 func emitBotProcessStep(st *store.Store, convID string, topicID, sideID *string, bid string, step proto.BotProcessStep) {
+	if providers.IsSyntheticThoughtUsageStep(step) {
+		return
+	}
 	stCp := step
 	topicStr := ""
 	if topicID != nil {

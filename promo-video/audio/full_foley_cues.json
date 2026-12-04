@@ -1,0 +1,70 @@
+[
+  {"frame": 99, "kind": "click", "freq": 1520, "gain": 0.72, "label": "morph_plus_open"},
+  {"frame": 102, "kind": "whoosh_up", "dur": 0.24, "gain": 0.45, "label": "morph_expand_air"},
+  {"frame": 175, "kind": "click", "freq": 1780, "gain": 0.68, "label": "plan_mode_chip"},
+
+  {"frame": 202, "kind": "click", "freq": 1350, "pan": -0.15, "gain": 0.66, "label": "dock_bot"},
+  {"frame": 244, "kind": "click", "freq": 1550, "pan": 0.15, "gain": 0.66, "label": "dock_panel"},
+  {"frame": 282, "kind": "click", "freq": 1750, "pan": -0.20, "gain": 0.68, "label": "dock_chat"},
+  {"frame": 326, "kind": "whoosh_up", "dur": 0.34, "gain": 0.64, "label": "frosted_drawer_open"},
+  {"frame": 399, "kind": "click", "freq": 1820, "gain": 0.76, "label": "new_sidebar_usage_open"},
+  {"frame": 401, "kind": "chime", "notes": [79, 86], "gain": 0.48, "label": "new_sidebar_usage_chime"},
+
+  {"frame": 539, "kind": "click", "freq": 1600, "gain": 0.74, "label": "timeline_expand"},
+  {"frame": 542, "kind": "chime", "notes": [79, 84], "gain": 0.42, "label": "timeline_spark"},
+  {"frame": 690, "kind": "click", "freq": 1720, "gain": 0.74, "label": "subagents_expand"},
+  {"frame": 766, "kind": "click", "freq": 1880, "gain": 0.76, "label": "context_ring_open"},
+
+  {"frame": 875, "kind": "click", "freq": 1420, "pan": -0.2, "gain": 0.76, "label": "eng_1"},
+  {"frame": 905, "kind": "click", "freq": 1640, "pan": 0.0, "gain": 0.76, "label": "eng_2"},
+  {"frame": 936, "kind": "click", "freq": 1860, "pan": 0.2, "gain": 0.76, "label": "eng_3"},
+
+  {"frame": 1004, "kind": "chime", "notes": [75, 82], "gain": 0.46, "label": "approval_approved_glow"},
+
+  {"frame": 1168, "kind": "kalimba", "midi": 72, "pan": -0.35, "gain": 0.46, "label": "color_blue"},
+  {"frame": 1198, "kind": "kalimba", "midi": 75, "pan": -0.18, "gain": 0.46, "label": "color_emerald"},
+  {"frame": 1228, "kind": "kalimba", "midi": 79, "pan": 0.0, "gain": 0.48, "label": "color_purple"},
+  {"frame": 1258, "kind": "kalimba", "midi": 82, "pan": 0.18, "gain": 0.48, "label": "color_amber"},
+  {"frame": 1288, "kind": "kalimba", "midi": 86, "pan": 0.35, "gain": 0.50, "label": "color_rose"},
+
+  {"frame": 1352, "kind": "kalimba", "midi": 72, "pan": -0.3, "gain": 0.42, "label": "zoo_1"},
+  {"frame": 1382, "kind": "kalimba", "midi": 75, "pan": -0.1, "gain": 0.42, "label": "zoo_2"},
+  {"frame": 1412, "kind": "kalimba", "midi": 79, "pan": 0.1, "gain": 0.44, "label": "zoo_3"},
+  {"frame": 1442, "kind": "kalimba", "midi": 82, "pan": 0.3, "gain": 0.44, "label": "zoo_4"},
+  {"frame": 1472, "kind": "kalimba", "midi": 86, "pan": 0.0, "gain": 0.46, "label": "zoo_5"},
+
+  {"frame": 1560, "kind": "click", "freq": 1500, "gain": 0.72, "label": "poke_1"},
+  {"frame": 1590, "kind": "click", "freq": 1680, "gain": 0.72, "label": "poke_2"},
+  {"frame": 1620, "kind": "click", "freq": 1860, "gain": 0.74, "label": "poke_3"},
+  {"frame": 1653, "kind": "whoosh_up", "dur": 0.28, "gain": 0.52, "label": "reveal_soul"},
+
+  {"frame": 1836, "kind": "click", "freq": 1640, "gain": 0.68, "label": "group_open"},
+  {"frame": 1910, "kind": "click", "freq": 1820, "gain": 0.72, "label": "topic_switch"},
+
+  {"frame": 2170, "kind": "whoosh_down", "dur": 0.42, "gain": 0.78, "label": "pulldown_mini"},
+  {"frame": 2196, "kind": "chime", "notes": [79, 82, 86], "gain": 0.50, "label": "mini_land"},
+  {"frame": 2275, "kind": "click", "freq": 1820, "gain": 0.74, "label": "prompt_studio_open"},
+
+  {"frame": 2369, "kind": "click", "freq": 1720, "gain": 0.72, "label": "global_search_results"},
+  {"frame": 2371, "kind": "chime", "notes": [79, 86], "gain": 0.42, "label": "global_search_chime"},
+  {"frame": 2468, "kind": "click", "freq": 1580, "gain": 0.70, "label": "hosts_open"},
+  {"frame": 2520, "kind": "whoosh_up", "dur": 0.36, "gain": 0.62, "label": "multihost_sync_bar"},
+
+  {"frame": 2587, "kind": "whoosh_down", "dur": 0.40, "gain": 0.76, "label": "pulldown_plugins"},
+  {"frame": 2675, "kind": "click", "freq": 1750, "pan": 0.25, "gain": 0.80, "label": "plugin_toggle_1"},
+  {"frame": 2705, "kind": "click", "freq": 1960, "pan": 0.25, "gain": 0.80, "label": "plugin_toggle_2"},
+
+  {"frame": 2793, "kind": "click", "freq": 1200, "gain": 0.72, "label": "tibo_lift_chief"},
+  {"frame": 2804, "kind": "whoosh_up", "dur": 0.38, "gain": 0.54, "label": "tibo_glide_chief"},
+  {"frame": 2837, "kind": "magnetic", "gain": 1.05, "label": "tibo_chief_magnetic_snap"},
+  {"frame": 2917, "kind": "click", "freq": 1740, "gain": 0.74, "label": "open_pinned_chief"},
+
+  {"frame": 3060, "kind": "click", "freq": 2100, "weight": 1.05, "gain": 0.92, "label": "dark_flip_click"},
+  {"frame": 3060, "kind": "impact", "gain": 0.88, "label": "dark_flip_sub_impact"},
+  {"frame": 3133, "kind": "whoosh_up", "dur": 0.32, "gain": 0.58, "label": "dark_drawer_open"},
+  {"frame": 3190, "kind": "click", "freq": 1920, "gain": 0.78, "label": "dark_new_usage_open"},
+  {"frame": 3192, "kind": "chime", "notes": [82, 89], "gain": 0.52, "label": "dark_new_usage_chime"},
+
+  {"frame": 3236, "kind": "whoosh_up", "dur": 0.36, "gain": 0.60, "label": "dual_phone_climax"},
+  {"frame": 3356, "kind": "whoosh_down", "dur": 0.45, "gain": 0.56, "label": "finale_resolve"}
+]

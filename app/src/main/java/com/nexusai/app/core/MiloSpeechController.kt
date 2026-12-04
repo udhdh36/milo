@@ -63,7 +63,7 @@ class MiloSpeechController(context: Context) {
         runOnMain {
             if (!SpeechRecognizer.isRecognitionAvailable(appContext)) {
                 isListening = false
-                onError("当前设备未启用系统语音识别服务")
+                onError(L("当前设备未启用系统语音识别服务", "System speech recognition is unavailable on this device"))
                 return@runOnMain
             }
             // Clean up any previous recognizer synchronously BEFORE creating the new one.
@@ -74,7 +74,7 @@ class MiloSpeechController(context: Context) {
             val sr = runCatching { SpeechRecognizer.createSpeechRecognizer(appContext) }.getOrNull()
             if (sr == null) {
                 isListening = false
-                onError("无法初始化语音识别器")
+                onError(L("无法初始化语音识别器", "Unable to initialize speech recognizer"))
                 return@runOnMain
             }
             recognizer = sr
@@ -95,11 +95,11 @@ class MiloSpeechController(context: Context) {
                         if (activeGen != listenGeneration) return
                         destroyRecognizerImmediate()
                         val msg = when (error) {
-                            SpeechRecognizer.ERROR_AUDIO -> "麦克风音频采集失败"
-                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "请授予麦克风录音权限"
-                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "语音识别网络超时"
-                            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "未检测到清晰语音输入"
-                            else -> "语音识别失败 (code=$error)"
+                            SpeechRecognizer.ERROR_AUDIO -> L("麦克风音频采集失败", "Microphone capture failed")
+                            SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> L("请授予麦克风录音权限", "Please grant microphone permission")
+                            SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> L("语音识别网络超时", "Speech recognition network timeout")
+                            SpeechRecognizer.ERROR_NO_MATCH, SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> L("未检测到清晰语音输入", "No clear speech detected")
+                            else -> L("语音识别失败 (code=$error)", "Speech recognition failed (code=$error)")
                         }
                         onError(msg)
                     }
@@ -111,7 +111,7 @@ class MiloSpeechController(context: Context) {
                         if (text.isNotEmpty()) {
                             onFinal(text)
                         } else {
-                            onError("未识别到有效语音内容")
+                            onError(L("未识别到有效语音内容", "No speech content recognized"))
                         }
                     }
 
@@ -128,13 +128,13 @@ class MiloSpeechController(context: Context) {
             )
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "zh-CN")
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, MiloL10n.current.speechLocaleTag)
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
             runCatching { sr.startListening(intent) }.onFailure { err ->
                 destroyRecognizerImmediate()
-                onError("语音启动失败：${err.message ?: "未知错误"}")
+                onError(L("语音启动失败：${err.message ?: "未知错误"}", "Failed to start voice input: ${err.message ?: "Unknown error"}"))
             }
         }
     }

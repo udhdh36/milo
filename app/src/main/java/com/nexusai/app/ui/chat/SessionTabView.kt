@@ -18,9 +18,11 @@ import android.graphics.RuntimeShader
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
+import android.graphics.text.LineBreaker
 import android.os.Build
 import android.os.SystemClock
 import android.text.Editable
+import android.text.Layout
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
@@ -55,13 +57,19 @@ import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.AttachmentMediaPreview
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.ComposerMiddleTriggerHost
+import com.nexusai.app.core.EmptyChatGreeting
+import com.nexusai.app.core.GreetingTimeSlot
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.LiquidGlassLinearLayout
 import com.nexusai.app.core.LiveStreamingStatusRow
+import com.nexusai.app.core.MiloEmptyGreetingCatalog
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.ModelTriggerCapsuleLayout
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.ProviderLogoDrawable
+import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.core.applyLiquidGlass
 import com.nexusai.app.core.applyReadableBodyStyle
 import com.nexusai.app.core.applySoftShadow
@@ -94,7 +102,9 @@ import com.nexusai.app.model.bubbleNeedsContrastOutline
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.bot.BotSheets
 import com.nexusai.app.ui.components.AnchoredPopover
+import com.nexusai.app.ui.components.BorderlessDockMath
 import com.nexusai.app.ui.components.MonochromeDialog
+import java.util.Calendar
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -122,39 +132,69 @@ internal fun computeTraceHeaderPresentation(
             trimmedText.startsWith("子代理输出异常：")
         )
     val traceTitle = if (isStreaming) {
-        val activeStep = steps.lastOrNull()
+        val explicitRunningSteps = steps.filter {
+            it.status.trim().lowercase() in setOf("running", "in_progress", "pending", "active")
+        }
         when {
-            activeStep != null -> formatStreamingStepSummary(activeStep)
+            explicitRunningSteps.size > 1 -> summarizeToolGroup(steps, parentIsStreaming = true)
+            explicitRunningSteps.size == 1 -> formatStreamingStepSummary(explicitRunningSteps.last())
+            steps.isNotEmpty() -> formatStreamingStepSummary(steps.last())
             thinkingRaw.isNotEmpty() -> {
                 val snippet = extractLatestThinkingSnippet(thinkingRaw)
-                if (snippet.isNotEmpty()) "思考 · $snippet" else "正在深度思考…"
+                if (snippet.isNotEmpty()) L("思考 · $snippet", "Thinking · $snippet") else L("正在深度思考…", "Thinking deeply…")
             }
-            else -> "正在分析上下文与规划…"
+            else -> L("正在分析上下文与规划…", "Analyzing context & planning…")
         }
     } else {
-        val parts = buildList {
-            if (thinkingRaw.isNotEmpty()) add("已思考")
-            if (steps.isNotEmpty()) add("执行 ${steps.size} 步")
+        val stepSummary = if (steps.isNotEmpty()) {
+            summarizeToolGroup(
+                steps = steps,
+                parentIsStreaming = false,
+                maxBuckets = if (thinkingRaw.isNotEmpty()) 2 else 3,
+            )
+        } else {
+            ""
         }
-        if (parts.isEmpty()) "执行过程" else parts.joinToString(" · ")
+        when {
+            thinkingRaw.isNotEmpty() && stepSummary.isNotEmpty() -> "${L("已思考", "Thought")} · $stepSummary"
+            thinkingRaw.isNotEmpty() -> L("已思考", "Thought")
+            stepSummary.isNotEmpty() -> stepSummary
+            else -> L("执行过程", "Trace")
+        }
     }
     val rightMeta = when {
-        isStreaming -> if (steps.isNotEmpty()) "第 ${steps.size} 步" else ""
-        isFatalError -> "失败"
+        isStreaming -> if (steps.isNotEmpty()) L("第 ${steps.size} 步", "Step ${steps.size}") else ""
+        isFatalError -> L("失败", "Failed")
         steps.isNotEmpty() -> {
-            val lastDur = steps.last().durationLabel.trim()
-            if (lastDur.isEmpty() ||
-                lastDur == "失败" ||
-                lastDur == "异常" ||
-                lastDur == "未就绪" ||
-                lastDur == "运行中" ||
-                lastDur == "已完成" ||
-                lastDur == "完成" ||
-                lastDur.startsWith("exit ", ignoreCase = true)
-            ) {
-                ""
+            val totalMs = steps.sumOf { it.durationMs.coerceAtLeast(0L) }
+            if (totalMs > 0L) {
+                formatDurationMsCompact(totalMs)
             } else {
-                lastDur
+                val lastDur = steps.last().durationLabel.trim()
+                val lowerDur = lastDur.lowercase()
+                if (lastDur.isEmpty() ||
+                    lastDur == "失败" ||
+                    lastDur == "异常" ||
+                    lastDur == "未就绪" ||
+                    lastDur == "运行中" ||
+                    lastDur == "执行中" ||
+                    lastDur == "已完成" ||
+                    lastDur == "完成" ||
+                    lastDur == "已拦截" ||
+                    lastDur == "已拒绝" ||
+                    lowerDur == "failed" ||
+                    lowerDur == "error" ||
+                    lowerDur == "running" ||
+                    lowerDur == "completed" ||
+                    lowerDur == "done" ||
+                    lowerDur == "blocked" ||
+                    lowerDur == "rejected" ||
+                    lowerDur.startsWith("exit ")
+                ) {
+                    ""
+                } else {
+                    MiloL10n.localize(lastDur)
+                }
             }
         }
         else -> ""
@@ -180,7 +220,7 @@ internal fun isAssistantErrorText(msgText: String): Boolean {
 internal fun shouldTriggerModelAcceptedHaptic(msg: ChatMessage): Boolean {
     if (msg.isUser) return false
     val thinkingRaw = msg.thinkingText?.trim().orEmpty()
-    val steps = msg.processSteps
+    val steps = filterDisplayProcessSteps(msg.processSteps)
     val textTrimmed = msg.text.trim()
     if (isAssistantErrorText(textTrimmed)) return false
     val hasFatalStepError = textTrimmed.isEmpty() && thinkingRaw.isEmpty() &&
@@ -226,6 +266,7 @@ class SessionTabView(
     private var lastBoundMessageSeq: Int = -1
     private var lastBoundIsRunning: Boolean = false
     private var lastBoundIsDark: Boolean? = null
+    private var lastBoundIsEnglish: Boolean = MiloL10n.isEnglish
     private var lastBoundFontScale: ChatFontScale = AppStore.chatFontScale
     private var lastBoundCodeWordWrap: Boolean = AppStore.codeWordWrap
     private var lastBoundUserBubbleColor: Int? = null
@@ -249,15 +290,25 @@ class SessionTabView(
     private var lastPacerFrameNs: Long = 0L
     private var isPacerFrameScheduled: Boolean = false
     private val expandedProcessMsgIds = mutableSetOf<String>()
+    private val expandedToolGroupKeys = mutableSetOf<String>()
+    private val collapsedLiveToolGroupKeys = mutableSetOf<String>()
     private val streamStartUptimeByMsgId = mutableMapOf<String, Long>()
     private val animatedEntryMsgIds = mutableSetOf<String>()
     private val pendingAcceptHapticMsgIds = mutableSetOf<String>()
+    private var currentEmptyGreeting: EmptyChatGreeting? = null
+    private var lastEmptyGreetingSeq: Int = -1
+    private var emptyGreetingEntryAlpha: Float = 1f
+    private var emptyGreetingSpaceAlpha: Float = 1f
+    private var emptyGreetingEntryOffsetY: Float = 0f
+    private var emptyGreetingSpaceOffsetY: Float = 0f
+    private var emptyGreetingAnimator: ValueAnimator? = null
 
     private data class ComposerChipsSig(
         val isPlanMode: Boolean,
         val isMultiAgent: Boolean,
         val attachments: List<ComposerAttachment>,
         val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
     )
 
     private fun computeTurnAnchorDecoratedTopPx(): Int? {
@@ -518,8 +569,30 @@ class SessionTabView(
         descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
     }
 
-    // Serene empty canvas with zero suggestion clutter; tapping dismisses keyboard
-    private val emptyBackdropView = View(context)
+    // Serene empty canvas with time-aware poetic greeting; tapping dismisses keyboard
+    private val emptyBackdropView = FrameLayout(context).apply {
+        clipChildren = false
+        clipToPadding = false
+    }
+    private val emptyGreetingContainer = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        gravity = Gravity.CENTER_HORIZONTAL
+        setPadding(dp(32f), dp(12f), dp(32f), dp(12f))
+        isClickable = false
+        isFocusable = false
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+    }
+    private val emptyGreetingQuoteView = TextView(context).apply {
+        gravity = Gravity.CENTER
+        typeface = fontMedium
+        includeFontPadding = false
+        maxWidth = dp(328f)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            breakStrategy = LineBreaker.BREAK_STRATEGY_BALANCED
+            hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
+        }
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
 
     private val topScrimView = TopFadeScrimView(context).apply {
         isClickable = false
@@ -528,6 +601,7 @@ class SessionTabView(
     private val bottomScrimView = BottomFadeScrimView(context).apply {
         isClickable = false
         isFocusable = false
+        maxAlpha = 0.98f
     }
 
     // Floating Liquid Glass Top Chrome: [ (= / ←)   Centered Title   (Right Action) ]
@@ -568,7 +642,7 @@ class SessionTabView(
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             isAutoHandwritingEnabled = false
         }
-        hint = "在聊天中查找…"
+        hint = L("在聊天中查找…", "Find in chat…")
         textSize = 13.5f
         typeface = fontRegular
         background = null
@@ -582,7 +656,7 @@ class SessionTabView(
     }
     private val inChatPrevBtn = TextView(context).apply {
         text = "↑"
-        contentDescription = "上一处匹配"
+        contentDescription = L("上一处匹配", "Previous match")
         textSize = 14f
         typeface = fontMedium
         minWidth = dp(36f)
@@ -592,7 +666,7 @@ class SessionTabView(
     }
     private val inChatNextBtn = TextView(context).apply {
         text = "↓"
-        contentDescription = "下一处匹配"
+        contentDescription = L("下一处匹配", "Next match")
         textSize = 14f
         typeface = fontMedium
         minWidth = dp(36f)
@@ -601,13 +675,18 @@ class SessionTabView(
         setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
     }
     private val inChatCloseBtn = ImageView(context).apply {
-        contentDescription = "关闭查找"
+        contentDescription = L("关闭查找", "Close find")
         setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
     }
 
-    // Bottom Zero-Layout-Pass GPU Morph Composer
+    // Bottom Zero-Layout-Pass GPU Morph Composer (ChatGPT-calibrated 48dp collapsed pill & 18dp side margins)
     private val composerWrapper = FrameLayout(context).apply {
-        setPadding(dp(14f), dp(4f), dp(14f), dp(6f))
+        setPadding(
+            dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP),
+            dp(BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP),
+            dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP),
+            dp(BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP),
+        )
         clipChildren = false
         clipToPadding = false
     }
@@ -680,18 +759,33 @@ class SessionTabView(
         },
         onDetachSubagent = { subagent ->
             if (AppStore.detachSubagent(subagent.id)) {
-                Toast.makeText(context, "已分离「${subagent.title}」为独立会话", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    L("已分离「${subagent.title}」为独立会话", "Detached \"${subagent.title}\" as standalone chat"),
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
         },
         onArchiveSubagent = { subagent ->
             if (AppStore.archiveSubagent(subagent.id)) {
-                Toast.makeText(context, "已归档「${subagent.title}」", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    L("已归档「${subagent.title}」", "Archived \"${subagent.title}\""),
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
         },
         onArchiveFinished = {
             val count = AppStore.archiveFinishedSubagents(targetChatSession().id)
             if (count > 0) {
-                Toast.makeText(context, "已归档 $count 个已完成的 subagent", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    L(
+                        "已归档 $count 个已完成的 subagent",
+                        "Archived $count finished subagent${if (count == 1) "" else "s"}",
+                    ),
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
         },
     )
@@ -700,20 +794,20 @@ class SessionTabView(
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             isAutoHandwritingEnabled = false
         }
-        hint = "询问 Milo"
+        hint = L("询问 Milo", "Ask Milo")
         textSize = 15.5f
         typeface = fontRegular
         background = null
-        minHeight = dp(94f)
+        minHeight = dp(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
         maxLines = 5
         gravity = Gravity.TOP or Gravity.START
-        setPadding(dp(16f), dp(14f), dp(16f), dp(50f))
+        setPadding(dp(16f), dp(13f), dp(16f), dp(46f))
     }
 
     private val bottomActionRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10f), 0, dp(7f), 0)
+        setPadding(dp(8f), 0, dp(7f), 0)
         isClickable = false
         isFocusable = false
     }
@@ -749,7 +843,7 @@ class SessionTabView(
     }
     private val runningStopBtn = FrameLayout(context).apply {
         visibility = View.GONE
-        contentDescription = "停止生成"
+        contentDescription = L("停止生成", "Stop generating")
     }
     private val runningStopIcon = ImageView(context)
 
@@ -759,7 +853,7 @@ class SessionTabView(
     private val scrollToBottomBtn = LiquidGlassFrameLayout(context).apply {
         visibility = View.GONE
         alpha = 0f
-        contentDescription = "回到底部"
+        contentDescription = L("回到底部", "Scroll to bottom")
     }
     private val scrollToBottomIcon = ImageView(context)
 
@@ -821,13 +915,13 @@ class SessionTabView(
                 ChatSubPage.PROJECTS_HUB -> {
                     MonochromeDialog.showCreateProject(context) { name, desc ->
                         val proj = AppStore.createProject(name = name, subtitle = desc, fromProjectsHub = true)
-                        Toast.makeText(context, "已创建项目「${proj.name}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
                     }
                 }
                 ChatSubPage.SCHEDULED_TASKS -> {
                     MonochromeDialog.showScheduledTaskEditor(context) { title, prompt, cadence, timeLabel, targetSessionId ->
                         val task = AppStore.createScheduledTask(title, prompt, cadence, timeLabel, targetSessionId)
-                        Toast.makeText(context, "已创建定时任务「${task.title}」", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, L("已创建定时任务「${task.title}」", "Created scheduled task \"${task.title}\""), Toast.LENGTH_SHORT).show()
                     }
                 }
                 ChatSubPage.PROJECT_OVERVIEW -> {
@@ -969,6 +1063,17 @@ class SessionTabView(
             syncFloatingComposerOverlays()
         }
 
+        emptyGreetingContainer.addView(
+            emptyGreetingQuoteView,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+        emptyBackdropView.addView(
+            emptyGreetingContainer,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+        )
         emptyBackdropView.setOnClickListener {
             composerSubagentsTrackView.collapseIfExpanded()
             if (lastImeFraction > 0.05f ||
@@ -1044,7 +1149,7 @@ class SessionTabView(
             },
         )
 
-        plusBtn.addView(plusIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+        plusBtn.addView(plusIcon, LayoutParams(dp(18.5f), dp(18.5f), Gravity.CENTER))
         plusBtn.setOnClickListener { btn ->
             HapticsEngine.selectionTick(btn)
             if (!lastImeAnimating && morphFraction < 0.5f) {
@@ -1176,7 +1281,7 @@ class SessionTabView(
             }
             com.nexusai.app.MainActivity.ensurePermission(context, android.Manifest.permission.RECORD_AUDIO) { granted ->
                 if (!granted) {
-                    com.nexusai.app.ui.components.MiloToast.show(context, "需要麦克风权限才能使用语音输入")
+                    com.nexusai.app.ui.components.MiloToast.show(context, L("需要麦克风权限才能使用语音输入", "Microphone permission required for voice input"))
                     return@ensurePermission
                 }
                 val myToken = ++voiceSessionToken
@@ -1187,7 +1292,7 @@ class SessionTabView(
                     animateFallbackMorph(1f)
                 }
                 applyVoiceVisualState()
-                com.nexusai.app.ui.components.MiloToast.show(context, "请说话，再次点击结束")
+                com.nexusai.app.ui.components.MiloToast.show(context, L("请说话，再次点击结束", "Speak now, tap again to finish"))
                 speechController.startListening(
                     onPartial = { partial ->
                         if (voiceSessionToken != myToken) return@startListening
@@ -1220,17 +1325,17 @@ class SessionTabView(
                         if (voiceSessionToken != myToken) return@startListening
                         isVoiceListening = false
                         applyVoiceVisualState()
-                        com.nexusai.app.ui.components.MiloToast.show(context, err)
+                        com.nexusai.app.ui.components.MiloToast.show(context, MiloL10n.localize(err))
                     },
                 )
             }
         }
 
-        micBtn.addView(micIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+        micBtn.addView(micIcon, LayoutParams(dp(18.5f), dp(18.5f), Gravity.CENTER))
         micBtn.setOnClickListener { toggleVoiceDictation(it) }
 
-        actionCircleBtn.addView(actionCircleIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
-        runningStopBtn.addView(runningStopIcon, LayoutParams(dp(15f), dp(15f), Gravity.CENTER))
+        actionCircleBtn.addView(actionCircleIcon, LayoutParams(dp(17f), dp(17f), Gravity.CENTER))
+        runningStopBtn.addView(runningStopIcon, LayoutParams(dp(14f), dp(14f), Gravity.CENTER))
 
         fun submitComposerWithBehavior(triggerView: View, explicitBehavior: String?) {
             if (isVoiceListening) {
@@ -1250,11 +1355,19 @@ class SessionTabView(
             }
             if (text.isBlank() && attachmentsToSend.isEmpty()) return
             if (AppStore.hasFailedAttachments(attachmentsToSend)) {
-                Toast.makeText(context, "有附件上传失败，请点击重试或移除后再发送", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    L("有附件上传失败，请点击重试或移除后再发送", "Some attachments failed to upload; retry or remove them first"),
+                    Toast.LENGTH_SHORT,
+                ).show()
                 return
             }
             if (AppStore.hasUploadingAttachments(attachmentsToSend)) {
-                Toast.makeText(context, "附件正在上传中，请等待上传完成后再发送", Toast.LENGTH_SHORT).show()
+                Toast.makeText(
+                    context,
+                    L("附件正在上传中，请等待上传完成后再发送", "Attachments are uploading; wait until complete"),
+                    Toast.LENGTH_SHORT,
+                ).show()
                 return
             }
             HapticsEngine.confirmAction(triggerView)
@@ -1302,7 +1415,7 @@ class SessionTabView(
                     }
                     Toast.makeText(
                         context,
-                        if (willSteer) "已发送实时引导" else "已加入待执行队列",
+                        if (willSteer) L("已发送实时引导", "Sent live steer") else L("已加入待执行队列", "Added to queue"),
                         Toast.LENGTH_SHORT,
                     ).show()
                 }
@@ -1319,7 +1432,7 @@ class SessionTabView(
             ) {
                 HapticsEngine.confirmAction(btn)
                 AppStore.stopSessionGeneration(targetChatSession().id)
-                Toast.makeText(context, "已停止生成", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, L("已停止生成", "Stopped generating"), Toast.LENGTH_SHORT).show()
             }
         }
         actionCircleBtn.setOnClickListener {
@@ -1339,7 +1452,7 @@ class SessionTabView(
             ) {
                 HapticsEngine.confirmAction(it)
                 AppStore.stopSessionGeneration(targetChatSession().id)
-                Toast.makeText(context, "已停止生成", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, L("已停止生成", "Stopped generating"), Toast.LENGTH_SHORT).show()
             } else {
                 toggleVoiceDictation(it)
             }
@@ -1358,42 +1471,42 @@ class SessionTabView(
         composerMiddleHost.addView(inlineModelTrigger)
         composerMiddleHost.addView(
             inlineContextTrigger,
-            LayoutParams(dp(32f), dp(36f)).apply {
+            LayoutParams(dp(30f), dp(34f)).apply {
                 marginStart = dp(2f)
             },
         )
-        bottomActionRow.addView(plusBtn, LinearLayout.LayoutParams(dp(40f), dp(48f)).apply { marginEnd = dp(2f) })
+        bottomActionRow.addView(plusBtn, LinearLayout.LayoutParams(dp(36f), dp(44f)).apply { marginEnd = dp(2f) })
         bottomActionRow.addView(
             composerMiddleHost,
             LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4f) },
         )
         bottomActionRow.addView(
             midTurnAltBtn,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(34f)).apply { marginEnd = dp(6f) },
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(32f)).apply { marginEnd = dp(5f) },
         )
         bottomActionRow.addView(
             runningStopBtn,
-            LinearLayout.LayoutParams(dp(36f), dp(36f)).apply {
+            LinearLayout.LayoutParams(dp(34f), dp(34f)).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 marginEnd = dp(5f)
             },
         )
-        bottomActionRow.addView(micBtn, LinearLayout.LayoutParams(dp(40f), dp(48f)).apply { marginEnd = dp(4f) })
+        bottomActionRow.addView(micBtn, LinearLayout.LayoutParams(dp(36f), dp(44f)).apply { marginEnd = dp(3f) })
         bottomActionRow.addView(
             actionCircleBtn,
-            LinearLayout.LayoutParams(dp(38f), dp(38f)).apply {
+            LinearLayout.LayoutParams(dp(34f), dp(34f)).apply {
                 gravity = Gravity.CENTER_VERTICAL
             },
         )
 
-        drawerTriggerBtn.contentDescription = if (isPushedWorkspace) "返回" else "打开会话列表"
-        newChatBtn.contentDescription = "新建对话"
-        sessionMoreBtn.contentDescription = "会话更多操作"
-        plusBtn.contentDescription = "添加附件"
-        micBtn.contentDescription = "语音输入"
-        runningStopBtn.contentDescription = "停止生成"
-        actionCircleBtn.contentDescription = "发送消息"
-        scrollToBottomBtn.contentDescription = "回到底部"
+        drawerTriggerBtn.contentDescription = if (isPushedWorkspace) L("返回", "Back") else L("打开会话列表", "Open sidebar")
+        newChatBtn.contentDescription = L("新建对话", "New Chat")
+        sessionMoreBtn.contentDescription = L("会话更多操作", "More chat options")
+        plusBtn.contentDescription = L("添加附件", "Add attachment")
+        micBtn.contentDescription = L("语音输入", "Voice input")
+        runningStopBtn.contentDescription = L("停止生成", "Stop generating")
+        actionCircleBtn.contentDescription = L("发送消息", "Send message")
+        scrollToBottomBtn.contentDescription = L("回到底部", "Scroll to bottom")
 
         composerCard.addView(composerInput, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         composerCard.addView(
@@ -1404,7 +1517,10 @@ class SessionTabView(
                 marginEnd = dp(12f)
             },
         )
-        composerCard.addView(bottomActionRow, LayoutParams(LayoutParams.MATCH_PARENT, dp(52f), Gravity.BOTTOM))
+        composerCard.addView(
+            bottomActionRow,
+            LayoutParams(LayoutParams.MATCH_PARENT, dp(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP), Gravity.BOTTOM),
+        )
         composerWrapper.addView(composerCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         composerSubagentsTrackView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -1448,22 +1564,22 @@ class SessionTabView(
         mainFrame.addView(
             composerSubagentsTrackView,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
-                marginStart = dp(14f)
-                marginEnd = dp(14f)
+                marginStart = dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP)
+                marginEnd = dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP)
             },
         )
         mainFrame.addView(
             queuedPromptsCard,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
-                marginStart = dp(14f)
-                marginEnd = dp(14f)
+                marginStart = dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP)
+                marginEnd = dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP)
             },
         )
         mainFrame.addView(
             slashPaletteCard,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM).apply {
-                marginStart = dp(14f)
-                marginEnd = dp(14f)
+                marginStart = dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP)
+                marginEnd = dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP)
             },
         )
         mainFrame.addView(
@@ -1527,6 +1643,7 @@ class SessionTabView(
             settingsOddView.setTopSafeInset(topPx)
             updateTopScrimHeight(topPx + if (isInChatSearchOpen) dp(168f) else dp(132f))
             updateListPadding()
+            syncEmptyGreetingPosition()
         }
     }
 
@@ -1600,10 +1717,31 @@ class SessionTabView(
     }
 
     private fun expandedWrapperHeightPx(): Int =
-        composerWrapper.height.let { if (it >= dp(90f)) it else dp(104f) }
+        composerWrapper.height.let {
+            if (it >= dp(86f)) it else dp(
+                BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP,
+            )
+        }
 
     private fun extraComposerExpandPx(): Int =
-        (expandedWrapperHeightPx() - dp(58f)).coerceAtLeast(dp(44f))
+        (
+            expandedWrapperHeightPx() - dp(
+                BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP,
+            )
+        ).coerceAtLeast(dp(42f))
+
+    private fun composerRestOffsetPx(navBottom: Int = lastNavBottom): Float {
+        val density = resources.displayMetrics.density
+        return if (isPushedWorkspace) {
+            BorderlessDockMath.computePushedComposerRestOffsetPx(navBottom, density)
+        } else {
+            BorderlessDockMath.computeDockedComposerRestOffsetPx(navBottom, density)
+        }
+    }
 
     private fun trackClearancePx(): Int {
         var extra = if (composerSubagentsTrackView.hasVisiblePills) dp(40f) else 0
@@ -1615,7 +1753,14 @@ class SessionTabView(
     }
 
     private fun restListBottomPad(): Int =
-        lastNavBottom + (if (isPushedWorkspace) dp(88f) else dp(152f)) + trackClearancePx() +
+        composerRestOffsetPx().roundToInt() +
+            dp(
+                BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP +
+                    14f,
+            ) +
+            trackClearancePx() +
             (if (isListPaddedForExpandedRest) extraComposerExpandPx() else 0)
 
     private fun openListBottomPad(imePx: Int): Int =
@@ -1687,12 +1832,17 @@ class SessionTabView(
         val composerImeFraction = if (searchOwnsIme) 0f else imeFraction
         val composerImeAnimating = if (searchOwnsIme) false else isAnimating
 
-        val restOffset = navBottom + if (isPushedWorkspace) dpF(4f) else dpF(68f)
-        val openTarget = max(upperImeBottom.toFloat(), restOffset)
+        val effectiveComposerFraction = if (!composerImeAnimating && composerImeBottom > navBottom + dp(60f) && composerImeFraction <= 0f) {
+            1f
+        } else {
+            composerImeFraction.coerceIn(0f, 1f)
+        }
+        val restOffset = composerRestOffsetPx(navBottom)
+        val openTarget = max(max(upperImeBottom.toFloat(), composerImeBottom.toFloat()), restOffset)
         val bottomOffset = when {
-            composerImeFraction <= 0f -> restOffset
-            composerImeBottom >= upperImeBottom -> max(composerImeBottom.toFloat(), restOffset)
-            else -> restOffset + composerImeFraction * (openTarget - restOffset)
+            effectiveComposerFraction <= 0f && composerImeBottom <= navBottom + dp(60f) -> restOffset
+            composerImeBottom >= upperImeBottom && composerImeBottom > navBottom + dp(60f) -> max(composerImeBottom.toFloat(), restOffset)
+            else -> restOffset + effectiveComposerFraction * (openTarget - restOffset)
         }
         val composerChanged = abs(composerWrapper.translationY + bottomOffset) > 0.25f
         if (composerChanged) {
@@ -1721,10 +1871,10 @@ class SessionTabView(
         val lockedMorph = when {
             !composerInput.text.isNullOrEmpty() || hasComposerExtras() || isModelSheetOpen || isPlusSheetOpen || manualExpanded -> 1f
             composerImeAnimating && isOpeningFlight && composerInput.hasFocus() ->
-                (openingStartMorph + (1f - openingStartMorph) * composerImeFraction).coerceIn(0f, 1f)
-            else -> composerImeFraction
+                (openingStartMorph + (1f - openingStartMorph) * effectiveComposerFraction).coerceIn(0f, 1f)
+            else -> effectiveComposerFraction
         }
-        val effectiveMorph = if (composerImeAnimating || composerImeFraction > 0f) {
+        val effectiveMorph = if (composerImeAnimating || effectiveComposerFraction > 0f) {
             fallbackAnimator?.cancel()
             applyMorphProgress(lockedMorph)
             lockedMorph
@@ -1747,7 +1897,7 @@ class SessionTabView(
             val imeDelta = (bottomOffset - restOffset).coerceAtLeast(0f)
             val liftScale = when {
                 hasFlightLiftScale || composerImeAnimating -> activeLiftScale
-                composerImeFraction > 0.01f -> computeLiftScale((openListBottomPad(max(composerImeBottom, upperImeBottom)) - restListBottomPad()).coerceAtLeast(1))
+                effectiveComposerFraction > 0.01f -> computeLiftScale((openListBottomPad(max(composerImeBottom, upperImeBottom)) - restListBottomPad()).coerceAtLeast(1))
                 unpaddedExtraDelta > 0.5f -> computeLiftScale(unpaddedExtraDelta.roundToInt())
                 else -> 0f
             }
@@ -1899,6 +2049,9 @@ class SessionTabView(
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
         if (w > 0) {
+            if (w != oldw && emptyBackdropView.visibility == View.VISIBLE) {
+                currentEmptyGreeting?.let { updateEmptyGreetingQuoteText(it) }
+            }
             syncFloatingComposerOverlays()
         }
     }
@@ -1908,10 +2061,12 @@ class SessionTabView(
         morphFraction = clamped
         composerCard.setMorph(clamped)
 
-        val cardHeight = composerCard.height.toFloat().let { if (it > 0f) it else dpF(94f) }
-        val maxTopInset = (cardHeight - dpF(52f)).coerceAtLeast(dpF(42f))
-        composerInput.translationY = (maxTopInset + dpF(1.5f)) * (1f - clamped)
-        composerInput.translationX = dpF(32f) * (1f - clamped)
+        val cardHeight = composerCard.height.toFloat().let {
+            if (it > 0f) it else dpF(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
+        }
+        val maxTopInset = (cardHeight - dpF(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP)).coerceAtLeast(dpF(42f))
+        composerInput.translationY = (maxTopInset + dpF(0.5f)) * (1f - clamped)
+        composerInput.translationX = dpF(28f) * (1f - clamped)
 
         val labelAlpha = ((clamped - 0.18f) / 0.82f).coerceIn(0f, 1f)
         val revealOffset = dpF(5f) * (1f - clamped)
@@ -1985,12 +2140,23 @@ class SessionTabView(
         updateScrollToBottomBtnVisibility()
     }
 
+    private fun localizeUploadProgress(raw: String): String {
+        if (!MiloL10n.isEnglish) return raw
+        return when {
+            raw == "准备中…" -> "Preparing…"
+            raw == "已上传" -> "Uploaded"
+            raw == "上传失败" -> "Upload failed"
+            raw.startsWith("上传中 ") -> "Uploading ${raw.removePrefix("上传中 ")}"
+            else -> MiloL10n.localize(raw)
+        }
+    }
+
     private fun rebuildComposerChips() {
         val p = AppStore.palette
         val isPlanMode = activePlanMode()
         val isMultiAgent = activeMultiAgentMode()
         val resolvedStaged = AppStore.resolveStagedAttachments(stagedAttachments)
-        val sig = ComposerChipsSig(isPlanMode, isMultiAgent, resolvedStaged, p.isDark)
+        val sig = ComposerChipsSig(isPlanMode, isMultiAgent, resolvedStaged, p.isDark, MiloL10n.isEnglish)
         if (lastChipsSig == sig) return
         lastChipsSig = sig
         composerChipsRow.removeAllViews()
@@ -2004,17 +2170,17 @@ class SessionTabView(
                 it.uploadStatus == AttachmentUploadStatus.FAILED
         }
         val desiredTopPad = when {
-            !hasChips -> dp(14f)
-            hasTallStatusChip -> dp(56f)
-            else -> dp(48f)
+            !hasChips -> dp(13f)
+            hasTallStatusChip -> dp(55f)
+            else -> dp(47f)
         }
         val desiredMinH = when {
-            !hasChips -> dp(94f)
-            hasTallStatusChip -> dp(138f)
-            else -> dp(130f)
+            !hasChips -> dp(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
+            hasTallStatusChip -> dp(134f)
+            else -> dp(126f)
         }
         if (composerInput.paddingTop != desiredTopPad || composerInput.minimumHeight != desiredMinH) {
-            composerInput.setPadding(dp(16f), desiredTopPad, dp(16f), dp(50f))
+            composerInput.setPadding(dp(16f), desiredTopPad, dp(16f), dp(46f))
             composerInput.minHeight = desiredMinH
         }
         if (!hasChips) return
@@ -2123,8 +2289,11 @@ class SessionTabView(
             )
             if (isUploading || isFailed) {
                 val sub = when {
-                    isFailed -> "${attachment?.formattedUploadProgressLabel() ?: "上传失败"} · 点按重试"
-                    else -> attachment?.formattedUploadProgressLabel() ?: "上传中…"
+                    isFailed -> {
+                        val rawLabel = attachment?.formattedUploadProgressLabel() ?: "上传失败"
+                        L("$rawLabel · 点按重试", "${localizeUploadProgress(rawLabel)} · Tap to retry")
+                    }
+                    else -> attachment?.formattedUploadProgressLabel()?.let { localizeUploadProgress(it) } ?: L("上传中…", "Uploading…")
                 }
                 textCol.addView(
                     TextView(context).apply {
@@ -2145,7 +2314,7 @@ class SessionTabView(
                         layoutParams = LinearLayout.LayoutParams(dp(12f), dp(12f)).apply {
                             marginStart = dp(4f)
                         }
-                        contentDescription = "已上传"
+                        contentDescription = L("已上传", "Uploaded")
                         setImageDrawable(AppIconDrawable(AppIcon.CHECK, if (p.isDark) 0xFF34D399.toInt() else 0xFF16A34A.toInt(), dpF(2.1f)))
                     },
                 )
@@ -2155,14 +2324,18 @@ class SessionTabView(
                         layoutParams = LinearLayout.LayoutParams(dp(12f), dp(12f)).apply {
                             marginStart = dp(4f)
                         }
-                        contentDescription = "点击重试上传"
+                        contentDescription = L("点击重试上传", "Tap to retry upload")
                         setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.danger, dpF(2.0f)))
                     },
                 )
             }
             val closeHit = FrameLayout(context).apply {
                 setPadding(dp(5f), dp(2f), dp(3f), dp(2f))
-                contentDescription = if (isUploading) "取消上传 ${attachment?.name.orEmpty()}" else "移除 ${attachment?.name ?: label}"
+                contentDescription = if (isUploading) {
+                    L("取消上传 ${attachment?.name.orEmpty()}", "Cancel upload ${attachment?.name.orEmpty()}")
+                } else {
+                    L("移除 ${attachment?.name ?: label}", "Remove ${attachment?.name ?: label}")
+                }
                 if (onTap != null) {
                     setOnClickListener {
                         HapticsEngine.selectionTick(it)
@@ -2208,7 +2381,7 @@ class SessionTabView(
         }
 
         if (isPlanMode) {
-            addChip(icon = AppIcon.PLAN, label = "计划模式", isAccent = true) {
+            addChip(icon = AppIcon.PLAN, label = L("计划模式", "Plan Mode"), isAccent = true) {
                 AppStore.setSessionPlanMode(false, targetSessionId = activeConfigSessionId())
                 if (!lastImeAnimating && lastImeFraction == 0f &&
                     composerInput.text.isNullOrEmpty() && !hasComposerExtras() && !composerInput.hasFocus()
@@ -2219,7 +2392,7 @@ class SessionTabView(
             }
         }
         if (isMultiAgent) {
-            addChip(icon = AppIcon.USERS, label = "多 Agent 协同", isAccent = true) {
+            addChip(icon = AppIcon.USERS, label = L("多 Agent 协同", "Multi-Agent"), isAccent = true) {
                 AppStore.setSessionMultiAgentMode(false, targetSessionId = activeConfigSessionId())
                 if (!lastImeAnimating && lastImeFraction == 0f &&
                     composerInput.text.isNullOrEmpty() && !hasComposerExtras() && !composerInput.hasFocus()
@@ -2287,14 +2460,18 @@ class SessionTabView(
         val isSessionRunningNow = !(isPushedWorkspace && AppStore.viewingProjectId != null) &&
             AppStore.isSessionOrChildRunning(session)
         val hintText = when {
-            isSessionRunningNow -> "运行中 · 发送将${if (AppStore.midTurnSendMode == MidTurnSendMode.STEER) "实时引导" else "加入队列"}…"
-            cfg.planMode && cfg.multiAgentMode -> "计划 + 多 Agent · 描述复杂目标…"
-            cfg.multiAgentMode -> "多 Agent 协同 · 描述需并行拆解的任务…"
-            cfg.planMode && viewingProj != null -> "计划模式 · 描述新任务目标…"
-            cfg.planMode -> "计划模式 · 输入任务目标…"
-            viewingProj != null -> "新聊天"
-            project != null -> "询问 ${project.name}"
-            else -> "询问 Milo"
+            isSessionRunningNow -> if (AppStore.midTurnSendMode == MidTurnSendMode.STEER) {
+                L("运行中 · 发送将实时引导…", "Running · Send will live-steer…")
+            } else {
+                L("运行中 · 发送将加入队列…", "Running · Send will queue…")
+            }
+            cfg.planMode && cfg.multiAgentMode -> L("计划 + 多 Agent · 描述复杂目标…", "Plan + Multi-Agent · Describe complex goal…")
+            cfg.multiAgentMode -> L("多 Agent 协同 · 描述需并行拆解的任务…", "Multi-Agent · Describe tasks to run in parallel…")
+            cfg.planMode && viewingProj != null -> L("计划模式 · 描述新任务目标…", "Plan Mode · Describe new task goal…")
+            cfg.planMode -> L("计划模式 · 输入任务目标…", "Plan Mode · Enter task goal…")
+            viewingProj != null -> L("新聊天", "New Chat")
+            project != null -> L("询问 ${project.name}", "Ask ${project.name}")
+            else -> L("询问 Milo", "Ask Milo")
         }
         if (lastAppliedHintText != hintText) {
             lastAppliedHintText = hintText
@@ -2305,6 +2482,7 @@ class SessionTabView(
 
         composerCard.setColors(p.composerBg, p.border)
 
+        plusBtn.contentDescription = L("添加附件", "Add attachment")
         plusIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.9f)))
         val triggerText = AppStore.composerModelTriggerText(cfg)
         val triggerKey = "${cfg.providerName}|${p.isDark}|${p.textPrimary}|$triggerText"
@@ -2331,10 +2509,10 @@ class SessionTabView(
         val p = AppStore.palette
         if (isVoiceListening) {
             micIcon.setImageDrawable(AppIconDrawable(AppIcon.MIC, 0xFFDC2626.toInt(), dpF(1.9f)))
-            micBtn.contentDescription = "停止语音输入"
+            micBtn.contentDescription = L("停止语音输入", "Stop voice input")
         } else {
             micIcon.setImageDrawable(AppIconDrawable(AppIcon.MIC, p.textPrimary, dpF(1.85f)))
-            micBtn.contentDescription = "语音输入"
+            micBtn.contentDescription = L("语音输入", "Voice input")
         }
         updateActionButtonVisual()
     }
@@ -2371,7 +2549,7 @@ class SessionTabView(
         }
         header.addView(
             TextView(context).apply {
-                text = "待执行队列 (${session.queuedPrompts.size})"
+                text = L("待执行队列 (${session.queuedPrompts.size})", "Queue (${session.queuedPrompts.size})")
                 textSize = 11.5f
                 typeface = fontSemibold
                 setTextColor(p.textSecondary)
@@ -2380,7 +2558,11 @@ class SessionTabView(
         )
         header.addView(
             TextView(context).apply {
-                text = if (AppStore.midTurnSendMode == MidTurnSendMode.STEER) "当前默认：引导" else "当前默认：排队"
+                text = if (AppStore.midTurnSendMode == MidTurnSendMode.STEER) {
+                    L("当前默认：引导", "Default: Steer")
+                } else {
+                    L("当前默认：排队", "Default: Queue")
+                }
                 textSize = 11f
                 typeface = fontRegular
                 setTextColor(p.textMuted)
@@ -2394,7 +2576,12 @@ class SessionTabView(
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(0, dp(5f), 0, dp(1f))
             }
-            val labelText = q.text.trim().ifEmpty { "[附件] ${q.attachments.firstOrNull()?.name.orEmpty()}" }
+            val labelText = q.text.trim().ifEmpty {
+                L(
+                    "[附件] ${q.attachments.firstOrNull()?.name.orEmpty()}",
+                    "[Attachment] ${q.attachments.firstOrNull()?.name.orEmpty()}",
+                )
+            }
             row.addView(
                 TextView(context).apply {
                     text = "• $labelText"
@@ -2408,7 +2595,7 @@ class SessionTabView(
             )
             row.addView(
                 TextView(context).apply {
-                    text = "引导"
+                    text = L("引导", "Steer")
                     textSize = 11f
                     typeface = fontMedium
                     setTextColor(p.accent)
@@ -2422,7 +2609,7 @@ class SessionTabView(
                     setOnClickListener { btn ->
                         HapticsEngine.confirmAction(btn)
                         AppStore.promoteSessionQueuedPromptToSteer(session.id, q.id)
-                        Toast.makeText(context, "已转为实时引导", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(context, L("已转为实时引导", "Promoted to live steer"), Toast.LENGTH_SHORT).show()
                     }
                 },
                 LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6f) },
@@ -2447,7 +2634,10 @@ class SessionTabView(
         if (session.queuedPrompts.size > 3) {
             queuedPromptsList.addView(
                 TextView(context).apply {
-                    text = "另有 ${session.queuedPrompts.size - 3} 条排队中…"
+                    text = L(
+                        "另有 ${session.queuedPrompts.size - 3} 条排队中…",
+                        "+${session.queuedPrompts.size - 3} more queued…",
+                    )
                     textSize = 11f
                     typeface = fontRegular
                     setTextColor(p.textMuted)
@@ -2516,7 +2706,7 @@ class SessionTabView(
         runningStopBtn.visibility = if (showRunningOverrides) View.VISIBLE else View.GONE
         micBtn.visibility = if (showRunningOverrides) View.GONE else View.VISIBLE
         if (showRunningOverrides) {
-            midTurnAltBtn.text = if (AppStore.midTurnSendMode == MidTurnSendMode.STEER) "排队" else "引导"
+            midTurnAltBtn.text = if (AppStore.midTurnSendMode == MidTurnSendMode.STEER) L("排队", "Queue") else L("引导", "Steer")
             midTurnAltBtn.setTextColor(p.accent)
             midTurnAltBtn.background = roundedBg(
                 fillColor = p.accentSoft,
@@ -2524,6 +2714,7 @@ class SessionTabView(
                 strokeWidthPx = dp(0.6f).coerceAtLeast(1),
                 strokeColor = ColorUtils.setAlphaComponent(p.accent, 85),
             )
+            runningStopBtn.contentDescription = L("停止生成", "Stop generating")
             runningStopBtn.background = circleBg(
                 fillColor = p.bgElevated,
                 strokeWidthPx = dp(0.75f).coerceAtLeast(1),
@@ -2535,17 +2726,17 @@ class SessionTabView(
             hasContent -> {
                 actionCircleBtn.background = circleBg(p.textPrimary)
                 actionCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.SEND_UP, p.bgSurface, dpF(2.1f)))
-                actionCircleBtn.contentDescription = "发送消息"
+                actionCircleBtn.contentDescription = L("发送消息", "Send message")
             }
             isVoiceListening -> {
                 actionCircleBtn.background = circleBg(0xFFDC2626.toInt())
                 actionCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.STOP, 0xFFFFFFFF.toInt(), dpF(1.85f)))
-                actionCircleBtn.contentDescription = "停止语音输入"
+                actionCircleBtn.contentDescription = L("停止语音输入", "Stop voice input")
             }
             isRunning -> {
                 actionCircleBtn.background = circleBg(p.textPrimary)
                 actionCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.STOP, p.bgSurface, dpF(1.85f)))
-                actionCircleBtn.contentDescription = "停止生成"
+                actionCircleBtn.contentDescription = L("停止生成", "Stop generating")
             }
             else -> {
                 actionCircleBtn.background = if (p.isDark) {
@@ -2554,16 +2745,25 @@ class SessionTabView(
                     circleBg(p.voiceCircleBg)
                 }
                 actionCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.VOICE, 0xFFFFFFFF.toInt(), dpF(1.9f)))
-                actionCircleBtn.contentDescription = "语音输入"
+                actionCircleBtn.contentDescription = L("语音输入", "Voice input")
             }
         }
     }
 
     private fun syncFloatingComposerOverlays() {
-        val cardH = composerCard.height.let { if (it > 0) it else dp(94f) }
-        val wrapperH = composerWrapper.height.let { if (it > 0) it else cardH + dp(10f) }
-        val collapsedInset = (cardH - dpF(52f)).coerceAtLeast(0f) * (1f - morphFraction)
-        val composerVisualTopOffset = composerWrapper.translationY - wrapperH + dpF(4f) + collapsedInset
+        val cardH = composerCard.height.let {
+            if (it > 0) it else dp(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
+        }
+        val wrapperH = composerWrapper.height.let {
+            if (it > 0) it else cardH + dp(
+                BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP,
+            )
+        }
+        val collapsedInset =
+            (cardH - dpF(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP)).coerceAtLeast(0f) * (1f - morphFraction)
+        val composerVisualTopOffset =
+            composerWrapper.translationY - wrapperH + dpF(BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP) + collapsedInset
         val trackReserve = if (composerSubagentsTrackView.visibility == View.VISIBLE && composerSubagentsTrackView.hasVisiblePills) {
             composerSubagentsTrackView.collapsedPillHeightPx.toFloat() + dpF(6f)
         } else {
@@ -2598,7 +2798,162 @@ class SessionTabView(
             }
             bottomScrimView.featherHeightDp = 24f + 14f * compAlpha
             bottomScrimView.updateAnchorTop(navOnlyAnchor + (compAnchor - navOnlyAnchor) * compAlpha)
+            syncEmptyGreetingPosition(
+                containerH = containerH,
+                composerVisualTopOffset = composerVisualTopOffset,
+                trackReserve = trackReserve,
+                queueReserve = queueReserve,
+            )
         }
+    }
+
+    private fun applyEmptyGreetingTransform() {
+        emptyGreetingContainer.alpha = (emptyGreetingEntryAlpha * emptyGreetingSpaceAlpha).coerceIn(0f, 1f)
+        emptyGreetingContainer.translationY = emptyGreetingSpaceOffsetY + emptyGreetingEntryOffsetY
+    }
+
+    private fun syncEmptyGreetingPosition(
+        containerH: Int = mainFrame.height,
+        composerVisualTopOffset: Float? = null,
+        trackReserve: Float = 0f,
+        queueReserve: Float = 0f,
+    ) {
+        if (emptyBackdropView.visibility != View.VISIBLE || containerH <= 0) return
+        val resolvedComposerTopOffset = composerVisualTopOffset ?: run {
+            val cardH = composerCard.height.let {
+                if (it > 0) it else dp(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
+            }
+            val wrapperH = composerWrapper.height.let {
+                if (it > 0) it else cardH + dp(
+                    BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP +
+                        BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP,
+                )
+            }
+            val collapsedInset =
+                (cardH - dpF(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP)).coerceAtLeast(0f) * (1f - morphFraction)
+            composerWrapper.translationY - wrapperH + dpF(BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP) + collapsedInset
+        }
+        val topBoundY = chatTopPadPx().toFloat()
+        val bottomBoundY = (containerH + resolvedComposerTopOffset - trackReserve - queueReserve).coerceAtLeast(topBoundY)
+        val freeSpan = (bottomBoundY - topBoundY).coerceAtLeast(0f)
+        val opticalCenterY = topBoundY + freeSpan * 0.46f
+        emptyGreetingSpaceOffsetY = opticalCenterY - containerH * 0.5f
+
+        val contentH = emptyGreetingContainer.height.let { if (it > 0) it.toFloat() else dpF(48f) }
+        emptyGreetingSpaceAlpha = when {
+            slashPaletteCard.visibility == View.VISIBLE -> 0f
+            freeSpan <= contentH + dpF(10f) -> 0f
+            freeSpan < contentH + dpF(42f) -> ((freeSpan - (contentH + dpF(10f))) / dpF(32f)).coerceIn(0f, 1f)
+            else -> 1f
+        }
+        applyEmptyGreetingTransform()
+    }
+
+    private fun updateEmptyGreetingQuoteText(greeting: EmptyChatGreeting) {
+        val availableWidth = (
+            (width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) - dp(64f)
+            ).coerceIn(dp(180f), dp(328f)).toFloat()
+        emptyGreetingQuoteView.maxWidth = availableWidth.roundToInt()
+        val formatted = MiloEmptyGreetingCatalog.formatForDisplayWidth(
+            text = greeting.text,
+            availableWidthPx = availableWidth,
+            measureSingleLineWidth = { s -> emptyGreetingQuoteView.paint.measureText(s) },
+        )
+        if (emptyGreetingQuoteView.text?.toString() != formatted) {
+            emptyGreetingQuoteView.text = formatted
+        }
+    }
+
+    private fun playEmptyGreetingEntrance() {
+        emptyGreetingAnimator?.cancel()
+        emptyGreetingEntryAlpha = 0f
+        emptyGreetingEntryOffsetY = dpF(6f)
+        applyEmptyGreetingTransform()
+        emptyGreetingAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = 260L
+            interpolator = DecelerateInterpolator(1.8f)
+            addUpdateListener { anim ->
+                val v = anim.animatedValue as Float
+                emptyGreetingEntryAlpha = v
+                emptyGreetingEntryOffsetY = dpF(6f) * (1f - v)
+                applyEmptyGreetingTransform()
+            }
+            start()
+        }
+    }
+
+    private fun bindEmptyGreeting(
+        session: ChatSession,
+        pal: ThemePalette,
+        isEnglish: Boolean,
+        fontScale: ChatFontScale,
+        forceRoll: Boolean = false,
+        animateRoll: Boolean = false,
+    ) {
+        val nowSlot = GreetingTimeSlot.fromHour(Calendar.getInstance().get(Calendar.HOUR_OF_DAY))
+        val seqNow = AppStore.emptyGreetingRefreshSeq
+        val needsRoll = forceRoll ||
+            currentEmptyGreeting == null ||
+            lastEmptyGreetingSeq != seqNow ||
+            lastBoundChatSessionId != session.id ||
+            lastBoundMessageCount > 0 ||
+            currentEmptyGreeting?.isEnglishUI != isEnglish ||
+            currentEmptyGreeting?.slot != nowSlot
+
+        val greeting = if (needsRoll) {
+            val prevText = currentEmptyGreeting?.text
+            MiloEmptyGreetingCatalog.pickForNow(
+                isEnglish = isEnglish,
+                excluding = prevText,
+            ).also {
+                currentEmptyGreeting = it
+                lastEmptyGreetingSeq = seqNow
+            }
+        } else {
+            currentEmptyGreeting!!
+        }
+
+        val dampedScale = 1f + (fontScale.scaleFactor - 1f) * 0.45f
+        val quoteColor = ColorUtils.setAlphaComponent(pal.textPrimary, if (pal.isDark) 238 else 232)
+
+        emptyGreetingQuoteView.setTextColor(quoteColor)
+        if (greeting.isLatinText) {
+            emptyGreetingQuoteView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 21.5f * dampedScale)
+            emptyGreetingQuoteView.letterSpacing = -0.01f
+            emptyGreetingQuoteView.setLineSpacing(dpF(7f), 1.0f)
+        } else {
+            emptyGreetingQuoteView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 23f * dampedScale)
+            emptyGreetingQuoteView.letterSpacing = 0.055f
+            emptyGreetingQuoteView.setLineSpacing(dpF(9f), 1.0f)
+        }
+        updateEmptyGreetingQuoteText(greeting)
+
+        emptyGreetingContainer.contentDescription = greeting.text
+
+        if (needsRoll && animateRoll && isAttachedToWindow && isShown) {
+            playEmptyGreetingEntrance()
+        } else if (emptyGreetingAnimator?.isRunning != true) {
+            emptyGreetingEntryAlpha = 1f
+            emptyGreetingEntryOffsetY = 0f
+        }
+        syncEmptyGreetingPosition()
+    }
+
+    fun refreshEmptyGreetingIfShowing(animate: Boolean = false) {
+        if (isFrozenForExit) return
+        val subPage = if (isPushedWorkspace) AppStore.chatSubPage else ChatSubPage.CHAT
+        val viewingProj = if (isPushedWorkspace) AppStore.viewingProjectId else null
+        if (subPage != ChatSubPage.CHAT || viewingProj != null) return
+        val session = targetChatSession()
+        if (session.messages.isNotEmpty()) return
+        bindEmptyGreeting(
+            session = session,
+            pal = AppStore.palette,
+            isEnglish = MiloL10n.isEnglish,
+            fontScale = AppStore.chatFontScale,
+            forceRoll = true,
+            animateRoll = animate,
+        )
     }
 
     private fun updateSlashCommandPalette() {
@@ -2613,6 +2968,7 @@ class SessionTabView(
             if (slashPaletteCard.visibility != View.GONE) {
                 slashPaletteCard.visibility = View.GONE
                 updateScrollToBottomBtnVisibility()
+                syncFloatingComposerOverlays()
             }
             return
         }
@@ -2634,9 +2990,9 @@ class SessionTabView(
                 (cmd == SlashCommandId.FAST && cfg.fastMode)
             val iconTint = if (isActiveToggle) p.accent else p.textSecondary
             val statusText = when {
-                cmd == SlashCommandId.PLAN && cfg.planMode -> "计划模式 · 已开"
-                cmd == SlashCommandId.AGENTS && cfg.multiAgentMode -> "多 Agent · 已开"
-                cmd == SlashCommandId.FAST && cfg.fastMode -> "Fast · 已开"
+                cmd == SlashCommandId.PLAN && cfg.planMode -> L("计划模式 · 已开", "Plan Mode · On")
+                cmd == SlashCommandId.AGENTS && cfg.multiAgentMode -> L("多 Agent · 已开", "Multi-Agent · On")
+                cmd == SlashCommandId.FAST && cfg.fastMode -> L("Fast · 已开", "Fast · On")
                 else -> cmd.title
             }
             val row = LinearLayout(context).apply {
@@ -2747,7 +3103,7 @@ class SessionTabView(
                 preselectedSessionId = preselectedId,
             ) { title, prompt, cadence, timeLabel, targetSessionId ->
                 val task = AppStore.createScheduledTask(title, prompt, cadence, timeLabel, targetSessionId)
-                Toast.makeText(context, "已创建定时任务「${task.title}」", Toast.LENGTH_SHORT).show()
+                Toast.makeText(context, L("已创建定时任务「${task.title}」", "Created scheduled task \"${task.title}\""), Toast.LENGTH_SHORT).show()
             }
             return
         }
@@ -2755,7 +3111,7 @@ class SessionTabView(
         val suppressChipFeedback = (outcome.commandId == SlashCommandId.PLAN && activePlanMode()) ||
             (outcome.commandId == SlashCommandId.AGENTS && activeMultiAgentMode())
         if (!feedback.isNullOrBlank() && !suppressChipFeedback) {
-            Toast.makeText(context, feedback, Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, MiloL10n.localize(feedback), Toast.LENGTH_SHORT).show()
         }
         if ((outcome.commandId == SlashCommandId.NEW || outcome.commandId == SlashCommandId.FORK) &&
             isPushedWorkspace && AppStore.viewingProjectId != null
@@ -3009,21 +3365,19 @@ class SessionTabView(
     private fun submitMessagesToAdapter(session: ChatSession = targetChatSession(), forceReset: Boolean = false) {
         val pal = AppStore.palette
         val isDark = pal.isDark
+        val isEnglish = MiloL10n.isEnglish
         val userBubbleColor = pal.userChatBubble
         val accentColor = pal.accent
         val fontScale = AppStore.chatFontScale
         val wrapCode = AppStore.codeWordWrap
         val activeSearch = inChatSearchInput.text?.toString()
-        val streamingAsstId = if (session.isRunning) {
-            session.messages.lastOrNull { !it.isUser && it.text.isBlank() }?.id
-                ?: session.messages.lastOrNull()?.takeIf { !it.isUser }?.id
-        } else {
-            null
-        }
+        val streamingAsstId = resolveStreamingAssistantId(session)
         val renderItems = session.messages.map { msg ->
             val matchQuery = if (msg.id == highlightMessageId) activeSearch else null
             val isStreaming = msg.id == streamingAsstId
             val isProcessExpanded = expandedProcessMsgIds.contains(msg.id)
+            val expandedGroupsForMsg = expandedToolGroupKeys.filter { it.startsWith("${msg.id}#") }.toSet()
+            val collapsedLiveGroupsForMsg = collapsedLiveToolGroupKeys.filter { it.startsWith("${msg.id}#") }.toSet()
             val streamStartUptimeMs = if (isStreaming) {
                 streamStartUptimeByMsgId.getOrPut(msg.id) { SystemClock.uptimeMillis() }
             } else {
@@ -3035,8 +3389,11 @@ class SessionTabView(
                 resolvedFallbackModel = session.modelName,
                 isStreaming = isStreaming,
                 processExpanded = isProcessExpanded,
+                expandedToolGroupKeys = expandedGroupsForMsg,
+                collapsedLiveGroupKeys = collapsedLiveGroupsForMsg,
                 streamStartUptimeMs = streamStartUptimeMs,
                 isDark = isDark,
+                isEnglish = isEnglish,
                 fontScale = fontScale,
                 codeWordWrap = wrapCode,
                 userBubbleColor = userBubbleColor,
@@ -3051,6 +3408,7 @@ class SessionTabView(
         val session = targetChatSession()
         val pal = AppStore.palette
         val isDark = pal.isDark
+        val isEnglish = MiloL10n.isEnglish
         val userBubbleColor = pal.userChatBubble
         val accentColor = pal.accent
         val fontScale = AppStore.chatFontScale
@@ -3066,12 +3424,26 @@ class SessionTabView(
             }
             recyclerView.visibility = View.GONE
             emptyBackdropView.visibility = View.VISIBLE
+            val shouldAnimateEmptyRoll = hasRenderedOnce && (
+                lastBoundMessageCount > 0 ||
+                    (lastBoundChatSessionId != null && lastBoundChatSessionId != session.id) ||
+                    (lastEmptyGreetingSeq != -1 && lastEmptyGreetingSeq != AppStore.emptyGreetingRefreshSeq)
+                )
+            bindEmptyGreeting(
+                session = session,
+                pal = pal,
+                isEnglish = isEnglish,
+                fontScale = fontScale,
+                forceRoll = false,
+                animateRoll = shouldAnimateEmptyRoll,
+            )
             messagesAdapter.submit(emptyList(), forceReset = true)
             lastBoundChatSessionId = session.id
             lastBoundMessageCount = 0
             lastBoundMessageSeq = session.messageSeq
             lastBoundIsRunning = session.isRunning
             lastBoundIsDark = isDark
+            lastBoundIsEnglish = isEnglish
             lastBoundFontScale = fontScale
             lastBoundCodeWordWrap = wrapCode
             lastBoundUserBubbleColor = userBubbleColor
@@ -3088,6 +3460,7 @@ class SessionTabView(
                 session.messages.forEach { animatedEntryMsgIds.add(it.id) }
             }
             val settingsChanged = lastBoundIsDark != isDark ||
+                lastBoundIsEnglish != isEnglish ||
                 lastBoundFontScale != fontScale ||
                 lastBoundCodeWordWrap != wrapCode ||
                 lastBoundUserBubbleColor != userBubbleColor ||
@@ -3102,11 +3475,9 @@ class SessionTabView(
                 lastBoundIsRunning != session.isRunning ||
                 settingsChanged
 
-            val streamingAsstMsg = if (session.isRunning) {
-                session.messages.lastOrNull { !it.isUser && it.text.isBlank() }
-                    ?: session.messages.lastOrNull()?.takeIf { !it.isUser }
-            } else {
-                null
+            val streamingAsstIdNow = resolveStreamingAssistantId(session)
+            val streamingAsstMsg = streamingAsstIdNow?.let { sid ->
+                session.messages.lastOrNull { it.id == sid }
             }
             if (pendingAcceptHapticMsgIds.isNotEmpty()) {
                 val trackedMsg = streamingAsstMsg?.takeIf { pendingAcceptHapticMsgIds.contains(it.id) }
@@ -3148,6 +3519,7 @@ class SessionTabView(
             lastBoundMessageSeq = session.messageSeq
             lastBoundIsRunning = session.isRunning
             lastBoundIsDark = isDark
+            lastBoundIsEnglish = isEnglish
             lastBoundFontScale = fontScale
             lastBoundCodeWordWrap = wrapCode
             lastBoundUserBubbleColor = userBubbleColor
@@ -3271,11 +3643,18 @@ class SessionTabView(
         val p = AppStore.palette
         inChatSearchBar.applyLiquidGlass(p.isDark, dpF(21f), 9f)
         inChatSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textMuted, dpF(1.8f)))
+        inChatSearchInput.hint = L("在聊天中查找…", "Find in chat…")
         inChatSearchInput.setTextColor(p.textPrimary)
         inChatSearchInput.setHintTextColor(p.textMuted)
         inChatSearchCountView.setTextColor(p.textMuted)
+        if (searchMatchHits.isEmpty() && !inChatSearchInput.text.isNullOrBlank()) {
+            inChatSearchCountView.text = L("0 命中", "0 hits")
+        }
+        inChatPrevBtn.contentDescription = L("上一处匹配", "Previous match")
         inChatPrevBtn.setTextColor(p.textSecondary)
+        inChatNextBtn.contentDescription = L("下一处匹配", "Next match")
         inChatNextBtn.setTextColor(p.textSecondary)
+        inChatCloseBtn.contentDescription = L("关闭查找", "Close find")
         inChatCloseBtn.setImageDrawable(AppIconDrawable(AppIcon.CLOSE_CIRCLE, p.textMuted, dpF(1.75f)))
     }
 
@@ -3318,7 +3697,7 @@ class SessionTabView(
         searchMatchHits = hits
         if (searchMatchHits.isEmpty()) {
             currentMatchCursor = 0
-            inChatSearchCountView.text = "0 命中"
+            inChatSearchCountView.text = L("0 命中", "0 hits")
             highlightMessageId = null
             submitMessagesToAdapter(forceReset = false)
             return
@@ -3472,6 +3851,9 @@ class SessionTabView(
             isPopChatToProj || isPopProjToHub || isPopHubToChat || isPopTasksToChat || isPopSettingsToChat ||
             isPopSettingsRoute
 
+        drawerTriggerBtn.contentDescription = if (isPushedWorkspace) L("返回", "Back") else L("打开会话列表", "Open sidebar")
+        sessionMoreBtn.contentDescription = L("会话更多操作", "More chat options")
+        scrollToBottomBtn.contentDescription = L("回到底部", "Scroll to bottom")
         if (lastTopChromeDark != p.isDark) {
             lastTopChromeDark = p.isDark
             drawerTriggerBtn.applyLiquidGlass(p.isDark, dpF(20f), 9f)
@@ -3500,13 +3882,13 @@ class SessionTabView(
             headerTitleView.setTextColor(p.textPrimary)
             when (subPage) {
                 ChatSubPage.PROJECTS_HUB -> {
-                    headerTitleView.text = "项目"
+                    headerTitleView.text = L("项目", "Projects")
                     showNewChatBtn = true
                     showMoreBtn = false
                     newChatIconKind = AppIcon.PLUS
                 }
                 ChatSubPage.SCHEDULED_TASKS -> {
-                    headerTitleView.text = "定时任务"
+                    headerTitleView.text = L("定时任务", "Scheduled Tasks")
                     showNewChatBtn = true
                     showMoreBtn = false
                     newChatIconKind = AppIcon.PLUS
@@ -3552,11 +3934,11 @@ class SessionTabView(
 
         if (showNewChatBtn) {
             newChatBtn.contentDescription = when {
-                !isPushedWorkspace -> "新建对话"
-                subPage == ChatSubPage.PROJECTS_HUB -> "新建项目"
-                subPage == ChatSubPage.SCHEDULED_TASKS -> "新建定时任务"
-                subPage == ChatSubPage.PROJECT_OVERVIEW -> "项目选项"
-                else -> "新建对话"
+                !isPushedWorkspace -> L("新建对话", "New Chat")
+                subPage == ChatSubPage.PROJECTS_HUB -> L("新建项目", "New Project")
+                subPage == ChatSubPage.SCHEDULED_TASKS -> L("新建定时任务", "New Scheduled Task")
+                subPage == ChatSubPage.PROJECT_OVERVIEW -> L("项目选项", "Project Options")
+                else -> L("新建对话", "New Chat")
             }
             val newKey = "${p.isDark}|${newChatIconKind.name}"
             if (lastNewChatGlassKey != newKey) {
@@ -3707,7 +4089,7 @@ class SessionTabView(
     private fun copyText(text: String) {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText("Milo", text))
-        Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, L("已复制", "Copied"), Toast.LENGTH_SHORT).show()
     }
 
     private fun insertSelectionIntoComposer(rawSelection: String) {
@@ -3755,6 +4137,7 @@ class SessionTabView(
         detachPinPreDrawListener()
         removeCallbacks(hardwareImeFallbackRunnable)
         fallbackAnimator?.cancel()
+        emptyGreetingAnimator?.cancel()
         navSpring.stop()
         releaseNavLayers()
         AnchoredPopover.dismissAll()
@@ -3766,63 +4149,71 @@ class SessionTabView(
         val items = buildList {
             if (msg.text.isNotBlank()) {
                 add(
-                    SessionContextMenu.MenuActionItem(icon = AppIcon.COPY, label = "复制文本") {
+                    SessionContextMenu.MenuActionItem(icon = AppIcon.COPY, label = L("复制文本", "Copy Text")) {
                         copyText(msg.text)
                     },
                 )
                 add(
-                    SessionContextMenu.MenuActionItem(icon = AppIcon.SELECT_TEXT, label = "选择文本") {
-                        BotSheets.showSelectTextSheet(context, "我", msg.text)
+                    SessionContextMenu.MenuActionItem(icon = AppIcon.SELECT_TEXT, label = L("选择文本", "Select Text")) {
+                        BotSheets.showSelectTextSheet(context, L("我", "Me"), msg.text)
                     },
                 )
             }
             add(
-                SessionContextMenu.MenuActionItem(icon = AppIcon.EDIT, label = "编辑并重发") {
+                SessionContextMenu.MenuActionItem(icon = AppIcon.EDIT, label = L("编辑并重发", "Edit & Resend")) {
                     if (session.isLocked) {
                         HapticsEngine.destructiveWarning(anchor)
-                        Toast.makeText(context, "会话已锁定，请先解锁后再编辑", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            L("会话已锁定，请先解锁后再编辑", "Chat is locked; unlock it before editing"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     } else {
                         MonochromeDialog.showTextValueEditorDialog(
                             context = context,
-                            title = "编辑消息并重发",
-                            fieldLabel = "消息内容",
+                            title = L("编辑消息并重发", "Edit Message & Resend"),
+                            fieldLabel = L("消息内容", "Message"),
                             initialValue = msg.text,
-                            hintText = "输入修改后的指令…",
-                            confirmLabel = "重新发送",
+                            hintText = L("输入修改后的指令…", "Enter updated prompt…"),
+                            confirmLabel = L("重新发送", "Resend"),
                             multiLine = true,
                         ) { edited ->
                             if (AppStore.editAndResendUserMessage(session.id, msg.id, edited)) {
-                                Toast.makeText(context, "已更新并重新发送", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, L("已更新并重新发送", "Updated and resent"), Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
                 },
             )
             add(
-                SessionContextMenu.MenuActionItem(icon = AppIcon.FORK, label = "从此节点分叉") {
+                SessionContextMenu.MenuActionItem(icon = AppIcon.FORK, label = L("从此节点分叉", "Fork from Here")) {
                     ForkSessionSheet.show(context, session, msg)
                 },
             )
             add(
                 SessionContextMenu.MenuActionItem(
                     icon = AppIcon.TRASH,
-                    label = "删除消息",
+                    label = L("删除消息", "Delete Message"),
                     isDestructive = true,
                     showDividerAbove = true,
                 ) {
                     if (session.isLocked) {
                         HapticsEngine.destructiveWarning(anchor)
-                        Toast.makeText(context, "会话已锁定，请先解锁后再删除消息", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            L("会话已锁定，请先解锁后再删除消息", "Chat is locked; unlock it before deleting messages"),
+                            Toast.LENGTH_SHORT,
+                        ).show()
                     } else {
                         MonochromeDialog.showConfirmDestructive(
                             context = context,
-                            title = "删除消息",
-                            message = "确定要永久删除这条消息吗？删除后无法恢复。",
-                            confirmLabel = "删除",
+                            title = L("删除消息", "Delete Message"),
+                            message = L("确定要永久删除这条消息吗？删除后无法恢复。", "Permanently delete this message? This cannot be undone."),
+                            confirmLabel = L("删除", "Delete"),
                         ) {
                             if (AppStore.deleteChatMessage(session.id, msg.id)) {
                                 HapticsEngine.confirmAction(anchor)
-                                Toast.makeText(context, "已删除消息", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, L("已删除消息", "Message deleted"), Toast.LENGTH_SHORT).show()
                             }
                         }
                     }
@@ -3842,8 +4233,11 @@ class SessionTabView(
         val resolvedFallbackModel: String,
         val isStreaming: Boolean = false,
         val processExpanded: Boolean = false,
+        val expandedToolGroupKeys: Set<String> = emptySet(),
+        val collapsedLiveGroupKeys: Set<String> = emptySet(),
         val streamStartUptimeMs: Long = 0L,
         val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
         val fontScale: ChatFontScale,
         val codeWordWrap: Boolean,
         val userBubbleColor: Int,
@@ -3921,6 +4315,7 @@ class SessionTabView(
             private var lastMdVisibleForMsgId: String? = null
             private var lastActionsSig: String? = null
             private var lastBoundRenderItem: ChatRenderItem? = null
+            private var lastTimelineSlotKeys: List<String> = emptyList()
 
             private var assistantSlotsReady = false
             private lateinit var headerHost: FrameLayout
@@ -3979,6 +4374,7 @@ class SessionTabView(
                 lastCardsSig = null
                 lastActionsSig = null
                 lastBoundRenderItem = null
+                lastTimelineSlotKeys = emptyList()
             }
 
             private fun buildMessageAttachmentsView(
@@ -4205,7 +4601,7 @@ class SessionTabView(
                 }
                 mdBodyCol = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
-                    setPadding(dp(2f), dp(11f), dp(2f), 0)
+                    setPadding(dp(2f), dp(10f), dp(2f), 0)
                 }
                 cardsHost = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
@@ -4224,7 +4620,7 @@ class SessionTabView(
                 root.addView(
                     traceHost,
                     LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(8f)
+                        topMargin = dp(7f)
                     },
                 )
                 root.addView(
@@ -4268,9 +4664,21 @@ class SessionTabView(
                 if (!assistantSlotsReady) return
                 val msg = item.message
                 val thinkingRaw = msg.thinkingText?.trim().orEmpty()
-                val steps = msg.processSteps
-                val hasProcessTrace = item.isStreaming || thinkingRaw.isNotEmpty() || steps.isNotEmpty()
+                val steps = filterDisplayProcessSteps(msg.processSteps)
+                val timelinePlan = buildMessageTimelineSegments(
+                    msgId = msg.id,
+                    displayedText = rawText,
+                    steps = steps,
+                    isStreaming = item.isStreaming,
+                    fullTextLengthCodePoints = msg.text.codePointCount(0, msg.text.length),
+                )
+                val hasProcessTrace = if (timelinePlan.hasInlineTools) {
+                    thinkingRaw.isNotEmpty() || timelinePlan.legacyTopSteps.isNotEmpty()
+                } else {
+                    item.isStreaming || thinkingRaw.isNotEmpty() || timelinePlan.legacyTopSteps.isNotEmpty()
+                }
                 renderMarkdownAndWaiting(
+                    renderItem = item,
                     displayedText = rawText,
                     codeSnippet = codeSnippet,
                     codeLanguage = codeLanguage,
@@ -4278,11 +4686,14 @@ class SessionTabView(
                     isStreaming = item.isStreaming,
                     hasProcessTrace = hasProcessTrace,
                     processExpanded = item.processExpanded,
-                    hasThinkingOrSteps = thinkingRaw.isNotEmpty() || steps.isNotEmpty(),
+                    thinkingRaw = thinkingRaw,
+                    steps = steps,
+                    timelinePlan = timelinePlan,
                 )
             }
 
             private fun renderMarkdownAndWaiting(
+                renderItem: ChatRenderItem,
                 displayedText: String,
                 codeSnippet: String?,
                 codeLanguage: String?,
@@ -4290,22 +4701,29 @@ class SessionTabView(
                 isStreaming: Boolean,
                 hasProcessTrace: Boolean,
                 processExpanded: Boolean,
-                hasThinkingOrSteps: Boolean,
+                thinkingRaw: String,
+                steps: List<BotProcessStep>,
+                timelinePlan: MessageTimelinePlan,
             ) {
                 val p = AppStore.palette
-                if (displayedText.isBlank() && isStreaming) {
+                val hasThinkingOrSteps = thinkingRaw.isNotEmpty() || steps.isNotEmpty()
+                val hasVisibleSegments = timelinePlan.segments.isNotEmpty() || !codeSnippet.isNullOrBlank()
+
+                if (!hasVisibleSegments && isStreaming) {
                     mdBodyCol.animate().cancel()
                     mdBodyCol.alpha = 1f
                     mdBodyCol.translationY = 0f
                     mdBodyCol.visibility = View.GONE
                     streamingFooterRow.visibility = View.GONE
                     streamingFooterRow.bind("", p, active = false)
-                    if (!(hasProcessTrace && processExpanded && hasThinkingOrSteps)) {
-                        val waitLabel = if (hasThinkingOrSteps) {
-                            "正在推进任务并整理回复…"
-                        } else {
-                            "正在推理中…"
-                        }
+                    val waitLabel = resolveBottomStreamingHint(
+                        isStreaming = true,
+                        displayedText = displayedText,
+                        thinkingRaw = thinkingRaw,
+                        steps = steps,
+                        hasInlineTools = timelinePlan.hasInlineTools,
+                    )
+                    if (waitLabel != null && !(hasProcessTrace && processExpanded && hasThinkingOrSteps)) {
                         waitingStatusRow.visibility = View.VISIBLE
                         waitingStatusRow.bind(waitLabel, p, active = true, textSizeSp = 13.5f)
                     } else {
@@ -4317,17 +4735,37 @@ class SessionTabView(
                     waitingStatusRow.bind("", p, active = false)
                     val wasHidden = mdBodyCol.visibility != View.VISIBLE
                     mdBodyCol.visibility = View.VISIBLE
-                    ChatMarkdownRenderer.renderInto(
-                        container = mdBodyCol,
-                        text = displayedText,
-                        extraCodeSnippet = codeSnippet,
-                        extraCodeLang = codeLanguage,
-                        highlightQuery = highlightQuery,
-                        selectableText = !isStreaming,
-                        askLabel = "询问 Milo",
-                        onAskAboutSelection = { selected -> insertSelectionIntoComposer(selected) },
-                        onCopyCode = { copyText(it) },
-                    )
+
+                    if (!timelinePlan.hasInlineTools) {
+                        if (lastTimelineSlotKeys.isNotEmpty()) {
+                            mdBodyCol.removeAllViews()
+                            lastTimelineSlotKeys = emptyList()
+                        }
+                        ChatMarkdownRenderer.renderInto(
+                            container = mdBodyCol,
+                            text = displayedText,
+                            extraCodeSnippet = codeSnippet,
+                            extraCodeLang = codeLanguage,
+                            highlightQuery = highlightQuery,
+                            selectableText = !isStreaming,
+                            askLabel = L("询问 Milo", "Ask Milo"),
+                            onAskAboutSelection = { selected -> insertSelectionIntoComposer(selected) },
+                            onCopyCode = { copyText(it) },
+                        )
+                    } else {
+                        renderSegmentedTimeline(
+                            renderItem = renderItem,
+                            plan = timelinePlan,
+                            extraCodeSnippet = codeSnippet,
+                            extraCodeLang = codeLanguage,
+                            highlightQuery = highlightQuery,
+                            isStreaming = isStreaming,
+                            thinkingRaw = thinkingRaw,
+                            allSteps = steps,
+                            palette = p,
+                        )
+                    }
+
                     if (wasHidden && isStreaming && lastMdVisibleForMsgId != boundMsgId && ValueAnimator.areAnimatorsEnabled()) {
                         lastMdVisibleForMsgId = boundMsgId
                         mdBodyCol.animate().cancel()
@@ -4344,12 +4782,156 @@ class SessionTabView(
                         mdBodyCol.alpha = 1f
                         mdBodyCol.translationY = 0f
                     }
-                    if (isStreaming) {
+
+                    val footerHint = resolveBottomStreamingHint(
+                        isStreaming = isStreaming,
+                        displayedText = displayedText,
+                        thinkingRaw = thinkingRaw,
+                        steps = steps,
+                        hasInlineTools = timelinePlan.hasInlineTools,
+                    )
+                    if (footerHint != null) {
                         streamingFooterRow.visibility = View.VISIBLE
-                        streamingFooterRow.bind("正在继续推理并生成…", p, active = true, textSizeSp = 12.5f)
+                        streamingFooterRow.bind(footerHint, p, active = true, textSizeSp = 12.5f)
                     } else {
                         streamingFooterRow.visibility = View.GONE
                         streamingFooterRow.bind("", p, active = false)
+                    }
+                }
+            }
+
+            private fun renderSegmentedTimeline(
+                renderItem: ChatRenderItem,
+                plan: MessageTimelinePlan,
+                extraCodeSnippet: String?,
+                extraCodeLang: String?,
+                highlightQuery: String?,
+                isStreaming: Boolean,
+                thinkingRaw: String,
+                allSteps: List<BotProcessStep>,
+                palette: ThemePalette,
+            ) {
+                val segs = plan.segments
+                val lastTextIdx = segs.indexOfLast { it is TimelineSegment.TextChunk }
+                val needsStandaloneCode = !extraCodeSnippet.isNullOrBlank() && lastTextIdx < 0
+                val desiredKeys = buildList {
+                    segs.forEachIndexed { idx, seg ->
+                        when (seg) {
+                            is TimelineSegment.TextChunk -> add("md:$idx")
+                            is TimelineSegment.ToolGroup -> add("tg:${seg.groupKey}")
+                        }
+                    }
+                    if (needsStandaloneCode) add("md:code")
+                }
+
+                if (lastTimelineSlotKeys != desiredKeys) {
+                    val existingCards = mutableMapOf<String, InlineToolGroupCardView>()
+                    val existingMdCols = mutableMapOf<String, LinearLayout>()
+                    for (i in 0 until mdBodyCol.childCount) {
+                        val child = mdBodyCol.getChildAt(i)
+                        val key = child.tag as? String ?: continue
+                        if (child is InlineToolGroupCardView) {
+                            existingCards[key] = child
+                        } else if (child is LinearLayout) {
+                            existingMdCols[key] = child
+                        }
+                    }
+                    mdBodyCol.removeAllViews()
+                    desiredKeys.forEachIndexed { slotIdx, key ->
+                        val v: View = if (key.startsWith("tg:")) {
+                            existingCards[key] ?: InlineToolGroupCardView(context).apply {
+                                tag = key
+                                onToggleExpand = { groupKey, currentlyExpanded, isLiveGroup ->
+                                    if (isLiveGroup) {
+                                        if (currentlyExpanded) {
+                                            collapsedLiveToolGroupKeys.add(groupKey)
+                                        } else {
+                                            collapsedLiveToolGroupKeys.remove(groupKey)
+                                        }
+                                    } else {
+                                        if (currentlyExpanded) {
+                                            expandedToolGroupKeys.remove(groupKey)
+                                        } else {
+                                            expandedToolGroupKeys.add(groupKey)
+                                        }
+                                    }
+                                    if (recyclerView.isComputingLayout) {
+                                        recyclerView.post { submitMessagesToAdapter(forceReset = false) }
+                                    } else {
+                                        submitMessagesToAdapter(forceReset = false)
+                                    }
+                                }
+                            }
+                        } else {
+                            existingMdCols[key] ?: LinearLayout(context).apply {
+                                orientation = LinearLayout.VERTICAL
+                                tag = key
+                            }
+                        }
+                        mdBodyCol.addView(
+                            v,
+                            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                                if (slotIdx > 0) topMargin = if (key.startsWith("tg:")) dp(10f) else dp(10f)
+                            },
+                        )
+                    }
+                    lastTimelineSlotKeys = desiredKeys
+                }
+
+                segs.forEachIndexed { idx, seg ->
+                    val child = mdBodyCol.getChildAt(idx) ?: return@forEachIndexed
+                    when (seg) {
+                        is TimelineSegment.TextChunk -> {
+                            val mdSlot = child as? LinearLayout ?: return@forEachIndexed
+                            val attachSnippet = idx == lastTextIdx
+                            ChatMarkdownRenderer.renderInto(
+                                container = mdSlot,
+                                text = seg.text,
+                                extraCodeSnippet = if (attachSnippet) extraCodeSnippet else null,
+                                extraCodeLang = if (attachSnippet) extraCodeLang else null,
+                                highlightQuery = highlightQuery,
+                                selectableText = !isStreaming,
+                                askLabel = L("询问 Milo", "Ask Milo"),
+                                onAskAboutSelection = { selected -> insertSelectionIntoComposer(selected) },
+                                onCopyCode = { copyText(it) },
+                            )
+                        }
+                        is TimelineSegment.ToolGroup -> {
+                            val card = child as? InlineToolGroupCardView ?: return@forEachIndexed
+                            val isLiveGroup = isStreaming && seg.steps.any {
+                                resolveEffectiveStepStatus(it, parentIsStreaming = true) == "running"
+                            }
+                            val expanded = if (isLiveGroup) {
+                                !renderItem.collapsedLiveGroupKeys.contains(seg.groupKey)
+                            } else {
+                                renderItem.expandedToolGroupKeys.contains(seg.groupKey)
+                            }
+                            card.bind(
+                                groupKey = seg.groupKey,
+                                steps = seg.steps,
+                                allMessageSteps = allSteps,
+                                thinkingText = thinkingRaw,
+                                parentIsStreaming = isStreaming,
+                                isExpanded = expanded,
+                                palette = palette,
+                            )
+                        }
+                    }
+                }
+                if (needsStandaloneCode) {
+                    val codeSlot = mdBodyCol.getChildAt(segs.size) as? LinearLayout
+                    if (codeSlot != null) {
+                        ChatMarkdownRenderer.renderInto(
+                            container = codeSlot,
+                            text = "",
+                            extraCodeSnippet = extraCodeSnippet,
+                            extraCodeLang = extraCodeLang,
+                            highlightQuery = highlightQuery,
+                            selectableText = !isStreaming,
+                            askLabel = L("询问 Milo", "Ask Milo"),
+                            onAskAboutSelection = { selected -> insertSelectionIntoComposer(selected) },
+                            onCopyCode = { copyText(it) },
+                        )
                     }
                 }
             }
@@ -4474,17 +5056,18 @@ class SessionTabView(
                     ?: msg.modelTag?.takeIf { !it.contains("·") }
                     ?: renderItem.resolvedFallbackModel
                 val rawEffortFromTag = tagParts.firstOrNull {
-                    it.startsWith("思考:") || it.startsWith("推理:")
+                    it.startsWith("思考:") || it.startsWith("推理:") ||
+                        it.startsWith("Thinking:") || it.startsWith("Reasoning:")
                 }?.substringAfter(":")?.trim()?.takeIf { it.isNotEmpty() }
                 val rawEffort = msg.effortLabel?.trim()?.takeIf { it.isNotEmpty() } ?: rawEffortFromTag
                 val resolvedEffort = rawEffort?.let { raw ->
                     ReasoningEffort.entries
                         .firstOrNull { it.name.equals(raw, ignoreCase = true) }
                         ?.labelForProvider(resolvedProvider)
-                        ?: raw
+                        ?: MiloL10n.localize(raw)
                 }
 
-                val headerSig = "$resolvedProvider|$resolvedModel|${resolvedEffort.orEmpty()}|${p.isDark}"
+                val headerSig = "$resolvedProvider|$resolvedModel|${resolvedEffort.orEmpty()}|${p.isDark}|${MiloL10n.isEnglish}"
                 if (lastHeaderSig != headerSig) {
                     lastHeaderSig = headerSig
                     headerHost.removeAllViews()
@@ -4544,7 +5127,7 @@ class SessionTabView(
                         )
                         headerPill.addView(
                             TextView(context).apply {
-                                text = "推理 $resolvedEffort"
+                                text = L("思考 · $resolvedEffort", "Thinking · $resolvedEffort")
                                 textSize = 11.5f
                                 typeface = fontMedium
                                 setTextColor(p.textSecondary)
@@ -4563,8 +5146,29 @@ class SessionTabView(
                 }
 
                 val thinkingRaw = msg.thinkingText?.trim().orEmpty()
-                val steps = msg.processSteps
-                val hasProcessTrace = renderItem.isStreaming || thinkingRaw.isNotEmpty() || steps.isNotEmpty()
+                val steps = filterDisplayProcessSteps(msg.processSteps)
+                val displayedText = if (renderItem.isStreaming && streamingPacerMsgId == msg.id) {
+                    var end = streamingDisplayedLen.coerceIn(0, msg.text.length)
+                    if (end in 1 until msg.text.length && Character.isHighSurrogate(msg.text[end - 1])) {
+                        end -= 1
+                    }
+                    if (end >= msg.text.length) msg.text else msg.text.substring(0, end)
+                } else {
+                    msg.text
+                }
+                val timelinePlan = buildMessageTimelineSegments(
+                    msgId = msg.id,
+                    displayedText = displayedText,
+                    steps = steps,
+                    isStreaming = renderItem.isStreaming,
+                    fullTextLengthCodePoints = msg.text.codePointCount(0, msg.text.length),
+                )
+                val topTraceSteps = timelinePlan.legacyTopSteps
+                val hasProcessTrace = if (timelinePlan.hasInlineTools) {
+                    thinkingRaw.isNotEmpty() || topTraceSteps.isNotEmpty()
+                } else {
+                    renderItem.isStreaming || thinkingRaw.isNotEmpty() || topTraceSteps.isNotEmpty()
+                }
                 if (!hasProcessTrace) {
                     if (traceHost.visibility != View.GONE) {
                         traceHost.visibility = View.GONE
@@ -4573,23 +5177,29 @@ class SessionTabView(
                     if (traceHost.visibility != View.VISIBLE) {
                         traceHost.visibility = View.VISIBLE
                     }
+                    val midTextStepsRunning = timelinePlan.hasInlineTools &&
+                        timelinePlan.segments.filterIsInstance<TimelineSegment.ToolGroup>().any { grp ->
+                            grp.steps.any { resolveEffectiveStepStatus(it, parentIsStreaming = true) == "running" }
+                        }
+                    val topTraceStreaming = renderItem.isStreaming && !midTextStepsRunning
                     val traceInfo = computeTraceHeaderPresentation(
-                        isStreaming = renderItem.isStreaming,
+                        isStreaming = topTraceStreaming,
                         msgText = msg.text,
                         thinkingRaw = thinkingRaw,
-                        steps = steps,
+                        steps = topTraceSteps,
                     )
                     traceCardView.bind(
                         msgId = msg.id,
-                        isStreaming = renderItem.isStreaming,
+                        isStreaming = topTraceStreaming,
                         isExpanded = renderItem.processExpanded,
                         traceTitle = traceInfo.title,
                         rightMeta = traceInfo.rightMeta,
                         isFatalError = traceInfo.isFatalError,
                         thinkingRaw = thinkingRaw,
-                        steps = steps,
+                        steps = topTraceSteps,
                         streamStartUptimeMs = renderItem.streamStartUptimeMs,
                         palette = p,
+                        allMessageSteps = steps,
                     )
                 }
 
@@ -4616,16 +5226,8 @@ class SessionTabView(
                     }
                 }
 
-                val displayedText = if (renderItem.isStreaming && streamingPacerMsgId == msg.id) {
-                    var end = streamingDisplayedLen.coerceIn(0, msg.text.length)
-                    if (end in 1 until msg.text.length && Character.isHighSurrogate(msg.text[end - 1])) {
-                        end -= 1
-                    }
-                    if (end >= msg.text.length) msg.text else msg.text.substring(0, end)
-                } else {
-                    msg.text
-                }
                 renderMarkdownAndWaiting(
+                    renderItem = renderItem,
                     displayedText = displayedText,
                     codeSnippet = msg.codeSnippet,
                     codeLanguage = msg.codeLanguage,
@@ -4633,7 +5235,9 @@ class SessionTabView(
                     isStreaming = renderItem.isStreaming,
                     hasProcessTrace = hasProcessTrace,
                     processExpanded = renderItem.processExpanded,
-                    hasThinkingOrSteps = thinkingRaw.isNotEmpty() || steps.isNotEmpty(),
+                    thinkingRaw = thinkingRaw,
+                    steps = steps,
+                    timelinePlan = timelinePlan,
                 )
 
                 val appCard = msg.approvalCard
@@ -4645,7 +5249,7 @@ class SessionTabView(
                     }
                     lastCardsSig = null
                 } else {
-                    val cardsSig = "${msg.id}|${appCard?.hashCode()}|${diffCard?.hashCode()}|${p.isDark}"
+                    val cardsSig = "${msg.id}|${appCard?.hashCode()}|${diffCard?.hashCode()}|${p.isDark}|${MiloL10n.isEnglish}"
                     cardsHost.visibility = View.VISIBLE
                     if (lastCardsSig != cardsSig) {
                         lastCardsSig = cardsSig
@@ -4662,7 +5266,7 @@ class SessionTabView(
                             }
                             topRow.addView(
                                 TextView(context).apply {
-                                    text = "权限审批 · ${appCard.riskLabel}"
+                                    text = L("权限审批 · ${appCard.riskLabel}", "Approval · ${MiloL10n.localize(appCard.riskLabel)}")
                                     textSize = 11.5f
                                     typeface = fontSemibold
                                     setTextColor(p.warning)
@@ -4675,9 +5279,9 @@ class SessionTabView(
                                 ApprovalDecision.PENDING -> p.warning
                             }
                             val decText = when (appCard.decision) {
-                                ApprovalDecision.APPROVED -> "已批准"
-                                ApprovalDecision.REJECTED -> "已拒绝"
-                                ApprovalDecision.PENDING -> "待确认"
+                                ApprovalDecision.APPROVED -> L("已批准", "Approved")
+                                ApprovalDecision.REJECTED -> L("已拒绝", "Rejected")
+                                ApprovalDecision.PENDING -> L("待确认", "Pending")
                             }
                             topRow.addView(
                                 TextView(context).apply {
@@ -4690,7 +5294,7 @@ class SessionTabView(
                             cardBox.addView(topRow)
                             cardBox.addView(
                                 TextView(context).apply {
-                                    text = appCard.title
+                                    text = MiloL10n.localize(appCard.title)
                                     textSize = 13.5f
                                     typeface = fontSemibold
                                     setTextColor(p.textPrimary)
@@ -4738,13 +5342,16 @@ class SessionTabView(
                                             for (i in 0 until btnRow.childCount) btnRow.getChildAt(i).isEnabled = false
                                             btnRow.alpha = 0.5f
                                         } else {
-                                            com.nexusai.app.ui.components.MiloToast.show(context, "当前未连接电脑，请恢复连接后再试")
+                                            com.nexusai.app.ui.components.MiloToast.show(
+                                                context,
+                                                L("当前未连接电脑，请恢复连接后再试", "Not connected to host; reconnect and try again"),
+                                            )
                                         }
                                     }
                                 }
-                                btnRow.addView(approvalButton("允许", primary = true, approve = true))
+                                btnRow.addView(approvalButton(L("允许", "Allow"), primary = true, approve = true))
                                 btnRow.addView(
-                                    approvalButton("拒绝", primary = false, approve = false),
+                                    approvalButton(L("拒绝", "Deny"), primary = false, approve = false),
                                     LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                                         leftMargin = dp(8f)
                                     },
@@ -4775,7 +5382,7 @@ class SessionTabView(
                             }
                             headerRow.addView(
                                 TextView(context).apply {
-                                    text = "代码变更摘要"
+                                    text = L("代码变更摘要", "Code Changes")
                                     textSize = 11.5f
                                     typeface = fontSemibold
                                     setTextColor(p.accent)
@@ -4784,7 +5391,10 @@ class SessionTabView(
                             )
                             headerRow.addView(
                                 TextView(context).apply {
-                                    text = "${diffCard.files.size} 个文件"
+                                    text = L(
+                                        "${diffCard.files.size} 个文件",
+                                        if (diffCard.files.size == 1) "1 file" else "${diffCard.files.size} files",
+                                    )
                                     textSize = 11.5f
                                     typeface = fontRegular
                                     setTextColor(p.textMuted)
@@ -4794,7 +5404,7 @@ class SessionTabView(
                             if (diffCard.summary.isNotBlank()) {
                                 diffBox.addView(
                                     TextView(context).apply {
-                                        text = diffCard.summary
+                                        text = MiloL10n.localize(diffCard.summary)
                                         textSize = 13f
                                         typeface = fontRegular
                                         setTextColor(p.textPrimary)
@@ -4858,7 +5468,7 @@ class SessionTabView(
                     lastActionsSig = null
                 } else {
                     actionsHost.visibility = View.VISIBLE
-                    val actionsSig = "${msg.id}|${msg.text.length}|${msg.text.hashCode()}|${msg.codeSnippet.orEmpty().hashCode()}|${msg.codeLanguage.orEmpty()}|${p.isDark}|${p.accent}|$resolvedModel"
+                    val actionsSig = "${msg.id}|${msg.text.length}|${msg.text.hashCode()}|${msg.codeSnippet.orEmpty().hashCode()}|${msg.codeLanguage.orEmpty()}|${p.isDark}|${p.accent}|$resolvedModel|${MiloL10n.isEnglish}"
                     if (lastActionsSig != actionsSig) {
                         lastActionsSig = actionsSig
                         actionsHost.removeAllViews()
@@ -4920,7 +5530,7 @@ class SessionTabView(
                         }
 
                         var copyResetRunnable: Runnable? = null
-                        val copyBtn = makeActionIconBtn(AppIcon.COPY, "复制内容", isFirst = true, strokeDp = 1.7f) { btn, iv ->
+                        val copyBtn = makeActionIconBtn(AppIcon.COPY, L("复制内容", "Copy"), isFirst = true, strokeDp = 1.7f) { btn, iv ->
                             HapticsEngine.confirmAction(btn)
                             copyText(fullCopy)
                             iv.setImageDrawable(AppIconDrawable(AppIcon.CHECK, p.accent, dpF(1.9f)))
@@ -4931,24 +5541,32 @@ class SessionTabView(
                             copyResetRunnable = restore
                             btn.postDelayed(restore, 1200L)
                         }
-                        val selectTextBtn = makeActionIconBtn(AppIcon.SELECT_TEXT, "选择文本") { btn, _ ->
+                        val selectTextBtn = makeActionIconBtn(AppIcon.SELECT_TEXT, L("选择文本", "Select text")) { btn, _ ->
                             HapticsEngine.selectionTick(btn)
                             collapseComposer()
                             BotSheets.showSelectTextSheet(context, resolvedModel, fullCopy)
                         }
-                        val regenerateBtn = makeActionIconBtn(AppIcon.REFRESH, "重新生成") { btn, _ ->
+                        val regenerateBtn = makeActionIconBtn(AppIcon.REFRESH, L("重新生成", "Regenerate")) { btn, _ ->
                             val curSess = targetChatSession()
                             if (curSess.isLocked) {
                                 HapticsEngine.destructiveWarning(btn)
-                                Toast.makeText(context, "会话已锁定，请先解锁后再重新生成", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(
+                                    context,
+                                    L("会话已锁定，请先解锁后再重新生成", "Chat is locked; unlock it before regenerating"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
                             } else if (AppStore.regenerateAssistantMessage(curSess.id, msg.id)) {
                                 HapticsEngine.confirmAction(btn)
                             } else {
                                 HapticsEngine.destructiveWarning(btn)
-                                Toast.makeText(context, "当前无法重新生成此回复", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(
+                                    context,
+                                    L("当前无法重新生成此回复", "Cannot regenerate this reply right now"),
+                                    Toast.LENGTH_SHORT,
+                                ).show()
                             }
                         }
-                        val forkBtn = makeActionIconBtn(AppIcon.FORK, "创建分支") { btn, _ ->
+                        val forkBtn = makeActionIconBtn(AppIcon.FORK, L("创建分支", "Fork chat")) { btn, _ ->
                             btn.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                             collapseComposer()
                             ForkSessionSheet.show(context, targetChatSession(), msg)
@@ -4973,7 +5591,7 @@ class SessionTabView(
 
 /**
  * Zero-requestLayout morphing card whose background rect & outline shadow interpolate smoothly
- * between a 52dp single-line capsule and a full 2-row composer card on the GPU.
+ * between a 48dp ChatGPT-proportioned single-line capsule and a full 2-row composer card on the GPU.
  */
 internal class ComposerMorphCard(context: Context) : FrameLayout(context) {
 
@@ -4983,7 +5601,7 @@ internal class ComposerMorphCard(context: Context) : FrameLayout(context) {
     private var currentTopInset = 0f
     val collapsedTopInsetPx: Float
         get() = currentTopInset
-    private var currentRadius = context.dpF(26f)
+    private var currentRadius = context.dpF(BorderlessDockMath.COMPOSER_COLLAPSED_RADIUS_DP)
     private val bgDrawable = MorphDrawable(context.dpF(0.75f).coerceAtLeast(1f))
 
     init {
@@ -5000,7 +5618,7 @@ internal class ComposerMorphCard(context: Context) : FrameLayout(context) {
             }
         }
         clipToOutline = true
-        applySoftShadow(this, 7f)
+        applySoftShadow(this, 6f)
     }
 
     fun setColors(fillColor: Int, strokeColor: Int) {
@@ -5011,14 +5629,15 @@ internal class ComposerMorphCard(context: Context) : FrameLayout(context) {
 
     fun setMorph(t: Float) {
         morph = t.coerceIn(0f, 1f)
-        val maxInset = (height - dpF(52f)).coerceAtLeast(0f)
+        val maxInset = (height - dpF(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP)).coerceAtLeast(0f)
         currentTopInset = maxInset * (1f - morph)
-        currentRadius = dpF(26f) + (dpF(23f) - dpF(26f)) * morph
+        val collapsedR = dpF(BorderlessDockMath.COMPOSER_COLLAPSED_RADIUS_DP)
+        currentRadius = collapsedR + (dpF(22f) - collapsedR) * morph
         bgDrawable.topInset = currentTopInset
         bgDrawable.radius = currentRadius
         bgDrawable.invalidateSelf()
         invalidateOutline()
-        elevation = dpF(7f + 2f * morph)
+        elevation = dpF(6f + 2f * morph)
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -5181,6 +5800,9 @@ internal class TopFadeScrimView(context: Context) : View(context) {
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         if (width <= 0 || height <= 0) return
+        if (!canvas.isHardwareAccelerated && Build.VERSION.SDK_INT >= 33 && fadePaint.shader is RuntimeShader) {
+            return
+        }
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), fadePaint)
     }
 }

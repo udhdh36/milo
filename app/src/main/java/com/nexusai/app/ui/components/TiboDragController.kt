@@ -10,7 +10,10 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.nexusai.app.core.AppIconDrawable
+import com.nexusai.app.core.BotAvatarDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -44,6 +47,8 @@ class TiboDragController(
     private var returnAnimX: ChoreographerSpringAnimator? = null
     private var returnAnimY: ChoreographerSpringAnimator? = null
 
+    var onDragStateChanged: ((Boolean) -> Unit)? = null
+
     val isDragging: Boolean
         get() = activeTile != null
 
@@ -54,6 +59,7 @@ class TiboDragController(
         rawY: Float,
     ) {
         cancelImmediately()
+        onDragStateChanged?.invoke(true)
         sourceView.parent?.requestDisallowInterceptTouchEvent(true)
         sourceView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
 
@@ -74,7 +80,7 @@ class TiboDragController(
 
         val p = AppStore.palette
         val badgeView = TextView(overlayRoot.context).apply {
-            text = "拖到底栏松手固定"
+            text = L("拖到底栏松手固定", "Drag to dock & release to pin")
             textSize = 10.5f
             typeface = fontMedium
             setTextColor(if (p.isDark) 0xFF0F0F12.toInt() else 0xFFFFFFFF.toInt())
@@ -100,18 +106,33 @@ class TiboDragController(
                 gravity = Gravity.CENTER_VERTICAL
             }
             val iconChip = FrameLayout(context).apply {
-                background = roundedBg((tile.accentColor and 0x00FFFFFF) or 0x1A000000, dpF(10f))
-                addView(
-                    ImageView(context).apply {
-                        layoutParams = FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER)
-                        setImageDrawable(AppIconDrawable(tile.icon, tile.accentColor, dpF(1.9f)))
-                    },
-                )
+                if (tile.targetId == "feat_chief") {
+                    val (chiefStyle, chiefColor) = AppStore.chiefAvatarStyleAndColor()
+                    addView(
+                        ImageView(context).apply {
+                            layoutParams = FrameLayout.LayoutParams(dp(28f), dp(28f), Gravity.CENTER)
+                            scaleType = ImageView.ScaleType.FIT_XY
+                            setImageDrawable(
+                                BotAvatarDrawable(chiefStyle, chiefColor).apply {
+                                    compactReadabilityBoost = true
+                                },
+                            )
+                        },
+                    )
+                } else {
+                    background = roundedBg((tile.accentColor and 0x00FFFFFF) or 0x1A000000, dpF(10f))
+                    addView(
+                        ImageView(context).apply {
+                            layoutParams = FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER)
+                            setImageDrawable(AppIconDrawable(tile.icon, tile.accentColor, dpF(1.9f)))
+                        },
+                    )
+                }
             }
             topRow.addView(iconChip, LinearLayout.LayoutParams(dp(28f), dp(28f)).apply { marginEnd = dp(8f) })
             topRow.addView(
                 TextView(context).apply {
-                    text = tile.title
+                    text = MiloL10n.localize(tile.title)
                     textSize = 14.5f
                     typeface = fontMedium
                     setTextColor(p.textPrimary)
@@ -192,20 +213,20 @@ class TiboDragController(
         currentSlot = slot
         when {
             slot >= 0 -> {
-                dockView.setHoverSlot(slot, tile.title)
-                statusBadge?.text = "松手插入第 ${slot + 1} 格"
+                dockView.setHoverSlot(slot)
+                statusBadge?.text = L("松手插入第 ${slot + 1} 格", "Release to pin at slot ${slot + 1}")
                 statusBadge?.setTextColor(p.onAccent)
                 statusBadge?.background = roundedBg(p.accent, overlayRoot.dpF(10f))
             }
             slot == -2 -> {
                 dockView.setHoverSlot(-1)
-                statusBadge?.text = "底栏已满（最多 ${AppStore.MAX_DOCK_ITEMS} 项）"
+                statusBadge?.text = L("底栏已满（最多 ${AppStore.MAX_DOCK_ITEMS} 项）", "Dock full (max ${AppStore.MAX_DOCK_ITEMS} items)")
                 statusBadge?.setTextColor(0xFFFFFFFF.toInt())
                 statusBadge?.background = roundedBg(p.danger, overlayRoot.dpF(10f))
             }
             else -> {
                 dockView.setHoverSlot(-1)
-                statusBadge?.text = "拖到底栏松手固定"
+                statusBadge?.text = L("拖到底栏松手固定", "Drag to dock & release to pin")
                 statusBadge?.setTextColor(if (p.isDark) 0xFF0F0F12.toInt() else 0xFFFFFFFF.toInt())
                 statusBadge?.background = roundedBg(p.textPrimary, overlayRoot.dpF(10f))
             }
@@ -216,6 +237,7 @@ class TiboDragController(
         val dropSlot = currentSlot
         activeTile = null
         dockView.setHoverSlot(-1)
+        onDragStateChanged?.invoke(false)
 
         if (dropSlot >= 0) {
             val pinned = AppStore.pinTileToDock(tile, dropSlot)
@@ -266,6 +288,7 @@ class TiboDragController(
     }
 
     fun cancelImmediately() {
+        val wasDragging = activeTile != null
         returnAnimX?.stop()
         returnAnimY?.stop()
         floatingCard?.let { overlayRoot.removeView(it) }
@@ -274,5 +297,8 @@ class TiboDragController(
         activeTile = null
         currentSlot = -1
         dockView.setHoverSlot(-1)
+        if (wasDragging) {
+            onDragStateChanged?.invoke(false)
+        }
     }
 }

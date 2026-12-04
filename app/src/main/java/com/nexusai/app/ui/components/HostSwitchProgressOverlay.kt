@@ -29,6 +29,8 @@ import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HostOsLogoDrawable
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -62,6 +64,7 @@ object HostSwitchProgressOverlay {
     private var lastState: HostSwitchProgress? = null
     private var lastSeq: Long = -1L
     private var lastDark: Boolean? = null
+    private var lastEnglish: Boolean? = null
 
     fun update(context: Context, state: HostSwitchProgress) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -69,6 +72,7 @@ object HostSwitchProgressOverlay {
             return
         }
         val isDark = AppStore.palette.isDark
+        val isEnglish = MiloL10n.isEnglish
         if (!state.active || state.phase == HostSwitchPhase.IDLE) {
             if (rootRef?.get() != null) {
                 lastState = state
@@ -76,7 +80,7 @@ object HostSwitchProgressOverlay {
             }
             return
         }
-        if (lastState == state && lastDark == isDark && rootRef?.get()?.isAttachedToWindow == true) {
+        if (lastState == state && lastDark == isDark && lastEnglish == isEnglish && rootRef?.get()?.isAttachedToWindow == true) {
             return
         }
         val activity = context.findActivity()
@@ -100,6 +104,7 @@ object HostSwitchProgressOverlay {
         lastState = state
         lastSeq = state.seq
         lastDark = isDark
+        lastEnglish = isEnglish
     }
 
     fun dismissImmediately() {
@@ -267,7 +272,7 @@ object HostSwitchProgressOverlay {
             else -> p.textPrimary
         }
         osIcon.setImageDrawable(HostOsLogoDrawable(state.targetOsKind, tint))
-        label.text = state.detail.ifBlank { "正在切换至 ${state.targetHostName}…" }
+        label.text = localizeSwitchDetail(state.detail, state.targetHostName)
 
         when (state.phase) {
             HostSwitchPhase.DONE -> {
@@ -325,6 +330,36 @@ object HostSwitchProgressOverlay {
                 )
             }
             HostSwitchPhase.IDLE -> Unit
+        }
+    }
+
+    private fun localizeSwitchDetail(raw: String, targetHostName: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
+            return L("正在切换至 $targetHostName…", "Switching to $targetHostName…")
+        }
+        if (!MiloL10n.isEnglish) return trimmed
+        return when {
+            trimmed.startsWith("正在同步 ") && trimmed.endsWith(" 工作区…") -> {
+                val host = trimmed.removePrefix("正在同步 ").removeSuffix(" 工作区…")
+                "Syncing $host workspace…"
+            }
+            trimmed.startsWith("正在切换至 ") -> {
+                val host = trimmed.removePrefix("正在切换至 ").removeSuffix("…")
+                "Switching to $host…"
+            }
+            trimmed.startsWith("已秒切至 ") -> "Switched to ${trimmed.removePrefix("已秒切至 ")}"
+            trimmed.startsWith("已切换至 ") -> "Switched to ${trimmed.removePrefix("已切换至 ")}"
+            trimmed.startsWith("正在连接 ") -> {
+                val host = trimmed.removePrefix("正在连接 ").removeSuffix("…")
+                "Connecting to $host…"
+            }
+            trimmed.startsWith("无法连接 ") -> "Cannot connect to ${trimmed.removePrefix("无法连接 ")}"
+            trimmed.startsWith("连接 ") && trimmed.endsWith(" 超时") -> {
+                val host = trimmed.removePrefix("连接 ").removeSuffix(" 超时")
+                "Connection to $host timed out"
+            }
+            else -> MiloL10n.localize(trimmed)
         }
     }
 

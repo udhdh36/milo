@@ -460,8 +460,8 @@ fun topRoundedBg(
 fun applySoftShadow(view: View, elevationDp: Float) {
     view.elevation = view.dpF(elevationDp)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        view.outlineAmbientShadowColor = 0x16000000
-        view.outlineSpotShadowColor = 0x1E000000
+        view.outlineAmbientShadowColor = 0x1A000000
+        view.outlineSpotShadowColor = 0x20000000
     }
 }
 
@@ -1394,7 +1394,7 @@ class ReasoningOrbitalView(context: Context) : View(context) {
 open class ShimmerTextView(context: Context) : AppCompatTextView(context) {
 
     private var shimmerEnabled = false
-    private var baseTextColor: Int = 0xFF0D0D0F.toInt()
+    private var baseTextColor: Int = 0xFF0D0D0D.toInt()
     private var highlightTextColor: Int = 0xFF8E93A2.toInt()
     private var shimmerShader: LinearGradient? = null
     private val shimmerMatrix = Matrix()

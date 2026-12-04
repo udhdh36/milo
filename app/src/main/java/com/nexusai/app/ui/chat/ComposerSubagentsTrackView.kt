@@ -21,6 +21,8 @@ import com.nexusai.app.core.ActivityStatusView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.ProviderLogoDrawable
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -90,12 +92,12 @@ class ComposerSubagentsTrackView(
     }
     private val archiveFinishedIcon = ImageView(context)
     private val archiveFinishedLabel = TextView(context).apply {
-        text = "归档已完成"
+        text = L("归档已完成", "Archive Done")
         textSize = 12f
         typeface = fontMedium
     }
     private val collapsePanelBtn = FrameLayout(context).apply {
-        contentDescription = "收起 Subagent 面板"
+        contentDescription = L("收起 Subagent 面板", "Collapse subagent panel")
     }
     private val collapsePanelIcon = ImageView(context)
     private val expandedHeaderDivider = makeDivider(context, 0x14000000)
@@ -324,6 +326,20 @@ class ComposerSubagentsTrackView(
         expandedPanelCard.scaleY = 1f
     }
 
+    private fun localizeSubagentSegment(raw: String): String {
+        if (!MiloL10n.isEnglish) return raw
+        val m = Regex("""^(\d+)\s*个\s*(.+)$""").matchEntire(raw.trim())
+        if (m != null) {
+            val n = m.groupValues[1].toIntOrNull() ?: 0
+            val tail = m.groupValues[2].trim()
+            if (tail.equals("subagent", ignoreCase = true)) {
+                return if (n == 1) "1 subagent" else "$n subagents"
+            }
+            return "$n ${MiloL10n.localize(tail)}"
+        }
+        return MiloL10n.localize(raw)
+    }
+
     private fun rebuildPills() {
         val p = AppStore.palette
         val stroke = dp(0.75f).coerceAtLeast(1)
@@ -367,7 +383,7 @@ class ComposerSubagentsTrackView(
             )
             parentPill.addView(
                 TextView(context).apply {
-                    text = "返回 · ${parent.title}"
+                    text = L("返回 · ${parent.title}", "Back · ${parent.title}")
                     textSize = 12.5f
                     typeface = fontMedium
                     setTextColor(p.textPrimary)
@@ -429,7 +445,7 @@ class ComposerSubagentsTrackView(
                 }
                 subagentsPill.addView(
                     TextView(context).apply {
-                        text = seg.text
+                        text = localizeSubagentSegment(seg.text)
                         textSize = 12.5f
                         typeface = fontMedium
                         fontFeatureSettings = "tnum"
@@ -525,8 +541,10 @@ class ComposerSubagentsTrackView(
         archiveFinishedBtn.visibility = if (finishedCount > 0) View.VISIBLE else View.GONE
         archiveFinishedBtn.background = roundedBg(p.bgElevated, dpF(10f), stroke, p.border)
         archiveFinishedIcon.setImageDrawable(AppIconDrawable(AppIcon.ARCHIVE, p.textSecondary, dpF(1.75f)))
+        archiveFinishedLabel.text = L("归档已完成", "Archive Done")
         archiveFinishedLabel.setTextColor(p.textSecondary)
 
+        collapsePanelBtn.contentDescription = L("收起 Subagent 面板", "Collapse subagent panel")
         collapsePanelBtn.background = roundedBg(p.bgElevated, dpF(14f))
         collapsePanelIcon.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_DOWN, p.textSecondary, dpF(1.85f)))
 
@@ -609,10 +627,10 @@ class ComposerSubagentsTrackView(
             infoCol.addView(titleRow)
 
             val factParts = buildList {
-                sub.subagentRoleBadge?.takeIf { it.isNotBlank() }?.let { add(it) }
+                sub.subagentRoleBadge?.takeIf { it.isNotBlank() }?.let { add(MiloL10n.localize(it)) }
                 add(sub.modelName)
-                sub.isolationBadge?.takeIf { it.isNotBlank() }?.let { add(it) }
-                add(sub.durationLabel?.takeIf { it.isNotBlank() } ?: sub.subagentStatus.label)
+                sub.isolationBadge?.takeIf { it.isNotBlank() }?.let { add(MiloL10n.localize(it)) }
+                add(sub.durationLabel?.takeIf { it.isNotBlank() }?.let { MiloL10n.localize(it) } ?: sub.subagentStatus.label)
             }
             infoCol.addView(
                 TextView(context).apply {
@@ -647,14 +665,14 @@ class ComposerSubagentsTrackView(
                 (sub.isolationBadge?.contains("Worktree", ignoreCase = true) == true && sub.subagentStatus == SubAgentStatus.COMPLETED)
             if (hasWorktreeMergeTarget) {
                 val mergeBtn = FrameLayout(context).apply {
-                    contentDescription = "合并回主工作区"
+                    contentDescription = L("合并回主工作区", "Merge into main workspace")
                     background = roundedBg(p.bgElevated, dpF(10f))
                     setOnClickListener { btn ->
                         HapticsEngine.confirmAction(btn)
                         AppStore.mergeSubagentWorktree(sub.id) { ok, msg ->
                             com.nexusai.app.ui.components.MiloToast.show(
                                 context,
-                                if (ok) "已合并「${sub.title}」：$msg" else msg,
+                                if (ok) L("已合并「${sub.title}」：$msg", "Merged \"${sub.title}\": ${MiloL10n.localize(msg)}") else MiloL10n.localize(msg),
                             )
                         }
                     }
@@ -668,7 +686,7 @@ class ComposerSubagentsTrackView(
                 row.addView(mergeBtn, LayoutParams(dp(28f), dp(28f)).apply { marginEnd = dp(5f) })
             }
             val detachBtn = FrameLayout(context).apply {
-                contentDescription = "分离 subagent"
+                contentDescription = L("分离 subagent", "Detach subagent")
                 background = roundedBg(p.bgElevated, dpF(10f))
                 setOnClickListener { btn ->
                     HapticsEngine.selectionTick(btn)
@@ -682,7 +700,7 @@ class ComposerSubagentsTrackView(
                 )
             }
             val archiveBtn = FrameLayout(context).apply {
-                contentDescription = "归档 subagent"
+                contentDescription = L("归档 subagent", "Archive subagent")
                 background = roundedBg(p.bgElevated, dpF(10f))
                 setOnClickListener { btn ->
                     HapticsEngine.selectionTick(btn)

@@ -41,7 +41,9 @@ import com.nexusai.app.core.BotAvatarDrawable
 import com.nexusai.app.core.BotAvatarMood
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applyLiquidGlass
 import com.nexusai.app.core.applySoftShadow
@@ -56,6 +58,7 @@ import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.BotAvatarStyle
 import com.nexusai.app.model.BotChatHistoryItem
 import com.nexusai.app.model.BotContact
+import com.nexusai.app.model.BotProactiveMode
 import com.nexusai.app.model.BotConvKind
 import com.nexusai.app.model.BotConversation
 import com.nexusai.app.model.BotHistoryFilter
@@ -91,21 +94,28 @@ class BotProfileView(
     },
 ) : FrameLayout(context) {
 
-    private enum class ProfileSection(val title: String) {
-        OVERVIEW("联系人资料"),
-        SOUL("这个助手要帮你做什么？"),
-        MODEL_CONFIG("模型与权限"),
-        MEMORIES("长期记忆"),
-        SCHEDULE("定时汇报"),
-        CHAT_HISTORY("聊天记录"),
-        GROUP_MODE("讨论模式"),
+    private enum class ProfileSection(private val titleZh: String, private val titleEn: String) {
+        OVERVIEW("联系人资料", "Contact Info"),
+        SOUL("这个助手要帮你做什么？", "What should this Bot do?"),
+        MODEL_CONFIG("模型与权限", "Model & Permissions"),
+        MEMORIES("长期记忆", "Long-Term Memory"),
+        SCHEDULE("主动脉搏与定时", "Proactive & Schedule"),
+        CHAT_HISTORY("聊天记录", "Chat History"),
+        GROUP_MODE("讨论模式", "Discussion Mode");
+
+        val title: String get() = L(titleZh, titleEn)
     }
+
+    private fun localizeCronPreset(raw: String): String =
+        formatCronLabelForDisplay(raw, MiloL10n.isEnglish)
 
     private var currentBotId: String = ""
     private var currentGroupConvId: String = ""
     private var currentFormMode: BotOverlayForm? = null
     private var lastFormDarkMode: Boolean? = null
+    private var lastFormEnglish: Boolean? = null
     private var lastBoundDarkMode: Boolean? = null
+    private var lastBoundEnglish: Boolean? = null
 
     // Create Bot form draft state
     private var createBotName: String = ""
@@ -340,9 +350,9 @@ class BotProfileView(
     }
 
     private fun overviewHeaderTitle(): String = when (currentFormMode) {
-        BotOverlayForm.CREATE_BOT -> "创建助手"
-        BotOverlayForm.CREATE_GROUP -> "创建群聊"
-        null -> if (currentGroupConvId.isNotEmpty()) "群聊资料" else ProfileSection.OVERVIEW.title
+        BotOverlayForm.CREATE_BOT -> L("创建助手", "New Bot")
+        BotOverlayForm.CREATE_GROUP -> L("创建群聊", "New Group")
+        null -> if (currentGroupConvId.isNotEmpty()) L("群聊资料", "Group Info") else ProfileSection.OVERVIEW.title
     }
 
     fun resetToOverview() {
@@ -428,6 +438,7 @@ class BotProfileView(
             currentGroupConvId = ""
             currentFormMode = null
             lastFormDarkMode = null
+            lastFormEnglish = null
             currentBotId = botId
             resetToOverview()
         }
@@ -438,8 +449,10 @@ class BotProfileView(
         currentGroupConvId = ""
         currentFormMode = null
         val p = AppStore.palette
-        val themeChanged = lastBoundDarkMode != p.isDark
+        val curEnglish = MiloL10n.isEnglish
+        val themeChanged = lastBoundDarkMode != p.isDark || lastBoundEnglish != curEnglish
         lastBoundDarkMode = p.isDark
+        lastBoundEnglish = curEnglish
         val bot = AppStore.botById(botId) ?: return
 
         setBackgroundColor(p.bgPrimary)
@@ -489,6 +502,7 @@ class BotProfileView(
             currentBotId = ""
             currentFormMode = null
             lastFormDarkMode = null
+            lastFormEnglish = null
             currentGroupConvId = conversationId
             resetToOverview()
         }
@@ -499,8 +513,10 @@ class BotProfileView(
         currentBotId = ""
         currentFormMode = null
         val p = AppStore.palette
-        val themeChanged = lastBoundDarkMode != p.isDark
+        val curEnglish = MiloL10n.isEnglish
+        val themeChanged = lastBoundDarkMode != p.isDark || lastBoundEnglish != curEnglish
         lastBoundDarkMode = p.isDark
+        lastBoundEnglish = curEnglish
         setBackgroundColor(p.bgPrimary)
         overviewScroll.setBackgroundColor(p.bgPrimary)
         detailScroll.setBackgroundColor(p.bgPrimary)
@@ -508,7 +524,7 @@ class BotProfileView(
         sectionEdgeShadow.isDark = p.isDark
         backBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 6f)
         backIcon.setImageDrawable(AppIconDrawable(AppIcon.BACK, p.textPrimary, dpF(2.0f)))
-        topTitleView.text = if (currentSection == ProfileSection.OVERVIEW) "群聊资料" else currentSection.title
+        topTitleView.text = if (currentSection == ProfileSection.OVERVIEW) L("群聊资料", "Group Info") else currentSection.title
         topTitleView.setTextColor(p.textPrimary)
 
         rebuildGroupOverview(conv)
@@ -543,8 +559,9 @@ class BotProfileView(
 
     fun bindCreateBot() {
         val p = AppStore.palette
+        val curEnglish = MiloL10n.isEnglish
         val formChanged = currentFormMode != BotOverlayForm.CREATE_BOT || currentBotId.isNotEmpty() || currentGroupConvId.isNotEmpty()
-        val themeChanged = lastFormDarkMode != p.isDark
+        val themeChanged = lastFormDarkMode != p.isDark || lastFormEnglish != curEnglish
         if (formChanged) {
             currentBotId = ""
             currentGroupConvId = ""
@@ -574,19 +591,21 @@ class BotProfileView(
         sectionEdgeShadow.isDark = p.isDark
         backBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 6f)
         backIcon.setImageDrawable(AppIconDrawable(AppIcon.BACK, p.textPrimary, dpF(2.0f)))
-        topTitleView.text = "创建助手"
+        topTitleView.text = L("创建助手", "New Bot")
         topTitleView.setTextColor(p.textPrimary)
 
         if (formChanged || themeChanged) {
             lastFormDarkMode = p.isDark
+            lastFormEnglish = curEnglish
             rebuildCreateBotForm()
         }
     }
 
     fun bindCreateGroup() {
         val p = AppStore.palette
+        val curEnglish = MiloL10n.isEnglish
         val formChanged = currentFormMode != BotOverlayForm.CREATE_GROUP || currentBotId.isNotEmpty() || currentGroupConvId.isNotEmpty()
-        val themeChanged = lastFormDarkMode != p.isDark
+        val themeChanged = lastFormDarkMode != p.isDark || lastFormEnglish != curEnglish
         if (formChanged) {
             currentBotId = ""
             currentGroupConvId = ""
@@ -606,11 +625,12 @@ class BotProfileView(
         sectionEdgeShadow.isDark = p.isDark
         backBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 6f)
         backIcon.setImageDrawable(AppIconDrawable(AppIcon.BACK, p.textPrimary, dpF(2.0f)))
-        topTitleView.text = "创建群聊"
+        topTitleView.text = L("创建群聊", "New Group")
         topTitleView.setTextColor(p.textPrimary)
 
         if (formChanged || themeChanged) {
             lastFormDarkMode = p.isDark
+            lastFormEnglish = curEnglish
             rebuildCreateGroupForm()
         }
     }
@@ -750,7 +770,7 @@ class BotProfileView(
         }
         heroAvatarDrawable = heroDr
         val pokeActionHint = TextView(context).apply {
-            text = "戳戳头像互动"
+            text = L("戳戳头像互动", "Tap avatar to poke")
             textSize = 11.5f
             typeface = fontRegular
             setTextColor(p.textMuted)
@@ -761,16 +781,19 @@ class BotProfileView(
             ImageView(context).apply {
                 scaleType = ImageView.ScaleType.FIT_XY
                 setImageDrawable(heroDr)
-                contentDescription = "点按戳一戳 ${bot.name} 表演动作，长按更换形象"
+                contentDescription = L(
+                    "点按戳一戳 ${bot.name} 表演动作，长按更换形象",
+                    "Tap to poke ${bot.name}, long press to change avatar",
+                )
                 setOnClickListener { v ->
                     HapticsEngine.reactionPopPulse(v)
                     val act = heroDr.playRandomFunAction()
                     startHeroAvatarAnim()
-                    pokeActionHint.text = "「${act.labelZh}」 · 再戳换一个"
+                    pokeActionHint.text = L("「${act.label}」 · 再戳换一个", "\"${act.label}\" · Tap again")
                     pokeActionHint.setTextColor(p.accent)
                     heroPokeClearRunnable?.let { removeCallbacks(it) }
                     val clearTask = Runnable {
-                        pokeActionHint.text = "戳戳头像互动"
+                        pokeActionHint.text = L("戳戳头像互动", "Tap avatar to poke")
                         pokeActionHint.setTextColor(p.textMuted)
                     }
                     heroPokeClearRunnable = clearTask
@@ -795,10 +818,10 @@ class BotProfileView(
                 HapticsEngine.selectionTick(it)
                 MonochromeDialog.showTextInput(
                     context = context,
-                    title = "修改助手名称",
-                    fieldLabel = "助手名称",
+                    title = L("修改助手名称", "Rename Assistant"),
+                    fieldLabel = L("助手名称", "Assistant Name"),
                     initialText = bot.name,
-                    hintText = "输入助手名称",
+                    hintText = L("输入助手名称", "Enter assistant name"),
                 ) { nextName ->
                     AppStore.renameBot(bot.id, nextName)
                 }
@@ -829,7 +852,7 @@ class BotProfileView(
         if (bot.roleKind == BotRoleKind.DISPATCHER) {
             nameLine.addView(
                 TextView(context).apply {
-                    text = "总控"
+                    text = L("总控", "Hub")
                     textSize = 13f
                     typeface = fontMedium
                     setTextColor(p.accent)
@@ -852,13 +875,13 @@ class BotProfileView(
         )
         avatarSubRow.addView(
             TextView(context).apply {
-                text = "换形象"
+                text = L("换形象", "Avatar")
                 textSize = 11.5f
                 typeface = fontMedium
                 setTextColor(p.textSecondary)
                 setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
                 background = roundedBg(p.bgElevated, dpF(10f), dp(0.5f).coerceAtLeast(1), p.border)
-                contentDescription = "更换助手头像与颜色"
+                contentDescription = L("更换助手头像与颜色", "Change assistant avatar and color")
                 setOnClickListener {
                     HapticsEngine.selectionTick(it)
                     BotSheets.showAvatarPickerSheet(context, bot.avatarStyle, bot.avatarColor) { style, color ->
@@ -885,7 +908,7 @@ class BotProfileView(
         }
         ctaRow.addView(
             TextView(context).apply {
-                text = "发消息"
+                text = L("发消息", "Message")
                 textSize = 15f
                 typeface = fontMedium
                 gravity = Gravity.CENTER
@@ -902,7 +925,7 @@ class BotProfileView(
         )
         ctaRow.addView(
             TextView(context).apply {
-                text = "新建旁聊"
+                text = L("新建旁聊", "New Side Chat")
                 textSize = 15f
                 typeface = fontMedium
                 gravity = Gravity.CENTER
@@ -918,11 +941,11 @@ class BotProfileView(
                         ?.size ?: 0
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "新建旁聊",
-                        fieldLabel = "旁聊名称",
-                        initialText = "旁聊 #${existingSideCount + 1}",
-                        hintText = "输入旁聊名称（不计入主聊记忆）",
-                        confirmLabel = "创建",
+                        title = L("新建旁聊", "New Side Chat"),
+                        fieldLabel = L("旁聊名称", "Side Chat Name"),
+                        initialText = L("旁聊 #${existingSideCount + 1}", "Side Chat #${existingSideCount + 1}"),
+                        hintText = L("输入旁聊名称（不计入主聊记忆）", "Enter side chat name (excluded from main memory)"),
+                        confirmLabel = L("创建", "Create"),
                     ) { title ->
                         AppStore.createBotSideChatForBot(bot.id, title, fromProfile = true)
                     }
@@ -934,7 +957,7 @@ class BotProfileView(
         overviewCol.addView(heroCard)
 
         // 2. First Section: SOUL.md Mission Definition (frosted-glass tap-to-reveal)
-        addSectionLabel(overviewCol, "这个助手要帮你做什么？")
+        addSectionLabel(overviewCol, L("这个助手要帮你做什么？", "What should this assistant do for you?"))
         val hasSoul = bot.soulPrompt.isNotBlank()
         if (!hasSoul) {
             val soulCard = makeGroupedCard()
@@ -949,7 +972,10 @@ class BotProfileView(
             }
             soulRow.addView(
                 TextView(context).apply {
-                    text = "点击定义这个助手的角色、职责与做事原则（SOUL.md）…"
+                    text = L(
+                        "点击定义这个助手的角色、职责与做事原则（SOUL.md）…",
+                        "Tap to define this assistant's role, responsibilities & rules (SOUL.md)…",
+                    )
                     textSize = 15f
                     typeface = fontRegular
                     setTextColor(p.textMuted)
@@ -995,7 +1021,7 @@ class BotProfileView(
                 }
                 actionsRow.addView(
                     TextView(context).apply {
-                        text = "收起"
+                        text = L("收起", "Collapse")
                         textSize = 13.5f
                         typeface = fontMedium
                         setTextColor(p.textSecondary)
@@ -1014,7 +1040,7 @@ class BotProfileView(
                 )
                 actionsRow.addView(
                     TextView(context).apply {
-                        text = "编辑职责"
+                        text = L("编辑职责", "Edit Role")
                         textSize = 13.5f
                         typeface = fontMedium
                         setTextColor(p.accent)
@@ -1037,7 +1063,7 @@ class BotProfileView(
                     animateUnveil = shouldAnimate,
                     collapsedHeightDp = 104f,
                     pillIcon = AppIcon.SPARKLE,
-                    pillText = "轻触显示职责内容",
+                    pillText = L("轻触显示职责内容", "Tap to reveal role"),
                     onReveal = {
                         isSoulRevealed = true
                         animateSoulUnveilOnce = true
@@ -1048,12 +1074,12 @@ class BotProfileView(
         }
 
         // 3. Streamlined Assistant Settings Card (Avatar, Model & Permission, Auto MEMORY.md, Schedule)
-        addSectionLabel(overviewCol, "助手配置")
+        addSectionLabel(overviewCol, L("助手配置", "Assistant Settings"))
         val configCard = makeGroupedCard()
         addNavRow(
             card = configCard,
             icon = AppIcon.BOT,
-            title = "助手头像",
+            title = L("助手头像", "Assistant Avatar"),
         ) {
             BotSheets.showAvatarPickerSheet(context, bot.avatarStyle, bot.avatarColor) { style, color ->
                 AppStore.updateBotAvatar(bot.id, style, color)
@@ -1063,7 +1089,7 @@ class BotProfileView(
         addNavRow(
             card = configCard,
             icon = AppIcon.SPARKLE,
-            title = "模型与权限",
+            title = L("模型与权限", "Model & Permissions"),
         ) {
             openSubSection(ProfileSection.MODEL_CONFIG)
         }
@@ -1071,7 +1097,7 @@ class BotProfileView(
         addNavRow(
             card = configCard,
             icon = AppIcon.CHAT,
-            title = "回复节奏",
+            title = L("回复节奏", "Reply Rhythm"),
             valueLabel = bot.replyRhythm.label,
             valueSizeSp = 13.5f,
         ) {
@@ -1081,22 +1107,36 @@ class BotProfileView(
                 BotReplyRhythm.EFFICIENT
             }
             if (AppStore.setBotReplyRhythm(bot.id, next)) {
-                MiloToast.show(context, "已切换为「${next.label}」· ${next.hint.take(18)}…")
+                MiloToast.show(
+                    context,
+                    L(
+                        "已切换为「${next.label}」· ${next.hint.take(18)}…",
+                        "Switched to \"${next.label}\" · ${next.hint.take(28)}…",
+                    ),
+                )
             }
         }
         configCard.addView(makeDivider(context, p.border, startMarginDp = 56f))
         addNavRow(
             card = configCard,
             icon = AppIcon.FILE,
-            title = "长期记忆",
+            title = L("长期记忆", "Long-term Memory"),
         ) {
             openSubSection(ProfileSection.MEMORIES)
         }
         configCard.addView(makeDivider(context, p.border, startMarginDp = 56f))
+        val proactiveSummary = when {
+            bot.proactiveMode != BotProactiveMode.OFF ->
+                L("${bot.proactiveMode.localizedLabel()} · ${bot.proactiveDailyLimit}条/天", "${bot.proactiveMode.localizedLabel()} · ${bot.proactiveDailyLimit}/day")
+            !bot.cronLabel.isNullOrBlank() -> localizeCronPreset(bot.cronLabel)
+            else -> L("未开启", "Off")
+        }
         addNavRow(
             card = configCard,
-            icon = AppIcon.CLOCK,
-            title = "定时汇报",
+            icon = AppIcon.SPARKLE,
+            title = L("主动脉搏与定时", "Proactive & Schedule"),
+            valueLabel = proactiveSummary,
+            valueSizeSp = 13.5f,
         ) {
             openSubSection(ProfileSection.SCHEDULE)
         }
@@ -1104,7 +1144,7 @@ class BotProfileView(
         addNavRow(
             card = configCard,
             icon = AppIcon.FOLDER,
-            title = "工作区目录",
+            title = L("工作区目录", "Workspace Directory"),
             valueLabel = bot.workspacePath,
             valueSizeSp = 13.5f,
         ) {
@@ -1113,7 +1153,7 @@ class BotProfileView(
         configCard.addView(makeDivider(context, p.border, startMarginDp = 56f))
         addSwitchRow(
             card = configCard,
-            title = "星标助手",
+            title = L("星标助手", "Star Assistant"),
             checked = bot.isStarred,
             leadingView = FrameLayout(context).apply {
                 background = roundedBg(p.bgElevated, dpF(8.5f), dp(0.5f).coerceAtLeast(1), p.border)
@@ -1129,13 +1169,13 @@ class BotProfileView(
             minHeightDp = 52f,
         ) {
             val nextStar = AppStore.toggleBotStarred(bot.id)
-            MiloToast.show(context, if (nextStar) "已设为星标助手" else "已取消星标")
+            MiloToast.show(context, if (nextStar) L("已设为星标助手", "Starred assistant") else L("已取消星标", "Removed star"))
         }
         configCard.addView(makeDivider(context, p.border, startMarginDp = 56f))
         addNavRow(
             card = configCard,
             icon = AppIcon.SEARCH,
-            title = "查看聊天记录",
+            title = L("查看聊天记录", "View Chat History"),
         ) {
             openSubSection(ProfileSection.CHAT_HISTORY)
         }
@@ -1157,7 +1197,7 @@ class BotProfileView(
         }
         sessionHeaderRow.addView(
             TextView(context).apply {
-                text = "会话列表 ($sessionCount)"
+                text = L("会话列表 ($sessionCount)", "Sessions ($sessionCount)")
                 textSize = 13f
                 typeface = fontSemibold
                 setTextColor(p.textMuted)
@@ -1166,7 +1206,7 @@ class BotProfileView(
         )
         sessionHeaderRow.addView(
             TextView(context).apply {
-                text = "+ 新建旁聊"
+                text = L("+ 新建旁聊", "+ New Side Chat")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.accent)
@@ -1176,11 +1216,11 @@ class BotProfileView(
                     HapticsEngine.selectionTick(it)
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "新建旁聊",
-                        fieldLabel = "旁聊名称",
-                        initialText = "旁聊 #${primarySideChats.size + 1}",
-                        hintText = "输入旁聊名称（不计入主聊记忆）",
-                        confirmLabel = "创建",
+                        title = L("新建旁聊", "New Side Chat"),
+                        fieldLabel = L("旁聊名称", "Side Chat Name"),
+                        initialText = L("旁聊 #${primarySideChats.size + 1}", "Side Chat #${primarySideChats.size + 1}"),
+                        hintText = L("输入旁聊名称（不计入主聊记忆）", "Enter side chat name (excluded from main memory)"),
+                        confirmLabel = L("创建", "Create"),
                     ) { title ->
                         AppStore.createBotSideChatInProfile(bot.id, title)
                     }
@@ -1196,9 +1236,9 @@ class BotProfileView(
         val isMainCurrent = primaryConv == null || primaryConv.activeSideChatId == null
         addInlineSessionRow(
             card = sessionsCard,
-            title = "# 主聊",
+            title = L("# 主聊", "# Main Chat"),
             isCurrent = isMainCurrent,
-            badgeText = "长期记忆",
+            badgeText = L("长期记忆", "Memory"),
             onTap = {
                 AppStore.openBotMainOrSideChat(bot.id, sideChatId = null, fromProfile = true)
             },
@@ -1223,9 +1263,9 @@ class BotProfileView(
             sessionsCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
             addInlineSessionRow(
                 card = sessionsCard,
-                title = "# $convLabel · 主聊",
+                title = L("# $convLabel · 主聊", "# $convLabel · Main"),
                 isCurrent = extraConv.activeSideChatId == null,
-                badgeText = extraConv.lastTime,
+                badgeText = AppStore.displayBotConversationLastTime(extraConv),
                 onTap = {
                     AppStore.selectBotSideChat(extraConv.id, null)
                     onOpenConversation(extraConv.id)
@@ -1249,7 +1289,7 @@ class BotProfileView(
         overviewCol.addView(sessionsCard)
 
         if (groupConvs.isNotEmpty()) {
-            addSectionLabel(overviewCol, "参与群聊 (${groupConvs.size})")
+            addSectionLabel(overviewCol, L("参与群聊 (${groupConvs.size})", "Groups (${groupConvs.size})"))
             val groupsCard = makeGroupedCard()
             groupConvs.forEachIndexed { idx, grp ->
                 if (idx > 0) {
@@ -1259,7 +1299,7 @@ class BotProfileView(
                     card = groupsCard,
                     icon = AppIcon.USERS,
                     title = AppStore.conversationDisplayName(grp),
-                    valueLabel = if (grp.topics.isNotEmpty()) "${grp.topics.size} 个话题" else grp.lastTime,
+                    valueLabel = if (grp.topics.isNotEmpty()) L("${grp.topics.size} 个话题", "${grp.topics.size} topics") else AppStore.displayBotConversationLastTime(grp),
                     valueSizeSp = 13.5f,
                 ) {
                     onOpenConversation(grp.id)
@@ -1272,7 +1312,7 @@ class BotProfileView(
         val canDelete = AppStore.canDeleteBot(bot.id)
         actionsCard.addView(
             TextView(context).apply {
-                text = "清空聊天记录"
+                text = L("清空聊天记录", "Clear Chat History")
                 textSize = 15.5f
                 typeface = fontMedium
                 gravity = Gravity.CENTER
@@ -1283,12 +1323,15 @@ class BotProfileView(
                     HapticsEngine.destructiveWarning(it)
                     MonochromeDialog.showConfirmDestructive(
                         context = context,
-                        title = "清空聊天记录",
-                        message = "确定清空与「${bot.name}」的全部聊天记录吗？长期记忆（MEMORY.md）将完整保留，不会被清除。",
-                        confirmLabel = "清空",
+                        title = L("清空聊天记录", "Clear Chat History"),
+                        message = L(
+                            "确定清空与「${bot.name}」的全部聊天记录吗？长期记忆（MEMORY.md）将完整保留，不会被清除。",
+                            "Clear all chat history with \"${bot.name}\"? Long-term memory (MEMORY.md) will be kept intact.",
+                        ),
+                        confirmLabel = L("清空", "Clear"),
                     ) {
                         AppStore.clearBotChatHistory(bot.id)
-                        MiloToast.show(context, "已清空聊天记录（长期记忆已保留）")
+                        MiloToast.show(context, L("已清空聊天记录（长期记忆已保留）", "Chat history cleared (memory kept)"))
                     }
                 }
             },
@@ -1298,7 +1341,7 @@ class BotProfileView(
             actionsCard.addView(makeDivider(context, p.border))
             actionsCard.addView(
                 TextView(context).apply {
-                    text = "删除助手"
+                    text = L("删除助手", "Delete Assistant")
                     textSize = 15.5f
                     typeface = fontMedium
                     gravity = Gravity.CENTER
@@ -1309,9 +1352,12 @@ class BotProfileView(
                         HapticsEngine.destructiveWarning(it)
                         MonochromeDialog.showConfirmDestructive(
                             context = context,
-                            title = "删除助手",
-                            message = "确定删除「${bot.name}」及其单聊对话吗？群聊中的该成员也会被移除。",
-                            confirmLabel = "删除",
+                            title = L("删除助手", "Delete Assistant"),
+                            message = L(
+                                "确定删除「${bot.name}」及其单聊对话吗？群聊中的该成员也会被移除。",
+                                "Delete \"${bot.name}\" and its direct chat? It will also be removed from groups.",
+                            ),
+                            confirmLabel = L("删除", "Delete"),
                         ) {
                             AppStore.deleteBot(bot.id)
                         }
@@ -1334,7 +1380,7 @@ class BotProfileView(
 
         // 1. Group Members Grid Card
         val members = conv.memberBotIds.mapNotNull { AppStore.botById(it) }
-        addSectionLabel(overviewCol, "群成员 (${members.size})", topDp = 6f)
+        addSectionLabel(overviewCol, L("群成员 (${members.size})", "Members (${members.size})"), topDp = 6f)
         val membersCard = makeGroupedCard().apply {
             setPadding(dp(12f), dp(14f), dp(12f), dp(10f))
         }
@@ -1396,7 +1442,7 @@ class BotProfileView(
                         col.addView(manageBox, LinearLayout.LayoutParams(dp(48f), dp(48f)))
                         col.addView(
                             TextView(context).apply {
-                                text = "管理"
+                                text = L("管理", "Manage")
                                 textSize = 12f
                                 typeface = fontRegular
                                 setTextColor(p.textMuted)
@@ -1421,20 +1467,20 @@ class BotProfileView(
         overviewCol.addView(membersCard)
 
         // 2. Group Settings Card
-        addSectionLabel(overviewCol, "群聊设置")
+        addSectionLabel(overviewCol, L("群聊设置", "Group Settings"))
         val settingsCard = makeGroupedCard()
         addNavRow(
             card = settingsCard,
             icon = AppIcon.EDIT,
-            title = "群聊名称",
+            title = L("群聊名称", "Group Name"),
             valueLabel = AppStore.conversationDisplayName(conv),
         ) {
             MonochromeDialog.showTextInput(
                 context = context,
-                title = "修改群聊名称",
-                fieldLabel = "群聊名称",
+                title = L("修改群聊名称", "Rename Group"),
+                fieldLabel = L("群聊名称", "Group Name"),
                 initialText = AppStore.conversationDisplayName(conv),
-                hintText = "输入群聊名称",
+                hintText = L("输入群聊名称", "Enter group name"),
             ) { nextName ->
                 AppStore.renameBotConversation(conv.id, nextName)
             }
@@ -1443,7 +1489,7 @@ class BotProfileView(
         addNavRow(
             card = settingsCard,
             icon = AppIcon.SPARKLE,
-            title = "讨论模式",
+            title = L("讨论模式", "Discussion Mode"),
             valueLabel = conv.discussionMode.label,
         ) {
             openSubSection(ProfileSection.GROUP_MODE)
@@ -1452,14 +1498,14 @@ class BotProfileView(
         addNavRow(
             card = settingsCard,
             icon = AppIcon.SEARCH,
-            title = "查看聊天记录",
+            title = L("查看聊天记录", "View Chat History"),
         ) {
             openSubSection(ProfileSection.CHAT_HISTORY)
         }
         settingsCard.addView(makeDivider(context, p.border, startMarginDp = 56f))
         addSwitchRow(
             card = settingsCard,
-            title = "置顶群聊",
+            title = L("置顶群聊", "Pin Group"),
             checked = conv.isPinned,
         ) {
             AppStore.toggleBotConversationPinned(conv.id)
@@ -1467,7 +1513,7 @@ class BotProfileView(
         settingsCard.addView(makeDivider(context, p.border, startMarginDp = 56f))
         addSwitchRow(
             card = settingsCard,
-            title = "消息免打扰",
+            title = L("消息免打扰", "Mute Notifications"),
             checked = conv.isMuted,
         ) {
             AppStore.toggleBotConversationMuted(conv.id)
@@ -1482,7 +1528,7 @@ class BotProfileView(
         }
         topicHeaderRow.addView(
             TextView(context).apply {
-                text = "群话题 (${conv.topics.size})"
+                text = L("群话题 (${conv.topics.size})", "Topics (${conv.topics.size})")
                 textSize = 13f
                 typeface = fontSemibold
                 setTextColor(p.textMuted)
@@ -1491,7 +1537,7 @@ class BotProfileView(
         )
         topicHeaderRow.addView(
             TextView(context).apply {
-                text = "+ 新建话题"
+                text = L("+ 新建话题", "+ New Topic")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.accent)
@@ -1501,11 +1547,11 @@ class BotProfileView(
                     HapticsEngine.selectionTick(it)
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "新建群话题",
-                        fieldLabel = "话题名称",
-                        initialText = "话题 #${conv.topics.size + 1}",
-                        hintText = "输入话题名称",
-                        confirmLabel = "创建",
+                        title = L("新建群话题", "New Group Topic"),
+                        fieldLabel = L("话题名称", "Topic Name"),
+                        initialText = L("话题 #${conv.topics.size + 1}", "Topic #${conv.topics.size + 1}"),
+                        hintText = L("输入话题名称", "Enter topic name"),
+                        confirmLabel = L("创建", "Create"),
                     ) { title ->
                         AppStore.createGroupTopic(conv.id, title)
                     }
@@ -1518,7 +1564,7 @@ class BotProfileView(
         if (conv.topics.isEmpty()) {
             topicsCard.addView(
                 TextView(context).apply {
-                    text = "暂无群话题"
+                    text = L("暂无群话题", "No topics yet")
                     textSize = 14.5f
                     typeface = fontRegular
                     setTextColor(p.textMuted)
@@ -1562,10 +1608,10 @@ class BotProfileView(
                             HapticsEngine.selectionTick(it)
                             MonochromeDialog.showTextInput(
                                 context = context,
-                                title = "重命名话题",
-                                fieldLabel = "话题名称",
+                                title = L("重命名话题", "Rename Topic"),
+                                fieldLabel = L("话题名称", "Topic Name"),
                                 initialText = topic.title,
-                                hintText = "输入话题名称",
+                                hintText = L("输入话题名称", "Enter topic name"),
                             ) { nextTitle ->
                                 AppStore.renameGroupTopic(conv.id, topic.id, nextTitle)
                             }
@@ -1582,9 +1628,12 @@ class BotProfileView(
                                 HapticsEngine.destructiveWarning(it)
                                 MonochromeDialog.showConfirmDestructive(
                                     context = context,
-                                    title = "删除群话题",
-                                    message = "确定删除话题「# ${topic.title}」及其中消息吗？",
-                                    confirmLabel = "删除",
+                                    title = L("删除群话题", "Delete Topic"),
+                                    message = L(
+                                        "确定删除话题「# ${topic.title}」及其中消息吗？",
+                                        "Delete topic \"# ${topic.title}\" and all its messages?",
+                                    ),
+                                    confirmLabel = L("删除", "Delete"),
                                 ) {
                                     AppStore.deleteGroupTopic(conv.id, topic.id)
                                 }
@@ -1602,7 +1651,7 @@ class BotProfileView(
         val dangerCard = makeGroupedCard()
         dangerCard.addView(
             TextView(context).apply {
-                text = "清空聊天记录"
+                text = L("清空聊天记录", "Clear Chat History")
                 textSize = 15.5f
                 typeface = fontRegular
                 gravity = Gravity.CENTER
@@ -1613,12 +1662,15 @@ class BotProfileView(
                     HapticsEngine.destructiveWarning(it)
                     MonochromeDialog.showConfirmDestructive(
                         context = context,
-                        title = "清空聊天记录",
-                        message = "确定清空「${AppStore.conversationDisplayName(conv)}」所有话题的全部聊天记录吗？各成员的长期记忆（MEMORY.md）将完整保留，不会被清除。",
-                        confirmLabel = "清空",
+                        title = L("清空聊天记录", "Clear Chat History"),
+                        message = L(
+                            "确定清空「${AppStore.conversationDisplayName(conv)}」所有话题的全部聊天记录吗？各成员的长期记忆（MEMORY.md）将完整保留，不会被清除。",
+                            "Clear all chat history across every topic in \"${AppStore.conversationDisplayName(conv)}\"? Each member's long-term memory (MEMORY.md) will be kept intact.",
+                        ),
+                        confirmLabel = L("清空", "Clear"),
                     ) {
                         AppStore.clearGroupChatHistory(conv.id)
-                        MiloToast.show(context, "已清空群聊全部话题记录（长期记忆已保留）")
+                        MiloToast.show(context, L("已清空群聊全部话题记录（长期记忆已保留）", "Cleared all group topic history (memory kept)"))
                     }
                 }
             },
@@ -1627,7 +1679,7 @@ class BotProfileView(
         dangerCard.addView(makeDivider(context, p.border))
         dangerCard.addView(
             TextView(context).apply {
-                text = "解散群聊"
+                text = L("解散群聊", "Disband Group")
                 textSize = 15.5f
                 typeface = fontMedium
                 gravity = Gravity.CENTER
@@ -1638,9 +1690,12 @@ class BotProfileView(
                     HapticsEngine.destructiveWarning(it)
                     MonochromeDialog.showConfirmDestructive(
                         context = context,
-                        title = "解散群聊",
-                        message = "确定解散「${AppStore.conversationDisplayName(conv)}」并删除所有话题记录吗？",
-                        confirmLabel = "解散",
+                        title = L("解散群聊", "Disband Group"),
+                        message = L(
+                            "确定解散「${AppStore.conversationDisplayName(conv)}」并删除所有话题记录吗？",
+                            "Disband \"${AppStore.conversationDisplayName(conv)}\" and delete all topic history?",
+                        ),
+                        confirmLabel = L("解散", "Disband"),
                     ) {
                         AppStore.deleteBotConversation(conv.id)
                     }
@@ -1659,7 +1714,7 @@ class BotProfileView(
     private fun rebuildGroupModeDetail(conv: BotConversation) {
         val p = AppStore.palette
         detailCol.removeAllViews()
-        addSectionLabel(detailCol, "选择多 Bot 协同规则", topDp = 6f)
+        addSectionLabel(detailCol, L("选择多 Bot 协同规则", "Multi-Bot Collaboration Mode"), topDp = 6f)
         val modeCard = makeGroupedCard()
         GroupDiscussionMode.entries.forEachIndexed { idx, mode ->
             if (idx > 0) {
@@ -1694,7 +1749,7 @@ class BotProfileView(
             setImageDrawable(BotAvatarDrawable(createBotAvatarStyle, createBotAvatarColor, dpF(18f)))
         }
         val avatarHintLabel = TextView(context).apply {
-            text = "更换头像 · ${createBotAvatarStyle.label}"
+            text = L("更换头像 · ${createBotAvatarStyle.label}", "Change Avatar · ${createBotAvatarStyle.label}")
             textSize = 13f
             typeface = fontMedium
             setTextColor(p.accent)
@@ -1705,7 +1760,7 @@ class BotProfileView(
                 createBotAvatarStyle = style
                 createBotAvatarColor = color
                 avatarPreview.setImageDrawable(BotAvatarDrawable(style, color, dpF(18f)))
-                avatarHintLabel.text = "更换头像 · ${style.label}"
+                avatarHintLabel.text = L("更换头像 · ${style.label}", "Change Avatar · ${style.label}")
             }
         }
         avatarPreview.setOnClickListener { openAvatarPicker(it) }
@@ -1713,7 +1768,7 @@ class BotProfileView(
 
         val nameInput = EditText(context).apply {
             if (createBotName.isNotEmpty()) setText(createBotName)
-            hint = "助手名称（留空自动命名）"
+            hint = L("助手名称（留空自动命名）", "Assistant name (auto if blank)")
             textSize = 18f
             typeface = fontSemibold
             setTextColor(p.textPrimary)
@@ -1742,14 +1797,17 @@ class BotProfileView(
         overviewCol.addView(heroCard)
 
         // 2. SOUL.md Definition
-        addSectionLabel(overviewCol, "这个助手要帮你做什么？")
+        addSectionLabel(overviewCol, L("这个助手要帮你做什么？", "What should this assistant do for you?"))
         val soulCard = makeGroupedCard().apply {
             setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
         }
         soulCard.addView(
             EditText(context).apply {
                 if (createBotSoul.isNotEmpty()) setText(createBotSoul)
-                hint = "描述这个助手的身份、职责分工与做事原则（SOUL.md）…"
+                hint = L(
+                    "描述这个助手的身份、职责分工与做事原则（SOUL.md）…",
+                    "Describe this assistant's identity, responsibilities & rules (SOUL.md)…",
+                )
                 textSize = 15f
                 typeface = fontRegular
                 setTextColor(p.textPrimary)
@@ -1774,7 +1832,7 @@ class BotProfileView(
         overviewCol.addView(soulCard)
 
         // 3. Role Type
-        addSectionLabel(overviewCol, "角色类型")
+        addSectionLabel(overviewCol, L("角色类型", "Role Type"))
         val roleTrack = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
@@ -1807,7 +1865,7 @@ class BotProfileView(
         overviewCol.addView(roleTrack, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         // 4. Model & Permission
-        addSectionLabel(overviewCol, "模型与权限")
+        addSectionLabel(overviewCol, L("模型与权限", "Model & Permissions"))
         overviewCol.addView(
             ModelSelectorSheet.buildEmbeddedCard(
                 context = context,
@@ -1837,7 +1895,7 @@ class BotProfileView(
         )
 
         // 5. Memory & Schedule
-        addSectionLabel(overviewCol, "记忆与定时")
+        addSectionLabel(overviewCol, L("记忆与定时", "Memory & Schedule"))
         val prefsCard = makeGroupedCard()
         val presetsContainer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -1846,7 +1904,7 @@ class BotProfileView(
             prefsCard.removeAllViews()
             addSwitchRow(
                 card = prefsCard,
-                title = "对话中自动更新 MEMORY.md",
+                title = L("对话中自动更新 MEMORY.md", "Auto-update MEMORY.md in chats"),
                 checked = createBotAutoMemory,
             ) {
                 createBotAutoMemory = !createBotAutoMemory
@@ -1855,7 +1913,7 @@ class BotProfileView(
             prefsCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
             addSwitchRow(
                 card = prefsCard,
-                title = "定时汇报",
+                title = L("定时汇报", "Scheduled Reports"),
                 checked = createBotScheduleEnabled,
             ) {
                 createBotScheduleEnabled = !createBotScheduleEnabled
@@ -1870,7 +1928,7 @@ class BotProfileView(
                     if (idx > 0) scheduleCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
                     addSelectionRow(
                         card = scheduleCard,
-                        title = preset,
+                        title = localizeCronPreset(preset),
                         selected = preset == createBotCronPreset,
                     ) {
                         createBotCronPreset = preset
@@ -1892,7 +1950,7 @@ class BotProfileView(
         // 6. Primary Submit CTA
         overviewCol.addView(
             TextView(context).apply {
-                text = "创建助手"
+                text = L("创建助手", "Create Assistant")
                 textSize = 15.5f
                 typeface = fontSemibold
                 gravity = Gravity.CENTER
@@ -1927,7 +1985,7 @@ class BotProfileView(
                         fastMode = createBotFastMode,
                         autoUpdateMemory = createBotAutoMemory,
                     )
-                    MiloToast.show(context, "已创建「${created.name}」")
+                    MiloToast.show(context, L("已创建「${created.name}」", "Created \"${created.name}\""))
                     AppStore.openBotChat(created.id)
                 }
             },
@@ -1942,14 +2000,14 @@ class BotProfileView(
         overviewCol.removeAllViews()
 
         // 1. Group Title
-        addSectionLabel(overviewCol, "群聊名称", topDp = 6f)
+        addSectionLabel(overviewCol, L("群聊名称", "Group Name"), topDp = 6f)
         val titleCard = makeGroupedCard().apply {
             setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
         }
         titleCard.addView(
             EditText(context).apply {
                 if (createGroupTitle.isNotEmpty()) setText(createGroupTitle)
-                hint = "输入群聊名称（留空自动生成）"
+                hint = L("输入群聊名称（留空自动生成）", "Enter group name (auto if blank)")
                 textSize = 15.5f
                 typeface = fontRegular
                 setTextColor(p.textPrimary)
@@ -2007,7 +2065,7 @@ class BotProfileView(
         )
         val searchInput = EditText(context).apply {
             if (createGroupMemberQuery.isNotEmpty()) setText(createGroupMemberQuery)
-            hint = "搜索联系人…"
+            hint = L("搜索联系人…", "Search contacts…")
             textSize = 14.5f
             typeface = fontRegular
             setTextColor(p.textPrimary)
@@ -2044,15 +2102,15 @@ class BotProfileView(
                         NativePhysicsEngine.fuzzyScore(q, b.name) > 0
                 }
             }
-            memberHeaderLabel.text = "群成员 (${createGroupSelectedIds.size})"
-            toggleAllBtn.text = if (createGroupSelectedIds.size >= allBots.size && allBots.isNotEmpty()) "清空" else "全选"
-            submitBtn.text = "创建群聊 (${createGroupSelectedIds.size})"
+            memberHeaderLabel.text = L("群成员 (${createGroupSelectedIds.size})", "Members (${createGroupSelectedIds.size})")
+            toggleAllBtn.text = if (createGroupSelectedIds.size >= allBots.size && allBots.isNotEmpty()) L("清空", "Clear") else L("全选", "Select All")
+            submitBtn.text = L("创建群聊 (${createGroupSelectedIds.size})", "Create Group (${createGroupSelectedIds.size})")
 
             membersListHost.removeAllViews()
             if (filtered.isEmpty()) {
                 membersListHost.addView(
                     TextView(context).apply {
-                        text = "未找到匹配的联系人"
+                        text = L("未找到匹配的联系人", "No matching contacts")
                         textSize = 14f
                         typeface = fontRegular
                         setTextColor(p.textMuted)
@@ -2141,7 +2199,7 @@ class BotProfileView(
         }
 
         // 3. Discussion Mode
-        addSectionLabel(overviewCol, "讨论模式")
+        addSectionLabel(overviewCol, L("讨论模式", "Discussion Mode"))
         val modeCard = makeGroupedCard()
         fun rebuildModeCard() {
             modeCard.removeAllViews()
@@ -2166,7 +2224,7 @@ class BotProfileView(
             val minMembers = if (AppStore.bots.size >= 2) 2 else 1
             if (createGroupSelectedIds.size < minMembers) {
                 HapticsEngine.destructiveWarning(it)
-                MiloToast.show(context, "请至少选择 $minMembers 位助手")
+                MiloToast.show(context, L("请至少选择 $minMembers 位助手", "Select at least $minMembers assistant(s)"))
                 return@setOnClickListener
             }
             HapticsEngine.confirmAction(it)
@@ -2176,7 +2234,7 @@ class BotProfileView(
                 memberBotIds = createGroupSelectedIds.toList(),
                 mode = createGroupMode,
             )
-            MiloToast.show(context, "已创建「${grp.title}」")
+            MiloToast.show(context, L("已创建「${grp.title}」", "Created \"${grp.title}\""))
         }
         overviewCol.addView(
             submitBtn,
@@ -2195,7 +2253,7 @@ class BotProfileView(
             ProfileSection.OVERVIEW -> Unit
 
             ProfileSection.SOUL -> {
-                addSectionLabel(detailCol, "角色与职责定义 (SOUL.md)", topDp = 6f)
+                addSectionLabel(detailCol, L("角色与职责定义 (SOUL.md)", "Role & Responsibilities (SOUL.md)"), topDp = 6f)
                 val editorCard = makeGroupedCard().apply {
                     setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
                 }
@@ -2204,7 +2262,10 @@ class BotProfileView(
                 val soulInput = EditText(context).apply {
                     setText(initialSoul)
                     setSelection(text?.length ?: 0)
-                    hint = "描述这个助手是谁、要帮你解决什么问题、遵循哪些原则…"
+                    hint = L(
+                        "描述这个助手是谁、要帮你解决什么问题、遵循哪些原则…",
+                        "Describe who this assistant is, what problems it solves, and its rules…",
+                    )
                     textSize = 15.5f
                     typeface = fontRegular
                     setTextColor(p.textPrimary)
@@ -2228,7 +2289,7 @@ class BotProfileView(
 
                 detailCol.addView(
                     TextView(context).apply {
-                        text = "保存"
+                        text = L("保存", "Save")
                         textSize = 15.5f
                         typeface = fontMedium
                         gravity = Gravity.CENTER
@@ -2239,7 +2300,7 @@ class BotProfileView(
                             HapticsEngine.confirmAction(it)
                             AppStore.updateBotSoulPrompt(bot.id, editingSoulDraft.orEmpty())
                             editingSoulDraft = null
-                            MiloToast.show(context, "已保存助手职责")
+                            MiloToast.show(context, L("已保存助手职责", "Saved assistant role"))
                             popSubSectionIfNeeded()
                         }
                     },
@@ -2250,7 +2311,7 @@ class BotProfileView(
             }
 
             ProfileSection.MODEL_CONFIG -> {
-                addSectionLabel(detailCol, "模型、推理与权限", topDp = 6f)
+                addSectionLabel(detailCol, L("模型、推理与权限", "Model, Reasoning & Permissions"), topDp = 6f)
                 val cfg = SessionModelConfig(
                     providerName = bot.providerName,
                     modelName = bot.model,
@@ -2285,13 +2346,13 @@ class BotProfileView(
             }
 
             ProfileSection.MEMORIES -> {
-                addSectionLabel(detailCol, "自动同步", topDp = 6f)
+                addSectionLabel(detailCol, L("自动同步", "Auto Sync"), topDp = 6f)
                 val autoCard = makeGroupedCard()
                 fun bindAutoSwitchRow(checked: Boolean) {
                     autoCard.removeAllViews()
                     addSwitchRow(
                         card = autoCard,
-                        title = "对话中自动更新 MEMORY.md",
+                        title = L("对话中自动更新 MEMORY.md", "Auto-update MEMORY.md in chats"),
                         checked = checked,
                     ) {
                         val currentChecked = AppStore.botById(bot.id)?.autoUpdateMemory ?: checked
@@ -2315,9 +2376,9 @@ class BotProfileView(
                 headerRow.addView(
                     TextView(context).apply {
                         text = if (hasUnsavedMemoryDraft) {
-                            "MEMORY.md · 未保存草稿"
+                            L("MEMORY.md · 未保存草稿", "MEMORY.md · Unsaved draft")
                         } else {
-                            "MEMORY.md · ${bot.memoryUpdatedAt}"
+                            "MEMORY.md · ${MiloL10n.localize(bot.memoryUpdatedAt)}"
                         }
                         textSize = 13f
                         typeface = fontSemibold
@@ -2332,7 +2393,7 @@ class BotProfileView(
                 if (!isEditingMemoryMd && isMemoryRevealed && displayMemoryMd.isNotBlank()) {
                     headerRow.addView(
                         TextView(context).apply {
-                            text = "收起"
+                            text = L("收起", "Collapse")
                             textSize = 13.5f
                             typeface = fontMedium
                             setTextColor(p.textSecondary)
@@ -2352,7 +2413,7 @@ class BotProfileView(
                 }
                 headerRow.addView(
                     TextView(context).apply {
-                        text = if (isEditingMemoryMd) "预览" else "编辑"
+                        text = if (isEditingMemoryMd) L("预览", "Preview") else L("编辑", "Edit")
                         textSize = 13.5f
                         typeface = fontMedium
                         setTextColor(p.accent)
@@ -2386,7 +2447,10 @@ class BotProfileView(
                     val mdInput = EditText(context).apply {
                         setText(editingMemoryDraft ?: bot.memoryMarkdown)
                         setSelection(text?.length ?: 0)
-                        hint = "# MEMORY.md\n\n## 偏好与准则\n- 记录助手长期记忆与协作规则…"
+                        hint = L(
+                            "# MEMORY.md\n\n## 偏好与准则\n- 记录助手长期记忆与协作规则…",
+                            "# MEMORY.md\n\n## Preferences & Rules\n- Record long-term memory and working rules…",
+                        )
                         textSize = 14.5f
                         typeface = Typeface.MONOSPACE
                         setTextColor(p.textPrimary)
@@ -2413,7 +2477,7 @@ class BotProfileView(
 
                     detailCol.addView(
                         TextView(context).apply {
-                            text = "保存 MEMORY.md"
+                            text = L("保存 MEMORY.md", "Save MEMORY.md")
                             textSize = 15.5f
                             typeface = fontMedium
                             gravity = Gravity.CENTER
@@ -2428,7 +2492,7 @@ class BotProfileView(
                                 val toSave = editingMemoryDraft ?: bot.memoryMarkdown
                                 editingMemoryDraft = null
                                 AppStore.updateBotMemoryMarkdown(bot.id, toSave)
-                                MiloToast.show(context, "已保存 MEMORY.md")
+                                MiloToast.show(context, L("已保存 MEMORY.md", "Saved MEMORY.md"))
                             }
                         },
                         LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(46f)).apply {
@@ -2441,7 +2505,10 @@ class BotProfileView(
                     }
                     docCard.addView(
                         TextView(context).apply {
-                            text = "暂无 MEMORY.md 内容，对话后将自动沉淀，或轻触右上角「编辑」手动编写。"
+                            text = L(
+                                "暂无 MEMORY.md 内容，对话后将自动沉淀，或轻触右上角「编辑」手动编写。",
+                                "No MEMORY.md yet. Memories accumulate automatically after chats, or tap \"Edit\" above to write manually.",
+                            )
                             textSize = 14.5f
                             typeface = fontRegular
                             setTextColor(p.textMuted)
@@ -2449,7 +2516,10 @@ class BotProfileView(
                             setPadding(0, dp(8f), 0, dp(8f))
                             setOnClickListener {
                                 HapticsEngine.selectionTick(it)
-                                editingMemoryDraft = "# MEMORY.md\n\n## 偏好与准则\n- "
+                                editingMemoryDraft = L(
+                                    "# MEMORY.md\n\n## 偏好与准则\n- ",
+                                    "# MEMORY.md\n\n## Preferences & Rules\n- ",
+                                )
                                 isEditingMemoryMd = true
                                 rebuildDetail(bot, ProfileSection.MEMORIES)
                             }
@@ -2471,7 +2541,7 @@ class BotProfileView(
                         onCopyCode = { code ->
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("memory_code", code))
-                            MiloToast.show(context, "已复制代码")
+                            MiloToast.show(context, L("已复制代码", "Code copied"))
                         },
                     )
                     mdWrap.addView(
@@ -2487,7 +2557,7 @@ class BotProfileView(
                             animateUnveil = shouldAnimate,
                             collapsedHeightDp = 152f,
                             pillIcon = AppIcon.FILE,
-                            pillText = "轻触打开 MEMORY.md",
+                            pillText = L("轻触打开 MEMORY.md", "Tap to open MEMORY.md"),
                             onReveal = {
                                 isMemoryRevealed = true
                                 animateMemoryUnveilOnce = true
@@ -2498,7 +2568,7 @@ class BotProfileView(
                     if (hasUnsavedMemoryDraft) {
                         detailCol.addView(
                             TextView(context).apply {
-                                text = "保存 MEMORY.md"
+                                text = L("保存 MEMORY.md", "Save MEMORY.md")
                                 textSize = 15.5f
                                 typeface = fontMedium
                                 gravity = Gravity.CENTER
@@ -2510,7 +2580,7 @@ class BotProfileView(
                                     val toSave = editingMemoryDraft ?: bot.memoryMarkdown
                                     editingMemoryDraft = null
                                     AppStore.updateBotMemoryMarkdown(bot.id, toSave)
-                                    MiloToast.show(context, "已保存 MEMORY.md")
+                                    MiloToast.show(context, L("已保存 MEMORY.md", "Saved MEMORY.md"))
                                 }
                             },
                             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(46f)).apply {
@@ -2522,22 +2592,210 @@ class BotProfileView(
             }
 
             ProfileSection.SCHEDULE -> {
+                // 1. CEO / Bot Proactive Pulse Card (Mode, Daily Limit 1..12, Scout Model, Quiet Hours & Preview)
+                addSectionLabel(
+                    detailCol,
+                    if (bot.roleKind == BotRoleKind.DISPATCHER) {
+                        L("CEO 主动脉搏（有用 · 有趣）", "CEO Proactive Pulse (Useful & Fun)")
+                    } else {
+                        L("主动脉搏（有用 · 有趣）", "Proactive Pulse (Useful & Fun)")
+                    },
+                    topDp = 6f,
+                )
+                val pulseModeCard = makeGroupedCard()
+                BotProactiveMode.entries.forEachIndexed { idx, mode ->
+                    if (idx > 0) {
+                        pulseModeCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
+                    }
+                    addSelectionRow(
+                        card = pulseModeCard,
+                        title = mode.localizedLabel(),
+                        subtitle = mode.localizedHint(),
+                        selected = bot.proactiveMode == mode,
+                    ) {
+                        AppStore.updateBotProactiveConfig(bot.id, mode = mode)
+                        MiloToast.show(context, L("主动脉搏：${mode.localizedLabel()}", "Proactive Pulse: ${mode.localizedLabel()}"))
+                    }
+                }
+                detailCol.addView(pulseModeCard)
+
+                if (bot.proactiveMode != BotProactiveMode.OFF) {
+                    // Daily Proactive Message Limit (configurable 1..12)
+                    addSectionLabel(detailCol, L("每日主动条数上限", "Daily Message Limit"))
+                    val limitCard = makeGroupedCard().apply {
+                        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                    }
+                    val limitHeader = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    limitHeader.addView(
+                        TextView(context).apply {
+                            text = L("当前上限：${bot.proactiveDailyLimit} 条/天", "Current limit: ${bot.proactiveDailyLimit}/day")
+                            textSize = 14.5f
+                            typeface = fontMedium
+                            setTextColor(p.textPrimary)
+                        },
+                        LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                    val minusBtn = TextView(context).apply {
+                        text = "−"
+                        textSize = 18f
+                        typeface = fontSemibold
+                        gravity = Gravity.CENTER
+                        setTextColor(p.textPrimary)
+                        background = roundedBg(p.bgElevated, dpF(12f), dp(0.5f).coerceAtLeast(1), p.border)
+                        contentDescription = L("减少每日主动条数", "Decrease daily proactive limit")
+                        setOnClickListener {
+                            HapticsEngine.selectionTick(it)
+                            AppStore.updateBotProactiveConfig(bot.id, dailyLimit = (bot.proactiveDailyLimit - 1).coerceAtLeast(1))
+                        }
+                    }
+                    val plusBtn = TextView(context).apply {
+                        text = "+"
+                        textSize = 18f
+                        typeface = fontSemibold
+                        gravity = Gravity.CENTER
+                        setTextColor(p.textPrimary)
+                        background = roundedBg(p.bgElevated, dpF(12f), dp(0.5f).coerceAtLeast(1), p.border)
+                        contentDescription = L("增加每日主动条数", "Increase daily proactive limit")
+                        setOnClickListener {
+                            HapticsEngine.selectionTick(it)
+                            AppStore.updateBotProactiveConfig(bot.id, dailyLimit = (bot.proactiveDailyLimit + 1).coerceAtMost(12))
+                        }
+                    }
+                    limitHeader.addView(minusBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginEnd = dp(8f) })
+                    limitHeader.addView(plusBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)))
+                    limitCard.addView(limitHeader, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+                    val quickChipRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    listOf(1, 2, 3, 5, 8).forEachIndexed { idx, cnt ->
+                        val active = bot.proactiveDailyLimit == cnt
+                        quickChipRow.addView(
+                            TextView(context).apply {
+                                text = L("${cnt}条", "$cnt")
+                                textSize = 13.5f
+                                typeface = if (active) fontSemibold else fontMedium
+                                gravity = Gravity.CENTER
+                                setTextColor(if (active) p.bgSurface else p.textSecondary)
+                                background = roundedBg(if (active) p.textPrimary else p.bgElevated, dpF(12f))
+                                contentDescription = L("设置每日最多 $cnt 条主动消息", "Set daily limit to $cnt")
+                                setOnClickListener {
+                                    HapticsEngine.selectionTick(it)
+                                    AppStore.updateBotProactiveConfig(bot.id, dailyLimit = cnt)
+                                }
+                            },
+                            LinearLayout.LayoutParams(0, dp(40f), 1f).apply {
+                                if (idx > 0) marginStart = dp(6f)
+                            },
+                        )
+                    }
+                    limitCard.addView(
+                        quickChipRow,
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = dp(10f)
+                        },
+                    )
+                    detailCol.addView(limitCard)
+
+                    // Scout Model Selector (Session-style card: Permission + Effort/Fast + Auto Fast + Provider Tabs + Models)
+                    addSectionLabel(detailCol, L("后台侦察模型、推理与权限（Scout）", "Scout Model, Reasoning & Permissions"))
+                    detailCol.addView(
+                        ModelSelectorSheet.buildEmbeddedScoutCard(
+                            context = context,
+                            currentScoutProvider = bot.proactiveScoutProvider,
+                            currentScoutModel = bot.proactiveScoutModel,
+                            currentScoutEffort = bot.proactiveScoutEffort,
+                            currentScoutPermission = bot.proactiveScoutPermission,
+                            currentScoutFastMode = bot.proactiveScoutFastMode,
+                            fallbackProvider = bot.providerName,
+                        ) { scoutProv, scoutMdl, scoutEff, scoutPerm, scoutFast ->
+                            AppStore.updateBotProactiveConfig(
+                                bot.id,
+                                scoutProvider = scoutProv,
+                                scoutModel = scoutMdl,
+                                scoutEffort = scoutEff,
+                                scoutPermission = scoutPerm,
+                                scoutFastMode = scoutFast,
+                            )
+                        },
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+                    )
+
+                    // Quiet Hours Presets
+                    addSectionLabel(detailCol, L("免打扰时段", "Quiet Hours"))
+                    val quietCard = makeGroupedCard()
+                    val quietOptions = listOf(
+                        "22:30-08:30" to "22:30–08:30",
+                        "23:00-08:00" to "23:00–08:00",
+                        "00:00-07:00" to "00:00–07:00",
+                        "OFF" to L("不免打扰", "Off"),
+                    )
+                    quietOptions.forEachIndexed { idx, (valStr, titleStr) ->
+                        if (idx > 0) {
+                            quietCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
+                        }
+                        addSelectionRow(
+                            card = quietCard,
+                            title = titleStr,
+                            selected = bot.proactiveQuietHours.equals(valStr, ignoreCase = true),
+                        ) {
+                            AppStore.updateBotProactiveConfig(bot.id, quietHours = valStr)
+                        }
+                    }
+                    detailCol.addView(quietCard)
+
+                    // Preview Trigger Button
+                    detailCol.addView(
+                        TextView(context).apply {
+                            text = L("立刻试发一条主动消息", "Preview Proactive Message Now")
+                            textSize = 15f
+                            typeface = fontMedium
+                            gravity = Gravity.CENTER
+                            minimumHeight = dp(46f)
+                            setTextColor(p.bgSurface)
+                            background = roundedBg(p.textPrimary, dpF(14f))
+                            contentDescription = L("立刻触发一轮主动脉搏侦察并试发消息", "Trigger proactive pulse preview now")
+                            setOnClickListener {
+                                HapticsEngine.confirmAction(it)
+                                AppStore.triggerBotProactivePulse(bot.id)
+                                MiloToast.show(context, L("已触发一轮主动脉搏侦察，高价值发现将直接推送到对话", "Triggered proactive pulse check"))
+                            }
+                        },
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(46f)).apply {
+                            topMargin = dp(14f)
+                            bottomMargin = dp(8f)
+                        },
+                    )
+                }
+
+                // 2. Existing Explicit Scheduled Reports
                 val isEnabled = !bot.cronLabel.isNullOrBlank()
-                addSectionLabel(detailCol, "主动推送", topDp = 6f)
+                addSectionLabel(detailCol, L("显式定时汇报", "Scheduled Reports"), topDp = 14f)
                 val toggleCard = makeGroupedCard()
                 addSwitchRow(
                     card = toggleCard,
-                    title = "定时汇报",
+                    title = L("定时汇报", "Scheduled Reports"),
                     checked = isEnabled,
                 ) {
                     val nextCron = if (isEnabled) "" else "每天 18:00 日终总结"
                     AppStore.updateBotProfileConfig(bot.id, cronLabel = nextCron)
-                    MiloToast.show(context, if (nextCron.isEmpty()) "已关闭定时汇报" else "已开启：$nextCron")
+                    MiloToast.show(
+                        context,
+                        if (nextCron.isEmpty()) {
+                            L("已关闭定时汇报", "Scheduled reports disabled")
+                        } else {
+                            L("已开启：$nextCron", "Enabled: ${localizeCronPreset(nextCron)}")
+                        },
+                    )
                 }
                 detailCol.addView(toggleCard)
 
                 if (isEnabled) {
-                    addSectionLabel(detailCol, "推送频率")
+                    addSectionLabel(detailCol, L("推送频率", "Schedule"))
                     val presets = buildList {
                         add("每天 09:30 晨间简报")
                         add("每天 18:00 日终总结")
@@ -2555,7 +2813,7 @@ class BotProfileView(
                         }
                         addSelectionRow(
                             card = presetsCard,
-                            title = preset,
+                            title = localizeCronPreset(preset),
                             selected = preset == bot.cronLabel,
                         ) {
                             AppStore.updateBotProfileConfig(bot.id, cronLabel = preset)
@@ -2598,7 +2856,7 @@ class BotProfileView(
         val clearBtn = ImageView(context).apply {
             setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
             setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textMuted, dpF(1.85f)))
-            contentDescription = "清空搜索"
+            contentDescription = L("清空搜索", "Clear search")
             visibility = if (historyQuery.isNotEmpty()) View.VISIBLE else View.GONE
         }
         var resultsLimit = 80
@@ -2607,7 +2865,7 @@ class BotProfileView(
         val searchInput = EditText(context).apply {
             if (historyQuery.isNotEmpty()) setText(historyQuery)
             setSelection(text?.length ?: 0)
-            hint = "搜索聊天记录…"
+            hint = L("搜索聊天记录…", "Search chat history…")
             textSize = 15f
             typeface = fontRegular
             setTextColor(p.textPrimary)
@@ -2690,7 +2948,7 @@ class BotProfileView(
                         add(
                             BotHistoryScopeOption(
                                 key = "MAIN:${dConv.id}",
-                                label = "$prefix# 主聊",
+                                label = L("$prefix# 主聊", "$prefix# Main Chat"),
                                 convId = dConv.id,
                                 bucketId = null,
                                 onlyMainBucket = true,
@@ -2712,7 +2970,7 @@ class BotProfileView(
                         add(
                             BotHistoryScopeOption(
                                 key = "GROUP:${gConv.id}",
-                                label = "群聊 · ${AppStore.conversationDisplayName(gConv)}",
+                                label = L("群聊 · ${AppStore.conversationDisplayName(gConv)}", "Group · ${AppStore.conversationDisplayName(gConv)}"),
                                 convId = gConv.id,
                                 bucketId = null,
                                 onlyMainBucket = false,
@@ -2807,7 +3065,7 @@ class BotProfileView(
             if (!showScopeBar) return
             if (liveGroup != null) {
                 topicRow.addView(
-                    buildHistoryChip("全部话题", historyTopicId == null) {
+                    buildHistoryChip(L("全部话题", "All Topics"), historyTopicId == null) {
                         if (historyTopicId != null) {
                             historyTopicId = null
                             resultsLimit = 80
@@ -2833,7 +3091,7 @@ class BotProfileView(
                 }
             } else {
                 topicRow.addView(
-                    buildHistoryChip("全部会话", historyBotScopeKey == null) {
+                    buildHistoryChip(L("全部会话", "All Sessions"), historyBotScopeKey == null) {
                         if (historyBotScopeKey != null) {
                             historyBotScopeKey = null
                             resultsLimit = 80
@@ -2889,7 +3147,11 @@ class BotProfileView(
                 historyBotScopeKey != null
             resultsContainer.addView(
                 TextView(context).apply {
-                    text = if (trimmedQ.isNotEmpty()) "找到 ${items.size} 条相关记录" else "共 ${items.size} 条记录"
+                    text = if (trimmedQ.isNotEmpty()) {
+                        L("找到 ${items.size} 条相关记录", "Found ${items.size} matching messages")
+                    } else {
+                        L("共 ${items.size} 条记录", "${items.size} messages total")
+                    }
                     textSize = 13f
                     typeface = fontSemibold
                     setTextColor(p.textMuted)
@@ -2912,7 +3174,7 @@ class BotProfileView(
                 )
                 emptyCol.addView(
                     TextView(context).apply {
-                        text = if (hasFilterActive) "暂无匹配的聊天记录" else "暂无聊天记录"
+                        text = if (hasFilterActive) L("暂无匹配的聊天记录", "No matching chat history") else L("暂无聊天记录", "No chat history yet")
                         textSize = 14.5f
                         typeface = fontRegular
                         setTextColor(p.textMuted)
@@ -2941,7 +3203,7 @@ class BotProfileView(
                     listCard.addView(makeDivider(context, p.border))
                     listCard.addView(
                         TextView(context).apply {
-                            text = "显示更多 (${items.size - visibleItems.size} 条)"
+                            text = L("显示更多 (${items.size - visibleItems.size} 条)", "Show more (${items.size - visibleItems.size})")
                             textSize = 14f
                             typeface = fontMedium
                             gravity = Gravity.CENTER
@@ -2977,11 +3239,12 @@ class BotProfileView(
         hasMultipleDirectConvs: Boolean = false,
     ): View {
         val p = AppStore.palette
+        val displaySender = if (item.bubble.isFromUser) L("我", "Me") else MiloL10n.localize(item.senderName)
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.TOP
             setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
-            contentDescription = "定位到 ${item.senderName} 的消息"
+            contentDescription = L("定位到 ${item.senderName} 的消息", "Jump to $displaySender's message")
             setOnClickListener {
                 HapticsEngine.selectionTick(it)
                 hideIme()
@@ -2991,7 +3254,7 @@ class BotProfileView(
 
         val avatarView: View = if (item.bubble.isFromUser || item.speakerBot == null) {
             TextView(context).apply {
-                text = "我"
+                text = L("我", "Me")
                 textSize = 14f
                 typeface = fontSemibold
                 gravity = Gravity.CENTER
@@ -3013,6 +3276,7 @@ class BotProfileView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
+        val mainChatLabel = L("主聊", "Main")
         val contextSuffix = when {
             !showConvContext -> ""
             isInGroupView && !item.topicTitle.isNullOrBlank() -> " · #${item.topicTitle}"
@@ -3021,14 +3285,14 @@ class BotProfileView(
             !isInGroupView && item.isGroupConversation ->
                 " · ${item.conversationTitle}"
             !isInGroupView && hasMultipleDirectConvs ->
-                " · ${item.conversationTitle} · #${item.topicTitle ?: "主聊"}"
+                " · ${item.conversationTitle} · #${item.topicTitle ?: mainChatLabel}"
             !isInGroupView ->
-                " · #${item.topicTitle ?: "主聊"}"
+                " · #${item.topicTitle ?: mainChatLabel}"
             else -> " · ${item.conversationTitle}"
         }
         topLine.addView(
             TextView(context).apply {
-                text = "${item.senderName}$contextSuffix"
+                text = "$displaySender$contextSuffix"
                 textSize = 13.5f
                 typeface = fontMedium
                 setTextColor(p.textSecondary)
@@ -3041,7 +3305,7 @@ class BotProfileView(
         )
         topLine.addView(
             TextView(context).apply {
-                text = BotTimeFormat.separatorLabel(item.bubble.createdAtMs)
+                text = MiloL10n.localize(BotTimeFormat.separatorLabel(item.bubble.createdAtMs))
                 textSize = 12f
                 typeface = fontRegular
                 setTextColor(p.textMuted)
@@ -3053,7 +3317,7 @@ class BotProfileView(
         if (item.previewText.isNotBlank()) {
             bodyCol.addView(
                 TextView(context).apply {
-                    text = highlightHistoryQuery(item.previewText, query, p.accent)
+                    text = highlightHistoryQuery(MiloL10n.localize(item.previewText), query, p.accent)
                     textSize = 14.5f
                     typeface = fontRegular
                     setTextColor(p.textPrimary)
@@ -3078,7 +3342,7 @@ class BotProfileView(
             visualAtts.take(3).forEachIndexed { idx, att ->
                 val thumbCard = FrameLayout(context).apply {
                     background = roundedBg(p.bgElevated, thumbRadius, dp(0.5f).coerceAtLeast(1), p.borderStrong)
-                    contentDescription = "查看 ${att.name}"
+                    contentDescription = L("查看 ${att.name}", "View ${att.name}")
                     setOnClickListener {
                         HapticsEngine.selectionTick(it)
                         hideIme()
@@ -3113,9 +3377,9 @@ class BotProfileView(
 
         val fileAtts = item.bubble.attachments.filter { it.kind == AttachmentKind.FILE }
         val extraSummary = when {
-            fileAtts.isNotEmpty() -> fileAtts.joinToString("、") { "[文件] ${it.name}" }
-            item.bubble.runDiffCard != null && !item.previewText.startsWith("[代码变更]") ->
-                "[代码变更] ${item.bubble.runDiffCard.summary}"
+            fileAtts.isNotEmpty() -> fileAtts.joinToString(L("、", ", ")) { L("[文件] ${it.name}", "[File] ${it.name}") }
+            item.bubble.runDiffCard != null && !item.previewText.startsWith("[代码变更]") && !item.previewText.startsWith("[Code Changes]") ->
+                L("[代码变更] ${item.bubble.runDiffCard.summary}", "[Code Changes] ${MiloL10n.localize(item.bubble.runDiffCard.summary)}")
             else -> ""
         }
         if (extraSummary.isNotEmpty()) {
@@ -3477,16 +3741,16 @@ class BotProfileView(
                 addView(
                     ImageView(context).apply {
                         setPadding(dp(7f), dp(7f), dp(7f), dp(7f))
-                        contentDescription = "重命名旁聊"
+                        contentDescription = L("重命名旁聊", "Rename side chat")
                         setImageDrawable(AppIconDrawable(AppIcon.EDIT, p.textSecondary, dpF(1.75f)))
                         setOnClickListener {
                             HapticsEngine.selectionTick(it)
                             MonochromeDialog.showTextInput(
                                 context = context,
-                                title = "重命名旁聊",
-                                fieldLabel = "旁聊名称",
+                                title = L("重命名旁聊", "Rename Side Chat"),
+                                fieldLabel = L("旁聊名称", "Side Chat Name"),
                                 initialText = side.title,
-                                hintText = "输入旁聊名称",
+                                hintText = L("输入旁聊名称", "Enter side chat name"),
                             ) { nextTitle ->
                                 AppStore.renameBotSideChat(conv.id, side.id, nextTitle)
                             }
@@ -3497,15 +3761,18 @@ class BotProfileView(
                 addView(
                     ImageView(context).apply {
                         setPadding(dp(7f), dp(7f), dp(7f), dp(7f))
-                        contentDescription = "删除旁聊"
+                        contentDescription = L("删除旁聊", "Delete side chat")
                         setImageDrawable(AppIconDrawable(AppIcon.TRASH, p.danger, dpF(1.75f)))
                         setOnClickListener {
                             HapticsEngine.destructiveWarning(it)
                             MonochromeDialog.showConfirmDestructive(
                                 context = context,
-                                title = "删除旁聊",
-                                message = "确定删除旁聊「# ${side.title}」及其中消息吗？",
-                                confirmLabel = "删除",
+                                title = L("删除旁聊", "Delete Side Chat"),
+                                message = L(
+                                    "确定删除旁聊「# ${side.title}」及其中消息吗？",
+                                    "Delete side chat \"# ${side.title}\" and its messages?",
+                                ),
+                                confirmLabel = L("删除", "Delete"),
                             ) {
                                 AppStore.deleteBotSideChat(conv.id, side.id)
                             }
@@ -3762,5 +4029,113 @@ private class FrostedVeilBackdropView(
         val half = rimPaint.strokeWidth * 0.5f
         rect.set(half, half, w - half, h - half)
         canvas.drawRoundRect(rect, radiusPx, radiusPx, rimPaint)
+    }
+}
+
+private fun isCronFieldToken(tok: String): Boolean =
+    tok.isNotEmpty() && tok.all { it in '0'..'9' || it == '*' || it == '/' || it == '-' || it == ',' }
+
+private fun isFiveFieldCron(expr: String): Boolean {
+    val parts = expr.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    return parts.size == 5 && parts.all(::isCronFieldToken)
+}
+
+private fun humanizeFiveFieldCron(expr: String, isEnglish: Boolean): String {
+    val parts = expr.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (parts.size != 5 || !parts.all(::isCronFieldToken)) return expr.trim()
+    val (minF, hourF, domF, monF, dowF) = parts
+
+    if (minF.startsWith("*/") && hourF == "*" && domF == "*" && monF == "*" && dowF == "*") {
+        val n = minF.removePrefix("*/").toIntOrNull()
+        if (n != null && n > 0) return if (isEnglish) "Every ${n}m" else "每 $n 分钟"
+    }
+    val minVal = minF.toIntOrNull()
+    if (hourF.startsWith("*/") && domF == "*" && monF == "*" && dowF == "*") {
+        val n = hourF.removePrefix("*/").toIntOrNull()
+        if (n != null && n > 0) {
+            return if (minVal != null && minVal in 1..59) {
+                val mm = minVal.toString().padStart(2, '0')
+                if (isEnglish) "Every ${n}h (:$mm)" else "每 $n 小时 (:$mm)"
+            } else {
+                if (isEnglish) "Every ${n}h" else "每 $n 小时"
+            }
+        }
+    }
+    if (hourF == "*" && domF == "*" && monF == "*" && dowF == "*") {
+        return when {
+            minVal == 0 -> if (isEnglish) "Hourly" else "每小时整点"
+            minVal != null && minVal in 1..59 -> {
+                val mm = minVal.toString().padStart(2, '0')
+                if (isEnglish) "Hourly (:$mm)" else "每小时 :$mm"
+            }
+            else -> if (isEnglish) "Hourly" else "每小时"
+        }
+    }
+    val hourVal = hourF.toIntOrNull()
+    if (minVal != null && hourVal != null && minVal in 0..59 && hourVal in 0..23) {
+        val hm = "${hourVal.toString().padStart(2, '0')}:${minVal.toString().padStart(2, '0')}"
+        if (domF == "*" && monF == "*") {
+            if (dowF == "*") return if (isEnglish) "Daily $hm" else "每天 $hm"
+            if (dowF == "1-5") return if (isEnglish) "Weekdays $hm" else "工作日 $hm"
+            if (dowF in setOf("0,6", "6,0", "6,7", "7,6", "6-7")) {
+                return if (isEnglish) "Weekends $hm" else "周末 $hm"
+            }
+            val dowNamesZh = mapOf(0 to "日", 7 to "日", 1 to "一", 2 to "二", 3 to "三", 4 to "四", 5 to "五", 6 to "六")
+            val dowNamesEn = mapOf(0 to "Sun", 7 to "Sun", 1 to "Mon", 2 to "Tue", 3 to "Wed", 4 to "Thu", 5 to "Fri", 6 to "Sat")
+            val nums = dowF.split(",").mapNotNull { it.trim().toIntOrNull() }
+            if (nums.isNotEmpty() && nums.size == dowF.split(",").size) {
+                if (isEnglish) {
+                    val joined = nums.mapNotNull { dowNamesEn[it] }.joinToString("/")
+                    if (joined.isNotEmpty()) return "$joined $hm"
+                } else {
+                    val joined = nums.mapNotNull { dowNamesZh[it] }.joinToString("、")
+                    if (joined.isNotEmpty()) return "每周$joined $hm"
+                }
+            }
+        }
+        val domVal = domF.toIntOrNull()
+        if (domVal != null && domVal in 1..31 && dowF == "*") {
+            if (monF == "*") return if (isEnglish) "Monthly Day $domVal $hm" else "每月 $domVal 日 $hm"
+            val monVal = monF.toIntOrNull()
+            if (monVal != null && monVal in 1..12) {
+                return if (isEnglish) "Yearly $monVal/$domVal $hm" else "每年 $monVal 月 $domVal 日 $hm"
+            }
+        }
+        return if (isEnglish) "Scheduled $hm" else "定时 $hm"
+    }
+    return if (isEnglish) "Scheduled" else "定时计划"
+}
+
+internal fun formatCronLabelForDisplay(raw: String, isEnglish: Boolean): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    if (isFiveFieldCron(trimmed)) return humanizeFiveFieldCron(trimmed, isEnglish)
+    for (sep in listOf(" · ", "·", " - ", " — ")) {
+        val idx = trimmed.indexOf(sep)
+        if (idx > 0) {
+            val left = trimmed.substring(0, idx).trim()
+            val right = trimmed.substring(idx + sep.length).trim()
+            if (isFiveFieldCron(left)) {
+                val human = humanizeFiveFieldCron(left, isEnglish)
+                return if (right.isEmpty()) human else "$human · ${if (isEnglish) MiloL10n.localize(right) else right}"
+            }
+        }
+    }
+    val tokens = trimmed.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (tokens.size > 5) {
+        val prefix = tokens.take(5).joinToString(" ")
+        if (isFiveFieldCron(prefix)) {
+            val rest = tokens.drop(5).joinToString(" ").trimStart('·', '-', '—', ' ')
+            val human = humanizeFiveFieldCron(prefix, isEnglish)
+            return if (rest.isEmpty()) human else "$human · ${if (isEnglish) MiloL10n.localize(rest) else rest}"
+        }
+    }
+    if (!isEnglish) return trimmed
+    return when (trimmed) {
+        "每天 09:30 晨间简报" -> "Daily 09:30 Morning Briefing"
+        "每天 18:00 日终总结" -> "Daily 18:00 Daily Summary"
+        "每 4 小时健康巡检" -> "Every 4h Health Check"
+        "工作日 09:30 晨间拆解" -> "Weekdays 09:30 Morning Plan"
+        else -> MiloL10n.localize(trimmed)
     }
 }

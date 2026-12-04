@@ -1,18 +1,15 @@
 package com.nexusai.app.ui.chat
 
 import android.content.Context
+import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
-import android.text.Editable
 import android.text.TextUtils
-import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
-import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -29,6 +26,9 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.HostOsLogoDrawable
+import com.nexusai.app.core.L
+import com.nexusai.app.core.LiquidGlassFrameLayout
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.ProviderLogoDrawable
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -42,14 +42,15 @@ import com.nexusai.app.model.ActivityIndicatorState
 import com.nexusai.app.model.ChatSession
 import com.nexusai.app.model.ChatSubPage
 import com.nexusai.app.model.ProjectItem
-import com.nexusai.app.model.ScheduledTaskItem
-import com.nexusai.app.model.SearchCategory
 import com.nexusai.app.model.SettingsRoute
 import com.nexusai.app.runtime.MiloOfferCodec
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.components.AnchoredPopover
+import com.nexusai.app.ui.components.DrawerMorphState
 import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
+import com.nexusai.app.ui.components.QuotaDisplayFormatter
+import com.nexusai.app.ui.components.QuotaWindowBarView
 import kotlin.math.roundToInt
 
 private sealed class DrawerRow {
@@ -61,21 +62,23 @@ private sealed class DrawerRow {
         val activityState: ActivityIndicatorState = ActivityIndicatorState.NONE,
         val isActive: Boolean,
         val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
     ) : DrawerRow()
 
     data class NavDivider(val isDark: Boolean) : DrawerRow()
-    data class SectionHeader(val title: String, val badge: String, val isDark: Boolean) : DrawerRow()
+    data class SectionHeader(
+        val title: String,
+        val badge: String,
+        val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
+    ) : DrawerRow()
     data class ProjectRow(
         val project: ProjectItem,
         val sessionCount: Int,
         val activityState: ActivityIndicatorState = ActivityIndicatorState.NONE,
         val isActive: Boolean,
         val isDark: Boolean,
-    ) : DrawerRow()
-
-    data class TaskSearchRow(
-        val task: ScheduledTaskItem,
-        val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
     ) : DrawerRow()
 
     data class SessionRow(
@@ -86,90 +89,44 @@ private sealed class DrawerRow {
         val timeLabel: String = session.updatedAt,
         val isActive: Boolean,
         val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
     ) : DrawerRow()
 
-    data class EmptyHint(val text: String, val isDark: Boolean) : DrawerRow()
+    data class EmptyHint(
+        val text: String,
+        val isDark: Boolean,
+        val isEnglish: Boolean = MiloL10n.isEnglish,
+    ) : DrawerRow()
 }
 
 /**
- * ChatGPT-style left sidebar drawer:
- * 项目 entry -> 定时任务 entry -> 置顶 -> 聊天,
- * with swapped bottom actions (左: 新建项目 · 右: New), explicit ⋯ buttons & synchronized highlights.
+ * ChatGPT-style full-screen frosted sidebar:
+ * Airy navigation (项目 · 定时任务) -> 置顶 -> 聊天 over live-blurred backdrop,
+ * with bottom floating [新对话] primary pill + [搜索 / 设备 / 用量 / 设置] Liquid Glass capsule.
  */
 class SessionDrawerView(
     context: Context,
     private val onSessionPicked: (ChatSession) -> Unit,
     private val onCloseRequested: () -> Unit,
+    private val onOpenGlobalSearch: () -> Unit = {},
 ) : LinearLayout(context) {
 
-    private var searchQuery: String = ""
     private var rows: List<DrawerRow> = emptyList()
-    var isSearchModeActive: Boolean = false
-        private set
-    private var activeSearchCategory: SearchCategory = SearchCategory.ALL
-    private var suppressSearchTextTrigger: Boolean = false
+    private var topInsetPx: Int = 0
+    private var bottomInsetPx: Int = 0
+    private var lastFooterAlpha: Float = 1f
+    private var lastFooterTy: Float = 0f
 
-    private val searchTopRow = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-    }
-    private val searchContainer = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10f), dp(9f), dp(4f), dp(9f))
-    }
-    private val searchIcon = ImageView(context)
-    private val searchIconSlot = FrameLayout(context).apply {
-        addView(searchIcon, FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER))
-    }
-    private val searchInput = EditText(context).apply {
-        if (android.os.Build.VERSION.SDK_INT >= 34) {
-            isAutoHandwritingEnabled = false
-        }
-        hint = "搜索"
-        textSize = 14f
-        typeface = fontRegular
-        background = null
-        isSingleLine = true
-        imeOptions = EditorInfo.IME_ACTION_SEARCH
-        setPadding(dp(10f), 0, dp(4f), 0)
-    }
-    private val clearSearchIcon = ImageView(context)
-    private val clearSearchBtn = FrameLayout(context).apply {
-        visibility = View.GONE
-        addView(clearSearchIcon, FrameLayout.LayoutParams(dp(15f), dp(15f), Gravity.CENTER))
-    }
-    private val cancelSearchBtn = TextView(context).apply {
-        text = "取消"
-        textSize = 13.5f
-        typeface = fontMedium
-        visibility = View.GONE
-        setPadding(dp(10f), dp(6f), dp(4f), dp(6f))
-    }
-    private val searchCategoryBar = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-        visibility = View.GONE
-    }
-    private val categoryPillViews = linkedMapOf<SearchCategory, TextView>()
-
-    private val actionRow = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER_VERTICAL
-    }
-    private val newFreeSessionBtn = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER
-        setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
-    }
-    private val newProjectBtn = LinearLayout(context).apply {
-        orientation = HORIZONTAL
-        gravity = Gravity.CENTER
-        setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
+    private val rootStage = FrameLayout(context).apply {
+        clipChildren = false
+        clipToPadding = false
     }
 
     private val recyclerView = RecyclerView(context).apply {
         layoutManager = LinearLayoutManager(context)
+        clipToPadding = false
+        clipChildren = false
+        overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
         itemAnimator = DefaultItemAnimator().apply {
             supportsChangeAnimations = false
             moveDuration = 220L
@@ -178,26 +135,67 @@ class SessionDrawerView(
         }
     }
 
-    private val footerDivider = makeDivider(context, 0x12000000)
-    private val footerIconBar = LinearLayout(context).apply {
+    private val drawerTopScrimView = TopFadeScrimView(context).apply {
+        isClickable = false
+        isFocusable = false
+        maxAlpha = 0.96f
+        alpha = 0f
+    }
+
+    private val drawerBottomScrimView = BottomFadeScrimView(context).apply {
+        isClickable = false
+        isFocusable = false
+        featherHeightDp = 46f
+        maxAlpha = 0.88f
+    }
+
+    private val floatingFooterRow = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(2f), dp(8f), dp(2f), dp(2f))
+        clipChildren = false
+        clipToPadding = false
     }
-    private val settingsIcon = ImageView(context)
-    private val settingsBtn = FrameLayout(context).apply {
-        contentDescription = "设置"
-        addView(settingsIcon, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+    private val newFreeSessionBtn = object : LinearLayout(context) {
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> animate().scaleX(0.95f).scaleY(0.95f).setDuration(80L).start()
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+            }
+            return super.dispatchTouchEvent(ev)
+        }
+    }.apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER
+        setPadding(dp(20f), dp(12f), dp(22f), dp(12f))
+        minimumHeight = dp(48f)
     }
-    private val usageIcon = ImageView(context)
-    private val usageBtn = FrameLayout(context).apply {
-        contentDescription = "用量"
-        addView(usageIcon, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+
+    private val floatingUtilityPill = LinearLayout(context).apply {
+        orientation = HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(dp(4f), dp(2f), dp(4f), dp(2f))
+        clipChildren = false
+        clipToPadding = false
+    }
+    private val searchTriggerIcon = ImageView(context)
+    private val searchTriggerBtn = LiquidGlassFrameLayout(context).apply {
+        contentDescription = L("搜索", "Search")
+        addView(searchTriggerIcon, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
     }
     private val devicesIcon = ImageView(context)
-    private val devicesBtn = FrameLayout(context).apply {
-        contentDescription = "设备"
+    private val devicesBtn = LiquidGlassFrameLayout(context).apply {
+        contentDescription = L("设备", "Devices")
         addView(devicesIcon, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+    }
+    private val usageIcon = ImageView(context)
+    private val usageBtn = LiquidGlassFrameLayout(context).apply {
+        contentDescription = L("用量", "Usage")
+        addView(usageIcon, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+    }
+    private val settingsIcon = ImageView(context)
+    private val settingsBtn = LiquidGlassFrameLayout(context).apply {
+        contentDescription = L("设置", "Settings")
+        addView(settingsIcon, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
     }
 
     private val adapter = DrawerAdapter()
@@ -231,274 +229,192 @@ class SessionDrawerView(
         updateTimeTickerState()
     }
 
-    private var suppressAutoSearchFocusUntilMs = 0L
-
     init {
         orientation = VERTICAL
-        setPadding(dp(14f), dp(16f), dp(14f), dp(12f))
+        setBackgroundColor(Color.TRANSPARENT)
         isFocusable = true
         isFocusableInTouchMode = true
         descendantFocusability = ViewGroup.FOCUS_BEFORE_DESCENDANTS
 
-        clearSearchBtn.contentDescription = "清除搜索"
-        cancelSearchBtn.contentDescription = "取消搜索"
-        newFreeSessionBtn.contentDescription = "新对话"
-        newProjectBtn.contentDescription = "新建项目"
-        searchContainer.addView(searchIconSlot, LayoutParams(dp(18f), dp(18f)))
-        searchContainer.addView(searchInput, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        searchContainer.addView(clearSearchBtn, LayoutParams(dp(40f), dp(40f)))
-
-        searchTopRow.addView(searchContainer, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        searchTopRow.addView(cancelSearchBtn, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
-        addView(
-            searchTopRow,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8f)
-            },
-        )
-
-        SearchCategory.entries.forEachIndexed { index, category ->
-            val pill = TextView(context).apply {
-                text = category.label
-                textSize = 12.5f
-                setPadding(dp(13f), dp(6.5f), dp(13f), dp(6.5f))
-                setOnClickListener {
-                    HapticsEngine.selectionTick(it)
-                    if (activeSearchCategory != category) {
-                        activeSearchCategory = category
-                        refresh()
-                        recyclerView.scrollToPosition(0)
-                    }
-                }
-            }
-            categoryPillViews[category] = pill
-            searchCategoryBar.addView(
-                pill,
-                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    if (index > 0) marginStart = dp(8f)
-                },
-            )
-        }
-        addView(
-            searchCategoryBar,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(8f)
-            },
-        )
-
-        clearSearchBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
-            searchInput.setText("")
-            searchInput.requestFocus()
-        }
-        cancelSearchBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
-            exitSearchMode()
-        }
-        searchContainer.setOnClickListener {
-            suppressAutoSearchFocusUntilMs = 0L
-            if (!searchInput.hasFocus()) {
-                searchInput.requestFocus()
-            }
-            showIme()
-            enterSearchMode()
-        }
-        searchInput.setOnClickListener {
-            suppressAutoSearchFocusUntilMs = 0L
-            enterSearchMode()
-        }
-        searchInput.setOnFocusChangeListener { _, hasFocus ->
-            if (hasFocus) {
-                if (android.os.SystemClock.uptimeMillis() < suppressAutoSearchFocusUntilMs) {
-                    searchInput.clearFocus()
-                    this@SessionDrawerView.requestFocus()
-                } else {
-                    enterSearchMode()
-                }
-            }
-        }
-        searchInput.setOnEditorActionListener { _, actionId, _ ->
-            if (actionId == EditorInfo.IME_ACTION_SEARCH) {
-                hideIme()
-                true
-            } else {
-                false
-            }
-        }
+        newFreeSessionBtn.contentDescription = L("新对话", "New Chat")
 
         newFreeSessionBtn.setOnClickListener {
             HapticsEngine.confirmAction(it)
             AppStore.openOrReuseBlankStandaloneSession()
             onCloseRequested()
         }
-        newProjectBtn.setOnClickListener {
+
+        searchTriggerBtn.setOnClickListener {
             HapticsEngine.selectionTick(it)
-            showCreateProjectDialog()
-        }
-
-        // Swapped left/right at the bottom of the drawer: [新建项目] left, [New] right
-        actionRow.addView(
-            newProjectBtn,
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8f) },
-        )
-        actionRow.addView(
-            newFreeSessionBtn,
-            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-        )
-
-        recyclerView.adapter = adapter
-        addView(recyclerView, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
-
-        addView(
-            actionRow,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(8f)
-                bottomMargin = dp(10f)
-            },
-        )
-
-        settingsBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
-            AppStore.openSettings()
-            onCloseRequested()
-        }
-        usageBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
-            showUsagePopover(usageBtn)
+            onOpenGlobalSearch()
         }
         devicesBtn.setOnClickListener {
             HapticsEngine.selectionTick(it)
             showDevicesPopover(devicesBtn)
         }
-
-        listOf(devicesBtn, usageBtn, settingsBtn).forEach { iconBtn ->
-            val slot = FrameLayout(context)
-            slot.addView(iconBtn, FrameLayout.LayoutParams(dp(48f), dp(48f), Gravity.CENTER))
-            footerIconBar.addView(slot, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        usageBtn.setOnClickListener {
+            HapticsEngine.selectionTick(it)
+            showUsagePopover(usageBtn)
         }
-        addView(footerDivider)
-        addView(footerIconBar)
+        settingsBtn.setOnClickListener {
+            HapticsEngine.selectionTick(it)
+            AppStore.openSettings()
+            onCloseRequested()
+        }
 
-        searchInput.addTextChangedListener(
-            object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
-                override fun afterTextChanged(s: Editable?) {
-                    searchQuery = s?.toString()?.trim().orEmpty()
-                    if (!suppressSearchTextTrigger && searchQuery.isNotEmpty() && !isSearchModeActive) {
-                        enterSearchMode()
-                    } else {
-                        refresh()
-                    }
+        listOf(searchTriggerBtn, devicesBtn, usageBtn, settingsBtn).forEach { iconBtn ->
+            floatingUtilityPill.addView(iconBtn, LayoutParams(dp(44f), dp(44f)))
+        }
+
+        floatingFooterRow.addView(
+            newFreeSessionBtn,
+            LayoutParams(LayoutParams.WRAP_CONTENT, dp(48f)),
+        )
+        floatingFooterRow.addView(View(context), LayoutParams(0, 1, 1f))
+        floatingFooterRow.addView(
+            floatingUtilityPill,
+            LayoutParams(LayoutParams.WRAP_CONTENT, dp(48f)),
+        )
+
+        recyclerView.adapter = adapter
+        recyclerView.addOnScrollListener(
+            object : RecyclerView.OnScrollListener() {
+                override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
+                    syncTopScrimFade()
                 }
             },
         )
+        rootStage.addView(
+            recyclerView,
+            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+        )
+        rootStage.addView(
+            drawerTopScrimView,
+            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(88f), Gravity.TOP),
+        )
+        rootStage.addView(
+            drawerBottomScrimView,
+            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
+        )
+        rootStage.addView(
+            floatingFooterRow,
+            FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
+        )
+        rootStage.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            syncBottomScrimAnchor()
+        }
+        addView(rootStage, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
+        applyInnerLayoutInsets()
         refresh()
     }
 
-    private fun showIme() {
-        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showSoftInput(searchInput, InputMethodManager.SHOW_IMPLICIT)
+    internal fun applyMorphProgress(state: DrawerMorphState) {
+        lastFooterAlpha = state.footerAlpha
+        lastFooterTy = state.footerTranslationY
+        floatingFooterRow.alpha = state.footerAlpha
+        floatingFooterRow.translationY = state.footerTranslationY
     }
 
     private fun hideIme() {
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.hideSoftInputFromWindow(searchInput.windowToken, 0)
+        imm?.hideSoftInputFromWindow(windowToken, 0)
     }
 
-    private fun enterSearchMode() {
-        if (isSearchModeActive) return
-        isSearchModeActive = true
-        searchCategoryBar.visibility = View.VISIBLE
-        searchCategoryBar.alpha = 0f
-        searchCategoryBar.translationY = -dpF(4f)
-        searchCategoryBar.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setDuration(160L)
-            .setInterpolator(DecelerateInterpolator(1.6f))
-            .start()
-        refresh()
+    private fun syncTopScrimFade() {
+        drawerTopScrimView.visibility = View.VISIBLE
+        val scrollOffset = recyclerView.computeVerticalScrollOffset().toFloat()
+        val fadeSpan = dpF(24f).coerceAtLeast(1f)
+        drawerTopScrimView.alpha = (scrollOffset / fadeSpan).coerceIn(0f, 1f)
     }
 
-    fun exitSearchMode(): Boolean {
-        if (!isSearchModeActive && searchQuery.isEmpty() && !searchInput.hasFocus()) {
-            return false
-        }
-        isSearchModeActive = false
-        activeSearchCategory = SearchCategory.ALL
-        if (!searchInput.text.isNullOrEmpty()) {
-            suppressSearchTextTrigger = true
-            searchInput.setText("")
-            suppressSearchTextTrigger = false
-        }
-        searchQuery = ""
-        searchInput.clearFocus()
-        requestFocus()
-        hideIme()
-        searchCategoryBar.animate().cancel()
-        searchCategoryBar.alpha = 1f
-        searchCategoryBar.translationY = 0f
-        searchCategoryBar.visibility = View.GONE
-        refresh()
-        recyclerView.scrollToPosition(0)
-        recyclerView.post { recyclerView.scrollToPosition(0) }
-        return true
+    private fun syncBottomScrimAnchor() {
+        val h = rootStage.height
+        if (h <= 0) return
+        val footerH = floatingFooterRow.height.takeIf { it > 0 } ?: dp(48f)
+        val anchor = h - bottomInsetPx - dpF(14f) - footerH + dpF(6f)
+        drawerBottomScrimView.updateAnchorTop(anchor)
     }
 
-    private fun refreshCategoryPills() {
-        val p = AppStore.palette
-        val stroke = dp(0.5f).coerceAtLeast(1)
-        categoryPillViews.forEach { (category, tv) ->
-            val active = category == activeSearchCategory
-            tv.typeface = if (active) fontSemibold else fontMedium
-            tv.setTextColor(if (active) p.bgSurface else p.textSecondary)
-            tv.background = roundedBg(
-                fillColor = if (active) p.textPrimary else p.bgElevated,
-                radiusPx = dpF(14f),
-                strokeWidthPx = if (active) 0 else stroke,
-                strokeColor = p.border,
-            )
+    private fun applyInnerLayoutInsets() {
+        val sidePad = dp(20f)
+
+        // Size top fade scrim so status bar stays 100% protected (topSolidPx <= 45% of scrim height)
+        // with a silky C² optical feather below it whenever the list scrolls up.
+        val topScrimH = maxOf((topInsetPx * 2.3f).roundToInt(), topInsetPx + dp(52f))
+        (drawerTopScrimView.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.height != topScrimH) {
+                lp.height = topScrimH
+                drawerTopScrimView.layoutParams = lp
+            }
         }
+        drawerTopScrimView.topSolidPx = topInsetPx.toFloat()
+
+        val listTopPad = topInsetPx + dp(26f)
+        val listBottomPad = bottomInsetPx + dp(94f)
+        if (recyclerView.paddingLeft != sidePad ||
+            recyclerView.paddingTop != listTopPad ||
+            recyclerView.paddingRight != sidePad ||
+            recyclerView.paddingBottom != listBottomPad
+        ) {
+            recyclerView.setPadding(sidePad, listTopPad, sidePad, listBottomPad)
+        }
+
+        (floatingFooterRow.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            val targetBottom = bottomInsetPx + dp(14f)
+            if (lp.bottomMargin != targetBottom || lp.marginStart != sidePad || lp.marginEnd != sidePad) {
+                lp.bottomMargin = targetBottom
+                lp.marginStart = sidePad
+                lp.marginEnd = sidePad
+                floatingFooterRow.layoutParams = lp
+            }
+        }
+        syncTopScrimFade()
+        syncBottomScrimAnchor()
     }
 
     fun setSystemInsets(topPx: Int, bottomPx: Int) {
-        val leftPad = dp(14f)
-        val rightPad = dp(14f)
-        val topPad = dp(12f) + topPx
-        val bottomPad = dp(12f) + bottomPx
-        if (paddingLeft != leftPad || paddingTop != topPad || paddingRight != rightPad || paddingBottom != bottomPad) {
-            setPadding(leftPad, topPad, rightPad, bottomPad)
+        if (topInsetPx != topPx || bottomInsetPx != bottomPx) {
+            topInsetPx = topPx
+            bottomInsetPx = bottomPx
+            applyInnerLayoutInsets()
         }
     }
 
     fun refresh() {
         val p = AppStore.palette
-        setBackgroundColor(if (p.isDark) p.bgDrawer else p.bgSurface)
+        setBackgroundColor(Color.TRANSPARENT)
+        val frostedBase = if (p.isDark) 0xFF0C0E14.toInt() else 0xFFFAFBFE.toInt()
+        drawerTopScrimView.baseColor = frostedBase
+        drawerBottomScrimView.baseColor = frostedBase
+        drawerBottomScrimView.visibility = View.VISIBLE
+        syncTopScrimFade()
 
-        searchContainer.background = roundedBg(p.bgElevated, dpF(16f))
-        searchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textMuted, dpF(1.8f)))
-        searchInput.setTextColor(p.textPrimary)
-        searchInput.setHintTextColor(p.textMuted)
-        clearSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.CLEAR_CIRCLE, p.textMuted, dpF(1.8f)))
-        clearSearchBtn.visibility = if (searchQuery.isNotEmpty()) View.VISIBLE else View.GONE
-        cancelSearchBtn.setTextColor(p.textSecondary)
-        cancelSearchBtn.visibility = if (isSearchModeActive) View.VISIBLE else View.GONE
+        val pillStroke = dp(0.75f).coerceAtLeast(1)
+        val glassPillFill = if (p.isDark) 0xE62C2C2C.toInt() else 0xF5FFFFFF.toInt()
+        val glassPillRim = if (p.isDark) 0x24FFFFFF else 0x10000000
 
-        searchCategoryBar.visibility = if (isSearchModeActive) View.VISIBLE else View.GONE
-        refreshCategoryPills()
+        floatingFooterRow.visibility = View.VISIBLE
+        floatingFooterRow.alpha = lastFooterAlpha
+        floatingFooterRow.translationY = lastFooterTy
+        newFreeSessionBtn.contentDescription = L("新对话", "New Chat")
+        searchTriggerBtn.contentDescription = L("搜索", "Search")
+        settingsBtn.contentDescription = L("设置", "Settings")
+        usageBtn.contentDescription = L("用量", "Usage")
+        devicesBtn.contentDescription = L("设备", "Devices")
 
-        val footerVisibility = if (isSearchModeActive) View.GONE else View.VISIBLE
-        actionRow.visibility = footerVisibility
-        footerDivider.visibility = footerVisibility
-        footerIconBar.visibility = footerVisibility
-
-        footerDivider.setBackgroundColor(p.border)
-        val iconStroke = dpF(1.85f)
-        settingsIcon.setImageDrawable(AppIconDrawable(AppIcon.SETTINGS, p.textSecondary, iconStroke))
-        usageIcon.setImageDrawable(AppIconDrawable(AppIcon.USAGE, p.textSecondary, iconStroke))
-        devicesIcon.setImageDrawable(AppIconDrawable(AppIcon.DEVICES, p.textSecondary, iconStroke))
+        floatingUtilityPill.background = roundedBg(
+            fillColor = glassPillFill,
+            radiusPx = dpF(24f),
+            strokeWidthPx = pillStroke,
+            strokeColor = glassPillRim,
+        )
+        applySoftShadow(floatingUtilityPill, 10f)
+        val iconStroke = dpF(1.9f)
+        searchTriggerIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, iconStroke))
+        devicesIcon.setImageDrawable(AppIconDrawable(AppIcon.DEVICES, p.textPrimary, iconStroke))
+        usageIcon.setImageDrawable(AppIconDrawable(AppIcon.USAGE, p.textPrimary, iconStroke))
+        settingsIcon.setImageDrawable(AppIconDrawable(AppIcon.SETTINGS, p.textPrimary, iconStroke))
 
         rebuildActionButtons()
         val oldRows = rows
@@ -510,42 +426,21 @@ class SessionDrawerView(
 
     private fun rebuildActionButtons() {
         val p = AppStore.palette
-        newProjectBtn.removeAllViews()
-        newProjectBtn.background = roundedBg(
-            fillColor = p.bgElevated,
-            radiusPx = dpF(12f),
-            strokeWidthPx = dp(0.5f).coerceAtLeast(1),
-            strokeColor = p.border,
-        )
-        newProjectBtn.addView(
-            ImageView(context).apply {
-                layoutParams = LayoutParams(dp(14f), dp(14f)).apply { marginEnd = dp(5f) }
-                setImageDrawable(AppIconDrawable(AppIcon.FOLDER, p.textPrimary, dpF(1.8f)))
-            },
-        )
-        newProjectBtn.addView(
-            TextView(context).apply {
-                text = "新建项目"
-                textSize = 12.5f
-                typeface = fontMedium
-                setTextColor(p.textPrimary)
-            },
-        )
-
         newFreeSessionBtn.removeAllViews()
-        newFreeSessionBtn.background = roundedBg(p.textPrimary, dpF(12f))
+        newFreeSessionBtn.background = roundedBg(p.accent, dpF(24f))
+        applySoftShadow(newFreeSessionBtn, 10f)
         newFreeSessionBtn.addView(
             ImageView(context).apply {
-                layoutParams = LayoutParams(dp(14f), dp(14f)).apply { marginEnd = dp(5f) }
-                setImageDrawable(AppIconDrawable(AppIcon.NEW_CHAT, p.bgSurface, dpF(1.9f)))
+                layoutParams = LayoutParams(dp(16f), dp(16f)).apply { marginEnd = dp(7f) }
+                setImageDrawable(AppIconDrawable(AppIcon.NEW_CHAT, p.onAccent, dpF(2.0f)))
             },
         )
         newFreeSessionBtn.addView(
             TextView(context).apply {
-                text = "新对话"
-                textSize = 13f
-                typeface = fontMedium
-                setTextColor(p.bgSurface)
+                text = L("新对话", "New Chat")
+                textSize = 14.5f
+                typeface = fontSemibold
+                setTextColor(p.onAccent)
             },
         )
     }
@@ -554,16 +449,17 @@ class SessionDrawerView(
         val next = mutableListOf<DrawerRow>()
         val isDark = AppStore.palette.isDark
         val subPage = AppStore.chatSubPage
+        val activeDockId = AppStore.activeDockId
+        val onChatDock = activeDockId == AppStore.CORE_CHAT_ID
         val curActiveSess = AppStore.activeSession()
         val effectiveActiveSess = AppStore.parentSessionFor(curActiveSess) ?: curActiveSess
         val activeId = effectiveActiveSess.id
         val viewingProjId = AppStore.viewingProjectId
-        val activeSessProjId = if (subPage == ChatSubPage.CHAT) effectiveActiveSess.projectId else null
+        val activeSessProjId = if (onChatDock && subPage == ChatSubPage.CHAT) effectiveActiveSess.projectId else null
         val activeSessions = AppStore.sessions.filter { !it.isArchived && it.parentSessionId == null }
-        val q = searchQuery
         val nowMs = System.currentTimeMillis()
         fun makeSessionRow(sess: ChatSession, scopeTag: String?): DrawerRow.SessionRow {
-            val isRowActive = subPage == ChatSubPage.CHAT && sess.id == activeId
+            val isRowActive = onChatDock && subPage == ChatSubPage.CHAT && sess.id == activeId
             val hasTask = AppStore.scheduledTasks.any { it.sessionId == sess.id && it.isEnabled }
             val rawState = AppStore.sessionActivityState(sess)
             val safeState = if (isRowActive && rawState == ActivityIndicatorState.COMPLETED_DOT) {
@@ -582,144 +478,78 @@ class SessionDrawerView(
             )
         }
 
-        if (!isSearchModeActive && q.isEmpty()) {
+        next.add(
+            DrawerRow.NavEntryRow(
+                id = "nav_projects",
+                icon = AppIcon.FOLDER,
+                title = L("项目", "Projects"),
+                badge = "${AppStore.projects.size}",
+                activityState = AppStore.allProjectsActivityState(),
+                isActive = (onChatDock && subPage == ChatSubPage.PROJECTS_HUB) || activeDockId == "dock_feat_projects",
+                isDark = isDark,
+            ),
+        )
+        val enabledTasks = AppStore.scheduledTasks.count { it.isEnabled }
+        next.add(
+            DrawerRow.NavEntryRow(
+                id = "nav_tasks",
+                icon = AppIcon.CLOCK,
+                title = L("定时任务", "Scheduled Tasks"),
+                badge = if (enabledTasks > 0) "$enabledTasks" else "${AppStore.scheduledTasks.size}",
+                activityState = ActivityIndicatorState.NONE,
+                isActive = (onChatDock && subPage == ChatSubPage.SCHEDULED_TASKS) || activeDockId == "dock_feat_scheduled_tasks",
+                isDark = isDark,
+            ),
+        )
+        next.add(DrawerRow.NavDivider(isDark))
+
+        val pinnedProjects = AppStore.projects.filter { it.isPinned }
+        val pinnedChats = activeSessions.filter { it.isPinned }
+        val pinnedTotal = pinnedProjects.size + pinnedChats.size
+        if (pinnedTotal > 0) {
+            next.add(DrawerRow.SectionHeader(L("置顶", "Pinned"), "$pinnedTotal", isDark))
+            pinnedProjects.forEach { proj ->
+                val count = activeSessions.count { it.projectId == proj.id }
+                val activePinnedChildShownSeparately =
+                    onChatDock && subPage == ChatSubPage.CHAT && activeSessProjId == proj.id && effectiveActiveSess.isPinned
+                val isActive = viewingProjId == proj.id ||
+                    (activeSessProjId == proj.id && !activePinnedChildShownSeparately) ||
+                    activeDockId == "dock_${proj.id}"
+                next.add(
+                    DrawerRow.ProjectRow(
+                        project = proj,
+                        sessionCount = count,
+                        activityState = AppStore.projectActivityState(proj.id),
+                        isActive = isActive,
+                        isDark = isDark,
+                    ),
+                )
+            }
+            pinnedChats.forEach { sess ->
+                val projName = sess.projectId?.let { pid ->
+                    AppStore.projects.firstOrNull { it.id == pid }?.name
+                }
+                next.add(makeSessionRow(sess, projName))
+            }
+        }
+
+        val unpinnedStandalone = activeSessions.filter { sess ->
+            sess.projectId == null && !sess.isPinned &&
+                !(sess.messages.isEmpty() && AppStore.scheduledTasks.any { t -> t.sessionId == sess.id }) &&
+                (sess.messages.isNotEmpty() || sess.draftText.isNotBlank() ||
+                    (sess.title != "新对话" && sess.title != "New Chat" && !sess.title.startsWith("独立会话 #")))
+        }
+        next.add(DrawerRow.SectionHeader(L("聊天", "Chats"), "${unpinnedStandalone.size}", isDark))
+        if (unpinnedStandalone.isEmpty()) {
             next.add(
-                DrawerRow.NavEntryRow(
-                    id = "nav_projects",
-                    icon = AppIcon.FOLDER,
-                    title = "项目",
-                    badge = "${AppStore.projects.size}",
-                    activityState = AppStore.allProjectsActivityState(),
-                    isActive = subPage == ChatSubPage.PROJECTS_HUB,
-                    isDark = isDark,
+                DrawerRow.EmptyHint(
+                    L("暂无历史对话 · 点击下方「新对话」开始", "No chat history yet · Tap \"New Chat\" below to start"),
+                    isDark,
                 ),
             )
-            val enabledTasks = AppStore.scheduledTasks.count { it.isEnabled }
-            next.add(
-                DrawerRow.NavEntryRow(
-                    id = "nav_tasks",
-                    icon = AppIcon.CLOCK,
-                    title = "定时任务",
-                    badge = if (enabledTasks > 0) "$enabledTasks" else "${AppStore.scheduledTasks.size}",
-                    activityState = ActivityIndicatorState.NONE,
-                    isActive = subPage == ChatSubPage.SCHEDULED_TASKS,
-                    isDark = isDark,
-                ),
-            )
-            next.add(DrawerRow.NavDivider(isDark))
-
-            val pinnedProjects = AppStore.projects.filter { it.isPinned }
-            val pinnedChats = activeSessions.filter { it.isPinned }
-            val pinnedTotal = pinnedProjects.size + pinnedChats.size
-            if (pinnedTotal > 0) {
-                next.add(DrawerRow.SectionHeader("置顶", "$pinnedTotal", isDark))
-                pinnedProjects.forEach { proj ->
-                    val count = activeSessions.count { it.projectId == proj.id }
-                    val activePinnedChildShownSeparately =
-                        subPage == ChatSubPage.CHAT && activeSessProjId == proj.id && effectiveActiveSess.isPinned
-                    val isActive = viewingProjId == proj.id ||
-                        (activeSessProjId == proj.id && !activePinnedChildShownSeparately)
-                    next.add(
-                        DrawerRow.ProjectRow(
-                            project = proj,
-                            sessionCount = count,
-                            activityState = AppStore.projectActivityState(proj.id),
-                            isActive = isActive,
-                            isDark = isDark,
-                        ),
-                    )
-                }
-                pinnedChats.forEach { sess ->
-                    val projName = sess.projectId?.let { pid ->
-                        AppStore.projects.firstOrNull { it.id == pid }?.name
-                    }
-                    next.add(makeSessionRow(sess, projName))
-                }
-            }
-
-            val unpinnedStandalone = activeSessions.filter { sess ->
-                sess.projectId == null && !sess.isPinned &&
-                    !(sess.messages.isEmpty() && AppStore.scheduledTasks.any { t -> t.sessionId == sess.id }) &&
-                    (sess.messages.isNotEmpty() || sess.draftText.isNotBlank() ||
-                        (sess.title != "新对话" && !sess.title.startsWith("独立会话 #")))
-            }
-            next.add(DrawerRow.SectionHeader("聊天", "${unpinnedStandalone.size}", isDark))
-            if (unpinnedStandalone.isEmpty()) {
-                next.add(DrawerRow.EmptyHint("暂无历史对话 · 点击下方「新对话」开始", isDark))
-            } else {
-                unpinnedStandalone.forEach { sess ->
-                    next.add(makeSessionRow(sess, null))
-                }
-            }
         } else {
-            val res = AppStore.searchWorkspace(q, activeSearchCategory)
-            when (activeSearchCategory) {
-                SearchCategory.ALL -> {
-                    if (res.projects.isNotEmpty()) {
-                        next.add(DrawerRow.SectionHeader("项目", "${res.projects.size}", isDark))
-                        res.projects.forEach { proj ->
-                            val count = activeSessions.count { it.projectId == proj.id }
-                            val isActive = viewingProjId == proj.id || activeSessProjId == proj.id
-                            next.add(
-                                DrawerRow.ProjectRow(
-                                    project = proj,
-                                    sessionCount = count,
-                                    activityState = AppStore.projectActivityState(proj.id),
-                                    isActive = isActive,
-                                    isDark = isDark,
-                                ),
-                            )
-                        }
-                    }
-                    if (res.scheduledTasks.isNotEmpty()) {
-                        next.add(DrawerRow.SectionHeader("定时任务", "${res.scheduledTasks.size}", isDark))
-                        res.scheduledTasks.forEach { task ->
-                            next.add(DrawerRow.TaskSearchRow(task, isDark))
-                        }
-                    }
-                    if (res.sessions.isNotEmpty()) {
-                        next.add(DrawerRow.SectionHeader("聊天", "${res.sessions.size}", isDark))
-                        res.sessions.forEach { sess ->
-                            val projName = sess.projectId?.let { pid ->
-                                AppStore.projects.firstOrNull { it.id == pid }?.name
-                            }
-                            next.add(makeSessionRow(sess, projName))
-                        }
-                    }
-                    if (res.projects.isEmpty() && res.scheduledTasks.isEmpty() && res.sessions.isEmpty()) {
-                        next.add(DrawerRow.EmptyHint(if (q.isEmpty()) "暂无内容" else "未找到与「$q」相关的结果", isDark))
-                    }
-                }
-                SearchCategory.PROJECTS -> {
-                    next.add(DrawerRow.SectionHeader("项目", "${res.projects.size}", isDark))
-                    if (res.projects.isEmpty()) {
-                        next.add(DrawerRow.EmptyHint(if (q.isEmpty()) "暂无项目" else "未找到匹配的项目", isDark))
-                    } else {
-                        res.projects.forEach { proj ->
-                            val count = activeSessions.count { it.projectId == proj.id }
-                            val isActive = viewingProjId == proj.id || activeSessProjId == proj.id
-                            next.add(
-                                DrawerRow.ProjectRow(
-                                    project = proj,
-                                    sessionCount = count,
-                                    activityState = AppStore.projectActivityState(proj.id),
-                                    isActive = isActive,
-                                    isDark = isDark,
-                                ),
-                            )
-                        }
-                    }
-                }
-                SearchCategory.SCHEDULED_TASKS -> {
-                    next.add(DrawerRow.SectionHeader("定时任务", "${res.scheduledTasks.size}", isDark))
-                    if (res.scheduledTasks.isEmpty()) {
-                        next.add(DrawerRow.EmptyHint(if (q.isEmpty()) "暂无定时任务" else "未找到匹配的定时任务", isDark))
-                    } else {
-                        res.scheduledTasks.forEach { task ->
-                            next.add(DrawerRow.TaskSearchRow(task, isDark))
-                        }
-                    }
-                }
+            unpinnedStandalone.forEach { sess ->
+                next.add(makeSessionRow(sess, null))
             }
         }
         return next
@@ -732,7 +562,7 @@ class SessionDrawerView(
                 subtitle = description,
                 fromProjectsHub = false,
             )
-            Toast.makeText(context, "已创建项目「${proj.name}」", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -742,12 +572,12 @@ class SessionDrawerView(
         onPopoverDismiss: (() -> Unit)? = null,
         contentBuilder: (dismiss: () -> Unit) -> View,
     ) {
-        suppressAutoSearchFocusUntilMs = android.os.SystemClock.uptimeMillis() + 600L
-        searchInput.clearFocus()
         requestFocus()
         hideIme()
+        anchorBtn.animate().cancel()
         val p = AppStore.palette
-        val highlight: GradientDrawable = roundedBg(p.bgElevated, dpF(12f)).apply { alpha = 0 }
+        val highlightFill = ColorUtils.setAlphaComponent(p.textPrimary, if (p.isDark) 28 else 16)
+        val highlight: GradientDrawable = roundedBg(highlightFill, dpF(22f)).apply { alpha = 0 }
         anchorBtn.background = highlight
         AnchoredPopover.show(
             context = context,
@@ -762,8 +592,6 @@ class SessionDrawerView(
                 }
             },
             onDismiss = {
-                suppressAutoSearchFocusUntilMs = android.os.SystemClock.uptimeMillis() + 450L
-                searchInput.clearFocus()
                 requestFocus()
                 if (anchorBtn.background === highlight) {
                     anchorBtn.background = null
@@ -795,14 +623,16 @@ class SessionDrawerView(
         var unsubscribeUsage: (() -> Unit)? = null
         openFooterPopover(
             anchorBtn = anchorBtn,
-            preferredWidthDp = 276f,
+            preferredWidthDp = 304f,
             onPopoverDismiss = {
                 unsubscribeUsage?.invoke()
                 unsubscribeUsage = null
             },
         ) { dismiss ->
             val p = AppStore.palette
-            val card = buildPopoverCard()
+            val card = buildPopoverCard().apply {
+                setPadding(dp(14f), dp(14f), dp(14f), dp(8f))
+            }
             val activeHost = AppStore.connectedDevices.firstOrNull { it.isCurrent }
 
             val rowsCol = LinearLayout(context).apply { orientation = VERTICAL }
@@ -813,11 +643,11 @@ class SessionDrawerView(
                 if (visibleSubs.isEmpty()) {
                     rowsCol.addView(
                         TextView(context).apply {
-                            text = "当前暂无已登录的订阅通道"
-                            textSize = 12f
+                            text = L("暂无已登录订阅", "No signed-in subscriptions")
+                            textSize = 13f
                             typeface = fontRegular
                             setTextColor(p.textMuted)
-                            setPadding(dp(8f), dp(10f), dp(8f), dp(10f))
+                            setPadding(dp(2f), dp(10f), dp(2f), dp(10f))
                         },
                     )
                     return
@@ -825,7 +655,7 @@ class SessionDrawerView(
                 visibleSubs.forEachIndexed { idx, sub ->
                     val itemCol = LinearLayout(context).apply {
                         orientation = VERTICAL
-                        setPadding(dp(8f), dp(7f), dp(8f), dp(7f))
+                        alpha = if (sub.isEnabled) 1f else 0.56f
                     }
                     val topRow = LinearLayout(context).apply {
                         orientation = HORIZONTAL
@@ -833,245 +663,163 @@ class SessionDrawerView(
                     }
                     topRow.addView(
                         ImageView(context).apply {
-                            layoutParams = LayoutParams(dp(15f), dp(15f)).apply { marginEnd = dp(8f) }
+                            layoutParams = LayoutParams(dp(18f), dp(18f)).apply { marginEnd = dp(8f) }
                             setImageDrawable(ProviderLogoDrawable(sub.provider, p.textPrimary))
                         },
                     )
                     topRow.addView(
                         TextView(context).apply {
                             text = sub.provider
-                            textSize = 13f
+                            textSize = 14.5f
                             typeface = fontSemibold
+                            includeFontPadding = false
                             setTextColor(p.textPrimary)
                         },
                     )
-                    topRow.addView(
-                        TextView(context).apply {
-                            text = sub.planLabel
-                            textSize = 10.5f
-                            typeface = fontMedium
-                            setTextColor(p.textMuted)
-                            setPadding(dp(6f), 0, dp(6f), 0)
-                            maxLines = 1
-                            ellipsize = TextUtils.TruncateAt.END
-                        },
-                        LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-                    )
-                    val pctColor = when {
-                        !sub.authenticated || !sub.isEnabled -> p.textMuted
-                        !sub.hasQuotaWindow -> p.accent
-                        sub.windowRemainingPercent <= 20 -> p.danger
-                        sub.windowRemainingPercent <= 45 -> p.warning
-                        else -> p.accent
+                    val tierLabel = QuotaDisplayFormatter.compactPlanTier(sub.provider, sub.planLabel)
+                    if (tierLabel.isNotEmpty()) {
+                        topRow.addView(
+                            TextView(context).apply {
+                                text = tierLabel
+                                textSize = 13f
+                                typeface = fontRegular
+                                includeFontPadding = false
+                                setTextColor(p.textMuted)
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            },
+                            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                                marginStart = dp(6f)
+                            },
+                        )
                     }
-                    val hasMultiWindows = sub.authenticated && sub.isEnabled && sub.hasQuotaWindow && sub.quotaWindows.isNotEmpty()
-                    if (!hasMultiWindows) {
+                    topRow.addView(View(context), LayoutParams(0, 1, 1f))
+
+                    val showWindowBars = sub.isEnabled && sub.hasQuotaWindow
+                    if (!showWindowBars) {
                         topRow.addView(
                             TextView(context).apply {
                                 text = when {
-                                    !sub.authenticated -> "未登录"
-                                    !sub.isEnabled -> "已停用"
-                                    !sub.hasQuotaWindow -> "按需"
-                                    else -> "${sub.windowRemainingPercent}%"
+                                    !sub.isEnabled -> L("已停用", "Disabled")
+                                    else -> L("按需", "On-Demand")
                                 }
-                                textSize = 12f
-                                typeface = fontSemibold
-                                fontFeatureSettings = "tnum"
+                                textSize = 13f
+                                typeface = fontRegular
                                 includeFontPadding = false
-                                setTextColor(pctColor)
+                                setTextColor(p.textMuted)
                             },
                         )
                     }
                     itemCol.addView(topRow)
 
-                    if (hasMultiWindows) {
-                        sub.quotaWindows.forEach { win ->
-                            val winColor = when {
-                                win.remainingPercent <= 20 -> p.danger
-                                win.remainingPercent <= 45 -> p.warning
-                                else -> p.accent
-                            }
-                            val winHead = LinearLayout(context).apply {
-                                orientation = HORIZONTAL
-                                gravity = Gravity.CENTER_VERTICAL
-                            }
-                            winHead.addView(
-                                TextView(context).apply {
-                                    text = win.label
-                                    textSize = 11f
-                                    typeface = fontMedium
-                                    setTextColor(p.textSecondary)
-                                },
-                                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-                            )
-                            if (win.resetLabel.isNotBlank()) {
-                                winHead.addView(
-                                    TextView(context).apply {
-                                        text = win.resetLabel
-                                        textSize = 10.5f
-                                        typeface = fontRegular
-                                        setTextColor(p.textMuted)
-                                    },
-                                    LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                                        marginEnd = dp(6f)
+                    if (showWindowBars) {
+                        if (sub.quotaWindows.isNotEmpty()) {
+                            sub.quotaWindows.forEachIndexed { winIdx, win ->
+                                val bar = QuotaWindowBarView(
+                                    context = context,
+                                    palette = p,
+                                    label = QuotaDisplayFormatter.compactWindowLabel(win.id, win.label),
+                                    resetLabel = QuotaDisplayFormatter.compactResetCountdown(win.resetLabel),
+                                    remainingPercent = win.remainingPercent,
+                                    isEnabled = true,
+                                    heightDp = 36f,
+                                )
+                                itemCol.addView(
+                                    bar,
+                                    LayoutParams(LayoutParams.MATCH_PARENT, dp(36f)).apply {
+                                        topMargin = if (winIdx == 0) dp(8f) else dp(6f)
                                     },
                                 )
                             }
-                            winHead.addView(
-                                TextView(context).apply {
-                                    text = "${win.remainingPercent}%"
-                                    textSize = 11.5f
-                                    typeface = fontSemibold
-                                    fontFeatureSettings = "tnum"
-                                    includeFontPadding = false
-                                    setTextColor(winColor)
-                                },
+                        } else {
+                            val bar = QuotaWindowBarView(
+                                context = context,
+                                palette = p,
+                                label = L("额度", "Quota"),
+                                resetLabel = QuotaDisplayFormatter.compactResetCountdown(sub.windowResetLabel),
+                                remainingPercent = sub.windowRemainingPercent,
+                                isEnabled = true,
+                                heightDp = 36f,
                             )
                             itemCol.addView(
-                                winHead,
-                                LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                                    topMargin = dp(5f)
+                                bar,
+                                LayoutParams(LayoutParams.MATCH_PARENT, dp(36f)).apply {
+                                    topMargin = dp(8f)
                                 },
                             )
+                        }
+                    }
 
-                            val winTrack = LinearLayout(context).apply {
-                                orientation = HORIZONTAL
-                                background = roundedBg(p.bgElevated, dpF(3f))
-                            }
-                            val winPct = win.remainingPercent.coerceIn(0, 100).toFloat()
-                            if (winPct > 0f) {
-                                winTrack.addView(
-                                    View(context).apply { background = roundedBg(winColor, dpF(3f)) },
-                                    LayoutParams(0, LayoutParams.MATCH_PARENT, winPct),
-                                )
-                            }
-                            if (100f - winPct > 0f) {
-                                winTrack.addView(
-                                    View(context),
-                                    LayoutParams(0, LayoutParams.MATCH_PARENT, 100f - winPct),
-                                )
-                            }
-                            itemCol.addView(
-                                winTrack,
-                                LayoutParams(LayoutParams.MATCH_PARENT, dp(4.5f)).apply {
-                                    topMargin = dp(3f)
-                                    bottomMargin = dp(2f)
-                                },
-                            )
-                        }
-                    } else {
-                        val barTrack = LinearLayout(context).apply {
-                            orientation = HORIZONTAL
-                            background = roundedBg(p.bgElevated, dpF(3f))
-                        }
-                        val pct = when {
-                            !sub.authenticated || !sub.isEnabled -> 0f
-                            !sub.hasQuotaWindow -> 100f
-                            else -> sub.windowRemainingPercent.coerceIn(0, 100).toFloat()
-                        }
-                        if (pct > 0f) {
-                            barTrack.addView(
-                                View(context).apply { background = roundedBg(pctColor, dpF(3f)) },
-                                LayoutParams(0, LayoutParams.MATCH_PARENT, pct),
-                            )
-                        }
-                        if (100f - pct > 0f) {
-                            barTrack.addView(
-                                View(context),
-                                LayoutParams(0, LayoutParams.MATCH_PARENT, 100f - pct),
-                            )
-                        }
-                        itemCol.addView(
-                            barTrack,
-                            LayoutParams(LayoutParams.MATCH_PARENT, dp(4.5f)).apply {
-                                topMargin = dp(5f)
-                                bottomMargin = dp(4f)
-                            },
-                        )
-                        itemCol.addView(
-                            TextView(context).apply {
-                                text = sub.windowResetLabel
-                                textSize = 11f
-                                typeface = fontRegular
-                                setTextColor(p.textMuted)
-                            },
-                        )
-                    }
-                    rowsCol.addView(itemCol)
-                    if (idx < visibleSubs.lastIndex) {
-                        rowsCol.addView(makeDivider(context, p.border, startMarginDp = 8f))
-                    }
+                    rowsCol.addView(
+                        itemCol,
+                        LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                            if (idx > 0) topMargin = dp(14f)
+                        },
+                    )
                 }
             }
 
             val headerRow = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8f), dp(4f), dp(8f), dp(10f))
+                setPadding(dp(2f), 0, 0, dp(10f))
             }
             headerRow.addView(
                 TextView(context).apply {
-                    text = "用量"
-                    textSize = 14.5f
+                    text = L("用量", "Usage")
+                    textSize = 17f
                     typeface = fontSemibold
+                    includeFontPadding = false
                     setTextColor(p.textPrimary)
                 },
             )
-            headerRow.addView(
-                TextView(context).apply {
-                    text = activeHost?.name ?: "主机"
-                    textSize = 10.5f
-                    typeface = fontMedium
-                    setTextColor(p.textSecondary)
-                    background = roundedBg(p.bgElevated, dpF(8f))
-                    setPadding(dp(7f), dp(3f), dp(7f), dp(3f))
-                    maxLines = 1
-                    maxWidth = dp(116f)
-                    ellipsize = TextUtils.TruncateAt.END
-                },
-                LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                    marginStart = dp(7f)
-                },
-            )
+            val hostTitle = activeHost?.name?.trim().orEmpty()
+            if (hostTitle.isNotEmpty()) {
+                headerRow.addView(
+                    TextView(context).apply {
+                        text = hostTitle
+                        textSize = 12f
+                        typeface = fontRegular
+                        includeFontPadding = false
+                        setTextColor(p.textMuted)
+                        maxLines = 1
+                        maxWidth = dp(128f)
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                    LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(8f)
+                    },
+                )
+            }
             headerRow.addView(View(context), LayoutParams(0, 1, 1f))
 
             val refreshIcon = ImageView(context).apply {
-                layoutParams = LayoutParams(dp(13f), dp(13f)).apply { marginEnd = dp(4f) }
-                setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.accent, dpF(1.9f)))
+                layoutParams = FrameLayout.LayoutParams(dp(17f), dp(17f), Gravity.CENTER)
+                setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.textSecondary, dpF(1.85f)))
             }
-            val refreshBtn = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                background = roundedBg(
-                    ColorUtils.setAlphaComponent(p.accent, if (p.isDark) 34 else 20),
-                    dpF(9f),
-                )
-                setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            val refreshBtn = FrameLayout(context).apply {
+                contentDescription = L("刷新用量", "Refresh usage")
                 setOnClickListener {
                     HapticsEngine.confirmAction(it)
                     refreshIcon.animate().cancel()
                     refreshIcon.rotation = 0f
                     refreshIcon.animate().rotationBy(360f).setDuration(360L).start()
-                    Toast.makeText(context, "正在同步订阅用量…", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, L("正在同步订阅用量…", "Syncing subscription usage…"), Toast.LENGTH_SHORT).show()
                     AppStore.refreshHostSubscriptionsAsync { ok, count ->
                         post {
                             rebuildUsageRows()
-                            val msg = if (ok) "已同步 $count 条订阅用量" else "未能连接宿主机，当前显示本地缓存"
+                            val msg = if (ok) {
+                                L("已同步 $count 条订阅用量", "Synced $count subscription${if (count == 1) "" else "s"}")
+                            } else {
+                                L("未能连接宿主机，当前显示本地缓存", "Unable to reach host; showing local cache")
+                            }
                             Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         }
                     }
                 }
             }
             refreshBtn.addView(refreshIcon)
-            refreshBtn.addView(
-                TextView(context).apply {
-                    text = "刷新"
-                    textSize = 11.5f
-                    typeface = fontMedium
-                    setTextColor(p.accent)
-                },
-            )
-            headerRow.addView(refreshBtn)
+            headerRow.addView(refreshBtn, LayoutParams(dp(36f), dp(36f)))
             card.addView(headerRow)
 
             rebuildUsageRows()
@@ -1080,22 +828,28 @@ class SessionDrawerView(
             }
             val usageScroll = object : ScrollView(context) {
                 override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-                    val capped = MeasureSpec.makeMeasureSpec(dp(340f), MeasureSpec.AT_MOST)
+                    val capped = MeasureSpec.makeMeasureSpec(dp(440f), MeasureSpec.AT_MOST)
                     super.onMeasure(widthMeasureSpec, capped)
                 }
             }.apply {
                 isVerticalScrollBarEnabled = true
                 isVerticalFadingEdgeEnabled = true
-                setFadingEdgeLength(dp(14f))
+                setFadingEdgeLength(dp(12f))
                 addView(rowsCol)
             }
             card.addView(usageScroll, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-            card.addView(makeDivider(context, p.border, startMarginDp = 8f))
+            card.addView(
+                makeDivider(context, p.border, startMarginDp = 0f),
+                LayoutParams(LayoutParams.MATCH_PARENT, dp(1f)).apply {
+                    topMargin = dp(12f)
+                },
+            )
             val manageRow = LinearLayout(context).apply {
                 orientation = HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(8f), dp(10f), dp(8f), dp(6f))
+                minimumHeight = dp(44f)
+                setPadding(dp(2f), dp(10f), dp(2f), dp(6f))
                 setOnClickListener {
                     HapticsEngine.selectionTick(it)
                     dismiss()
@@ -1105,22 +859,38 @@ class SessionDrawerView(
             }
             manageRow.addView(
                 TextView(context).apply {
-                    text = "进入完整设置管理"
-                    textSize = 13f
-                    typeface = fontMedium
-                    setTextColor(p.accent)
+                    text = L("设置与管理", "Settings & Accounts")
+                    textSize = 13.5f
+                    typeface = fontRegular
+                    includeFontPadding = false
+                    setTextColor(p.textSecondary)
                 },
                 LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
             )
             manageRow.addView(
                 ImageView(context).apply {
                     layoutParams = LayoutParams(dp(14f), dp(14f))
-                    setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.accent, dpF(1.9f)))
+                    setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.textMuted, dpF(1.85f)))
                 },
             )
             card.addView(manageRow)
 
             card
+        }
+    }
+
+    private fun localizeDeviceStatus(raw: String): String {
+        if (!MiloL10n.isEnglish) return raw
+        return raw.split(" · ").joinToString(" · ") { part ->
+            when (val t = part.trim()) {
+                "秒切就绪" -> "Instant Switch"
+                "已缓存" -> "Cached"
+                "已配对" -> "Paired"
+                "在线" -> "Online"
+                "离线" -> "Offline"
+                "当前连接" -> "Connected"
+                else -> MiloL10n.localize(t)
+            }
         }
     }
 
@@ -1136,7 +906,7 @@ class SessionDrawerView(
             }
             headerRow.addView(
                 TextView(context).apply {
-                    text = "主机"
+                    text = L("主机", "Hosts")
                     textSize = 14.5f
                     typeface = fontSemibold
                     setTextColor(p.textPrimary)
@@ -1145,7 +915,7 @@ class SessionDrawerView(
             )
             headerRow.addView(
                 TextView(context).apply {
-                    text = "+ 添加电脑"
+                    text = L("+ 添加电脑", "+ Add Computer")
                     textSize = 11.5f
                     typeface = fontMedium
                     setTextColor(p.accent)
@@ -1158,14 +928,14 @@ class SessionDrawerView(
                         HapticsEngine.selectionTick(it)
                         dismiss()
                         MonochromeDialog.showManualAddressDialog(context) { endpoint ->
-                            MiloToast.show(context, "正在连接…")
+                            MiloToast.show(context, L("正在连接…", "Connecting…"))
                             AppStore.connectHostOrOffer(
                                 hostOrUrl = endpoint,
                                 onPendingApproval = { hostName ->
-                                    MiloToast.show(context, "请在电脑「$hostName」上点「允许」")
+                                    MiloToast.show(context, L("请在电脑「$hostName」上点「允许」", "Tap \"Allow\" on \"$hostName\""))
                                 },
                             ) { _, msg ->
-                                MiloToast.show(context, msg)
+                                MiloToast.show(context, MiloL10n.localize(msg))
                             }
                         }
                     }
@@ -1214,7 +984,7 @@ class SessionDrawerView(
                 )
                 infoCol.addView(
                     TextView(context).apply {
-                        text = dev.statusLabel
+                        text = localizeDeviceStatus(dev.statusLabel)
                         textSize = 11.5f
                         typeface = fontRegular
                         fontFeatureSettings = "tnum"
@@ -1232,7 +1002,7 @@ class SessionDrawerView(
                 row.addView(infoCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
                 row.addView(
                     TextView(context).apply {
-                        text = if (dev.isCurrent) "当前" else "切换"
+                        text = if (dev.isCurrent) L("当前", "Current") else L("切换", "Switch")
                         textSize = 10.5f
                         typeface = fontMedium
                         setTextColor(if (dev.isCurrent) p.accent else p.textMuted)
@@ -1275,18 +1045,25 @@ class SessionDrawerView(
                         dismiss()
                         MonochromeDialog.showConfirmDestructive(
                             context = context,
-                            title = "移除其他电脑",
-                            message = "将移除除当前外已保存的其他电脑记录。",
-                            confirmLabel = "移除",
+                            title = L("移除其他电脑", "Remove Other Computers"),
+                            message = L("将移除除当前外已保存的其他电脑记录。", "Saved computers other than the current one will be removed."),
+                            confirmLabel = L("移除", "Remove"),
                         ) {
                             val removed = AppStore.signOutOtherDevices()
-                            Toast.makeText(context, "已移除 $removed 台其他电脑", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                L(
+                                    "已移除 $removed 台其他电脑",
+                                    "Removed $removed other computer${if (removed == 1) "" else "s"}",
+                                ),
+                                Toast.LENGTH_SHORT,
+                            ).show()
                         }
                     }
                 }
                 signOutRow.addView(
                     TextView(context).apply {
-                        text = "移除其他电脑"
+                        text = L("移除其他电脑", "Remove Other Computers")
                         textSize = 13.5f
                         typeface = fontMedium
                         setTextColor(p.danger)
@@ -1315,7 +1092,7 @@ class SessionDrawerView(
             }
             manageHostRow.addView(
                 TextView(context).apply {
-                    text = "连接设置"
+                    text = L("连接设置", "Connection Settings")
                     textSize = 13f
                     typeface = fontMedium
                     setTextColor(p.accent)
@@ -1349,7 +1126,6 @@ class SessionDrawerView(
                 o is DrawerRow.NavDivider && n is DrawerRow.NavDivider -> true
                 o is DrawerRow.SectionHeader && n is DrawerRow.SectionHeader -> o.title == n.title
                 o is DrawerRow.ProjectRow && n is DrawerRow.ProjectRow -> o.project.id == n.project.id
-                o is DrawerRow.TaskSearchRow && n is DrawerRow.TaskSearchRow -> o.task.id == n.task.id
                 o is DrawerRow.SessionRow && n is DrawerRow.SessionRow -> o.session.id == n.session.id
                 o is DrawerRow.EmptyHint && n is DrawerRow.EmptyHint -> o.text == n.text
                 else -> false
@@ -1367,9 +1143,8 @@ class SessionDrawerView(
             is DrawerRow.NavDivider -> 1
             is DrawerRow.SectionHeader -> 2
             is DrawerRow.ProjectRow -> 3
-            is DrawerRow.TaskSearchRow -> 4
-            is DrawerRow.SessionRow -> 5
-            is DrawerRow.EmptyHint -> 6
+            is DrawerRow.SessionRow -> 4
+            is DrawerRow.EmptyHint -> 5
         }
 
         override fun getItemCount(): Int = rows.size
@@ -1380,8 +1155,7 @@ class SessionDrawerView(
                 1 -> NavDividerHolder(FrameLayout(parent.context))
                 2 -> SectionHolder(LinearLayout(parent.context))
                 3 -> ProjectHolder(LinearLayout(parent.context))
-                4 -> TaskSearchHolder(LinearLayout(parent.context))
-                5 -> SessionHolder(LinearLayout(parent.context))
+                4 -> SessionHolder(LinearLayout(parent.context))
                 else -> EmptyHolder(TextView(parent.context))
             }
 
@@ -1391,27 +1165,55 @@ class SessionDrawerView(
                 is DrawerRow.NavDivider -> (holder as NavDividerHolder).bind()
                 is DrawerRow.SectionHeader -> (holder as SectionHolder).bind(row)
                 is DrawerRow.ProjectRow -> (holder as ProjectHolder).bind(row)
-                is DrawerRow.TaskSearchRow -> (holder as TaskSearchHolder).bind(row)
                 is DrawerRow.SessionRow -> (holder as SessionHolder).bind(row)
                 is DrawerRow.EmptyHint -> (holder as EmptyHolder).bind(row)
             }
         }
     }
 
+    private fun activeRowHighlightColor(): Int {
+        val p = AppStore.palette
+        return if (p.isDark) 0x1AFFFFFF else 0x110F172A
+    }
+
+    private fun activeRowBackground(): GradientDrawable {
+        val p = AppStore.palette
+        val stroke = dp(0.5f).coerceAtLeast(1)
+        return roundedBg(
+            fillColor = activeRowHighlightColor(),
+            radiusPx = dpF(15f),
+            strokeWidthPx = stroke,
+            strokeColor = if (p.isDark) 0x20FFFFFF else 0x66FFFFFF,
+        )
+    }
+
+    private fun pressedRowHighlightColor(): Int {
+        val p = AppStore.palette
+        return if (p.isDark) 0x28FFFFFF else 0x1C0F172A
+    }
+
     private inner class NavEntryHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
         private val iconView = ImageView(context)
         private val titleView = TextView(context).apply {
-            textSize = 14.5f
+            textSize = 16.5f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         private val activityBadge = ActivityStatusView(context)
         private val badgeView = TextView(context).apply {
-            textSize = 11.5f
+            textSize = 12f
             typeface = fontRegular
             fontFeatureSettings = "tnum"
             includeFontPadding = false
             gravity = Gravity.END or Gravity.CENTER_VERTICAL
+        }
+        private val quickCreateIcon = ImageView(context)
+        private val quickCreateBubble = FrameLayout(context).apply {
+            addView(quickCreateIcon, FrameLayout.LayoutParams(dp(14f), dp(14f), Gravity.CENTER))
+        }
+        private val quickCreateBtn = FrameLayout(context).apply {
+            visibility = View.GONE
+            addView(quickCreateBubble, FrameLayout.LayoutParams(dp(30f), dp(30f), Gravity.CENTER))
         }
         private val chevronView = ImageView(context)
         private val chevronSlot = FrameLayout(context).apply {
@@ -1422,19 +1224,23 @@ class SessionDrawerView(
             root.orientation = HORIZONTAL
             root.gravity = Gravity.CENTER_VERTICAL
             root.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(2f)
+                bottomMargin = dp(4f)
             }
-            root.setPadding(dp(10f), dp(10.5f), dp(4f), dp(10.5f))
+            root.setPadding(dp(10f), dp(10f), dp(4f), dp(10f))
 
-            root.addView(iconView, LayoutParams(dp(18f), dp(18f)).apply { marginEnd = dp(10f) })
+            root.addView(iconView, LayoutParams(dp(21f), dp(21f)).apply { marginEnd = dp(14f) })
             root.addView(titleView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             root.addView(
+                quickCreateBtn,
+                LayoutParams(dp(44f), dp(44f)),
+            )
+            root.addView(
                 activityBadge,
-                LayoutParams(dp(12.5f), dp(12.5f)).apply { marginStart = dp(6f) },
+                LayoutParams(dp(12.5f), dp(12.5f)).apply { marginStart = dp(4f) },
             )
             root.addView(
                 badgeView,
-                LayoutParams(dp(20f), LayoutParams.WRAP_CONTENT).apply {
+                LayoutParams(dp(22f), LayoutParams.WRAP_CONTENT).apply {
                     marginStart = dp(6f)
                     marginEnd = dp(2f)
                 },
@@ -1444,8 +1250,8 @@ class SessionDrawerView(
 
         fun bind(row: DrawerRow.NavEntryRow) {
             val p = AppStore.palette
-            root.background = if (row.isActive) roundedBg(p.bgElevated, dpF(11f)) else null
-            iconView.setImageDrawable(AppIconDrawable(row.icon, p.textPrimary, dpF(1.85f)))
+            root.background = if (row.isActive) activeRowBackground() else null
+            iconView.setImageDrawable(AppIconDrawable(row.icon, p.textPrimary, dpF(1.9f)))
             titleView.text = row.title
             titleView.typeface = if (row.isActive) fontSemibold else fontMedium
             titleView.setTextColor(p.textPrimary)
@@ -1454,12 +1260,37 @@ class SessionDrawerView(
             badgeView.setTextColor(p.textMuted)
             chevronView.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.textMuted, dpF(1.8f)))
 
+            if (row.id == "nav_projects") {
+                quickCreateBtn.visibility = View.VISIBLE
+                quickCreateBtn.contentDescription = L("新建项目", "New Project")
+                quickCreateBubble.background = roundedBg(
+                    ColorUtils.setAlphaComponent(p.textPrimary, if (p.isDark) 20 else 12),
+                    dpF(15f),
+                )
+                quickCreateIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.9f)))
+                quickCreateBtn.setOnClickListener { btn ->
+                    HapticsEngine.selectionTick(btn)
+                    showCreateProjectDialog()
+                }
+            } else {
+                quickCreateBtn.visibility = View.GONE
+                quickCreateBtn.setOnClickListener(null)
+            }
+
             root.setOnClickListener {
                 HapticsEngine.selectionTick(it)
                 if (row.id == "nav_projects") {
-                    AppStore.openProjectsHub()
+                    if (AppStore.activeDockId == "dock_feat_projects") {
+                        onCloseRequested()
+                    } else {
+                        AppStore.openProjectsHub()
+                    }
                 } else if (row.id == "nav_tasks") {
-                    AppStore.openScheduledTasks()
+                    if (AppStore.activeDockId == "dock_feat_scheduled_tasks") {
+                        onCloseRequested()
+                    } else {
+                        AppStore.openScheduledTasks()
+                    }
                 }
             }
         }
@@ -1470,77 +1301,23 @@ class SessionDrawerView(
 
         init {
             root.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-            root.setPadding(dp(10f), dp(6f), dp(10f), dp(2f))
+            root.setPadding(dp(10f), dp(8f), dp(10f), dp(4f))
             root.addView(line, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(0.5f).coerceAtLeast(1)))
         }
 
         fun bind() {
-            line.setBackgroundColor(AppStore.palette.border)
-        }
-    }
-
-    private inner class TaskSearchHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
-        private val iconView = ImageView(context)
-        private val titleView = TextView(context).apply {
-            textSize = 14f
-            typeface = fontMedium
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        private val metaView = TextView(context).apply {
-            textSize = 11f
-            typeface = fontRegular
-            maxLines = 1
-        }
-        private val col = LinearLayout(context).apply { orientation = VERTICAL }
-
-        init {
-            root.orientation = HORIZONTAL
-            root.gravity = Gravity.CENTER_VERTICAL
-            root.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(2f)
-            }
-            root.setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
-            col.addView(titleView)
-            col.addView(metaView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(2f) })
-            root.addView(iconView, LayoutParams(dp(18f), dp(18f)).apply { marginEnd = dp(10f) })
-            root.addView(col, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-        }
-
-        fun bind(row: DrawerRow.TaskSearchRow) {
             val p = AppStore.palette
-            val task = row.task
-            iconView.setImageDrawable(
-                AppIconDrawable(AppIcon.CLOCK, if (task.isEnabled) p.accent else p.textMuted, dpF(1.8f)),
-            )
-            titleView.text = task.title
-            titleView.setTextColor(p.textPrimary)
-            val timePart = if (task.cadence == com.nexusai.app.model.TaskRepeatCadence.FOUR_HOURS) {
-                ""
-            } else {
-                " · ${task.timeLabel}"
-            }
-            metaView.text = "${task.cadence.label}$timePart · ${if (task.isEnabled) "已启用" else "已暂停"}"
-            metaView.setTextColor(p.textMuted)
-            root.setOnClickListener {
-                HapticsEngine.selectionTick(it)
-                if (isSearchModeActive) {
-                    searchInput.clearFocus()
-                    requestFocus()
-                    hideIme()
-                }
-                AppStore.openScheduledTasks()
-            }
+            line.setBackgroundColor(ColorUtils.setAlphaComponent(p.textPrimary, if (p.isDark) 18 else 14))
         }
     }
 
     private inner class SectionHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
         private val titleView = TextView(context).apply {
-            textSize = 11.5f
+            textSize = 13f
             typeface = fontMedium
         }
         private val badgeView = TextView(context).apply {
-            textSize = 11.5f
+            textSize = 12f
             typeface = fontRegular
             fontFeatureSettings = "tnum"
             includeFontPadding = false
@@ -1551,11 +1328,11 @@ class SessionDrawerView(
             root.orientation = HORIZONTAL
             root.gravity = Gravity.CENTER_VERTICAL
             root.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
-            root.setPadding(dp(10f), dp(14f), dp(4f), dp(6f))
+            root.setPadding(dp(10f), dp(18f), dp(4f), dp(8f))
             root.addView(titleView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             root.addView(
                 badgeView,
-                LayoutParams(dp(20f), LayoutParams.WRAP_CONTENT).apply {
+                LayoutParams(dp(22f), LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(30f)
                 },
             )
@@ -1564,7 +1341,7 @@ class SessionDrawerView(
         fun bind(row: DrawerRow.SectionHeader) {
             val p = AppStore.palette
             titleView.text = row.title
-            titleView.setTextColor(p.textMuted)
+            titleView.setTextColor(p.textSecondary)
             badgeView.text = row.badge
             badgeView.setTextColor(p.textMuted)
         }
@@ -1573,14 +1350,14 @@ class SessionDrawerView(
     private inner class ProjectHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
         private val folderView = ImageView(context)
         private val nameView = TextView(context).apply {
-            textSize = 14.5f
+            textSize = 15.5f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
         private val activityBadge = ActivityStatusView(context)
         private val pinIcon = ImageView(context)
         private val countView = TextView(context).apply {
-            textSize = 11.5f
+            textSize = 12f
             typeface = fontRegular
             fontFeatureSettings = "tnum"
             includeFontPadding = false
@@ -1595,11 +1372,11 @@ class SessionDrawerView(
             root.orientation = HORIZONTAL
             root.gravity = Gravity.CENTER_VERTICAL
             root.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(2f)
+                bottomMargin = dp(3f)
             }
-            root.setPadding(dp(10f), dp(9.5f), dp(4f), dp(9.5f))
+            root.setPadding(dp(10f), dp(11f), dp(4f), dp(11f))
 
-            root.addView(folderView, LayoutParams(dp(18f), dp(18f)).apply { marginEnd = dp(10f) })
+            root.addView(folderView, LayoutParams(dp(19f), dp(19f)).apply { marginEnd = dp(12f) })
             root.addView(nameView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             root.addView(
                 activityBadge,
@@ -1616,7 +1393,7 @@ class SessionDrawerView(
             )
             root.addView(
                 countView,
-                LayoutParams(dp(20f), LayoutParams.WRAP_CONTENT).apply {
+                LayoutParams(dp(22f), LayoutParams.WRAP_CONTENT).apply {
                     marginEnd = dp(2f)
                 },
             )
@@ -1628,11 +1405,11 @@ class SessionDrawerView(
             val proj = row.project
             root.scaleX = 1f
             root.scaleY = 1f
-            root.background = if (row.isActive) roundedBg(p.bgElevated, dpF(11f)) else null
+            root.background = if (row.isActive) activeRowBackground() else null
             folderView.setImageDrawable(AppIconDrawable(AppIcon.FOLDER, proj.accentColor, dpF(1.85f)))
             nameView.text = proj.name
-            nameView.typeface = if (row.isActive) fontMedium else fontRegular
-            nameView.setTextColor(if (row.isActive) p.textPrimary else p.textSecondary)
+            nameView.typeface = if (row.isActive) fontSemibold else fontRegular
+            nameView.setTextColor(p.textPrimary)
 
             activityBadge.bind(row.activityState, p)
 
@@ -1654,12 +1431,12 @@ class SessionDrawerView(
                 isLongPress: Boolean,
                 onDone: (() -> Unit)? = null,
             ): SessionContextMenu.ScrubController? {
-                val baseColor = p.bgElevated
-                val highlight: GradientDrawable = roundedBg(baseColor, dpF(11f)).apply {
+                val baseColor = activeRowHighlightColor()
+                val highlight: GradientDrawable = roundedBg(baseColor, dpF(14f)).apply {
                     if (!row.isActive) alpha = 0
                 }
                 root.background = highlight
-                val pressedColor = if (p.isDark) 0xFF2B2C38.toInt() else 0xFFE3E4EC.toInt()
+                val pressedColor = pressedRowHighlightColor()
                 return SessionContextMenu.showForProject(
                     context = context,
                     anchorView = anchor,
@@ -1682,7 +1459,7 @@ class SessionDrawerView(
                     },
                     onDismiss = {
                         if (root.background === highlight) {
-                            root.background = if (row.isActive) roundedBg(p.bgElevated, dpF(11f)) else null
+                            root.background = if (row.isActive) activeRowBackground() else null
                         }
                         root.scaleX = 1f
                         root.scaleY = 1f
@@ -1699,12 +1476,11 @@ class SessionDrawerView(
             SessionContextMenu.attachRowLongPress(
                 rowView = root,
                 onTap = {
-                    if (isSearchModeActive) {
-                        searchInput.clearFocus()
-                        requestFocus()
-                        hideIme()
+                    if (AppStore.activeDockId == "dock_${proj.id}") {
+                        onCloseRequested()
+                    } else {
+                        AppStore.openProjectOverview(proj.id, fromProjectsHub = false)
                     }
-                    AppStore.openProjectOverview(proj.id, fromProjectsHub = false)
                 },
                 onOpenMenu = { rawX, rawY, onMenuDismissed ->
                     openMenu(anchor = root, rawX = rawX, rawY = rawY, isLongPress = true, onDone = onMenuDismissed)
@@ -1718,7 +1494,7 @@ class SessionDrawerView(
             orientation = VERTICAL
         }
         private val titleView = TextView(context).apply {
-            textSize = 14f
+            textSize = 15.5f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
         }
@@ -1737,7 +1513,7 @@ class SessionDrawerView(
             )
         }
         private val metaView = TextView(context).apply {
-            textSize = 11f
+            textSize = 11.5f
             typeface = fontRegular
             fontFeatureSettings = "tnum"
             includeFontPadding = false
@@ -1753,15 +1529,15 @@ class SessionDrawerView(
             root.orientation = HORIZONTAL
             root.gravity = Gravity.CENTER_VERTICAL
             root.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(2f)
+                bottomMargin = dp(3f)
             }
-            root.setPadding(dp(10f), dp(9f), dp(4f), dp(9f))
+            root.setPadding(dp(10f), dp(10.5f), dp(4f), dp(10.5f))
 
             textCol.addView(titleView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
             textCol.addView(
                 metaView,
                 LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                    topMargin = dp(2f)
+                    topMargin = dp(2.5f)
                 },
             )
 
@@ -1800,11 +1576,11 @@ class SessionDrawerView(
             val sess = row.session
             root.scaleX = 1f
             root.scaleY = 1f
-            root.background = if (row.isActive) roundedBg(p.bgElevated, dpF(11f)) else null
+            root.background = if (row.isActive) activeRowBackground() else null
 
             titleView.text = sess.title
-            titleView.typeface = if (row.isActive) fontMedium else fontRegular
-            titleView.setTextColor(if (row.isActive) p.textPrimary else p.textSecondary)
+            titleView.typeface = if (row.isActive) fontSemibold else fontRegular
+            titleView.setTextColor(p.textPrimary)
 
             activityBadge.bind(row.activityState, p)
 
@@ -1834,13 +1610,13 @@ class SessionDrawerView(
             }
 
             val scopePrefix = row.scopeTag?.let { "$it · " } ?: ""
-            val forkPrefix = if (sess.forkedFromLabel != null) "分叉 · " else ""
+            val forkPrefix = if (sess.forkedFromLabel != null) L("分叉 · ", "Fork · ") else ""
             val draftClean = sess.draftText.replace('\n', ' ').trim()
             if (draftClean.isNotEmpty()) {
-                metaView.text = "${scopePrefix}草稿 · $draftClean"
+                metaView.text = "$scopePrefix${L("草稿 · ", "Draft · ")}$draftClean"
                 metaView.setTextColor(p.accent)
             } else {
-                metaView.text = "$scopePrefix$forkPrefix${row.timeLabel}"
+                metaView.text = "$scopePrefix$forkPrefix${MiloL10n.localize(row.timeLabel)}"
                 metaView.setTextColor(p.textMuted)
             }
             moreIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_VERTICAL, p.textMuted, dpF(1.8f)))
@@ -1852,12 +1628,12 @@ class SessionDrawerView(
                 isLongPress: Boolean,
                 onDone: (() -> Unit)? = null,
             ): SessionContextMenu.ScrubController? {
-                val baseColor = p.bgElevated
-                val highlight: GradientDrawable = roundedBg(baseColor, dpF(11f)).apply {
+                val baseColor = activeRowHighlightColor()
+                val highlight: GradientDrawable = roundedBg(baseColor, dpF(14f)).apply {
                     if (!row.isActive) alpha = 0
                 }
                 root.background = highlight
-                val pressedColor = if (p.isDark) 0xFF2B2C38.toInt() else 0xFFE3E4EC.toInt()
+                val pressedColor = pressedRowHighlightColor()
                 return SessionContextMenu.showForDrawerSession(
                     context = context,
                     anchorView = anchor,
@@ -1880,7 +1656,7 @@ class SessionDrawerView(
                     },
                     onDismiss = {
                         if (root.background === highlight) {
-                            root.background = if (row.isActive) roundedBg(p.bgElevated, dpF(11f)) else null
+                            root.background = if (row.isActive) activeRowBackground() else null
                         }
                         root.scaleX = 1f
                         root.scaleY = 1f
@@ -1897,19 +1673,6 @@ class SessionDrawerView(
             SessionContextMenu.attachRowLongPress(
                 rowView = root,
                 onTap = {
-                    val activeQuery = searchQuery
-                    if (isSearchModeActive) {
-                        searchInput.clearFocus()
-                        requestFocus()
-                        hideIme()
-                        if (activeQuery.isNotBlank() && sess.messages.any { msg ->
-                                msg.text.contains(activeQuery, ignoreCase = true) ||
-                                    (msg.codeSnippet?.contains(activeQuery, ignoreCase = true) == true)
-                            }
-                        ) {
-                            AppStore.pendingInChatSearchQuery = activeQuery
-                        }
-                    }
                     onSessionPicked(sess)
                     if (sess.projectId == null) {
                         onCloseRequested()
@@ -1924,9 +1687,9 @@ class SessionDrawerView(
 
     private inner class EmptyHolder(val textView: TextView) : RecyclerView.ViewHolder(textView) {
         init {
-            textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            textView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             textView.typeface = fontRegular
-            textView.setPadding(dp(10f), dp(6f), dp(10f), dp(8f))
+            textView.setPadding(dp(10f), dp(8f), dp(10f), dp(10f))
         }
 
         fun bind(row: DrawerRow.EmptyHint) {

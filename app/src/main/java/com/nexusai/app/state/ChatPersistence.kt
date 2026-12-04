@@ -2,11 +2,13 @@ package com.nexusai.app.state
 
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.model.AppLanguage
 import com.nexusai.app.model.ApprovalDecision
 import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.BotApprovalCard
 import com.nexusai.app.model.BotDiffFile
 import com.nexusai.app.model.BotProcessStep
+import com.nexusai.app.model.ProcessStepArg
 import com.nexusai.app.model.BotQueuedPrompt
 import com.nexusai.app.model.BotRunDiffCard
 import com.nexusai.app.model.ChatFontScale
@@ -47,7 +49,7 @@ import java.util.concurrent.TimeUnit
  */
 object ChatPersistence {
     private const val MAGIC = 0x4D434854 // "MCHT"
-    private const val VERSION = 10
+    private const val VERSION = 12
     private const val FILE_NAME = "chat_workspace_v1.bin"
 
     data class Snapshot(
@@ -83,6 +85,7 @@ object ChatPersistence {
         val miniProgramScheme: MiniProgramScheme = MiniProgramScheme.DUAL_ACTIVE,
         val pluginEnabledStates: Map<String, Boolean> = emptyMap(),
         val showOtherDevices: Boolean = false,
+        val appLanguage: AppLanguage = AppLanguage.ZH_CN,
     )
 
     @Volatile
@@ -178,6 +181,7 @@ object ChatPersistence {
             miniProgramScheme = AppStore.miniProgramScheme,
             pluginEnabledStates = AppStore.plugins.associate { it.id to it.isEnabled },
             showOtherDevices = AppStore.showOtherDevices,
+            appLanguage = AppStore.appLanguage,
         )
     }
 
@@ -280,6 +284,8 @@ object ChatPersistence {
             dos.writeBoolean(v)
         }
         dos.writeBoolean(snap.showOtherDevices)
+        // v11: persisted app language preference
+        dos.writeLongString(snap.appLanguage.name)
         dos.flush()
     }
 
@@ -427,6 +433,12 @@ object ChatPersistence {
             emptyMap()
         }
         val loadedShowOtherDevices = if (version >= 7) dis.readBoolean() else false
+        val loadedAppLanguage = if (version >= 11) {
+            val langName = dis.readLongString()
+            AppLanguage.entries.firstOrNull { it.name == langName } ?: AppLanguage.ZH_CN
+        } else {
+            AppLanguage.ZH_CN
+        }
 
         HapticsEngine.isEnabled = haptics
 
@@ -468,6 +480,7 @@ object ChatPersistence {
             miniProgramScheme = loadedScheme,
             pluginEnabledStates = loadedPlugins,
             showOtherDevices = loadedShowOtherDevices,
+            appLanguage = loadedAppLanguage,
         )
     }
 
@@ -500,6 +513,19 @@ object ChatPersistence {
                 dos.writeLongString(st.outputLog)
                 dos.writeBoolean(st.isWarning)
                 dos.writeLongString(st.uid)
+                // v12: structured tool metadata & inline text offset
+                dos.writeLongString(st.status)
+                dos.writeLongString(st.toolKind)
+                dos.writeLongString(st.toolName)
+                dos.writeLongString(st.target)
+                dos.writeInt(st.argsSummary.size)
+                for (arg in st.argsSummary) {
+                    dos.writeLongString(arg.key)
+                    dos.writeLongString(arg.value)
+                }
+                dos.writeLong(st.startedAtMs)
+                dos.writeLong(st.durationMs)
+                dos.writeInt(st.afterTextOffset ?: -1)
             }
             // v8: persist approvalCard & runDiffCard on ChatMessage
             val ac = m.approvalCard
@@ -594,14 +620,50 @@ object ChatPersistence {
             val steps = if (version >= 2) {
                 val sc = dis.readInt().coerceIn(0, 500)
                 List(sc) {
-                    BotProcessStep(
-                        title = dis.readLongString(),
-                        command = dis.readLongString(),
-                        durationLabel = dis.readLongString(),
-                        outputLog = dis.readLongString(),
-                        isWarning = dis.readBoolean(),
-                        uid = dis.readLongString(),
-                    )
+                    val sTitle = dis.readLongString()
+                    val sCmd = dis.readLongString()
+                    val sDur = dis.readLongString()
+                    val sOut = dis.readLongString()
+                    val sWarn = dis.readBoolean()
+                    val sUid = dis.readLongString()
+                    if (version >= 12) {
+                        val sStatus = dis.readLongString()
+                        val sKind = dis.readLongString()
+                        val sTool = dis.readLongString()
+                        val sTarget = dis.readLongString()
+                        val argCount = dis.readInt().coerceIn(0, 16)
+                        val sArgs = List(argCount) {
+                            ProcessStepArg(dis.readLongString(), dis.readLongString())
+                        }
+                        val sStarted = dis.readLong()
+                        val sDurMs = dis.readLong()
+                        val rawOffset = dis.readInt()
+                        BotProcessStep(
+                            title = sTitle,
+                            command = sCmd,
+                            durationLabel = sDur,
+                            outputLog = sOut,
+                            isWarning = sWarn,
+                            uid = sUid,
+                            status = sStatus,
+                            toolKind = sKind,
+                            toolName = sTool,
+                            target = sTarget,
+                            argsSummary = sArgs,
+                            startedAtMs = sStarted,
+                            durationMs = sDurMs,
+                            afterTextOffset = rawOffset.takeIf { it >= 0 },
+                        )
+                    } else {
+                        BotProcessStep(
+                            title = sTitle,
+                            command = sCmd,
+                            durationLabel = sDur,
+                            outputLog = sOut,
+                            isWarning = sWarn,
+                            uid = sUid,
+                        )
+                    }
                 }
             } else {
                 emptyList()

@@ -1,3 +1,5 @@
+use crate::avatars::bot_avatar_widget;
+use crate::i18n::{localize_dynamic, t};
 use crate::icons::{icon_widget, provider_icon_widget, MiloIcon};
 use crate::models::*;
 use crate::ui::{make_scrolled_list, AppController};
@@ -29,10 +31,10 @@ pub fn build_panel_dashboard(ctrl: &Rc<AppController>) -> GtkBox {
     bar.append(&sb);
 
     let title_str = match sec {
-        PanelSection::Overview => "面板总览",
-        PanelSection::Quota => "额度与订阅",
-        PanelSection::Workspaces => "工作台与实用工具",
-        PanelSection::Plugins => "扩展插件",
+        PanelSection::Overview => t("面板总览", "Panel Overview"),
+        PanelSection::Quota => t("额度与订阅", "Quota & Subscriptions"),
+        PanelSection::Workspaces => t("工作台与实用工具", "Workspace & Tools"),
+        PanelSection::Plugins => t("扩展插件", "Extensions"),
     };
     let title = Label::new(Some(title_str));
     title.add_css_class("milo-title");
@@ -40,12 +42,27 @@ pub fn build_panel_dashboard(ctrl: &Rc<AppController>) -> GtkBox {
     title.set_hexpand(true);
     bar.append(&title);
 
-    let ref_btn = Button::with_label("刷新订阅");
+    let search_btn = Button::new();
+    search_btn.add_css_class("milo-pill-btn");
+    let search_inner = GtkBox::new(Orientation::Horizontal, 6);
+    search_inner.set_valign(Align::Center);
+    search_inner.append(&icon_widget(MiloIcon::Search, 14, None, 1.85));
+    let search_lbl = Label::new(Some(t("搜索", "Search")));
+    search_inner.append(&search_lbl);
+    search_btn.set_child(Some(&search_inner));
+    let c_search = ctrl.clone();
+    search_btn.connect_clicked(move |_| crate::ui::modals::open_search_modal(&c_search));
+    bar.append(&search_btn);
+
+    let ref_btn = Button::with_label(t("刷新订阅", "Refresh Subscriptions"));
     ref_btn.add_css_class("milo-pill-btn");
     let c_r = ctrl.clone();
     ref_btn.connect_clicked(move |_| {
         c_r.daemon.fire_rpc("subscriptions.refresh", json!({}));
-        c_r.show_toast("正在刷新本地 CLI 订阅探测…");
+        c_r.show_toast(t(
+            "正在刷新本地 CLI 订阅探测…",
+            "Refreshing local CLI subscriptions…",
+        ));
     });
     bar.append(&ref_btn);
     root.append(&bar);
@@ -82,87 +99,81 @@ pub fn build_panel_dashboard(ctrl: &Rc<AppController>) -> GtkBox {
 }
 
 fn build_hero_quota_card(ctrl: &Rc<AppController>) -> GtkBox {
-    let (quota, host_info, safety) = {
-        let st = ctrl.state.borrow();
-        (st.quota.clone(), st.host_info.clone(), st.safety_code.clone())
-    };
+    let subs = ctrl.state.borrow().provider_subscriptions.clone();
     let card = GtkBox::new(Orientation::Vertical, 10);
     card.add_css_class("milo-hero-card");
 
-    let top = GtkBox::new(Orientation::Horizontal, 8);
-    let plan = Label::new(Some(&format!(
-        "Milo 算力与本地通道 · {}",
-        if host_info.name.is_empty() {
-            "Ubuntu Host"
+    let windowed: Vec<&ProviderSubscription> = subs
+        .iter()
+        .filter(|s| s.is_enabled && s.authenticated && s.has_quota_window)
+        .collect();
+
+    if windowed.is_empty() {
+        let enabled_ready = subs.iter().any(|s| s.is_enabled && s.authenticated);
+        let label = Label::new(Some(if enabled_ready {
+            t("按需通道", "On-Demand")
         } else {
-            &host_info.name
-        }
-    )));
-    plan.add_css_class("milo-title");
-    plan.set_xalign(0.0);
-    plan.set_hexpand(true);
-    top.append(&plan);
-
-    if let Some(code) = safety {
-        let fp = Label::new(Some(&format!("E2EE {code}")));
-        fp.add_css_class("milo-badge-success");
-        top.append(&fp);
+            t("订阅详情", "Subscriptions")
+        }));
+        label.set_xalign(0.0);
+        card.append(&label);
+        return card;
     }
-    card.append(&top);
 
-    let big = Label::new(Some(&format!("{}% 综合可用额度", quota.remaining_percent)));
-    big.add_css_class("milo-hero-title");
-    big.set_xalign(0.0);
-    card.append(&big);
+    for s in windowed {
+        let pct = s.weekly_remaining_percent();
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.set_valign(Align::Center);
 
-    let pb = ProgressBar::new();
-    pb.add_css_class("milo-progress");
-    pb.set_fraction((quota.remaining_percent as f64 / 100.0).clamp(0.0, 1.0));
-    card.append(&pb);
+        row.append(&provider_icon_widget(&s.provider, 16));
 
-    let meta = Label::new(Some(&format!(
-        "平台：{} ({}) · 监听：{} · Tailscale 节点：{}",
-        host_info.platform,
-        host_info.os_kind,
-        host_info.listen_addr,
-        host_info
-            .tailscale_endpoints
-            .first()
-            .map(|s| s.as_str())
-            .unwrap_or("未检测到")
-    )));
-    meta.add_css_class("milo-hero-muted");
-    meta.set_xalign(0.0);
-    card.append(&meta);
+        let name = Label::new(Some(&s.provider));
+        name.set_xalign(0.0);
+        name.set_hexpand(true);
+        row.append(&name);
+
+        let pb = ProgressBar::new();
+        pb.add_css_class("milo-progress");
+        pb.set_width_request(112);
+        pb.set_valign(Align::Center);
+        let visual_frac = if pct <= 0 {
+            0.0
+        } else {
+            (pct as f64 / 100.0).clamp(0.08, 1.0)
+        };
+        pb.set_fraction(visual_frac);
+        row.append(&pb);
+
+        let pct_lbl = Label::new(Some(&format!("{pct}%")));
+        pct_lbl.set_width_chars(4);
+        pct_lbl.set_xalign(1.0);
+        row.append(&pct_lbl);
+
+        card.append(&row);
+    }
 
     card
 }
 
 fn build_quick_entries_section(ctrl: &Rc<AppController>) -> GtkBox {
     let wrap = GtkBox::new(Orientation::Vertical, 10);
-    let head = Label::new(Some("快捷入口"));
+    let head = Label::new(Some(t("快捷入口", "Quick Actions")));
     head.add_css_class("milo-title");
     head.set_xalign(0.0);
     wrap.append(&head);
 
-    let (proj_count, active_tasks, total_tasks) = {
+    let (chief_style, chief_color, is_dark) = {
         let st = ctrl.state.borrow();
-        let active = st.scheduled_tasks.iter().filter(|t| t.is_enabled).count();
-        (st.projects.len(), active, st.scheduled_tasks.len())
+        let (style, color) = st.chief_avatar_style_and_color();
+        (style, color, st.effective_dark())
     };
-    let proj_sub = if proj_count == 0 {
-        "管理项目与代码仓库".to_string()
-    } else {
-        format!("{proj_count} 个项目 · 工作区总览")
-    };
-    let task_sub = format!("{active_tasks} 个运行中 · 共 {total_tasks} 个");
 
     let row1 = GtkBox::new(Orientation::Horizontal, 10);
     row1.set_homogeneous(true);
     let row2 = GtkBox::new(Orientation::Horizontal, 10);
     row2.set_homogeneous(true);
 
-    let make_card = |icon: MiloIcon, title: &str, subtitle: &str| -> Button {
+    fn make_card(leading: &impl IsA<gtk4::Widget>, title: &str) -> Button {
         let btn = Button::new();
         btn.add_css_class("milo-card-flat");
         let inner = GtkBox::new(Orientation::Horizontal, 10);
@@ -170,38 +181,38 @@ fn build_quick_entries_section(ctrl: &Rc<AppController>) -> GtkBox {
         inner.set_margin_bottom(6);
         inner.set_margin_start(6);
         inner.set_margin_end(6);
-        inner.append(&icon_widget(icon, 18, None, 1.85));
-        let col = GtkBox::new(Orientation::Vertical, 2);
-        col.set_hexpand(true);
-        let t = Label::new(Some(title));
-        t.add_css_class("milo-title");
-        t.set_xalign(0.0);
-        let s = Label::new(Some(subtitle));
-        s.add_css_class("milo-muted");
-        s.set_xalign(0.0);
-        col.append(&t);
-        col.append(&s);
-        inner.append(&col);
+        inner.set_valign(Align::Center);
+        inner.append(leading);
+        let t_lbl = Label::new(Some(title));
+        t_lbl.add_css_class("milo-title");
+        t_lbl.set_xalign(0.0);
+        t_lbl.set_hexpand(true);
+        t_lbl.set_valign(Align::Center);
+        inner.append(&t_lbl);
         btn.set_child(Some(&inner));
         btn
-    };
+    }
 
-    let proj_btn = make_card(MiloIcon::Folder, "项目", &proj_sub);
+    let proj_icon = icon_widget(MiloIcon::Folder, 18, None, 1.85);
+    let proj_btn = make_card(&proj_icon, t("项目", "Projects"));
     let c_proj = ctrl.clone();
     proj_btn.connect_clicked(move |_| c_proj.open_projects_hub());
     row1.append(&proj_btn);
 
-    let chief_btn = make_card(MiloIcon::Sparkle, "幕僚长", "多引擎总控与任务派发");
+    let chief_avatar = bot_avatar_widget(&chief_style, &chief_color, 26, is_dark);
+    let chief_btn = make_card(&chief_avatar, t("幕僚长", "Chief of Staff"));
     let c_chief = ctrl.clone();
     chief_btn.connect_clicked(move |_| c_chief.open_chief_conversation());
     row1.append(&chief_btn);
 
-    let task_btn = make_card(MiloIcon::Clock, "定时任务", &task_sub);
+    let task_icon = icon_widget(MiloIcon::Clock, 18, None, 1.85);
+    let task_btn = make_card(&task_icon, t("定时任务", "Scheduled Tasks"));
     let c_task = ctrl.clone();
     task_btn.connect_clicked(move |_| c_task.open_scheduled_tasks());
     row2.append(&task_btn);
 
-    let mp_btn = make_card(MiloIcon::MiniProgram, "小程序与工具", "轻工具集合 · 即用即走");
+    let mp_icon = icon_widget(MiloIcon::MiniProgram, 18, None, 1.85);
+    let mp_btn = make_card(&mp_icon, t("小程序与工具", "Mini Apps & Tools"));
     let c_mp = ctrl.clone();
     mp_btn.connect_clicked(move |_| {
         c_mp.state.borrow_mut().panel_section = PanelSection::Workspaces;
@@ -216,7 +227,10 @@ fn build_quick_entries_section(ctrl: &Rc<AppController>) -> GtkBox {
 
 fn build_subscriptions_cards(ctrl: &Rc<AppController>) -> GtkBox {
     let wrap = GtkBox::new(Orientation::Vertical, 10);
-    let head = Label::new(Some("本地 CLI 与 API 订阅通道"));
+    let head = Label::new(Some(t(
+        "本地 CLI 与 API 订阅通道",
+        "Local CLI & API Subscriptions",
+    )));
     head.add_css_class("milo-title");
     head.set_xalign(0.0);
     wrap.append(&head);
@@ -227,21 +241,37 @@ fn build_subscriptions_cards(ctrl: &Rc<AppController>) -> GtkBox {
         card.add_css_class("milo-card-flat");
 
         let top = GtkBox::new(Orientation::Horizontal, 8);
+        top.set_valign(Align::Center);
         top.append(&provider_icon_widget(&s.provider, 18));
-        let lbl = Label::new(Some(&format!("{} · {}", s.provider, s.cli_label)));
+        let lbl = Label::new(Some(&s.provider));
         lbl.add_css_class("milo-title");
         lbl.set_xalign(0.0);
-        lbl.set_hexpand(true);
         top.append(&lbl);
 
+        let tier = compact_plan_tier(&s.provider, &s.plan_label);
+        if !tier.is_empty() {
+            let tier_lbl = Label::new(Some(&tier));
+            tier_lbl.add_css_class("milo-muted");
+            tier_lbl.set_xalign(0.0);
+            top.append(&tier_lbl);
+        }
+
+        let sp = GtkBox::new(Orientation::Horizontal, 0);
+        sp.set_hexpand(true);
+        top.append(&sp);
+
         let badge = Label::new(Some(if s.authenticated {
-            "已认证"
+            if s.has_quota_window {
+                t("已认证", "Authenticated")
+            } else {
+                t("按需", "On-Demand")
+            }
         } else if s.has_api_key {
             "API Key"
         } else if s.installed {
-            "已安装未登录"
+            t("已安装未登录", "Installed (Signed Out)")
         } else {
-            "未安装"
+            t("未安装", "Not Installed")
         }));
         badge.add_css_class(if s.authenticated || s.has_api_key {
             "milo-badge-success"
@@ -265,20 +295,37 @@ fn build_subscriptions_cards(ctrl: &Rc<AppController>) -> GtkBox {
         card.append(&top);
 
         let detail = Label::new(Some(&format!(
-            "{} · {} {}",
-            s.plan_label,
-            s.version_label.as_deref().unwrap_or(""),
+            "{} {}",
+            localize_dynamic(&s.cli_label),
             s.binary_path.as_deref().unwrap_or("")
         )));
         detail.add_css_class("milo-muted");
         detail.set_xalign(0.0);
         card.append(&detail);
 
-        if s.has_quota_window {
-            let pb = ProgressBar::new();
-            pb.add_css_class("milo-progress");
-            pb.set_fraction((s.window_remaining_percent as f64 / 100.0).clamp(0.0, 1.0));
-            card.append(&pb);
+        if s.authenticated && s.has_quota_window {
+            if !s.quota_windows.is_empty() {
+                let bars = GtkBox::new(Orientation::Vertical, 6);
+                for win in &s.quota_windows {
+                    let w_label = compact_window_label(&win.id, &win.label);
+                    let w_reset = compact_reset_countdown(&win.reset_label);
+                    bars.append(&crate::ui::rail::build_quota_window_bar(
+                        &w_label,
+                        &w_reset,
+                        win.remaining_percent,
+                        s.is_enabled,
+                    ));
+                }
+                card.append(&bars);
+            } else {
+                let w_reset = compact_reset_countdown(&s.window_reset_label);
+                card.append(&crate::ui::rail::build_quota_window_bar(
+                    t("额度", "Quota"),
+                    &w_reset,
+                    s.window_remaining_percent,
+                    s.is_enabled,
+                ));
+            }
         }
         wrap.append(&card);
     }
@@ -292,7 +339,10 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
     // 1. Code Sandbox Evaluator (sandbox.eval)
     let sb_card = GtkBox::new(Orientation::Vertical, 8);
     sb_card.add_css_class("milo-card");
-    let sb_title = Label::new(Some("代码沙盒即时执行（Python / Bash / Node）"));
+    let sb_title = Label::new(Some(t(
+        "代码沙盒即时执行（Python / Bash / Node）",
+        "Code Sandbox (Python / Bash / Node)",
+    )));
     sb_title.add_css_class("milo-title");
     sb_title.set_xalign(0.0);
     sb_card.append(&sb_title);
@@ -318,7 +368,7 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
     sb_out.set_wrap(true);
     sb_out.set_selectable(true);
 
-    let run_sb = Button::with_label("运行代码");
+    let run_sb = Button::with_label(t("运行代码", "Run Code"));
     run_sb.add_css_class("milo-primary-btn");
     run_sb.set_halign(Align::Start);
     let c1 = ctrl.clone();
@@ -329,7 +379,7 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
         let lang = le1.text().trim().to_string();
         let buf = tv1.buffer();
         let code = buf.text(&buf.start_iter(), &buf.end_iter(), false).to_string();
-        out1.set_text("执行中…");
+        out1.set_text(t("执行中…", "Running…"));
         let out_c = out1.clone();
         let rx = c1
             .daemon
@@ -349,8 +399,8 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
                         }
                     ));
                 }
-                Ok(Err(e)) => out_c.set_text(&format!("失败：{e}")),
-                Err(_) => out_c.set_text("请求取消"),
+                Ok(Err(e)) => out_c.set_text(&format!("{}{e}", t("失败：", "Failed: "))),
+                Err(_) => out_c.set_text(t("请求取消", "Request cancelled")),
             }
         });
     });
@@ -361,7 +411,10 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
     // 2. Quick HTTP API Tester (http.proxy)
     let http_card = GtkBox::new(Orientation::Vertical, 8);
     http_card.add_css_class("milo-card");
-    let ht = Label::new(Some("HTTP 接口调试（经由守护进程代理）"));
+    let ht = Label::new(Some(t(
+        "HTTP 接口调试（经由守护进程代理）",
+        "HTTP API Tester (via Daemon Proxy)",
+    )));
     ht.add_css_class("milo-title");
     ht.set_xalign(0.0);
     http_card.append(&ht);
@@ -375,7 +428,7 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
     url_e.add_css_class("milo-entry");
     url_e.set_hexpand(true);
     url_e.set_placeholder_text(Some("https://api.github.com/zen"));
-    let send_h = Button::with_label("发送请求");
+    let send_h = Button::with_label(t("发送请求", "Send Request"));
     send_h.add_css_class("milo-primary-btn");
     h_row.append(&method_e);
     h_row.append(&url_e);
@@ -400,7 +453,7 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
         if u.is_empty() {
             return;
         }
-        ho2.set_text("请求中…");
+        ho2.set_text(t("请求中…", "Requesting…"));
         let ho_c = ho2.clone();
         let hdrs: HashMap<String, String> = HashMap::new();
         let rx = c2.daemon.call_rpc_future(
@@ -417,8 +470,8 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
                     let preview: String = body.chars().take(1200).collect();
                     ho_c.set_text(&format!("HTTP {code} ({ms}ms)\n{preview}"));
                 }
-                Ok(Err(e)) => ho_c.set_text(&format!("请求失败：{e}")),
-                Err(_) => ho_c.set_text("请求取消"),
+                Ok(Err(e)) => ho_c.set_text(&format!("{}{e}", t("请求失败：", "Request failed: "))),
+                Err(_) => ho_c.set_text(t("请求取消", "Request cancelled")),
             }
         });
     });
@@ -427,7 +480,7 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
     // 3. Quick LLM Assistant (llm.quick)
     let llm_card = GtkBox::new(Orientation::Vertical, 8);
     llm_card.add_css_class("milo-card");
-    let lt = Label::new(Some("AI 速译与润色"));
+    let lt = Label::new(Some(t("AI 速译与润色", "AI Quick Translate & Polish")));
     lt.add_css_class("milo-title");
     lt.set_xalign(0.0);
     llm_card.append(&lt);
@@ -445,7 +498,7 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
     llm_out.set_selectable(true);
 
     let l_btns = GtkBox::new(Orientation::Horizontal, 8);
-    let tr_btn = Button::with_label("中英互译");
+    let tr_btn = Button::with_label(t("中英互译", "Translate"));
     tr_btn.add_css_class("milo-primary-btn");
     let c3 = ctrl.clone();
     let tv3 = in_tv.clone();
@@ -456,7 +509,7 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
         if text.is_empty() {
             return;
         }
-        lo3.set_text("生成中…");
+        lo3.set_text(t("生成中…", "Generating…"));
         let lo_c = lo3.clone();
         let rx = c3.daemon.call_rpc_future(
             "llm.quick",
@@ -466,11 +519,11 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
         glib::MainContext::default().spawn_local(async move {
             match rx.await {
                 Ok(Ok(v)) => {
-                    let t = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
-                    lo_c.set_text(t);
+                    let txt = v.get("text").and_then(|x| x.as_str()).unwrap_or("");
+                    lo_c.set_text(txt);
                 }
-                Ok(Err(e)) => lo_c.set_text(&format!("失败：{e}")),
-                Err(_) => lo_c.set_text("请求取消"),
+                Ok(Err(e)) => lo_c.set_text(&format!("{}{e}", t("失败：", "Failed: "))),
+                Err(_) => lo_c.set_text(t("请求取消", "Request cancelled")),
             }
         });
     });
@@ -485,14 +538,17 @@ fn build_tools_workspace(ctrl: &Rc<AppController>) -> GtkBox {
 
 fn build_plugins_section(ctrl: &Rc<AppController>) -> GtkBox {
     let wrap = GtkBox::new(Orientation::Vertical, 10);
-    let head = Label::new(Some("扩展插件"));
+    let head = Label::new(Some(t("扩展插件", "Extensions")));
     head.add_css_class("milo-title");
     head.set_xalign(0.0);
     wrap.append(&head);
 
     let plugins = ctrl.state.borrow().plugins.clone();
     if plugins.is_empty() {
-        let em = Label::new(Some("暂无已注册扩展插件"));
+        let em = Label::new(Some(t(
+            "暂无已注册扩展插件",
+            "No extensions registered yet",
+        )));
         em.add_css_class("milo-muted");
         em.set_xalign(0.0);
         wrap.append(&em);
@@ -504,10 +560,12 @@ fn build_plugins_section(ctrl: &Rc<AppController>) -> GtkBox {
         card.add_css_class("milo-card-flat");
         let col = GtkBox::new(Orientation::Vertical, 2);
         col.set_hexpand(true);
-        let nm = Label::new(Some(&p.name));
+        let p_name = localize_dynamic(&p.name);
+        let p_desc = localize_dynamic(&p.description);
+        let nm = Label::new(Some(&p_name));
         nm.add_css_class("milo-title");
         nm.set_xalign(0.0);
-        let desc = Label::new(Some(&p.description));
+        let desc = Label::new(Some(&p_desc));
         desc.add_css_class("milo-muted");
         desc.set_xalign(0.0);
         desc.set_wrap(true);

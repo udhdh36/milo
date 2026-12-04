@@ -49,6 +49,8 @@ import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.HostOsLogoDrawable
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -93,21 +95,21 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = true,
-            title = "编辑项目",
+            title = L("编辑项目", "Edit Project"),
         ) { ctx, dialog, card ->
             val (nameWrap, nameInput) = buildInputField(
                 context = ctx,
-                label = "重命名",
+                label = L("重命名", "Rename"),
                 initialText = project.name,
-                hintText = "输入项目名称",
+                hintText = L("输入项目名称", "Enter project name"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_NEXT,
             )
             val (descWrap, descInput) = buildInputField(
                 context = ctx,
-                label = "项目说明",
+                label = L("项目说明", "Project Description"),
                 initialText = project.subtitle,
-                hintText = "添加项目说明（选填）",
+                hintText = L("添加项目说明（选填）", "Add description (optional)"),
                 multiLine = true,
                 imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI,
             )
@@ -135,7 +137,7 @@ object MonochromeDialog {
                     subtitle = descInput.text?.toString().orEmpty(),
                 )
                 HapticsEngine.confirmAction(card)
-                Toast.makeText(ctx, "已保存项目信息", Toast.LENGTH_SHORT).show()
+                Toast.makeText(ctx, L("已保存项目信息", "Project info saved"), Toast.LENGTH_SHORT).show()
                 dialog.dismiss()
             }
 
@@ -151,8 +153,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
-                    confirmLabel = "保存",
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = L("保存", "Save"),
                     isDestructive = false,
                     onCancel = {
                         HapticsEngine.selectionTick(card)
@@ -173,8 +175,8 @@ object MonochromeDialog {
 
     fun showCreateProject(
         context: Context,
-        title: String = "新建项目",
-        confirmLabel: String = "创建",
+        title: String = L("新建项目", "New Project"),
+        confirmLabel: String = L("创建", "Create"),
         showDescription: Boolean = true,
         onConfirm: (name: String, description: String) -> Unit,
     ) {
@@ -185,9 +187,9 @@ object MonochromeDialog {
         ) { ctx, dialog, card ->
             val (nameWrap, nameInput) = buildInputField(
                 context = ctx,
-                label = "项目名称",
+                label = L("项目名称", "Project Name"),
                 initialText = "",
-                hintText = "例如：mobile-agent",
+                hintText = L("例如：mobile-agent", "e.g. mobile-agent"),
                 multiLine = false,
                 imeOptions = if (showDescription) EditorInfo.IME_ACTION_NEXT else EditorInfo.IME_ACTION_DONE,
             )
@@ -202,7 +204,10 @@ object MonochromeDialog {
             val p = AppStore.palette
             card.addView(
                 TextView(ctx).apply {
-                    text = "默认保存路径：${AppStore.defaultProjectsRootPath}/<项目名>"
+                    text = L(
+                        "默认保存路径：${AppStore.defaultProjectsRootPath}/<项目名>",
+                        "Default path: ${AppStore.defaultProjectsRootPath}/<project-name>",
+                    )
                     textSize = 11.5f
                     typeface = fontRegular
                     setTextColor(p.textMuted)
@@ -219,9 +224,9 @@ object MonochromeDialog {
             if (showDescription) {
                 val (descWrap, descInput) = buildInputField(
                     context = ctx,
-                    label = "项目说明",
+                    label = L("项目说明", "Project Description"),
                     initialText = "",
-                    hintText = "添加项目说明（选填）",
+                    hintText = L("添加项目说明（选填）", "Add description (optional)"),
                     multiLine = true,
                     imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI,
                 )
@@ -262,7 +267,7 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
+                    cancelLabel = L("取消", "Cancel"),
                     confirmLabel = confirmLabel,
                     isDestructive = false,
                     onCancel = {
@@ -286,13 +291,13 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = true,
-            title = "重命名会话",
+            title = L("重命名会话", "Rename Chat"),
         ) { ctx, dialog, card ->
             val (titleWrap, titleInput) = buildInputField(
                 context = ctx,
-                label = "重命名",
+                label = L("重命名", "Rename"),
                 initialText = session.title,
-                hintText = "输入会话名称",
+                hintText = L("输入会话名称", "Enter chat name"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_DONE,
             )
@@ -309,7 +314,7 @@ object MonochromeDialog {
                 val clean = titleInput.text?.toString().orEmpty()
                 if (AppStore.renameSession(session.id, clean)) {
                     HapticsEngine.confirmAction(card)
-                    Toast.makeText(ctx, "已重命名为「${clean.trim()}」", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, L("已重命名为「${clean.trim()}」", "Renamed to \"${clean.trim()}\""), Toast.LENGTH_SHORT).show()
                 }
                 dialog.dismiss()
             }
@@ -327,8 +332,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
-                    confirmLabel = "保存",
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = L("保存", "Save"),
                     isDestructive = false,
                     onCancel = {
                         HapticsEngine.selectionTick(card)
@@ -353,7 +358,7 @@ object MonochromeDialog {
         fieldLabel: String,
         initialText: String = "",
         hintText: String = "",
-        confirmLabel: String = "保存",
+        confirmLabel: String = L("保存", "Save"),
         onConfirm: (String) -> Unit,
     ) {
         showModalCard(
@@ -383,7 +388,7 @@ object MonochromeDialog {
             val submitAction = {
                 val clean = input.text?.toString()?.trim().orEmpty()
                 if (clean.isEmpty()) {
-                    Toast.makeText(ctx, "名称不能为空", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, L("名称不能为空", "Name cannot be empty"), Toast.LENGTH_SHORT).show()
                 } else {
                     HapticsEngine.confirmAction(card)
                     dialog.dismiss()
@@ -404,7 +409,7 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
+                    cancelLabel = L("取消", "Cancel"),
                     confirmLabel = confirmLabel,
                     isDestructive = false,
                     onCancel = {
@@ -453,7 +458,7 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
+                    cancelLabel = L("取消", "Cancel"),
                     confirmLabel = confirmLabel,
                     isDestructive = true,
                     onCancel = {
@@ -486,11 +491,12 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = false,
-            title = "连接电脑",
+            title = L("连接电脑", "Connect Computer"),
         ) { ctx, dialog, card ->
             card.addView(
                 TextView(ctx).apply {
-                    text = "确认连接到「${hostName.ifBlank { "这台电脑" }}」？"
+                    val displayHost = hostName.ifBlank { L("这台电脑", "this computer") }
+                    text = L("确认连接到「$displayHost」？", "Connect to \"$displayHost\"?")
                     textSize = 14.5f
                     typeface = fontRegular
                     setTextColor(p.textSecondary)
@@ -503,8 +509,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
-                    confirmLabel = "连接",
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = L("连接", "Connect"),
                     isDestructive = false,
                     onCancel = {
                         HapticsEngine.selectionTick(card)
@@ -536,14 +542,14 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = true,
-            title = "手动输入地址",
+            title = L("手动输入地址", "Enter Address Manually"),
         ) { ctx, dialog, card ->
             // Address / Tailscale / link input (zero pairing codes — auto-connects or asks Mac to click Allow)
             val (endpointWrap, endpointInput) = buildInputField(
                 context = ctx,
-                label = "电脑地址（IP / Tailscale / 连接链接）",
+                label = L("电脑地址（IP / Tailscale / 连接链接）", "Host Address (IP / Tailscale / Pairing Link)"),
                 initialText = initialEndpoint.trim(),
-                hintText = "100.64.x.x 或 192.168.1.10:8787",
+                hintText = L("100.64.x.x 或 192.168.1.10:8787", "100.64.x.x or 192.168.1.10:8787"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_DONE,
             )
@@ -615,7 +621,7 @@ object MonochromeDialog {
             val submitAction = {
                 val ep = endpointInput.text?.toString().orEmpty().trim()
                 if (ep.isEmpty()) {
-                    MiloToast.show(ctx, "请填写电脑地址或粘贴连接链接")
+                    MiloToast.show(ctx, L("请填写电脑地址或粘贴连接链接", "Please enter a host address or paste a pairing link"))
                 } else {
                     HapticsEngine.confirmAction(card)
                     dialog.dismiss()
@@ -636,8 +642,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
-                    confirmLabel = "连接",
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = L("连接", "Connect"),
                     isDestructive = false,
                     onCancel = {
                         HapticsEngine.selectionTick(card)
@@ -665,7 +671,7 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = true,
-            title = "SSH 隧道连接",
+            title = L("SSH 隧道连接", "SSH Tunnel"),
         ) { ctx, dialog, card ->
             val sshMgr = com.nexusai.app.runtime.MiloSshTunnelManager
             if (sshMgr.isConnected) {
@@ -681,7 +687,7 @@ object MonochromeDialog {
                 )
                 activeRow.addView(
                     TextView(ctx).apply {
-                        text = "已连接 ${sshMgr.activeTargetLabel}"
+                        text = L("已连接 ${sshMgr.activeTargetLabel}", "Connected to ${sshMgr.activeTargetLabel}")
                         textSize = 13f
                         typeface = fontMedium
                         setTextColor(p.textPrimary)
@@ -692,7 +698,7 @@ object MonochromeDialog {
                 )
                 activeRow.addView(
                     TextView(ctx).apply {
-                        text = "断开"
+                        text = L("断开", "Disconnect")
                         textSize = 12f
                         typeface = fontSemibold
                         setTextColor(p.danger)
@@ -700,7 +706,7 @@ object MonochromeDialog {
                         setOnClickListener {
                             HapticsEngine.destructiveWarning(it)
                             AppStore.disconnectSshTunnel()
-                            MiloToast.show(ctx, "已断开 SSH 隧道")
+                            MiloToast.show(ctx, L("已断开 SSH 隧道", "SSH tunnel disconnected"))
                             dialog.dismiss()
                             onStateChanged()
                         }
@@ -719,9 +725,9 @@ object MonochromeDialog {
 
             val (targetWrap, targetInput) = buildInputField(
                 context = ctx,
-                label = "SSH 地址",
+                label = L("SSH 地址", "SSH Target"),
                 initialText = saved?.target.orEmpty(),
-                hintText = "user@1.2.3.4 或 ssh user@host -p 2222",
+                hintText = L("user@1.2.3.4 或 ssh user@host -p 2222", "user@1.2.3.4 or ssh user@host -p 2222"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_NEXT,
             )
@@ -745,9 +751,9 @@ object MonochromeDialog {
 
             val (passWrap, passInput) = buildInputField(
                 context = ctx,
-                label = "登录密码",
+                label = L("登录密码", "Password"),
                 initialText = saved?.password.orEmpty(),
-                hintText = "输入 SSH 密码",
+                hintText = L("输入 SSH 密码", "Enter SSH password"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_NEXT,
             )
@@ -755,7 +761,7 @@ object MonochromeDialog {
 
             val (keyWrap, keyInput) = buildInputField(
                 context = ctx,
-                label = "SSH 私钥",
+                label = L("SSH 私钥", "SSH Private Key"),
                 initialText = saved?.privateKey.orEmpty(),
                 hintText = "-----BEGIN OPENSSH PRIVATE KEY-----",
                 multiLine = true,
@@ -765,9 +771,9 @@ object MonochromeDialog {
 
             val (passphraseWrap, passphraseInput) = buildInputField(
                 context = ctx,
-                label = "私钥口令（无口令可留空）",
+                label = L("私钥口令（无口令可留空）", "Key Passphrase (optional)"),
                 initialText = saved?.passphrase.orEmpty(),
-                hintText = "选填",
+                hintText = L("选填", "Optional"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_NEXT,
             )
@@ -788,7 +794,10 @@ object MonochromeDialog {
 
             com.nexusai.app.runtime.SshAuthKind.entries.forEach { kind ->
                 val pill = TextView(ctx).apply {
-                    text = kind.label
+                    text = when (kind) {
+                        com.nexusai.app.runtime.SshAuthKind.PASSWORD -> L("密码", "Password")
+                        com.nexusai.app.runtime.SshAuthKind.PRIVATE_KEY -> L("私钥", "Private Key")
+                    }
                     textSize = 13f
                     gravity = Gravity.CENTER
                     setPadding(ctx.dp(6f), ctx.dp(7.5f), ctx.dp(6f), ctx.dp(7.5f))
@@ -841,7 +850,7 @@ object MonochromeDialog {
 
             val (remotePortWrap, remotePortInput) = buildInputField(
                 context = ctx,
-                label = "远端 Milo 端口",
+                label = L("远端 Milo 端口", "Remote Milo Port"),
                 initialText = (saved?.remotePort ?: 8787).toString(),
                 hintText = "8787",
                 multiLine = false,
@@ -857,7 +866,7 @@ object MonochromeDialog {
             )
 
             val resetFpLink = TextView(ctx).apply {
-                text = "清除已保存的 SSH 指纹"
+                text = L("清除已保存的 SSH 指纹", "Clear saved SSH host keys")
                 textSize = 12f
                 typeface = fontMedium
                 setTextColor(p.textMuted)
@@ -867,7 +876,7 @@ object MonochromeDialog {
                     HapticsEngine.selectionTick(it)
                     val t = targetInput.text?.toString().orEmpty()
                     if (t.isNotBlank()) sshMgr.clearPinnedHostKey(t) else sshMgr.clearAllPinnedHostKeys()
-                    MiloToast.show(ctx, "已清除主机指纹，可重新连接")
+                    MiloToast.show(ctx, L("已清除主机指纹，可重新连接", "Host fingerprint cleared. You can reconnect now"))
                 }
             }
             card.addView(
@@ -890,22 +899,22 @@ object MonochromeDialog {
                     remotePort = portNum.coerceIn(1, 65535),
                 )
                 if (sshMgr.parseSshTarget(targetRaw) == null) {
-                    MiloToast.show(ctx, "请填写有效 SSH 地址，如 user@1.2.3.4")
+                    MiloToast.show(ctx, L("请填写有效 SSH 地址，如 user@1.2.3.4", "Enter a valid SSH target, e.g. user@1.2.3.4"))
                 } else if (authKind == com.nexusai.app.runtime.SshAuthKind.PASSWORD && cfg.password.isEmpty()) {
-                    MiloToast.show(ctx, "请输入 SSH 登录密码")
+                    MiloToast.show(ctx, L("请输入 SSH 登录密码", "Enter SSH password"))
                 } else if (authKind == com.nexusai.app.runtime.SshAuthKind.PRIVATE_KEY && cfg.privateKey.isBlank()) {
-                    MiloToast.show(ctx, "请粘贴 SSH 私钥内容")
+                    MiloToast.show(ctx, L("请粘贴 SSH 私钥内容", "Paste your SSH private key"))
                 } else {
                     HapticsEngine.confirmAction(card)
                     dialog.dismiss()
-                    MiloToast.show(ctx, "正在通过 SSH 连接…")
+                    MiloToast.show(ctx, L("正在通过 SSH 连接…", "Connecting via SSH…"))
                     AppStore.connectViaSshTunnel(
                         config = cfg,
                         onPendingApproval = { host ->
-                            MiloToast.show(ctx, "请在电脑「$host」上点「允许」")
+                            MiloToast.show(ctx, L("请在电脑「$host」上点「允许」", "Click \"Allow\" on \"$host\""))
                         },
                     ) { _, msg, _ ->
-                        MiloToast.show(ctx, msg)
+                        MiloToast.show(ctx, MiloL10n.localize(msg))
                         onStateChanged()
                     }
                 }
@@ -914,8 +923,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
-                    confirmLabel = "连接",
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = L("连接", "Connect"),
                     isDestructive = false,
                     onCancel = {
                         HapticsEngine.selectionTick(card)
@@ -942,16 +951,20 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = true,
-            title = "配置 $provider 通道",
+            title = L("配置 $provider 通道", "Configure $provider"),
         ) { ctx, dialog, card ->
             val p = AppStore.palette
             val initialLocalKey = com.nexusai.app.runtime.MobileDirectApiClient.getKey(ctx, provider)
             var explicitClearKey = false
             val (keyWrap, keyInput) = buildInputField(
                 context = ctx,
-                label = "API Key（本地加密存储并可同步宿主机）",
+                label = L("API Key（本地加密存储并可同步宿主机）", "API Key (encrypted locally & synced to host)"),
                 initialText = initialLocalKey,
-                hintText = if (existing?.hasApiKey == true) "已保存（留空保留，点下方按钮可清除）" else "sk-... / AIza...",
+                hintText = if (existing?.hasApiKey == true) {
+                    L("已保存（留空保留，点下方按钮可清除）", "Saved (leave blank to keep, or tap Clear below)")
+                } else {
+                    "sk-... / AIza..."
+                },
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_NEXT,
             )
@@ -969,18 +982,18 @@ object MonochromeDialog {
             )
             val (baseWrap, baseInput) = buildInputField(
                 context = ctx,
-                label = "Base URL（选填，支持代理或 Ollama 地址）",
+                label = L("Base URL（选填，支持代理或 Ollama 地址）", "Base URL (optional, proxy or Ollama endpoint)"),
                 initialText = existing?.baseUrl.orEmpty(),
-                hintText = if (provider == "Ollama") "http://192.168.1.10:11434" else "留空使用官方默认地址",
+                hintText = if (provider == "Ollama") "http://192.168.1.10:11434" else L("留空使用官方默认地址", "Leave blank for official default"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_NEXT,
             )
             baseInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             val (modelWrap, modelInput) = buildInputField(
                 context = ctx,
-                label = "默认模型 / 自定义模型（逗号分隔）",
+                label = L("默认模型 / 自定义模型（逗号分隔）", "Default / Custom Models (comma-separated)"),
                 initialText = existing?.customModels?.joinToString(", ").orEmpty(),
-                hintText = "例如：qwen2.5-coder:32b, llama3.3",
+                hintText = L("例如：qwen2.5-coder:32b, llama3.3", "e.g. qwen2.5-coder:32b, llama3.3"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_DONE,
             )
@@ -988,7 +1001,7 @@ object MonochromeDialog {
 
             card.addView(
                 TextView(ctx).apply {
-                    text = "同时支持直连手机推理与同步至已配对电脑宿主机。"
+                    text = L("同时支持直连手机推理与同步至已配对电脑宿主机。", "Supports direct mobile inference and syncing to paired host computers.")
                     textSize = 12f
                     typeface = fontRegular
                     setTextColor(p.textMuted)
@@ -1000,7 +1013,7 @@ object MonochromeDialog {
             card.addView(keyWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(6f) })
             if (existing?.hasApiKey == true || initialLocalKey.isNotBlank()) {
                 val clearKeyBtn = TextView(ctx).apply {
-                    text = "清除已保存的 API Key"
+                    text = L("清除已保存的 API Key", "Clear saved API Key")
                     textSize = 11.5f
                     typeface = fontMedium
                     setTextColor(p.danger)
@@ -1009,8 +1022,8 @@ object MonochromeDialog {
                         HapticsEngine.selectionTick(it)
                         explicitClearKey = true
                         keyInput.setText("")
-                        keyInput.hint = "已标记清除（点击保存生效）"
-                        MiloToast.show(ctx, "已清空输入框，点击保存以清除 API Key")
+                        keyInput.hint = L("已标记清除（点击保存生效）", "Marked for removal (tap Save to apply)")
+                        MiloToast.show(ctx, L("已清空输入框，点击保存以清除 API Key", "Field cleared. Tap Save to remove the API Key"))
                     }
                 }
                 card.addView(clearKeyBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(4f) })
@@ -1033,7 +1046,7 @@ object MonochromeDialog {
                     customModels = models,
                     clearApiKey = shouldClear,
                 ) { ok ->
-                    MiloToast.show(ctx, if (ok) "已保存 $provider 配置" else "保存失败")
+                    MiloToast.show(ctx, if (ok) L("已保存 $provider 配置", "Saved $provider configuration") else L("保存失败", "Save failed"))
                 }
                 dialog.dismiss()
             }
@@ -1060,8 +1073,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
-                    confirmLabel = "保存配置",
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = L("保存配置", "Save"),
                     isDestructive = false,
                     onCancel = { dialog.dismiss() },
                     onConfirm = saveAction,
@@ -1082,7 +1095,7 @@ object MonochromeDialog {
         ) { ctx, dialog, card ->
             val p = AppStore.palette
             val statusBox = TextView(ctx).apply {
-                text = "正在读取宿主机 Git 状态…"
+                text = L("正在读取宿主机 Git 状态…", "Loading host Git status…")
                 textSize = 12.5f
                 typeface = android.graphics.Typeface.MONOSPACE
                 setTextColor(p.textSecondary)
@@ -1091,9 +1104,9 @@ object MonochromeDialog {
             }
             val (msgWrap, msgInput) = buildInputField(
                 context = ctx,
-                label = "提交说明 / 分支名称",
+                label = L("提交说明 / 分支名称", "Commit Message / Branch Name"),
                 initialText = "",
-                hintText = "输入 commit message 或新分支名",
+                hintText = L("输入 commit message 或新分支名", "Enter commit message or new branch"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_DONE,
             )
@@ -1101,14 +1114,22 @@ object MonochromeDialog {
             fun reloadGit() {
                 AppStore.fetchGitStatusAsync(project.id) { gs ->
                     if (gs == null) {
-                        statusBox.text = "未能读取 Git 状态（请确认宿主机已连接且目录为 Git 仓库）"
+                        statusBox.text = L(
+                            "未能读取 Git 状态（请确认宿主机已连接且目录为 Git 仓库）",
+                            "Failed to read Git status (check host connection & Git repository)",
+                        )
                         return@fetchGitStatusAsync
                     }
                     statusBox.text = buildString {
-                        appendLine("分支：${gs.branch} (↑${gs.ahead} / ↓${gs.behind})")
-                        appendLine("工作区：${if (gs.dirtyCount == 0) "干净" else "${gs.dirtyCount} 处本地未提交变更"}")
+                        appendLine(L("分支：${gs.branch} (↑${gs.ahead} / ↓${gs.behind})", "Branch: ${gs.branch} (↑${gs.ahead} / ↓${gs.behind})"))
+                        appendLine(
+                            L(
+                                "工作区：${if (gs.dirtyCount == 0) "干净" else "${gs.dirtyCount} 处本地未提交变更"}",
+                                "Working tree: ${if (gs.dirtyCount == 0) "clean" else "${gs.dirtyCount} uncommitted changes"}",
+                            ),
+                        )
                         if (gs.branches.isNotEmpty()) {
-                            appendLine("分支列表：${gs.branches.take(6).joinToString(" · ")}")
+                            appendLine(L("分支列表：${gs.branches.take(6).joinToString(" · ")}", "Branches: ${gs.branches.take(6).joinToString(" · ")}"))
                         }
                     }.trim()
                 }
@@ -1118,7 +1139,7 @@ object MonochromeDialog {
             val opRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
             opRow.addView(
                 TextView(ctx).apply {
-                    text = "切换/建分支"
+                    text = L("切换/建分支", "Branch")
                     textSize = 12.5f
                     typeface = fontMedium
                     setTextColor(p.textPrimary)
@@ -1128,11 +1149,11 @@ object MonochromeDialog {
                     setOnClickListener {
                         val b = msgInput.text?.toString()?.trim().orEmpty()
                         if (b.isBlank()) {
-                            MiloToast.show(ctx, "请先在输入框填写分支名")
+                            MiloToast.show(ctx, L("请先在输入框填写分支名", "Enter a branch name first"))
                             return@setOnClickListener
                         }
                         AppStore.checkoutGitBranchAsync(project.id, b, true) { ok, info ->
-                            MiloToast.show(ctx, if (ok) "已切换至 $b" else info)
+                            MiloToast.show(ctx, if (ok) L("已切换至 $b", "Switched to $b") else MiloL10n.localize(info))
                             reloadGit()
                         }
                     }
@@ -1151,7 +1172,7 @@ object MonochromeDialog {
                     setOnClickListener {
                         val m = msgInput.text?.toString()?.trim().ifNullOrBlank { "chore: sync workspace changes" }
                         AppStore.commitGitChangesAsync(project.id, m, false) { ok, info ->
-                            MiloToast.show(ctx, if (ok) "已提交变更" else info)
+                            MiloToast.show(ctx, if (ok) L("已提交变更", "Changes committed") else MiloL10n.localize(info))
                             reloadGit()
                         }
                     }
@@ -1160,7 +1181,7 @@ object MonochromeDialog {
             )
             opRow.addView(
                 TextView(ctx).apply {
-                    text = "提交并推送"
+                    text = L("提交并推送", "Commit & Push")
                     textSize = 12.5f
                     typeface = fontMedium
                     setTextColor(p.bgSurface)
@@ -1170,7 +1191,7 @@ object MonochromeDialog {
                     setOnClickListener {
                         val m = msgInput.text?.toString()?.trim().ifNullOrBlank { "feat: sync mobile updates" }
                         AppStore.commitGitChangesAsync(project.id, m, true) { ok, info ->
-                            MiloToast.show(ctx, if (ok) "已提交并推送远端" else info)
+                            MiloToast.show(ctx, if (ok) L("已提交并推送远端", "Committed and pushed") else MiloL10n.localize(info))
                             reloadGit()
                         }
                     }
@@ -1183,7 +1204,7 @@ object MonochromeDialog {
             card.addView(opRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(12f) })
             card.addView(
                 TextView(ctx).apply {
-                    text = "关闭"
+                    text = L("关闭", "Close")
                     textSize = 13.5f
                     typeface = fontMedium
                     setTextColor(p.textSecondary)
@@ -1205,12 +1226,12 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = false,
-            title = "工作区脚本 · ${project.name}",
+            title = L("工作区脚本 · ${project.name}", "Workspace Scripts · ${project.name}"),
         ) { ctx, dialog, card ->
             val p = AppStore.palette
             val listCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
             val loadingView = TextView(ctx).apply {
-                text = "正在扫描宿主机项目脚本…"
+                text = L("正在扫描宿主机项目脚本…", "Scanning project scripts on host…")
                 textSize = 13f
                 typeface = fontRegular
                 setTextColor(p.textMuted)
@@ -1223,7 +1244,10 @@ object MonochromeDialog {
                     if (scripts.isEmpty()) {
                         listCol.addView(
                             TextView(ctx).apply {
-                                text = "未发现可用脚本（请检查 package.json / Makefile / go.mod）"
+                                text = L(
+                                    "未发现可用脚本（请检查 package.json / Makefile / go.mod）",
+                                    "No scripts found (check package.json / Makefile / go.mod)",
+                                )
                                 textSize = 13f
                                 typeface = fontRegular
                                 setTextColor(p.textMuted)
@@ -1249,7 +1273,7 @@ object MonochromeDialog {
                         )
                         col.addView(
                             TextView(ctx).apply {
-                                text = "${sc.command} · ${if (sc.isRunning) "运行中 (PID ${sc.pid})" else "已停止"}"
+                                text = "${sc.command} · ${if (sc.isRunning) L("运行中 (PID ${sc.pid})", "Running (PID ${sc.pid})") else L("已停止", "Stopped")}"
                                 textSize = 11.5f
                                 typeface = fontRegular
                                 setTextColor(p.textMuted)
@@ -1259,7 +1283,7 @@ object MonochromeDialog {
                         row.addView(
                             TextView(ctx).apply {
                                 val running = sc.isRunning
-                                text = if (running) "停止" else "启动"
+                                text = if (running) L("停止", "Stop") else L("启动", "Start")
                                 textSize = 12f
                                 typeface = fontMedium
                                 setTextColor(if (running) p.danger else p.bgSurface)
@@ -1270,7 +1294,7 @@ object MonochromeDialog {
                                         AppStore.stopWorkspaceScriptAsync(project.id, sc.id) { reload() }
                                     } else {
                                         AppStore.startWorkspaceScriptAsync(project.id, sc.id) { _, msg ->
-                                            MiloToast.show(ctx, msg.ifBlank { "已启动 ${sc.name}" })
+                                            MiloToast.show(ctx, msg.ifBlank { L("已启动 ${sc.name}", "Started ${sc.name}") }.let { MiloL10n.localize(it) })
                                             reload()
                                         }
                                     }
@@ -1286,7 +1310,7 @@ object MonochromeDialog {
             card.addView(listCol, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(12f) })
             card.addView(
                 TextView(ctx).apply {
-                    text = "关闭"
+                    text = L("关闭", "Close")
                     textSize = 13.5f
                     typeface = fontMedium
                     setTextColor(p.textSecondary)
@@ -1305,19 +1329,19 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = true,
-            title = "宿主机终端 · ${project.name}",
+            title = L("宿主机终端 · ${project.name}", "Host Terminal · ${project.name}"),
         ) { ctx, dialog, card ->
             val p = AppStore.palette
             val (cmdWrap, cmdInput) = buildInputField(
                 context = ctx,
-                label = "在电脑工作目录执行的 Shell 命令",
+                label = L("在电脑工作目录执行的 Shell 命令", "Shell command to run in project directory"),
                 initialText = "git status -s && ls -la",
-                hintText = "例如：go test ./... 或 swift test",
+                hintText = L("例如：go test ./... 或 swift test", "e.g. go test ./... or swift test"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_DONE,
             )
             val outView = TextView(ctx).apply {
-                text = "命令输出将在此显示"
+                text = L("命令输出将在此显示", "Command output will appear here")
                 textSize = 12f
                 typeface = android.graphics.Typeface.MONOSPACE
                 setTextColor(p.textSecondary)
@@ -1330,12 +1354,12 @@ object MonochromeDialog {
                 val cmd = cmdInput.text?.toString()?.trim().orEmpty()
                 if (!isRunningCmd && cmd.isNotBlank()) {
                     isRunningCmd = true
-                    outView.text = "正在宿主机执行…"
+                    outView.text = L("正在宿主机执行…", "Running on host…")
                     outView.setTextColor(p.textSecondary)
                     AppStore.execHostTerminalAsync(project.id, cmd) { res ->
                         isRunningCmd = false
                         if (res == null) {
-                            outView.text = "执行失败或宿主机未连接"
+                            outView.text = L("执行失败或宿主机未连接", "Execution failed or host disconnected")
                             outView.setTextColor(p.danger)
                         } else {
                             outView.text = "⏱ ${res.second}ms\n${res.first.ifBlank { "(exit clean / empty output)" }}"
@@ -1356,8 +1380,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "关闭",
-                    confirmLabel = "执行命令",
+                    cancelLabel = L("关闭", "Close"),
+                    confirmLabel = L("执行命令", "Run Command"),
                     isDestructive = false,
                     onCancel = { dialog.dismiss() },
                     onConfirm = runCmdAction,
@@ -1375,7 +1399,7 @@ object MonochromeDialog {
         initialValue: String,
         hintText: String,
         presets: List<String> = emptyList(),
-        confirmLabel: String = "保存",
+        confirmLabel: String = L("保存", "Save"),
         multiLine: Boolean = false,
         onConfirm: (String) -> Unit,
     ) {
@@ -1470,7 +1494,7 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
+                    cancelLabel = L("取消", "Cancel"),
                     confirmLabel = confirmLabel,
                     isDestructive = false,
                     onCancel = {
@@ -1500,21 +1524,21 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = true,
-            title = if (existing == null) "新建定时任务" else "编辑定时任务",
+            title = if (existing == null) L("新建定时任务", "New Scheduled Task") else L("编辑定时任务", "Edit Scheduled Task"),
         ) { ctx, dialog, card ->
             val (titleWrap, titleInput) = buildInputField(
                 context = ctx,
-                label = "任务名称",
+                label = L("任务名称", "Task Name"),
                 initialText = existing?.title.orEmpty(),
-                hintText = "例如：早间科技简报",
+                hintText = L("例如：早间科技简报", "e.g. Morning Tech Brief"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_NEXT,
             )
             val (promptWrap, promptInput) = buildInputField(
                 context = ctx,
-                label = "执行指令",
+                label = L("执行指令", "Prompt"),
                 initialText = existing?.prompt.orEmpty(),
-                hintText = "到点后自动执行的指令内容…",
+                hintText = L("到点后自动执行的指令内容…", "Prompt to run automatically on schedule…"),
                 multiLine = true,
                 imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI,
             )
@@ -1559,7 +1583,7 @@ object MonochromeDialog {
                     val display = if (rawName.length > 16) rawName.take(16) + "…" else rawName
                     add(sess.id to display)
                 }
-                add(NEW_SESSION_KEY to "+ 新建独立对话")
+                add(NEW_SESSION_KEY to L("+ 新建独立对话", "+ New Standalone Chat"))
             }
             sessionChoices.forEachIndexed { idx, (key, label) ->
                 val tv = TextView(ctx).apply {
@@ -1587,7 +1611,7 @@ object MonochromeDialog {
             refreshSessionPills()
 
             val sessionLabel = TextView(ctx).apply {
-                text = "所属对话"
+                text = L("所属对话", "Target Chat")
                 textSize = 12.5f
                 typeface = fontMedium
                 setTextColor(p.textSecondary)
@@ -1599,9 +1623,9 @@ object MonochromeDialog {
 
             val (timeWrap, timeInput) = buildInputField(
                 context = ctx,
-                label = "执行时间",
+                label = L("执行时间", "Run Time"),
                 initialText = existing?.timeLabel ?: "08:30",
-                hintText = "例如 08:30",
+                hintText = L("例如 08:30", "e.g. 08:30"),
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_DONE,
             )
@@ -1652,7 +1676,7 @@ object MonochromeDialog {
             refreshCadencePills()
 
             val cadenceLabel = TextView(ctx).apply {
-                text = "重复周期"
+                text = L("重复周期", "Repeat")
                 textSize = 12.5f
                 typeface = fontMedium
                 setTextColor(p.textSecondary)
@@ -1735,10 +1759,10 @@ object MonochromeDialog {
                 }
                 if (cleanPrompt.isEmpty()) {
                     HapticsEngine.destructiveWarning(card)
-                    Toast.makeText(ctx, "请输入定时执行指令", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, L("请输入定时执行指令", "Please enter a prompt for the scheduled task"), Toast.LENGTH_SHORT).show()
                 } else if (parsedTime == null) {
                     HapticsEngine.destructiveWarning(card)
-                    Toast.makeText(ctx, "请输入有效时间（格式如 08:30）", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, L("请输入有效时间（格式如 08:30）", "Enter a valid time (e.g. 08:30)"), Toast.LENGTH_SHORT).show()
                 } else {
                     HapticsEngine.confirmAction(card)
                     val cleanTitle = titleInput.text?.toString()?.trim().orEmpty()
@@ -1769,8 +1793,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
-                    confirmLabel = if (existing == null) "创建" else "保存",
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = if (existing == null) L("创建", "Create") else L("保存", "Save"),
                     isDestructive = false,
                     onCancel = {
                         HapticsEngine.selectionTick(card)
@@ -1956,7 +1980,7 @@ object MonochromeDialog {
                 )
             }
             val cancelBtn = TextView(ctx).apply {
-                text = "取消"
+                text = L("取消", "Cancel")
                 textSize = 14f
                 typeface = fontMedium
                 gravity = Gravity.CENTER
@@ -2035,7 +2059,7 @@ object MonochromeDialog {
         showModalCard(
             context = context,
             hasTextInput = true,
-            title = "自定义主题颜色",
+            title = L("自定义主题颜色", "Custom Theme Color"),
         ) { ctx, dialog, card ->
             val p = AppStore.palette
             val hsv = floatArrayOf(220f, 0.78f, 0.85f)
@@ -2051,7 +2075,7 @@ object MonochromeDialog {
                 )
             }
             val previewBubble = TextView(ctx).apply {
-                text = "主题颜色实时效果"
+                text = L("主题颜色实时效果", "Live theme color preview")
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
                 typeface = fontRegular
                 setPadding(ctx.dp(15f), ctx.dp(10f), ctx.dp(15f), ctx.dp(10f))
@@ -2092,7 +2116,7 @@ object MonochromeDialog {
                 private val thumbRing = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     style = Paint.Style.STROKE
                     strokeWidth = ctx.dpF(2f)
-                    color = 0xFF141519.toInt()
+                    color = 0xFF0D0D0D.toInt()
                 }
 
                 fun refreshShader() {
@@ -2246,9 +2270,9 @@ object MonochromeDialog {
                     ).apply { bottomMargin = ctx.dp(8f) },
                 )
             }
-            addSliderBlock("色相", hueBar)
-            addSliderBlock("饱和度", satBar)
-            addSliderBlock("明度", valBar)
+            addSliderBlock(L("色相", "Hue"), hueBar)
+            addSliderBlock(L("饱和度", "Saturation"), satBar)
+            addSliderBlock(L("明度", "Brightness"), valBar)
 
             val hexRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
@@ -2256,7 +2280,7 @@ object MonochromeDialog {
             }
             hexRow.addView(
                 TextView(ctx).apply {
-                    text = "色值 Hex"
+                    text = L("色值 Hex", "Hex")
                     textSize = 13f
                     typeface = fontMedium
                     setTextColor(p.textSecondary)
@@ -2270,7 +2294,7 @@ object MonochromeDialog {
                 if (android.os.Build.VERSION.SDK_INT >= 34) {
                     isAutoHandwritingEnabled = false
                 }
-                hint = "#16171D"
+                hint = "#171717"
                 textSize = 14f
                 typeface = fontMedium
                 isSingleLine = true
@@ -2310,8 +2334,8 @@ object MonochromeDialog {
             card.addView(
                 buildActionRow(
                     context = ctx,
-                    cancelLabel = "取消",
-                    confirmLabel = "应用颜色",
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = L("应用颜色", "Apply Color"),
                     isDestructive = false,
                     onCancel = {
                         HapticsEngine.selectionTick(card)

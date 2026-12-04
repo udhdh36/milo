@@ -1,5 +1,6 @@
 package com.nexusai.app
 
+import com.nexusai.app.core.AttachmentMediaPreview
 import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.AttachmentUploadStatus
 import com.nexusai.app.model.BotChatBubble
@@ -202,5 +203,55 @@ class AttachmentMediaAndLinkTest {
             AppStore.sessions.removeAll { it.id == sessId }
             AppStore.botConversations.removeAll { it.id == botConvId }
         }
+    }
+
+    @Test
+    fun attachmentMediaPosterScoringDurationAndFileClassification() {
+        // Duration formatting
+        assertNull(AttachmentMediaPreview.formatDurationMs(0L))
+        assertNull(AttachmentMediaPreview.formatDurationMs(-500L))
+        assertEquals("0:05", AttachmentMediaPreview.formatDurationMs(5_000L))
+        assertEquals("1:06", AttachmentMediaPreview.formatDurationMs(66_000L))
+        assertEquals("1:01:05", AttachmentMediaPreview.formatDurationMs(3_665_000L))
+
+        // Candidate frame times avoid 0us black intro for multi-second clips
+        val longTimes = AttachmentMediaPreview.candidateVideoFrameTimesUs(27_000L)
+        assertTrue(longTimes.size >= 4)
+        assertTrue(longTimes.all { it >= 0L && it < 27_000_000L })
+        assertTrue(longTimes.first() >= 1_000_000L)
+        assertEquals(0L, longTimes.last())
+
+        val shortTimes = AttachmentMediaPreview.candidateVideoFrameTimesUs(300L)
+        assertTrue(shortTimes.isNotEmpty())
+
+        // Poster frame luminance scoring rejects black & flat frames, accepts rich contrast frames
+        val blackSamples = DoubleArray(144) { 2.0 }
+        val (blackScore, blackOk) = AttachmentMediaPreview.scorePosterLumaSamples(blackSamples)
+        assertFalse(blackOk)
+
+        val flatGraySamples = DoubleArray(144) { 128.0 }
+        val (_, grayOk) = AttachmentMediaPreview.scorePosterLumaSamples(flatGraySamples)
+        assertFalse(grayOk)
+
+        val texturedSamples = DoubleArray(144) { idx -> if (idx % 2 == 0) 215.0 else 42.0 }
+        val (texScore, texOk) = AttachmentMediaPreview.scorePosterLumaSamples(texturedSamples)
+        assertTrue(texOk)
+        assertTrue(texScore > blackScore)
+
+        // Media & file category detection
+        val audioAtt = ComposerAttachment(id = "a1", kind = AttachmentKind.FILE, name = "meeting.m4a")
+        assertTrue(AttachmentMediaPreview.isAudioAttachment(audioAtt))
+        assertFalse(AttachmentMediaPreview.isPdfAttachment(audioAtt))
+
+        val pdfAtt = ComposerAttachment(id = "p1", kind = AttachmentKind.FILE, name = "report.pdf", mimeType = "application/pdf")
+        assertTrue(AttachmentMediaPreview.isPdfAttachment(pdfAtt))
+        assertFalse(AttachmentMediaPreview.isAudioAttachment(pdfAtt))
+        assertFalse(AttachmentMediaPreview.isTextPreviewable("pdf", "application/pdf"))
+
+        assertTrue(AttachmentMediaPreview.isTextPreviewable("md", "text/markdown"))
+        assertTrue(AttachmentMediaPreview.isTextPreviewable("kt", null))
+        assertTrue(AttachmentMediaPreview.isTextPreviewable("json", "application/json"))
+        assertFalse(AttachmentMediaPreview.isTextPreviewable("zip", "application/zip"))
+        assertFalse(AttachmentMediaPreview.isTextPreviewable("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"))
     }
 }

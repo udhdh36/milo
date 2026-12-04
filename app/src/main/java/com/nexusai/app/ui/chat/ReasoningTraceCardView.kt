@@ -15,7 +15,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.ViewGroup
 import android.view.animation.Interpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -27,6 +26,8 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.ReasoningOrbitalView
 import com.nexusai.app.core.ReasoningVisualState
 import com.nexusai.app.core.ShimmerTextView
@@ -118,33 +119,45 @@ internal fun extractLatestThinkingSnippet(thinkingRaw: String, maxChars: Int = 5
 internal fun formatStreamingStepSummary(step: BotProcessStep): String {
     val title = step.title.trim()
     val cleanCmd = cleanProcessCommandPreview(step.command, maxChars = 46)
-    val normalizedTitle = when (title) {
-        "终端命令执行", "命令执行", "执行命令" -> return if (cleanCmd.isNotEmpty()) "终端命令 · $cleanCmd" else "终端命令执行"
-        "调用工具" -> return if (cleanCmd.isNotEmpty()) "调用工具 · $cleanCmd" else "调用工具"
-        else -> title
+    when (title) {
+        "终端命令执行", "命令执行", "执行命令" -> return if (cleanCmd.isNotEmpty()) {
+            L("终端命令 · $cleanCmd", "Command · $cleanCmd")
+        } else {
+            L("终端命令执行", "Running command")
+        }
+        "调用工具" -> return if (cleanCmd.isNotEmpty()) {
+            L("调用工具 · $cleanCmd", "Tool · $cleanCmd")
+        } else {
+            L("调用工具", "Calling tool")
+        }
     }
-    if (cleanCmd.isEmpty()) return normalizedTitle
-    if (normalizedTitle.contains(cleanCmd, ignoreCase = true) ||
-        cleanCmd.contains(normalizedTitle, ignoreCase = true)
+    val kind = resolveEffectiveToolKind(step)
+    val actionTitle = resolveStepActionTitle(step)
+    val target = if (kind == "shell") cleanCmd else resolveStepTargetText(step)
+    val clippedTarget = if (target.length > 44) target.take(43).trimEnd() + "…" else target
+    if (clippedTarget.isEmpty()) return actionTitle
+    if (actionTitle.contains(clippedTarget, ignoreCase = true) ||
+        clippedTarget.contains(actionTitle, ignoreCase = true)
     ) {
-        return normalizedTitle
+        return actionTitle
     }
-    return "$normalizedTitle · $cleanCmd"
+    return "$actionTitle · $clippedTarget"
 }
 
 internal fun resolveEmptyTracePlaceholder(isStreaming: Boolean): String =
     if (isStreaming) {
-        "正在建立推理上下文，等待模型返回首条思考或工具事件…"
+        L("正在建立推理上下文，等待模型返回首条思考或工具事件…", "Building reasoning context, waiting for first thought or tool event…")
     } else {
-        "本次回复未返回详细思考内容"
+        L("本次回复未返回详细思考内容", "No detailed reasoning returned for this reply")
     }
 
 /**
- * Quiet-Luxury collapsible reasoning pill/card that persists across streaming updates without
- * recreating views, delivering:
- * - 120Hz orbital breathing indicator + subtle text shimmer + tabular live elapsed stopwatch.
- * - Vertical ticker text transitions (240ms coalesced) when steps or thinking snippets change.
- * - C++20 spring accordion reveal on manual tap (collapsed by default throughout streaming & rest).
+ * Quiet-Luxury unified reasoning + leading-tools full-width accordion card:
+ * - Always spans the full message column width from initial wait through thinking, tools, and settled state,
+ *   avoiding distracting short-bar-to-long-bar horizontal width jumps.
+ * - Streaming: 120Hz orbital breathing indicator + shimmer + vertical rolling ticker + right-pinned live clock.
+ * - Expanded: C++20 spring-revealed body inside the same rounded card uniting editorial quote-bar thinking
+ *   and the rich vertical step timeline.
  */
 internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) {
 
@@ -155,16 +168,16 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         1f - t * t * t * t * t
     }
 
-    private val bgDrawable = GradientDrawable().apply {
+    private val cardBgDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dpF(18f)
+        cornerRadius = dpF(13f)
     }
 
     private val headerRow = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         minimumHeight = dp(38f)
-        setPadding(dp(12f), dp(8f), dp(11f), dp(8f))
+        setPadding(dp(12f), dp(8.5f), dp(12f), dp(8.5f))
         isClickable = true
         isFocusable = true
     }
@@ -180,20 +193,25 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
     private val chevronIv = ImageView(context)
 
     private val bodyHost = AccordionRevealContainer(context)
+    private val headerBodyDivider = View(context)
+    private val bodyWrap = LinearLayout(context).apply {
+        orientation = VERTICAL
+    }
     private val bodyCol = LinearLayout(context).apply {
         orientation = VERTICAL
-        setPadding(dp(12f), 0, dp(12f), dp(10f))
+        setPadding(dp(12f), dp(10f), dp(12f), dp(11f))
     }
-    private val bodyDivider = View(context)
     private val thinkingTitleTv = TextView(context).apply {
-        text = "思考过程"
+        text = L("思考过程", "Thinking Process")
         textSize = 11f
         typeface = fontSemibold
+        includeFontPadding = false
     }
+    private val thinkingAccentBar = View(context)
     private val thinkingBodyTv = TextView(context).apply {
-        textSize = 11.5f
+        textSize = 12f
         typeface = fontRegular
-        setLineSpacing(dpF(1.5f), 1.08f)
+        setLineSpacing(dpF(2.2f), 1.06f)
     }
     private val thinkingScrollView = CappedThinkingScrollView(context, dp(200f)).apply {
         isVerticalScrollBarEnabled = true
@@ -209,20 +227,37 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             ),
         )
     }
-    private val thinkingBox = LinearLayout(context).apply {
-        orientation = VERTICAL
-        setPadding(dp(9f), dp(7f), dp(9f), dp(7f))
-        visibility = View.GONE
+    private val thinkingQuoteRow = LinearLayout(context).apply {
+        orientation = HORIZONTAL
         addView(
-            thinkingTitleTv,
-            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+            thinkingAccentBar,
+            LayoutParams(dp(2f).coerceAtLeast(2), LayoutParams.MATCH_PARENT).apply {
+                marginEnd = dp(9f)
+                topMargin = dp(2f)
+                bottomMargin = dp(2f)
+            },
         )
         addView(
             thinkingScrollView,
+            LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+        )
+    }
+    private val thinkingBox = LinearLayout(context).apply {
+        orientation = VERTICAL
+        visibility = View.GONE
+        addView(
+            thinkingTitleTv,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(3f)
+                bottomMargin = dp(5f)
             },
         )
+        addView(
+            thinkingQuoteRow,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+        )
+    }
+    private val sectionDivider = View(context).apply {
+        visibility = View.GONE
     }
     private val emptyWaitTv = TextView(context).apply {
         textSize = 11.5f
@@ -234,14 +269,15 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         visibility = View.GONE
     }
     private val logLinkTv = TextView(context).apply {
-        text = "查看宿主机终端日志 ▸"
+        text = L("查看完整日志 ▸", "View full log ▸")
         textSize = 11.5f
         typeface = fontMedium
-        minHeight = dp(32f)
+        minHeight = dp(30f)
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(4f), dp(8f), 0)
+        setPadding(0, dp(6f), dp(8f), 0)
     }
 
+    private val liveStepClockViews = mutableListOf<Pair<TextView, BotProcessStep>>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private var timerScheduled = false
     private val timerRunnable = Runnable {
@@ -259,6 +295,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
     private var boundStreamStartUptimeMs: Long = 0L
     private var boundPalette: ThemePalette? = null
     private var currentSteps: List<BotProcessStep> = emptyList()
+    private var allStepsForSheet: List<BotProcessStep> = emptyList()
     private var currentThinkingRaw: String = ""
     private var lastBodyStructSig: String? = null
     private var lastBodyThinking: String? = null
@@ -277,49 +314,47 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
 
     init {
         orientation = VERTICAL
-        clipChildren = true
+        clipChildren = false
         clipToPadding = false
-        background = bgDrawable
+        background = cardBgDrawable
 
         headerRow.addView(
             orbitalView,
-            LayoutParams(dp(15f), dp(15f)).apply {
+            LayoutParams(dp(14f), dp(14f)).apply {
                 marginEnd = dp(8f)
             },
         )
         headerRow.addView(
             tickerHost,
             LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = dp(6f)
+                marginEnd = dp(8f)
             },
         )
         headerRow.addView(
             metaTv,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(5f)
+                marginEnd = dp(7f)
             },
         )
         headerRow.addView(
             chevronIv,
-            LayoutParams(dp(12f), dp(12f)),
+            LayoutParams(dp(11f), dp(11f)),
         )
 
-        headerRow.setOnTouchListener { _, ev ->
+        headerRow.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    animate().cancel()
-                    animate()
-                        .scaleX(0.984f)
-                        .scaleY(0.984f)
+                    v.animate().cancel()
+                    v.animate()
+                        .alpha(0.68f)
                         .setDuration(80L)
                         .setInterpolator(quintOutInterpolator)
                         .start()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    animate().cancel()
-                    animate()
-                        .scaleX(1f)
-                        .scaleY(1f)
+                    v.animate().cancel()
+                    v.animate()
+                        .alpha(1f)
                         .setDuration(140L)
                         .setInterpolator(quintOutInterpolator)
                         .start()
@@ -333,14 +368,15 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         }
 
         bodyCol.addView(
-            bodyDivider,
-            LayoutParams(LayoutParams.MATCH_PARENT, 1).apply {
-                bottomMargin = dp(8f)
-            },
-        )
-        bodyCol.addView(
             thinkingBox,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+        )
+        bodyCol.addView(
+            sectionDivider,
+            LayoutParams(LayoutParams.MATCH_PARENT, 1).apply {
+                topMargin = dp(10f)
+                bottomMargin = dp(10f)
+            },
         )
         bodyCol.addView(
             emptyWaitTv,
@@ -352,15 +388,27 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         )
         logLinkTv.setOnClickListener { btn ->
             HapticsEngine.selectionTick(btn)
-            BotSheets.showProcessLogSheet(context, currentSteps, currentThinkingRaw.ifEmpty { null })
+            val sheetSteps = if (allStepsForSheet.isNotEmpty()) allStepsForSheet else currentSteps
+            BotSheets.showProcessLogSheet(context, sheetSteps, currentThinkingRaw.ifEmpty { null })
         }
         bodyCol.addView(
             logLinkTv,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
         )
 
-        bodyHost.addView(
+        bodyWrap.addView(
+            headerBodyDivider,
+            LayoutParams(LayoutParams.MATCH_PARENT, 1).apply {
+                marginStart = dp(12f)
+                marginEnd = dp(12f)
+            },
+        )
+        bodyWrap.addView(
             bodyCol,
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+        )
+        bodyHost.addView(
+            bodyWrap,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -383,6 +431,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         steps: List<BotProcessStep>,
         streamStartUptimeMs: Long,
         palette: ThemePalette,
+        allMessageSteps: List<BotProcessStep> = steps,
     ) {
         val msgChanged = boundMsgId != msgId
         val wasExpanded = boundIsExpanded
@@ -394,26 +443,32 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         boundStreamStartUptimeMs = streamStartUptimeMs
         boundPalette = palette
         currentSteps = steps
+        allStepsForSheet = allMessageSteps
         currentThinkingRaw = thinkingRaw
 
-        // Card fill & border aura
-        val fill = ColorUtils.blendARGB(
+        // Unified full-width card surface & subtle hairline border
+        val cardFill = ColorUtils.blendARGB(
             palette.bgChat,
             palette.bgElevated,
-            if (palette.isDark) 0.56f else 0.74f,
+            when {
+                isExpanded -> if (palette.isDark) 0.62f else 0.68f
+                else -> if (palette.isDark) 0.54f else 0.58f
+            },
         )
-        val stroke = when {
-            isFatalError -> ColorUtils.setAlphaComponent(palette.danger, 95)
-            isStreaming -> ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 72 else 58)
-            else -> palette.border
+        val cardStroke = when {
+            isFatalError -> ColorUtils.setAlphaComponent(palette.danger, 105)
+            isStreaming -> ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 82 else 62)
+            else -> ColorUtils.setAlphaComponent(palette.borderStrong, if (palette.isDark) 135 else 110)
         }
-        bgDrawable.setColor(fill)
-        bgDrawable.setStroke(dp(0.6f).coerceAtLeast(1), stroke)
+        cardBgDrawable.setColor(cardFill)
+        cardBgDrawable.setStroke(dp(0.6f).coerceAtLeast(1), cardStroke)
+        headerBodyDivider.setBackgroundColor(ColorUtils.setAlphaComponent(palette.border, 180))
 
         // Accessibility summary on header
         headerRow.contentDescription = buildString {
             append(traceTitle)
-            if (isExpanded) append("，已展开") else append("，点按展开")
+            if (rightMeta.isNotEmpty()) append("，").append(rightMeta)
+            if (isExpanded) append(L("，已展开", ", expanded")) else append(L("，点按展开", ", tap to expand"))
         }
 
         // Left orbital indicator
@@ -429,22 +484,24 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             msgId = msgId,
             title = traceTitle,
             isStreaming = isStreaming,
+            isExpanded = isExpanded,
             isFatalError = isFatalError,
             palette = palette,
         )
 
-        // Right meta + live tabular stopwatch
-        metaTv.setTextColor(if (isFatalError) palette.danger else palette.textMuted)
-        updateMetaClockText()
-        if (isStreaming) {
-            scheduleNextClockTick()
-        } else {
-            cancelClockTick()
-        }
+        // Right-aligned meta / live tabular stopwatch
+        val hasRunningStep = isStreaming && steps.any { resolveEffectiveStepStatus(it, parentIsStreaming = true) == "running" }
+        metaTv.setTextColor(
+            when {
+                isFatalError -> palette.danger
+                hasRunningStep -> palette.textPrimary
+                else -> palette.textMuted
+            },
+        )
 
         // Chevron icon tint
         chevronIv.setImageDrawable(
-            AppIconDrawable(AppIcon.CHEVRON_DOWN, palette.textMuted, dpF(1.8f)),
+            AppIconDrawable(AppIcon.CHEVRON_DOWN, palette.textMuted, dpF(1.75f)),
         )
 
         if (msgChanged) {
@@ -462,6 +519,15 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
                 steps = steps,
                 palette = palette,
             )
+        } else {
+            liveStepClockViews.clear()
+        }
+
+        updateMetaClockText()
+        if (isStreaming) {
+            scheduleNextClockTick()
+        } else {
+            cancelClockTick()
         }
 
         // Drive accordion spring only on explicit toggle of the same message; snap on recycle/bind
@@ -492,13 +558,10 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         animFraction = clamped
         bodyHost.setRevealFraction(clamped)
         chevronIv.rotation = clamped * 180f
-        val cornerRadiusPx = dpF(18f - 4f * clamped)
-        if (bgDrawable.cornerRadius != cornerRadiusPx) {
-            bgDrawable.cornerRadius = cornerRadiusPx
-        }
     }
 
     private fun updateMetaClockText() {
+        val nowWallMs = System.currentTimeMillis()
         val txt = if (boundIsStreaming) {
             val elapsedSec = if (boundStreamStartUptimeMs > 0L) {
                 ((SystemClock.uptimeMillis() - boundStreamStartUptimeMs) / 1000L).coerceAtLeast(0L)
@@ -517,6 +580,14 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             if (metaTv.visibility != View.VISIBLE) metaTv.visibility = View.VISIBLE
             if (metaTv.text?.toString() != txt) {
                 metaTv.text = txt
+            }
+        }
+        if (boundIsStreaming && liveStepClockViews.isNotEmpty()) {
+            for ((tv, step) in liveStepClockViews) {
+                val stepTxt = formatStepDurationLabel(step, parentIsStreaming = true, nowWallMs = nowWallMs)
+                if (tv.text?.toString() != stepTxt) {
+                    tv.text = stepTxt
+                }
             }
         }
     }
@@ -549,11 +620,14 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
     ) {
         val stepsHash = steps.fold(0) { acc, st ->
             31 * acc + (st.uid.hashCode() * 31 + st.title.hashCode() * 17 +
-                st.command.hashCode() * 7 + st.durationLabel.hashCode() +
-                st.outputLog.hashCode() + if (st.isWarning) 1 else 0)
+                st.status.hashCode() * 13 + st.toolKind.hashCode() * 11 +
+                st.target.hashCode() * 7 + st.command.hashCode() * 5 +
+                st.durationLabel.hashCode() + st.durationMs.hashCode() +
+                st.argsSummary.hashCode() + st.outputLog.hashCode() + if (st.isWarning) 1 else 0)
         }
         val hasContent = thinkingRaw.isNotEmpty() || steps.isNotEmpty()
-        val structSig = "$isStreaming|$isFatalError|${thinkingRaw.isNotEmpty()}|${steps.size}|$stepsHash|${palette.isDark}|${palette.accent}"
+        val isLiveSteps = isStreaming && steps.any { resolveEffectiveStepStatus(it, parentIsStreaming = true) == "running" }
+        val structSig = "$isStreaming|$isLiveSteps|$isFatalError|${thinkingRaw.isNotEmpty()}|${steps.size}|$stepsHash|${palette.isDark}|${palette.accent}|${MiloL10n.isEnglish}"
         val bodyPopulated = (thinkingRaw.isNotEmpty() && thinkingBox.visibility == View.VISIBLE) ||
             (steps.isNotEmpty() && stepsCol.childCount > 0) ||
             (!hasContent && emptyWaitTv.visibility == View.VISIBLE)
@@ -570,24 +644,26 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         lastBodyStructSig = structSig
         lastBodyThinking = thinkingRaw
 
-        bodyDivider.setBackgroundColor(palette.border)
+        val hasThinking = thinkingRaw.isNotEmpty()
+        val hasSteps = steps.isNotEmpty()
 
-        if (thinkingRaw.isNotEmpty()) {
+        thinkingTitleTv.text = L("思考过程", "Thinking Process")
+        thinkingTitleTv.setTextColor(palette.textMuted)
+        thinkingTitleTv.visibility = if (hasThinking && hasSteps) View.VISIBLE else View.GONE
+        thinkingAccentBar.background = com.nexusai.app.core.roundedBg(
+            fillColor = ColorUtils.setAlphaComponent(palette.textMuted, if (palette.isDark) 92 else 76),
+            radiusPx = dpF(1f),
+        )
+        sectionDivider.setBackgroundColor(ColorUtils.setAlphaComponent(palette.border, 180))
+        sectionDivider.visibility = if (hasThinking && hasSteps) View.VISIBLE else View.GONE
+
+        if (hasThinking) {
             thinkingBox.visibility = View.VISIBLE
-            thinkingBox.background = com.nexusai.app.core.roundedBg(palette.bgSurface, dpF(9f))
-            thinkingTitleTv.setTextColor(palette.textSecondary)
             thinkingBodyTv.setTextColor(palette.textSecondary)
             if (thinkingBodyTv.text?.toString() != thinkingRaw) {
                 thinkingBodyTv.text = thinkingRaw
             }
-            thinkingScrollView.updateMaxHeightPx(if (steps.isNotEmpty()) dp(180f) else dp(220f))
-            (thinkingBox.layoutParams as? MarginLayoutParams)?.let { lp ->
-                val desiredBottom = if (steps.isNotEmpty()) dp(6f) else 0
-                if (lp.bottomMargin != desiredBottom) {
-                    lp.bottomMargin = desiredBottom
-                    thinkingBox.layoutParams = lp
-                }
-            }
+            thinkingScrollView.updateMaxHeightPx(if (hasSteps) dp(168f) else dp(220f))
             if (isStreaming && !thinkingScrollView.userScrolledManually) {
                 thinkingScrollView.scrollToBottomInternal()
             }
@@ -606,120 +682,29 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             emptyWaitTv.visibility = View.GONE
         }
 
-        stepsCol.removeAllViews()
-        stepsCol.visibility = if (steps.isNotEmpty()) View.VISIBLE else View.GONE
-
-        val collapsedMidCount = if (steps.size > 8) steps.size - 7 else 0
-        val displayItems: List<BotProcessStep?> = if (collapsedMidCount > 0) {
-            buildList {
-                addAll(steps.take(2))
-                add(null) // placeholder marker for collapsed middle steps
-                addAll(steps.takeLast(5))
-            }
-        } else {
-            steps
-        }
-
-        displayItems.forEachIndexed { idx, st ->
-            if (st == null) {
-                stepsCol.addView(
-                    TextView(context).apply {
-                        text = "… 已折叠中间 $collapsedMidCount 步（点下方查看完整终端日志）…"
-                        textSize = 11f
-                        typeface = fontRegular
-                        setTextColor(palette.textMuted)
-                        setPadding(dp(2f), dp(6f), dp(2f), dp(2f))
-                    },
-                )
-                return@forEachIndexed
-            }
-
-            val stepCol = LinearLayout(context).apply {
-                orientation = VERTICAL
-                if (idx > 0) setPadding(0, dp(6f), 0, 0)
-            }
-            val stepHead = LinearLayout(context).apply {
-                orientation = HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            stepHead.addView(
-                TextView(context).apply {
-                    val stepTitle = st.title.trim().ifEmpty {
-                        cleanProcessCommandPreview(st.command, maxChars = 48).ifEmpty { "执行步骤" }
-                    }
-                    text = "• $stepTitle"
-                    textSize = 11.5f
-                    typeface = fontMedium
-                    setTextColor(
-                        when {
-                            st.isWarning && isFatalError -> palette.danger
-                            st.isWarning -> palette.textSecondary
-                            else -> palette.textPrimary
-                        },
-                    )
-                    maxLines = 2
-                    ellipsize = TextUtils.TruncateAt.END
-                },
-                LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6f) },
+        if (hasSteps) {
+            stepsCol.visibility = View.VISIBLE
+            populateTimelineStepsInto(
+                context = context,
+                stepsContainer = stepsCol,
+                steps = steps,
+                isLive = isLiveSteps,
+                parentIsStreaming = isStreaming,
+                isFatalError = isFatalError,
+                palette = palette,
+                liveClockViews = liveStepClockViews,
+                collapseMiddleWhenSettled = true,
             )
-            if (st.durationLabel.isNotBlank()) {
-                val stepDurLabel = if (st.isWarning && !isFatalError && st.durationLabel == "失败") {
-                    "未命中"
-                } else {
-                    st.durationLabel
-                }
-                stepHead.addView(
-                    TextView(context).apply {
-                        text = stepDurLabel
-                        textSize = 11f
-                        typeface = fontRegular
-                        fontFeatureSettings = "tnum"
-                        setTextColor(
-                            when {
-                                st.isWarning && isFatalError -> palette.danger
-                                st.isWarning -> palette.warning
-                                else -> palette.textMuted
-                            },
-                        )
-                    },
-                )
-            }
-            stepCol.addView(stepHead)
-
-            val cleanedCmd = cleanProcessCommandPreview(st.command, maxChars = 140)
-            if (cleanedCmd.isNotEmpty()) {
-                stepCol.addView(
-                    TextView(context).apply {
-                        text = "$ $cleanedCmd"
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                        typeface = Typeface.MONOSPACE
-                        setTextColor(palette.codeText)
-                        maxLines = 2
-                        ellipsize = TextUtils.TruncateAt.END
-                        setPadding(dp(7f), dp(4f), dp(7f), dp(4f))
-                        background = com.nexusai.app.core.roundedBg(palette.codeBg, dpF(6f))
-                    },
-                    LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(3f) },
-                )
-            }
-            if (st.outputLog.isNotBlank()) {
-                stepCol.addView(
-                    TextView(context).apply {
-                        text = st.outputLog.trim()
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
-                        typeface = Typeface.MONOSPACE
-                        setTextColor(palette.textSecondary)
-                        maxLines = 3
-                        ellipsize = TextUtils.TruncateAt.END
-                        setPadding(dp(4f), dp(2f), 0, 0)
-                    },
-                )
-            }
-            stepsCol.addView(stepCol)
+        } else {
+            stepsCol.visibility = View.GONE
+            stepsCol.removeAllViews()
+            liveStepClockViews.clear()
         }
 
-        val showLogLink = steps.isNotEmpty() || thinkingRaw.isNotEmpty()
+        val showLogLink = hasSteps || hasThinking
         logLinkTv.visibility = if (showLogLink) View.VISIBLE else View.GONE
+        logLinkTv.text = L("查看完整日志 ▸", "View full log ▸")
+        logLinkTv.setPadding(if (hasSteps) dp(23f) else 0, dp(6f), dp(8f), 0)
         logLinkTv.setTextColor(palette.accent)
     }
 
@@ -744,9 +729,8 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         }
         thinkingScrollView.cancelPendingScroll()
         tickerHost.cancelAnimations()
-        animate().cancel()
-        scaleX = 1f
-        scaleY = 1f
+        headerRow.animate().cancel()
+        headerRow.alpha = 1f
     }
 
     /**
@@ -767,6 +751,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         private var pendingTitle: String? = null
         private var lastTransitionUptimeMs: Long = 0L
         private var pendingStreaming: Boolean = false
+        private var pendingExpanded: Boolean = false
         private var pendingFatal: Boolean = false
         private var pendingPalette: ThemePalette? = null
 
@@ -775,14 +760,14 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             val next = pendingTitle ?: return@Runnable
             val pal = pendingPalette ?: return@Runnable
             pendingTitle = null
-            performTransition(next, pendingStreaming, pendingFatal, pal)
+            performTransition(next, pendingStreaming, pendingExpanded, pendingFatal, pal)
         }
 
         init {
             clipChildren = true
             clipToPadding = true
-            addView(slotA, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL))
-            addView(slotB, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL))
+            addView(slotA, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START))
+            addView(slotB, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.START))
             slotB.visibility = View.GONE
         }
 
@@ -798,10 +783,12 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             msgId: String,
             title: String,
             isStreaming: Boolean,
+            isExpanded: Boolean,
             isFatalError: Boolean,
             palette: ThemePalette,
         ) {
             pendingStreaming = isStreaming
+            pendingExpanded = isExpanded
             pendingFatal = isFatalError
             pendingPalette = palette
 
@@ -811,11 +798,11 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
                 pendingTitle = null
                 currentTitle = title
                 lastTransitionUptimeMs = SystemClock.uptimeMillis()
-                snapToTitle(title, isStreaming, isFatalError, palette)
+                snapToTitle(title, isStreaming, isExpanded, isFatalError, palette)
                 return
             }
 
-            applyShimmer(activeSlot, isStreaming, isFatalError, palette)
+            applyShimmer(activeSlot, isStreaming, isExpanded, isFatalError, palette)
 
             if (title == currentTitle) {
                 pendingTitle = null
@@ -827,7 +814,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
                 handler.removeCallbacks(flushPendingRunnable)
                 pendingTitle = null
                 currentTitle = title
-                snapToTitle(title, isStreaming, isFatalError, palette)
+                snapToTitle(title, isStreaming, isExpanded, isFatalError, palette)
                 return
             }
 
@@ -839,13 +826,14 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             } else {
                 handler.removeCallbacks(flushPendingRunnable)
                 pendingTitle = null
-                performTransition(title, isStreaming, isFatalError, palette)
+                performTransition(title, isStreaming, isExpanded, isFatalError, palette)
             }
         }
 
         private fun snapToTitle(
             title: String,
             isStreaming: Boolean,
+            isExpanded: Boolean,
             isFatalError: Boolean,
             palette: ThemePalette,
         ) {
@@ -859,12 +847,13 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             activeSlot.alpha = 1f
             activeSlot.translationY = 0f
             activeSlot.text = title
-            applyShimmer(activeSlot, isStreaming, isFatalError, palette)
+            applyShimmer(activeSlot, isStreaming, isExpanded, isFatalError, palette)
         }
 
         private fun performTransition(
             title: String,
             isStreaming: Boolean,
+            isExpanded: Boolean,
             isFatalError: Boolean,
             palette: ThemePalette,
         ) {
@@ -880,7 +869,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             incoming.animate().cancel()
 
             incoming.text = title
-            applyShimmer(incoming, isStreaming, isFatalError, palette)
+            applyShimmer(incoming, isStreaming, isExpanded, isFatalError, palette)
             incoming.visibility = View.VISIBLE
             incoming.alpha = 0f
             incoming.translationY = dpF(7f)
@@ -915,10 +904,15 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         private fun applyShimmer(
             tv: ShimmerTextView,
             isStreaming: Boolean,
+            isExpanded: Boolean,
             isFatalError: Boolean,
             palette: ThemePalette,
         ) {
-            val baseColor = if (isFatalError) palette.danger else palette.textPrimary
+            val baseColor = when {
+                isFatalError -> palette.danger
+                isStreaming || isExpanded -> palette.textPrimary
+                else -> ColorUtils.blendARGB(palette.textPrimary, palette.textSecondary, 0.30f)
+            }
             val highlightColor = if (palette.isDark) {
                 ColorUtils.blendARGB(0xFFFFFFFF.toInt(), palette.accent, 0.30f)
             } else {

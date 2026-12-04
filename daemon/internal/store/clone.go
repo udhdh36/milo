@@ -45,12 +45,32 @@ func cloneAttachments(in []proto.Attachment) []proto.Attachment {
 	return out
 }
 
+func cloneIntPtr(p *int) *int {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneProcessStep(st proto.BotProcessStep) proto.BotProcessStep {
+	if st.ArgsSummary != nil {
+		args := make([]proto.ProcessStepArg, len(st.ArgsSummary))
+		copy(args, st.ArgsSummary)
+		st.ArgsSummary = args
+	}
+	st.AfterTextOffset = cloneIntPtr(st.AfterTextOffset)
+	return st
+}
+
 func cloneProcessSteps(in []proto.BotProcessStep) []proto.BotProcessStep {
 	if in == nil {
 		return nil
 	}
 	out := make([]proto.BotProcessStep, len(in))
-	copy(out, in)
+	for i := range in {
+		out[i] = cloneProcessStep(in[i])
+	}
 	return out
 }
 
@@ -168,6 +188,7 @@ func cloneChatMessage(m proto.ChatMessage) proto.ChatMessage {
 
 func cloneSession(s proto.ChatSession) proto.ChatSession {
 	s.ProjectID = cloneStrPtr(s.ProjectID)
+	s.ActiveMessageID = cloneStrPtr(s.ActiveMessageID)
 	s.ForkedFromLabel = cloneStrPtr(s.ForkedFromLabel)
 	s.ParentSessionID = cloneStrPtr(s.ParentSessionID)
 	s.SubagentRoleBadge = cloneStrPtr(s.SubagentRoleBadge)
@@ -380,6 +401,15 @@ func cloneProviderConfigs(in map[string]proto.ProviderUserConfig) map[string]pro
 	return out
 }
 
+func cloneStudioArtworks(in []proto.StudioArtwork) []proto.StudioArtwork {
+	if in == nil {
+		return nil
+	}
+	out := make([]proto.StudioArtwork, len(in))
+	copy(out, in)
+	return out
+}
+
 func cloneHostInfo(h proto.HostInfo) proto.HostInfo {
 	h.Endpoints = cloneStrings(h.Endpoints)
 	h.TailscaleEndpoints = cloneStrings(h.TailscaleEndpoints)
@@ -421,7 +451,7 @@ func cloneDeltaPatch(p proto.DeltaPatch) proto.DeltaPatch {
 	p.LiveAction = cloneStrPtr(p.LiveAction)
 	p.LiveEye = cloneStrPtr(p.LiveEye)
 	if p.ProcessStep != nil {
-		cp := *p.ProcessStep
+		cp := cloneProcessStep(*p.ProcessStep)
 		p.ProcessStep = &cp
 	}
 	if p.Attachment != nil {
@@ -453,6 +483,11 @@ func cloneDeltaPatch(p proto.DeltaPatch) proto.DeltaPatch {
 		cp := cloneHostInfo(*p.HostInfo)
 		p.HostInfo = &cp
 	}
+	if p.StudioArtwork != nil {
+		cp := *p.StudioArtwork
+		p.StudioArtwork = &cp
+	}
+	p.StudioArtworks = cloneStudioArtworks(p.StudioArtworks)
 	return p
 }
 
@@ -507,5 +542,8 @@ func isEmptyDeltaPatch(p proto.DeltaPatch) bool {
 		p.Plugins == nil &&
 		p.Settings == nil &&
 		p.ProviderConfigs == nil &&
-		p.HostInfo == nil
+		p.HostInfo == nil &&
+		p.StudioArtwork == nil &&
+		p.StudioArtworks == nil &&
+		p.DeletedArtworkID == ""
 }

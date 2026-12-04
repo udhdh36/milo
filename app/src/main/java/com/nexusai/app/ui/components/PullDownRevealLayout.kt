@@ -10,6 +10,8 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -32,8 +34,31 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
             }
         }
 
-    var hintIdleText: String = "下拉打开小程序"
-    var hintReadyText: String = "松手打开小程序"
+    private var customHintIdleText: String? = null
+    private var customHintReadyText: String? = null
+
+    var hintIdleText: String
+        get() = customHintIdleText?.let { localizePullHint(it) } ?: L("下拉打开小程序", "Pull down to open mini-apps")
+        set(value) {
+            customHintIdleText = value
+        }
+
+    var hintReadyText: String
+        get() = customHintReadyText?.let { localizePullHint(it) } ?: L("松手打开小程序", "Release to open mini-apps")
+        set(value) {
+            customHintReadyText = value
+        }
+
+    private fun localizePullHint(raw: String): String {
+        if (!MiloL10n.isEnglish) return raw
+        return when (raw.trim()) {
+            "下拉打开小程序" -> "Pull down to open mini-apps"
+            "松手打开小程序" -> "Release to open mini-apps"
+            "下拉打开插件库" -> "Pull down to open plugins"
+            "松手打开插件库" -> "Release to open plugins"
+            else -> MiloL10n.localize(raw)
+        }
+    }
     var onOpenStateChanged: ((Boolean) -> Unit)? = null
     var onOffsetChanged: ((offsetPx: Float, fraction: Float) -> Unit)? = null
 

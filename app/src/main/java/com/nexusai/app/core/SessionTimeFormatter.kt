@@ -1,5 +1,7 @@
 package com.nexusai.app.core
 
+import com.nexusai.app.model.BotChatBubble
+import com.nexusai.app.model.BotConversation
 import com.nexusai.app.model.ChatSession
 import java.time.Instant
 import java.time.LocalDateTime
@@ -166,12 +168,12 @@ object SessionTimeFormatter {
         zone: TimeZone = TimeZone.getDefault(),
     ): String {
         val diffMs = nowMs - tsMs
-        if (diffMs < ONE_MINUTE_MS) {
-            return "刚刚"
+        if (diffMs in -2L * ONE_MINUTE_MS until ONE_MINUTE_MS) {
+            return L("刚刚", "Just now")
         }
-        if (diffMs < ONE_HOUR_MS) {
+        if (diffMs in ONE_MINUTE_MS until ONE_HOUR_MS) {
             val diffMin = (diffMs / ONE_MINUTE_MS).coerceAtLeast(1L)
-            return "${diffMin}分钟前"
+            return L("${diffMin}分钟前", "${diffMin}m ago")
         }
 
         val tsCal = Calendar.getInstance(zone).apply { timeInMillis = tsMs }
@@ -183,6 +185,18 @@ object SessionTimeFormatter {
             tsCal.get(Calendar.HOUR_OF_DAY),
             tsCal.get(Calendar.MINUTE),
         )
+        if (MiloL10n.isEnglish) {
+            val months = arrayOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+            val mon = months.getOrElse(tsCal.get(Calendar.MONTH)) { "${tsCal.get(Calendar.MONTH) + 1}" }
+            return when {
+                dayDiff <= 0L -> hhmm
+                dayDiff == 1L -> "Yesterday $hhmm"
+                tsCal.get(Calendar.YEAR) == nowCal.get(Calendar.YEAR) ->
+                    "$mon ${tsCal.get(Calendar.DAY_OF_MONTH)}"
+                else ->
+                    "${tsCal.get(Calendar.YEAR)}/${tsCal.get(Calendar.MONTH) + 1}/${tsCal.get(Calendar.DAY_OF_MONTH)}"
+            }
+        }
         return when {
             dayDiff <= 0L -> hhmm
             dayDiff == 1L -> "昨天 $hhmm"
@@ -221,11 +235,11 @@ object SessionTimeFormatter {
         nowMs: Long = System.currentTimeMillis(),
         zone: TimeZone = TimeZone.getDefault(),
     ): String {
-        if (isRunning) return "进行中"
+        if (isRunning) return L("进行中", "Running")
 
         val rawUpdated = session.updatedAt.trim()
         if (rawUpdated == "已中断" || rawUpdated == "未连接") {
-            return rawUpdated
+            return MiloL10n.localize(rawUpdated)
         }
 
         val resolvedMs = resolveSessionUpdatedAtMs(session, nowMs)
@@ -233,10 +247,10 @@ object SessionTimeFormatter {
             return formatEpochForSidebar(resolvedMs, nowMs, zone)
         }
 
-        val cleanUpdated = if (rawUpdated == "进行中") "" else rawUpdated
-        val lastMsgTs = session.messages.lastOrNull()?.timestamp?.trim()?.takeUnless { it == "进行中" }.orEmpty()
+        val cleanUpdated = if (rawUpdated == "进行中" || rawUpdated == "Running") "" else rawUpdated
+        val lastMsgTs = session.messages.lastOrNull()?.timestamp?.trim()?.takeUnless { it == "进行中" || it == "Running" }.orEmpty()
         val candidate = when {
-            cleanUpdated.isEmpty() -> lastMsgTs.ifEmpty { "刚刚" }
+            cleanUpdated.isEmpty() -> lastMsgTs.ifEmpty { L("刚刚", "Just now") }
             cleanUpdated == "刚刚" && lastMsgTs.isNotEmpty() && lastMsgTs != "刚刚" -> lastMsgTs
             else -> cleanUpdated
         }
@@ -250,6 +264,126 @@ object SessionTimeFormatter {
             val min = m.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0
             return String.format(Locale.US, "%02d:%02d", h, min)
         }
-        return cleanCandidate
+        return MiloL10n.localize(cleanCandidate)
+    }
+
+    fun resolveBotBubbleCreatedAtMs(
+        bubble: BotChatBubble,
+        nowMs: Long = System.currentTimeMillis(),
+        zone: TimeZone = TimeZone.getDefault(),
+    ): Long {
+        if (isValidEpochMs(bubble.createdAtMs, nowMs)) {
+            return bubble.createdAtMs
+        }
+        val fromId = extractEpochMsFromId(bubble.id, nowMs)
+        if (fromId > 0L) return fromId
+        val fromRawTs = parseRawTimestampMs(bubble.timestamp, nowMs, zone)
+        if (fromRawTs > 0L) return fromRawTs
+        for (ai in bubble.attachments.lastIndex downTo 0) {
+            val fromAttId = extractEpochMsFromId(bubble.attachments[ai].id, nowMs)
+            if (fromAttId > 0L) return fromAttId
+        }
+        return 0L
+    }
+
+    /**
+     * Resolves the latest activity epoch in milliseconds for a BotConversation across its main
+     * messages, group topics, side chats, queued prompts, and conversation metadata.
+     */
+    fun resolveBotConversationUpdatedAtMs(
+        conv: BotConversation,
+        nowMs: Long = System.currentTimeMillis(),
+        zone: TimeZone = TimeZone.getDefault(),
+    ): Long {
+        var best = if (isValidEpochMs(conv.updatedAtMs, nowMs)) conv.updatedAtMs else 0L
+        fun scan(bubbles: List<BotChatBubble>) {
+            for (i in bubbles.indices) {
+                val ms = resolveBotBubbleCreatedAtMs(bubbles[i], nowMs, zone)
+                if (ms > best) best = ms
+            }
+        }
+        scan(conv.messages)
+        for (ti in conv.topics.indices) {
+            scan(conv.topics[ti].messages)
+        }
+        for (si in conv.sideChats.indices) {
+            scan(conv.sideChats[si].messages)
+        }
+        for (qi in conv.queuedPrompts.indices) {
+            val q = conv.queuedPrompts[qi]
+            val qMs = extractEpochMsFromId(q.id, nowMs).takeIf { it > 0L }
+                ?: parseRawTimestampMs(q.createdAt, nowMs, zone)
+            if (qMs > best) best = qMs
+        }
+        if (best > 0L) return best
+        val fromLastTime = parseRawTimestampMs(conv.lastTime, nowMs, zone)
+        if (fromLastTime > 0L) return fromLastTime
+        val fromConvId = extractEpochMsFromId(conv.id, nowMs)
+        if (fromConvId > 0L) return fromConvId
+        return 0L
+    }
+
+    /**
+     * Produces the display time string for a BotConversation row in the Bot messages list or
+     * Bot profile overview, preventing stale `"刚刚"` labels on historical conversations.
+     */
+    fun formatBotConversationTime(
+        conv: BotConversation,
+        nowMs: Long = System.currentTimeMillis(),
+        zone: TimeZone = TimeZone.getDefault(),
+    ): String {
+        val rawLast = conv.lastTime.trim()
+        if (rawLast == "未连接") {
+            return MiloL10n.localize(rawLast)
+        }
+        val hasAnyActivity = conv.messages.isNotEmpty() ||
+            conv.topics.any { it.messages.isNotEmpty() } ||
+            conv.sideChats.any { it.messages.isNotEmpty() } ||
+            conv.queuedPrompts.isNotEmpty()
+        if (!hasAnyActivity && conv.updatedAtMs <= 0L && rawLast == "就绪") {
+            return MiloL10n.localize(rawLast)
+        }
+
+        val resolvedMs = resolveBotConversationUpdatedAtMs(conv, nowMs, zone)
+        if (resolvedMs > 0L) {
+            return formatEpochForSidebar(resolvedMs, nowMs, zone)
+        }
+
+        val cleanCandidate = when {
+            rawLast.isEmpty() -> L("刚刚", "Just now")
+            rawLast.startsWith("今天 ") -> rawLast.removePrefix("今天 ").trim()
+            else -> rawLast
+        }
+        BARE_HH_MM_REGEX.matchEntire(cleanCandidate)?.let { m ->
+            val h = m.groupValues[1].toIntOrNull()?.coerceIn(0, 23) ?: 0
+            val min = m.groupValues[2].toIntOrNull()?.coerceIn(0, 59) ?: 0
+            return String.format(Locale.US, "%02d:%02d", h, min)
+        }
+        return MiloL10n.localize(cleanCandidate)
+    }
+
+    /**
+     * Formats an individual message / search-hit timestamp so historical messages whose raw
+     * `timestamp` field is `"刚刚"` resolve to their real relative/calendar time.
+     */
+    fun formatMessageTimestamp(
+        rawTimestamp: String,
+        createdAtMs: Long = 0L,
+        id: String = "",
+        nowMs: Long = System.currentTimeMillis(),
+        zone: TimeZone = TimeZone.getDefault(),
+    ): String {
+        val resolvedMs = when {
+            isValidEpochMs(createdAtMs, nowMs) -> createdAtMs
+            else -> extractEpochMsFromId(id, nowMs).takeIf { it > 0L }
+                ?: parseRawTimestampMs(rawTimestamp, nowMs, zone)
+        }
+        if (resolvedMs > 0L) {
+            return formatEpochForSidebar(resolvedMs, nowMs, zone)
+        }
+        val trimmed = rawTimestamp.trim()
+        if (trimmed.isEmpty()) return ""
+        val clean = if (trimmed.startsWith("今天 ")) trimmed.removePrefix("今天 ").trim() else trimmed
+        return MiloL10n.localize(clean)
     }
 }

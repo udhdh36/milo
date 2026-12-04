@@ -1,5 +1,7 @@
+use crate::avatars::bot_avatar_widget;
 use crate::crypto::PairingOffer;
 use crate::daemon::ConnectionConfig;
+use crate::i18n::{is_english, localize_dynamic, t};
 use crate::icons::{brand_emblem_widget, icon_widget, provider_icon_widget, qr_code_widget, MiloIcon};
 use crate::models::*;
 use crate::ui::{clear_box, make_scrolled_list, AppController};
@@ -21,7 +23,7 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
     let win = Window::builder()
         .transient_for(&ctrl.window)
         .modal(true)
-        .title("偏好设置")
+        .title(t("偏好设置", "Preferences"))
         .default_width(860)
         .default_height(610)
         .build();
@@ -69,12 +71,36 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
         nav_pad.set_margin_end(10);
 
         let nav_items = [
-            (SettingsCategory::Appearance, "外观与排版", MiloIcon::ThemeToggle),
-            (SettingsCategory::Execution, "默认模型与权限", MiloIcon::Sparkle),
-            (SettingsCategory::Hosts, "连接手机与宿主机", MiloIcon::Devices),
-            (SettingsCategory::Subscriptions, "CLI 订阅与通道", MiloIcon::Usage),
-            (SettingsCategory::ProjectManagement, "项目与 Worktree", MiloIcon::Folder),
-            (SettingsCategory::About, "关于 Milo", MiloIcon::Code),
+            (
+                SettingsCategory::Appearance,
+                t("语言与外观", "Language & Appearance"),
+                MiloIcon::ThemeToggle,
+            ),
+            (
+                SettingsCategory::Execution,
+                t("默认模型与权限", "Models & Permissions"),
+                MiloIcon::Sparkle,
+            ),
+            (
+                SettingsCategory::Hosts,
+                t("连接手机与宿主机", "Mobile & Hosts"),
+                MiloIcon::Devices,
+            ),
+            (
+                SettingsCategory::Subscriptions,
+                t("CLI 订阅与通道", "CLI & API Channels"),
+                MiloIcon::Usage,
+            ),
+            (
+                SettingsCategory::ProjectManagement,
+                t("项目与 Worktree", "Projects & Worktree"),
+                MiloIcon::Folder,
+            ),
+            (
+                SettingsCategory::About,
+                t("关于 Milo", "About Milo"),
+                MiloIcon::Code,
+            ),
         ];
 
         for (cat, label, ic) in nav_items {
@@ -111,7 +137,9 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
         };
 
         match cur {
-            SettingsCategory::Appearance => build_appearance_settings(&ctrl_c, &content_c, trigger),
+            SettingsCategory::Appearance => {
+                build_appearance_settings(&ctrl_c, &content_c, &win_c, trigger)
+            }
             SettingsCategory::Execution => build_execution_settings(&ctrl_c, &content_c, trigger),
             SettingsCategory::Hosts => build_hosts_settings(&ctrl_c, &content_c, &win_c, trigger),
             SettingsCategory::Subscriptions => {
@@ -132,37 +160,67 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
 fn build_appearance_settings(
     ctrl: &Rc<AppController>,
     box_el: &GtkBox,
+    win: &Window,
     refresh_modal: Rc<dyn Fn()>,
 ) {
-    let h = Label::new(Some("外观与排版"));
+    let h = Label::new(Some(t("语言与外观", "Language & Appearance")));
     h.add_css_class("milo-title-lg");
     h.set_xalign(0.0);
     box_el.append(&h);
 
-    let (mode, effective_dark, preset, custom_hex, scale) = {
+    let (app_lang, mode, preset, custom_hex, scale) = {
         let st = ctrl.state.borrow();
         (
+            st.prefs.app_language,
             st.prefs.theme_mode,
-            st.effective_dark(),
             st.prefs.theme_color_preset,
             st.prefs.custom_theme_color_hex.clone(),
             st.prefs.chat_font_scale,
         )
     };
 
+    // Language card
+    let lang_card = GtkBox::new(Orientation::Vertical, 10);
+    lang_card.add_css_class("milo-card-flat");
+    let l_lang = Label::new(Some(t("界面语言", "Language")));
+    l_lang.add_css_class("milo-title");
+    l_lang.set_xalign(0.0);
+    lang_card.append(&l_lang);
+
+    let lang_row = GtkBox::new(Orientation::Horizontal, 8);
+    for &lang in AppLanguage::ALL {
+        let b = Button::with_label(lang.label());
+        b.add_css_class("milo-pill-btn");
+        if app_lang == lang {
+            b.add_css_class("active");
+        }
+        let c = ctrl.clone();
+        let w = win.clone();
+        let rm = refresh_modal.clone();
+        b.connect_clicked(move |_| {
+            c.set_app_language(lang);
+            w.set_title(Some(t("偏好设置", "Preferences")));
+            rm();
+        });
+        lang_row.append(&b);
+    }
+    lang_card.append(&lang_row);
+
+    box_el.append(&lang_card);
+
     // Theme mode
     let card1 = GtkBox::new(Orientation::Vertical, 10);
     card1.add_css_class("milo-card-flat");
-    let l1 = Label::new(Some("外观模式（Porcelain 瓷白 / Obsidian 曜黑）"));
+    let l1 = Label::new(Some(t("外观模式", "Appearance")));
     l1.add_css_class("milo-title");
     l1.set_xalign(0.0);
     card1.append(&l1);
 
     let mode_row = GtkBox::new(Orientation::Horizontal, 8);
     for (m, lbl) in [
-        (ThemeMode::SYSTEM, "跟随系统"),
-        (ThemeMode::LIGHT, "浅色 · 瓷白"),
-        (ThemeMode::DARK, "深色 · 曜黑"),
+        (ThemeMode::SYSTEM, t("跟随系统", "Follow System")),
+        (ThemeMode::LIGHT, t("浅色 · 瓷白", "Light · Porcelain")),
+        (ThemeMode::DARK, t("深色 · 曜黑", "Dark · Obsidian")),
     ] {
         let b = Button::with_label(lbl);
         b.add_css_class("milo-pill-btn");
@@ -179,19 +237,8 @@ fn build_appearance_settings(
     }
     card1.append(&mode_row);
 
-    if mode == ThemeMode::SYSTEM {
-        let follow_hint = Label::new(Some(if effective_dark {
-            "已开启跟随系统，当前系统外观：深色 · 曜黑"
-        } else {
-            "已开启跟随系统，当前系统外观：浅色 · 瓷白"
-        }));
-        follow_hint.add_css_class("milo-muted");
-        follow_hint.set_xalign(0.0);
-        card1.append(&follow_hint);
-    }
-
     // Theme color presets
-    let l2 = Label::new(Some("主题色预设"));
+    let l2 = Label::new(Some(t("主题色预设", "Accent Color Preset")));
     l2.add_css_class("milo-title");
     l2.set_xalign(0.0);
     l2.set_margin_top(6);
@@ -230,7 +277,7 @@ fn build_appearance_settings(
         hex_e.add_css_class("milo-entry");
         hex_e.set_text(&custom_hex);
         hex_e.set_placeholder_text(Some("#2563EB"));
-        let apply = Button::with_label("应用色值");
+        let apply = Button::with_label(t("应用色值", "Apply Color"));
         apply.add_css_class("milo-primary-btn");
         let c = ctrl.clone();
         let rm = refresh_modal.clone();
@@ -247,7 +294,10 @@ fn build_appearance_settings(
                 c.refresh_all();
                 rm();
             } else {
-                c.show_toast("请输入合法 7 位十六进制色值（如 #2563EB）");
+                c.show_toast(t(
+                    "请输入合法 7 位十六进制色值（如 #2563EB）",
+                    "Enter a valid 7-character hex color (e.g. #2563EB)",
+                ));
             }
         });
         row.append(&hex_e);
@@ -256,7 +306,7 @@ fn build_appearance_settings(
     }
 
     // Chat Font Scale
-    let l3 = Label::new(Some("对话字号"));
+    let l3 = Label::new(Some(t("对话字号", "Chat Font Size")));
     l3.add_css_class("milo-title");
     l3.set_xalign(0.0);
     l3.set_margin_top(6);
@@ -295,7 +345,10 @@ fn build_execution_settings(
     box_el: &GtkBox,
     refresh_modal: Rc<dyn Fn()>,
 ) {
-    let h = Label::new(Some("默认模型与执行权限"));
+    let h = Label::new(Some(t(
+        "默认模型与执行权限",
+        "Default Model & Permissions",
+    )));
     h.add_css_class("milo-title-lg");
     h.set_xalign(0.0);
     box_el.append(&h);
@@ -308,7 +361,10 @@ fn build_execution_settings(
     let card = GtkBox::new(Orientation::Vertical, 12);
     card.add_css_class("milo-card-flat");
 
-    let l_perm = Label::new(Some("新建对话默认权限模式"));
+    let l_perm = Label::new(Some(t(
+        "新建对话默认权限模式",
+        "Default Permission for New Chats",
+    )));
     l_perm.add_css_class("milo-title");
     l_perm.set_xalign(0.0);
     card.append(&l_perm);
@@ -338,13 +394,19 @@ fn build_execution_settings(
     }
     card.append(&p_row);
 
-    let l_mid = Label::new(Some("生成中再次发送消息的行为"));
+    let l_mid = Label::new(Some(t(
+        "生成中再次发送消息的行为",
+        "Sending While Generating",
+    )));
     l_mid.add_css_class("milo-title");
     l_mid.set_xalign(0.0);
     card.append(&l_mid);
 
     let m_row = GtkBox::new(Orientation::Horizontal, 6);
-    for (code, lbl) in [("QUEUE", "排队等待本轮结束"), ("STEER", "实时插队引导")] {
+    for (code, lbl) in [
+        ("QUEUE", t("排队等待本轮结束", "Queue Until Turn Ends")),
+        ("STEER", t("实时插队引导", "Steer Mid-Turn")),
+    ] {
         let b = Button::with_label(lbl);
         b.add_css_class("milo-pill-btn");
         if settings.mid_turn_send_mode.eq_ignore_ascii_case(code)
@@ -368,7 +430,7 @@ fn build_execution_settings(
     }
     card.append(&m_row);
 
-    let l_mod = Label::new(Some("默认主力模型"));
+    let l_mod = Label::new(Some(t("默认主力模型", "Default Primary Model")));
     l_mod.add_css_class("milo-title");
     l_mod.set_xalign(0.0);
     card.append(&l_mod);
@@ -381,7 +443,12 @@ fn build_execution_settings(
         }
         let r = GtkBox::new(Orientation::Horizontal, 8);
         r.append(&provider_icon_widget(&m.provider, 15));
-        let lbl = Label::new(Some(&format!("{} · {} ({})", m.name, m.provider, m.tag)));
+        let lbl = Label::new(Some(&format!(
+            "{} · {} ({})",
+            m.name,
+            m.provider,
+            localize_dynamic(&m.tag)
+        )));
         lbl.set_xalign(0.0);
         r.append(&lbl);
         b.set_child(Some(&r));
@@ -402,7 +469,10 @@ fn build_execution_settings(
                 c.daemon.fire_rpc("settings.update", v);
             }
             c.state.borrow_mut().settings = st_next;
-            c.show_toast(&format!("已设置默认模型：{name}"));
+            c.show_toast(&format!(
+                "{}{name}",
+                t("已设置默认模型：", "Default model set: ")
+            ));
             rm();
         });
         card.append(&b);
@@ -417,7 +487,10 @@ fn build_hosts_settings(
     _win: &Window,
     refresh_modal: Rc<dyn Fn()>,
 ) {
-    let h = Label::new(Some("连接手机与多机协同"));
+    let h = Label::new(Some(t(
+        "连接手机与多机协同",
+        "Mobile Pairing & Multi-Host",
+    )));
     h.add_css_class("milo-title-lg");
     h.set_xalign(0.0);
     box_el.append(&h);
@@ -439,21 +512,28 @@ fn build_hosts_settings(
     if !offer_uri.is_empty() {
         qr_card.append(&qr_code_widget(&offer_uri, 164));
     } else {
-        let placeholder = Label::new(Some("等待守护进程生成配对二维码…"));
+        let placeholder = Label::new(Some(t(
+            "等待守护进程生成配对二维码…",
+            "Waiting for daemon to generate pairing QR code…",
+        )));
         placeholder.add_css_class("milo-muted");
         qr_card.append(&placeholder);
     }
 
     let info_col = GtkBox::new(Orientation::Vertical, 8);
     info_col.set_hexpand(true);
-    let t = Label::new(Some("扫码免密安全配对（10 分钟有效）"));
-    t.add_css_class("milo-title");
-    t.set_xalign(0.0);
-    info_col.append(&t);
+    let t_lbl = Label::new(Some(t(
+        "扫码免密安全配对（10 分钟有效）",
+        "Passwordless QR Pairing (Valid 10 min)",
+    )));
+    t_lbl.add_css_class("milo-title");
+    t_lbl.set_xalign(0.0);
+    info_col.append(&t_lbl);
 
-    let desc = Label::new(Some(
+    let desc = Label::new(Some(t(
         "使用 Milo 手机端扫描二维码即可建立端到端加密（Noise_NK-v2）直连。刷新二维码或撤销设备将立即作废旧令牌。",
-    ));
+        "Scan this QR code with Milo Mobile to establish an end-to-end encrypted (Noise_NK-v2) connection. Refreshing the QR code or revoking a device invalidates old tokens immediately.",
+    )));
     desc.add_css_class("milo-secondary");
     desc.set_wrap(true);
     desc.set_xalign(0.0);
@@ -461,7 +541,8 @@ fn build_hosts_settings(
 
     if !hi.tailscale_endpoints.is_empty() {
         let ts = Label::new(Some(&format!(
-            "Tailscale 节点：{}",
+            "{}{}",
+            t("Tailscale 节点：", "Tailscale Nodes: "),
             hi.tailscale_endpoints.join(" / ")
         )));
         ts.add_css_class("milo-mono");
@@ -473,17 +554,20 @@ fn build_hosts_settings(
     }
 
     let btn_row = GtkBox::new(Orientation::Horizontal, 8);
-    let copy_uri = Button::with_label("复制配对链接");
+    let copy_uri = Button::with_label(t("复制配对链接", "Copy Pairing Link"));
     copy_uri.add_css_class("milo-primary-btn");
     let c1 = ctrl.clone();
     let u1 = offer_uri.clone();
     copy_uri.connect_clicked(move |_| {
         if !u1.is_empty() {
-            c1.copy_to_clipboard(&u1, "已复制加密配对链接");
+            c1.copy_to_clipboard(
+                &u1,
+                t("已复制加密配对链接", "Encrypted pairing link copied"),
+            );
         }
     });
 
-    let rotate_btn = Button::with_label("刷新二维码");
+    let rotate_btn = Button::with_label(t("刷新二维码", "Refresh QR"));
     rotate_btn.add_css_class("milo-pill-btn");
     let c2 = ctrl.clone();
     let rm2 = refresh_modal.clone();
@@ -502,7 +586,10 @@ fn build_hosts_settings(
                     if !uri.is_empty() {
                         c3.state.borrow_mut().host_info.pairing_offer_uri = Some(uri);
                     }
-                    c3.show_toast("已轮换配对令牌并作废旧二维码");
+                    c3.show_toast(t(
+                        "已轮换配对令牌并作废旧二维码",
+                        "Pairing token rotated; previous QR code invalidated",
+                    ));
                     rm3();
                 }
                 Ok(Err(e)) => c3.show_toast(&e),
@@ -517,7 +604,10 @@ fn build_hosts_settings(
 
     // Require Device Approval Switch
     let ap_row = GtkBox::new(Orientation::Horizontal, 8);
-    let ap_lbl = Label::new(Some("新设备连接需在本机点「允许」审批"));
+    let ap_lbl = Label::new(Some(t(
+        "新设备连接需在本机点「允许」审批",
+        "Require local confirmation for new devices",
+    )));
     ap_lbl.add_css_class("milo-secondary");
     ap_lbl.set_xalign(0.0);
     ap_lbl.set_hexpand(true);
@@ -539,16 +629,17 @@ fn build_hosts_settings(
     // 2. Paired & Pending Devices List
     let dev_card = GtkBox::new(Orientation::Vertical, 8);
     dev_card.add_css_class("milo-card-flat");
-    let dt = Label::new(Some(&format!(
-        "已配对 / 待审批设备（{}）",
-        hi.paired_devices.len()
-    )));
+    let dt = Label::new(Some(&if is_english() {
+        format!("Paired / Pending Devices ({})", hi.paired_devices.len())
+    } else {
+        format!("已配对 / 待审批设备（{}）", hi.paired_devices.len())
+    }));
     dt.add_css_class("milo-title");
     dt.set_xalign(0.0);
     dev_card.append(&dt);
 
     if hi.paired_devices.is_empty() {
-        let em = Label::new(Some("尚无外部配对设备"));
+        let em = Label::new(Some(t("尚无外部配对设备", "No external paired devices yet")));
         em.add_css_class("milo-muted");
         em.set_xalign(0.0);
         dev_card.append(&em);
@@ -560,8 +651,9 @@ fn build_hosts_settings(
             let nl = Label::new(Some(&format!("{} ({})", d.device_name, d.status)));
             nl.set_xalign(0.0);
             let sub = Label::new(Some(&format!(
-                "{} · 指纹 {}",
+                "{} · {}{}",
                 d.remote_addr.as_deref().unwrap_or("—"),
+                t("指纹 ", "Fingerprint "),
                 d.safety_fingerprint.as_deref().unwrap_or("—")
             )));
             sub.add_css_class("milo-muted");
@@ -571,7 +663,7 @@ fn build_hosts_settings(
             row.append(&col);
 
             if d.status.eq_ignore_ascii_case("PENDING") {
-                let ok_b = Button::with_label("允许");
+                let ok_b = Button::with_label(t("允许", "Allow"));
                 ok_b.add_css_class("milo-primary-btn");
                 let ca = ctrl.clone();
                 let did = d.device_id.clone();
@@ -582,14 +674,14 @@ fn build_hosts_settings(
                 row.append(&ok_b);
             }
             if !d.status.eq_ignore_ascii_case("REVOKED") {
-                let rv_b = Button::with_label("撤销");
+                let rv_b = Button::with_label(t("撤销", "Revoke"));
                 rv_b.add_css_class("milo-chip-btn");
                 let cr = ctrl.clone();
                 let did = d.device_id.clone();
                 rv_b.connect_clicked(move |_| {
                     cr.daemon
                         .fire_rpc("device.revoke", json!({ "deviceId": did }));
-                    cr.show_toast("已撤销设备令牌");
+                    cr.show_toast(t("已撤销设备令牌", "Device token revoked"));
                 });
                 row.append(&rv_b);
             }
@@ -601,15 +693,24 @@ fn build_hosts_settings(
     // 3. Tunnel & Remote Host Connection
     let net_card = GtkBox::new(Orientation::Vertical, 8);
     net_card.add_css_class("milo-card-flat");
-    let nt = Label::new(Some("公网隧道与远程宿主机切换"));
+    let nt = Label::new(Some(t(
+        "公网隧道与远程宿主机切换",
+        "Public Tunnel & Remote Host",
+    )));
     nt.add_css_class("milo-title");
     nt.set_xalign(0.0);
     net_card.append(&nt);
 
     let tun_row = GtkBox::new(Orientation::Horizontal, 8);
+    let tun_state = hi
+        .tunnel_status
+        .as_deref()
+        .map(localize_dynamic)
+        .unwrap_or_else(|| t("未开启", "Disabled").to_string());
     let tun_lbl = Label::new(Some(&format!(
-        "Cloudflare 隧道：{} {}",
-        hi.tunnel_status.as_deref().unwrap_or("未开启"),
+        "{}{} {}",
+        t("Cloudflare 隧道：", "Cloudflare Tunnel: "),
+        tun_state,
         hi.tunnel_url.as_deref().unwrap_or("")
     )));
     tun_lbl.add_css_class("milo-secondary");
@@ -618,29 +719,33 @@ fn build_hosts_settings(
     tun_lbl.set_ellipsize(pango::EllipsizeMode::End);
     tun_row.append(&tun_lbl);
 
-    let start_tun = Button::with_label("启动隧道");
+    let start_tun = Button::with_label(t("启动隧道", "Start Tunnel"));
     start_tun.add_css_class("milo-pill-btn");
     let c_ts = ctrl.clone();
     start_tun.connect_clicked(move |_| {
         c_ts.daemon.fire_rpc("tunnel.start", json!({}));
-        c_ts.show_toast("正在启动 Cloudflare Quick Tunnel…");
+        c_ts.show_toast(t(
+            "正在启动 Cloudflare Quick Tunnel…",
+            "Starting Cloudflare Quick Tunnel…",
+        ));
     });
-    let stop_tun = Button::with_label("停止");
+    let stop_tun = Button::with_label(t("停止", "Stop"));
     stop_tun.add_css_class("milo-chip-btn");
     let c_tp = ctrl.clone();
     stop_tun.connect_clicked(move |_| {
         c_tp.daemon.fire_rpc("tunnel.stop", json!({}));
-        c_tp.show_toast("已停止隧道");
+        c_tp.show_toast(t("已停止隧道", "Tunnel stopped"));
     });
     tun_row.append(&start_tun);
     tun_row.append(&stop_tun);
     net_card.append(&tun_row);
 
     let cur_lbl = Label::new(Some(&format!(
-        "当前连接端点：{current_ws}{}",
+        "{}{current_ws}{}",
+        t("当前连接端点：", "Current Endpoint: "),
         safety
             .as_deref()
-            .map(|s| format!(" · 安全指纹 {s}"))
+            .map(|s| format!(" · {}{s}", t("安全指纹 ", "Safety Code ")))
             .unwrap_or_default()
     )));
     cur_lbl.add_css_class("milo-mono");
@@ -651,10 +756,13 @@ fn build_hosts_settings(
     let remote_row = GtkBox::new(Orientation::Horizontal, 6);
     let remote_e = Entry::new();
     remote_e.add_css_class("milo-entry");
-    remote_e.set_placeholder_text(Some("粘贴 milo://pair#offer=... 或远程 Tailscale 地址"));
+    remote_e.set_placeholder_text(Some(t(
+        "粘贴 milo://pair#offer=... 或远程 Tailscale 地址",
+        "Paste milo://pair#offer=... or remote Tailscale address",
+    )));
     remote_e.set_hexpand(true);
 
-    let conn_btn = Button::with_label("配对连接");
+    let conn_btn = Button::with_label(t("配对连接", "Pair & Connect"));
     conn_btn.add_css_class("milo-primary-btn");
     let c_rem = ctrl.clone();
     let re_c = remote_e.clone();
@@ -664,7 +772,10 @@ fn build_hosts_settings(
             return;
         }
         let host_label = gethostname_fallback();
-        c_rem.show_toast("正在与远程宿主机交换配对凭证…");
+        c_rem.show_toast(t(
+            "正在与远程宿主机交换配对凭证…",
+            "Exchanging pairing credentials with remote host…",
+        ));
         let c2 = c_rem.clone();
         let rx = c_rem
             .daemon
@@ -687,19 +798,26 @@ fn build_hosts_settings(
                                 device_token: Some(tok),
                                 pinned_host_pub_key: pinned_pk,
                             });
-                            c2.show_toast("远程宿主机配对成功，已切换连接！");
+                            c2.show_toast(t(
+                                "远程宿主机配对成功，已切换连接！",
+                                "Paired with remote host and switched connection!",
+                            ));
                             return;
                         }
                     }
                     if ex.pending_approval {
                         let code = ex.approval_code.unwrap_or_default();
-                        c2.show_toast(&format!(
-                            "请在目标宿主机点「允许」（验证码：{code}）"
-                        ));
+                        c2.show_toast(&if is_english() {
+                            format!("Click Allow on the target host (Code: {code})")
+                        } else {
+                            format!("请在目标宿主机点「允许」（验证码：{code}）")
+                        });
                     } else {
                         c2.show_toast(&format!(
-                            "配对失败：{}",
-                            ex.error.unwrap_or_else(|| "被拒绝".into())
+                            "{}{}",
+                            t("配对失败：", "Pairing failed: "),
+                            ex.error
+                                .unwrap_or_else(|| t("被拒绝", "Rejected").into())
                         ));
                     }
                 }
@@ -709,7 +827,7 @@ fn build_hosts_settings(
         });
     });
 
-    let local_btn = Button::with_label("切回本机");
+    let local_btn = Button::with_label(t("切回本机", "Local Host"));
     local_btn.add_css_class("milo-pill-btn");
     let c_loc = ctrl.clone();
     let rm_loc = refresh_modal.clone();
@@ -723,7 +841,10 @@ fn build_hosts_settings(
             st.save_prefs();
         }
         c_loc.daemon.reconnect(ConnectionConfig::default());
-        c_loc.show_toast("已切换回本机 Ubuntu 守护进程");
+        c_loc.show_toast(t(
+            "已切换回本机 Ubuntu 守护进程",
+            "Switched back to local Linux daemon",
+        ));
         rm_loc();
     });
 
@@ -739,7 +860,10 @@ fn build_subscriptions_settings(
     box_el: &GtkBox,
     _refresh_modal: Rc<dyn Fn()>,
 ) {
-    let h = Label::new(Some("CLI 订阅与 API 通道配置"));
+    let h = Label::new(Some(t(
+        "CLI 订阅与 API 通道配置",
+        "CLI Subscriptions & API Channels",
+    )));
     h.add_css_class("milo-title-lg");
     h.set_xalign(0.0);
     box_el.append(&h);
@@ -757,21 +881,32 @@ fn build_subscriptions_settings(
         card.add_css_class("milo-card-flat");
 
         let top = GtkBox::new(Orientation::Horizontal, 8);
+        top.set_valign(Align::Center);
         top.append(&provider_icon_widget(prov_name, 16));
         let tl = Label::new(Some(prov_name));
         tl.add_css_class("milo-title");
         tl.set_xalign(0.0);
-        tl.set_hexpand(true);
         top.append(&tl);
         if let Some(s) = sub {
+            let tier = compact_plan_tier(&s.provider, &s.plan_label);
+            if !tier.is_empty() {
+                let tier_lbl = Label::new(Some(&tier));
+                tier_lbl.add_css_class("milo-muted");
+                top.append(&tier_lbl);
+            }
+        }
+        let sp = GtkBox::new(Orientation::Horizontal, 0);
+        sp.set_hexpand(true);
+        top.append(&sp);
+        if let Some(s) = sub {
             let b = Label::new(Some(if s.authenticated {
-                "CLI 已登录"
+                t("CLI 已登录", "CLI Signed In")
             } else if s.has_api_key {
-                "已配 API Key"
+                t("已配 API Key", "API Key Set")
             } else if s.installed {
-                "CLI 已安装"
+                t("CLI 已安装", "CLI Installed")
             } else {
-                "仅 API 模式"
+                t("仅 API 模式", "API Only")
             }));
             b.add_css_class(if s.authenticated || s.has_api_key {
                 "milo-badge-success"
@@ -782,24 +917,63 @@ fn build_subscriptions_settings(
         }
         card.append(&top);
 
+        if let Some(s) = sub {
+            if s.authenticated && s.has_quota_window {
+                let bars = GtkBox::new(Orientation::Vertical, 6);
+                if !s.quota_windows.is_empty() {
+                    for win in &s.quota_windows {
+                        let w_label = compact_window_label(&win.id, &win.label);
+                        let w_reset = compact_reset_countdown(&win.reset_label);
+                        bars.append(&crate::ui::rail::build_quota_window_bar(
+                            &w_label,
+                            &w_reset,
+                            win.remaining_percent,
+                            s.is_enabled,
+                        ));
+                    }
+                } else {
+                    let w_reset = compact_reset_countdown(&s.window_reset_label);
+                    bars.append(&crate::ui::rail::build_quota_window_bar(
+                        t("额度", "Quota"),
+                        &w_reset,
+                        s.window_remaining_percent,
+                        s.is_enabled,
+                    ));
+                }
+                card.append(&bars);
+            }
+        }
+
         let key_e = PasswordEntry::new();
         key_e.set_show_peek_icon(true);
         key_e.set_placeholder_text(Some(if cfg.map(|c| c.has_api_key).unwrap_or(false) {
-            "已保存 API Key（留空保持不变）"
+            t(
+                "已保存 API Key（留空保持不变）",
+                "API Key saved (leave blank to keep)",
+            )
         } else {
-            "API Key（可选，留空优先使用本地 CLI 登录态）"
+            t(
+                "API Key（可选，留空优先使用本地 CLI 登录态）",
+                "API Key (optional; blank uses local CLI auth first)",
+            )
         }));
 
         let base_e = Entry::new();
         base_e.add_css_class("milo-entry");
-        base_e.set_placeholder_text(Some("自定义 Base URL（可选）"));
+        base_e.set_placeholder_text(Some(t(
+            "自定义 Base URL（可选）",
+            "Custom Base URL (optional)",
+        )));
         if let Some(u) = cfg.and_then(|c| c.base_url.as_deref()) {
             base_e.set_text(u);
         }
 
         let models_e = Entry::new();
         models_e.add_css_class("milo-entry");
-        models_e.set_placeholder_text(Some("自定义模型列表（逗号分隔，可选）"));
+        models_e.set_placeholder_text(Some(t(
+            "自定义模型列表（逗号分隔，可选）",
+            "Custom model IDs (comma-separated, optional)",
+        )));
         if let Some(c) = cfg {
             if !c.custom_models.is_empty() {
                 models_e.set_text(&c.custom_models.join(", "));
@@ -810,7 +984,7 @@ fn build_subscriptions_settings(
         action_row.set_halign(Align::End);
 
         if cfg.map(|c| c.has_api_key).unwrap_or(false) {
-            let clear_key = Button::with_label("清除已存 Key");
+            let clear_key = Button::with_label(t("清除已存 Key", "Clear Saved Key"));
             clear_key.add_css_class("milo-chip-btn");
             let c_clr = ctrl.clone();
             let pname_clr = prov_name.to_string();
@@ -824,12 +998,16 @@ fn build_subscriptions_settings(
                         "clearApiKey": true,
                     }),
                 );
-                c_clr.show_toast(&format!("已清除 {pname_clr} 的已保存 API Key"));
+                c_clr.show_toast(&if is_english() {
+                    format!("Cleared saved API Key for {pname_clr}")
+                } else {
+                    format!("已清除 {pname_clr} 的已保存 API Key")
+                });
             });
             action_row.append(&clear_key);
         }
 
-        let save = Button::with_label("保存通道配置");
+        let save = Button::with_label(t("保存通道配置", "Save Channel"));
         save.add_css_class("milo-pill-btn");
         let c_s = ctrl.clone();
         let pname = prov_name.to_string();
@@ -865,7 +1043,11 @@ fn build_subscriptions_settings(
                     "customModels": custom_models,
                 }),
             );
-            c_s.show_toast(&format!("已更新 {pname} 通道配置"));
+            c_s.show_toast(&if is_english() {
+                format!("Updated {pname} channel settings")
+            } else {
+                format!("已更新 {pname} 通道配置")
+            });
         });
         action_row.append(&save);
 
@@ -882,7 +1064,10 @@ fn build_project_settings(
     box_el: &GtkBox,
     _refresh_modal: Rc<dyn Fn()>,
 ) {
-    let h = Label::new(Some("项目与 Worktree 隔离设置"));
+    let h = Label::new(Some(t(
+        "项目与 Worktree 隔离设置",
+        "Projects & Worktree Isolation",
+    )));
     h.add_css_class("milo-title-lg");
     h.set_xalign(0.0);
     box_el.append(&h);
@@ -903,13 +1088,23 @@ fn build_project_settings(
     let auto_pull = Switch::new();
     auto_pull.set_active(settings.auto_pull_before_worktree);
 
-    card.append(&Label::new(Some("默认项目根目录")));
+    let l_root = Label::new(Some(t("默认项目根目录", "Default Projects Directory")));
+    l_root.set_xalign(0.0);
+    card.append(&l_root);
     card.append(&root_e);
-    card.append(&Label::new(Some("默认 Worktree 分支前缀")));
+    let l_pref = Label::new(Some(t(
+        "默认 Worktree 分支前缀",
+        "Default Worktree Branch Prefix",
+    )));
+    l_pref.set_xalign(0.0);
+    card.append(&l_pref);
     card.append(&prefix_e);
 
     let r1 = GtkBox::new(Orientation::Horizontal, 8);
-    let l1 = Label::new(Some("创建项目时自动初始化 Git 仓库"));
+    let l1 = Label::new(Some(t(
+        "创建项目时自动初始化 Git 仓库",
+        "Auto-initialize Git repository on project creation",
+    )));
     l1.set_xalign(0.0);
     l1.set_hexpand(true);
     r1.append(&l1);
@@ -917,14 +1112,17 @@ fn build_project_settings(
     card.append(&r1);
 
     let r2 = GtkBox::new(Orientation::Horizontal, 8);
-    let l2 = Label::new(Some("创建 Worktree 前自动同步远端最新提交"));
+    let l2 = Label::new(Some(t(
+        "创建 Worktree 前自动同步远端最新提交",
+        "Auto-pull latest remote commits before creating worktree",
+    )));
     l2.set_xalign(0.0);
     l2.set_hexpand(true);
     r2.append(&l2);
     r2.append(&auto_pull);
     card.append(&r2);
 
-    let save = Button::with_label("保存 Worktree 设置");
+    let save = Button::with_label(t("保存 Worktree 设置", "Save Worktree Settings"));
     save.add_css_class("milo-primary-btn");
     save.set_halign(Align::End);
     let c = ctrl.clone();
@@ -939,7 +1137,10 @@ fn build_project_settings(
             c.daemon.fire_rpc("settings.update", v);
         }
         c.state.borrow_mut().settings = s_next;
-        c.show_toast("已保存项目与 Worktree 设置");
+        c.show_toast(t(
+            "已保存项目与 Worktree 设置",
+            "Project & Worktree settings saved",
+        ));
     });
     card.append(&save);
     box_el.append(&card);
@@ -955,31 +1156,52 @@ fn build_about_settings(ctrl: &Rc<AppController>, box_el: &GtkBox) {
     card.set_halign(Align::Fill);
 
     let head = GtkBox::new(Orientation::Horizontal, 16);
-    head.append(&brand_emblem_widget(64));
+    head.append(&brand_emblem_widget(64, ctrl.palette().is_dark));
     let col = GtkBox::new(Orientation::Vertical, 3);
-    let t = Label::new(Some("Milo Desktop for Linux"));
-    t.add_css_class("milo-title-lg");
-    t.set_xalign(0.0);
-    let v = Label::new(Some("版本 2.35.2 · 原生 Rust + GTK4 (Vulkan/Wayland) + Go milod"));
+    let t_lbl = Label::new(Some("Milo Desktop for Linux"));
+    t_lbl.add_css_class("milo-title-lg");
+    t_lbl.set_xalign(0.0);
+    let v = Label::new(Some(t(
+        "版本 2.35.8 · 原生 Rust + GTK4 (Vulkan/Wayland) + Go milod",
+        "Version 2.35.8 · Native Rust + GTK4 (Vulkan/Wayland) + Go milod",
+    )));
     v.add_css_class("milo-secondary");
     v.set_xalign(0.0);
-    col.append(&t);
+    col.append(&t_lbl);
     col.append(&v);
     head.append(&col);
     card.append(&head);
 
     let lines = [
         format!(
-            "守护进程状态：{} (v{})",
-            if connected { "已加密连接" } else { "离线 / 重连中" },
+            "{}{} (v{})",
+            t("守护进程状态：", "Daemon Status: "),
+            if connected {
+                t("已加密连接", "Connected (Encrypted)")
+            } else {
+                t("离线 / 重连中", "Offline / Reconnecting")
+            },
             hi.version
         ),
-        format!("宿主机：{} · ServerID {}", hi.name, hi.server_id),
         format!(
-            "端到端加密：Noise_NK-v2 (X25519 + ChaCha20-Poly1305) · 安全码 {}",
+            "{}{} · ServerID {}",
+            t("宿主机：", "Host: "),
+            hi.name,
+            hi.server_id
+        ),
+        format!(
+            "{}{}",
+            t(
+                "端到端加密：Noise_NK-v2 (X25519 + ChaCha20-Poly1305) · 安全码 ",
+                "End-to-End Encryption: Noise_NK-v2 (X25519 + ChaCha20-Poly1305) · Safety Code ",
+            ),
             safety.as_deref().unwrap_or("—")
         ),
-        "渲染引擎：GTK 4.22 Native Wayland + Cairo 矢量图标 + 50 款 Grokbot 头像矩阵".into(),
+        t(
+            "渲染引擎：GTK 4.22 Native Wayland + Cairo 矢量图标 + 50 款 Grokbot 头像矩阵",
+            "Renderer: GTK4 Native Wayland + Cairo Vector Icons + 50 Grokbot Mascots",
+        )
+        .into(),
     ];
     for l in lines {
         let lbl = Label::new(Some(&l));
@@ -993,16 +1215,43 @@ fn build_about_settings(ctrl: &Rc<AppController>, box_el: &GtkBox) {
 }
 
 // ============================================================================
-// Global Search Modal (Ctrl+K)
+// Unified 9-Category Global Search Modal (Ctrl+K)
 // ============================================================================
+
+fn make_search_section_header(
+    title: &str,
+    show_all_count: Option<usize>,
+    target_cat: Option<SearchCategory>,
+    ac: Rc<RefCell<SearchCategory>>,
+    rf: Rc<RefCell<Option<Rc<dyn Fn()>>>>,
+) -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    let lbl = Label::new(Some(title));
+    lbl.add_css_class("milo-muted");
+    lbl.set_xalign(0.0);
+    lbl.set_hexpand(true);
+    row.append(&lbl);
+    if let (Some(cnt), Some(tc)) = (show_all_count, target_cat) {
+        let more = Button::with_label(&format!("{} ({cnt}) ›", t("全部", "All")));
+        more.add_css_class("milo-pill-btn");
+        more.connect_clicked(move |_| {
+            *ac.borrow_mut() = tc;
+            if let Some(f) = rf.borrow().as_ref() {
+                f();
+            }
+        });
+        row.append(&more);
+    }
+    row
+}
 
 pub fn open_search_modal(ctrl: &Rc<AppController>) {
     let win = Window::builder()
         .transient_for(&ctrl.window)
         .modal(true)
-        .title("全局搜索")
-        .default_width(560)
-        .default_height(460)
+        .title(t("搜索", "Search"))
+        .default_width(720)
+        .default_height(560)
         .build();
     win.add_css_class("milo-window");
 
@@ -1012,116 +1261,994 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
     root.set_margin_start(14);
     root.set_margin_end(14);
 
+    // Minimalist search bar ("搜索" only)
+    let search_bar = GtkBox::new(Orientation::Horizontal, 8);
+    search_bar.set_valign(Align::Center);
+    search_bar.append(&icon_widget(MiloIcon::Search, 16, None, 1.85));
+
     let entry = Entry::new();
     entry.add_css_class("milo-entry");
-    entry.set_placeholder_text(Some("搜索对话、消息内容、项目、助手或定时任务…"));
-    root.append(&entry);
+    entry.set_hexpand(true);
+    entry.set_placeholder_text(Some(t("搜索", "Search")));
+    search_bar.append(&entry);
 
-    let results_box = GtkBox::new(Orientation::Vertical, 4);
+    let clear_btn = Button::new();
+    clear_btn.add_css_class("milo-icon-btn");
+    clear_btn.set_child(Some(&icon_widget(MiloIcon::Close, 13, None, 1.85)));
+    clear_btn.set_visible(false);
+    search_bar.append(&clear_btn);
+
+    root.append(&search_bar);
+
+    // Scrollable 9-category pill bar + filter toggle (visible when query is non-empty)
+    let tabs_strip_wrap = GtkBox::new(Orientation::Horizontal, 8);
+    tabs_strip_wrap.set_visible(false);
+
+    let filter_btn = Button::new();
+    filter_btn.add_css_class("milo-pill-btn");
+    tabs_strip_wrap.append(&filter_btn);
+
+    let tabs_row = GtkBox::new(Orientation::Horizontal, 6);
+    let tabs_sc = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .hexpand(true)
+        .child(&tabs_row)
+        .build();
+    tabs_strip_wrap.append(&tabs_sc);
+    root.append(&tabs_strip_wrap);
+
+    let results_box = GtkBox::new(Orientation::Vertical, 12);
     root.append(&make_scrolled_list(&results_box));
     win.set_child(Some(&root));
 
-    let populate = {
+    let active_cat = Rc::new(RefCell::new(SearchCategory::All));
+    let active_filters = Rc::new(RefCell::new(SearchFilterOptions::default()));
+    let render_fn: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+
+    let rebuild: Rc<dyn Fn()> = {
         let c = ctrl.clone();
         let rb = results_box.clone();
+        let tr = tabs_row.clone();
+        let tw = tabs_strip_wrap.clone();
+        let fb = filter_btn.clone();
+        let cb = clear_btn.clone();
+        let en = entry.clone();
         let w = win.clone();
-        Rc::new(move |query: String| {
+        let ac = active_cat.clone();
+        let af = active_filters.clone();
+        let rf = render_fn.clone();
+
+        Rc::new(move || {
             clear_box(&rb);
-            let q = query.trim().to_lowercase();
-            let (sessions, projects, bots) = {
-                let st = c.state.borrow();
-                (st.sessions.clone(), st.projects.clone(), st.bots.clone())
-            };
+            clear_box(&tr);
 
-            for s in sessions
-                .iter()
-                .filter(|s| {
-                    q.is_empty()
-                        || s.title.to_lowercase().contains(&q)
-                        || s.messages.iter().any(|m| m.text.to_lowercase().contains(&q))
-                })
-                .take(12)
-            {
-                let b = Button::new();
-                b.add_css_class("milo-sidebar-row");
-                let r = GtkBox::new(Orientation::Horizontal, 8);
-                r.append(&icon_widget(MiloIcon::Chat, 14, None, 1.8));
-                let l = Label::new(Some(&s.title));
-                l.set_xalign(0.0);
-                l.set_hexpand(true);
-                l.set_ellipsize(pango::EllipsizeMode::End);
-                let tag = Label::new(Some(&s.model_name));
-                tag.add_css_class("milo-muted");
-                r.append(&l);
-                r.append(&tag);
-                b.set_child(Some(&r));
-                let cc = c.clone();
-                let ww = w.clone();
-                let sid = s.id.clone();
-                b.connect_clicked(move |_| {
-                    ww.close();
-                    cc.select_session(&sid);
-                });
-                rb.append(&b);
-            }
+            let query_raw = en.text().to_string();
+            let trimmed = query_raw.trim().to_string();
+            let is_zero = trimmed.is_empty();
+            cb.set_visible(!query_raw.is_empty());
+            tw.set_visible(!is_zero);
 
-            for p in projects
-                .iter()
-                .filter(|p| q.is_empty() || p.name.to_lowercase().contains(&q))
-                .take(6)
-            {
-                let b = Button::new();
-                b.add_css_class("milo-sidebar-row");
-                let r = GtkBox::new(Orientation::Horizontal, 8);
-                r.append(&icon_widget(MiloIcon::Folder, 14, None, 1.8));
-                let l = Label::new(Some(&format!("项目 · {}", p.name)));
-                l.set_xalign(0.0);
-                r.append(&l);
-                b.set_child(Some(&r));
-                let cc = c.clone();
-                let ww = w.clone();
-                let pid = p.id.clone();
-                b.connect_clicked(move |_| {
-                    ww.close();
-                    cc.open_project_overview(&pid);
-                });
-                rb.append(&b);
-            }
+            let cat = *ac.borrow();
+            let filters = af.borrow().clone();
 
-            for bot in bots
-                .iter()
-                .filter(|b| q.is_empty() || b.name.to_lowercase().contains(&q))
-                .take(6)
-            {
-                let b = Button::new();
-                b.add_css_class("milo-sidebar-row");
-                let r = GtkBox::new(Orientation::Horizontal, 8);
-                r.append(&icon_widget(MiloIcon::Bot, 14, None, 1.8));
-                let l = Label::new(Some(&format!("助手 · {} ({})", bot.name, bot.role_tag)));
-                l.set_xalign(0.0);
-                r.append(&l);
-                b.set_child(Some(&r));
-                let cc = c.clone();
-                let ww = w.clone();
-                let bid = bot.id.clone();
-                b.connect_clicked(move |_| {
-                    ww.close();
-                    {
-                        let mut st = cc.state.borrow_mut();
-                        st.active_dock = ActiveDock::Bot;
-                        st.viewing_bot_profile_id = Some(bid.clone());
-                        st.bot_view_mode = BotViewMode::Profile;
+            // Rebuild 9-category pills
+            for &item_cat in SearchCategory::ALL {
+                let pill = Button::with_label(item_cat.label());
+                pill.add_css_class("milo-pill-btn");
+                if item_cat == cat {
+                    pill.add_css_class("active");
+                }
+                let ac2 = ac.clone();
+                let rf2 = rf.clone();
+                pill.connect_clicked(move |_| {
+                    *ac2.borrow_mut() = item_cat;
+                    if let Some(f) = rf2.borrow().as_ref() {
+                        f();
                     }
-                    cc.refresh_all();
                 });
-                rb.append(&b);
+                tr.append(&pill);
+            }
+
+            // Configure category-specific filter cycle button
+            let filter_label: Option<&str> = match cat {
+                SearchCategory::All | SearchCategory::Chats => Some(if filters.include_archived_chats {
+                    t("含归档", "Incl. Archived")
+                } else {
+                    t("不含归档", "Active Only")
+                }),
+                SearchCategory::Bots => Some(match filters.bot_scope {
+                    SearchBotScopeFilter::All => t("队友+记录", "All Bots"),
+                    SearchBotScopeFilter::ContactsOnly => t("仅队友", "Teammates"),
+                    SearchBotScopeFilter::MessagesOnly => t("仅记录", "Messages"),
+                }),
+                SearchCategory::Images => Some(match filters.image_scope {
+                    SearchImageScopeFilter::All => t("全部图像", "All Images"),
+                    SearchImageScopeFilter::StudioOnly => t("仅 AI 绘画", "AI Drawing"),
+                    SearchImageScopeFilter::ConversationOnly => t("仅对话图片", "Chat Images"),
+                }),
+                SearchCategory::Tools => Some(match filters.tool_scope {
+                    SearchToolScopeFilter::All => t("工具+插件", "All Tools"),
+                    SearchToolScopeFilter::StudiosOnly => t("仅工具", "Studios"),
+                    SearchToolScopeFilter::EnabledPluginsOnly => t("仅已启用插件", "Enabled Plugins"),
+                }),
+                _ => None,
+            };
+            if let Some(fl) = filter_label {
+                fb.set_visible(true);
+                let inner = GtkBox::new(Orientation::Horizontal, 4);
+                inner.append(&icon_widget(MiloIcon::ListFilter, 13, None, 1.85));
+                inner.append(&Label::new(Some(fl)));
+                fb.set_child(Some(&inner));
+            } else {
+                fb.set_visible(false);
+            }
+
+            let is_dark = c.state.borrow().effective_dark();
+
+            // Zero-query state: Recent searches + recent chats
+            if is_zero {
+                let recents = c.state.borrow().prefs.recent_searches.clone();
+                if !recents.is_empty() {
+                    let hdr = GtkBox::new(Orientation::Horizontal, 8);
+                    let lbl = Label::new(Some(t("最近搜索", "Recent Searches")));
+                    lbl.add_css_class("milo-muted");
+                    lbl.set_xalign(0.0);
+                    lbl.set_hexpand(true);
+                    hdr.append(&lbl);
+                    let clr = Button::with_label(t("清除", "Clear"));
+                    clr.add_css_class("milo-pill-btn");
+                    let c_clr = c.clone();
+                    let rf_clr = rf.clone();
+                    clr.connect_clicked(move |_| {
+                        c_clr.state.borrow_mut().clear_recent_searches();
+                        if let Some(f) = rf_clr.borrow().as_ref() {
+                            f();
+                        }
+                    });
+                    hdr.append(&clr);
+                    rb.append(&hdr);
+
+                    for term in recents {
+                        let row_wrap = GtkBox::new(Orientation::Horizontal, 6);
+                        let b = Button::new();
+                        b.add_css_class("milo-sidebar-row");
+                        b.set_hexpand(true);
+                        let r = GtkBox::new(Orientation::Horizontal, 8);
+                        r.append(&icon_widget(MiloIcon::Clock, 14, None, 1.8));
+                        let l = Label::new(Some(&term));
+                        l.set_xalign(0.0);
+                        l.set_hexpand(true);
+                        l.set_ellipsize(pango::EllipsizeMode::End);
+                        r.append(&l);
+                        b.set_child(Some(&r));
+                        let en_c = en.clone();
+                        let term_c = term.clone();
+                        b.connect_clicked(move |_| {
+                            en_c.set_text(&term_c);
+                        });
+                        row_wrap.append(&b);
+
+                        let del_b = Button::new();
+                        del_b.add_css_class("milo-icon-btn");
+                        del_b.set_child(Some(&icon_widget(MiloIcon::Close, 12, None, 1.8)));
+                        let c_del = c.clone();
+                        let rf_del = rf.clone();
+                        let term_del = term.clone();
+                        del_b.connect_clicked(move |_| {
+                            c_del.state.borrow_mut().remove_recent_search(&term_del);
+                            if let Some(f) = rf_del.borrow().as_ref() {
+                                f();
+                            }
+                        });
+                        row_wrap.append(&del_b);
+                        rb.append(&row_wrap);
+                    }
+                }
+
+                let recent_chats = c
+                    .state
+                    .borrow()
+                    .search_workspace("", SearchCategory::Chats, &SearchFilterOptions::default())
+                    .sessions;
+                if !recent_chats.is_empty() {
+                    let hdr = Label::new(Some(t("最近聊天", "Recent Chats")));
+                    hdr.add_css_class("milo-muted");
+                    hdr.set_xalign(0.0);
+                    rb.append(&hdr);
+                    for s in recent_chats.into_iter().take(6) {
+                        let b = Button::new();
+                        b.add_css_class("milo-sidebar-row");
+                        let r = GtkBox::new(Orientation::Horizontal, 8);
+                        r.append(&icon_widget(MiloIcon::Chat, 14, None, 1.8));
+                        let title = if s.title.trim().is_empty() {
+                            t("新对话", "New Chat").to_string()
+                        } else {
+                            localize_dynamic(&s.title)
+                        };
+                        let l = Label::new(Some(&title));
+                        l.set_xalign(0.0);
+                        l.set_hexpand(true);
+                        l.set_ellipsize(pango::EllipsizeMode::End);
+                        let tag = Label::new(Some(&s.model_name));
+                        tag.add_css_class("milo-muted");
+                        r.append(&l);
+                        r.append(&tag);
+                        b.set_child(Some(&r));
+                        let cc = c.clone();
+                        let ww = w.clone();
+                        let sid = s.id.clone();
+                        b.connect_clicked(move |_| {
+                            ww.close();
+                            cc.select_session(&sid);
+                        });
+                        rb.append(&b);
+                    }
+                }
+                return;
+            }
+
+            let res = c.state.borrow().search_workspace(&trimmed, cat, &filters);
+            if res.is_empty() {
+                let empty_box = GtkBox::new(Orientation::Vertical, 10);
+                empty_box.set_margin_top(48);
+                empty_box.set_halign(Align::Center);
+                empty_box.append(&icon_widget(MiloIcon::Search, 26, None, 1.8));
+                let em_lbl = Label::new(Some(t("未找到匹配结果", "No matching results")));
+                em_lbl.add_css_class("milo-muted");
+                empty_box.append(&em_lbl);
+
+                let cta_info: Option<(&str, Box<dyn Fn()>)> = match cat {
+                    SearchCategory::Tasks => {
+                        let cc = c.clone();
+                        let ww = w.clone();
+                        Some((
+                            t("查看定时任务", "Open Scheduled Tasks"),
+                            Box::new(move || {
+                                ww.close();
+                                cc.open_scheduled_tasks();
+                            }),
+                        ))
+                    }
+                    SearchCategory::Projects => {
+                        let cc = c.clone();
+                        let ww = w.clone();
+                        Some((
+                            t("打开项目列表", "Open Projects"),
+                            Box::new(move || {
+                                ww.close();
+                                cc.open_projects_hub();
+                            }),
+                        ))
+                    }
+                    SearchCategory::MiniPrograms | SearchCategory::Tools => {
+                        let cc = c.clone();
+                        let ww = w.clone();
+                        let sec = if cat == SearchCategory::Tools {
+                            PanelSection::Plugins
+                        } else {
+                            PanelSection::Workspaces
+                        };
+                        Some((
+                            t("打开面板工具", "Open Panel Tools"),
+                            Box::new(move || {
+                                ww.close();
+                                {
+                                    let mut st = cc.state.borrow_mut();
+                                    st.active_dock = ActiveDock::Panel;
+                                    st.panel_section = sec;
+                                }
+                                cc.refresh_all();
+                            }),
+                        ))
+                    }
+                    _ => None,
+                };
+                if let Some((cta_lbl, cta_cb)) = cta_info {
+                    let cta_btn = Button::with_label(cta_lbl);
+                    cta_btn.add_css_class("milo-primary-btn");
+                    cta_btn.connect_clicked(move |_| cta_cb());
+                    empty_box.append(&cta_btn);
+                }
+                rb.append(&empty_box);
+                return;
+            }
+
+            let is_all = cat == SearchCategory::All;
+            let q_record = trimmed.clone();
+
+            // 1. CHATS
+            if !res.sessions.is_empty() {
+                let limit = if is_all { 3 } else { res.sessions.len() };
+                rb.append(&make_search_section_header(
+                    t("聊天", "Chats"),
+                    if is_all && res.sessions.len() > 3 {
+                        Some(res.sessions.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::Chats),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                for s in res.sessions.iter().take(limit) {
+                    let b = Button::new();
+                    b.add_css_class("milo-sidebar-row");
+                    let r = GtkBox::new(Orientation::Horizontal, 8);
+                    r.append(&icon_widget(MiloIcon::Chat, 14, None, 1.8));
+                    let col = GtkBox::new(Orientation::Vertical, 2);
+                    col.set_hexpand(true);
+                    let s_title = if s.title.trim().is_empty() {
+                        t("新对话", "New Chat").to_string()
+                    } else {
+                        localize_dynamic(&s.title)
+                    };
+                    let l = Label::new(Some(&s_title));
+                    l.set_xalign(0.0);
+                    l.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&l);
+                    if let Some(snip) = res.session_snippets.get(&s.id) {
+                        if !snip.is_empty() {
+                            let sl = Label::new(Some(snip));
+                            sl.add_css_class("milo-muted");
+                            sl.set_xalign(0.0);
+                            sl.set_ellipsize(pango::EllipsizeMode::End);
+                            col.append(&sl);
+                        }
+                    }
+                    r.append(&col);
+                    let badge_txt = if s.is_archived {
+                        t("已归档", "Archived")
+                    } else {
+                        s.model_name.as_str()
+                    };
+                    let tag = Label::new(Some(badge_txt));
+                    tag.add_css_class("milo-muted");
+                    r.append(&tag);
+                    b.set_child(Some(&r));
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let sid = s.id.clone();
+                    let qr = q_record.clone();
+                    b.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        ww.close();
+                        cc.select_session(&sid);
+                    });
+                    rb.append(&b);
+                }
+            }
+
+            // 2. BOTS (Teammates + Messages)
+            if !res.bots.is_empty() {
+                let limit = if is_all { 3 } else { res.bots.len() };
+                rb.append(&make_search_section_header(
+                    t("Bot 队友", "Bot Teammates"),
+                    if is_all && (res.bots.len() > 3 || res.bot_messages.len() > 3) {
+                        Some(res.bots.len() + res.bot_messages.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::Bots),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                for bot in res.bots.iter().take(limit) {
+                    let b = Button::new();
+                    b.add_css_class("milo-sidebar-row");
+                    let r = GtkBox::new(Orientation::Horizontal, 8);
+                    r.append(&bot_avatar_widget(
+                        &bot.avatar_style,
+                        &bot.avatar_color,
+                        24,
+                        is_dark,
+                    ));
+                    let col = GtkBox::new(Orientation::Vertical, 1);
+                    col.set_hexpand(true);
+                    let l = Label::new(Some(&localize_dynamic(&bot.name)));
+                    l.set_xalign(0.0);
+                    l.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&l);
+                    let handle_lbl = Label::new(Some(&format!(
+                        "@{} · {}",
+                        bot.handle,
+                        localize_dynamic(&bot.role_tag)
+                    )));
+                    handle_lbl.add_css_class("milo-muted");
+                    handle_lbl.set_xalign(0.0);
+                    handle_lbl.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&handle_lbl);
+                    r.append(&col);
+                    b.set_child(Some(&r));
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let bid = bot.id.clone();
+                    let qr = q_record.clone();
+                    b.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        ww.close();
+                        let direct_cid = cc
+                            .state
+                            .borrow()
+                            .bot_conversations
+                            .iter()
+                            .find(|cv| !cv.kind.eq_ignore_ascii_case("GROUP") && cv.bot_id == bid)
+                            .map(|cv| cv.id.clone());
+                        if let Some(cid) = direct_cid {
+                            cc.open_bot_conversation(&cid);
+                        } else {
+                            {
+                                let mut st = cc.state.borrow_mut();
+                                st.active_dock = ActiveDock::Bot;
+                                st.viewing_bot_profile_id = Some(bid.clone());
+                                st.bot_view_mode = BotViewMode::Profile;
+                            }
+                            cc.refresh_all();
+                        }
+                    });
+                    rb.append(&b);
+                }
+            }
+
+            if !res.bot_messages.is_empty() {
+                let limit = if is_all { 3 } else { res.bot_messages.len() };
+                rb.append(&make_search_section_header(
+                    t("Bot 聊天记录", "Bot Messages"),
+                    if is_all && res.bots.is_empty() && res.bot_messages.len() > 3 {
+                        Some(res.bot_messages.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::Bots),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                for hit in res.bot_messages.iter().take(limit) {
+                    let b = Button::new();
+                    b.add_css_class("milo-sidebar-row");
+                    let r = GtkBox::new(Orientation::Horizontal, 8);
+                    if let Some(ref sp) = hit.speaker_bot {
+                        r.append(&bot_avatar_widget(
+                            &sp.avatar_style,
+                            &sp.avatar_color,
+                            24,
+                            is_dark,
+                        ));
+                    } else {
+                        r.append(&icon_widget(MiloIcon::Bot, 16, None, 1.8));
+                    }
+                    let col = GtkBox::new(Orientation::Vertical, 2);
+                    col.set_hexpand(true);
+                    let scope = if let Some(ref tt) = hit.topic_title {
+                        format!(" · #{tt}")
+                    } else if let Some(ref st) = hit.side_chat_title {
+                        format!(" · {st}")
+                    } else {
+                        String::new()
+                    };
+                    let head = Label::new(Some(&format!("{}{scope}", hit.conversation_title)));
+                    head.set_xalign(0.0);
+                    head.set_ellipsize(pango::EllipsizeMode::End);
+                    let snip = Label::new(Some(&format!("{}: {}", hit.sender_name, hit.snippet)));
+                    snip.add_css_class("milo-muted");
+                    snip.set_xalign(0.0);
+                    snip.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&head);
+                    col.append(&snip);
+                    r.append(&col);
+                    let now_ms = chrono::Utc::now().timestamp_millis();
+                    let ts_lbl = format_message_time(
+                        &hit.timestamp,
+                        hit.created_at_ms,
+                        &hit.bubble_id,
+                        now_ms,
+                    );
+                    let ts = Label::new(Some(&ts_lbl));
+                    ts.add_css_class("milo-muted");
+                    r.append(&ts);
+                    b.set_child(Some(&r));
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let cid = hit.conversation_id.clone();
+                    let tid = hit.topic_id.clone();
+                    let sid = hit.side_chat_id.clone();
+                    let qr = q_record.clone();
+                    b.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        ww.close();
+                        cc.open_bot_conversation_in_scope(
+                            &cid,
+                            tid.as_deref(),
+                            sid.as_deref(),
+                        );
+                    });
+                    rb.append(&b);
+                }
+            }
+
+            // 3. IMAGES (Visual 3-column card grid)
+            if !res.images.is_empty() {
+                let limit = if is_all { 6 } else { res.images.len() };
+                rb.append(&make_search_section_header(
+                    t("图像", "Images"),
+                    if is_all && res.images.len() > 6 {
+                        Some(res.images.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::Images),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                let grid = gtk4::FlowBox::new();
+                grid.set_max_children_per_line(3);
+                grid.set_min_children_per_line(2);
+                grid.set_homogeneous(true);
+                grid.set_row_spacing(8);
+                grid.set_column_spacing(8);
+                grid.set_selection_mode(gtk4::SelectionMode::None);
+
+                for img in res.images.iter().take(limit) {
+                    let card_btn = Button::new();
+                    card_btn.add_css_class("milo-card-flat");
+                    let v = GtkBox::new(Orientation::Vertical, 6);
+                    v.set_margin_top(4);
+                    v.set_margin_bottom(4);
+                    v.set_margin_start(4);
+                    v.set_margin_end(4);
+
+                    let has_local = img
+                        .local_path
+                        .as_deref()
+                        .map(|p| std::path::Path::new(p).exists())
+                        .unwrap_or(false);
+                    if has_local {
+                        if let Some(ref lp) = img.local_path {
+                            let pic = gtk4::Picture::for_filename(lp);
+                            pic.set_height_request(104);
+                            pic.set_can_shrink(true);
+                            v.append(&pic);
+                        }
+                    } else {
+                        let placeholder = GtkBox::new(Orientation::Vertical, 4);
+                        placeholder.set_height_request(86);
+                        placeholder.set_valign(Align::Center);
+                        placeholder.set_halign(Align::Center);
+                        placeholder.append(&icon_widget(MiloIcon::Image, 22, None, 1.85));
+                        v.append(&placeholder);
+                    }
+
+                    let badge = Label::new(Some(img.source.label()));
+                    badge.add_css_class("milo-badge");
+                    badge.set_halign(Align::Start);
+                    v.append(&badge);
+
+                    let tl = Label::new(Some(&img.title));
+                    tl.set_xalign(0.0);
+                    tl.set_ellipsize(pango::EllipsizeMode::End);
+                    v.append(&tl);
+
+                    let sub = Label::new(Some(&img.subtitle));
+                    sub.add_css_class("milo-muted");
+                    sub.set_xalign(0.0);
+                    sub.set_ellipsize(pango::EllipsizeMode::End);
+                    v.append(&sub);
+
+                    card_btn.set_child(Some(&v));
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let img_c = img.clone();
+                    let qr = q_record.clone();
+                    card_btn.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        ww.close();
+                        if img_c.local_path.is_some() || img_c.remote_path.is_some() {
+                            let att = Attachment {
+                                id: img_c.id.clone(),
+                                kind: "IMAGE".into(),
+                                name: if img_c.file_name.is_empty() {
+                                    img_c.title.clone()
+                                } else {
+                                    img_c.file_name.clone()
+                                },
+                                uri_string: img_c.local_path.clone(),
+                                remote_path: img_c.remote_path.clone(),
+                                local_file_path: img_c.local_path.clone(),
+                                ..Default::default()
+                            };
+                            cc.open_attachment_preview(att);
+                        } else if let Some(ref sid) = img_c.session_id {
+                            cc.select_session(sid);
+                        } else if let Some(ref cid) = img_c.bot_conversation_id {
+                            cc.open_bot_conversation_in_scope(
+                                cid,
+                                img_c.bot_topic_id.as_deref(),
+                                img_c.bot_side_chat_id.as_deref(),
+                            );
+                        }
+                    });
+                    grid.insert(&card_btn, -1);
+                }
+                rb.append(&grid);
+            }
+
+            // 4. DOCUMENTS
+            if !res.documents.is_empty() {
+                let limit = if is_all { 3 } else { res.documents.len() };
+                rb.append(&make_search_section_header(
+                    t("文档", "Documents"),
+                    if is_all && res.documents.len() > 3 {
+                        Some(res.documents.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::Documents),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                for doc in res.documents.iter().take(limit) {
+                    let b = Button::new();
+                    b.add_css_class("milo-sidebar-row");
+                    let r = GtkBox::new(Orientation::Horizontal, 8);
+                    r.append(&icon_widget(MiloIcon::File, 14, None, 1.8));
+                    let col = GtkBox::new(Orientation::Vertical, 1);
+                    col.set_hexpand(true);
+                    let l = Label::new(Some(&doc.title));
+                    l.set_xalign(0.0);
+                    l.set_ellipsize(pango::EllipsizeMode::End);
+                    let sub = Label::new(Some(&doc.subtitle));
+                    sub.add_css_class("milo-muted");
+                    sub.set_xalign(0.0);
+                    sub.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&l);
+                    col.append(&sub);
+                    r.append(&col);
+                    let ext = Label::new(Some(&doc.extension_badge));
+                    ext.add_css_class("milo-badge");
+                    r.append(&ext);
+                    b.set_child(Some(&r));
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let doc_c = doc.clone();
+                    let qr = q_record.clone();
+                    b.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        ww.close();
+                        if doc_c.local_path.is_some() || doc_c.remote_path.is_some() {
+                            let att = Attachment {
+                                id: doc_c.id.clone(),
+                                kind: "FILE".into(),
+                                name: doc_c.title.clone(),
+                                uri_string: doc_c.local_path.clone(),
+                                remote_path: doc_c.remote_path.clone(),
+                                local_file_path: doc_c.local_path.clone(),
+                                ..Default::default()
+                            };
+                            cc.open_attachment_preview(att);
+                        } else if let Some(ref sid) = doc_c.session_id {
+                            cc.select_session(sid);
+                        } else if let Some(ref cid) = doc_c.bot_conversation_id {
+                            cc.open_bot_conversation_in_scope(
+                                cid,
+                                doc_c.bot_topic_id.as_deref(),
+                                doc_c.bot_side_chat_id.as_deref(),
+                            );
+                        }
+                    });
+                    rb.append(&b);
+                }
+            }
+
+            // 5. PROJECTS
+            if !res.projects.is_empty() {
+                let limit = if is_all { 3 } else { res.projects.len() };
+                rb.append(&make_search_section_header(
+                    t("项目", "Projects"),
+                    if is_all && res.projects.len() > 3 {
+                        Some(res.projects.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::Projects),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                for p in res.projects.iter().take(limit) {
+                    let b = Button::new();
+                    b.add_css_class("milo-sidebar-row");
+                    let r = GtkBox::new(Orientation::Horizontal, 8);
+                    r.append(&icon_widget(MiloIcon::Folder, 14, None, 1.8));
+                    let col = GtkBox::new(Orientation::Vertical, 1);
+                    col.set_hexpand(true);
+                    let l = Label::new(Some(&p.name));
+                    l.set_xalign(0.0);
+                    l.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&l);
+                    let sub_txt = if p.subtitle.is_empty() {
+                        &p.workspace_path
+                    } else {
+                        &p.subtitle
+                    };
+                    if !sub_txt.is_empty() {
+                        let sub = Label::new(Some(sub_txt));
+                        sub.add_css_class("milo-muted");
+                        sub.set_xalign(0.0);
+                        sub.set_ellipsize(pango::EllipsizeMode::End);
+                        col.append(&sub);
+                    }
+                    r.append(&col);
+                    let br = Label::new(Some(&p.branch));
+                    br.add_css_class("milo-muted");
+                    r.append(&br);
+                    b.set_child(Some(&r));
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let pid = p.id.clone();
+                    let qr = q_record.clone();
+                    b.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        ww.close();
+                        cc.open_project_overview(&pid);
+                    });
+                    rb.append(&b);
+                }
+            }
+
+            // 6. TASKS
+            if !res.scheduled_tasks.is_empty() {
+                let limit = if is_all { 3 } else { res.scheduled_tasks.len() };
+                rb.append(&make_search_section_header(
+                    t("任务", "Tasks"),
+                    if is_all && res.scheduled_tasks.len() > 3 {
+                        Some(res.scheduled_tasks.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::Tasks),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                for tk in res.scheduled_tasks.iter().take(limit) {
+                    let b = Button::new();
+                    b.add_css_class("milo-sidebar-row");
+                    let r = GtkBox::new(Orientation::Horizontal, 8);
+                    r.append(&icon_widget(MiloIcon::Clock, 14, None, 1.8));
+                    let col = GtkBox::new(Orientation::Vertical, 1);
+                    col.set_hexpand(true);
+                    let l = Label::new(Some(&tk.title));
+                    l.set_xalign(0.0);
+                    l.set_ellipsize(pango::EllipsizeMode::End);
+                    let sub = Label::new(Some(&tk.prompt));
+                    sub.add_css_class("milo-muted");
+                    sub.set_xalign(0.0);
+                    sub.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&l);
+                    col.append(&sub);
+                    r.append(&col);
+                    let nxt = Label::new(Some(&localize_dynamic(&tk.next_run_label)));
+                    nxt.add_css_class("milo-muted");
+                    r.append(&nxt);
+                    b.set_child(Some(&r));
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let qr = q_record.clone();
+                    b.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        ww.close();
+                        cc.open_scheduled_tasks();
+                    });
+                    rb.append(&b);
+                }
+            }
+
+            // 7. MINI_PROGRAMS
+            if !res.mini_programs.is_empty() {
+                let limit = if is_all { 3 } else { res.mini_programs.len() };
+                rb.append(&make_search_section_header(
+                    t("小程序", "Mini Apps"),
+                    if is_all && res.mini_programs.len() > 3 {
+                        Some(res.mini_programs.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::MiniPrograms),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                for mp in res.mini_programs.iter().take(limit) {
+                    let b = Button::new();
+                    b.add_css_class("milo-sidebar-row");
+                    let r = GtkBox::new(Orientation::Horizontal, 8);
+                    r.append(&icon_widget(MiloIcon::MiniProgram, 14, None, 1.8));
+                    let col = GtkBox::new(Orientation::Vertical, 1);
+                    col.set_hexpand(true);
+                    let l = Label::new(Some(t(mp.name_zh, mp.name_en)));
+                    l.set_xalign(0.0);
+                    let sub = Label::new(Some(t(mp.summary_zh, mp.summary_en)));
+                    sub.add_css_class("milo-muted");
+                    sub.set_xalign(0.0);
+                    sub.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&l);
+                    col.append(&sub);
+                    r.append(&col);
+                    let tag = Label::new(Some(t(mp.category_zh, mp.category_en)));
+                    tag.add_css_class("milo-badge");
+                    r.append(&tag);
+                    b.set_child(Some(&r));
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let qr = q_record.clone();
+                    b.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        ww.close();
+                        {
+                            let mut st = cc.state.borrow_mut();
+                            st.active_dock = ActiveDock::Panel;
+                            st.panel_section = PanelSection::Workspaces;
+                        }
+                        cc.refresh_all();
+                    });
+                    rb.append(&b);
+                }
+            }
+
+            // 8. TOOLS (Studios + Plugins)
+            if !res.tools.is_empty() {
+                let limit = if is_all { 4 } else { res.tools.len() };
+                rb.append(&make_search_section_header(
+                    t("工具", "Tools"),
+                    if is_all && res.tools.len() > 4 {
+                        Some(res.tools.len())
+                    } else {
+                        None
+                    },
+                    Some(SearchCategory::Tools),
+                    ac.clone(),
+                    rf.clone(),
+                ));
+                for tool in res.tools.iter().take(limit) {
+                    let b = Button::new();
+                    b.add_css_class("milo-sidebar-row");
+                    let r = GtkBox::new(Orientation::Horizontal, 8);
+                    let ic = match tool.kind {
+                        SearchToolKind::Plugin => MiloIcon::Plugin,
+                        SearchToolKind::Studio => match tool.target_id.as_str() {
+                            "feat_drawing" => MiloIcon::Drawing,
+                            "feat_voice" => MiloIcon::Voice,
+                            "feat_sandbox" => MiloIcon::Code,
+                            "feat_research" => MiloIcon::Globe,
+                            _ => MiloIcon::Sparkle,
+                        },
+                    };
+                    r.append(&icon_widget(ic, 14, None, 1.8));
+                    let col = GtkBox::new(Orientation::Vertical, 1);
+                    col.set_hexpand(true);
+                    let l = Label::new(Some(&localize_dynamic(&tool.title)));
+                    l.set_xalign(0.0);
+                    let sub = Label::new(Some(&localize_dynamic(&tool.subtitle)));
+                    sub.add_css_class("milo-muted");
+                    sub.set_xalign(0.0);
+                    sub.set_ellipsize(pango::EllipsizeMode::End);
+                    col.append(&l);
+                    col.append(&sub);
+                    r.append(&col);
+                    let badge = Label::new(Some(&tool.badge));
+                    badge.add_css_class(if tool.is_enabled && tool.kind == SearchToolKind::Plugin {
+                        "milo-badge-success"
+                    } else {
+                        "milo-badge"
+                    });
+                    r.append(&badge);
+                    b.set_child(Some(&r));
+
+                    let cc = c.clone();
+                    let ww = w.clone();
+                    let rf_t = rf.clone();
+                    let tool_c = tool.clone();
+                    let qr = q_record.clone();
+                    b.connect_clicked(move |_| {
+                        cc.state.borrow_mut().record_recent_search(&qr);
+                        match tool_c.kind {
+                            SearchToolKind::Studio => {
+                                ww.close();
+                                {
+                                    let mut st = cc.state.borrow_mut();
+                                    st.active_dock = ActiveDock::Panel;
+                                    st.panel_section = PanelSection::Workspaces;
+                                }
+                                cc.refresh_all();
+                            }
+                            SearchToolKind::Plugin => {
+                                let next = !tool_c.is_enabled;
+                                cc.daemon.fire_rpc(
+                                    "plugins.toggle",
+                                    json!({ "pluginId": tool_c.target_id, "isEnabled": next }),
+                                );
+                                {
+                                    let mut st = cc.state.borrow_mut();
+                                    if let Some(p) = st.plugins.iter_mut().find(|p| p.id == tool_c.target_id) {
+                                        p.is_enabled = next;
+                                    }
+                                }
+                                cc.show_toast(if next {
+                                    t("已启用插件", "Plugin enabled")
+                                } else {
+                                    t("已停用插件", "Plugin disabled")
+                                });
+                                if let Some(f) = rf_t.borrow().as_ref() {
+                                    f();
+                                }
+                            }
+                        }
+                    });
+                    rb.append(&b);
+                }
             }
         })
     };
 
-    populate(String::new());
-    let pop_c = populate.clone();
-    entry.connect_changed(move |e| pop_c(e.text().to_string()));
+    *render_fn.borrow_mut() = Some(rebuild.clone());
+
+    let rf_filter = render_fn.clone();
+    let ac_filter = active_cat.clone();
+    let af_filter = active_filters.clone();
+    filter_btn.connect_clicked(move |_| {
+        let cat = *ac_filter.borrow();
+        {
+            let mut f = af_filter.borrow_mut();
+            match cat {
+                SearchCategory::All | SearchCategory::Chats => {
+                    f.include_archived_chats = !f.include_archived_chats;
+                }
+                SearchCategory::Bots => {
+                    f.bot_scope = match f.bot_scope {
+                        SearchBotScopeFilter::All => SearchBotScopeFilter::ContactsOnly,
+                        SearchBotScopeFilter::ContactsOnly => SearchBotScopeFilter::MessagesOnly,
+                        SearchBotScopeFilter::MessagesOnly => SearchBotScopeFilter::All,
+                    };
+                }
+                SearchCategory::Images => {
+                    f.image_scope = match f.image_scope {
+                        SearchImageScopeFilter::All => SearchImageScopeFilter::StudioOnly,
+                        SearchImageScopeFilter::StudioOnly => SearchImageScopeFilter::ConversationOnly,
+                        SearchImageScopeFilter::ConversationOnly => SearchImageScopeFilter::All,
+                    };
+                }
+                SearchCategory::Tools => {
+                    f.tool_scope = match f.tool_scope {
+                        SearchToolScopeFilter::All => SearchToolScopeFilter::StudiosOnly,
+                        SearchToolScopeFilter::StudiosOnly => SearchToolScopeFilter::EnabledPluginsOnly,
+                        SearchToolScopeFilter::EnabledPluginsOnly => SearchToolScopeFilter::All,
+                    };
+                }
+                _ => {}
+            }
+        }
+        if let Some(func) = rf_filter.borrow().as_ref() {
+            func();
+        }
+    });
+
+    let en_clear = entry.clone();
+    clear_btn.connect_clicked(move |_| {
+        en_clear.set_text("");
+        en_clear.grab_focus();
+    });
+
+    let rf_change = render_fn.clone();
+    entry.connect_changed(move |_| {
+        if let Some(f) = rf_change.borrow().as_ref() {
+            f();
+        }
+    });
+
+    let c_act = ctrl.clone();
+    entry.connect_activate(move |e| {
+        let txt = e.text().to_string();
+        c_act.state.borrow_mut().record_recent_search(&txt);
+    });
+
+    rebuild();
     win.present();
     entry.grab_focus();
 }
@@ -1134,7 +2261,7 @@ pub fn open_pair_confirm_dialog(ctrl: &Rc<AppController>, offer: PairingOffer, r
     let win = Window::builder()
         .transient_for(&ctrl.window)
         .modal(true)
-        .title("确认连接远程宿主机")
+        .title(t("确认连接远程宿主机", "Confirm Remote Host Pairing"))
         .default_width(440)
         .build();
     win.add_css_class("milo-window");
@@ -1152,24 +2279,30 @@ pub fn open_pair_confirm_dialog(ctrl: &Rc<AppController>, offer: PairingOffer, r
         .and_then(|v| v.first())
         .or_else(|| offer.ep.as_ref().and_then(|v| v.first()))
         .map(|s| s.as_str())
-        .unwrap_or("中继节点");
+        .unwrap_or_else(|| t("中继节点", "Relay Node"));
     let pk_prefix: String = offer.pk.chars().take(14).collect();
 
-    let msg = Label::new(Some(&format!(
-        "目标主机：{host_name}\n节点：{ep}\n公钥指纹前缀：{pk_prefix}…\n\n仅在你信任此宿主机时确认配对。"
-    )));
+    let msg = Label::new(Some(&if is_english() {
+        format!(
+            "Target Host: {host_name}\nEndpoint: {ep}\nPublic Key Prefix: {pk_prefix}…\n\nConfirm pairing only if you trust this host."
+        )
+    } else {
+        format!(
+            "目标主机：{host_name}\n节点：{ep}\n公钥指纹前缀：{pk_prefix}…\n\n仅在你信任此宿主机时确认配对。"
+        )
+    }));
     msg.set_wrap(true);
     msg.set_xalign(0.0);
     bx.append(&msg);
 
     let row = GtkBox::new(Orientation::Horizontal, 8);
     row.set_halign(Align::End);
-    let cancel = Button::with_label("取消");
+    let cancel = Button::with_label(t("取消", "Cancel"));
     cancel.add_css_class("milo-pill-btn");
     let wc = win.clone();
     cancel.connect_clicked(move |_| wc.close());
 
-    let confirm = Button::with_label("信任并配对");
+    let confirm = Button::with_label(t("信任并配对", "Trust & Pair"));
     confirm.add_css_class("milo-primary-btn");
     let c = ctrl.clone();
     let ws = win.clone();
@@ -1196,15 +2329,22 @@ pub fn open_pair_confirm_dialog(ctrl: &Rc<AppController>, offer: PairingOffer, r
                             device_token: Some(tok),
                             pinned_host_pub_key: pinned_pk,
                         });
-                        c2.show_toast("已安全连接到远程宿主机");
-                    } else if ex.pending_approval {
-                        c2.show_toast(&format!(
-                            "请在目标主机确认审批（验证码 {}）",
-                            ex.approval_code.unwrap_or_default()
+                        c2.show_toast(t(
+                            "已安全连接到远程宿主机",
+                            "Securely connected to remote host",
                         ));
+                    } else if ex.pending_approval {
+                        let code = ex.approval_code.unwrap_or_default();
+                        c2.show_toast(&if is_english() {
+                            format!("Please approve on the target host (Code {code})")
+                        } else {
+                            format!("请在目标主机确认审批（验证码 {code}）")
+                        });
                     }
                 }
-                Ok(Err(e)) => c2.show_toast(&format!("配对失败：{e}")),
+                Ok(Err(e)) => {
+                    c2.show_toast(&format!("{}{e}", t("配对失败：", "Pairing failed: ")))
+                }
                 Err(_) => {}
             }
         });

@@ -16,7 +16,7 @@ public enum MiloProjectMenuBuilder {
         return [
             .item(
                 id: "open_overview",
-                title: "项目概览",
+                title: L("项目概览", "Project Overview"),
                 icon: .PANEL,
                 shortcutHint: "G",
                 shortcutKey: "g"
@@ -25,35 +25,35 @@ public enum MiloProjectMenuBuilder {
             },
             .item(
                 id: "dock_pin",
-                title: isDocked ? "从导航栏取消固定" : "固定到导航栏",
+                title: isDocked ? L("从导航栏取消固定", "Unpin from Rail") : L("固定到导航栏", "Pin to Rail"),
                 icon: isDocked ? .UNPIN : .PIN
             ) {
                 if isDocked {
                     if store.unpinDockItem("dock_\(project.id)") {
-                        store.showToast("已从左侧导航栏取消固定「\(project.name)」")
+                        store.showToast(L("已从左侧导航栏取消固定「\(project.name)」", "Unpinned \"\(project.name)\" from rail"))
                     }
                 } else if let tile = store.state.pinnableTiles.first(where: { $0.kind == .PROJECT && $0.targetId == project.id }) {
                     if store.pinTileToDock(tile) {
-                        store.showToast("已固定「\(project.name)」到左侧导航栏")
+                        store.showToast(L("已固定「\(project.name)」到左侧导航栏", "Pinned \"\(project.name)\" to rail"))
                     } else {
-                        store.showToast("导航栏已满 \(SeedData.maxDockItems) 项，请先右键取消固定一项")
+                        store.showToast(L("导航栏已满 \(SeedData.maxDockItems) 项，请先右键取消固定一项", "Navigation rail is full (max \(SeedData.maxDockItems)); unpin an item first"))
                     }
                 }
             },
             .divider(id: "div_0"),
             .item(
                 id: "pin",
-                title: project.isPinned ? "取消置顶" : "置顶",
+                title: project.isPinned ? L("取消置顶", "Unpin") : L("置顶", "Pin"),
                 icon: project.isPinned ? .UNPIN : .PIN,
                 shortcutHint: "P",
                 shortcutKey: "p"
             ) {
                 let pinned = store.toggleProjectPinned(project.id)
-                store.showToast(pinned ? "已置顶「\(project.name)」" : "已取消置顶「\(project.name)」")
+                store.showToast(pinned ? L("已置顶「\(project.name)」", "Pinned \"\(project.name)\"") : L("已取消置顶「\(project.name)」", "Unpinned \"\(project.name)\""))
             },
             .item(
                 id: "edit",
-                title: "编辑",
+                title: L("编辑", "Edit"),
                 icon: .SETTINGS,
                 shortcutHint: "E",
                 shortcutKey: "e",
@@ -62,7 +62,7 @@ public enum MiloProjectMenuBuilder {
             .divider(id: "div_1"),
             .submenu(
                 id: "sections",
-                title: "分区",
+                title: L("分区", "Section"),
                 icon: .LIST_SECTIONS,
                 children: sectionSubmenuEntries(
                     for: project,
@@ -73,7 +73,7 @@ public enum MiloProjectMenuBuilder {
             ),
             .item(
                 id: "finder",
-                title: "在 Finder 中显示",
+                title: L("在 Finder 中显示", "Show in Finder"),
                 icon: .FOLDER,
                 shortcutHint: "O",
                 shortcutKey: "o"
@@ -89,22 +89,22 @@ public enum MiloProjectMenuBuilder {
             .divider(id: "div_2"),
             .item(
                 id: "archive_chats",
-                title: "归档聊天",
+                title: L("归档聊天", "Archive Chats"),
                 icon: .ARCHIVE,
                 shortcutHint: "A",
                 shortcutKey: "a"
             ) {
                 let count = store.archiveProjectSessions(project.id)
                 if count > 0 {
-                    store.showToast("已归档「\(project.name)」下的 \(count) 个聊天")
+                    store.showToast(L("已归档「\(project.name)」下的 \(count) 个聊天", "Archived \(count) chat(s) in \"\(project.name)\""))
                 } else {
-                    store.showToast("「\(project.name)」下暂无可归档的聊天")
+                    store.showToast(L("「\(project.name)」下暂无可归档的聊天", "No chats to archive in \"\(project.name)\""))
                 }
             },
             .divider(id: "div_3"),
             .item(
                 id: "remove_project",
-                title: "移除项目",
+                title: L("移除项目", "Remove Project"),
                 icon: .CLOSE,
                 isDestructive: true,
                 action: onRemoveProject
@@ -120,21 +120,22 @@ public enum MiloProjectMenuBuilder {
     ) -> [MiloContextMenuEntry] {
         let currentSection = store.effectiveProjectSection(project)
         var items: [MiloContextMenuEntry] = store.projectSectionNames().map { sec in
-            .item(
+            let displaySec = sec == "项目" ? L("项目", "Projects") : MiloL10n.localize(sec)
+            return .item(
                 id: "sec_\(sec)",
-                title: sec,
+                title: displaySec,
                 icon: nil,
                 isSelected: currentSection == sec
             ) {
                 store.setProjectSection(project.id, sectionName: sec)
-                store.showToast("已移入分区「\(sec)」")
+                store.showToast(L("已移入分区「\(displaySec)」", "Moved to section \"\(displaySec)\""))
             }
         }
         items.append(.divider(id: "sec_div_create"))
         items.append(
             .item(
                 id: "sec_new",
-                title: "新建分区…",
+                title: L("新建分区…", "New Section…"),
                 icon: .PLUS,
                 action: onCreateSection
             )
@@ -159,7 +160,7 @@ public enum MiloSessionMenuBuilder {
         [
             .item(
                 id: "rename",
-                title: "重命名",
+                title: L("重命名", "Rename"),
                 icon: .EDIT,
                 shortcutHint: "R",
                 shortcutKey: "r",
@@ -167,27 +168,27 @@ public enum MiloSessionMenuBuilder {
             ),
             .item(
                 id: "pin",
-                title: session.isPinned ? "取消置顶" : "置顶",
+                title: session.isPinned ? L("取消置顶", "Unpin") : L("置顶", "Pin"),
                 icon: session.isPinned ? .UNPIN : .PIN,
                 shortcutHint: "P",
                 shortcutKey: "p"
             ) {
                 let pinned = store.toggleSessionPinned(session.id)
-                store.showToast(pinned ? "已置顶聊天" : "已取消置顶")
+                store.showToast(pinned ? L("已置顶聊天", "Pinned chat") : L("已取消置顶", "Unpinned chat"))
             },
             .item(
                 id: "unread",
-                title: session.hasUnreadCompletion ? "标记为已读" : "标记为未读",
+                title: session.hasUnreadCompletion ? L("标记为已读", "Mark as Read") : L("标记为未读", "Mark as Unread"),
                 icon: session.hasUnreadCompletion ? .EYE_OFF : .EYE,
                 shortcutHint: "U",
                 shortcutKey: "u"
             ) {
                 let unread = store.toggleSessionUnread(session.id)
-                store.showToast(unread ? "已标记为未读" : "已标记为已读")
+                store.showToast(unread ? L("已标记为未读", "Marked as unread") : L("已标记为已读", "Marked as read"))
             },
             .submenu(
                 id: "project",
-                title: "项目",
+                title: L("项目", "Project"),
                 icon: .FOLDER_INPUT,
                 children: projectSubmenuEntries(
                     for: session,
@@ -197,7 +198,7 @@ public enum MiloSessionMenuBuilder {
             ),
             .submenu(
                 id: "section",
-                title: "分区",
+                title: L("分区", "Section"),
                 icon: .LIST_SECTIONS,
                 children: sectionSubmenuEntries(
                     for: session,
@@ -208,7 +209,7 @@ public enum MiloSessionMenuBuilder {
             .divider(id: "div_1"),
             .submenu(
                 id: "branch",
-                title: "创建聊天分支",
+                title: L("创建聊天分支", "Fork Chat"),
                 icon: .BRANCH_SPLIT,
                 children: branchSubmenuEntries(
                     for: session,
@@ -219,7 +220,7 @@ public enum MiloSessionMenuBuilder {
             .divider(id: "div_2"),
             .item(
                 id: "share",
-                title: "分享",
+                title: L("分享", "Share"),
                 icon: .SHARE_UP
             ) {
                 #if canImport(AppKit)
@@ -228,14 +229,14 @@ public enum MiloSessionMenuBuilder {
             },
             .submenu(
                 id: "copy",
-                title: "复制",
+                title: L("复制", "Copy"),
                 icon: .COPY,
                 children: copySubmenuEntries(for: session, store: store)
             ),
             .divider(id: "div_3"),
             .item(
                 id: "open_window",
-                title: "在新窗口中打开",
+                title: L("在新窗口中打开", "Open in New Window"),
                 icon: .WINDOW_PLUS,
                 shortcutHint: "W",
                 shortcutKey: "w"
@@ -247,27 +248,27 @@ public enum MiloSessionMenuBuilder {
             .divider(id: "div_4"),
             .item(
                 id: "lock",
-                title: session.isLocked ? "解锁聊天" : "锁定保护",
+                title: session.isLocked ? L("解锁聊天", "Unlock Chat") : L("锁定保护", "Lock Chat"),
                 icon: .LOCK,
                 shortcutHint: "L",
                 shortcutKey: "l"
             ) {
                 let locked = store.toggleSessionLocked(session.id)
-                store.showToast(locked ? "已锁定保护，禁止误删" : "已解除锁定")
+                store.showToast(locked ? L("已锁定保护，禁止误删", "Locked against deletion") : L("已解除锁定", "Unlocked chat"))
             },
             .item(
                 id: "archive",
-                title: session.isArchived ? "恢复归档" : "归档",
+                title: session.isArchived ? L("恢复归档", "Unarchive") : L("归档", "Archive"),
                 icon: .ARCHIVE,
                 shortcutHint: "A",
                 shortcutKey: "a"
             ) {
                 let archived = store.toggleSessionArchived(session.id)
-                store.showToast(archived ? "已归档聊天" : "已恢复聊天")
+                store.showToast(archived ? L("已归档聊天", "Archived chat") : L("已恢复聊天", "Restored chat"))
             },
             .item(
                 id: "delete_forever",
-                title: "永久删除",
+                title: L("永久删除", "Delete Forever"),
                 icon: .TRASH,
                 isDestructive: true,
                 action: onDeleteForever
@@ -283,12 +284,12 @@ public enum MiloSessionMenuBuilder {
         var items: [MiloContextMenuEntry] = [
             .item(
                 id: "proj_none",
-                title: "无项目",
+                title: L("无项目", "No Project"),
                 icon: nil,
                 isSelected: session.projectId == nil
             ) {
                 _ = store.moveSessionToProject(session.id, targetProjectId: nil)
-                store.showToast("已移出项目文件夹")
+                store.showToast(L("已移出项目文件夹", "Removed from project folder"))
             }
         ]
         if !store.state.projects.isEmpty {
@@ -302,7 +303,7 @@ public enum MiloSessionMenuBuilder {
                         isSelected: session.projectId == proj.id
                     ) {
                         _ = store.moveSessionToProject(session.id, targetProjectId: proj.id)
-                        store.showToast("已移入「\(proj.name)」")
+                        store.showToast(L("已移入「\(proj.name)」", "Moved to \"\(proj.name)\""))
                     }
                 )
             }
@@ -311,7 +312,7 @@ public enum MiloSessionMenuBuilder {
         items.append(
             .item(
                 id: "proj_create",
-                title: "新建项目…",
+                title: L("新建项目…", "New Project…"),
                 icon: .PLUS,
                 action: onCreateProjectAndMove
             )
@@ -326,21 +327,22 @@ public enum MiloSessionMenuBuilder {
     ) -> [MiloContextMenuEntry] {
         let current = store.effectiveSessionSection(session)
         var items: [MiloContextMenuEntry] = store.sessionSectionNames().map { sec in
-            .item(
+            let displaySec = sec == "聊天" ? L("聊天", "Chats") : MiloL10n.localize(sec)
+            return .item(
                 id: "ssec_\(sec)",
-                title: sec,
+                title: displaySec,
                 icon: nil,
                 isSelected: current == sec
             ) {
                 _ = store.setSessionSection(session.id, sectionName: sec)
-                store.showToast("已归入分区「\(sec)」")
+                store.showToast(L("已归入分区「\(displaySec)」", "Moved to section \"\(displaySec)\""))
             }
         }
         items.append(.divider(id: "ssec_div_new"))
         items.append(
             .item(
                 id: "ssec_create",
-                title: "新建分区…",
+                title: L("新建分区…", "New Section…"),
                 icon: .PLUS,
                 action: onCreateSessionSection
             )
@@ -356,7 +358,7 @@ public enum MiloSessionMenuBuilder {
         var items: [MiloContextMenuEntry] = [
             .item(
                 id: "branch_here",
-                title: "直接创建聊天分支",
+                title: L("直接创建聊天分支", "Fork Chat Here"),
                 icon: .BRANCH_SPLIT
             ) {
                 _ = store.forkSessionFromMessage(
@@ -364,14 +366,14 @@ public enum MiloSessionMenuBuilder {
                     upToMessageId: nil,
                     targetProjectId: session.projectId
                 )
-                store.showToast("已创建聊天分支")
+                store.showToast(L("已创建聊天分支", "Forked chat"))
             }
         ]
         if session.projectId != nil {
             items.append(
                 .item(
                     id: "branch_standalone",
-                    title: "分支为独立聊天",
+                    title: L("分支为独立聊天", "Fork as Standalone Chat"),
                     icon: .BRANCH_SPLIT
                 ) {
                     _ = store.forkSessionFromMessage(
@@ -379,7 +381,7 @@ public enum MiloSessionMenuBuilder {
                         upToMessageId: nil,
                         targetProjectId: nil
                     )
-                    store.showToast("已创建独立聊天分支")
+                    store.showToast(L("已创建独立聊天分支", "Forked standalone chat"))
                 }
             )
         }
@@ -387,7 +389,7 @@ public enum MiloSessionMenuBuilder {
         items.append(
             .item(
                 id: "branch_advanced",
-                title: "选择消息节点分叉…",
+                title: L("选择消息节点分叉…", "Fork From Message…"),
                 icon: .FORK,
                 action: onOpenAdvancedForkSheet
             )
@@ -403,39 +405,39 @@ public enum MiloSessionMenuBuilder {
         return [
             .item(
                 id: "copy_last",
-                title: "复制最后一条回复",
+                title: L("复制最后一条回复", "Copy Last Reply"),
                 icon: .CHAT
             ) {
                 #if canImport(AppKit)
-                MiloWorkspaceLauncher.copyToClipboard(lastReply, toastMessage: "已复制最后一条回复", store: store)
+                MiloWorkspaceLauncher.copyToClipboard(lastReply, toastMessage: L("已复制最后一条回复", "Copied last reply"), store: store)
                 #endif
             },
             .item(
                 id: "copy_markdown",
-                title: "复制完整对话",
+                title: L("复制完整对话", "Copy Full Thread"),
                 icon: .FILE
             ) {
                 #if canImport(AppKit)
                 let md = store.exportSessionMarkdown(session.id)
-                MiloWorkspaceLauncher.copyToClipboard(md, toastMessage: "已复制完整 Markdown 对话", store: store)
+                MiloWorkspaceLauncher.copyToClipboard(md, toastMessage: L("已复制完整 Markdown 对话", "Copied full Markdown thread"), store: store)
                 #endif
             },
             .item(
                 id: "copy_title",
-                title: "复制聊天标题",
+                title: L("复制聊天标题", "Copy Title"),
                 icon: .SELECT_TEXT
             ) {
                 #if canImport(AppKit)
-                MiloWorkspaceLauncher.copyToClipboard(session.title, toastMessage: "已复制聊天标题", store: store)
+                MiloWorkspaceLauncher.copyToClipboard(session.title, toastMessage: L("已复制聊天标题", "Copied chat title"), store: store)
                 #endif
             },
             .item(
                 id: "copy_id",
-                title: "复制会话 ID",
+                title: L("复制会话 ID", "Copy Session ID"),
                 icon: .CODE
             ) {
                 #if canImport(AppKit)
-                MiloWorkspaceLauncher.copyToClipboard(session.id, toastMessage: "已复制会话 ID", store: store)
+                MiloWorkspaceLauncher.copyToClipboard(session.id, toastMessage: L("已复制会话 ID", "Copied session ID"), store: store)
                 #endif
             }
         ]
@@ -482,6 +484,7 @@ public struct SidebarView: View {
     @State private var creatingSideChatTarget: SideChatCreateTarget? = nil
     @State private var deletingBotConv: BotConversation? = nil
     @State private var deletingBotContact: BotContact? = nil
+    @State private var clockTickMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
 
     public init(
         store: AppStore,
@@ -545,26 +548,26 @@ public struct SidebarView: View {
                 .buttonStyle(.miloPlain)
                 .popover(isPresented: $showAppMenuPopover, arrowEdge: .bottom) {
                     VStack(spacing: 2) {
-                        MiloPopoverMenuRow(title: "新聊天", subtitle: "⌘N", leading: {
+                        MiloPopoverMenuRow(title: L("新聊天", "New Chat"), subtitle: "⌘N", leading: {
                             MiloIconView(.NEW_CHAT, size: 15).foregroundStyle(palette.textSecondary)
                         }) {
                             showAppMenuPopover = false
                             store.openOrReuseBlankStandaloneSession()
                         }
-                        MiloPopoverMenuRow(title: "新建研发项目…", leading: {
+                        MiloPopoverMenuRow(title: L("新建研发项目…", "New Project…"), leading: {
                             MiloIconView(.FOLDER, size: 15).foregroundStyle(palette.textSecondary)
                         }) {
                             showAppMenuPopover = false
                             onCreateProject()
                         }
-                        MiloPopoverMenuRow(title: "全局搜索", subtitle: "⌘K", leading: {
+                        MiloPopoverMenuRow(title: L("全局搜索", "Global Search"), subtitle: "⌘K", leading: {
                             MiloIconView(.SEARCH, size: 15).foregroundStyle(palette.textSecondary)
                         }) {
                             showAppMenuPopover = false
                             store.setSearchModalOpen(true)
                         }
                         Rectangle().fill(palette.border).frame(height: 1).padding(.vertical, 3)
-                        MiloPopoverMenuRow(title: "偏好设置…", subtitle: "⌘,", leading: {
+                        MiloPopoverMenuRow(title: L("偏好设置…", "Preferences…"), subtitle: "⌘,", leading: {
                             MiloIconView(.SETTINGS, size: 15).foregroundStyle(palette.textSecondary)
                         }) {
                             showAppMenuPopover = false
@@ -584,7 +587,7 @@ public struct SidebarView: View {
                             icon: .BACK,
                             size: 13,
                             isDisabled: !store.canGoBackSession,
-                            helpText: "上一个会话"
+                            helpText: L("上一个会话", "Previous Chat")
                         ) {
                             store.goBackSession()
                         }
@@ -592,7 +595,7 @@ public struct SidebarView: View {
                             icon: .CHEVRON_RIGHT,
                             size: 13,
                             isDisabled: !store.canGoForwardSession,
-                            helpText: "下一个会话"
+                            helpText: L("下一个会话", "Next Chat")
                         ) {
                             store.goForwardSession()
                         }
@@ -601,7 +604,7 @@ public struct SidebarView: View {
                             icon: .LIST_FILTER,
                             size: 14,
                             isActive: activityFilterOnly,
-                            helpText: "活动视图：查看未读、进行中或待回复的聊天"
+                            helpText: L("活动视图：查看未读、进行中或待回复的聊天", "Activity filter: unread, running, or pending chats")
                         ) {
                             activityFilterOnly.toggle()
                         }
@@ -610,7 +613,7 @@ public struct SidebarView: View {
                             icon: .SEARCH,
                             size: 14,
                             isActive: showBotSearch || !state.botSearchQuery.isEmpty,
-                            helpText: "搜索助手、群聊或职责"
+                            helpText: L("搜索助手、群聊或职责", "Search bots, groups, or roles")
                         ) {
                             if showBotSearch || !state.botSearchQuery.isEmpty {
                                 botSearchFocused = false
@@ -628,19 +631,19 @@ public struct SidebarView: View {
                             icon: .PLUS,
                             size: 15,
                             isActive: showBotCreatePopover,
-                            helpText: "创建助手或群聊"
+                            helpText: L("创建助手或群聊", "Create bot or group chat")
                         ) {
                             showBotCreatePopover.toggle()
                         }
                         .popover(isPresented: $showBotCreatePopover, arrowEdge: .bottom) {
                             VStack(spacing: 2) {
-                                MiloPopoverMenuRow(title: "创建助手", leading: {
+                                MiloPopoverMenuRow(title: L("创建助手", "New Bot"), leading: {
                                     MiloIconView(.BOT, size: 15).foregroundStyle(palette.textSecondary)
                                 }) {
                                     showBotCreatePopover = false
                                     onCreateBotOrGroup(false)
                                 }
-                                MiloPopoverMenuRow(title: "创建群聊", leading: {
+                                MiloPopoverMenuRow(title: L("创建群聊", "New Group Chat"), leading: {
                                     MiloIconView(.USERS, size: 15).foregroundStyle(palette.textSecondary)
                                 }) {
                                     showBotCreatePopover = false
@@ -654,7 +657,7 @@ public struct SidebarView: View {
                         }
                     }
 
-                    MiloIconButton(icon: .PANEL_LEFT, size: 15, helpText: "收起列表栏 (⌘B)") {
+                    MiloIconButton(icon: .PANEL_LEFT, size: 15, helpText: L("收起列表栏 (⌘B)", "Toggle Sidebar (⌘B)")) {
                         store.toggleSidebar()
                     }
                 }
@@ -668,7 +671,7 @@ public struct SidebarView: View {
                     HStack(spacing: 7) {
                         MiloIconView(.SEARCH, size: 14)
                             .foregroundStyle(palette.textMuted)
-                        TextField("搜索助手、群聊或职责…", text: Binding(
+                        TextField(L("搜索助手、群聊或职责…", "Search bots, groups, or roles…"), text: Binding(
                             get: { state.botSearchQuery },
                             set: { store.setBotSearchQuery($0) }
                         ))
@@ -705,10 +708,10 @@ public struct SidebarView: View {
                 }
 
                 HStack(spacing: 2) {
-                    botSegmentBtn("消息", badge: totalUnreadBots > 0 ? totalUnreadBots : nil, active: state.activeBotSubTab == .MESSAGES) {
+                    botSegmentBtn(L("消息", "Messages"), badge: totalUnreadBots > 0 ? totalUnreadBots : nil, active: state.activeBotSubTab == .MESSAGES) {
                         store.selectBotSubTab(.MESSAGES)
                     }
-                    botSegmentBtn("联系人", badge: nil, active: state.activeBotSubTab == .CONTACTS) {
+                    botSegmentBtn(L("联系人", "Contacts"), badge: nil, active: state.activeBotSubTab == .CONTACTS) {
                         store.selectBotSubTab(.CONTACTS)
                     }
                 }
@@ -721,10 +724,10 @@ public struct SidebarView: View {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 4) {
                             ForEach([
-                                (BotListFilter.ALL, "全部"),
-                                (.ACTION_NEEDED, "待处理"),
-                                (.GROUPS, "群聊"),
-                                (.BY_HOST, "按主机")
+                                (BotListFilter.ALL, L("全部", "All")),
+                                (.ACTION_NEEDED, L("待处理", "Action")),
+                                (.GROUPS, L("群聊", "Groups")),
+                                (.BY_HOST, L("按主机", "By Host"))
                             ], id: \.0) { filter, label in
                                 let active = state.botListFilter == filter
                                 Button(label) {
@@ -751,7 +754,7 @@ public struct SidebarView: View {
                 }
             } else if isChatSidebarMode {
                 SidebarPrimaryActionButton(
-                    title: "新聊天",
+                    title: L("新聊天", "New Chat"),
                     icon: .NEW_CHAT
                 ) {
                     store.openOrReuseBlankStandaloneSession()
@@ -763,10 +766,10 @@ public struct SidebarView: View {
             if activityFilterOnly && isChatSidebarMode {
                 HStack(alignment: .top, spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("活动视图")
+                        Text(L("活动视图", "Activity View"))
                             .font(.system(size: MiloTypography.sm, weight: .semibold))
                             .foregroundStyle(palette.textPrimary)
-                        Text("查看未读、进行中或待回复的聊天")
+                        Text(L("查看未读、进行中或待回复的聊天", "Showing unread, running, or pending chats"))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textSecondary)
                     }
@@ -810,12 +813,26 @@ public struct SidebarView: View {
         }
         .frame(width: sidebarWidth)
         .miloSidebarContextHost()
-        .background(palette.bgSidebar.ignoresSafeArea(.container, edges: .top))
+        .background {
+            ZStack {
+                Rectangle().fill(.ultraThinMaterial)
+                palette.bgSidebar.opacity(palette.isDark ? 0.84 : 0.86)
+            }
+            .ignoresSafeArea(.container, edges: .top)
+        }
         .overlay(alignment: .trailing) {
             Rectangle()
-                .fill(palette.border)
-                .frame(width: 1)
+                .fill(palette.border.opacity(0.55))
+                .frame(width: 0.5)
                 .ignoresSafeArea(.container, edges: .top)
+        }
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 30_000_000_000)
+                if !Task.isCancelled {
+                    clockTickMs = Int64(Date().timeIntervalSince1970 * 1000)
+                }
+            }
         }
         .sheet(isPresented: $showCreateProjectAndMoveSheet) {
             ZStack(alignment: .topTrailing) {
@@ -830,6 +847,7 @@ public struct SidebarView: View {
                 ToastOverlayView(store: store).zIndex(99)
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .sheet(item: $editingProject) { proj in
@@ -840,6 +858,7 @@ public struct SidebarView: View {
                 ToastOverlayView(store: store).zIndex(99)
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .sheet(item: $creatingSectionForProject) { proj in
@@ -850,6 +869,7 @@ public struct SidebarView: View {
                 ToastOverlayView(store: store).zIndex(99)
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .sheet(item: $creatingSectionForSession) { sess in
@@ -860,6 +880,7 @@ public struct SidebarView: View {
                 ToastOverlayView(store: store).zIndex(99)
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .sheet(item: $forkingSession) { sess in
@@ -870,145 +891,153 @@ public struct SidebarView: View {
                 ToastOverlayView(store: store).zIndex(99)
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .alert(
-            deletingSession.map { "永久删除「\($0.title)」？" } ?? "永久删除聊天",
+            deletingSession.map { L("永久删除「\($0.title)」？", "Delete \"\($0.title)\" forever?") } ?? L("永久删除聊天", "Delete Chat Forever"),
             isPresented: Binding(
                 get: { deletingSession != nil },
                 set: { if !$0 { deletingSession = nil } }
             ),
             presenting: deletingSession
         ) { sess in
-            Button("永久删除", role: .destructive) {
+            Button(L("永久删除", "Delete Forever"), role: .destructive) {
                 _ = store.deleteSession(sess.id)
-                store.showToast("已永久删除「\(sess.title)」")
+                store.showToast(L("已永久删除「\(sess.title)」", "Permanently deleted \"\(sess.title)\""))
                 deletingSession = nil
             }
-            Button("取消", role: .cancel) {
+            Button(L("取消", "Cancel"), role: .cancel) {
                 deletingSession = nil
             }
         } message: { _ in
-            Text("删除后该会话及其消息记录将无法恢复。如果只是暂时收起，建议使用「归档」。")
+            Text(L("删除后该会话及其消息记录将无法恢复。如果只是暂时收起，建议使用「归档」。", "This thread and its message history cannot be recovered once deleted. Consider using Archive instead."))
         }
         .alert(
-            deletingProject.map { "移除项目「\($0.name)」？" } ?? "移除项目",
+            deletingProject.map { L("移除项目「\($0.name)」？", "Remove project \"\($0.name)\"?") } ?? L("移除项目", "Remove Project"),
             isPresented: Binding(
                 get: { deletingProject != nil },
                 set: { if !$0 { deletingProject = nil } }
             ),
             presenting: deletingProject
         ) { proj in
-            Button("移除项目（保留内部聊天）", role: .destructive) {
+            Button(L("移除项目（保留内部聊天）", "Remove Project (Keep Chats)"), role: .destructive) {
                 _ = store.deleteProject(proj.id, deleteInnerSessions: false)
-                store.showToast("已移除项目「\(proj.name)」，聊天已保留")
+                store.showToast(L("已移除项目「\(proj.name)」，聊天已保留", "Removed project \"\(proj.name)\"; chats kept"))
                 deletingProject = nil
             }
-            Button("连同内部聊天一并删除", role: .destructive) {
+            Button(L("连同内部聊天一并删除", "Delete Project & Chats"), role: .destructive) {
                 _ = store.deleteProject(proj.id, deleteInnerSessions: true)
-                store.showToast("已移除项目「\(proj.name)」及内部聊天")
+                store.showToast(L("已移除项目「\(proj.name)」及内部聊天", "Removed project \"\(proj.name)\" and its chats"))
                 deletingProject = nil
             }
-            Button("取消", role: .cancel) {
+            Button(L("取消", "Cancel"), role: .cancel) {
                 deletingProject = nil
             }
         } message: { _ in
-            Text("可以仅移除项目文件夹并将内部聊天安全移至「聊天」列表，或连同项目内聊天一并删除。")
+            Text(L("可以仅移除项目文件夹并将内部聊天安全移至「聊天」列表，或连同项目内聊天一并删除。", "Remove only the project folder and move its chats to Chats, or delete the project along with its chats."))
         }
         .sheet(item: $renamingBotConv) { conv in
             BotSidebarRenameSheet(
-                title: "重命名对话",
-                fieldLabel: "对话名称",
+                title: L("重命名对话", "Rename Conversation"),
+                fieldLabel: L("对话名称", "Conversation Name"),
                 initialText: store.conversationDisplayName(conv),
-                placeholder: "输入对话名称"
+                placeholder: L("输入对话名称", "Enter conversation name")
             ) { newName in
                 if store.renameBotConversation(conv.id, newTitle: newName) {
-                    store.showToast("已重命名为「\(newName)」")
+                    store.showToast(L("已重命名为「\(newName)」", "Renamed to \"\(newName)\""))
                 }
                 renamingBotConv = nil
             } onClose: {
                 renamingBotConv = nil
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .sheet(item: $renamingBotContact) { bot in
             BotSidebarRenameSheet(
-                title: "修改助手名称",
-                fieldLabel: "助手名称",
+                title: L("修改助手名称", "Rename Bot"),
+                fieldLabel: L("助手名称", "Bot Name"),
                 initialText: bot.name,
-                placeholder: "输入助手名称"
+                placeholder: L("输入助手名称", "Enter bot name")
             ) { newName in
                 if store.renameBot(bot.id, newName: newName) {
-                    store.showToast("已改名为「\(newName)」")
+                    store.showToast(L("已改名为「\(newName)」", "Renamed to \"\(newName)\""))
                 }
                 renamingBotContact = nil
             } onClose: {
                 renamingBotContact = nil
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .sheet(item: $creatingSideChatTarget) { target in
             BotSidebarRenameSheet(
-                title: "开启独立旁聊",
-                fieldLabel: "旁聊标题",
+                title: L("开启独立旁聊", "Start Side Chat"),
+                fieldLabel: L("旁聊标题", "Side Chat Title"),
                 initialText: target.defaultTitle,
-                placeholder: "输入旁聊主题"
+                placeholder: L("输入旁聊主题", "Enter side chat topic")
             ) { cleanTitle in
                 if let cid = target.conversationId {
                     store.createBotSideChat(cid, title: cleanTitle)
                     store.openBotConversation(cid)
-                    store.showToast("已开启旁聊「\(cleanTitle)」")
+                    store.showToast(L("已开启旁聊「\(cleanTitle)」", "Started side chat \"\(cleanTitle)\""))
                 } else if let bid = target.botId {
                     store.createBotSideChatForBot(bid, title: cleanTitle)
-                    store.showToast("已开启旁聊「\(cleanTitle)」")
+                    store.showToast(L("已开启旁聊「\(cleanTitle)」", "Started side chat \"\(cleanTitle)\""))
                 }
                 creatingSideChatTarget = nil
             } onClose: {
                 creatingSideChatTarget = nil
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .alert(
-            deletingBotConv.map { $0.kind == .GROUP ? "解散并删除「\(store.conversationDisplayName($0))」？" : "删除「\(store.conversationDisplayName($0))」？" } ?? "删除对话",
+            deletingBotConv.map {
+                $0.kind == .GROUP
+                    ? L("解散并删除「\(store.conversationDisplayName($0))」？", "Disband and delete \"\(store.conversationDisplayName($0))\"?")
+                    : L("删除「\(store.conversationDisplayName($0))」？", "Delete \"\(store.conversationDisplayName($0))\"?")
+            } ?? L("删除对话", "Delete Conversation"),
             isPresented: Binding(
                 get: { deletingBotConv != nil },
                 set: { if !$0 { deletingBotConv = nil } }
             ),
             presenting: deletingBotConv
         ) { conv in
-            Button("删除", role: .destructive) {
+            Button(L("删除", "Delete"), role: .destructive) {
                 let name = store.conversationDisplayName(conv)
                 _ = store.deleteBotConversation(conv.id)
-                store.showToast("已删除「\(name)」")
+                store.showToast(L("已删除「\(name)」", "Deleted \"\(name)\""))
                 deletingBotConv = nil
             }
-            Button("取消", role: .cancel) {
+            Button(L("取消", "Cancel"), role: .cancel) {
                 deletingBotConv = nil
             }
         } message: { conv in
-            Text("确定删除「\(store.conversationDisplayName(conv))」吗？消息记录将被移除。")
+            Text(L("确定删除「\(store.conversationDisplayName(conv))」吗？消息记录将被移除。", "Delete \"\(store.conversationDisplayName(conv))\"? Its message history will be removed."))
         }
         .alert(
-            deletingBotContact.map { "删除助手「\($0.name)」？" } ?? "删除助手",
+            deletingBotContact.map { L("删除助手「\($0.name)」？", "Delete bot \"\($0.name)\"?") } ?? L("删除助手", "Delete Bot"),
             isPresented: Binding(
                 get: { deletingBotContact != nil },
                 set: { if !$0 { deletingBotContact = nil } }
             ),
             presenting: deletingBotContact
         ) { bot in
-            Button("删除助手", role: .destructive) {
+            Button(L("删除助手", "Delete Bot"), role: .destructive) {
                 _ = store.deleteBot(bot.id)
-                store.showToast("已删除「\(bot.name)」")
+                store.showToast(L("已删除「\(bot.name)」", "Deleted \"\(bot.name)\""))
                 deletingBotContact = nil
             }
-            Button("取消", role: .cancel) {
+            Button(L("取消", "Cancel"), role: .cancel) {
                 deletingBotContact = nil
             }
         } message: { bot in
-            Text("确定删除「\(bot.name)」及其单聊对话吗？群聊中的该成员也会被移除。")
+            Text(L("确定删除「\(bot.name)」及其单聊对话吗？群聊中的该成员也会被移除。", "Delete \"\(bot.name)\" and its direct chat? It will also be removed from group chats."))
         }
     }
 
@@ -1040,7 +1069,7 @@ public struct SidebarView: View {
             let secKey = "projsec::\(sectionGroup.name)"
             let isCollapsed = collapsedSections.contains(secKey)
             SidebarCollapsibleSectionHeader(
-                title: sectionGroup.name,
+                title: sectionGroup.name == "项目" ? L("项目", "Projects") : MiloL10n.localize(sectionGroup.name),
                 isCollapsed: isCollapsed,
                 showAddButton: index == 0,
                 onToggleCollapse: {
@@ -1065,7 +1094,7 @@ public struct SidebarView: View {
             let secKey = "chatsec::\(chatGroup.name)"
             let isCollapsed = collapsedSections.contains(secKey)
             SidebarCollapsibleSectionHeader(
-                title: chatGroup.name,
+                title: chatGroup.name == "聊天" ? L("聊天", "Chats") : MiloL10n.localize(chatGroup.name),
                 isCollapsed: isCollapsed,
                 showAddButton: false,
                 onToggleCollapse: {
@@ -1092,7 +1121,7 @@ public struct SidebarView: View {
                 archivedOpen.toggle()
             } label: {
                 HStack(spacing: 5) {
-                    Text("已归档 (\(archivedList.count))")
+                    Text(L("已归档 (\(archivedList.count))", "Archived (\(archivedList.count))"))
                         .font(.system(size: MiloTypography.sm, weight: .semibold))
                         .foregroundStyle(palette.textMuted)
                     MiloIconView(archivedOpen ? .CHEVRON_DOWN : .CHEVRON_RIGHT, size: 13)
@@ -1145,7 +1174,7 @@ public struct SidebarView: View {
 
         if expanded {
             if projSessions.isEmpty {
-                Text("暂无聊天")
+                Text(L("暂无聊天", "No chats yet"))
                     .font(.system(size: MiloTypography.base))
                     .foregroundStyle(palette.textMuted)
                     .padding(.leading, 34)
@@ -1163,7 +1192,7 @@ public struct SidebarView: View {
                                 showAllProjectThreads.insert(proj.id)
                             }
                         } label: {
-                            Text(showAll ? "收起显示" : "展开显示")
+                            Text(showAll ? L("收起显示", "Show less") : L("展开显示", "Show more"))
                                 .font(.system(size: MiloTypography.sm, weight: .medium))
                                 .foregroundStyle(palette.textMuted)
                                 .padding(.leading, 34)
@@ -1188,6 +1217,7 @@ public struct SidebarView: View {
         SidebarThreadRow(
             session: sess,
             hoverSubtitle: hoverSubtitle,
+            displayTime: store.displaySessionUpdatedAt(sess, nowMs: clockTickMs),
             hostOs: hostOs,
             hasActiveSchedule: hasActiveSchedule,
             isActive: isActive,
@@ -1223,7 +1253,7 @@ public struct SidebarView: View {
                     },
                     onDeleteForever: {
                         if sess.isLocked {
-                            store.showToast("该会话已锁定，请先解锁后再删除")
+                            store.showToast(L("该会话已锁定，请先解锁后再删除", "This chat is locked; unlock it before deleting"))
                         } else {
                             deletingSession = sess
                         }
@@ -1241,11 +1271,11 @@ public struct SidebarView: View {
             let conversations = store.sortedBotConversations()
             if conversations.isEmpty {
                 VStack(spacing: 8) {
-                    Text(state.botSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "当前筛选下暂无会话" : "未找到匹配的助手或消息")
+                    Text(state.botSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? L("当前筛选下暂无会话", "No conversations match this filter") : L("未找到匹配的助手或消息", "No matching bots or messages"))
                         .font(.system(size: MiloTypography.sm))
                         .foregroundStyle(palette.textMuted)
                     if state.botListFilter != .ALL || !state.botSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Button("重置筛选") {
+                        Button(L("重置筛选", "Reset Filter")) {
                             store.setBotListFilter(.ALL)
                             store.setBotSearchQuery("")
                             showBotSearch = false
@@ -1264,7 +1294,7 @@ public struct SidebarView: View {
                         HStack(spacing: 6) {
                             HostOsIconView(os: host.osKind, size: 13)
                                 .foregroundStyle(palette.textMuted)
-                            Text("\(host.name) · \(host.statusLabel)")
+                            Text("\(host.name) · \(MiloL10n.localize(host.statusLabel))")
                                 .font(.system(size: MiloTypography.xs, weight: .semibold))
                                 .foregroundStyle(palette.textMuted)
                             Spacer()
@@ -1294,7 +1324,7 @@ public struct SidebarView: View {
                     HStack(spacing: 5) {
                         MiloIconView(.PLUS, size: 13)
                             .foregroundStyle(palette.accent)
-                        Text("新建助手")
+                        Text(L("新建助手", "New Bot"))
                             .font(.system(size: MiloTypography.xs, weight: .medium))
                             .foregroundStyle(palette.textPrimary)
                     }
@@ -1311,7 +1341,7 @@ public struct SidebarView: View {
                     HStack(spacing: 5) {
                         MiloIconView(.USERS, size: 13)
                             .foregroundStyle(palette.accent)
-                        Text("发起群聊")
+                        Text(L("发起群聊", "New Group"))
                             .font(.system(size: MiloTypography.xs, weight: .medium))
                             .foregroundStyle(palette.textPrimary)
                     }
@@ -1351,11 +1381,11 @@ public struct SidebarView: View {
 
             if contacts.isEmpty {
                 VStack(spacing: 8) {
-                    Text(state.botSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "暂无助手联系人" : "未找到匹配的助手")
+                    Text(state.botSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? L("暂无助手联系人", "No bot contacts yet") : L("未找到匹配的助手", "No matching bots"))
                         .font(.system(size: MiloTypography.sm))
                         .foregroundStyle(palette.textMuted)
                     if !state.botSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        MiloPillButton(title: "清空搜索", icon: .CLOSE) {
+                        MiloPillButton(title: L("清空搜索", "Clear Search"), icon: .CLOSE) {
                             store.setBotSearchQuery("")
                             showBotSearch = false
                         }
@@ -1365,11 +1395,11 @@ public struct SidebarView: View {
                 .padding(.vertical, 24)
             } else {
                 ForEach(grouped, id: \.0) { letter, bots in
-                    sectionTitle(letter)
+                    sectionTitle(letter == "★ 星标" ? L("★ 星标", "★ Starred") : letter)
                         .id("contactsec_\(letter)")
                     ForEach(bots) { bot in
                         let isViewing = state.viewingBotProfileId == bot.id && state.botViewMode == .PROFILE
-                        let hostName = (store.hostByIdExact(bot.hostId) ?? store.hostById(bot.hostId))?.name ?? "本机"
+                        let hostName = (store.hostByIdExact(bot.hostId) ?? store.hostById(bot.hostId))?.name ?? L("本机", "Local")
                         SidebarBotContactRow(
                             bot: bot,
                             hostName: hostName,
@@ -1380,7 +1410,7 @@ public struct SidebarView: View {
                         )
                     }
                 }
-                Text("共 \(contacts.count) 位助手")
+                Text(L("共 \(contacts.count) 位助手", contacts.count == 1 ? "1 bot" : "\(contacts.count) bots"))
                     .font(.system(size: MiloTypography.xs))
                     .foregroundStyle(palette.textMuted)
                     .frame(maxWidth: .infinity, alignment: .center)
@@ -1396,9 +1426,9 @@ public struct SidebarView: View {
         let isActive = state.activeBotConversationId == conv.id && state.botViewMode == .CHAT
         let previewInfo = botConversationPreview(conv: conv)
         let roleBadge: String? = if conv.kind == .GROUP {
-            "\(members.count)人"
+            L("\(members.count)人", "\(members.count)")
         } else if bot?.roleKind == .DISPATCHER {
-            "总控"
+            L("总控", "Lead")
         } else {
             nil
         }
@@ -1413,6 +1443,7 @@ public struct SidebarView: View {
             displayName: store.conversationDisplayName(conv),
             roleBadge: roleBadge,
             remoteHostName: remoteHost,
+            displayTime: store.displayBotConversationLastTime(conv, nowMs: clockTickMs),
             statusPrefix: previewInfo.prefix,
             statusPrefixColor: previewInfo.color,
             previewText: previewInfo.body,
@@ -1427,9 +1458,9 @@ public struct SidebarView: View {
         if !draft.isEmpty {
             if conv.kind != .GROUP, let sid = conv.activeSideChatId,
                let sc = conv.sideChats.first(where: { $0.id == sid }) {
-                return ("[旁聊·\(sc.title) 草稿] ", palette.danger, draft)
+                return (L("[旁聊·\(sc.title) 草稿] ", "[Side·\(sc.title) Draft] "), palette.danger, draft)
             }
-            return ("[草稿] ", palette.danger, draft)
+            return (L("[草稿] ", "[Draft] "), palette.danger, draft)
         }
         let raw = store.botPreviewText(conv)
         let msgs = store.activeBotMessages(conv).filter { !$0.isContextResetMarker }
@@ -1445,23 +1476,23 @@ public struct SidebarView: View {
         }()
         switch conv.runState {
         case .APPROVAL_PAUSED:
-            return ("待批准 · ", palette.warning, body)
+            return (L("待批准 · ", "Approval · "), palette.warning, body)
         case .TAKEOVER_REQUIRED:
-            return ("需接管 · ", palette.danger, body)
+            return (L("需接管 · ", "Takeover · "), palette.danger, body)
         case .QUESTION_PENDING:
-            return ("待确认 · ", palette.accent, body)
+            return (L("待确认 · ", "Question · "), palette.accent, body)
         case .RUNNING:
             let live = conv.liveStatusText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let label = live.isEmpty ? "正在输入…" : live
+            let label = live.isEmpty ? L("正在输入…", "Typing…") : MiloL10n.localize(live)
             let emojiPrefix = (conv.liveEmoji?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : "\($0) " } ?? ""
             let fullLabel = "\(emojiPrefix)\(label)"
-            if body == label || body == "正在输入…" {
+            if body == live || body == label || body == "正在输入…" || body == "Typing…" {
                 return (nil, palette.accent, fullLabel)
             }
             return ("\(fullLabel) · ", palette.accent, body)
         case .SCHEDULED_WATCH, .IDLE:
             if !conv.queuedPrompts.isEmpty {
-                return ("队列 \(conv.queuedPrompts.count) · ", palette.textPrimary, body)
+                return (L("队列 \(conv.queuedPrompts.count) · ", "Queued \(conv.queuedPrompts.count) · "), palette.textPrimary, body)
             }
             return (nil, palette.textSecondary, body)
         }
@@ -1505,59 +1536,59 @@ public struct SidebarView: View {
         var items: [MiloContextMenuEntry] = [
             .item(
                 id: "unread",
-                title: conv.unreadCount > 0 ? "标为已读" : "标为未读",
+                title: conv.unreadCount > 0 ? L("标为已读", "Mark as Read") : L("标为未读", "Mark as Unread"),
                 icon: .CHAT
             ) {
                 let isUnread = store.toggleBotConversationUnread(conv.id)
-                store.showToast(isUnread ? "已标为未读" : "已标为已读")
+                store.showToast(isUnread ? L("已标为未读", "Marked as unread") : L("已标为已读", "Marked as read"))
             },
             .item(
                 id: "pin",
-                title: conv.isPinned ? "取消置顶" : "置顶对话",
+                title: conv.isPinned ? L("取消置顶", "Unpin") : L("置顶对话", "Pin Chat"),
                 icon: conv.isPinned ? .UNPIN : .PIN
             ) {
                 let pinned = store.toggleBotConversationPinned(conv.id)
-                store.showToast(pinned ? "已置顶对话" : "已取消置顶")
+                store.showToast(pinned ? L("已置顶对话", "Pinned conversation") : L("已取消置顶", "Unpinned conversation"))
             },
             .item(
                 id: "mute",
-                title: conv.isMuted ? "恢复消息提醒" : "消息免打扰",
+                title: conv.isMuted ? L("恢复消息提醒", "Unmute Notifications") : L("消息免打扰", "Mute Notifications"),
                 icon: .BELL_OFF
             ) {
                 let muted = store.toggleBotConversationMuted(conv.id)
-                store.showToast(muted ? "已开启消息免打扰" : "已恢复消息提醒")
+                store.showToast(muted ? L("已开启消息免打扰", "Muted notifications") : L("已恢复消息提醒", "Notifications restored"))
             },
             .divider(id: "div_1")
         ]
 
         if conv.kind == .GROUP {
             items.append(
-                .item(id: "rename", title: "重命名群聊", icon: .EDIT) {
+                .item(id: "rename", title: L("重命名群聊", "Rename Group"), icon: .EDIT) {
                     renamingBotConv = conv
                 }
             )
             items.append(
-                .item(id: "profile", title: "群聊资料与成员", icon: .USERS) {
+                .item(id: "profile", title: L("群聊资料与成员", "Group Info & Members"), icon: .USERS) {
                     store.openBotGroupProfile(conv.id)
                 }
             )
         } else {
             items.append(
-                .item(id: "sidechat", title: "开启独立旁聊", icon: .PLUS) {
+                .item(id: "sidechat", title: L("开启独立旁聊", "Start Side Chat"), icon: .PLUS) {
                     creatingSideChatTarget = SideChatCreateTarget(
                         conversationId: conv.id,
                         botId: nil,
-                        defaultTitle: "旁聊 #\(conv.sideChats.count + 1)"
+                        defaultTitle: L("旁聊 #\(conv.sideChats.count + 1)", "Side Chat #\(conv.sideChats.count + 1)")
                     )
                 }
             )
             items.append(
-                .item(id: "rename", title: "重命名对话", icon: .EDIT) {
+                .item(id: "rename", title: L("重命名对话", "Rename Chat"), icon: .EDIT) {
                     renamingBotConv = conv
                 }
             )
             items.append(
-                .item(id: "profile", title: "查看助手资料", icon: .USERS) {
+                .item(id: "profile", title: L("查看助手资料", "View Bot Profile"), icon: .USERS) {
                     store.openBotProfile(conv.botId, pushHistory: false)
                 }
             )
@@ -1565,7 +1596,7 @@ public struct SidebarView: View {
 
         items.append(.divider(id: "div_2"))
         items.append(
-            .item(id: "delete", title: conv.kind == .GROUP ? "解散并删除群聊" : "删除对话", icon: .TRASH, isDestructive: true) {
+            .item(id: "delete", title: conv.kind == .GROUP ? L("解散并删除群聊", "Disband & Delete Group") : L("删除对话", "Delete Chat"), icon: .TRASH, isDestructive: true) {
                 deletingBotConv = conv
             }
         )
@@ -1574,36 +1605,36 @@ public struct SidebarView: View {
 
     private func botContactMenuEntries(for bot: BotContact) -> [MiloContextMenuEntry] {
         var items: [MiloContextMenuEntry] = [
-            .item(id: "chat", title: "发消息", icon: .CHAT) {
+            .item(id: "chat", title: L("发消息", "Send Message"), icon: .CHAT) {
                 store.openBotChat(bot.id)
             },
-            .item(id: "sidechat", title: "新建独立旁聊", icon: .PLUS) {
+            .item(id: "sidechat", title: L("新建独立旁聊", "New Side Chat"), icon: .PLUS) {
                 let count = store.conversationsForBot(bot.id).first(where: { $0.kind != .GROUP })?.sideChats.count ?? 0
                 creatingSideChatTarget = SideChatCreateTarget(
                     conversationId: nil,
                     botId: bot.id,
-                    defaultTitle: "旁聊 #\(count + 1)"
+                    defaultTitle: L("旁聊 #\(count + 1)", "Side Chat #\(count + 1)")
                 )
             },
-            .item(id: "profile", title: "查看资料与记忆", icon: .USERS) {
+            .item(id: "profile", title: L("查看资料与记忆", "Profile & Memory"), icon: .USERS) {
                 store.openBotProfile(bot.id, pushHistory: false)
             },
             .item(
                 id: "star",
-                title: bot.isStarred ? "取消星标" : "设为星标",
+                title: bot.isStarred ? L("取消星标", "Remove Star") : L("设为星标", "Star Bot"),
                 icon: bot.isStarred ? .UNPIN : .PIN
             ) {
                 let starred = store.toggleBotStarred(bot.id)
-                store.showToast(starred ? "已设为星标助手" : "已取消星标")
+                store.showToast(starred ? L("已设为星标助手", "Starred bot") : L("已取消星标", "Removed star"))
             },
-            .item(id: "rename", title: "修改名称", icon: .EDIT) {
+            .item(id: "rename", title: L("修改名称", "Rename"), icon: .EDIT) {
                 renamingBotContact = bot
             }
         ]
         if store.canDeleteBot(bot.id) {
             items.append(.divider(id: "div_del"))
             items.append(
-                .item(id: "delete", title: "删除助手", icon: .TRASH, isDestructive: true) {
+                .item(id: "delete", title: L("删除助手", "Delete Bot"), icon: .TRASH, isDestructive: true) {
                     deletingBotContact = bot
                 }
             )
@@ -1621,7 +1652,7 @@ public struct SidebarView: View {
             || state.dockItems.contains(where: { $0.id == state.activeDockId && $0.kind == .PINNED_PANEL_SECTION })
         let enabledPlugins = state.plugins.filter(\.isEnabled).count
 
-        sectionTitle("能力面板")
+        sectionTitle(L("能力面板", "Control Panel"))
         ForEach(PanelSection.allCases, id: \.rawValue) { sec in
             let active = isInPanel && currentSection == sec
             let pinned = store.isPanelSectionPinned(sec)
@@ -1643,12 +1674,12 @@ public struct SidebarView: View {
                 onTogglePin: {
                     if pinned {
                         if store.unpinPanelSection(sec) {
-                            store.showToast("已从左侧导航栏取消固定「\(sec.sidebarTitle)」")
+                            store.showToast(L("已从左侧导航栏取消固定「\(sec.sidebarTitle)」", "Unpinned \"\(sec.sidebarTitle)\" from rail"))
                         }
                     } else if store.pinPanelSectionToDock(sec) {
-                        store.showToast("已固定「\(sec.sidebarTitle)」到左侧导航栏")
+                        store.showToast(L("已固定「\(sec.sidebarTitle)」到左侧导航栏", "Pinned \"\(sec.sidebarTitle)\" to rail"))
                     } else {
-                        store.showToast("导航栏已满 \(SeedData.maxDockItems) 项，请先右键取消固定一项")
+                        store.showToast(L("导航栏已满 \(SeedData.maxDockItems) 项，请先右键取消固定一项", "Navigation rail is full (max \(SeedData.maxDockItems)); unpin an item first"))
                     }
                 }
             )
@@ -1656,16 +1687,20 @@ public struct SidebarView: View {
 
         let pinnedFeatures = state.dockItems.filter { $0.kind == .PINNED_FEATURE }
         if !pinnedFeatures.isEmpty {
-            sectionTitle("已固定工作台")
+            sectionTitle(L("已固定工作台", "Pinned Studios"))
             ForEach(pinnedFeatures) { item in
                 let active = state.activeDockId == item.id
+                let chiefAvatar: (style: BotAvatarStyle, color: String)? =
+                    item.targetId == "feat_chief" ? store.chiefAvatarStyleAndColor() : nil
                 SidebarPinnedStudioRow(
                     item: item,
+                    chiefAvatar: chiefAvatar,
                     isActive: active,
                     onSelect: { store.selectDockItem(item.id) },
                     onUnpin: {
                         if store.unpinDockItem(item.id) {
-                            store.showToast("已从导航栏移出「\(item.title)」")
+                            let label = MiloL10n.localize(item.title)
+                            store.showToast(L("已从导航栏移出「\(label)」", "Removed \"\(label)\" from rail"))
                         }
                     }
                 )
@@ -1722,18 +1757,18 @@ private struct ProjectSectionCreateSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("新建项目分区")
+                Text(L("新建项目分区", "New Project Section"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                 Spacer()
                 MiloIconButton(icon: .CLOSE, size: 14, action: onClose)
             }
 
-            Text("将「\(project.name)」归入新的侧边栏分区：")
+            Text(L("将「\(project.name)」归入新的侧边栏分区：", "Move \"\(project.name)\" into a new sidebar section:"))
                 .font(.system(size: MiloTypography.sm))
                 .foregroundStyle(palette.textSecondary)
 
-            TextField("例如：核心研发、客户端、实验探索", text: $sectionName)
+            TextField(L("例如：核心研发、客户端、实验探索", "e.g. Core, Clients, Experiments"), text: $sectionName)
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .padding(10)
@@ -1745,14 +1780,14 @@ private struct ProjectSectionCreateSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消", action: onClose)
+                Button(L("取消", "Cancel"), action: onClose)
                     .buttonStyle(.miloPlain)
                     .font(.system(size: MiloTypography.base))
                     .padding(.horizontal, 14)
                     .frame(height: 34)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-                Button("创建并移入") {
+                Button(L("创建并移入", "Create & Move")) {
                     submit()
                 }
                 .buttonStyle(.miloPlain)
@@ -1771,7 +1806,7 @@ private struct ProjectSectionCreateSheet: View {
 
     private func submit() {
         guard let created = store.createProjectSection(sectionName, assignProjectId: project.id) else { return }
-        store.showToast("已移入新分区「\(created)」")
+        store.showToast(L("已移入新分区「\(created)」", "Moved to new section \"\(created)\""))
         onClose()
     }
 }
@@ -1787,18 +1822,18 @@ struct SessionSectionCreateSheet: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text("新建聊天分区")
+                Text(L("新建聊天分区", "New Chat Section"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                 Spacer()
                 MiloIconButton(icon: .CLOSE, size: 14, action: onClose)
             }
 
-            Text("将「\(session.title)」归入新的侧边栏聊天分区：")
+            Text(L("将「\(session.title)」归入新的侧边栏聊天分区：", "Move \"\(session.title)\" into a new chat section:"))
                 .font(.system(size: MiloTypography.sm))
                 .foregroundStyle(palette.textSecondary)
 
-            TextField("例如：待办跟进、深度调研、灵感速记", text: $sectionName)
+            TextField(L("例如：待办跟进、深度调研、灵感速记", "e.g. Follow-ups, Research, Ideas"), text: $sectionName)
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .padding(10)
@@ -1810,14 +1845,14 @@ struct SessionSectionCreateSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消", action: onClose)
+                Button(L("取消", "Cancel"), action: onClose)
                     .buttonStyle(.miloPlain)
                     .font(.system(size: MiloTypography.base))
                     .padding(.horizontal, 14)
                     .frame(height: 34)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-                Button("创建并移入") {
+                Button(L("创建并移入", "Create & Move")) {
                     submit()
                 }
                 .buttonStyle(.miloPlain)
@@ -1840,7 +1875,7 @@ struct SessionSectionCreateSheet: View {
 
     private func submit() {
         guard let created = store.createSessionSection(sectionName, assignSessionId: session.id) else { return }
-        store.showToast("已归入新分区「\(created)」")
+        store.showToast(L("已归入新分区「\(created)」", "Moved to new section \"\(created)\""))
         onClose()
     }
 }
@@ -1881,7 +1916,7 @@ private struct SidebarCollapsibleSectionHeader: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.miloPlain)
-                .help("新建项目")
+                .help(L("新建项目", "New Project"))
             }
         }
         .padding(.horizontal, 10)
@@ -1975,7 +2010,7 @@ private struct SidebarProjectHeaderRow: View {
                             .frame(width: 24, height: 24)
                     }
                     .buttonStyle(.miloPlain)
-                    .help("在「\(project.name)」新建聊天")
+                    .help(L("在「\(project.name)」新建聊天", "New chat in \"\(project.name)\""))
 
                     MiloMoreContextButton(size: 24, entries: menuEntries)
                 }
@@ -2004,6 +2039,7 @@ private struct SidebarThreadRow: View {
     @Environment(\.miloPalette) private var palette
     let session: ChatSession
     let hoverSubtitle: String
+    let displayTime: String
     let hostOs: HostOsKind?
     let hasActiveSchedule: Bool
     let isActive: Bool
@@ -2022,7 +2058,7 @@ private struct SidebarThreadRow: View {
     var body: some View {
         HStack(spacing: 6) {
             if isRenaming {
-                TextField("会话名称", text: $renameDraft)
+                TextField(L("会话名称", "Chat title"), text: $renameDraft)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(.horizontal, 8)
@@ -2049,7 +2085,7 @@ private struct SidebarThreadRow: View {
             } else {
                 Button(action: onSelect) {
                     HStack(spacing: 6) {
-                        Text(session.title)
+                        Text(MiloL10n.localize(session.title))
                             .font(.system(size: MiloTypography.base, weight: isActive ? .semibold : .regular))
                             .foregroundStyle(isActive ? palette.textPrimary : palette.textSecondary)
                             .lineLimit(1)
@@ -2093,11 +2129,9 @@ private struct SidebarThreadRow: View {
         }
         .miloSessionHoverCard(
             rowId: session.id,
-            title: session.title,
+            title: MiloL10n.localize(session.title),
             subtitle: hoverSubtitle,
-            updatedAt: session.updatedAt.hasPrefix("今天 ")
-                ? String(session.updatedAt.dropFirst(3))
-                : session.updatedAt,
+            updatedAt: displayTime,
             hostOs: hostOs,
             isHovered: isHovered && !isRenaming
         )
@@ -2113,6 +2147,7 @@ private struct SidebarBotConversationRow: View {
     let displayName: String
     let roleBadge: String?
     let remoteHostName: String?
+    let displayTime: String
     let statusPrefix: String?
     let statusPrefixColor: Color
     let previewText: String
@@ -2222,7 +2257,7 @@ private struct SidebarBotConversationRow: View {
                                         MiloIconView(.PIN, size: 13)
                                             .foregroundStyle(palette.textMuted)
                                     }
-                                    Text(remoteHostName != nil ? "\(remoteHostName!) · \(conv.lastTime)" : conv.lastTime)
+                                    Text(remoteHostName != nil ? "\(remoteHostName!) · \(displayTime)" : displayTime)
                                         .font(.system(size: MiloTypography.xs))
                                         .foregroundStyle(palette.textMuted)
                                         .lineLimit(1)
@@ -2238,7 +2273,7 @@ private struct SidebarBotConversationRow: View {
                                     .foregroundStyle(statusPrefixColor)
                                     .lineLimit(1)
                             }
-                            Text(previewText)
+                            Text(MiloL10n.localize(previewText))
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(palette.textSecondary)
                                 .lineLimit(1)
@@ -2294,7 +2329,7 @@ private struct SidebarBotContactRow: View {
                                 .foregroundStyle(palette.textPrimary)
                                 .lineLimit(1)
                             if bot.roleKind == .DISPATCHER {
-                                Text("总控")
+                                Text(L("总控", "Lead"))
                                     .font(.system(size: MiloTypography.xs, weight: .medium))
                                     .foregroundStyle(palette.accent)
                                     .padding(.horizontal, 5)
@@ -2302,7 +2337,7 @@ private struct SidebarBotContactRow: View {
                                     .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
                             }
                         }
-                        Text("\(bot.roleTag) · \(hostName)")
+                        Text("\(MiloL10n.localize(bot.roleTag)) · \(hostName)")
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textMuted)
                             .lineLimit(1)
@@ -2325,7 +2360,7 @@ private struct SidebarBotContactRow: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.miloPlain)
-                    .help("发消息给「\(bot.name)」")
+                    .help(L("发消息给「\(bot.name)」", "Message \"\(bot.name)\""))
 
                     MiloMoreContextButton(size: 24, entries: menuEntries)
                 }
@@ -2380,7 +2415,7 @@ private struct BotSidebarRenameSheet: View {
 
             HStack {
                 Spacer()
-                Button("取消", action: onClose)
+                Button(L("取消", "Cancel"), action: onClose)
                     .buttonStyle(.miloPlain)
                     .font(.system(size: MiloTypography.base))
                     .foregroundStyle(palette.textPrimary)
@@ -2388,7 +2423,7 @@ private struct BotSidebarRenameSheet: View {
                     .frame(height: 34)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
 
-                Button("保存") {
+                Button(L("保存", "Save")) {
                     submit()
                 }
                 .buttonStyle(.miloPlain)
@@ -2452,7 +2487,7 @@ private struct SidebarPanelNavRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.miloPlain)
-                .help(isPinned ? "从左侧导航栏取消固定" : "固定到左侧导航栏")
+                .help(isPinned ? L("从左侧导航栏取消固定", "Unpin from rail") : L("固定到左侧导航栏", "Pin to rail"))
             } else if isPinned {
                 Circle()
                     .fill(palette.accent)
@@ -2500,7 +2535,7 @@ private struct SidebarPanelNavRow: View {
             [
                 .item(
                     id: "pin_panel_\(section.rawValue)",
-                    title: isPinned ? "从左侧导航栏取消固定" : "固定到左侧导航栏",
+                    title: isPinned ? L("从左侧导航栏取消固定", "Unpin from Rail") : L("固定到左侧导航栏", "Pin to Rail"),
                     icon: isPinned ? .UNPIN : .PIN,
                     action: onTogglePin
                 )
@@ -2512,6 +2547,7 @@ private struct SidebarPanelNavRow: View {
 private struct SidebarPinnedStudioRow: View {
     @Environment(\.miloPalette) private var palette
     let item: DockBarItem
+    var chiefAvatar: (style: BotAvatarStyle, color: String)? = nil
     let isActive: Bool
     let onSelect: () -> Void
     let onUnpin: () -> Void
@@ -2522,8 +2558,17 @@ private struct SidebarPinnedStudioRow: View {
         HStack(spacing: 6) {
             Button(action: onSelect) {
                 HStack(spacing: 9) {
-                    AppIconView(name: item.icon, size: 15, color: Color(hex: item.accentColor))
-                    Text(item.title)
+                    if let chiefAvatar {
+                        BotAvatarView(
+                            style: chiefAvatar.style,
+                            color: chiefAvatar.color,
+                            size: 19,
+                            compactReadabilityBoost: true
+                        )
+                    } else {
+                        AppIconView(name: item.icon, size: 15, color: Color(hex: item.accentColor))
+                    }
+                    Text(localizedDockItemTitle(item))
                         .font(.system(size: MiloTypography.base, weight: isActive ? .semibold : .medium))
                         .foregroundStyle(palette.textPrimary)
                         .lineLimit(1)
@@ -2541,7 +2586,7 @@ private struct SidebarPinnedStudioRow: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.miloPlain)
-                .help("取消固定")
+                .help(L("取消固定", "Unpin"))
             }
         }
         .padding(.horizontal, 10)
@@ -2557,7 +2602,7 @@ private struct SidebarPinnedStudioRow: View {
         }
         .miloContextMenu(tag: "pinnedstudio:\(item.id)", palette: palette) {
             [
-                .item(id: "unpin_\(item.id)", title: "取消固定", icon: .UNPIN, action: onUnpin)
+                .item(id: "unpin_\(item.id)", title: L("取消固定", "Unpin"), icon: .UNPIN, action: onUnpin)
             ]
         }
     }

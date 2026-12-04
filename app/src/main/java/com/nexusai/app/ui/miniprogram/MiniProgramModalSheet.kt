@@ -21,6 +21,8 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -45,6 +47,53 @@ import java.io.File
 import java.io.FileOutputStream
 import java.util.Locale
 
+internal fun MiniProgramItem.localizedName(): String {
+    if (!MiloL10n.isEnglish) return name
+    return when (id) {
+        "mp_prompt" -> if (name == "提示词工坊") "Prompt Studio" else MiloL10n.localize(name)
+        "mp_token" -> if (name == "Token估算") "Token Estimator" else MiloL10n.localize(name)
+        "mp_translate" -> if (name == "翻译润色") "Translate & Polish" else MiloL10n.localize(name)
+        "mp_json" -> if (name == "JSON 整理") "JSON Formatter" else MiloL10n.localize(name)
+        "mp_regex" -> if (name == "正则助手") "Regex Helper" else MiloL10n.localize(name)
+        "mp_api" -> if (name == "接口速测") "API Tester" else MiloL10n.localize(name)
+        "mp_sketch" -> if (name == "灵感白板") "Sketch Board" else MiloL10n.localize(name)
+        "mp_todo" -> if (name == "待办卡片") "Todo Card" else MiloL10n.localize(name)
+        else -> MiloL10n.localize(name)
+    }
+}
+
+internal fun localizeMiniProgramCategory(category: String): String {
+    if (!MiloL10n.isEnglish) return category
+    return when (category) {
+        "全部" -> "All"
+        "创作" -> "Creative"
+        "效率" -> "Productivity"
+        "语言" -> "Language"
+        "工具" -> "Utilities"
+        "研发" -> "Engineering"
+        "灵感" -> "Ideas"
+        "协作" -> "Collaboration"
+        else -> MiloL10n.localize(category)
+    }
+}
+
+internal fun MiniProgramItem.localizedCategory(): String = localizeMiniProgramCategory(category)
+
+internal fun MiniProgramItem.localizedSummary(): String {
+    if (!MiloL10n.isEnglish) return summary
+    return when (id) {
+        "mp_prompt" -> if (summary == "常用指令模板") "Reusable prompt templates" else MiloL10n.localize(summary)
+        "mp_token" -> if (summary == "实时字符与成本估算") "Live character & cost estimator" else MiloL10n.localize(summary)
+        "mp_translate" -> if (summary == "多语互译与语气改写") "Multilingual translation & tone polish" else MiloL10n.localize(summary)
+        "mp_json" -> if (summary == "结构化预览与校验") "Structured preview & validation" else MiloL10n.localize(summary)
+        "mp_regex" -> if (summary == "自然语言生成正则") "Test & build regex patterns" else MiloL10n.localize(summary)
+        "mp_api" -> if (summary == "单次请求与响应预览") "Quick HTTP request & response" else MiloL10n.localize(summary)
+        "mp_sketch" -> if (summary == "草图与速记卡片") "Quick sketch & visual notes" else MiloL10n.localize(summary)
+        "mp_todo" -> if (summary == "生成可勾选的待办清单") "Interactive checklist card" else MiloL10n.localize(summary)
+        else -> MiloL10n.localize(summary)
+    }
+}
+
 /**
  * WeChat Mini-Program modal sheet with clean [ ··· | ⊙ ] capsule bar.
  */
@@ -66,6 +115,7 @@ class MiniProgramModalSheet(
     )
     private var lastShownId: String? = null
     private var lastShownThemeDark: Boolean? = null
+    private var lastShownEnglish: Boolean? = null
     private var currentItem: MiniProgramItem? = null
     private var isSheetOpen: Boolean = false
     private var lastTopInsetPx: Int = 0
@@ -89,14 +139,9 @@ class MiniProgramModalSheet(
 
     private val badgeContainer = FrameLayout(context)
     private val badgeIcon = ImageView(context)
-    private val titleCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val titleView = TextView(context).apply {
         textSize = 16.5f
         typeface = fontSemibold
-    }
-    private val subtitleView = TextView(context).apply {
-        textSize = 11.5f
-        typeface = fontRegular
     }
 
     private val capsuleBar = LinearLayout(context).apply {
@@ -106,13 +151,13 @@ class MiniProgramModalSheet(
     }
     private val moreDotsBtn = FrameLayout(context).apply {
         setPadding(dp(5f), dp(3f), dp(5f), dp(3f))
-        contentDescription = "更多选项"
+        contentDescription = L("更多选项", "More options")
     }
     private val moreDotsIcon = ImageView(context)
     private val capsuleSplit = View(context)
     private val closeCircleBtn = FrameLayout(context).apply {
         setPadding(dp(5f), dp(3f), dp(4f), dp(3f))
-        contentDescription = "关闭小程序"
+        contentDescription = L("关闭小程序", "Close mini app")
     }
     private val closeCircleIcon = ImageView(context)
     private val headerDivider = makeDivider(context, 0x12000000)
@@ -142,11 +187,8 @@ class MiniProgramModalSheet(
         capsuleBar.addView(capsuleSplit, LinearLayout.LayoutParams(dp(0.75f).coerceAtLeast(1), dp(13f)).apply { marginEnd = dp(4f) })
         capsuleBar.addView(closeCircleBtn)
 
-        titleCol.addView(titleView)
-        titleCol.addView(subtitleView)
-
         topBar.addView(badgeContainer, LinearLayout.LayoutParams(dp(36f), dp(36f)).apply { marginEnd = dp(10f) })
-        topBar.addView(titleCol, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+        topBar.addView(titleView, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         topBar.addView(capsuleBar)
 
         bodyScroll.addView(bodyCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -186,12 +228,15 @@ class MiniProgramModalSheet(
                         LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
                     )
                 }
-                addAction("重置 / 清空内容") {
+                addAction(L("重置 / 清空内容", "Reset / Clear")) {
                     rebuildBody(item)
-                    MiloToast.show(context, "已清空「${item.name}」当前输入")
+                    val mpName = item.localizedName()
+                    MiloToast.show(context, L("已清空「$mpName」当前输入", "Cleared \"$mpName\" input"))
                 }
-                addAction("查看功能说明") {
-                    MiloToast.show(context, "${item.name}：${item.summary}")
+                addAction(L("查看功能说明", "About")) {
+                    val mpName = item.localizedName()
+                    val mpSummary = item.localizedSummary()
+                    MiloToast.show(context, L("$mpName：$mpSummary", "$mpName: $mpSummary"))
                 }
                 addView(
                     makeDivider(context, p.border),
@@ -200,7 +245,7 @@ class MiniProgramModalSheet(
                         bottomMargin = dp(2f)
                     },
                 )
-                addAction("关闭小程序", isDanger = true) {
+                addAction(L("关闭小程序", "Close Mini App"), isDanger = true) {
                     onDismiss()
                 }
             }
@@ -250,21 +295,23 @@ class MiniProgramModalSheet(
         val softTint = (readableAccent and 0x00FFFFFF) or if (p.isDark) 0x26000000 else 0x16000000
         badgeContainer.background = roundedBg(softTint, dpF(12f))
         badgeIcon.setImageDrawable(AppIconDrawable(item.icon, readableAccent, dpF(1.85f)))
-        titleView.text = item.name
+        titleView.text = item.localizedName()
         titleView.setTextColor(p.textPrimary)
-        subtitleView.text = "${item.category} · ${item.summary}"
-        subtitleView.setTextColor(p.textMuted)
 
         capsuleBar.background = roundedBg(p.bgElevated, dpF(16f))
+        moreDotsBtn.contentDescription = L("更多选项", "More options")
         moreDotsIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_DOTS, p.textPrimary, dpF(1.8f)))
         capsuleSplit.setBackgroundColor(p.borderStrong)
+        closeCircleBtn.contentDescription = L("关闭小程序", "Close mini app")
         closeCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.CLOSE_CIRCLE, p.textPrimary, dpF(1.85f)))
 
-        val needsRebuild = lastShownId != item.id || lastShownThemeDark != p.isDark
+        val curEnglish = MiloL10n.isEnglish
+        val needsRebuild = lastShownId != item.id || lastShownThemeDark != p.isDark || lastShownEnglish != curEnglish
         val isNewModal = lastShownId != item.id
         if (needsRebuild) {
             lastShownId = item.id
             lastShownThemeDark = p.isDark
+            lastShownEnglish = curEnglish
             rebuildBody(item)
         }
         if (isNewModal) {
@@ -279,6 +326,7 @@ class MiniProgramModalSheet(
         currentItem = null
         lastShownId = null
         lastShownThemeDark = null
+        lastShownEnglish = null
         slideSpring.stop()
     }
 
@@ -312,7 +360,7 @@ class MiniProgramModalSheet(
 
         val fromBot = isBotContextActive()
         val footerBtn = TextView(context).apply {
-            text = if (fromBot) "将结果发回当前 Bot 对话" else "将结果发送到主会话"
+            text = if (fromBot) L("将结果发回当前 Bot 对话", "Send Result to Current Bot") else L("将结果发送到主会话", "Send Result to Main Chat")
             textSize = 14f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -321,7 +369,12 @@ class MiniProgramModalSheet(
             background = roundedBg(p.textPrimary, dpF(16f))
             setOnClickListener {
                 HapticsEngine.confirmAction(it)
-                dispatchMiniProgramOutput("我使用了「${item.name}」(${item.summary})，请继续处理。", item.name)
+                val mpName = item.localizedName()
+                val mpSummary = item.localizedSummary()
+                dispatchMiniProgramOutput(
+                    L("我使用了「$mpName」($mpSummary)，请继续处理。", "I used \"$mpName\" ($mpSummary). Please continue."),
+                    mpName,
+                )
                 onDismiss()
             }
         }
@@ -334,7 +387,7 @@ class MiniProgramModalSheet(
     private fun buildTokenCalculator(item: MiniProgramItem) {
         val p = AppStore.palette
         val statsText = TextView(context).apply {
-            text = "字符 0  ·  Token 0  ·  约 \$0.0000"
+            text = L("字符 0  ·  Token 0  ·  约 \$0.0000", "0 chars  ·  0 tokens  ·  ~\$0.0000")
             textSize = 13f
             typeface = fontMedium
             setTextColor(p.textPrimary)
@@ -342,7 +395,7 @@ class MiniProgramModalSheet(
             background = roundedBg(p.bgElevated, dpF(14f))
         }
         val input = EditText(context).apply {
-            hint = "输入或粘贴文本以估算上下文消耗…"
+            hint = L("输入或粘贴文本以估算上下文消耗…", "Type or paste text to estimate context usage…")
             textSize = 14.5f
             typeface = fontRegular
             minLines = 5
@@ -360,12 +413,13 @@ class MiniProgramModalSheet(
                     val str = s?.toString().orEmpty()
                     val estTokens = NativePhysicsEngine.estimateTokens(str)
                     val estCost = estTokens * 0.000003
-                    statsText.text = "字符 ${str.length}  ·  Token $estTokens  ·  约 \$${String.format(Locale.ROOT, "%.4f", estCost)}"
+                    val costFmt = String.format(Locale.ROOT, "%.4f", estCost)
+                    statsText.text = L("字符 ${str.length}  ·  Token $estTokens  ·  约 \$$costFmt", "${str.length} chars  ·  $estTokens tokens  ·  ~\$$costFmt")
                 }
             },
         )
         val sendStatsBtn = TextView(context).apply {
-            text = "将文本与估算发送至对话"
+            text = L("将文本与估算发送至对话", "Send Text & Estimate to Chat")
             textSize = 13.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -375,11 +429,11 @@ class MiniProgramModalSheet(
             setOnClickListener {
                 val txt = input.text?.toString()?.trim().orEmpty()
                 if (txt.isEmpty()) {
-                    MiloToast.show(context, "请先输入文本")
+                    MiloToast.show(context, L("请先输入文本", "Please enter some text first"))
                     return@setOnClickListener
                 }
                 HapticsEngine.confirmAction(it)
-                dispatchMiniProgramOutput("${statsText.text}\n\n$txt", item.name)
+                dispatchMiniProgramOutput("${statsText.text}\n\n$txt", item.localizedName())
                 onDismiss()
             }
         }
@@ -391,9 +445,18 @@ class MiniProgramModalSheet(
     private fun buildPromptWorkshop(item: MiniProgramItem) {
         val p = AppStore.palette
         val templates = listOf(
-            "代码架构梳理" to "请从模块化、耦合度与可测试性三个维度给出当前工程改进清单。",
-            "极简设计审查" to "核对字号对比度、圆角层次与留白比例，剔除冗余线框。",
-            "快速周报整理" to "将本周主要进展整理为「已完成 / 进行中 / 下周计划」三段摘要。",
+            L("代码架构梳理", "Architecture Audit") to L(
+                "请从模块化、耦合度与可测试性三个维度给出当前工程改进清单。",
+                "Review this project's modularity, coupling, and testability and provide a prioritized improvement checklist.",
+            ),
+            L("极简设计审查", "Minimalist UI Review") to L(
+                "核对字号对比度、圆角层次与留白比例，剔除冗余线框。",
+                "Audit typography contrast, corner-radius hierarchy, and whitespace balance, removing redundant borders.",
+            ),
+            L("快速周报整理", "Weekly Update Summary") to L(
+                "将本周主要进展整理为「已完成 / 进行中 / 下周计划」三段摘要。",
+                "Summarize this week's progress into three sections: Completed, In Progress, and Next Week.",
+            ),
         )
         templates.forEach { (title, promptBody) ->
             val card = LinearLayout(context).apply {
@@ -402,7 +465,7 @@ class MiniProgramModalSheet(
                 background = roundedBg(p.bgElevated, dpF(16f))
                 setOnClickListener {
                     HapticsEngine.confirmAction(it)
-                    dispatchMiniProgramOutput(promptBody, item.name)
+                    dispatchMiniProgramOutput(promptBody, item.localizedName())
                     onDismiss()
                 }
             }
@@ -427,7 +490,7 @@ class MiniProgramModalSheet(
         }
 
         val customInput = EditText(context).apply {
-            hint = "输入你想优化的原始提示词…"
+            hint = L("输入你想优化的原始提示词…", "Enter your draft prompt to refine…")
             textSize = 14f
             typeface = fontRegular
             minLines = 3
@@ -439,7 +502,7 @@ class MiniProgramModalSheet(
         }
         var isOptimizing = false
         val optimizeBtn = TextView(context).apply {
-            text = "AI 专业润色并回传"
+            text = L("AI 专业润色并回传", "Polish with AI & Send")
             textSize = 13.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -450,21 +513,21 @@ class MiniProgramModalSheet(
                 if (isOptimizing) return@setOnClickListener
                 val raw = customInput.text?.toString()?.trim().orEmpty()
                 if (raw.isEmpty()) {
-                    MiloToast.show(context, "请先输入提示词草稿")
+                    MiloToast.show(context, L("请先输入提示词草稿", "Please enter a draft prompt"))
                     return@setOnClickListener
                 }
                 isOptimizing = true
                 btn.isEnabled = false
                 HapticsEngine.confirmAction(btn)
-                (btn as TextView).text = "润色中…"
+                (btn as TextView).text = L("润色中…", "Polishing…")
                 AppStore.runQuickLLMAsync("prompt", raw) { (ok, out, _) ->
                     isOptimizing = false
                     btn.isEnabled = true
-                    btn.text = "AI 专业润色并回传"
+                    btn.text = L("AI 专业润色并回传", "Polish with AI & Send")
                     if (!isSheetOpen || lastShownId != item.id) return@runQuickLLMAsync
                     if (ok && out.isNotBlank()) {
                         customInput.setText(out)
-                        dispatchMiniProgramOutput(out, item.name)
+                        dispatchMiniProgramOutput(out, item.localizedName())
                         onDismiss()
                     } else {
                         MiloToast.show(context, out)
@@ -488,25 +551,31 @@ class MiniProgramModalSheet(
                 view.background = roundedBg(if (sel) p.textPrimary else p.bgElevated, dpF(10f))
             }
         }
-        listOf("English", "简体中文", "日本語", "技术文档风格").forEachIndexed { idx, lang ->
+        val langOptions = listOf(
+            "English" to "English",
+            "简体中文" to "简体中文",
+            "日本語" to "日本語",
+            "技术文档风格" to L("技术文档风格", "Tech Docs Style"),
+        )
+        langOptions.forEachIndexed { idx, (langKey, langLabel) ->
             val tv = TextView(context).apply {
-                text = lang
+                text = langLabel
                 textSize = 12f
                 typeface = fontMedium
                 setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
                 setOnClickListener {
                     HapticsEngine.selectionTick(it)
-                    targetLang = lang
+                    targetLang = langKey
                     refreshLangs()
                 }
             }
-            langPills.add(lang to tv)
+            langPills.add(langKey to tv)
             langRow.addView(tv, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { if (idx > 0) marginStart = dp(6f) })
         }
         refreshLangs()
 
         val srcInput = EditText(context).apply {
-            hint = "粘贴要翻译或润色的文本…"
+            hint = L("粘贴要翻译或润色的文本…", "Paste text to translate or polish…")
             textSize = 14f
             typeface = fontRegular
             minLines = 3
@@ -516,8 +585,9 @@ class MiniProgramModalSheet(
             setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
             background = roundedBg(p.bgElevated, dpF(14f))
         }
+        val placeholderResult = L("翻译结果将显示在此处", "Translation will appear here")
         val resultText = TextView(context).apply {
-            text = "翻译结果将显示在此处"
+            text = placeholderResult
             textSize = 13.5f
             typeface = fontRegular
             setTextColor(p.textSecondary)
@@ -527,7 +597,7 @@ class MiniProgramModalSheet(
         }
         var isTranslating = false
         val runBtn = TextView(context).apply {
-            text = "翻译并润色"
+            text = L("翻译并润色", "Translate & Polish")
             textSize = 13.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -538,17 +608,17 @@ class MiniProgramModalSheet(
                 if (isTranslating) return@setOnClickListener
                 val raw = srcInput.text?.toString()?.trim().orEmpty()
                 if (raw.isEmpty()) {
-                    MiloToast.show(context, "请输入要翻译的内容")
+                    MiloToast.show(context, L("请输入要翻译的内容", "Please enter text to translate"))
                     return@setOnClickListener
                 }
                 isTranslating = true
                 btn.isEnabled = false
                 HapticsEngine.confirmAction(btn)
-                (btn as TextView).text = "翻译中…"
+                (btn as TextView).text = L("翻译中…", "Translating…")
                 AppStore.runQuickLLMAsync("translate", raw, targetLang) { (ok, out, _) ->
                     isTranslating = false
                     btn.isEnabled = true
-                    btn.text = "翻译并润色"
+                    btn.text = L("翻译并润色", "Translate & Polish")
                     if (!isSheetOpen || lastShownId != item.id) return@runQuickLLMAsync
                     resultText.text = out
                     resultText.setTextColor(if (ok) p.textPrimary else p.danger)
@@ -556,7 +626,7 @@ class MiniProgramModalSheet(
             }
         }
         val sendBtn = TextView(context).apply {
-            text = "回传结果到对话"
+            text = L("回传结果到对话", "Send Translation to Chat")
             textSize = 13.5f
             typeface = fontMedium
             setTextColor(p.textPrimary)
@@ -565,11 +635,11 @@ class MiniProgramModalSheet(
             background = roundedBg(p.bgElevated, dpF(14f))
             setOnClickListener {
                 val res = resultText.text?.toString().orEmpty()
-                if (res.isBlank() || res == "翻译结果将显示在此处") {
-                    MiloToast.show(context, "暂无可回传的结果")
+                if (res.isBlank() || res == placeholderResult) {
+                    MiloToast.show(context, L("暂无可回传的结果", "No result to send yet"))
                     return@setOnClickListener
                 }
-                dispatchMiniProgramOutput(res, item.name)
+                dispatchMiniProgramOutput(res, item.localizedName())
                 onDismiss()
             }
         }
@@ -583,7 +653,7 @@ class MiniProgramModalSheet(
     private fun buildJsonFormatter(item: MiniProgramItem) {
         val p = AppStore.palette
         val statusText = TextView(context).apply {
-            text = "粘贴 JSON 自动校验与格式化"
+            text = L("粘贴 JSON 自动校验与格式化", "Paste JSON to validate and format")
             textSize = 12.5f
             typeface = fontMedium
             setTextColor(p.textSecondary)
@@ -611,17 +681,18 @@ class MiniProgramModalSheet(
                     if (pretty) obj.toString(2) else obj.toString()
                 }
                 input.setText(formatted)
-                statusText.text = if (pretty) "JSON 校验通过（已美化）" else "JSON 校验通过（已压缩）"
+                statusText.text = if (pretty) L("JSON 校验通过（已美化）", "Valid JSON (formatted)") else L("JSON 校验通过（已压缩）", "Valid JSON (minified)")
                 statusText.setTextColor(p.accent)
             } catch (e: Throwable) {
-                statusText.text = "语法错误：${e.message ?: "无效 JSON"}"
+                val errDetail = e.message ?: L("无效 JSON", "Invalid JSON")
+                statusText.text = L("语法错误：$errDetail", "Syntax error: $errDetail")
                 statusText.setTextColor(p.danger)
             }
         }
         val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         row.addView(
             TextView(context).apply {
-                text = "美化缩进"
+                text = L("美化缩进", "Pretty Print")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.bgSurface)
@@ -634,7 +705,7 @@ class MiniProgramModalSheet(
         )
         row.addView(
             TextView(context).apply {
-                text = "单行压缩"
+                text = L("单行压缩", "Minify")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.textPrimary)
@@ -647,7 +718,7 @@ class MiniProgramModalSheet(
         )
         row.addView(
             TextView(context).apply {
-                text = "发到对话"
+                text = L("发到对话", "Send to Chat")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.textPrimary)
@@ -657,7 +728,7 @@ class MiniProgramModalSheet(
                 setOnClickListener {
                     val txt = input.text?.toString()?.trim().orEmpty()
                     if (txt.isNotEmpty()) {
-                        dispatchMiniProgramOutput("```json\n$txt\n```", item.name)
+                        dispatchMiniProgramOutput("```json\n$txt\n```", item.localizedName())
                         onDismiss()
                     }
                 }
@@ -672,7 +743,7 @@ class MiniProgramModalSheet(
     private fun buildRegexHelper(item: MiniProgramItem) {
         val p = AppStore.palette
         val patternInput = EditText(context).apply {
-            hint = "正则表达式（例如：\\b\\d{4}-\\d{2}-\\d{2}\\b）"
+            hint = L("正则表达式（例如：\\b\\d{4}-\\d{2}-\\d{2}\\b）", "Regex pattern (e.g. \\b\\d{4}-\\d{2}-\\d{2}\\b)")
             textSize = 13.5f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(p.textPrimary)
@@ -681,7 +752,7 @@ class MiniProgramModalSheet(
             background = roundedBg(p.bgElevated, dpF(12f))
         }
         val sampleInput = EditText(context).apply {
-            hint = "待匹配测试文本…"
+            hint = L("待匹配测试文本…", "Sample text to match…")
             textSize = 13.5f
             typeface = fontRegular
             minLines = 3
@@ -692,7 +763,7 @@ class MiniProgramModalSheet(
             background = roundedBg(p.bgElevated, dpF(12f))
         }
         val resultView = TextView(context).apply {
-            text = "实时匹配结果"
+            text = L("实时匹配结果", "Live match results")
             textSize = 12.5f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(p.textSecondary)
@@ -703,11 +774,11 @@ class MiniProgramModalSheet(
             val pat = patternInput.text?.toString().orEmpty()
             val sample = sampleInput.text?.toString().orEmpty()
             if (pat.isEmpty()) {
-                resultView.text = "请输入正则表达式"
+                resultView.text = L("请输入正则表达式", "Enter a regex pattern")
                 return
             }
             if (pat.length > 512 || sample.length > 16_384) {
-                resultView.text = "表达式或测试文本过长（上限 512 / 16384 字符）"
+                resultView.text = L("表达式或测试文本过长（上限 512 / 16384 字符）", "Pattern or sample text too long (max 512 / 16384 chars)")
                 resultView.setTextColor(p.warning)
                 return
             }
@@ -717,7 +788,7 @@ class MiniProgramModalSheet(
                     override val length: Int get() = sample.length
                     override fun get(index: Int): Char {
                         if ((index and 63) == 0 && System.nanoTime() > deadlineNs) {
-                            throw java.util.concurrent.TimeoutException("正则匹配超时（可能存在灾难性回溯）")
+                            throw java.util.concurrent.TimeoutException(L("正则匹配超时（可能存在灾难性回溯）", "Regex match timed out (possible catastrophic backtracking)"))
                         }
                         return sample[index]
                     }
@@ -727,10 +798,10 @@ class MiniProgramModalSheet(
                 }
                 val matches = Regex(pat).findAll(guardedSample).take(32).toList()
                 if (matches.isEmpty()) {
-                    resultView.text = "0 处匹配"
+                    resultView.text = L("0 处匹配", "0 matches")
                 } else {
                     resultView.text = buildString {
-                        appendLine("命中 ${matches.size} 处：")
+                        appendLine(L("命中 ${matches.size} 处：", "${matches.size} match(es):"))
                         matches.take(8).forEachIndexed { i, m ->
                             appendLine("[${i + 1}] \"${m.value}\" (${m.range.first}..${m.range.last})")
                         }
@@ -738,10 +809,10 @@ class MiniProgramModalSheet(
                 }
                 resultView.setTextColor(p.textPrimary)
             } catch (e: java.util.concurrent.TimeoutException) {
-                resultView.text = e.message ?: "正则匹配超时"
+                resultView.text = e.message ?: L("正则匹配超时", "Regex match timed out")
                 resultView.setTextColor(p.warning)
             } catch (e: Throwable) {
-                resultView.text = "正则语法错误：${e.message}"
+                resultView.text = L("正则语法错误：${e.message}", "Regex syntax error: ${e.message}")
                 resultView.setTextColor(p.danger)
             }
         }
@@ -753,7 +824,7 @@ class MiniProgramModalSheet(
         patternInput.addTextChangedListener(watcher)
         sampleInput.addTextChangedListener(watcher)
         val genBtn = TextView(context).apply {
-            text = "将正则发送至对话"
+            text = L("将正则发送至对话", "Send Regex to Chat")
             textSize = 13.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -763,7 +834,10 @@ class MiniProgramModalSheet(
             setOnClickListener {
                 val pat = patternInput.text?.toString()?.trim().orEmpty()
                 if (pat.isNotEmpty()) {
-                    dispatchMiniProgramOutput("正则：`$pat`\n结果：\n${resultView.text}", item.name)
+                    dispatchMiniProgramOutput(
+                        L("正则：`$pat`\n结果：\n${resultView.text}", "Regex: `$pat`\nResult:\n${resultView.text}"),
+                        item.localizedName(),
+                    )
                     onDismiss()
                 }
             }
@@ -804,7 +878,7 @@ class MiniProgramModalSheet(
         refreshMethods()
 
         val urlInput = EditText(context).apply {
-            hint = "https://httpbin.org/get 或宿主机 http://127.0.0.1:8787/v1/health"
+            hint = L("https://httpbin.org/get 或宿主机 http://127.0.0.1:8787/v1/health", "https://httpbin.org/get or host http://127.0.0.1:8787/v1/health")
             textSize = 13f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(p.textPrimary)
@@ -813,7 +887,7 @@ class MiniProgramModalSheet(
             background = roundedBg(p.bgElevated, dpF(12f))
         }
         val bodyInput = EditText(context).apply {
-            hint = "请求 JSON Body（POST/PUT 可选）"
+            hint = L("请求 JSON Body（POST/PUT 可选）", "Request JSON body (optional for POST/PUT)")
             textSize = 12.5f
             typeface = android.graphics.Typeface.MONOSPACE
             minLines = 2
@@ -823,7 +897,7 @@ class MiniProgramModalSheet(
             background = roundedBg(p.bgElevated, dpF(12f))
         }
         val respView = TextView(context).apply {
-            text = "响应状态码与返回体将在此显示"
+            text = L("响应状态码与返回体将在此显示", "Status code and response body will appear here")
             textSize = 12f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(p.textSecondary)
@@ -833,7 +907,7 @@ class MiniProgramModalSheet(
         }
         var isApiInFlight = false
         val sendBtn = TextView(context).apply {
-            text = "发送 HTTP 请求"
+            text = L("发送 HTTP 请求", "Send HTTP Request")
             textSize = 13.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -844,17 +918,17 @@ class MiniProgramModalSheet(
                 if (isApiInFlight) return@setOnClickListener
                 val url = urlInput.text?.toString()?.trim().orEmpty()
                 if (url.isBlank()) {
-                    MiloToast.show(context, "请输入 URL")
+                    MiloToast.show(context, L("请输入 URL", "Please enter a URL"))
                     return@setOnClickListener
                 }
                 isApiInFlight = true
                 btn.isEnabled = false
                 HapticsEngine.confirmAction(btn)
-                (btn as TextView).text = "请求中…"
+                (btn as TextView).text = L("请求中…", "Sending…")
                 AppStore.executeHTTPProxyAsync(method, url, bodyInput.text?.toString().orEmpty()) { (code, body, ms) ->
                     isApiInFlight = false
                     btn.isEnabled = true
-                    btn.text = "发送 HTTP 请求"
+                    btn.text = L("发送 HTTP 请求", "Send HTTP Request")
                     if (!isSheetOpen || lastShownId != item.id) return@executeHTTPProxyAsync
                     respView.text = "HTTP $code · ${ms}ms\n\n$body"
                     respView.setTextColor(if (code in 200..299) p.textPrimary else p.danger)
@@ -862,7 +936,7 @@ class MiniProgramModalSheet(
             }
         }
         val shareBtn = TextView(context).apply {
-            text = "将响应发送至对话"
+            text = L("将响应发送至对话", "Send Response to Chat")
             textSize = 13.5f
             typeface = fontMedium
             setTextColor(p.textPrimary)
@@ -870,7 +944,10 @@ class MiniProgramModalSheet(
             setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
             background = roundedBg(p.bgElevated, dpF(14f))
             setOnClickListener {
-                dispatchMiniProgramOutput("接口速测 $method ${urlInput.text}\n\n${respView.text}", item.name)
+                dispatchMiniProgramOutput(
+                    L("接口速测 $method ${urlInput.text}\n\n${respView.text}", "API Test $method ${urlInput.text}\n\n${respView.text}"),
+                    item.localizedName(),
+                )
                 onDismiss()
             }
         }
@@ -927,7 +1004,7 @@ class MiniProgramModalSheet(
         val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         btnRow.addView(
             TextView(context).apply {
-                text = "撤销"
+                text = L("撤销", "Undo")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.textPrimary)
@@ -945,7 +1022,7 @@ class MiniProgramModalSheet(
         )
         btnRow.addView(
             TextView(context).apply {
-                text = "清空"
+                text = L("清空", "Clear")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.textPrimary)
@@ -961,7 +1038,7 @@ class MiniProgramModalSheet(
         )
         btnRow.addView(
             TextView(context).apply {
-                text = "生成图片发送"
+                text = L("生成图片发送", "Export & Send")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.bgSurface)
@@ -972,7 +1049,7 @@ class MiniProgramModalSheet(
                     if (boardView.width <= 0 || boardView.height <= 0) return@setOnClickListener
                     val bmp = Bitmap.createBitmap(boardView.width, boardView.height, Bitmap.Config.ARGB_8888)
                     val c = Canvas(bmp)
-                    c.drawColor(if (p.isDark) Color.parseColor("#18181B") else Color.WHITE)
+                    c.drawColor(if (p.isDark) Color.parseColor("#181818") else Color.WHITE)
                     boardView.draw(c)
                     val dir = File(context.filesDir, "attachments").apply { mkdirs() }
                     val file = File(dir, "sketch_${System.currentTimeMillis()}.png")
@@ -983,19 +1060,20 @@ class MiniProgramModalSheet(
                         name = file.name,
                         uriString = android.net.Uri.fromFile(file).toString(),
                     )
+                    val sketchPrompt = L("请帮我分析这张灵感白板草图：", "Please analyze this whiteboard sketch:")
                     if (!isBotContextActive()) {
                         AppStore.selectDockItem(AppStore.CORE_CHAT_ID)
-                        AppStore.sendChatMessage("请帮我分析这张灵感白板草图：", listOf(att))
+                        AppStore.sendChatMessage(sketchPrompt, listOf(att))
                     } else {
                         val botId = AppStore.activeBotConversationId!!
                         AppStore.sendBotConversationMessage(
                             conversationId = botId,
-                            text = "请帮我分析这张灵感白板草图：",
-                            miniProgramTag = item.name,
+                            text = sketchPrompt,
+                            miniProgramTag = item.localizedName(),
                             attachments = listOf(att),
                         )
                     }
-                    MiloToast.show(context, "白板草图已作为图片附件发送")
+                    MiloToast.show(context, L("白板草图已作为图片附件发送", "Sketch sent as image attachment"))
                     onDismiss()
                 }
             },
@@ -1050,7 +1128,7 @@ class MiniProgramModalSheet(
                 )
                 row.addView(
                     TextView(context).apply {
-                        text = "删除"
+                        text = L("删除", "Delete")
                         textSize = 11.5f
                         typeface = fontRegular
                         setTextColor(p.danger)
@@ -1068,7 +1146,7 @@ class MiniProgramModalSheet(
 
         val addRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
         val newInput = EditText(context).apply {
-            hint = "新增待办事项…"
+            hint = L("新增待办事项…", "Add a to-do item…")
             textSize = 14f
             typeface = fontRegular
             setTextColor(p.textPrimary)
@@ -1079,7 +1157,7 @@ class MiniProgramModalSheet(
         addRow.addView(newInput, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8f) })
         addRow.addView(
             TextView(context).apply {
-                text = "添加"
+                text = L("添加", "Add")
                 textSize = 13f
                 typeface = fontMedium
                 setTextColor(p.bgSurface)
@@ -1097,7 +1175,7 @@ class MiniProgramModalSheet(
             },
         )
         val sendTodoBtn = TextView(context).apply {
-            text = "将待办清单回传至对话"
+            text = L("将待办清单回传至对话", "Send Checklist to Chat")
             textSize = 13.5f
             typeface = fontMedium
             setTextColor(p.bgSurface)
@@ -1106,11 +1184,11 @@ class MiniProgramModalSheet(
             background = roundedBg(p.textPrimary, dpF(14f))
             setOnClickListener {
                 if (list.isEmpty()) {
-                    MiloToast.show(context, "暂无待办条目")
+                    MiloToast.show(context, L("暂无待办条目", "No to-do items yet"))
                     return@setOnClickListener
                 }
                 val md = list.joinToString("\n") { (t, d) -> "- [${if (d) "x" else " "}] $t" }
-                dispatchMiniProgramOutput("待办清单：\n$md", item.name)
+                dispatchMiniProgramOutput(L("待办清单：\n$md", "To-Do List:\n$md"), item.localizedName())
                 onDismiss()
             }
         }
@@ -1126,9 +1204,11 @@ class MiniProgramModalSheet(
             setPadding(dp(16f), dp(16f), dp(16f), dp(16f))
             background = roundedBg(p.bgElevated, dpF(16f))
         }
+        val mpName = item.localizedName()
+        val mpSummary = item.localizedSummary()
         card.addView(
             TextView(context).apply {
-                text = "${item.name}已就绪"
+                text = L("${mpName}已就绪", "$mpName Ready")
                 textSize = 15f
                 typeface = fontMedium
                 setTextColor(p.textPrimary)
@@ -1136,7 +1216,7 @@ class MiniProgramModalSheet(
         )
         card.addView(
             TextView(context).apply {
-                text = "${item.summary} · 即开即用，不占用主导航位置。"
+                text = mpSummary
                 textSize = 13f
                 typeface = fontRegular
                 setTextColor(p.textSecondary)
@@ -1146,14 +1226,14 @@ class MiniProgramModalSheet(
         )
         card.addView(
             TextView(context).apply {
-                text = "刷新状态"
+                text = L("刷新状态", "Refresh Status")
                 textSize = 12f
                 typeface = fontMedium
                 setTextColor(p.textPrimary)
                 setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
                 background = roundedBg(p.bgSurface, dpF(10f))
                 setOnClickListener {
-                    MiloToast.show(context, "已同步")
+                    MiloToast.show(context, L("已同步", "Synced"))
                 }
             },
             LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(10f) },

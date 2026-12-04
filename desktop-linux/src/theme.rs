@@ -29,6 +29,7 @@ pub struct MiloPalette {
     pub success_soft: String,
     pub user_bubble: String,
     pub user_bubble_text: String,
+    pub bot_bubble_in: String,
     pub code_bg: String,
     pub code_text: String,
     pub hero_bg: String,
@@ -70,9 +71,9 @@ pub fn relative_luminance(rgb: (f64, f64, f64)) -> f64 {
 pub fn contrasting_ink_hex(fill_hex: &str) -> String {
     let lum = relative_luminance(parse_hex_rgb(fill_hex));
     if lum > 0.36 {
-        "#0D0D0F".to_string()
+        "#0D0D0D".to_string()
     } else {
-        "#F9FAFB".to_string()
+        "#FFFFFF".to_string()
     }
 }
 
@@ -83,13 +84,13 @@ pub fn hex_to_rgba_css(hex: &str, alpha: f64) -> String {
 
 pub fn resolve_accent_hex(preset: ThemeColorPreset, custom_hex: &str, is_dark: bool) -> String {
     match preset {
-        ThemeColorPreset::OBSIDIAN => if is_dark { "#E4E7EF" } else { "#181920" }.into(),
+        ThemeColorPreset::OBSIDIAN => if is_dark { "#ECECEC" } else { "#0D0D0D" }.into(),
         ThemeColorPreset::OCEAN_BLUE => if is_dark { "#5B9BFF" } else { "#1A56DB" }.into(),
         ThemeColorPreset::EMERALD => if is_dark { "#19C396" } else { "#0F8A68" }.into(),
         ThemeColorPreset::TWILIGHT_PURPLE => if is_dark { "#8B7CFF" } else { "#5B46E5" }.into(),
         ThemeColorPreset::WARM_AMBER => if is_dark { "#F59E0B" } else { "#B45309" }.into(),
         ThemeColorPreset::CRIMSON_ROSE => if is_dark { "#FB4D70" } else { "#BE123C" }.into(),
-        ThemeColorPreset::MIST_SLATE => if is_dark { "#94A3B8" } else { "#475569" }.into(),
+        ThemeColorPreset::MIST_SLATE => if is_dark { "#A3A3A3" } else { "#5D5D5D" }.into(),
         ThemeColorPreset::CUSTOM => {
             let s = custom_hex.trim();
             if is_valid_hex_color(s) {
@@ -113,18 +114,18 @@ impl MiloPalette {
         if is_dark {
             Self {
                 is_dark: true,
-                bg_primary: "#0B0B0E".into(),
-                bg_chat: "#0E0E11".into(),
-                bg_rail: "#17171C".into(),
-                bg_sidebar: "#17171C".into(),
-                bg_surface: "#1C1C22".into(),
-                bg_elevated: "#202028".into(),
+                bg_primary: "#181818".into(),
+                bg_chat: "#212121".into(),
+                bg_rail: "#171717".into(),
+                bg_sidebar: "#171717".into(),
+                bg_surface: "#282828".into(),
+                bg_elevated: "#2F2F2F".into(),
                 bg_hover: "rgba(255, 255, 255, 0.06)".into(),
                 bg_active: "rgba(255, 255, 255, 0.10)".into(),
-                composer_bg: "#1B1C24".into(),
-                text_primary: "#F4F4F7".into(),
-                text_secondary: "#A6ABB8".into(),
-                text_muted: "#848998".into(),
+                composer_bg: "#303030".into(),
+                text_primary: "#ECECEC".into(),
+                text_secondary: "#B4B4B4".into(),
+                text_muted: "#8E8E8E".into(),
                 border: "rgba(255, 255, 255, 0.08)".into(),
                 border_strong: "rgba(255, 255, 255, 0.14)".into(),
                 accent_soft: hex_to_rgba_css(&accent_hex, 0.16),
@@ -138,29 +139,30 @@ impl MiloPalette {
                 success_soft: "rgba(25, 195, 150, 0.16)".into(),
                 user_bubble: bubble_hex,
                 user_bubble_text: bubble_ink,
-                code_bg: "#111216".into(),
-                code_text: "#D9E1EB".into(),
-                hero_bg: "#181820".into(),
-                segmented_track: "#1C1D25".into(),
-                segmented_active: "#2B2C37".into(),
+                bot_bubble_in: "#2A2A2A".into(),
+                code_bg: "#171717".into(),
+                code_text: "#ECECEC".into(),
+                hero_bg: "#171717".into(),
+                segmented_track: "#282828".into(),
+                segmented_active: "#3A3A3A".into(),
             }
         } else {
             Self {
                 is_dark: false,
-                bg_primary: "#F5F5F7".into(),
-                bg_chat: "#FFFFFF".into(),
-                bg_rail: "#F6F6F8".into(),
-                bg_sidebar: "#F6F6F8".into(),
+                bg_primary: "#F4F4F4".into(),
+                bg_chat: "#F9F9F9".into(),
+                bg_rail: "#F3F3F3".into(),
+                bg_sidebar: "#F3F3F3".into(),
                 bg_surface: "#FFFFFF".into(),
-                bg_elevated: "#F1F2F6".into(),
-                bg_hover: "rgba(15, 15, 18, 0.045)".into(),
-                bg_active: "rgba(15, 15, 18, 0.075)".into(),
+                bg_elevated: "#EFEFEF".into(),
+                bg_hover: "rgba(13, 13, 13, 0.045)".into(),
+                bg_active: "rgba(13, 13, 13, 0.075)".into(),
                 composer_bg: "#FFFFFF".into(),
-                text_primary: "#111216".into(),
-                text_secondary: "#525665".into(),
-                text_muted: "#858A99".into(),
-                border: "rgba(0, 0, 0, 0.07)".into(),
-                border_strong: "rgba(0, 0, 0, 0.12)".into(),
+                text_primary: "#0D0D0D".into(),
+                text_secondary: "#5D5D5D".into(),
+                text_muted: "#868686".into(),
+                border: "rgba(0, 0, 0, 0.06)".into(),
+                border_strong: "rgba(0, 0, 0, 0.11)".into(),
                 accent_soft: hex_to_rgba_css(&accent_hex, 0.11),
                 accent: accent_hex,
                 on_accent,
@@ -172,16 +174,17 @@ impl MiloPalette {
                 success_soft: "rgba(15, 138, 104, 0.11)".into(),
                 user_bubble: bubble_hex,
                 user_bubble_text: bubble_ink,
-                code_bg: "#14151A".into(),
-                code_text: "#E6EAF0".into(),
-                hero_bg: "#141418".into(),
-                segmented_track: "#EDEEF2".into(),
+                bot_bubble_in: "#F3F3F3".into(),
+                code_bg: "#171717".into(),
+                code_text: "#ECECEC".into(),
+                hero_bg: "#171717".into(),
+                segmented_track: "#EDEDED".into(),
                 segmented_active: "#FFFFFF".into(),
             }
         }
     }
 
-    /// Generates the complete Porcelain / Obsidian Quiet Luxury GTK4 CSS stylesheet.
+    /// Generates the complete New ChatGPT Neutral Porcelain / Matte Charcoal GTK4 CSS stylesheet.
     pub fn build_css(&self, font_scale: ChatFontScale) -> String {
         let chat_px = font_scale.body_px();
         let h1_px = chat_px + 6.0;
@@ -190,12 +193,32 @@ impl MiloPalette {
         let shadow_card = if self.is_dark {
             "0 4px 18px rgba(0, 0, 0, 0.36)"
         } else {
-            "0 4px 16px rgba(17, 18, 22, 0.06)"
+            "0 4px 16px rgba(0, 0, 0, 0.05)"
         };
         let shadow_composer = if self.is_dark {
             "0 6px 24px rgba(0, 0, 0, 0.42)"
         } else {
-            "0 6px 22px rgba(17, 18, 22, 0.08)"
+            "0 6px 22px rgba(0, 0, 0, 0.07)"
+        };
+        let rail_active_pill = if self.is_dark {
+            "rgba(255, 255, 255, 0.11)"
+        } else {
+            "rgba(0, 0, 0, 0.068)"
+        };
+        let sidebar_frosted_bg = if self.is_dark {
+            "rgba(23, 23, 23, 0.90)"
+        } else {
+            "rgba(243, 243, 243, 0.90)"
+        };
+        let sidebar_hairline = if self.is_dark {
+            "rgba(255, 255, 255, 0.05)"
+        } else {
+            "rgba(0, 0, 0, 0.045)"
+        };
+        let quota_track_bg = if self.is_dark {
+            "rgba(255, 255, 255, 0.06)"
+        } else {
+            "#F4F4F5"
         };
 
         format!(
@@ -217,30 +240,32 @@ headerbar.milo-titlebar {{
     padding: 0 8px;
 }}
 
-/* Activity Rail (52px) */
+/* Borderless Activity Rail (52px) */
 .milo-rail {{
     background-color: {bg_rail};
-    border-right: 1px solid {border};
+    border-right: none;
     padding: 8px 6px 12px 6px;
 }}
 .milo-rail-btn {{
     background: transparent;
     border: none;
     box-shadow: none;
-    border-radius: 10px;
+    border-radius: 12px;
     min-width: 38px;
     min-height: 38px;
     padding: 0;
     color: {text_secondary};
-    transition: background-color 140ms ease, color 140ms ease;
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms ease;
 }}
 .milo-rail-btn:hover {{
     background-color: {bg_hover};
     color: {text_primary};
 }}
 .milo-rail-btn.active {{
-    background-color: {bg_active};
-    color: {accent};
+    background-color: {rail_active_pill};
+    border: none;
+    box-shadow: none;
+    color: {text_primary};
 }}
 .milo-rail-sep {{
     background-color: {border};
@@ -248,30 +273,30 @@ headerbar.milo-titlebar {{
     margin: 4px 8px;
 }}
 
-/* Sidebar (256px) */
+/* Frosted Sidebar (256px) */
 .milo-sidebar {{
-    background-color: {bg_sidebar};
-    border-right: 1px solid {border};
+    background-color: {sidebar_frosted_bg};
+    border-right: 1px solid {sidebar_hairline};
 }}
 .milo-sidebar-header {{
     min-height: 50px;
     padding: 0 12px;
-    border-bottom: 1px solid {border};
+    border-bottom: 1px solid {sidebar_hairline};
 }}
 .milo-sidebar-row {{
     background: transparent;
     border: none;
     box-shadow: none;
-    border-radius: 9px;
+    border-radius: 11px;
     padding: 8px 10px;
     color: {text_primary};
-    transition: background-color 120ms ease;
+    transition: background-color 140ms ease;
 }}
 .milo-sidebar-row:hover {{
     background-color: {bg_hover};
 }}
 .milo-sidebar-row.active {{
-    background-color: {bg_active};
+    background-color: {rail_active_pill};
 }}
 .milo-section-title {{
     color: {text_muted};
@@ -285,7 +310,7 @@ headerbar.milo-titlebar {{
     background-color: {bg_chat};
 }}
 .milo-canvas {{
-    background-color: {bg_primary};
+    background-color: {bg_chat};
 }}
 .milo-topbar {{
     background-color: {bg_chat};
@@ -321,6 +346,18 @@ headerbar.milo-titlebar {{
     color: {text_primary};
     font-size: 24px;
     font-weight: 700;
+}}
+.milo-greeting-quote {{
+    color: {text_primary};
+    font-size: 24px;
+    font-weight: 500;
+    letter-spacing: 0.8px;
+}}
+.milo-greeting-quote-latin {{
+    color: {text_primary};
+    font-size: 22px;
+    font-weight: 500;
+    letter-spacing: -0.2px;
 }}
 .milo-secondary {{
     color: {text_secondary};
@@ -378,9 +415,9 @@ headerbar.milo-titlebar {{
     color: {user_bubble_text};
 }}
 .milo-bot-bubble {{
-    background-color: {bg_surface};
-    border: 1px solid {border};
-    border-radius: 14px;
+    background-color: {bot_bubble_in};
+    border: none;
+    border-radius: 18px;
     padding: 10px 14px;
 }}
 .milo-code-block {{
@@ -415,8 +452,39 @@ headerbar.milo-titlebar {{
 .milo-trace-card {{
     background-color: {bg_elevated};
     border: 1px solid {border};
-    border-radius: 10px;
-    padding: 8px 12px;
+    border-radius: 12px;
+    padding: 0;
+}}
+.milo-trace-header {{
+    background-color: transparent;
+    border: none;
+    border-radius: 12px;
+    padding: 7px 12px;
+    min-height: 34px;
+    box-shadow: none;
+    color: {text_secondary};
+    transition: background-color 140ms ease, color 140ms ease;
+}}
+.milo-trace-header:hover {{
+    background-color: {bg_hover};
+    color: {text_primary};
+}}
+.milo-trace-header-sep {{
+    background-color: {border};
+    min-height: 1px;
+    margin: 0 12px;
+}}
+.milo-trace-body {{
+    padding: 10px 12px;
+}}
+.milo-thinking-quote {{
+    border-left: 2px solid {border};
+    padding-left: 10px;
+}}
+.milo-trace-sep {{
+    background-color: {border};
+    min-height: 1px;
+    margin: 4px 0;
 }}
 .milo-step-row {{
     background-color: {bg_surface};
@@ -441,16 +509,16 @@ headerbar.milo-titlebar {{
 }}
 .milo-hero-card {{
     background-color: {hero_bg};
-    color: #F4F4F7;
+    color: #ECECEC;
     border-radius: 16px;
     padding: 18px 20px;
     border: 1px solid rgba(255, 255, 255, 0.10);
 }}
 .milo-hero-card label {{
-    color: #F4F4F7;
+    color: #ECECEC;
 }}
 .milo-hero-card .milo-hero-muted {{
-    color: #A6ABB8;
+    color: #B4B4B4;
 }}
 .milo-approval-card {{
     background-color: {warning_soft};
@@ -725,6 +793,50 @@ progressbar.milo-progress progress {{
     min-height: 6px;
 }}
 
+/* Embedded-text quota pill bar */
+progressbar.milo-quota-pill trough {{
+    background-color: {quota_track_bg};
+    border-radius: 9px;
+    min-height: 34px;
+}}
+progressbar.milo-quota-pill progress {{
+    background-color: {accent_soft};
+    border-radius: 9px;
+    min-height: 34px;
+}}
+progressbar.milo-quota-pill.milo-quota-warn progress {{
+    background-color: {warning_soft};
+}}
+progressbar.milo-quota-pill.milo-quota-danger progress {{
+    background-color: {danger_soft};
+}}
+.milo-quota-pill-label {{
+    color: {text_primary};
+    font-size: 13px;
+    font-weight: 500;
+}}
+.milo-quota-pill-reset {{
+    color: {text_secondary};
+    font-size: 12px;
+    font-feature-settings: "tnum";
+}}
+.milo-quota-pill-pct {{
+    color: {text_primary};
+    font-size: 13px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+}}
+.milo-quota-pill-pct-danger {{
+    color: {danger};
+    font-size: 13px;
+    font-weight: 600;
+    font-feature-settings: "tnum";
+}}
+.milo-quota-divider {{
+    background-color: {border};
+    min-height: 1px;
+}}
+
 /* Scrollbar subtlety */
 scrollbar slider {{
     background-color: {border_strong};
@@ -734,13 +846,11 @@ scrollbar slider {{
 }}
 "#,
             bg_chat = self.bg_chat,
-            bg_primary = self.bg_primary,
             bg_rail = self.bg_rail,
             bg_sidebar = self.bg_sidebar,
             bg_surface = self.bg_surface,
             bg_elevated = self.bg_elevated,
             bg_hover = self.bg_hover,
-            bg_active = self.bg_active,
             composer_bg = self.composer_bg,
             text_primary = self.text_primary,
             text_secondary = self.text_secondary,
@@ -758,6 +868,7 @@ scrollbar slider {{
             success_soft = self.success_soft,
             user_bubble = self.user_bubble,
             user_bubble_text = self.user_bubble_text,
+            bot_bubble_in = self.bot_bubble_in,
             code_bg = self.code_bg,
             code_text = self.code_text,
             hero_bg = self.hero_bg,
@@ -767,6 +878,10 @@ scrollbar slider {{
             h3_px = h3_px,
             shadow_card = shadow_card,
             shadow_composer = shadow_composer,
+            rail_active_pill = rail_active_pill,
+            sidebar_frosted_bg = sidebar_frosted_bg,
+            sidebar_hairline = sidebar_hairline,
+            quota_track_bg = quota_track_bg,
         )
     }
 }
@@ -884,5 +999,45 @@ mod tests {
         assert_eq!(parse_gtk_theme_name_is_dark("'Yaru-dark'"), Some(true));
         assert_eq!(parse_gtk_theme_name_is_dark("'Adwaita'\n"), Some(false));
         assert_eq!(parse_gtk_theme_name_is_dark("   "), None);
+    }
+
+    #[test]
+    fn borderless_rail_and_frosted_sidebar_css_tokens_are_emitted() {
+        let light_pal = MiloPalette::resolve(false, ThemeColorPreset::OBSIDIAN, "");
+        assert_eq!(light_pal.bg_chat, "#F9F9F9");
+        assert_eq!(light_pal.bot_bubble_in, "#F3F3F3");
+        assert_eq!(light_pal.composer_bg, "#FFFFFF");
+        assert_eq!(light_pal.text_primary, "#0D0D0D");
+        assert_eq!(light_pal.text_secondary, "#5D5D5D");
+        let light_css = light_pal.build_css(ChatFontScale::STANDARD);
+        assert!(light_css.contains("border-right: none;"));
+        assert!(light_css.contains("rgba(0, 0, 0, 0.068)"));
+        assert!(light_css.contains("rgba(243, 243, 243, 0.90)"));
+
+        let dark_pal = MiloPalette::resolve(true, ThemeColorPreset::OBSIDIAN, "");
+        assert_eq!(dark_pal.bg_chat, "#212121");
+        assert_eq!(dark_pal.bot_bubble_in, "#2A2A2A");
+        assert_eq!(dark_pal.bg_sidebar, "#171717");
+        assert_eq!(dark_pal.composer_bg, "#303030");
+        assert_eq!(dark_pal.text_primary, "#ECECEC");
+        let dark_css = dark_pal.build_css(ChatFontScale::STANDARD);
+        assert!(dark_css.contains("border-right: none;"));
+        assert!(dark_css.contains("rgba(255, 255, 255, 0.11)"));
+        assert!(dark_css.contains("rgba(23, 23, 23, 0.90)"));
+    }
+
+    #[test]
+    fn full_width_trace_card_css_and_no_legacy_short_pill_tokens() {
+        for is_dark in [false, true] {
+            let css = MiloPalette::resolve(is_dark, ThemeColorPreset::OBSIDIAN, "")
+                .build_css(ChatFontScale::STANDARD);
+            assert!(css.contains(".milo-trace-card {"));
+            assert!(css.contains(".milo-trace-header {"));
+            assert!(css.contains(".milo-trace-header-sep {"));
+            assert!(css.contains(".milo-trace-body {"));
+            assert!(!css.contains(".milo-trace-pill"));
+            assert!(css.contains("progressbar.milo-quota-pill trough {"));
+            assert!(css.contains(".milo-quota-pill-label {"));
+        }
     }
 }

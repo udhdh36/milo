@@ -7,6 +7,8 @@ APP_NAME="Milo"
 EXEC_NAME="MiloMac"
 BUNDLE_DIR="$ROOT_DIR/build/${APP_NAME}.app"
 ICONSET_DIR="$ROOT_DIR/build/AppIcon.iconset"
+ICON_BUNDLE_DIR="$ROOT_DIR/build/AppIcon.icon"
+PARTIAL_PLIST="$ROOT_DIR/build/assetcatalog_generated_info.plist"
 SCRATCH_DIR="${MILO_SCRATCH_PATH:-${TMPDIR:-/tmp}/milo-desktop-build}"
 
 GO_BIN="${GO_BIN:-$(command -v go || true)}"
@@ -33,7 +35,7 @@ cd "$ROOT_DIR"
 swift build -c release --scratch-path "$SCRATCH_DIR" --product "$EXEC_NAME"
 
 BIN_PATH="$(swift build -c release --scratch-path "$SCRATCH_DIR" --show-bin-path)/$EXEC_NAME"
-rm -rf "$BUNDLE_DIR" "$ICONSET_DIR"
+rm -rf "$BUNDLE_DIR" "$ICONSET_DIR" "$ICON_BUNDLE_DIR" "$PARTIAL_PLIST"
 mkdir -p "$BUNDLE_DIR/Contents/MacOS" "$BUNDLE_DIR/Contents/Resources"
 cp "$BIN_PATH" "$BUNDLE_DIR/Contents/MacOS/$EXEC_NAME"
 if [ -x "$REPO_ROOT/daemon/bin/milod" ]; then
@@ -41,10 +43,28 @@ if [ -x "$REPO_ROOT/daemon/bin/milod" ]; then
     cp "$REPO_ROOT/daemon/bin/milo" "$BUNDLE_DIR/Contents/MacOS/milo"
 fi
 
-# Generate native macOS squircle AppIcon.icns matching Android ic_launcher
-"$BIN_PATH" --export-iconset "$ICONSET_DIR"
-/usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"
-rm -rf "$ICONSET_DIR"
+# Generate native macOS Light/Dark/Tinted Liquid Glass Assets.car + AppIcon.icns fallback
+if xcrun --find actool >/dev/null 2>&1; then
+    "$BIN_PATH" --export-icon-bundle "$ICON_BUNDLE_DIR"
+    xcrun actool "$ICON_BUNDLE_DIR" \
+        --compile "$BUNDLE_DIR/Contents/Resources" \
+        --output-format human-readable-text \
+        --notices --warnings --errors \
+        --output-partial-info-plist "$PARTIAL_PLIST" \
+        --app-icon AppIcon \
+        --include-all-app-icons \
+        --enable-on-demand-resources NO \
+        --development-region zh_CN \
+        --target-device mac \
+        --minimum-deployment-target 14.0 \
+        --platform macosx
+    rm -rf "$ICON_BUNDLE_DIR" "$PARTIAL_PLIST"
+fi
+if [ ! -f "$BUNDLE_DIR/Contents/Resources/AppIcon.icns" ]; then
+    "$BIN_PATH" --export-iconset "$ICONSET_DIR"
+    /usr/bin/iconutil -c icns "$ICONSET_DIR" -o "$BUNDLE_DIR/Contents/Resources/AppIcon.icns"
+    rm -rf "$ICONSET_DIR"
+fi
 
 cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,9 +88,9 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.35.2</string>
+    <string>2.35.8</string>
     <key>CFBundleVersion</key>
-    <string>73</string>
+    <string>79</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSLocalNetworkUsageDescription</key>
@@ -114,4 +134,4 @@ fi
 codesign --force --identifier "com.nexusai.milo.desktop" --sign - "$BUNDLE_DIR"
 touch "$BUNDLE_DIR"
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$BUNDLE_DIR" || true
-echo "Built $BUNDLE_DIR with AppIcon.icns successfully."
+echo "Built $BUNDLE_DIR with Light/Dark Assets.car and AppIcon.icns successfully."

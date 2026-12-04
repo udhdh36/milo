@@ -442,4 +442,76 @@ class LiveBrowserTakeoverTest {
             LiveBrowserManager.clearSessionCache(sidMeta)
         }
     }
+
+    @Test
+    fun liveStreamSeqRestartAndRttNonPoisoningAndFailedAttachRollback() {
+        // 1. Ordered RPC RTT tracking MUST only sample pure network "ping", never browser CDP/navigation latency.
+        assertTrue(com.nexusai.app.runtime.MiloRemoteClient.shouldTrackOrderedRpcRtt("ping"))
+        assertFalse(com.nexusai.app.runtime.MiloRemoteClient.shouldTrackOrderedRpcRtt("browser.takeover.input"))
+        assertFalse(com.nexusai.app.runtime.MiloRemoteClient.shouldTrackOrderedRpcRtt("browser.takeover.attach"))
+        assertFalse(com.nexusai.app.runtime.MiloRemoteClient.shouldTrackOrderedRpcRtt("browser.takeover.resize"))
+
+        // 2. Stale RPC state snapshots (shouldAck=false) and small out-of-order gaps drop,
+        //    whereas remote tab/daemon sequence restarts (shouldAck=true, seq=1..3) are accepted!
+        assertTrue(LiveBrowserManager.shouldDropOutOfOrderFrame(shouldAck = false, nextSeq = 1L, prevSeq = 80L))
+        assertTrue(LiveBrowserManager.shouldDropOutOfOrderFrame(shouldAck = false, nextSeq = 75L, prevSeq = 80L))
+        assertTrue(LiveBrowserManager.shouldDropOutOfOrderFrame(shouldAck = true, nextSeq = 75L, prevSeq = 80L))
+        assertFalse(LiveBrowserManager.shouldDropOutOfOrderFrame(shouldAck = true, nextSeq = 1L, prevSeq = 80L))
+        assertFalse(LiveBrowserManager.shouldDropOutOfOrderFrame(shouldAck = true, nextSeq = 2L, prevSeq = 80L))
+        assertFalse(LiveBrowserManager.shouldDropOutOfOrderFrame(shouldAck = true, nextSeq = 1L, prevSeq = 3L))
+
+        // 3. When disconnected, failed attach rolls back activeServerModeBySession so subsequent
+        //    onTransportReconnected() will never skip re-subscribing!
+        val sid = "bot_reconnect_rollback"
+        LiveBrowserManager.clearSessionCache(sid)
+        val latch1 = CountDownLatch(1)
+        val latchRestart = CountDownLatch(1)
+        val tok = LiveBrowserManager.attach(
+            sessionId = sid,
+            mode = "fullscreen",
+            url = "https://xui.ptlogin2.qq.com/cgi-bin/xlogin",
+            controlMode = "USER",
+            listener = object : LiveBrowserManager.Listener {
+                override fun onFrameUpdated(frame: LiveBrowserManager.LiveBrowserFrame) {
+                    if (frame.seq == 50L) latch1.countDown()
+                    if (frame.seq == 1L && frame.pageUrl == "https://mail.qq.com/cgi-bin/frame_html") {
+                        latchRestart.countDown()
+                    }
+                }
+            },
+        )
+        try {
+            assertTrue(LiveBrowserManager.hasActiveSubscriptions())
+            assertNull(
+                "disconnected attach must roll back optimistic server mode so reconnect re-attaches",
+                LiveBrowserManager.activeServerModeForTest(sid),
+            )
+
+            LiveBrowserManager.onIncomingBinaryFrame(
+                JSONObject().put("sessionId", sid).put("seq", 50L).put("pageUrl", "https://xui.ptlogin2.qq.com"),
+                ByteArray(12),
+                jpegOffset = 2,
+                jpegLength = 10,
+            )
+            assertTrue(latch1.await(3, TimeUnit.SECONDS))
+
+            // Simulate remote tab/daemon restarting sequence at seq=1: live stream frame MUST NOT be dropped!
+            LiveBrowserManager.onIncomingBinaryFrame(
+                JSONObject().put("sessionId", sid).put("seq", 1L).put("pageUrl", "https://mail.qq.com/cgi-bin/frame_html"),
+                ByteArray(12),
+                jpegOffset = 2,
+                jpegLength = 10,
+            )
+            assertTrue(latchRestart.await(3, TimeUnit.SECONDS))
+            assertEquals(1L, LiveBrowserManager.latestFrame(sid)?.seq)
+
+            // Transport reconnect resets cached seq watermark to 0L while keeping URL metadata intact.
+            LiveBrowserManager.onTransportReconnected()
+            assertEquals(0L, LiveBrowserManager.latestFrame(sid)?.seq)
+            assertEquals("https://mail.qq.com/cgi-bin/frame_html", LiveBrowserManager.latestFrame(sid)?.pageUrl)
+        } finally {
+            LiveBrowserManager.detach(tok)
+            LiveBrowserManager.clearSessionCache(sid)
+        }
+    }
 }

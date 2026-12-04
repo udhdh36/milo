@@ -147,6 +147,63 @@ func TestAttachmentThumbHTTPAndRPC(t *testing.T) {
 	if err := json.Unmarshal(rpcRes.Result, &out); err != nil || !out.OK || out.Width > 200 || out.Height > 200 || out.DataBase64 == "" {
 		t.Fatalf("unexpected thumb RPC response: %s", string(rpcRes.Result))
 	}
+
+	// Legacy ?w=160 query parameter must also be respected (compat with older Android/Linux clients)
+	reqW, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/attachments/"+fileName+"/thumb?w=160", nil)
+	reqW.Header.Set("Authorization", "Bearer "+tok)
+	respW, err := http.DefaultClient.Do(reqW)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer respW.Body.Close()
+	if respW.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on ?w=160 thumb, got %d", respW.StatusCode)
+	}
+	if wHdr := respW.Header.Get("X-Milo-Thumb-Width"); wHdr != "160" {
+		t.Fatalf("expected X-Milo-Thumb-Width=160 for ?w=160, got %q", wHdr)
+	}
+}
+
+func TestPosterFrameScoringAndExifOrientation(t *testing.T) {
+	// Pure black frame must be rejected as non-acceptable
+	black := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 120; x++ {
+			black.Set(x, y, color.RGBA{R: 2, G: 2, B: 2, A: 255})
+		}
+	}
+	blackScore, blackOK := scorePosterFrame(black)
+	if blackOK {
+		t.Fatalf("expected pure black frame to be rejected, score=%v", blackScore)
+	}
+
+	// Textured mid-tone frame must be accepted with higher score than black
+	rich := image.NewRGBA(image.Rect(0, 0, 120, 80))
+	for y := 0; y < 80; y++ {
+		for x := 0; x < 120; x++ {
+			if (x/10+y/10)%2 == 0 {
+				rich.Set(x, y, color.RGBA{R: 210, G: 150, B: 85, A: 255})
+			} else {
+				rich.Set(x, y, color.RGBA{R: 45, G: 70, B: 110, A: 255})
+			}
+		}
+	}
+	richScore, richOK := scorePosterFrame(rich)
+	if !richOK || richScore <= blackScore {
+		t.Fatalf("expected textured frame to be accepted with higher score: rich=(%v,%v) black=(%v,%v)", richScore, richOK, blackScore, blackOK)
+	}
+
+	// Candidate offsets for a 66s video should probe past dark fade-in intros
+	offsets := candidateVideoPosterOffsets(66_000)
+	if len(offsets) < 3 {
+		t.Fatalf("expected multiple candidate offsets for 66s video, got %v", offsets)
+	}
+
+	// EXIF orientation 6 (rotate 90 CW) swaps width & height (120x80 -> 80x120)
+	rot := applyExifOrientation(rich, 6)
+	if rot.Bounds().Dx() != 80 || rot.Bounds().Dy() != 120 {
+		t.Fatalf("expected rotated 80x120 bounds, got %dx%d", rot.Bounds().Dx(), rot.Bounds().Dy())
+	}
 }
 
 func TestOrchestratorSendAttachmentAndRegenerateClearsAttachments(t *testing.T) {

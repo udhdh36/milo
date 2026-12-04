@@ -1,5 +1,29 @@
 import SwiftUI
 
+private struct SidebarDepthBlurModifier: ViewModifier {
+    let blurRadius: CGFloat
+    let offsetX: CGFloat
+    let scale: CGFloat
+    let opacity: Double
+
+    func body(content: Content) -> some View {
+        content
+            .blur(radius: blurRadius)
+            .scaleEffect(scale, anchor: .leading)
+            .offset(x: offsetX)
+            .opacity(opacity)
+    }
+}
+
+private extension AnyTransition {
+    static var miloDepthBlurSidebar: AnyTransition {
+        .modifier(
+            active: SidebarDepthBlurModifier(blurRadius: 6, offsetX: -32, scale: 1.0, opacity: 0),
+            identity: SidebarDepthBlurModifier(blurRadius: 0, offsetX: 0, scale: 1.0, opacity: 1)
+        )
+    }
+}
+
 public struct MiloRootView: View {
     @Bindable public var store: AppStore
 
@@ -20,6 +44,26 @@ public struct MiloRootView: View {
         return state.rightPaneOpen
             && state.activeDockId == SeedData.coreChatId
             && state.chatSubPage == .CHAT
+    }
+
+    private var mainStageTransitionKey: String {
+        let state = store.state
+        if let pinnedFeature = state.dockItems.first(where: { $0.id == state.activeDockId && $0.kind == .PINNED_FEATURE }) {
+            return pinnedFeature.targetId == "feat_miniprograms" ? "panel" : "studio_\(pinnedFeature.targetId)"
+        }
+        if state.activeDockId == SeedData.coreBotId {
+            return "bot"
+        }
+        if state.activeDockId == SeedData.corePanelId
+            || state.dockItems.contains(where: { $0.id == state.activeDockId && $0.kind == .PINNED_PANEL_SECTION }) {
+            return "panel"
+        }
+        switch state.chatSubPage {
+        case .PROJECTS_HUB: return "projects_hub"
+        case .PROJECT_OVERVIEW: return "project_\(state.viewingProjectId ?? "")"
+        case .SCHEDULED_TASKS: return "scheduled_tasks"
+        case .CHAT: return "chat"
+        }
     }
 
     private enum ActiveRootSheet: Identifiable, Equatable {
@@ -90,12 +134,16 @@ public struct MiloRootView: View {
                             }
                         )
                         .zIndex(2)
-                        .transition(.move(edge: .leading))
+                        .transition(.miloDepthBlurSidebar)
                     }
 
-                    mainStageView
-                        .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-                        .zIndex(1)
+                    ZStack {
+                        mainStageView
+                            .transition(.opacity)
+                    }
+                    .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
+                    .animation(.easeOut(duration: 0.16), value: mainStageTransitionKey)
+                    .zIndex(1)
 
                     if showRightInspector {
                         RightInspectorPaneView(store: store, paneWidth: effectiveInspectorWidth)
@@ -103,8 +151,8 @@ public struct MiloRootView: View {
                             .transition(.move(edge: .trailing))
                     }
                 }
-                .animation(.spring(response: 0.22, dampingFraction: 0.92), value: effectiveSidebarOpen)
-                .animation(.spring(response: 0.22, dampingFraction: 0.92), value: showRightInspector)
+                .animation(.spring(response: 0.30, dampingFraction: 0.90), value: effectiveSidebarOpen)
+                .animation(.spring(response: 0.24, dampingFraction: 0.92), value: showRightInspector)
 
                 PendingDeviceApprovalOverlay(store: store)
                     .zIndex(49)
@@ -239,6 +287,7 @@ public struct MiloRootView: View {
                 PanelDashboardView(store: store)
             } else {
                 PinnedFeatureStudioView(store: store, dockItem: pinnedFeature)
+                    .id(pinnedFeature.id)
             }
         } else if state.activeDockId == SeedData.coreBotId {
             BotWorkspaceView(store: store)

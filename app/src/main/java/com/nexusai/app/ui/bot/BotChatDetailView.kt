@@ -38,6 +38,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.nexusai.app.model.AttachmentUploadStatus
+import com.nexusai.app.model.localizedProactiveKindBadge
 import androidx.core.graphics.ColorUtils
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -52,8 +53,10 @@ import com.nexusai.app.core.BotAvatarMotionEngine
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.ComposerMiddleTriggerHost
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.LiquidGlassLinearLayout
+import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.ModelTriggerCapsuleLayout
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.ProviderLogoDrawable
@@ -98,9 +101,11 @@ import com.nexusai.app.ui.chat.ChatMarkdownRenderer
 import com.nexusai.app.ui.chat.ChatScrollMath
 import com.nexusai.app.ui.chat.ComposerMorphCard
 import com.nexusai.app.ui.chat.MdBlock
+import com.nexusai.app.ui.miniprogram.localizedName
 import com.nexusai.app.ui.chat.ModelSelectorSheet
 import com.nexusai.app.ui.chat.TopFadeScrimView
 import com.nexusai.app.ui.components.AnchoredPopover
+import com.nexusai.app.ui.components.BorderlessDockMath
 import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
 import kotlin.math.abs
@@ -118,10 +123,14 @@ import kotlin.math.roundToInt
 class BotChatDetailView(
     context: Context,
     private val onBack: () -> Unit,
+    private val onOpenDrawer: () -> Unit = {},
     private val onOpenProfile: (String) -> Unit,
     private val onLaunchMiniProgram: (MiniProgramItem) -> Unit,
     private val onRequestComposerMedia: ((ComposerMediaAction, (List<ComposerAttachment>) -> Unit) -> Unit)? = null,
+    private val isDockedTab: Boolean = false,
 ) : FrameLayout(context) {
+
+    var onMultiSelectChanged: ((Boolean) -> Unit)? = null
 
     private var currentConvId: String = ""
     private var currentActiveSideChatId: String? = null
@@ -374,6 +383,7 @@ class BotChatDetailView(
     private val bottomScrim = BottomFadeScrimView(context).apply {
         isClickable = false
         isFocusable = false
+        maxAlpha = 0.98f
     }
     private val topChromeCol = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -381,7 +391,7 @@ class BotChatDetailView(
         clipToPadding = false
     }
     private val topBar = FrameLayout(context).apply {
-        setPadding(dp(14f), dp(10f), dp(14f), dp(6f))
+        setPadding(dp(14f), dp(if (isDockedTab) 6f else 10f), dp(14f), dp(6f))
         clipChildren = false
         clipToPadding = false
     }
@@ -487,7 +497,7 @@ class BotChatDetailView(
     // 多选 header (replaces back / identity / more while selecting)
     private val multiSelectCancelBtn = LiquidGlassFrameLayout(context).apply { visibility = View.GONE }
     private val multiSelectCancelLabel = TextView(context).apply {
-        text = "取消"
+        text = L("取消", "Cancel")
         textSize = 14f
         typeface = fontMedium
         gravity = Gravity.CENTER
@@ -527,12 +537,17 @@ class BotChatDetailView(
         visibility = View.GONE
     }
 
-    // Floating Bottom Composer Wrapper (GPU translationY only)
+    // Floating Bottom Composer Wrapper (GPU translationY only, aligned 1:1 with SessionTabView & ChatGPT proportions)
     private val bottomComposerWrap = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
         clipChildren = false
         clipToPadding = false
-        setPadding(dp(14f), dp(2f), dp(14f), dp(8f))
+        setPadding(
+            dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP),
+            dp(BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP),
+            dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP),
+            dp(BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP),
+        )
     }
 
     private val promptBandScroll = HorizontalScrollView(context).apply {
@@ -588,7 +603,7 @@ class BotChatDetailView(
         addView(trashIcon, LayoutParams(dp(32f), dp(32f), Gravity.CENTER))
     }
     private val trashLabel = TextView(context).apply {
-        text = "拖入删除"
+        text = L("拖入删除", "Drag here to delete")
         textSize = 13.5f
         typeface = fontMedium
         gravity = Gravity.CENTER
@@ -613,7 +628,7 @@ class BotChatDetailView(
     private val bottomActionRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(10f), 0, dp(7f), 0)
+        setPadding(dp(8f), 0, dp(7f), 0)
         isClickable = false
         isFocusable = false
     }
@@ -632,14 +647,14 @@ class BotChatDetailView(
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             isAutoHandwritingEnabled = false
         }
-        hint = "发消息给联系人…"
+        hint = L("发消息给联系人…", "Message assistant…")
         textSize = 15.5f
         typeface = fontRegular
         background = null
-        minHeight = dp(94f)
+        minHeight = dp(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
         maxLines = 5
         gravity = Gravity.TOP or Gravity.START
-        setPadding(dp(16f), dp(14f), dp(16f), dp(50f))
+        setPadding(dp(16f), dp(13f), dp(16f), dp(46f))
     }
     private val voiceHoldCapsule = VoiceHoldCapsuleView(
         context = context,
@@ -668,11 +683,11 @@ class BotChatDetailView(
     private val stopRunIcon = ImageView(context)
 
     private val steerBtn = TextView(context).apply {
-        text = "引导"
+        text = L("引导", "Steer")
         textSize = 12f
         typeface = fontMedium
         gravity = Gravity.CENTER
-        setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
+        setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
         visibility = View.GONE
     }
     private val actionCircleBtn = FrameLayout(context)
@@ -696,7 +711,11 @@ class BotChatDetailView(
         backBtn.setOnClickListener {
             HapticsEngine.selectionTick(it)
             collapseIme()
-            onBack()
+            if (isDockedTab) {
+                onOpenDrawer()
+            } else {
+                onBack()
+            }
         }
 
         headerIdentityCapsule.addView(
@@ -744,7 +763,9 @@ class BotChatDetailView(
             showTopMorePopover(btn)
         }
 
-        topBar.addView(backBtn, LayoutParams(dp(44f), dp(44f), Gravity.START or Gravity.CENTER_VERTICAL))
+        backBtn.visibility = View.VISIBLE
+        val leadingBtnSize = if (isDockedTab) dp(40f) else dp(44f)
+        topBar.addView(backBtn, LayoutParams(leadingBtnSize, leadingBtnSize, Gravity.START or Gravity.CENTER_VERTICAL))
         topBar.addView(
             headerIdentityCapsule,
             LayoutParams(LayoutParams.WRAP_CONTENT, dp(44f), Gravity.CENTER),
@@ -776,7 +797,7 @@ class BotChatDetailView(
         promptBandScroll.addView(promptBandRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
         attachmentStripScroll.addView(attachmentStripRow, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 
-        plusBtn.addView(plusIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+        plusBtn.addView(plusIcon, LayoutParams(dp(18.5f), dp(18.5f), Gravity.CENTER))
         plusBtn.setOnClickListener { btn ->
             val conv = AppStore.botConversations.firstOrNull { it.id == currentConvId } ?: return@setOnClickListener
             HapticsEngine.selectionTick(btn)
@@ -883,11 +904,19 @@ class BotChatDetailView(
             val attachmentsToSend = AppStore.resolveStagedAttachments(stagedAttachments)
             if ((text.isNotBlank() || attachmentsToSend.isNotEmpty()) && currentConvId.isNotEmpty()) {
                 if (AppStore.hasFailedAttachments(attachmentsToSend)) {
-                    Toast.makeText(context, "有附件上传失败，请点击重试或移除后再发送", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        context,
+                        L("有附件上传失败，请点击重试或移除后再发送", "Attachment upload failed. Tap to retry or remove before sending."),
+                        Toast.LENGTH_SHORT,
+                    ).show()
                     return@setOnClickListener
                 }
                 if (AppStore.hasUploadingAttachments(attachmentsToSend)) {
-                    Toast.makeText(context, "附件正在上传中，请等待上传完成后再发送", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        context,
+                        L("附件正在上传中，请等待上传完成后再发送", "Attachments are uploading. Please wait until finished."),
+                        Toast.LENGTH_SHORT,
+                    ).show()
                     return@setOnClickListener
                 }
                 HapticsEngine.confirmAction(it)
@@ -915,11 +944,19 @@ class BotChatDetailView(
             val attachmentsToSend = AppStore.resolveStagedAttachments(stagedAttachments)
             if ((text.isNotBlank() || attachmentsToSend.isNotEmpty()) && currentConvId.isNotEmpty()) {
                 if (AppStore.hasFailedAttachments(attachmentsToSend)) {
-                    Toast.makeText(context, "有附件上传失败，请点击重试或移除后再发送", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        context,
+                        L("有附件上传失败，请点击重试或移除后再发送", "Attachment upload failed. Tap to retry or remove before sending."),
+                        Toast.LENGTH_SHORT,
+                    ).show()
                     return@setOnClickListener
                 }
                 if (AppStore.hasUploadingAttachments(attachmentsToSend)) {
-                    Toast.makeText(context, "附件正在上传中，请等待上传完成后再发送", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(
+                        context,
+                        L("附件正在上传中，请等待上传完成后再发送", "Attachments are uploading. Please wait until finished."),
+                        Toast.LENGTH_SHORT,
+                    ).show()
                     return@setOnClickListener
                 }
                 HapticsEngine.confirmAction(it)
@@ -947,39 +984,39 @@ class BotChatDetailView(
             }
         }
 
-        backBtn.contentDescription = "返回"
-        moreBtn.contentDescription = "会话详情"
-        plusBtn.contentDescription = "添加附件"
-        voiceBtn.contentDescription = "语音输入"
-        stopRunBtn.contentDescription = "停止生成"
-        actionCircleBtn.contentDescription = "发送消息"
-        scrollToBottomBtn.contentDescription = "回到底部"
+        backBtn.contentDescription = if (isDockedTab) L("打开会话列表", "Open sidebar") else L("返回", "Back")
+        moreBtn.contentDescription = L("会话详情", "Chat details")
+        plusBtn.contentDescription = L("添加附件", "Add attachment")
+        voiceBtn.contentDescription = L("语音输入", "Voice input")
+        stopRunBtn.contentDescription = L("停止生成", "Stop generating")
+        actionCircleBtn.contentDescription = L("发送消息", "Send message")
+        scrollToBottomBtn.contentDescription = L("回到底部", "Scroll to bottom")
 
         composerMiddleHost.addView(inlineModelTrigger)
-        bottomActionRow.addView(plusBtn, LinearLayout.LayoutParams(dp(40f), dp(48f)).apply { marginEnd = dp(2f) })
+        bottomActionRow.addView(plusBtn, LinearLayout.LayoutParams(dp(36f), dp(44f)).apply { marginEnd = dp(2f) })
         bottomActionRow.addView(
             composerMiddleHost,
             LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4f) },
         )
         bottomActionRow.addView(
             voiceHoldCapsule,
-            LinearLayout.LayoutParams(0, dp(38f), 1f).apply {
+            LinearLayout.LayoutParams(0, dp(34f), 1f).apply {
                 marginStart = dp(4f)
-                marginEnd = dp(6f)
+                marginEnd = dp(5f)
             },
         )
-        bottomActionRow.addView(voiceBtn, LinearLayout.LayoutParams(dp(40f), dp(48f)).apply { marginEnd = dp(2f) })
+        bottomActionRow.addView(voiceBtn, LinearLayout.LayoutParams(dp(36f), dp(44f)).apply { marginEnd = dp(3f) })
         bottomActionRow.addView(
             stopRunBtn,
-            LinearLayout.LayoutParams(dp(36f), dp(36f)).apply {
+            LinearLayout.LayoutParams(dp(34f), dp(34f)).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 marginEnd = dp(5f)
             },
         )
-        bottomActionRow.addView(steerBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(5f) })
+        bottomActionRow.addView(steerBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(32f)).apply { marginEnd = dp(5f) })
         bottomActionRow.addView(
             actionCircleBtn,
-            LinearLayout.LayoutParams(dp(38f), dp(38f)).apply {
+            LinearLayout.LayoutParams(dp(34f), dp(34f)).apply {
                 gravity = Gravity.CENTER_VERTICAL
             },
         )
@@ -993,7 +1030,10 @@ class BotChatDetailView(
                 marginEnd = dp(12f)
             },
         )
-        composerCard.addView(bottomActionRow, LayoutParams(LayoutParams.MATCH_PARENT, dp(52f), Gravity.BOTTOM))
+        composerCard.addView(
+            bottomActionRow,
+            LayoutParams(LayoutParams.MATCH_PARENT, dp(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP), Gravity.BOTTOM),
+        )
 
         bottomComposerWrap.addView(promptBandScroll)
         bottomComposerWrap.addView(
@@ -1080,8 +1120,8 @@ class BotChatDetailView(
         addView(
             multiSelectBar,
             LayoutParams(LayoutParams.MATCH_PARENT, dp(64f), Gravity.BOTTOM).apply {
-                marginStart = dp(14f)
-                marginEnd = dp(14f)
+                marginStart = dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP)
+                marginEnd = dp(BorderlessDockMath.COMPOSER_HORIZONTAL_INSET_DP)
                 bottomMargin = dp(8f)
             },
         )
@@ -1138,10 +1178,12 @@ class BotChatDetailView(
         morphFraction = clamped
         composerCard.setMorph(clamped)
 
-        val cardHeight = composerCard.height.toFloat().let { if (it > 0f) it else dpF(94f) }
-        val maxTopInset = (cardHeight - dpF(52f)).coerceAtLeast(dpF(42f))
-        inputField.translationY = (maxTopInset + dpF(1.5f)) * (1f - clamped)
-        inputField.translationX = dpF(32f) * (1f - clamped)
+        val cardHeight = composerCard.height.toFloat().let {
+            if (it > 0f) it else dpF(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
+        }
+        val maxTopInset = (cardHeight - dpF(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP)).coerceAtLeast(dpF(42f))
+        inputField.translationY = (maxTopInset + dpF(0.5f)) * (1f - clamped)
+        inputField.translationX = dpF(28f) * (1f - clamped)
 
         val labelAlpha = if (isVoiceHoldMode) 0f else ((clamped - 0.18f) / 0.82f).coerceIn(0f, 1f)
         val revealOffset = dpF(5f) * (1f - clamped)
@@ -1163,7 +1205,7 @@ class BotChatDetailView(
     }
 
     private fun extraComposerExpandPx(): Int =
-        (expandedCardHeightPx() - dp(52f)).coerceAtLeast(dp(42f))
+        (expandedCardHeightPx() - dp(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP)).coerceAtLeast(dp(42f))
 
     private fun settleRestListPaddingForMorph() {
         val wantExpandedPad = morphFraction > 0.95f && !isVoiceHoldMode
@@ -1278,15 +1320,21 @@ class BotChatDetailView(
             openingStartMorph = 0f
         }
 
-        val restOffset = navBottom.toFloat() + dpF(4f)
-        val openTarget = max(upperImeBottom.toFloat(), restOffset)
+        val effectiveImeFraction = if (!isAnimating && imeBottom > navBottom + dp(60f) && imeFraction <= 0f) {
+            1f
+        } else {
+            imeFraction.coerceIn(0f, 1f)
+        }
+        lastImeFraction = effectiveImeFraction
+        val restOffset = restDockBasePx(navBottom).toFloat()
+        val openTarget = max(max(upperImeBottom.toFloat(), imeBottom.toFloat()), restOffset)
         val bottomOffset = when {
-            imeFraction <= 0f -> restOffset
-            imeBottom >= upperImeBottom -> max(imeBottom.toFloat(), restOffset)
-            else -> restOffset + imeFraction * (openTarget - restOffset)
+            effectiveImeFraction <= 0f && imeBottom <= navBottom + dp(60f) -> restOffset
+            imeBottom >= upperImeBottom && imeBottom > navBottom + dp(60f) -> max(imeBottom.toFloat(), restOffset)
+            else -> restOffset + effectiveImeFraction * (openTarget - restOffset)
         }
         bottomComposerWrap.translationY = -bottomOffset
-        multiSelectBar.translationY = -(navBottom.toFloat() + dpF(4f))
+        multiSelectBar.translationY = -restOffset
         syncScrollToBottomButtonPosition()
 
         if (isListPaddedForOpenIme && isAnimating && imeBottom < upperImeBottom) {
@@ -1322,14 +1370,14 @@ class BotChatDetailView(
             isVoiceHoldMode -> 0f
             !inputField.text.isNullOrEmpty() || hasComposerExtras() || isModelSheetOpen || isPlusPopoverOpen || manualExpanded -> 1f
             isAnimating && isOpeningFlight && inputField.hasFocus() ->
-                (openingStartMorph + (1f - openingStartMorph) * imeFraction).coerceIn(0f, 1f)
-            else -> imeFraction
+                (openingStartMorph + (1f - openingStartMorph) * effectiveImeFraction).coerceIn(0f, 1f)
+            else -> effectiveImeFraction
         }
         val effectiveMorph = if (isVoiceHoldMode) {
             fallbackAnimator?.cancel()
             applyMorphProgress(0f)
             0f
-        } else if (isAnimating || imeFraction > 0f) {
+        } else if (isAnimating || effectiveImeFraction > 0f) {
             fallbackAnimator?.cancel()
             applyMorphProgress(lockedMorph)
             lockedMorph
@@ -1352,7 +1400,7 @@ class BotChatDetailView(
             val delta = (bottomOffset - restOffset).coerceAtLeast(0f)
             val liftScale = when {
                 hasFlightLiftScale || isAnimating -> activeLiftScale
-                imeFraction > 0.01f -> computeLiftScale((openBottomPad(max(imeBottom, upperImeBottom)) - restBottomPad()).coerceAtLeast(1))
+                effectiveImeFraction > 0.01f -> computeLiftScale((openBottomPad(max(imeBottom, upperImeBottom)) - restBottomPad()).coerceAtLeast(1))
                 unpaddedExtraDelta > 0.5f -> computeLiftScale(unpaddedExtraDelta.roundToInt())
                 else -> 0f
             }
@@ -1475,7 +1523,7 @@ class BotChatDetailView(
     private fun topListPad(): Int = estimatedTopChromeHeight() + dp(8f)
 
     private fun expandedCardHeightPx(): Int =
-        composerCard.height.takeIf { it >= dp(80f) } ?: dp(94f)
+        composerCard.height.takeIf { it >= dp(76f) } ?: dp(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
 
     private fun composerExtrasHeightPx(): Int {
         val bandBonus = if (promptBandScroll.visibility == View.VISIBLE) {
@@ -1497,19 +1545,39 @@ class BotChatDetailView(
     }
 
     private fun liveVisibleComposerHeightPx(): Int {
+        val collapsedH = dp(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP)
         val cardMeasured = composerCard.height
         val visibleCardH = if (cardMeasured > dp(40f)) {
-            (cardMeasured - composerCard.collapsedTopInsetPx).roundToInt().coerceAtLeast(dp(52f))
+            (cardMeasured - composerCard.collapsedTopInsetPx).roundToInt().coerceAtLeast(collapsedH)
         } else {
-            dp(52f)
+            collapsedH
         }
-        return visibleCardH + composerExtrasHeightPx() + dp(10f)
+        return visibleCardH + composerExtrasHeightPx() + dp(
+            BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP +
+                BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP,
+        )
+    }
+
+    private fun restDockBasePx(navBottom: Int = lastNavBottom): Int {
+        val density = resources.displayMetrics.density
+        return if (isDockedTab) {
+            BorderlessDockMath.computeDockedComposerRestOffsetPx(navBottom, density).roundToInt()
+        } else {
+            BorderlessDockMath.computePushedComposerRestOffsetPx(navBottom, density).roundToInt()
+        }
     }
 
     private fun restBottomPad(): Int = if (isMultiSelectMode) {
-        lastNavBottom + dp(4f) + dp(64f) + dp(16f)
+        restDockBasePx() + dp(64f) + dp(16f)
     } else {
-        lastNavBottom + dp(4f) + dp(52f) + composerExtrasHeightPx() + dp(10f) + dp(12f) +
+        restDockBasePx() +
+            dp(
+                BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_TOP_PAD_DP +
+                    BorderlessDockMath.COMPOSER_WRAPPER_BOTTOM_PAD_DP +
+                    12f,
+            ) +
+            composerExtrasHeightPx() +
             (if (isListPaddedForExpandedRest && !isVoiceHoldMode) extraComposerExpandPx() else 0)
     }
 
@@ -1539,7 +1607,7 @@ class BotChatDetailView(
         if (containerH <= 0) return
         bottomScrim.featherHeightDp = if (isMultiSelectMode) 30f else 38f
         if (isMultiSelectMode) {
-            val multiTop = containerH - lastNavBottom - dpF(72f)
+            val multiTop = containerH - restDockBasePx() - dpF(68f)
             bottomScrim.updateAnchorTop(multiTop)
         } else {
             val composerVisualTop = containerH + bottomComposerWrap.translationY - liveVisibleComposerHeightPx()
@@ -1591,14 +1659,14 @@ class BotChatDetailView(
     private fun stopCurrentRun(view: View) {
         if (currentConvId.isNotEmpty() && AppStore.stopBotConversationRun(currentConvId)) {
             HapticsEngine.confirmAction(view)
-            MiloToast.show(context, "已停止生成")
+            MiloToast.show(context, L("已停止生成", "Stopped generating"))
         }
     }
 
     private fun resolveSenderDisplayName(item: BotChatBubble, conv: BotConversation?): String {
-        if (item.isFromUser) return "我"
+        if (item.isFromUser) return L("我", "Me")
         val bot = item.speakerBotId?.let { AppStore.botById(it) } ?: conv?.let { AppStore.botById(it.botId) }
-        return bot?.name ?: "助手"
+        return bot?.name ?: L("助手", "Assistant")
     }
 
     private fun bubbleReadableExcerpt(item: BotChatBubble): String {
@@ -1610,7 +1678,7 @@ class BotChatDetailView(
             .trim()
         if (plain.isNotEmpty()) return plain
         val att = item.attachments.firstOrNull()
-        return if (att != null) "[${att.kind.label}] ${att.name}" else "消息"
+        return if (att != null) "[${att.kind.label}] ${att.name}" else L("消息", "Message")
     }
 
     private fun buildActiveReplyQuote(conv: BotConversation?): BotReplyQuote? {
@@ -1673,7 +1741,7 @@ class BotChatDetailView(
         val active = if (isVoiceHoldMode || members.isEmpty()) null else activeMentionQuery()
         val q = active?.second.orEmpty()
         val showAllChip = active != null && members.size >= 2 &&
-            (q.isEmpty() || "全体成员".contains(q) || "all".contains(q, ignoreCase = true))
+            (q.isEmpty() || "全体成员".contains(q) || "all".contains(q, ignoreCase = true) || "everyone".contains(q, ignoreCase = true))
         val candidates = if (active == null) {
             emptyList()
         } else {
@@ -1684,7 +1752,7 @@ class BotChatDetailView(
         val key = if (!showAllChip && candidates.isEmpty()) {
             ""
         } else {
-            "${active?.first}|$showAllChip|${candidates.joinToString(",") { it.id }}"
+            "${MiloL10n.isEnglish}|${active?.first}|$showAllChip|${candidates.joinToString(",") { it.id }}"
         }
         if (key == mentionStripKey) return
         mentionStripKey = key
@@ -1705,7 +1773,7 @@ class BotChatDetailView(
                 setPadding(dp(5f), dp(5f), dp(12f), dp(5f))
                 background = roundedBg(p.bgSurface, dpF(17f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                 applySoftShadow(this, 3f)
-                contentDescription = "提及全体成员"
+                contentDescription = L("提及全体成员", "Mention everyone")
                 setOnClickListener {
                     HapticsEngine.selectionTick(it)
                     insertRawMention("全体成员")
@@ -1725,7 +1793,7 @@ class BotChatDetailView(
             )
             allChip.addView(
                 TextView(context).apply {
-                    text = "全体成员"
+                    text = L("全体成员", "Everyone")
                     textSize = 13.5f
                     typeface = fontMedium
                     setTextColor(p.textPrimary)
@@ -1742,7 +1810,7 @@ class BotChatDetailView(
                 setPadding(dp(5f), dp(5f), dp(12f), dp(5f))
                 background = roundedBg(p.bgSurface, dpF(17f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                 applySoftShadow(this, 3f)
-                contentDescription = "提及 ${m.name}"
+                contentDescription = L("提及 ${m.name}", "Mention ${m.name}")
                 setOnClickListener {
                     HapticsEngine.selectionTick(it)
                     insertRawMention(m.name)
@@ -1814,7 +1882,7 @@ class BotChatDetailView(
         )
         replyBannerWrap.addView(
             TextView(context).apply {
-                text = "回复 $senderName：$excerpt"
+                text = L("回复 $senderName：$excerpt", "Replying to $senderName: $excerpt")
                 textSize = 12.5f
                 typeface = fontRegular
                 setTextColor(p.textSecondary)
@@ -1859,8 +1927,9 @@ class BotChatDetailView(
         val modelCfg = AppStore.currentBotConversationModelConfig(conv.id)
         val curSide = conv.activeSideChat()
         val displayTitle = AppStore.conversationDisplayName(conv)
-        var chromeHash = p.bgPrimary
+        var chromeHash = p.bgChat
         chromeHash = chromeHash * 31 + (if (p.isDark) 1 else 0)
+        chromeHash = chromeHash * 31 + (if (MiloL10n.isEnglish) 1 else 0)
         chromeHash = chromeHash * 31 + conv.id.hashCode()
         chromeHash = chromeHash * 31 + conv.kind.ordinal
         chromeHash = chromeHash * 31 + conv.runState.ordinal
@@ -1952,14 +2021,36 @@ class BotChatDetailView(
         }
 
         if (!skipChrome) {
-            setBackgroundColor(p.bgPrimary)
-            recyclerView.setBackgroundColor(p.bgPrimary)
-            topScrim.baseColor = p.bgPrimary
-            bottomScrim.baseColor = p.bgPrimary
+            setBackgroundColor(p.bgChat)
+            recyclerView.setBackgroundColor(p.bgChat)
+            topScrim.baseColor = p.bgChat
+            bottomScrim.baseColor = p.bgChat
             syncBottomScrim()
 
-            backBtn.applyLiquidGlass(p.isDark, dpF(22f), elevationDp = 6f)
-            backIcon.setImageDrawable(AppIconDrawable(AppIcon.BACK, p.textPrimary, dpF(2.0f)))
+            multiSelectCancelLabel.text = L("取消", "Cancel")
+            if (dragSideChat == null) {
+                trashLabel.text = L("拖入删除", "Drag here to delete")
+            }
+            steerBtn.text = L("引导", "Steer")
+            backBtn.contentDescription = if (isDockedTab) L("打开会话列表", "Open sidebar") else L("返回", "Back")
+            moreBtn.contentDescription = L("会话详情", "Chat details")
+            plusBtn.contentDescription = L("添加附件", "Add attachment")
+            voiceBtn.contentDescription = L("语音输入", "Voice input")
+            stopRunBtn.contentDescription = L("停止生成", "Stop generating")
+            actionCircleBtn.contentDescription = L("发送消息", "Send message")
+            scrollToBottomBtn.contentDescription = L("回到底部", "Scroll to bottom")
+            if (isMultiSelectMode) {
+                buildMultiSelectBar()
+                refreshMultiSelectChrome()
+            }
+
+            if (isDockedTab) {
+                backBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
+                backIcon.setImageDrawable(AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary, dpF(1.9f)))
+            } else {
+                backBtn.applyLiquidGlass(p.isDark, dpF(22f), elevationDp = 6f)
+                backIcon.setImageDrawable(AppIconDrawable(AppIcon.BACK, p.textPrimary, dpF(2.0f)))
+            }
             moreBtn.applyLiquidGlass(p.isDark, dpF(22f), elevationDp = 6f)
             moreIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_DOTS, p.textPrimary, dpF(1.85f)))
 
@@ -1977,6 +2068,7 @@ class BotChatDetailView(
             } else {
                 val existingDr = activeHeaderAvatarDrawable
                 val avatarDr = if (existingDr != null && existingDr.style == bot.avatarStyle && existingDr.accentColor == bot.avatarColor && headerAvatarHolder.childCount > 0) {
+                    (headerAvatarHolder.getChildAt(0) as? ImageView)?.contentDescription = L("点按戳一戳 ${bot.name}", "Tap to poke ${bot.name}")
                     existingDr
                 } else {
                     val fresh = BotAvatarDrawable(bot.avatarStyle, bot.avatarColor, dpF(14f)).apply {
@@ -1988,7 +2080,7 @@ class BotChatDetailView(
                         ImageView(context).apply {
                             scaleType = ImageView.ScaleType.FIT_XY
                             setImageDrawable(fresh)
-                            contentDescription = "点按戳一戳 ${bot.name}"
+                            contentDescription = L("点按戳一戳 ${bot.name}", "Tap to poke ${bot.name}")
                             setOnClickListener { v ->
                                 if (!isReduceMotionEnabled(context)) {
                                     HapticsEngine.reactionPopPulse(v)
@@ -2041,7 +2133,7 @@ class BotChatDetailView(
                 val changed = lastHeaderEmoji != liveEmoji
                 lastHeaderEmoji = liveEmoji
                 headerEmojiView.text = liveEmoji
-                headerEmojiView.contentDescription = liveStatus ?: "正在处理"
+                headerEmojiView.contentDescription = liveStatus ?: L("正在处理", "Working")
                 headerEmojiView.visibility = View.VISIBLE
                 if (changed && !isReduceMotionEnabled(context)) {
                     headerEmojiView.animate().cancel()
@@ -2079,7 +2171,7 @@ class BotChatDetailView(
             rebuildAttachmentStrip()
             rebuildReplyBanner()
 
-            composerCard.setColors(p.composerBg, p.borderStrong)
+            composerCard.setColors(p.composerBg, p.border)
             plusIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.9f)))
 
             inlineModelTrigger.background = roundedBg(p.bgElevated, dpF(14f))
@@ -2091,9 +2183,9 @@ class BotChatDetailView(
             inputField.setTextColor(p.textPrimary)
             inputField.setHintTextColor(p.textMuted)
             inputField.hint = when {
-                curSide != null -> "在「${curSide.title}」旁聊（不计入主聊记忆）…"
-                conv.kind == BotConvKind.GROUP -> "发消息或 @联系人 协作…"
-                else -> "给 ${bot.name} 发消息…"
+                curSide != null -> L("在「${curSide.title}」旁聊（不计入主聊记忆）…", "Side chat in \"${curSide.title}\" (excluded from memory)…")
+                conv.kind == BotConvKind.GROUP -> L("发消息或 @联系人 协作…", "Message or @mention to collaborate…")
+                else -> L("给 ${bot.name} 发消息…", "Message ${bot.name}…")
             }
 
             if (contextChanged) {
@@ -2327,10 +2419,10 @@ class BotChatDetailView(
         attachmentStripRow.removeAllViews()
         if (stagedAttachments.isEmpty()) {
             attachmentStripScroll.visibility = View.GONE
-            val desiredTopPad = dp(14f)
-            val desiredMinH = dp(94f)
+            val desiredTopPad = dp(13f)
+            val desiredMinH = dp(BorderlessDockMath.COMPOSER_EXPANDED_MIN_HEIGHT_DP)
             if (inputField.paddingTop != desiredTopPad || inputField.minimumHeight != desiredMinH) {
-                inputField.setPadding(dp(16f), desiredTopPad, dp(16f), dp(50f))
+                inputField.setPadding(dp(16f), desiredTopPad, dp(16f), dp(46f))
                 inputField.minHeight = desiredMinH
                 composerCard.requestLayout()
             }
@@ -2340,10 +2432,10 @@ class BotChatDetailView(
         val resolvedList = AppStore.resolveStagedAttachments(stagedAttachments)
         val visualList = resolvedList.filter { AttachmentMediaPreview.isVisualMedia(it) }
         val hasVisual = visualList.isNotEmpty()
-        val desiredTopPad = if (hasVisual) dp(72f) else dp(56f)
-        val desiredMinH = if (hasVisual) dp(152f) else dp(136f)
+        val desiredTopPad = if (hasVisual) dp(71f) else dp(55f)
+        val desiredMinH = if (hasVisual) dp(148f) else dp(132f)
         if (inputField.paddingTop != desiredTopPad || inputField.minimumHeight != desiredMinH) {
-            inputField.setPadding(dp(16f), desiredTopPad, dp(16f), dp(50f))
+            inputField.setPadding(dp(16f), desiredTopPad, dp(16f), dp(46f))
             inputField.minHeight = desiredMinH
             composerCard.requestLayout()
         }
@@ -2429,7 +2521,7 @@ class BotChatDetailView(
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER
                         background = roundedBg(0xB3000000.toInt(), dpF(12f))
-                        contentDescription = "上传失败，点按重试"
+                        contentDescription = L("上传失败，点按重试", "Upload failed, tap to retry")
                         setOnClickListener {
                             HapticsEngine.selectionTick(it)
                             AppStore.retryAttachmentPreUpload(att)
@@ -2443,7 +2535,7 @@ class BotChatDetailView(
                     )
                     retryOverlay.addView(
                         TextView(context).apply {
-                            text = "重试"
+                            text = L("重试", "Retry")
                             textSize = 10f
                             typeface = fontMedium
                             setTextColor(0xFFFFFFFF.toInt())
@@ -2453,7 +2545,7 @@ class BotChatDetailView(
                 } else if (isUploaded) {
                     val okBadge = FrameLayout(context).apply {
                         background = roundedBg(0xFF16A34A.toInt(), dpF(8f))
-                        contentDescription = "已上传"
+                        contentDescription = L("已上传", "Uploaded")
                         addView(
                             ImageView(context).apply {
                                 layoutParams = FrameLayout.LayoutParams(dp(9f), dp(9f), Gravity.CENTER)
@@ -2471,7 +2563,11 @@ class BotChatDetailView(
                 }
                 val removeBadge = FrameLayout(context).apply {
                     background = roundedBg(0xB3000000.toInt(), dpF(9f))
-                    contentDescription = if (isUploading) "取消上传 ${att.name}" else "移除 ${att.name}"
+                    contentDescription = if (isUploading) {
+                        L("取消上传 ${att.name}", "Cancel upload ${att.name}")
+                    } else {
+                        L("移除 ${att.name}", "Remove ${att.name}")
+                    }
                     addView(
                         ImageView(context).apply {
                             layoutParams = FrameLayout.LayoutParams(dp(10f), dp(10f), Gravity.CENTER)
@@ -2543,10 +2639,14 @@ class BotChatDetailView(
                     },
                 )
                 if (isUploading || isFailed) {
+                    val uploadProgress = att.formattedUploadProgressLabel()?.let { MiloL10n.localize(it) }
                     val sub = if (isFailed) {
-                        "${att.formattedUploadProgressLabel() ?: "上传失败"} · 点按重试"
+                        L(
+                            "${uploadProgress ?: "上传失败"} · 点按重试",
+                            "${uploadProgress ?: "Upload failed"} · Tap to retry",
+                        )
                     } else {
-                        att.formattedUploadProgressLabel() ?: "上传中…"
+                        uploadProgress ?: L("上传中…", "Uploading…")
                     }
                     textCol.addView(
                         TextView(context).apply {
@@ -2565,7 +2665,7 @@ class BotChatDetailView(
                     chip.addView(
                         ImageView(context).apply {
                             layoutParams = LinearLayout.LayoutParams(dp(12f), dp(12f)).apply { marginStart = dp(4f) }
-                            contentDescription = "已上传"
+                            contentDescription = L("已上传", "Uploaded")
                             setImageDrawable(AppIconDrawable(AppIcon.CHECK, if (p.isDark) 0xFF34D399.toInt() else 0xFF16A34A.toInt(), dpF(2.1f)))
                         },
                     )
@@ -2573,7 +2673,7 @@ class BotChatDetailView(
                     chip.addView(
                         ImageView(context).apply {
                             layoutParams = LinearLayout.LayoutParams(dp(12f), dp(12f)).apply { marginStart = dp(4f) }
-                            contentDescription = "点按重试上传"
+                            contentDescription = L("点按重试上传", "Tap to retry upload")
                             setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.danger, dpF(2.0f)))
                         },
                     )
@@ -2582,7 +2682,11 @@ class BotChatDetailView(
                     ImageView(context).apply {
                         layoutParams = LinearLayout.LayoutParams(dp(18f), dp(18f)).apply { marginStart = dp(4f) }
                         setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
-                        contentDescription = if (isUploading) "取消上传 ${att.name}" else "移除 ${att.name}"
+                        contentDescription = if (isUploading) {
+                            L("取消上传 ${att.name}", "Cancel upload ${att.name}")
+                        } else {
+                            L("移除 ${att.name}", "Remove ${att.name}")
+                        }
                         setImageDrawable(AppIconDrawable(AppIcon.CLOSE, if (isFailed) p.danger else p.textMuted, dpF(1.85f)))
                         setOnClickListener {
                             HapticsEngine.selectionTick(it)
@@ -2713,12 +2817,12 @@ class BotChatDetailView(
                 setPadding(dp(2f), dp(2f), dp(2f), dp(4f))
             }
             val mainPill = buildSubBarCapsulePill(
-                label = "# 主聊",
+                label = L("# 主聊", "# Main"),
                 active = conv.activeSideChatId == null,
             ) {
                 AppStore.selectBotSideChat(conv.id, null)
             }.apply {
-                contentDescription = "切换到主聊"
+                contentDescription = L("切换到主聊", "Switch to main chat")
             }
             sideRow.addView(
                 mainPill,
@@ -2735,7 +2839,10 @@ class BotChatDetailView(
                 ) {
                     AppStore.selectBotSideChat(conv.id, side.id)
                 }.apply {
-                    contentDescription = "旁聊 ${side.title}，长按可拖动调整位置或拖入垃圾箱删除"
+                    contentDescription = L(
+                        "旁聊 ${side.title}，长按可拖动调整位置或拖入垃圾箱删除",
+                        "Side chat ${side.title}, long press to reorder or drag to trash to delete",
+                    )
                     isLongClickable = true
                     setOnLongClickListener { v ->
                         startSideChatDrag(conv, side, v, sideScroll, sideRow)
@@ -2824,7 +2931,7 @@ class BotChatDetailView(
         trashCircle.background = roundedBg(p.bgSurface, dpF(36f), dp(1.5f).coerceAtLeast(1), p.danger)
         applySoftShadow(trashCircle, 14f)
         trashIcon.setImageDrawable(AppIconDrawable(AppIcon.TRASH, p.danger, dpF(2.15f)))
-        trashLabel.text = "拖入删除"
+        trashLabel.text = L("拖入删除", "Drag here to delete")
         trashLabel.setTextColor(p.textSecondary)
         trashDropWrap.bringToFront()
         clone.bringToFront()
@@ -2888,7 +2995,7 @@ class BotChatDetailView(
                         HapticsEngine.destructiveWarning(this)
                         trashCircle.background = roundedBg(p.danger, dpF(36f))
                         trashIcon.setImageDrawable(AppIconDrawable(AppIcon.TRASH, Color.WHITE, dpF(2.2f)))
-                        trashLabel.text = "松手删除"
+                        trashLabel.text = L("松手删除", "Release to delete")
                         trashLabel.setTextColor(p.danger)
                         trashCircle.animate().scaleX(1.18f).scaleY(1.18f).setDuration(130L).start()
                         floating.animate().scaleX(0.88f).scaleY(0.88f).alpha(0.82f).setDuration(130L).start()
@@ -2896,7 +3003,7 @@ class BotChatDetailView(
                         HapticsEngine.selectionTick(this)
                         trashCircle.background = roundedBg(p.bgSurface, dpF(36f), dp(1.5f).coerceAtLeast(1), p.danger)
                         trashIcon.setImageDrawable(AppIconDrawable(AppIcon.TRASH, p.danger, dpF(2.15f)))
-                        trashLabel.text = "拖入删除"
+                        trashLabel.text = L("拖入删除", "Drag here to delete")
                         trashLabel.setTextColor(p.textSecondary)
                         trashCircle.animate().scaleX(1f).scaleY(1f).setDuration(130L).start()
                         floating.animate().scaleX(1.08f).scaleY(1.08f).alpha(1f).setDuration(130L).start()
@@ -3029,19 +3136,22 @@ class BotChatDetailView(
                 .withEndAction { removeView(floating) }
                 .start()
             AppStore.deleteBotSideChat(convId, side.id)
-            MiloToast.show(context, "已删除「${side.title}」")
+            MiloToast.show(context, L("已删除「${side.title}」", "Deleted \"${side.title}\""))
             return
         }
         if (hasUserHistory) {
             HapticsEngine.destructiveWarning(this)
             MonochromeDialog.showConfirmDestructive(
                 context = context,
-                title = "删除旁聊",
-                message = "旁聊「# ${side.title}」包含已有对话记录，确定删除该旁聊及其中消息吗？",
-                confirmLabel = "删除",
+                title = L("删除旁聊", "Delete Side Chat"),
+                message = L(
+                    "旁聊「# ${side.title}」包含已有对话记录，确定删除该旁聊及其中消息吗？",
+                    "Side chat \"# ${side.title}\" has existing messages. Delete this side chat and its history?",
+                ),
+                confirmLabel = L("删除", "Delete"),
             ) {
                 AppStore.deleteBotSideChat(convId, side.id)
-                MiloToast.show(context, "已删除「${side.title}」")
+                MiloToast.show(context, L("已删除「${side.title}」", "Deleted \"${side.title}\""))
             }
         }
 
@@ -3127,6 +3237,16 @@ class BotChatDetailView(
         }
     }
 
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (changedView === this && visibility != View.VISIBLE) {
+            removeCallbacks(hardwareImeFallbackRunnable)
+            cancelSideChatDragImmediate()
+            stopStreamPacer()
+            stopHeaderPresenceAnim()
+        }
+    }
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         unsubscribeUploadState?.invoke()
@@ -3145,19 +3265,19 @@ class BotChatDetailView(
         return when (conv.runState) {
             BotRunState.RUNNING -> {
                 if (custom.isNotEmpty()) {
-                    custom
+                    MiloL10n.localize(custom)
                 } else {
                     val last = conv.activeMessages().lastOrNull { !it.isContextResetMarker }
                     when {
-                        !last?.activityLabel.isNullOrBlank() -> last?.activityLabel
-                        !last?.thinkingText.isNullOrBlank() && last?.text.isNullOrBlank() -> "正在思考…"
-                        else -> "正在输入…"
+                        !last?.activityLabel.isNullOrBlank() -> MiloL10n.localize(last?.activityLabel.orEmpty())
+                        !last?.thinkingText.isNullOrBlank() && last?.text.isNullOrBlank() -> L("正在思考…", "Thinking…")
+                        else -> L("正在输入…", "Typing…")
                     }
                 }
             }
-            BotRunState.APPROVAL_PAUSED -> custom.ifEmpty { "等待你确认" }
-            BotRunState.QUESTION_PENDING -> custom.ifEmpty { "等待你选择" }
-            BotRunState.TAKEOVER_REQUIRED -> custom.ifEmpty { "等待你接管" }
+            BotRunState.APPROVAL_PAUSED -> if (custom.isNotEmpty()) MiloL10n.localize(custom) else L("等待你确认", "Awaiting approval")
+            BotRunState.QUESTION_PENDING -> if (custom.isNotEmpty()) MiloL10n.localize(custom) else L("等待你选择", "Awaiting your choice")
+            BotRunState.TAKEOVER_REQUIRED -> if (custom.isNotEmpty()) MiloL10n.localize(custom) else L("等待你接管", "Awaiting takeover")
             BotRunState.IDLE, BotRunState.SCHEDULED_WATCH -> null
         }
     }
@@ -3201,7 +3321,8 @@ class BotChatDetailView(
             )
             pill.addView(
                 TextView(context).apply {
-                    text = conv.liveStatusText?.takeIf { it.isNotBlank() } ?: "队友正在思考…"
+                    text = conv.liveStatusText?.takeIf { it.isNotBlank() }?.let { MiloL10n.localize(it) }
+                        ?: L("队友正在思考…", "Teammates are thinking…")
                     textSize = 11.5f
                     typeface = fontMedium
                     setTextColor(p.textSecondary)
@@ -3226,7 +3347,7 @@ class BotChatDetailView(
                 }
                 if (!matched) {
                     val hintLabel = TextView(context).apply {
-                        text = "点选队友接话："
+                        text = L("点选队友接话：", "Tap to ask a teammate:")
                         textSize = 11.5f
                         typeface = fontMedium
                         setTextColor(p.textMuted)
@@ -3246,7 +3367,7 @@ class BotChatDetailView(
                             setPadding(dp(6f), dp(4f), dp(10f), dp(4f))
                             background = roundedBg(p.bgSurface, dpF(16f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                             applySoftShadow(this, 2f)
-                            contentDescription = "让 ${m.name} 回复上一条消息"
+                            contentDescription = L("让 ${m.name} 回复上一条消息", "Ask ${m.name} to reply to the last message")
                             setOnClickListener {
                                 HapticsEngine.confirmAction(it)
                                 dismissedMentionHintBubbleId = last.id
@@ -3277,7 +3398,7 @@ class BotChatDetailView(
                     }
                     promptBandRow.addView(
                         TextView(context).apply {
-                            text = "@全体"
+                            text = L("@全体", "@All")
                             textSize = 11.5f
                             typeface = fontSemibold
                             setTextColor(p.accent)
@@ -3285,7 +3406,7 @@ class BotChatDetailView(
                             minimumHeight = dp(32f)
                             setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
                             background = roundedBg(p.accentSoft, dpF(16f))
-                            contentDescription = "让全体成员回复上一条消息"
+                            contentDescription = L("让全体成员回复上一条消息", "Ask all members to reply to the last message")
                             setOnClickListener {
                                 HapticsEngine.confirmAction(it)
                                 dismissedMentionHintBubbleId = last.id
@@ -3298,7 +3419,7 @@ class BotChatDetailView(
                     )
                     promptBandRow.addView(
                         FrameLayout(context).apply {
-                            contentDescription = "关闭点名提示"
+                            contentDescription = L("关闭点名提示", "Dismiss mention hint")
                             setOnClickListener {
                                 HapticsEngine.selectionTick(it)
                                 dismissedMentionHintBubbleId = last.id
@@ -3325,9 +3446,12 @@ class BotChatDetailView(
             val curCount = conv.queuedPrompts.count { it.sideChatId == curSideId }
             val totalCount = conv.queuedPrompts.size
             val bandText = if (conv.sideChats.isNotEmpty() && curCount != totalCount) {
-                "已记下队列 · 当前 $curCount / 共 $totalCount 条 ▸"
+                L(
+                    "已记下队列 · 当前 $curCount / 共 $totalCount 条 ▸",
+                    "Queued · $curCount here / $totalCount total ▸",
+                )
             } else {
-                "已记下队列 · $totalCount 条 ▸"
+                L("已记下队列 · $totalCount 条 ▸", "Queued · $totalCount ▸")
             }
             promptBandRow.addView(
                 TextView(context).apply {
@@ -3432,10 +3556,10 @@ class BotChatDetailView(
                 card.addView(row, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
             }
 
-            addMediaRow(AppIcon.IMAGE, "图片", ComposerMediaAction.PICK_IMAGE)
-            addMediaRow(AppIcon.FILE, "文件", ComposerMediaAction.PICK_FILE)
-            addMediaRow(AppIcon.VIDEO, "视频", ComposerMediaAction.PICK_VIDEO)
-            addMediaRow(AppIcon.CAMERA, "拍照", ComposerMediaAction.TAKE_PHOTO)
+            addMediaRow(AppIcon.IMAGE, L("图片", "Photos"), ComposerMediaAction.PICK_IMAGE)
+            addMediaRow(AppIcon.FILE, L("文件", "Files"), ComposerMediaAction.PICK_FILE)
+            addMediaRow(AppIcon.VIDEO, L("视频", "Videos"), ComposerMediaAction.PICK_VIDEO)
+            addMediaRow(AppIcon.CAMERA, L("拍照", "Camera"), ComposerMediaAction.TAKE_PHOTO)
             card
         }
     }
@@ -3559,65 +3683,65 @@ class BotChatDetailView(
                 card.addView(r)
             }
             if (conv.kind == BotConvKind.GROUP) {
-                addOpt(AppIcon.USERS, "群聊资料") {
+                addOpt(AppIcon.USERS, L("群聊资料", "Group Info")) {
                     collapseIme()
                     AppStore.openBotGroupProfile(conv.id, fromChat = true)
                 }
-                addOpt(AppIcon.SPARKLE, "讨论模式 · ${conv.discussionMode.label}") {
+                addOpt(AppIcon.SPARKLE, L("讨论模式 · ${conv.discussionMode.label}", "Mode · ${conv.discussionMode.label}")) {
                     showGroupModePopover(anchor, conv)
                 }
-                addOpt(AppIcon.PLUS, "新建群话题") {
+                addOpt(AppIcon.PLUS, L("新建群话题", "New Topic")) {
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "新建群话题",
-                        fieldLabel = "话题名称",
-                        initialText = "话题 #${conv.topics.size + 1}",
-                        hintText = "输入群内话题名称",
-                        confirmLabel = "创建",
+                        title = L("新建群话题", "New Group Topic"),
+                        fieldLabel = L("话题名称", "Topic Name"),
+                        initialText = L("话题 #${conv.topics.size + 1}", "Topic #${conv.topics.size + 1}"),
+                        hintText = L("输入群内话题名称", "Enter topic name"),
+                        confirmLabel = L("创建", "Create"),
                     ) { title ->
                         AppStore.createGroupTopic(conv.id, title)
                     }
                 }
-                addOpt(AppIcon.EDIT, "重命名对话") {
+                addOpt(AppIcon.EDIT, L("重命名对话", "Rename Chat")) {
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "重命名对话",
-                        fieldLabel = "对话名称",
+                        title = L("重命名对话", "Rename Chat"),
+                        fieldLabel = L("对话名称", "Chat Name"),
                         initialText = AppStore.conversationDisplayName(conv),
-                        hintText = "输入对话名称",
+                        hintText = L("输入对话名称", "Enter chat name"),
                     ) { nextName ->
                         AppStore.renameBotConversation(conv.id, nextName)
                     }
                 }
             } else {
-                addOpt(AppIcon.PLUS, "新建旁聊") {
+                addOpt(AppIcon.PLUS, L("新建旁聊", "New Side Chat")) {
                     MonochromeDialog.showTextInput(
                         context = context,
-                        title = "新建旁聊",
-                        fieldLabel = "旁聊名称",
-                        initialText = "旁聊 #${conv.sideChats.size + 1}",
-                        hintText = "输入旁聊名称（不计入主聊记忆）",
-                        confirmLabel = "创建",
+                        title = L("新建旁聊", "New Side Chat"),
+                        fieldLabel = L("旁聊名称", "Side Chat Name"),
+                        initialText = L("旁聊 #${conv.sideChats.size + 1}", "Side Chat #${conv.sideChats.size + 1}"),
+                        hintText = L("输入旁聊名称（不计入主聊记忆）", "Enter side chat name (excluded from main memory)"),
+                        confirmLabel = L("创建", "Create"),
                     ) { title ->
                         AppStore.createBotSideChat(conv.id, title)
                     }
                 }
                 val activeSide = conv.activeSideChat()
                 if (activeSide != null) {
-                    addOpt(AppIcon.EDIT, "重命名当前旁聊") {
+                    addOpt(AppIcon.EDIT, L("重命名当前旁聊", "Rename Side Chat")) {
                         MonochromeDialog.showTextInput(
                             context = context,
-                            title = "重命名当前旁聊",
-                            fieldLabel = "旁聊名称",
+                            title = L("重命名当前旁聊", "Rename Side Chat"),
+                            fieldLabel = L("旁聊名称", "Side Chat Name"),
                             initialText = activeSide.title,
-                            hintText = "输入旁聊名称",
+                            hintText = L("输入旁聊名称", "Enter side chat name"),
                         ) { nextName ->
                             AppStore.renameBotSideChat(conv.id, activeSide.id, nextName)
                         }
                     }
                 }
             }
-            addOpt(AppIcon.GLOBE, "打开浏览器") {
+            addOpt(AppIcon.GLOBE, L("打开浏览器", "Open Browser")) {
                 val sid = conv.botId.ifBlank { conv.id }
                 val botDisplay = AppStore.conversationDisplayName(conv).ifBlank { "Milo" }
                 val activeUrl = com.nexusai.app.runtime.LiveBrowserManager.latestFrame(sid)?.pageUrl.orEmpty()
@@ -3626,24 +3750,39 @@ class BotChatDetailView(
                     sessionId = sid,
                     convId = conv.id,
                     botName = botDisplay,
-                    title = "应用内浏览器",
+                    title = L("应用内浏览器", "In-App Browser"),
                     hostName = AppStore.connectedDevices.firstOrNull { it.isCurrent }?.name.orEmpty(),
                     initialUrl = activeUrl,
                     initialControlMode = "USER",
                 )
             }
-            addOpt(if (conv.isPinned) AppIcon.UNPIN else AppIcon.PIN, if (conv.isPinned) "取消置顶" else "置顶对话") {
+            addOpt(
+                if (conv.isPinned) AppIcon.UNPIN else AppIcon.PIN,
+                if (conv.isPinned) L("取消置顶", "Unpin") else L("置顶对话", "Pin Chat"),
+            ) {
                 AppStore.toggleBotConversationPinned(conv.id)
             }
-            addOpt(AppIcon.LOCK, if (conv.isMuted) "恢复消息提醒" else "消息免打扰") {
+            addOpt(
+                AppIcon.LOCK,
+                if (conv.isMuted) L("恢复消息提醒", "Unmute") else L("消息免打扰", "Mute Notifications"),
+            ) {
                 AppStore.toggleBotConversationMuted(conv.id)
             }
-            addOpt(AppIcon.TRASH, "删除对话", isDanger = true) {
+            if (isDockedTab) {
+                addOpt(AppIcon.UNPIN, L("移出底栏", "Unpin from Dock")) {
+                    collapseIme()
+                    AppStore.unpinDockItem(AppStore.DOCK_CHIEF_ID)
+                }
+            }
+            addOpt(AppIcon.TRASH, L("删除对话", "Delete Chat"), isDanger = true) {
                 MonochromeDialog.showConfirmDestructive(
                     context = context,
-                    title = if (conv.kind == BotConvKind.GROUP) "解散并删除群聊" else "删除对话",
-                    message = "确定删除「${AppStore.conversationDisplayName(conv)}」吗？消息记录将被移除。",
-                    confirmLabel = "删除",
+                    title = if (conv.kind == BotConvKind.GROUP) L("解散并删除群聊", "Disband & Delete Group") else L("删除对话", "Delete Chat"),
+                    message = L(
+                        "确定删除「${AppStore.conversationDisplayName(conv)}」吗？消息记录将被移除。",
+                        "Delete \"${AppStore.conversationDisplayName(conv)}\"? Message history will be removed.",
+                    ),
+                    confirmLabel = L("删除", "Delete"),
                 ) {
                     collapseIme()
                     AppStore.deleteBotConversation(conv.id)
@@ -3695,7 +3834,7 @@ class BotChatDetailView(
                             textSize = 17f
                             gravity = Gravity.CENTER
                             background = if (active) roundedBg(p.accentSoft, dpF(18f)) else null
-                            contentDescription = "表情表态 $emoji"
+                            contentDescription = L("表情表态 $emoji", "React with $emoji")
                             setOnClickListener {
                                 if (active) {
                                     HapticsEngine.selectionTick(it)
@@ -3762,16 +3901,16 @@ class BotChatDetailView(
                 )
                 row.addView(cell, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             }
-            addAction(AppIcon.COPY, "复制") {
+            addAction(AppIcon.COPY, L("复制", "Copy")) {
                 val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("Milo", rawPayload))
-                MiloToast.show(context, "已复制")
+                MiloToast.show(context, L("已复制", "Copied"))
             }
-            addAction(AppIcon.FORWARD, "转发") {
+            addAction(AppIcon.FORWARD, L("转发", "Forward")) {
                 collapseIme()
                 BotSheets.showForwardSheet(context, conv.id, listOf(item.id))
             }
-            addAction(AppIcon.REPLY, "回复") {
+            addAction(AppIcon.REPLY, L("回复", "Reply")) {
                 replyingToBubble = item
                 isVoiceHoldMode = false
                 syncVoiceModeUi()
@@ -3781,31 +3920,31 @@ class BotChatDetailView(
                 val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
                 imm?.showSoftInput(inputField, InputMethodManager.SHOW_IMPLICIT)
             }
-            addAction(AppIcon.MULTI_SELECT, "多选") {
+            addAction(AppIcon.MULTI_SELECT, L("多选", "Select")) {
                 enterMultiSelectMode(item.id)
             }
-            addAction(AppIcon.SELECT_TEXT, "选择") {
+            addAction(AppIcon.SELECT_TEXT, L("选择", "Select Text")) {
                 collapseIme()
                 BotSheets.showSelectTextSheet(context, senderName, rawPayload)
             }
-            addAction(AppIcon.SHARE, "分享") {
+            addAction(AppIcon.SHARE, L("分享", "Share")) {
                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                     type = "text/plain"
                     putExtra(Intent.EXTRA_SUBJECT, AppStore.conversationDisplayName(conv))
                     putExtra(Intent.EXTRA_TEXT, rawPayload)
                 }
                 try {
-                    context.startActivity(Intent.createChooser(shareIntent, "分享消息"))
+                    context.startActivity(Intent.createChooser(shareIntent, L("分享消息", "Share Message")))
                 } catch (_: Throwable) {
-                    MiloToast.show(context, "未找到可用的分享应用")
+                    MiloToast.show(context, L("未找到可用的分享应用", "No app available to share"))
                 }
             }
             if (conv.isInSideChat && rawPayload.isNotBlank()) {
-                addAction(AppIcon.FILE, "记入记忆") {
+                addAction(AppIcon.FILE, L("记入记忆", "Save Memory")) {
                     if (AppStore.distillSideChatBubbleToMemory(conv.botId, rawPayload)) {
-                        MiloToast.show(context, "已提炼写入长期记忆 MEMORY.md")
+                        MiloToast.show(context, L("已提炼写入长期记忆 MEMORY.md", "Saved to long-term MEMORY.md"))
                     } else {
-                        MiloToast.show(context, "该要点已在长期记忆中")
+                        MiloToast.show(context, L("该要点已在长期记忆中", "Already in long-term memory"))
                     }
                 }
             }
@@ -3829,13 +3968,14 @@ class BotChatDetailView(
         backBtn.visibility = View.GONE
         headerIdentityCapsule.visibility = View.GONE
         moreBtn.visibility = View.GONE
+        onMultiSelectChanged?.invoke(true)
         multiSelectCancelBtn.visibility = View.VISIBLE
         multiSelectTitleCapsule.visibility = View.VISIBLE
         bottomComposerWrap.animate().cancel()
         bottomComposerWrap.animate().alpha(0f).setDuration(140L).withEndAction {
             if (isMultiSelectMode) bottomComposerWrap.visibility = View.INVISIBLE
         }.start()
-        multiSelectBar.translationY = -(lastNavBottom.toFloat() + dpF(4f))
+        multiSelectBar.translationY = -restDockBasePx().toFloat()
         multiSelectBar.visibility = View.VISIBLE
         multiSelectBar.alpha = 0f
         multiSelectBar.animate().cancel()
@@ -3854,6 +3994,7 @@ class BotChatDetailView(
         backBtn.visibility = View.VISIBLE
         headerIdentityCapsule.visibility = View.VISIBLE
         moreBtn.visibility = View.VISIBLE
+        onMultiSelectChanged?.invoke(false)
         multiSelectCancelBtn.visibility = View.GONE
         multiSelectTitleCapsule.visibility = View.GONE
         multiSelectBar.animate().cancel()
@@ -3895,7 +4036,7 @@ class BotChatDetailView(
         multiSelectCancelLabel.setTextColor(p.textPrimary)
         multiSelectTitleCapsule.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 6f)
         multiSelectTitle.setTextColor(p.textPrimary)
-        multiSelectTitle.text = if (count > 0) "已选择 $count 条" else "选择消息"
+        multiSelectTitle.text = if (count > 0) L("已选择 $count 条", "$count selected") else L("选择消息", "Select Messages")
         val enabled = count > 0
         multiSelectActionCells.forEach { cell ->
             cell.alpha = if (enabled) 1f else 0.38f
@@ -3916,7 +4057,7 @@ class BotChatDetailView(
                 setOnClickListener { v ->
                     if (selectedBubbleIds.isEmpty()) {
                         HapticsEngine.destructiveWarning(v)
-                        MiloToast.show(context, "请先选择消息")
+                        MiloToast.show(context, L("请先选择消息", "Select messages first"))
                         return@setOnClickListener
                     }
                     onTap(v)
@@ -3943,7 +4084,7 @@ class BotChatDetailView(
             multiSelectBar.addView(cell, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         }
 
-        addCell(AppIcon.FORWARD, "转发", p.textPrimary) { v ->
+        addCell(AppIcon.FORWARD, L("转发", "Forward"), p.textPrimary) { v ->
             HapticsEngine.selectionTick(v)
             val ids = selectedBubblesInOrder().map { it.id }
             if (ids.isEmpty()) return@addCell
@@ -3951,40 +4092,44 @@ class BotChatDetailView(
                 exitMultiSelectMode()
             }
         }
-        addCell(AppIcon.COPY, "复制", p.textPrimary) { v ->
+        addCell(AppIcon.COPY, L("复制", "Copy"), p.textPrimary) { v ->
             val conv = AppStore.botConversations.firstOrNull { it.id == currentConvId } ?: return@addCell
             val picked = selectedBubblesInOrder()
             if (picked.isEmpty()) return@addCell
             val payload = if (picked.size == 1) {
                 val first = picked.first()
                 when {
-                    first.forwardRecord != null -> "${first.forwardRecord.title}\n${first.forwardRecord.lines.joinToString("\n")}"
+                    first.forwardRecord != null -> "${MiloL10n.localize(first.forwardRecord.title)}\n${first.forwardRecord.lines.joinToString("\n")}"
                     first.text.isNotBlank() -> first.text.trim()
                     else -> AppStore.botBubblePlainText(first)
                 }
             } else {
-                picked.joinToString("\n") { "${AppStore.botBubbleSenderName(conv, it)}：${AppStore.botBubblePlainText(it)}" }
+                picked.joinToString("\n") {
+                    val sender = AppStore.botBubbleSenderName(conv, it)
+                    val displaySender = if (it.isFromUser) L("我", "Me") else sender
+                    L("$displaySender：${AppStore.botBubblePlainText(it)}", "$displaySender: ${AppStore.botBubblePlainText(it)}")
+                }
             }
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("Milo", payload))
             HapticsEngine.confirmAction(v)
-            MiloToast.show(context, if (picked.size > 1) "已复制 ${picked.size} 条消息" else "已复制")
+            MiloToast.show(context, if (picked.size > 1) L("已复制 ${picked.size} 条消息", "Copied ${picked.size} messages") else L("已复制", "Copied"))
             exitMultiSelectMode()
         }
-        addCell(AppIcon.TRASH, "删除", p.danger) { v ->
+        addCell(AppIcon.TRASH, L("删除", "Delete"), p.danger) { v ->
             HapticsEngine.destructiveWarning(v)
             val ids = selectedBubblesInOrder().map { it.id }
             if (ids.isEmpty()) return@addCell
             MonochromeDialog.showConfirmDestructive(
                 context = context,
-                title = "删除 ${ids.size} 条消息？",
-                message = "仅从当前聊天记录中移除，删除后无法恢复。",
-                confirmLabel = "删除",
+                title = L("删除 ${ids.size} 条消息？", "Delete ${ids.size} message(s)?"),
+                message = L("仅从当前聊天记录中移除，删除后无法恢复。", "Removes only from current chat history and cannot be undone."),
+                confirmLabel = L("删除", "Delete"),
             ) {
                 val convId = currentConvId
                 exitMultiSelectMode()
                 val removed = AppStore.deleteBotBubbles(convId, ids)
-                if (removed > 0) MiloToast.show(context, "已删除 $removed 条消息")
+                if (removed > 0) MiloToast.show(context, L("已删除 $removed 条消息", "Deleted $removed message(s)"))
             }
         }
     }
@@ -4023,6 +4168,7 @@ class BotChatDetailView(
                     multiSelect = isMultiSelectMode,
                     checked = item.id in selectedBubbleIds,
                     isDark = dark,
+                    isEnglish = MiloL10n.isEnglish,
                     fontScale = scale,
                     userBubbleColor = bubbleColor,
                     accentColor = accentColor,
@@ -4055,7 +4201,8 @@ class BotChatDetailView(
                 nextDisplayed.add(displayedTextForBubble(item))
             }
             val p = AppStore.palette
-            val nextMetaSig = ((if (p.isDark) 1 else 0) * 31 + AppStore.chatFontScale.ordinal) * 31 + (if (isMultiSelectMode) 1 else 0)
+            val nextMetaSig = (((if (p.isDark) 1 else 0) * 31 + AppStore.chatFontScale.ordinal) * 31 +
+                (if (isMultiSelectMode) 1 else 0)) * 31 + (if (MiloL10n.isEnglish) 1 else 0)
             if (forceImmediate || bubbles.isEmpty()) {
                 this.conv = conv
                 this.bubbles = items
@@ -4166,7 +4313,7 @@ class BotChatDetailView(
             while (prevIdx >= 0 && list[prevIdx].isContextResetMarker) prevIdx--
             val prevMs = if (prevIdx >= 0) list[prevIdx].createdAtMs else null
             return if (BotTimeFormat.needsSeparator(prevMs, item.createdAtMs)) {
-                BotTimeFormat.separatorLabel(item.createdAtMs)
+                MiloL10n.localize(BotTimeFormat.separatorLabel(item.createdAtMs))
             } else {
                 null
             }
@@ -4316,7 +4463,7 @@ class BotChatDetailView(
                                 visibleHolder.triggerFlash()
                             }
                         } else {
-                            MiloToast.show(context, "原消息不在当前列表中")
+                            MiloToast.show(context, L("原消息不在当前列表中", "Original message not in current list"))
                         }
                     }
                 }
@@ -4324,9 +4471,11 @@ class BotChatDetailView(
                     View(context).apply { background = roundedBg(barColor, dpF(1.5f)) },
                     LinearLayout.LayoutParams(dp(2.5f), dp(22f)).apply { marginEnd = dp(7f) },
                 )
+                val displayQuoteSender = if (quote.senderName == "我") L("我", "Me") else MiloL10n.localize(quote.senderName)
+                val displayQuoteExcerpt = MiloL10n.localize(quote.excerpt)
                 box.addView(
                     TextView(context).apply {
-                        text = "${quote.senderName}：${quote.excerpt}"
+                        text = L("$displayQuoteSender：$displayQuoteExcerpt", "$displayQuoteSender: $displayQuoteExcerpt")
                         textSize = 12f
                         typeface = fontRegular
                         setTextColor(textColor)
@@ -4526,9 +4675,9 @@ class BotChatDetailView(
                     val receiptTv = boundReceiptTv
                     if (receiptTv != null) {
                         val receiptText = when (item.deliveryStatus) {
-                            BotDeliveryStatus.SENDING -> "发送中…"
-                            BotDeliveryStatus.SENT -> "✓ 已送达"
-                            BotDeliveryStatus.READ, BotDeliveryStatus.REPLIED -> "✓✓ 已读"
+                            BotDeliveryStatus.SENDING -> L("发送中…", "Sending…")
+                            BotDeliveryStatus.SENT -> L("✓ 已送达", "✓ Delivered")
+                            BotDeliveryStatus.READ, BotDeliveryStatus.REPLIED -> L("✓✓ 已读", "✓✓ Read")
                             else -> ""
                         }
                         if (receiptText.isNotEmpty()) {
@@ -4555,7 +4704,8 @@ class BotChatDetailView(
                 val presence = boundPresenceView
                 if (presence != null) {
                     val trimmedThinking = item.thinkingText?.trim().orEmpty()
-                    val hasTrace = trimmedThinking.isNotEmpty() || item.processSteps.isNotEmpty()
+                    val visibleSteps = com.nexusai.app.ui.chat.filterDisplayProcessSteps(item.processSteps)
+                    val hasTrace = trimmedThinking.isNotEmpty() || visibleSteps.isNotEmpty()
                     val traceBox = boundPresenceTraceBox
                     val needsRebuild = displayText.isNotBlank() ||
                         item.attachments.isNotEmpty() ||
@@ -4570,7 +4720,7 @@ class BotChatDetailView(
                         createdAtMs = item.createdAtMs,
                         activityLabel = item.activityLabel,
                         thinkingText = trimmedThinking,
-                        processStepsCount = item.processSteps.size,
+                        processStepsCount = visibleSteps.size,
                         canExpandTrace = (hasTrace || item.isProcessExpanded) && conv != null,
                         maxWidthPx = boundMaxContentW,
                         isExpanded = item.isProcessExpanded,
@@ -4630,7 +4780,7 @@ class BotChatDetailView(
                         onCopyCode = { code ->
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("code", code))
-                            MiloToast.show(context, "已复制代码")
+                            MiloToast.show(context, L("已复制代码", "Code copied"))
                         },
                     )
                     disableChildTextLongClick(existingMdCol)
@@ -4650,7 +4800,7 @@ class BotChatDetailView(
                     onCopyCode = { code ->
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("code", code))
-                        MiloToast.show(context, "已复制代码")
+                        MiloToast.show(context, L("已复制代码", "Code copied"))
                     },
                 )
                 disableChildTextLongClick(mdContainer)
@@ -4709,7 +4859,7 @@ class BotChatDetailView(
                 if (item.isFromUser) {
                     root.addView(View(context), 1, LinearLayout.LayoutParams(0, 1, 1f))
                 }
-                root.contentDescription = if (checked) "已选中，点按取消" else "未选中，点按选择"
+                root.contentDescription = if (checked) L("已选中，点按取消", "Selected, tap to deselect") else L("未选中，点按选择", "Not selected, tap to select")
                 root.setOnClickListener {
                     HapticsEngine.selectionTick(it)
                     toggleBubbleSelection(item.id)
@@ -4735,7 +4885,7 @@ class BotChatDetailView(
                 }
                 card.addView(
                     TextView(context).apply {
-                        text = record.title
+                        text = MiloL10n.localize(record.title)
                         textSize = 14f
                         typeface = fontSemibold
                         setTextColor(p.textPrimary)
@@ -4767,7 +4917,7 @@ class BotChatDetailView(
                 )
                 card.addView(
                     TextView(context).apply {
-                        text = "聊天记录 · ${record.lines.size} 条"
+                        text = L("聊天记录 · ${record.lines.size} 条", "Chat History · ${record.lines.size} messages")
                         textSize = 11f
                         typeface = fontRegular
                         setTextColor(p.textMuted)
@@ -4805,7 +4955,7 @@ class BotChatDetailView(
                     root.gravity = Gravity.CENTER
                     root.addView(
                         TextView(context).apply {
-                            text = item.text
+                            text = MiloL10n.localize(item.text)
                             textSize = 11f
                             typeface = fontRegular
                             setTextColor(p.textMuted)
@@ -4866,7 +5016,7 @@ class BotChatDetailView(
                         val bubbleCol = MaxWidthLinearLayout(context, maxUserOuterW).apply {
                             orientation = LinearLayout.VERTICAL
                             setPadding(dp(14f), dp(10f), dp(14f), dp(10f))
-                            background = if (bubbleNeedsContrastOutline(p.wechatBubbleOut, p.bgPrimary)) {
+                            background = if (bubbleNeedsContrastOutline(p.wechatBubbleOut, p.bgChat)) {
                                 roundedBg(
                                     fillColor = p.wechatBubbleOut,
                                     radiusPx = dpF(18f),
@@ -4908,7 +5058,7 @@ class BotChatDetailView(
                         if (item.deliveryStatus == BotDeliveryStatus.QUEUED) {
                             bubbleCol.addView(
                                 TextView(context).apply {
-                                    text = "已记下，处理完这步马上看"
+                                    text = L("已记下，处理完这步马上看", "Noted — I'll look right after this step")
                                     textSize = 11f
                                     typeface = fontRegular
                                     setTextColor(ColorUtils.setAlphaComponent(p.wechatBubbleOutText, 190))
@@ -4943,9 +5093,9 @@ class BotChatDetailView(
                         item.deliveryStatus != BotDeliveryStatus.FAILED
                     ) {
                         val receiptText = when (item.deliveryStatus) {
-                            BotDeliveryStatus.SENDING -> "发送中…"
-                            BotDeliveryStatus.SENT -> "✓ 已送达"
-                            BotDeliveryStatus.READ, BotDeliveryStatus.REPLIED -> "✓✓ 已读"
+                            BotDeliveryStatus.SENDING -> L("发送中…", "Sending…")
+                            BotDeliveryStatus.SENT -> L("✓ 已送达", "✓ Delivered")
+                            BotDeliveryStatus.READ, BotDeliveryStatus.REPLIED -> L("✓✓ 已读", "✓✓ Read")
                             else -> ""
                         }
                         if (receiptText.isNotEmpty()) {
@@ -4988,7 +5138,8 @@ class BotChatDetailView(
                 val maxBotOuterW = (innerListW * 0.96f).toInt().coerceAtLeast(dp(180f))
                 val maxBotContentW = (maxBotOuterW - dp(28f)).coerceAtLeast(dp(152f))
                 val trimmedThinking = item.thinkingText?.trim().orEmpty()
-                val hasTrace = trimmedThinking.isNotEmpty() || item.processSteps.isNotEmpty()
+                val visibleSteps = com.nexusai.app.ui.chat.filterDisplayProcessSteps(item.processSteps)
+                val hasTrace = trimmedThinking.isNotEmpty() || visibleSteps.isNotEmpty()
                 val isPresenceOnlyBubble = item.deliveryStatus == BotDeliveryStatus.REPLYING &&
                     displayText.isBlank() &&
                     item.approvalCard == null &&
@@ -5008,7 +5159,7 @@ class BotChatDetailView(
                             createdAtMs = item.createdAtMs,
                             activityLabel = item.activityLabel,
                             thinkingText = trimmedThinking,
-                            processStepsCount = item.processSteps.size,
+                            processStepsCount = visibleSteps.size,
                             canExpandTrace = (hasTrace || item.isProcessExpanded) && conv != null,
                             maxWidthPx = maxBotOuterW,
                             isExpanded = item.isProcessExpanded,
@@ -5042,7 +5193,7 @@ class BotChatDetailView(
                         activityLabel = item.activityLabel,
                         hasThinking = trimmedThinking.isNotEmpty(),
                         hasStreamingText = false,
-                        hasProcessSteps = item.processSteps.isNotEmpty(),
+                        hasProcessSteps = visibleSteps.isNotEmpty(),
                     )
                     attachBotRowContainer(presenceCol, isGroup, speaker, speakerLiveEmoji = speakerEmoji)
                     return
@@ -5052,17 +5203,45 @@ class BotChatDetailView(
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
                     background = roundedBg(
-                        fillColor = p.bgSurface,
+                        fillColor = p.botBubbleIn,
                         radiusPx = dpF(18f),
-                        strokeWidthPx = dp(0.5f).coerceAtLeast(1),
-                        strokeColor = p.borderStrong,
                     )
-                    applySoftShadow(this, 1.5f)
                 }
 
                 if (item.replyQuote != null) {
                     bubbleCol.addView(
                         buildReplyQuoteCard(item.replyQuote, onDarkBubble = false),
+                        LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(7f)
+                        },
+                    )
+                }
+
+                val proactiveBadgeLabel = localizedProactiveKindBadge(item.proactiveKind)
+                if (proactiveBadgeLabel != null) {
+                    val badgeRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(8f), dp(3f), dp(9f), dp(3f))
+                        background = roundedBg(p.accentSoft, dpF(999f))
+                    }
+                    badgeRow.addView(
+                        ImageView(context).apply {
+                            setImageDrawable(AppIconDrawable(AppIcon.SPARKLE, p.accent, dpF(1.6f)))
+                            contentDescription = proactiveBadgeLabel
+                        },
+                        LinearLayout.LayoutParams(dp(12f), dp(12f)).apply { marginEnd = dp(4f) },
+                    )
+                    badgeRow.addView(
+                        TextView(context).apply {
+                            text = proactiveBadgeLabel
+                            textSize = 11.5f
+                            typeface = fontMedium
+                            setTextColor(p.accent)
+                        },
+                    )
+                    bubbleCol.addView(
+                        badgeRow,
                         LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                             bottomMargin = dp(7f)
                         },
@@ -5089,13 +5268,19 @@ class BotChatDetailView(
                 // Minimal collapsed L1 trace line (thinking + steps, no box when collapsed)
                 if (hasTrace && conv != null) {
                     if (!item.isProcessExpanded) {
-                        val durSuffix = item.processSteps.lastOrNull()?.durationLabel?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+                        val durSuffix = visibleSteps.lastOrNull()?.durationLabel?.takeIf { it.isNotBlank() }?.let { " · ${MiloL10n.localize(it)}" }.orEmpty()
                         val traceTitle = when {
-                            item.processSteps.isNotEmpty() && trimmedThinking.isNotEmpty() ->
-                                "已思考并执行 ${item.processSteps.size} 步$durSuffix ▾"
-                            item.processSteps.isNotEmpty() ->
-                                "已执行 ${item.processSteps.size} 步$durSuffix ▾"
-                            else -> "已思考过程 ▾"
+                            visibleSteps.isNotEmpty() && trimmedThinking.isNotEmpty() ->
+                                L(
+                                    "已思考并执行 ${visibleSteps.size} 步$durSuffix ▾",
+                                    "Thought & ran ${visibleSteps.size} steps$durSuffix ▾",
+                                )
+                            visibleSteps.isNotEmpty() ->
+                                L(
+                                    "已执行 ${visibleSteps.size} 步$durSuffix ▾",
+                                    "Ran ${visibleSteps.size} steps$durSuffix ▾",
+                                )
+                            else -> L("已思考过程 ▾", "Thought process ▾")
                         }
                         bubbleCol.addView(
                             TextView(context).apply {
@@ -5104,7 +5289,7 @@ class BotChatDetailView(
                                 typeface = fontMedium
                                 setTextColor(p.textMuted)
                                 setPadding(0, 0, 0, dp(6f))
-                                contentDescription = "$traceTitle，点按展开"
+                                contentDescription = L("$traceTitle，点按展开", "$traceTitle, tap to expand")
                                 setOnClickListener {
                                     HapticsEngine.selectionTick(it)
                                     AppStore.toggleProcessExpanded(conv.id, item.id)
@@ -5167,7 +5352,7 @@ class BotChatDetailView(
                         onCopyCode = { code ->
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("code", code))
-                            MiloToast.show(context, "已复制代码")
+                            MiloToast.show(context, L("已复制代码", "Code copied"))
                         },
                     )
                     bubbleCol.addView(
@@ -5206,7 +5391,7 @@ class BotChatDetailView(
                     )
                     diffChip.addView(
                         TextView(context).apply {
-                            text = "${diff.summary} ▸"
+                            text = "${MiloL10n.localize(diff.summary)} ▸"
                             textSize = 11.5f
                             typeface = fontMedium
                             setTextColor(p.textPrimary)
@@ -5233,7 +5418,7 @@ class BotChatDetailView(
                     )
                     apHeader.addView(
                         TextView(context).apply {
-                            text = "${ap.riskLabel} · ${ap.hostName}"
+                            text = "${MiloL10n.localize(ap.riskLabel)} · ${ap.hostName}"
                             textSize = 11f
                             typeface = fontMedium
                             setTextColor(p.textSecondary)
@@ -5242,7 +5427,7 @@ class BotChatDetailView(
                     apBox.addView(apHeader)
                     apBox.addView(
                         TextView(context).apply {
-                            text = ap.title
+                            text = MiloL10n.localize(ap.title)
                             textSize = 13f
                             typeface = fontSemibold
                             setTextColor(p.textPrimary)
@@ -5264,7 +5449,7 @@ class BotChatDetailView(
                         val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
                         btnRow.addView(
                             TextView(context).apply {
-                                text = "批准执行"
+                                text = L("批准执行", "Approve")
                                 textSize = 12f
                                 typeface = fontMedium
                                 gravity = Gravity.CENTER
@@ -5280,7 +5465,7 @@ class BotChatDetailView(
                         )
                         btnRow.addView(
                             TextView(context).apply {
-                                text = "驳回"
+                                text = L("驳回", "Deny")
                                 textSize = 12f
                                 typeface = fontMedium
                                 gravity = Gravity.CENTER
@@ -5298,7 +5483,11 @@ class BotChatDetailView(
                     } else {
                         apBox.addView(
                             TextView(context).apply {
-                                text = if (ap.decision == ApprovalDecision.APPROVED) "✓ 已批准并在宿主机执行" else "✕ 已驳回执行"
+                                text = if (ap.decision == ApprovalDecision.APPROVED) {
+                                    L("✓ 已批准并在宿主机执行", "✓ Approved & running on host")
+                                } else {
+                                    L("✕ 已驳回执行", "✕ Execution denied")
+                                }
                                 textSize = 11.5f
                                 typeface = fontMedium
                                 setTextColor(if (ap.decision == ApprovalDecision.APPROVED) p.accent else p.danger)
@@ -5404,7 +5593,7 @@ class BotChatDetailView(
                         )
                         tkHeader.addView(
                             TextView(context).apply {
-                                text = "${tk.title} · ${tk.hostName}"
+                                text = "${MiloL10n.localize(tk.title)} · ${tk.hostName}"
                                 textSize = 12.5f
                                 typeface = fontSemibold
                                 setTextColor(p.textPrimary)
@@ -5413,7 +5602,7 @@ class BotChatDetailView(
                         tkBox.addView(tkHeader)
                         tkBox.addView(
                             TextView(context).apply {
-                                text = tk.detail
+                                text = MiloL10n.localize(tk.detail)
                                 textSize = 11.5f
                                 typeface = fontRegular
                                 setTextColor(p.textSecondary)
@@ -5423,7 +5612,7 @@ class BotChatDetailView(
                         if (!tk.isResolved) {
                             tkBox.addView(
                                 TextView(context).apply {
-                                    text = "我已接管并完成确认 · 交还 Bot 继续"
+                                    text = L("我已接管并完成确认 · 交还 Bot 继续", "Completed takeover · Hand back to Bot")
                                     textSize = 12f
                                     typeface = fontMedium
                                     gravity = Gravity.CENTER
@@ -5440,7 +5629,7 @@ class BotChatDetailView(
                         } else {
                             tkBox.addView(
                                 TextView(context).apply {
-                                    text = "✓ 已完成人工接管并恢复运行"
+                                    text = L("✓ 已完成人工接管并恢复运行", "✓ Takeover completed & resumed")
                                     textSize = 11.5f
                                     typeface = fontMedium
                                     setTextColor(p.accent)
@@ -5467,7 +5656,7 @@ class BotChatDetailView(
                     )
                     typingFooter.addView(
                         TextView(context).apply {
-                            text = "正在输入…"
+                            text = L("正在输入…", "Typing…")
                             textSize = 11f
                             typeface = fontRegular
                             setTextColor(p.textMuted)
@@ -5517,7 +5706,7 @@ class BotChatDetailView(
                         activityLabel = item.activityLabel,
                         hasThinking = trimmedThinking.isNotEmpty(),
                         hasStreamingText = displayText.isNotBlank(),
-                        hasProcessSteps = item.processSteps.isNotEmpty(),
+                        hasProcessSteps = visibleSteps.isNotEmpty(),
                     )
                 } else {
                     null
@@ -5565,7 +5754,7 @@ class BotChatDetailView(
                     }
                     speakerRow.addView(
                         TextView(context).apply {
-                            text = speaker?.name ?: "联系人"
+                            text = speaker?.name ?: L("联系人", "Contact")
                             textSize = 13f
                             typeface = fontMedium
                             setTextColor(p.textSecondary)
@@ -5725,7 +5914,7 @@ class BotChatDetailView(
                             strokeColor = if (hasUser) ColorUtils.setAlphaComponent(p.accent, 155) else p.borderStrong,
                         )
                         applySoftShadow(this, 3f)
-                        contentDescription = "表情回应 $emoji，点按切换"
+                        contentDescription = L("表情回应 $emoji，点按切换", "Reaction $emoji, tap to toggle")
                         setOnClickListener {
                             if (hasUser) {
                                 HapticsEngine.selectionTick(it)
@@ -5760,7 +5949,7 @@ class BotChatDetailView(
                     includeFontPadding = false
                     setTextColor(Color.WHITE)
                     background = roundedBg(p.danger, dpF(11f))
-                    contentDescription = "发送失败，点按重发"
+                    contentDescription = L("发送失败，点按重发", "Send failed, tap to resend")
                     setOnClickListener {
                         HapticsEngine.confirmAction(it)
                         AppStore.resendFailedBotBubble(convId, bubbleId)
@@ -5780,7 +5969,7 @@ class BotChatDetailView(
                 )
                 row.addView(
                     TextView(context).apply {
-                        text = if (item.deliveryStatus == BotDeliveryStatus.FAILED) "生成失败" else "已中断"
+                        text = if (item.deliveryStatus == BotDeliveryStatus.FAILED) L("生成失败", "Failed") else L("已中断", "Interrupted")
                         textSize = 12f
                         typeface = fontRegular
                         setTextColor(p.textMuted)
@@ -5788,12 +5977,12 @@ class BotChatDetailView(
                 )
                 row.addView(
                     TextView(context).apply {
-                        text = "重试"
+                        text = L("重试", "Retry")
                         textSize = 12f
                         typeface = fontMedium
                         setTextColor(p.accent)
                         setPadding(dp(10f), dp(4f), dp(4f), dp(4f))
-                        contentDescription = "重新生成这条回复"
+                        contentDescription = L("重新生成这条回复", "Regenerate this reply")
                         setOnClickListener {
                             HapticsEngine.confirmAction(it)
                             AppStore.retryBotReply(convId, item.id)
@@ -5830,7 +6019,7 @@ class BotChatDetailView(
                 )
                 mpCard.addView(
                     TextView(context).apply {
-                        text = "小程序 · ${mpObj.name}"
+                        text = L("小程序 · ${mpObj.localizedName()}", "Mini App · ${mpObj.localizedName()}")
                         textSize = 11.5f
                         typeface = fontMedium
                         setTextColor(if (onDarkBubble) p.wechatBubbleOutText else p.textPrimary)
@@ -5882,7 +6071,10 @@ private class VoiceHoldCapsuleView(
         cancelPendingReleaseFallback()
         val clean = raw.trim()
         if (clean.isEmpty()) {
-            com.nexusai.app.ui.components.MiloToast.show(context, "未识别到清晰语音，请靠近麦克风重试")
+            com.nexusai.app.ui.components.MiloToast.show(
+                context,
+                L("未识别到清晰语音，请靠近麦克风重试", "No clear speech detected. Please move closer and try again."),
+            )
             return
         }
         HapticsEngine.confirmAction(this)
@@ -5900,7 +6092,11 @@ private class VoiceHoldCapsuleView(
                     com.nexusai.app.MainActivity.ensurePermission(context, android.Manifest.permission.RECORD_AUDIO) { ok ->
                         com.nexusai.app.ui.components.MiloToast.show(
                             context,
-                            if (ok) "麦克风已授权，请重新按住说话" else "需要麦克风权限才能发送语音",
+                            if (ok) {
+                                L("麦克风已授权，请重新按住说话", "Microphone allowed. Hold to talk again.")
+                            } else {
+                                L("需要麦克风权限才能发送语音", "Microphone permission required for voice input")
+                            },
                         )
                     }
                     return true
@@ -6036,7 +6232,7 @@ private class VoiceHoldCapsuleView(
         if (!isHolding) {
             textPaint.color = p.textPrimary
             val cy = h * 0.5f - (textPaint.descent() + textPaint.ascent()) * 0.5f
-            canvas.drawText("按住说话 · 上滑转文字", w * 0.5f, cy, textPaint)
+            canvas.drawText(L("按住说话 · 上滑转文字", "Hold to Talk · Slide Up to Edit"), w * 0.5f, cy, textPaint)
             return
         }
 
@@ -6059,7 +6255,12 @@ private class VoiceHoldCapsuleView(
         textPaint.color = barColor
         val textCenterX = (startX + totalBarsW + w - dpF(12f)) * 0.5f
         val cy = h * 0.5f - (textPaint.descent() + textPaint.ascent()) * 0.5f
-        canvas.drawText(if (isSlideToEdit) "松手填入输入框" else "正在聆听 · 上滑编辑", textCenterX, cy, textPaint)
+        canvas.drawText(
+            if (isSlideToEdit) L("松手填入输入框", "Release to Insert Text") else L("正在聆听 · 上滑编辑", "Listening · Slide Up to Edit"),
+            textCenterX,
+            cy,
+            textPaint,
+        )
     }
 
     override fun onDetachedFromWindow() {
@@ -6137,6 +6338,7 @@ internal data class BotBubbleRenderSig(
     val multiSelect: Boolean,
     val checked: Boolean,
     val isDark: Boolean,
+    val isEnglish: Boolean = false,
     val fontScale: Float,
     val userBubbleColor: Int,
     val accentColor: Int,
@@ -6178,6 +6380,7 @@ internal data class BotBubbleRenderSig(
             multiSelect: Boolean = false,
             checked: Boolean = false,
             isDark: Boolean = false,
+            isEnglish: Boolean = false,
             fontScale: Float = 1f,
             userBubbleColor: Int = 0,
             accentColor: Int = 0,
@@ -6224,6 +6427,7 @@ internal data class BotBubbleRenderSig(
             multiSelect = multiSelect,
             checked = checked,
             isDark = isDark,
+            isEnglish = isEnglish,
             fontScale = fontScale,
             userBubbleColor = userBubbleColor,
             accentColor = accentColor,
@@ -6252,6 +6456,7 @@ internal object BotBubbleDiffHelper {
 
     fun canStreamInPlace(oldSig: BotBubbleRenderSig, newSig: BotBubbleRenderSig): Boolean {
         if (oldSig.isDark != newSig.isDark ||
+            oldSig.isEnglish != newSig.isEnglish ||
             oldSig.fontScale != newSig.fontScale ||
             oldSig.userBubbleColor != newSig.userBubbleColor ||
             oldSig.accentColor != newSig.accentColor ||
@@ -6357,6 +6562,7 @@ internal object BotBubbleDiffHelper {
             oldSig.multiSelect != newSig.multiSelect ||
             oldSig.checked != newSig.checked ||
             oldSig.isDark != newSig.isDark ||
+            oldSig.isEnglish != newSig.isEnglish ||
             oldSig.fontScale != newSig.fontScale ||
             oldSig.userBubbleColor != newSig.userBubbleColor ||
             oldSig.accentColor != newSig.accentColor ||
@@ -6465,13 +6671,13 @@ private class ExpandedBotTraceBoxView(context: Context) : LinearLayout(context) 
     }
 
     private val logLinkTv = TextView(context).apply {
-        text = "查看完整思考与执行日志 ▸"
+        text = L("查看完整思考与执行日志 ▸", "View full thinking & execution log ▸")
         textSize = 11f
         typeface = fontMedium
         minHeight = dp(30f)
         gravity = Gravity.CENTER_VERTICAL
         setPadding(0, dp(5f), dp(8f), 0)
-        contentDescription = "查看完整思考与执行日志"
+        contentDescription = L("查看完整思考与执行日志", "View full thinking and execution log")
         setOnClickListener {
             HapticsEngine.selectionTick(it)
             BotSheets.showProcessLogSheet(context, boundSteps, boundThinking.ifEmpty { null })
@@ -6503,10 +6709,11 @@ private class ExpandedBotTraceBoxView(context: Context) : LinearLayout(context) 
 
     fun bind(item: BotChatBubble, trimmedThinking: String, convId: String) {
         val p = AppStore.palette
+        val visibleSteps = com.nexusai.app.ui.chat.filterDisplayProcessSteps(item.processSteps)
         val bubbleChanged = boundBubbleId != item.id
         boundConvId = convId
         boundBubbleId = item.id
-        boundSteps = item.processSteps
+        boundSteps = visibleSteps
         boundThinking = trimmedThinking
 
         if (lastBgColor != p.bgElevated) {
@@ -6514,26 +6721,32 @@ private class ExpandedBotTraceBoxView(context: Context) : LinearLayout(context) 
             background = roundedBg(p.bgElevated, dpF(10f))
         }
 
-        val durSuffix = item.processSteps.lastOrNull()?.durationLabel?.takeIf { it.isNotBlank() }?.let { " · $it" }.orEmpty()
+        val durSuffix = visibleSteps.lastOrNull()?.durationLabel?.takeIf { it.isNotBlank() }?.let { " · ${MiloL10n.localize(it)}" }.orEmpty()
         val headerLabel = when {
-            item.processSteps.isNotEmpty() && trimmedThinking.isNotEmpty() ->
-                "已思考并执行 ${item.processSteps.size} 步$durSuffix ▴"
-            item.processSteps.isNotEmpty() ->
-                "已执行 ${item.processSteps.size} 步$durSuffix ▴"
-            else -> "思考过程 ▴"
+            visibleSteps.isNotEmpty() && trimmedThinking.isNotEmpty() ->
+                L(
+                    "已思考并执行 ${visibleSteps.size} 步$durSuffix ▴",
+                    "Thought & ran ${visibleSteps.size} steps$durSuffix ▴",
+                )
+            visibleSteps.isNotEmpty() ->
+                L(
+                    "已执行 ${visibleSteps.size} 步$durSuffix ▴",
+                    "Ran ${visibleSteps.size} steps$durSuffix ▴",
+                )
+            else -> L("思考过程 ▴", "Thought process ▴")
         }
         if (headerTv.text?.toString() != headerLabel) {
             headerTv.text = headerLabel
         }
         headerTv.setTextColor(p.textSecondary)
-        headerTv.contentDescription = "$headerLabel，点按收起"
+        headerTv.contentDescription = L("$headerLabel，点按收起", "$headerLabel, tap to collapse")
 
         if (bubbleChanged) {
             thinkScroll.resetManualScroll()
         }
         if (trimmedThinking.isNotEmpty()) {
             thinkScroll.visibility = View.VISIBLE
-            thinkScroll.updateMaxHeightPx(if (item.processSteps.isNotEmpty()) dp(168f) else dp(200f))
+            thinkScroll.updateMaxHeightPx(if (visibleSteps.isNotEmpty()) dp(168f) else dp(200f))
             thinkTv.setTextColor(p.textSecondary)
             if (thinkTv.text?.toString() != trimmedThinking) {
                 thinkTv.text = trimmedThinking
@@ -6548,8 +6761,9 @@ private class ExpandedBotTraceBoxView(context: Context) : LinearLayout(context) 
             }
         }
 
-        val stepsSig = BotBubbleRenderSig.computeProcessSignature(item.processSteps) * 31 + item.processSteps.size
-        if (item.processSteps.isEmpty()) {
+        val stepsSig = (BotBubbleRenderSig.computeProcessSignature(visibleSteps) * 31 + visibleSteps.size) * 31 +
+            (if (MiloL10n.isEnglish) 1 else 0)
+        if (visibleSteps.isEmpty()) {
             if (stepsCol.visibility != View.GONE) {
                 stepsCol.visibility = View.GONE
                 stepsCol.removeAllViews()
@@ -6558,24 +6772,69 @@ private class ExpandedBotTraceBoxView(context: Context) : LinearLayout(context) 
             lastStepsTextColor = p.textPrimary
         } else {
             stepsCol.visibility = View.VISIBLE
-            if (lastStepsSig != stepsSig || lastStepsTextColor != p.textPrimary || stepsCol.childCount != item.processSteps.size) {
+            if (lastStepsSig != stepsSig || lastStepsTextColor != p.textPrimary || stepsCol.childCount != visibleSteps.size) {
                 lastStepsSig = stepsSig
                 lastStepsTextColor = p.textPrimary
                 stepsCol.removeAllViews()
-                item.processSteps.forEach { st ->
-                    stepsCol.addView(
+                visibleSteps.forEach { st ->
+                    val kind = com.nexusai.app.ui.chat.resolveEffectiveToolKind(st)
+                    val action = com.nexusai.app.ui.chat.resolveStepActionTitle(st)
+                    val target = com.nexusai.app.ui.chat.resolveStepTargetText(st)
+                    val dur = com.nexusai.app.ui.chat.formatStepDurationLabel(
+                        st,
+                        parentIsStreaming = item.deliveryStatus == BotDeliveryStatus.REPLYING,
+                    )
+                    val row = LinearLayout(context).apply {
+                        orientation = HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(0, dp(4f), 0, dp(2f))
+                    }
+                    row.addView(
+                        ImageView(context).apply {
+                            setImageDrawable(
+                                AppIconDrawable(
+                                    com.nexusai.app.ui.chat.iconForToolKind(kind),
+                                    if (st.isWarning) p.danger else p.textMuted,
+                                    dpF(1.6f),
+                                ),
+                            )
+                        },
+                        LayoutParams(dp(12f), dp(12f)).apply { marginEnd = dp(5f) },
+                    )
+                    val mainLabel = if (target.isNotEmpty() && !action.contains(target, ignoreCase = true)) {
+                        "$action · $target"
+                    } else {
+                        action
+                    }
+                    row.addView(
                         TextView(context).apply {
-                            text = "• ${st.title} (${st.durationLabel})"
+                            text = mainLabel
                             textSize = 11.5f
                             typeface = fontRegular
-                            setTextColor(p.textPrimary)
-                            setPadding(0, dp(4f), 0, dp(1f))
+                            setTextColor(if (st.isWarning) p.danger else p.textPrimary)
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
                         },
+                        LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6f) },
                     )
+                    if (dur.isNotEmpty()) {
+                        row.addView(
+                            TextView(context).apply {
+                                text = dur
+                                textSize = 11f
+                                typeface = fontRegular
+                                fontFeatureSettings = "tnum"
+                                setTextColor(if (st.isWarning) p.danger else p.textMuted)
+                            },
+                        )
+                    }
+                    stepsCol.addView(row)
                 }
             }
         }
 
+        logLinkTv.text = L("查看完整思考与执行日志 ▸", "View full thinking & execution log ▸")
+        logLinkTv.contentDescription = L("查看完整思考与执行日志", "View full thinking and execution log")
         logLinkTv.setTextColor(p.accent)
     }
 }
