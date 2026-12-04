@@ -8,10 +8,10 @@
 
 # Milo
 
-### A Silky-Smooth, Non-Geeky AI Orchestration App — Built Mobile-First
+### An Ultra-Smooth (Up to 120Hz), Non-Geeky AI Orchestration App — Built Mobile-First
 
 **Blending the clean interface of modern Chat AI with the intuitive Bot & group-chat feel of everyday messengers.**<br/>
-Most AI orchestration tools are built for terminal geeks. Milo turns **Claude, ChatGPT / Codex, Gemini, Antigravity, and local models** on your computer into a fluid 60fps mobile app (paired with native Mac & Linux desktop apps) — effortless enough for one-on-one AI chats, yet powerful enough to run an entire AI team like a group chat with friends.
+Most AI orchestration tools are built for terminal geeks. Milo turns **Claude, ChatGPT / Codex, Gemini, Antigravity, and local models** on your computer into an **ultra-fluid, up to 120Hz native mobile app** (paired with native Mac & Linux desktop apps) — effortless enough for one-on-one AI chats, yet powerful enough to run an entire AI team like a group chat with friends.
 
 <br/>
 
@@ -34,7 +34,7 @@ Most AI orchestration tools are built for terminal geeks. Milo turns **Claude, C
 - **🌐 Live Mobile Browser Takeover**: When an AI agent hits a login wall (like Google Sign-In) or verification screen on your computer, a live browser card pops right into your chat — tap **Take Over** to sign in full-screen on your phone and **Hand Back** in one tap, with zero passwords ever exposed to any model.
 - **💬 Messenger-Style Bot Contacts & Group Chats**: Manage AI teammates just like a messaging app — group rooms with `#Topics`, quote replies, tapback reactions, draggable **Side-Chats** that keep the main thread clean, plus 50+ expressive Grokbot companions with custom personalities, memory, and proactive daily check-ins.
 - **🧠 Clean Chat AI UI + Mobile Diff Approvals**: Switch models and 6 reasoning levels right from the input bar, inspect every tool & sub-agent step in a collapsible timeline, approve exact `+ / -` file diffs from your phone before commands run, and **Fork** any conversation in one tap.
-- **🧲 Pull-Down Shelves & Magnetic Snap-to-Dock**: Pull down to reveal **Mini Apps** and live **Plugin toggles**; long-press your favorite companion (like *Chief of Staff*) and drag it onto the bottom navigation bar to snap it magnetically into place.
+- **🧲 Up to 120Hz Spring Physics, Pull-Down Shelves & Magnetic Dock**: Native C++20 spring-physics engine running at up to 120Hz; pull down to reveal **Mini Apps** and live **Plugin toggles**; long-press your favorite companion (like *Chief of Staff*) and drag it onto the bottom navigation bar to snap it magnetically into place.
 - **📊 Live Subscription Quota Bars**: Slide open the frosted drawer to check your exact 5-hour and weekly usage remaining across every AI provider at a glance.
 - **🔒 Instant Multi-Host Switch & End-to-End Encryption**: Jump between multiple computers in a tap, search across 9 categories, schedule recurring tasks, or talk hands-free with Live Voice — all protected by `Noise_NK-v2` end-to-end encryption so your code and keys stay strictly on your own machines.
 
