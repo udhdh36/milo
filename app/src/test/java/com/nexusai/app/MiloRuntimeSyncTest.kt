@@ -1241,6 +1241,7 @@ class MiloRuntimeSyncTest {
         val origDevices = AppStore.connectedDevices.toList()
         try {
             MiloRemoteClient.clearInMemorySessionForTests()
+            AppStore.installRemoteSyncListener()
             AppStore.clearHostSwitchProgressForTests()
 
             // Invalid direct URL must immediately return false instead of hanging
