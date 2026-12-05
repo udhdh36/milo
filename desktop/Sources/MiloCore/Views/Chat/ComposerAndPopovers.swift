@@ -51,9 +51,9 @@ public struct MiloPopoverMenuRow<Leading: View>: View {
             .frame(height: 34)
             .background(
                 isHovered ? palette.bgHover : (isSelected ? palette.bgActive.opacity(0.6) : Color.clear),
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 8, style: .circular)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .circular))
         }
         .buttonStyle(.miloRow)
         .onHover { isHovered = $0 }
@@ -78,7 +78,7 @@ public struct MiloModelTriggerPill: View {
     private var permissionColor: Color {
         switch config.permission {
         case .FULL_ACCESS:
-            return palette.isDark ? Color(hex: "#FB923C") : Color(hex: "#EA580C")
+            return palette.caution
         case .AUTO_EDIT:
             return palette.accent
         case .APPROVAL, .READ_ONLY:
@@ -116,20 +116,26 @@ public struct MiloModelTriggerPill: View {
                     Text("·")
                         .font(.system(size: MiloTypography.sm))
                         .foregroundStyle(palette.textMuted)
+                        .fixedSize()
 
                     Text(effortText)
                         .font(.system(size: MiloTypography.sm))
                         .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 if showPermission {
                     Text("·")
                         .font(.system(size: MiloTypography.sm))
                         .foregroundStyle(palette.textMuted)
+                        .fixedSize()
 
                     Text(permText)
                         .font(.system(size: MiloTypography.sm, weight: config.permission == .FULL_ACCESS ? .medium : .regular))
                         .foregroundStyle(permissionColor)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
                 }
 
                 MiloIconView(.CHEVRON_DOWN, size: 13)
@@ -139,9 +145,9 @@ public struct MiloModelTriggerPill: View {
             .frame(height: 30)
             .background(
                 isHovered ? palette.bgElevated : Color.clear,
-                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 8, style: .circular)
             )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .circular))
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -244,11 +250,12 @@ public struct ModelSelectorPopoverView: View {
                 .frame(height: 25)
                 .background(
                     active ? palette.segmentedActive : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
                 )
-                .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.25 : 0.06) : .clear, radius: 1.5, y: 1)
+                .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 1.5, y: 1)
         }
         .buttonStyle(.miloPlain)
+        .animation(MiloMotion.quick, value: active)
     }
 
     public var body: some View {
@@ -289,16 +296,17 @@ public struct ModelSelectorPopoverView: View {
                         .frame(height: 30)
                         .background(
                             active ? palette.segmentedActive : Color.clear,
-                            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
                         )
-                        .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.28 : 0.07) : .clear, radius: 2, y: 1)
+                        .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 2, y: 1)
                     }
                     .buttonStyle(.miloPlain)
+                    .animation(MiloMotion.quick, value: active)
                 }
             }
             }
             .padding(3)
-            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
 
             // 2. Clean Model List (instant select, neutral highlight)
             if modelsForProvider.count > 6 {
@@ -329,7 +337,7 @@ public struct ModelSelectorPopoverView: View {
                                 }
                             }
                             .padding(2.5)
-                            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                         }
                     } else {
                         HStack(spacing: 10) {
@@ -345,7 +353,7 @@ public struct ModelSelectorPopoverView: View {
                                 }
                             }
                             .padding(2.5)
-                            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                         }
                     }
                 }
@@ -365,9 +373,7 @@ public struct ModelSelectorPopoverView: View {
                         ForEach(ModelPermission.allCases, id: \.self) { perm in
                             let active = permission == perm
                             let isFull = perm == .FULL_ACCESS
-                            let activeFg: Color = isFull
-                                ? (palette.isDark ? Color(hex: "#FB923C") : Color(hex: "#EA580C"))
-                                : palette.textPrimary
+                            let activeFg: Color = isFull ? palette.caution : palette.textPrimary
                             Button {
                                 permission = perm
                                 emitLiveChange()
@@ -379,15 +385,16 @@ public struct ModelSelectorPopoverView: View {
                                     .frame(height: 27)
                                     .background(
                                         active ? palette.segmentedActive : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                        in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
                                     )
-                                    .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.25 : 0.06) : .clear, radius: 1.5, y: 1)
+                                    .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 1.5, y: 1)
                             }
                             .buttonStyle(.miloPlain)
+                            .animation(MiloMotion.quick, value: active)
                         }
                     }
                     .padding(2.5)
-                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 }
 
                 if selectedOption?.supportsFastMode == true {
@@ -524,11 +531,12 @@ public struct ScoutModelSelectorPopoverView: View {
                 .frame(height: 25)
                 .background(
                     active ? palette.segmentedActive : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
                 )
-                .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.25 : 0.06) : .clear, radius: 1.5, y: 1)
+                .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 1.5, y: 1)
         }
         .buttonStyle(.miloPlain)
+        .animation(MiloMotion.quick, value: active)
     }
 
     @ViewBuilder
@@ -580,7 +588,7 @@ public struct ScoutModelSelectorPopoverView: View {
                         }
                     }
                     .padding(2.5)
-                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 }
             } else {
                 HStack(spacing: 10) {
@@ -594,7 +602,7 @@ public struct ScoutModelSelectorPopoverView: View {
                         }
                     }
                     .padding(2.5)
-                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 }
             }
         }
@@ -618,9 +626,7 @@ public struct ScoutModelSelectorPopoverView: View {
                 ForEach(ModelPermission.allCases, id: \.self) { perm in
                     let active = permission == perm
                     let isFull = perm == .FULL_ACCESS
-                    let activeFg: Color = isFull
-                        ? (palette.isDark ? Color(hex: "#FB923C") : Color(hex: "#EA580C"))
-                        : palette.textPrimary
+                    let activeFg: Color = isFull ? palette.caution : palette.textPrimary
                     Button {
                         permission = perm
                         emitLiveChange()
@@ -632,15 +638,16 @@ public struct ScoutModelSelectorPopoverView: View {
                             .frame(height: 27)
                             .background(
                                 active ? palette.segmentedActive : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 6.5, style: .continuous)
+                                in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
                             )
-                            .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.25 : 0.06) : .clear, radius: 1.5, y: 1)
+                            .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 1.5, y: 1)
                     }
                     .buttonStyle(.miloPlain)
+                    .animation(MiloMotion.quick, value: active)
                 }
             }
             .padding(2.5)
-            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         }
     }
 
@@ -663,7 +670,7 @@ public struct ScoutModelSelectorPopoverView: View {
                             .font(.system(size: MiloTypography.base, weight: isAuto ? .semibold : .medium))
                             .foregroundStyle(palette.textPrimary)
                             .lineLimit(1)
-                        Text(L("自动优选最快轻量模型做侦察，最省 Token", "Automatically picks fastest lightweight model"))
+                        Text(L("最快轻量模型", "Fastest lightweight model"))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textMuted)
                             .lineLimit(1)
@@ -680,13 +687,13 @@ public struct ScoutModelSelectorPopoverView: View {
                 .padding(.vertical, 8)
                 .background(
                     isAuto ? palette.bgActive : (isAutoHover ? palette.bgHover : palette.bgElevated),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 10, style: .circular)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 10, style: .circular)
                         .stroke(isAuto ? palette.accent.opacity(0.65) : palette.border, lineWidth: 1)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
             }
             .buttonStyle(.miloPlain)
             .onHover { isAutoHover = $0 }
@@ -713,16 +720,17 @@ public struct ScoutModelSelectorPopoverView: View {
                             .frame(height: 30)
                             .background(
                                 active ? palette.segmentedActive : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
                             )
-                            .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.28 : 0.07) : .clear, radius: 2, y: 1)
+                            .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 2, y: 1)
                         }
                         .buttonStyle(.miloPlain)
+                        .animation(MiloMotion.quick, value: active)
                     }
                 }
             }
             .padding(3)
-            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
 
             // 3. Clean Model List for Selected Provider
             if modelsForProvider.count > 6 {
@@ -898,17 +906,17 @@ public struct ContextWindowPopoverView: View {
             HStack {
                 ContextRingGaugeView(fraction: breakdown.usageFraction, size: 17)
                 Text(L("上下文窗口 · \(pct)%", "Context Window · \(pct)%"))
-                    .font(.system(size: MiloTypography.base, weight: .semibold))
+                    .font(.system(size: MiloTypography.base, weight: .semibold).monospacedDigit())
                 Spacer()
                 Text("\(store.formatTokenCount(breakdown.usedTokens)) / \(store.formatTokenCount(breakdown.maxTokens))")
-                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                    .font(.system(size: MiloTypography.xs, weight: .medium).monospacedDigit())
                     .foregroundStyle(palette.textMuted)
             }
 
             GeometryReader { geo in
                 let total = CGFloat(max(1, breakdown.maxTokens))
                 HStack(spacing: 0) {
-                    Rectangle().fill(Color(hex: "#6366F1"))
+                    Rectangle().fill(palette.accent.opacity(0.45))
                         .frame(width: geo.size.width * CGFloat(breakdown.systemAndProjectTokens) / total)
                     Rectangle().fill(palette.accent)
                         .frame(width: geo.size.width * CGFloat(breakdown.historyTokens) / total)
@@ -917,7 +925,8 @@ public struct ContextWindowPopoverView: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(palette.bgElevated)
-                .clipShape(Capsule())
+                .clipShape(Capsule(style: .circular))
+                .animation(MiloMotion.standard, value: breakdown.usedTokens)
             }
             .frame(height: 6)
 
@@ -937,10 +946,10 @@ public struct ContextWindowPopoverView: View {
                     Text(L("压缩上下文", "Compact Context"))
                         .font(.system(size: MiloTypography.sm, weight: .semibold))
                 }
-                .foregroundStyle(palette.bgSurface)
+                .foregroundStyle(palette.onAccent)
                 .frame(maxWidth: .infinity)
                 .frame(height: 34)
-                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
             }
             .buttonStyle(.miloPlain)
         }
@@ -957,7 +966,7 @@ public struct ContextWindowPopoverView: View {
                 .foregroundStyle(palette.textSecondary)
             Spacer()
             Text(val)
-                .font(.system(size: MiloTypography.sm, weight: .medium))
+                .font(.system(size: MiloTypography.sm, weight: .medium).monospacedDigit())
                 .foregroundStyle(palette.textPrimary)
         }
     }
@@ -1012,25 +1021,19 @@ public struct ForkSessionSheetView: View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
                 MiloIconView(.FORK, size: 16)
-                Text(L("从当前节点分叉会话", "Fork Conversation"))
+                Text(L("分叉对话", "Fork Conversation"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
                 MiloIconButton(icon: .CLOSE, size: 14, action: onClose)
             }
 
-            Text(selectedUpToMessageId == nil
-                 ? L("完整复制当前会话全部上下文到新分支。", "Copy the entire conversation context into a new branch.")
-                 : L("仅保留所选消息节点及之前的上下文开启新探索。", "Keep context up to the selected message to start a new branch."))
-                .font(.system(size: MiloTypography.sm))
-                .foregroundStyle(palette.textSecondary)
-
             if !session.messages.isEmpty {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L("分叉截止消息节点", "Fork Up To Message"))
+                    Text(L("截止消息", "Up To Message"))
                         .font(.system(size: MiloTypography.sm, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                     Picker(
-                        L("分叉截止消息节点", "Fork Up To Message"),
+                        L("截止消息", "Up To Message"),
                         selection: Binding<String>(
                             get: {
                                 if let mid = selectedUpToMessageId, session.messages.contains(where: { $0.id == mid }) {
@@ -1041,7 +1044,7 @@ public struct ForkSessionSheetView: View {
                             set: { selectedUpToMessageId = ($0 == "__ALL__" ? nil : $0) }
                         )
                     ) {
-                        Text(L("完整会话（全部 \(session.messages.count) 条消息）", "Full Thread (all \(session.messages.count) messages)")).tag("__ALL__")
+                        Text(L("全部消息（\(session.messages.count)）", "All messages (\(session.messages.count))")).tag("__ALL__")
                         ForEach(Array(session.messages.enumerated()), id: \.element.id) { idx, msg in
                             Text(messagePickerLabel(index: idx, msg: msg)).tag(msg.id)
                         }
@@ -1052,17 +1055,17 @@ public struct ForkSessionSheetView: View {
             }
 
             if session.projectId != nil {
-                optionRow(L("保留在当前所属项目中", "Keep in current project"), icon: .FOLDER_INPUT, selected: targetType == .sameProject) {
+                optionRow(L("当前项目", "Current Project"), icon: .FOLDER_INPUT, selected: targetType == .sameProject) {
                     targetType = .sameProject
                 }
             }
 
-            optionRow(L("分叉为独立对话", "Fork as standalone chat"), icon: .FORK, selected: targetType == .standalone) {
+            optionRow(L("独立对话", "Standalone"), icon: .FORK, selected: targetType == .standalone) {
                 targetType = .standalone
             }
 
             if !store.state.projects.isEmpty {
-                optionRow(L("放入其他已有项目", "Place in another project"), icon: .FOLDER, selected: targetType == .existingProject) {
+                optionRow(L("其他项目", "Other Project"), icon: .FOLDER, selected: targetType == .existingProject) {
                     targetType = .existingProject
                 }
 
@@ -1085,7 +1088,7 @@ public struct ForkSessionSheetView: View {
                 }
             }
 
-            optionRow(L("创建新项目并放入", "Create new project"), icon: .PLUS, selected: targetType == .newProject) {
+            optionRow(L("新建项目", "New Project"), icon: .PLUS, selected: targetType == .newProject) {
                 targetType = .newProject
             }
 
@@ -1094,7 +1097,7 @@ public struct ForkSessionSheetView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(10)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                     .padding(.leading, 24)
             }
 
@@ -1104,7 +1107,7 @@ public struct ForkSessionSheetView: View {
                     .buttonStyle(.miloPlain)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
 
                 Button(L("立即分叉", "Fork Now")) {
                     switch targetType {
@@ -1122,10 +1125,10 @@ public struct ForkSessionSheetView: View {
                 }
                 .buttonStyle(.miloPlain)
                 .font(.system(size: MiloTypography.base, weight: .semibold))
-                .foregroundStyle(palette.bgSurface)
+                .foregroundStyle(palette.onAccent)
                 .padding(.horizontal, 16)
                 .frame(height: 36)
-                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10))
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
             }
         }
         .padding(20)
@@ -1154,7 +1157,7 @@ public struct ForkSessionSheetView: View {
             }
             .foregroundStyle(selected ? palette.accent : palette.textPrimary)
             .padding(11)
-            .background(selected ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+            .background(selected ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         }
         .buttonStyle(.miloPlain)
     }

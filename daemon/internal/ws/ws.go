@@ -47,6 +47,8 @@ type Conn struct {
 	br          *bufio.Reader
 	isServer    bool
 	wmu         sync.Mutex
+	maskBuf     [1024]byte // guarded by wmu; buffered CSPRNG entropy for client frame masks
+	maskRem     int
 	closed      bool
 	cmu         sync.Mutex
 	readTimeout time.Duration
@@ -319,6 +321,22 @@ func (c *Conn) WritePing(payload []byte) error {
 	return c.WriteFrame(OpPing, payload)
 }
 
+func (c *Conn) nextMaskLocked() [4]byte {
+	if c.maskRem < 4 {
+		_, _ = io.ReadFull(rand.Reader, c.maskBuf[:])
+		c.maskRem = len(c.maskBuf)
+	}
+	idx := len(c.maskBuf) - c.maskRem
+	var mask [4]byte
+	copy(mask[:], c.maskBuf[idx:idx+4])
+	c.maskBuf[idx] = 0
+	c.maskBuf[idx+1] = 0
+	c.maskBuf[idx+2] = 0
+	c.maskBuf[idx+3] = 0
+	c.maskRem -= 4
+	return mask
+}
+
 func (c *Conn) WriteFrame(opcode byte, payload []byte) error {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
@@ -330,6 +348,50 @@ func (c *Conn) WriteFrame(opcode byte, payload []byte) error {
 		return ErrClosed
 	}
 
+	writeTimeout := 15 * time.Second
+	if opcode == OpClose {
+		writeTimeout = 500 * time.Millisecond
+	}
+	_ = c.netConn.SetWriteDeadline(time.Now().Add(writeTimeout))
+
+	n := len(payload)
+	if c.isServer {
+		// Unmasked server -> client fast path:
+		// Tiny frames coalesce header+payload on stack (1 write, 0 heap allocs);
+		// larger frames use zero-copy scatter/gather net.Buffers (writev on TCPConn).
+		var hdr [10]byte
+		hdr[0] = 0x80 | (opcode & 0x0f)
+		hdrLen := 2
+		switch {
+		case n < 126:
+			hdr[1] = byte(n)
+		case n <= 65535:
+			hdr[1] = 126
+			hdr[2] = byte(n >> 8)
+			hdr[3] = byte(n)
+			hdrLen = 4
+		default:
+			hdr[1] = 127
+			binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
+			hdrLen = 10
+		}
+		if n == 0 {
+			_, err := c.netConn.Write(hdr[:hdrLen])
+			return err
+		}
+		if n <= 256 {
+			var small [266]byte
+			copy(small[:hdrLen], hdr[:hdrLen])
+			copy(small[hdrLen:hdrLen+n], payload)
+			_, err := c.netConn.Write(small[:hdrLen+n])
+			return err
+		}
+		bufs := net.Buffers{hdr[:hdrLen], payload}
+		_, err := bufs.WriteTo(c.netConn)
+		return err
+	}
+
+	// Client -> server masked path using pooled buffer + batched CSPRNG mask entropy.
 	bp := writeBufPool.Get().(*[]byte)
 	buf := (*bp)[:0]
 	defer func() {
@@ -340,39 +402,24 @@ func (c *Conn) WriteFrame(opcode byte, payload []byte) error {
 	}()
 
 	buf = append(buf, 0x80|(opcode&0x0f))
-	n := len(payload)
-	maskBit := byte(0)
-	if !c.isServer {
-		maskBit = 0x80
-	}
 	switch {
 	case n < 126:
-		buf = append(buf, maskBit|byte(n))
+		buf = append(buf, 0x80|byte(n))
 	case n <= 65535:
-		buf = append(buf, maskBit|126, byte(n>>8), byte(n))
+		buf = append(buf, 0x80|126, byte(n>>8), byte(n))
 	default:
 		var len8 [8]byte
 		binary.BigEndian.PutUint64(len8[:], uint64(n))
-		buf = append(buf, maskBit|127)
+		buf = append(buf, 0x80|127)
 		buf = append(buf, len8[:]...)
 	}
 
-	if !c.isServer {
-		var mask [4]byte
-		_, _ = rand.Read(mask[:])
-		buf = append(buf, mask[:]...)
-		start := len(buf)
-		buf = append(buf, payload...)
-		xorMask(buf[start:], mask)
-	} else {
-		buf = append(buf, payload...)
-	}
+	mask := c.nextMaskLocked()
+	buf = append(buf, mask[:]...)
+	start := len(buf)
+	buf = append(buf, payload...)
+	xorMask(buf[start:], mask)
 
-	writeTimeout := 15 * time.Second
-	if opcode == OpClose {
-		writeTimeout = 500 * time.Millisecond
-	}
-	_ = c.netConn.SetWriteDeadline(time.Now().Add(writeTimeout))
 	_, err := c.netConn.Write(buf)
 	return err
 }

@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -194,12 +195,15 @@ func validatePublicFetchURL(ctx context.Context, rawURL string) (*url.URL, error
 	return u, nil
 }
 
-func safePublicHTTPClient(timeout time.Duration) *http.Client {
-	dialer := &net.Dialer{
+var (
+	sharedGuardedDialer = &net.Dialer{
 		Timeout:   10 * time.Second,
 		KeepAlive: 15 * time.Second,
 	}
-	tr := &http.Transport{
+
+	// sharedGuardedWebTransport pools TLS/TCP connections for web_fetch/web_search
+	// while strictly enforcing SSRF IP checks on every dial and disabling proxy bypass.
+	sharedGuardedWebTransport = &http.Transport{
 		Proxy: nil, // prevent proxy bypass of SSRF check
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
@@ -214,7 +218,7 @@ func safePublicHTTPClient(timeout time.Duration) *http.Client {
 				if isBlockedSSRFIP(ip) {
 					return nil, fmt.Errorf("blocked SSRF dial to %s", ip.String())
 				}
-				return dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+				return sharedGuardedDialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
 			}
 			ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
 			if err != nil {
@@ -227,7 +231,7 @@ func safePublicHTTPClient(timeout time.Duration) *http.Client {
 			}
 			var lastErr error
 			for _, ipa := range ips {
-				conn, dErr := dialer.DialContext(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
+				conn, dErr := sharedGuardedDialer.DialContext(ctx, network, net.JoinHostPort(ipa.IP.String(), port))
 				if dErr == nil {
 					return conn, nil
 				}
@@ -238,38 +242,45 @@ func safePublicHTTPClient(timeout time.Duration) *http.Client {
 			}
 			return nil, fmt.Errorf("no routable public IP for %s", host)
 		},
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
-		ResponseHeaderTimeout: timeout,
-		DisableKeepAlives:     true,
+		ResponseHeaderTimeout: 20 * time.Second,
+		ForceAttemptHTTP2:     true,
 	}
-	return &http.Client{
-		Timeout:   timeout,
-		Transport: tr,
-		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("too many redirects")
-			}
-			if _, err := validatePublicFetchURL(req.Context(), req.URL.String()); err != nil {
-				return fmt.Errorf("redirect blocked: %w", err)
-			}
-			return nil
-		},
-	}
-}
 
-func newStreamingHTTPClient() *http.Client {
-	return &http.Client{
-		Timeout: 0, // streaming body lifetime controlled by ctx
-		Transport: &http.Transport{
-			Proxy: http.ProxyFromEnvironment,
-			DialContext: (&net.Dialer{
-				Timeout:   15 * time.Second,
-				KeepAlive: 30 * time.Second,
-			}).DialContext,
-			TLSHandshakeTimeout:   15 * time.Second,
-			ResponseHeaderTimeout: 90 * time.Second,
-			IdleConnTimeout:       60 * time.Second,
-		},
+	sharedProviderTransport = &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 90 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+
+	sharedLoopbackTransport = &http.Transport{
+		Proxy: nil,
+		DialContext: (&net.Dialer{
+			Timeout:   5 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		MaxIdleConns:          32,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 30 * time.Second,
+		ForceAttemptHTTP2:     true,
+	}
+
+	sharedStreamingHTTPClient = &http.Client{
+		Timeout:   0, // streaming body lifetime controlled by ctx
+		Transport: sharedProviderTransport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			if len(via) >= 5 {
 				return fmt.Errorf("too many redirects")
@@ -285,6 +296,43 @@ func newStreamingHTTPClient() *http.Client {
 			return nil
 		},
 	}
+)
+
+func isLoopbackEndpointURL(rawURL string) bool {
+	return strings.Contains(rawURL, "127.0.0.1") || strings.Contains(rawURL, "localhost") || strings.Contains(rawURL, "[::1]")
+}
+
+// pooledHTTPClient returns a lightweight http.Client sharing a singleton pooled Transport
+// (using Proxy:nil for loopback targets like Ollama/LM Studio) with the caller's timeout.
+func pooledHTTPClient(timeout time.Duration, rawURL string) *http.Client {
+	tr := sharedProviderTransport
+	if isLoopbackEndpointURL(rawURL) {
+		tr = sharedLoopbackTransport
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
+	}
+}
+
+func safePublicHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: sharedGuardedWebTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if _, err := validatePublicFetchURL(req.Context(), req.URL.String()); err != nil {
+				return fmt.Errorf("redirect blocked: %w", err)
+			}
+			return nil
+		},
+	}
+}
+
+func newStreamingHTTPClient() *http.Client {
+	return sharedStreamingHTTPClient
 }
 
 func scrubAPIKeyErr(err error, keys ...string) error {
@@ -302,7 +350,18 @@ func scrubAPIKeyErr(err error, keys ...string) error {
 }
 
 func lookupShell() string {
-	for _, sh := range []string{"zsh", "bash", "sh"} {
+	if envShell := strings.TrimSpace(os.Getenv("SHELL")); envShell != "" {
+		base := strings.ToLower(filepath.Base(envShell))
+		if base == "bash" || base == "zsh" || base == "sh" || base == "dash" {
+			if st, err := os.Stat(envShell); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
+				return envShell
+			}
+		}
+	}
+	for _, sh := range []string{"bash", "zsh", "sh"} {
+		if p := FindBinary(sh); p != "" {
+			return p
+		}
 		if p, err := exec.LookPath(sh); err == nil {
 			return p
 		}
@@ -328,8 +387,20 @@ func allowedAttachmentRoots(uploadsDirs []string) []string {
 	for _, d := range uploadsDirs {
 		addRoot(d)
 	}
+	if xdgCache := strings.TrimSpace(os.Getenv("XDG_CACHE_HOME")); xdgCache != "" {
+		addRoot(filepath.Join(xdgCache, "milo-desktop"))
+		addRoot(filepath.Join(xdgCache, "milo"))
+	}
+	if xdgData := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdgData != "" {
+		addRoot(filepath.Join(xdgData, "milo-desktop"))
+		addRoot(filepath.Join(xdgData, "milo"))
+	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		addRoot(filepath.Join(home, ".milo", "uploads"))
+		addRoot(filepath.Join(home, ".cache", "milo-desktop"))
+		addRoot(filepath.Join(home, ".cache", "milo"))
+		addRoot(filepath.Join(home, ".local", "share", "milo-desktop"))
+		addRoot(filepath.Join(home, ".local", "share", "milo"))
 		addRoot(filepath.Join(home, "Library", "Caches", "Milo"))
 		addRoot(filepath.Join(home, "Library", "Application Support", "Milo"))
 	}
@@ -555,8 +626,8 @@ func extractVideoKeyframesBase64(ctx context.Context, videoPath string, maxFrame
 	if maxFrames <= 0 || videoPath == "" {
 		return nil
 	}
-	ffmpegBin, err := exec.LookPath("ffmpeg")
-	if err != nil {
+	ffmpegBin := FindBinary("ffmpeg")
+	if ffmpegBin == "" {
 		return nil
 	}
 	tmpDir, err := os.MkdirTemp("", "milo_vframes_*")
@@ -617,9 +688,8 @@ func formatAttachmentPromptContext(atts []proto.Attachment, uploadsDirs ...strin
 
 // ---------- Built-in Agentic Workspace Tools for HTTP/BYOM Drivers ----------
 
-// builtInToolSpecsPolicy advertises write_file only when allowWrite and run_shell only when allowShell.
-func builtInToolSpecsPolicy(allowWrite, allowShell bool) []map[string]any {
-	tools := []map[string]any{
+var (
+	staticReadOnlyBuiltInTools = []map[string]any{
 		{
 			"type": "function",
 			"function": map[string]any{
@@ -711,42 +781,56 @@ func builtInToolSpecsPolicy(allowWrite, allowShell bool) []map[string]any {
 			},
 		},
 	}
-	if allowWrite {
-		tools = append(tools,
-			map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        "write_file",
-					"description": "Create or overwrite a file in the workspace.",
-					"parameters": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"path":    map[string]any{"type": "string"},
-							"content": map[string]any{"type": "string"},
-						},
-						"required": []string{"path", "content"},
-					},
+
+	staticWriteFileTool = map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "write_file",
+			"description": "Create or overwrite a file in the workspace.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":    map[string]any{"type": "string"},
+					"content": map[string]any{"type": "string"},
 				},
+				"required": []string{"path", "content"},
 			},
-		)
+		},
+	}
+
+	staticRunShellTool = map[string]any{
+		"type": "function",
+		"function": map[string]any{
+			"name":        "run_shell",
+			"description": "Run a shell command in the workspace directory and return stdout/stderr.",
+			"parameters": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"command": map[string]any{"type": "string"},
+				},
+				"required": []string{"command"},
+			},
+		},
+	}
+)
+
+// builtInToolSpecsPolicy advertises write_file only when allowWrite and run_shell only when allowShell.
+// Returns a fresh outer slice backed by pre-allocated read-only tool schema templates.
+func builtInToolSpecsPolicy(allowWrite, allowShell bool) []map[string]any {
+	extra := 0
+	if allowWrite {
+		extra++
 	}
 	if allowShell {
-		tools = append(tools,
-			map[string]any{
-				"type": "function",
-				"function": map[string]any{
-					"name":        "run_shell",
-					"description": "Run a shell command in the workspace directory and return stdout/stderr.",
-					"parameters": map[string]any{
-						"type": "object",
-						"properties": map[string]any{
-							"command": map[string]any{"type": "string"},
-						},
-						"required": []string{"command"},
-					},
-				},
-			},
-		)
+		extra++
+	}
+	tools := make([]map[string]any, 0, len(staticReadOnlyBuiltInTools)+extra)
+	tools = append(tools, staticReadOnlyBuiltInTools...)
+	if allowWrite {
+		tools = append(tools, staticWriteFileTool)
+	}
+	if allowShell {
+		tools = append(tools, staticRunShellTool)
 	}
 	return tools
 }
@@ -814,19 +898,23 @@ func resolveSymlinkAware(path string) (string, error) {
 	return "", fmt.Errorf("too many symlink levels resolving %s", path)
 }
 
-func resolveSafeWorkdirPath(workdir, rawPath string) (string, error) {
+func resolveWorkspaceRoot(workdir string) (baseAbs, baseReal string, err error) {
 	base := strings.TrimSpace(workdir)
 	if base == "" {
-		return "", fmt.Errorf("workspace directory is not configured")
+		return "", "", fmt.Errorf("workspace directory is not configured")
 	}
-	baseAbs, err := filepath.Abs(base)
+	baseAbs, err = filepath.Abs(base)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
-	baseReal, err := resolveSymlinkAware(baseAbs)
+	baseReal, err = resolveSymlinkAware(baseAbs)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
+	return baseAbs, baseReal, nil
+}
+
+func resolveSafeWorkdirPathWithBase(baseAbs, baseReal, rawPath string) (string, error) {
 	p := strings.TrimSpace(rawPath)
 	if p == "" || p == "." {
 		return baseReal, nil
@@ -847,6 +935,14 @@ func resolveSafeWorkdirPath(workdir, rawPath string) (string, error) {
 		return "", fmt.Errorf("path escapes workspace root: %s", rawPath)
 	}
 	return targetReal, nil
+}
+
+func resolveSafeWorkdirPath(workdir, rawPath string) (string, error) {
+	baseAbs, baseReal, err := resolveWorkspaceRoot(workdir)
+	if err != nil {
+		return "", err
+	}
+	return resolveSafeWorkdirPathWithBase(baseAbs, baseReal, rawPath)
 }
 
 func executeBuiltInTool(ctx context.Context, workdir, name, rawArgs string, allowWrite bool, cb StreamCallbacks) (resOut string, stepOut proto.BotProcessStep) {
@@ -1004,7 +1100,12 @@ func executeBuiltInToolPolicyWithUploads(ctx context.Context, workdir, uploadsDi
 		}
 
 	case "list_files", "list_dir", "list_directory":
-		dir, dirErr := resolveSafeWorkdirPath(workdir, strArg("dir"))
+		baseAbs, baseReal, rootErr := resolveWorkspaceRoot(workdir)
+		if rootErr != nil {
+			err = rootErr
+			break
+		}
+		dir, dirErr := resolveSafeWorkdirPathWithBase(baseAbs, baseReal, strArg("dir"))
 		if dirErr != nil {
 			err = dirErr
 			break
@@ -1020,11 +1121,15 @@ func executeBuiltInToolPolicyWithUploads(ctx context.Context, workdir, uploadsDi
 			if rel == "." {
 				return nil
 			}
-			if _, safeErr := resolveSafeWorkdirPath(workdir, path); safeErr != nil {
-				if d.IsDir() {
-					return filepath.SkipDir
+			// baseClean is already symlink-resolved inside baseReal and WalkDir never follows
+			// symlink dirs, so only symlink entries need full symlink-escape resolution.
+			if d.Type()&os.ModeSymlink != 0 {
+				if _, safeErr := resolveSafeWorkdirPathWithBase(baseAbs, baseReal, path); safeErr != nil {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
 				}
-				return nil
 			}
 			baseName := d.Name()
 			if d.IsDir() && (baseName == ".git" || baseName == "node_modules" || baseName == ".build" || baseName == "build") {
@@ -1051,7 +1156,12 @@ func executeBuiltInToolPolicyWithUploads(ctx context.Context, workdir, uploadsDi
 
 	case "search_code":
 		pat := strArg("pattern")
-		dir, dirErr := resolveSafeWorkdirPath(workdir, strArg("dir"))
+		baseAbs, baseReal, rootErr := resolveWorkspaceRoot(workdir)
+		if rootErr != nil {
+			err = rootErr
+			break
+		}
+		dir, dirErr := resolveSafeWorkdirPathWithBase(baseAbs, baseReal, strArg("dir"))
 		if dirErr != nil {
 			err = dirErr
 			break
@@ -1071,10 +1181,14 @@ func executeBuiltInToolPolicyWithUploads(ctx context.Context, workdir, uploadsDi
 					}
 					return nil
 				}
-				// Enforce workspace symlink sandbox on every file before reading.
-				safePath, safeErr := resolveSafeWorkdirPath(workdir, path)
-				if safeErr != nil {
-					return nil
+				// Enforce workspace symlink sandbox without re-evaluating workspace root per file.
+				safePath := path
+				if d.Type()&os.ModeSymlink != 0 {
+					var safeErr error
+					safePath, safeErr = resolveSafeWorkdirPathWithBase(baseAbs, baseReal, path)
+					if safeErr != nil {
+						return nil
+					}
 				}
 				st, sErr := os.Lstat(safePath)
 				if sErr != nil || !st.Mode().IsRegular() || st.Size() > 512*1024 {
@@ -1578,7 +1692,7 @@ func executeHTTPDriverToolWithID(
 		if spec, isCustom := findCustomToolSpec(req.CustomTools, name); isCustom {
 			if spec.RequiresShell && !allowShell {
 				msg := fmt.Sprintf("%s 需要宿主机命令执行权限（当前权限模式仅允许读/改文件）", name)
-				step := finalizeStep(proto.BotProcessStep{Title: "已拦截 · " + name, OutputLog: msg, IsWarning: true, Status: "blocked"})
+				step := finalizeStep(proto.BotProcessStep{Title: "已拦截：" + name, OutputLog: msg, IsWarning: true, Status: "blocked"})
 				if cb.OnProcessStep != nil {
 					cb.OnProcessStep(step)
 				}
@@ -1586,7 +1700,7 @@ func executeHTTPDriverToolWithID(
 			}
 			if spec.IsMutating && !allowWrite {
 				msg := fmt.Sprintf("只读模式禁止调用写入工具 %s", name)
-				step := finalizeStep(proto.BotProcessStep{Title: "已拦截 · " + name, OutputLog: msg, IsWarning: true, Status: "blocked"})
+				step := finalizeStep(proto.BotProcessStep{Title: "已拦截：" + name, OutputLog: msg, IsWarning: true, Status: "blocked"})
 				if cb.OnProcessStep != nil {
 					cb.OnProcessStep(step)
 				}
@@ -1612,7 +1726,7 @@ func executeHTTPDriverToolWithID(
 						msg = "需审批模式：当前无法弹出审批，已拒绝此操作"
 					}
 					step := finalizeStep(proto.BotProcessStep{
-						Title:     "已拦截 · " + name,
+						Title:     "已拦截：" + name,
 						Command:   truncateUTF8WithSuffix(rawArgs, 160, "…"),
 						OutputLog: msg,
 						IsWarning: true,
@@ -1796,6 +1910,9 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 			resp.Body.Close()
 			return TurnResult{Error: scrubAPIKeyErr(fmt.Errorf("http %d: %s", resp.StatusCode, strings.TrimSpace(string(b))), apiKey), Steps: allSteps}
 		}
+		if cb.OnModelConnected != nil {
+			cb.OnModelConnected()
+		}
 
 		type pendingToolCall struct {
 			id   string
@@ -1826,6 +1943,7 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 					Delta struct {
 						Content          string `json:"content"`
 						ReasoningContent string `json:"reasoning_content"`
+						Reasoning        string `json:"reasoning"`
 						ToolCalls        []struct {
 							Index    int    `json:"index"`
 							ID       string `json:"id"`
@@ -1846,10 +1964,14 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 			}
 			if len(chunk.Choices) > 0 {
 				d := chunk.Choices[0].Delta
-				if d.ReasoningContent != "" {
-					finalThinking.WriteString(d.ReasoningContent)
+				reasonDelta := d.ReasoningContent
+				if reasonDelta == "" {
+					reasonDelta = d.Reasoning
+				}
+				if reasonDelta != "" {
+					finalThinking.WriteString(reasonDelta)
 					if cb.OnThinkingDelta != nil {
-						cb.OnThinkingDelta(d.ReasoningContent)
+						cb.OnThinkingDelta(reasonDelta)
 					}
 				}
 				if d.Content != "" {
@@ -2193,6 +2315,9 @@ func runAnthropicSSE(ctx context.Context, url, apiKey, model string, req TurnReq
 			resp.Body.Close()
 			return TurnResult{Error: scrubAPIKeyErr(fmt.Errorf("anthropic http %d: %s", resp.StatusCode, strings.TrimSpace(string(b))), apiKey), Steps: allSteps}
 		}
+		if cb.OnModelConnected != nil {
+			cb.OnModelConnected()
+		}
 
 		type anthropicToolUse struct {
 			id      string
@@ -2413,6 +2538,18 @@ func buildSingleGeminiContent(role, text string, atts []proto.Attachment, upload
 	return map[string]any{"role": role, "parts": parts}
 }
 
+func geminiModelSupportsThoughts(slug, effort string) bool {
+	eff := strings.ToUpper(strings.TrimSpace(effort))
+	if eff == "OFF" || eff == "NONE" {
+		return false
+	}
+	s := strings.ToLower(strings.TrimSpace(slug))
+	return strings.HasPrefix(s, "gemini-2.5") ||
+		strings.HasPrefix(s, "gemini-3") ||
+		strings.HasPrefix(s, "gemini-4") ||
+		strings.Contains(s, "thinking")
+}
+
 func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb StreamCallbacks) TurnResult {
 	if slug == "" || strings.HasPrefix(slug, "gemini-4") {
 		slug = "gemini-2.5-pro"
@@ -2473,10 +2610,17 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 				"parts": []map[string]any{{"text": req.SystemPrompt}},
 			}
 		}
+		genCfg := map[string]any{}
 		if req.MaxTokens > 0 {
-			bodyMap["generationConfig"] = map[string]any{
-				"maxOutputTokens": req.MaxTokens,
+			genCfg["maxOutputTokens"] = req.MaxTokens
+		}
+		if geminiModelSupportsThoughts(slug, req.ReasoningEffort) {
+			genCfg["thinkingConfig"] = map[string]any{
+				"includeThoughts": true,
 			}
+		}
+		if len(genCfg) > 0 {
+			bodyMap["generationConfig"] = genCfg
 		}
 		if enableTools && round < maxRounds-1 {
 			if gTools := allGeminiToolsWithWorkdir(hasWorkdir, allowWrite, allowShell, req.CustomTools); len(gTools) > 0 {
@@ -2502,6 +2646,9 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 			b, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
 			resp.Body.Close()
 			return TurnResult{Error: scrubAPIKeyErr(fmt.Errorf("gemini http %d: %s", resp.StatusCode, strings.TrimSpace(string(b))), apiKey), Steps: allSteps}
+		}
+		if cb.OnModelConnected != nil {
+			cb.OnModelConnected()
 		}
 
 		type geminiFnCall struct {
@@ -2687,7 +2834,7 @@ func PingProviderQuick(ctx context.Context, provider, model string) (latencyMs i
 		if reqErr != nil {
 			return 999, false, "Ollama BaseURL 无效: " + reqErr.Error()
 		}
-		resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+		resp, err := pooledHTTPClient(3*time.Second, base+"/api/tags").Do(req)
 		if err != nil || resp.StatusCode >= 400 {
 			if resp != nil {
 				resp.Body.Close()
@@ -2839,7 +2986,7 @@ func GenerateImageFromProvider(ctx context.Context, uploadsDir, prompt, style, r
 		if req, reqErr := http.NewRequestWithContext(cctx, http.MethodPost, base+"/images/generations", bytes.NewReader(body)); reqErr == nil {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Authorization", "Bearer "+k)
-			if resp, dErr := (&http.Client{Timeout: 45 * time.Second}).Do(req); dErr == nil {
+			if resp, dErr := pooledHTTPClient(45*time.Second, base+"/images/generations").Do(req); dErr == nil {
 				defer resp.Body.Close()
 				if resp.StatusCode < 400 {
 					var out struct {
@@ -2877,7 +3024,7 @@ func GenerateImageFromProvider(ctx context.Context, uploadsDir, prompt, style, r
 		if req, reqErr := http.NewRequestWithContext(cctx, http.MethodPost, imgURL, bytes.NewReader(body)); reqErr == nil {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("x-goog-api-key", k)
-			if resp, dErr := (&http.Client{Timeout: 45 * time.Second}).Do(req); dErr == nil {
+			if resp, dErr := pooledHTTPClient(45*time.Second, imgURL).Do(req); dErr == nil {
 				defer resp.Body.Close()
 				if resp.StatusCode < 400 {
 					var out struct {
@@ -2897,8 +3044,8 @@ func GenerateImageFromProvider(ctx context.Context, uploadsDir, prompt, style, r
 		}
 	}
 
-	// 3. Generate detailed SVG artwork via active AI model & rasterize to PNG (when a provider is requested)
-	if strings.TrimSpace(preferredProvider) != "" && strings.ToLower(strings.TrimSpace(preferredProvider)) != "fallback" {
+	// 3. Generate detailed SVG artwork via active AI model & rasterize to PNG (only if a local SVG rasterizer exists)
+	if strings.TrimSpace(preferredProvider) != "" && strings.ToLower(strings.TrimSpace(preferredProvider)) != "fallback" && hasLocalSVGRasterizer() {
 		svgCtx, svgCancel := context.WithTimeout(ctx, 25*time.Second)
 		svgPrompt := fmt.Sprintf(
 			"Create an artistic standalone SVG (`<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 %d %d\" width=\"%d\" height=\"%d\">...</svg>`) illustrating: %s. Style: %s. Use rich layered shapes, gradients, lighting and geometric detail. Output ONLY the SVG XML.",
@@ -2921,17 +3068,13 @@ func GenerateImageFromProvider(ctx context.Context, uploadsDir, prompt, style, r
 				svgXML := txt[startIdx : endIdx+6]
 				svgPath := filepath.Join(uploadsDir, fmt.Sprintf("milo_art_%d.svg", ts))
 				if os.WriteFile(svgPath, []byte(svgXML), 0o600) == nil {
-					// macOS QuickLook rasterizes SVG cleanly to <svgPath>.png
-					qCmd := exec.CommandContext(ctx, "qlmanage", "-t", "-s", fmt.Sprintf("%d", maxInt(wPx, hPx)), "-o", uploadsDir, svgPath)
-					if qCmd.Run() == nil {
-						qlOut := filepath.Join(uploadsDir, filepath.Base(svgPath)+".png")
-						if _, sErr := os.Stat(qlOut); sErr == nil && os.Rename(qlOut, filePath) == nil {
-							prov := turnRes.ProviderUsed
-							if prov == "" {
-								prov = "AI Vector Renderer"
-							}
-							return filePath, fileName, prov + " (SVG→PNG)", nil
+					defer os.Remove(svgPath)
+					if rasterizeSVGToPNG(ctx, svgPath, filePath, uploadsDir, wPx, hPx) {
+						prov := turnRes.ProviderUsed
+						if prov == "" {
+							prov = "AI Vector Renderer"
 						}
+						return filePath, fileName, prov + " (SVG→PNG)", nil
 					}
 				}
 			}
@@ -2949,6 +3092,63 @@ func GenerateImageFromProvider(ctx context.Context, uploadsDir, prompt, style, r
 		return "", "", "", err
 	}
 	return filePath, fileName, "Local Raster Synthesizer", nil
+}
+
+func hasLocalSVGRasterizer() bool {
+	if runtime.GOOS == "darwin" {
+		if _, err := exec.LookPath("qlmanage"); err == nil {
+			return true
+		}
+	}
+	for _, bin := range []string{"rsvg-convert", "resvg", "inkscape", "magick", "convert"} {
+		if FindBinary(bin) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func rasterizeSVGToPNG(ctx context.Context, svgPath, dstPath, workDir string, wPx, hPx int) bool {
+	rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	if runtime.GOOS == "darwin" {
+		if qlBin, err := exec.LookPath("qlmanage"); err == nil {
+			qCmd := exec.CommandContext(rctx, qlBin, "-t", "-s", fmt.Sprintf("%d", maxInt(wPx, hPx)), "-o", workDir, svgPath)
+			if qCmd.Run() == nil {
+				qlOut := filepath.Join(workDir, filepath.Base(svgPath)+".png")
+				if _, sErr := os.Stat(qlOut); sErr == nil && os.Rename(qlOut, dstPath) == nil {
+					return true
+				}
+			}
+		}
+	}
+	if bin := FindBinary("rsvg-convert"); bin != "" {
+		cmd := exec.CommandContext(rctx, bin, "-w", fmt.Sprintf("%d", wPx), "-h", fmt.Sprintf("%d", hPx), "-o", dstPath, svgPath)
+		if cmd.Run() == nil && fileSize(dstPath) > 0 {
+			return true
+		}
+	}
+	if bin := FindBinary("resvg"); bin != "" {
+		cmd := exec.CommandContext(rctx, bin, "-w", fmt.Sprintf("%d", wPx), "-h", fmt.Sprintf("%d", hPx), svgPath, dstPath)
+		if cmd.Run() == nil && fileSize(dstPath) > 0 {
+			return true
+		}
+	}
+	if bin := FindBinary("inkscape"); bin != "" {
+		cmd := exec.CommandContext(rctx, bin, svgPath, "--export-type=png", fmt.Sprintf("--export-width=%d", wPx), fmt.Sprintf("--export-height=%d", hPx), "--export-filename="+dstPath)
+		if cmd.Run() == nil && fileSize(dstPath) > 0 {
+			return true
+		}
+	}
+	for _, imBin := range []string{"magick", "convert"} {
+		if bin := FindBinary(imBin); bin != "" {
+			cmd := exec.CommandContext(rctx, bin, "-background", "none", "-resize", fmt.Sprintf("%dx%d", wPx, hPx), svgPath, dstPath)
+			if cmd.Run() == nil && fileSize(dstPath) > 0 {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func maxInt(a, b int) int {

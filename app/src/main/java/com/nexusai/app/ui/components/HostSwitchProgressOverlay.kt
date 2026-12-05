@@ -16,9 +16,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.LinearInterpolator
-import android.view.animation.OvershootInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -28,9 +26,11 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.HostOsLogoDrawable
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -44,27 +44,194 @@ import java.lang.ref.WeakReference
 import kotlin.math.roundToInt
 
 /**
+ * Pure-Kotlin decision state machine for floating WindowManager overlays.
+ *
+ * Tracks whether a window has been added to WindowManager independently of
+ * [View.isAttachedToWindow] (which stays false until the next VSYNC traversal
+ * after `wm.addView`), preventing rapid back-to-back updates from tearing down
+ * an unattached root, skipping `wm.removeViewImmediate`, and leaving a frozen
+ * orphan window permanently on screen.
+ */
+internal class HostSwitchOverlayLifecycle<A : Any, V : Any> {
+    enum class UpdateAction {
+        NO_OP,
+        DISMISS_IMMEDIATELY,
+        START_ANIMATE_OUT,
+        RECREATE_AND_ATTACH,
+        REUSE_EXISTING,
+        REUSE_AND_CANCEL_EXIT,
+    }
+
+    data class UpdateResult(
+        val action: UpdateAction,
+        val isNewSwitch: Boolean = false,
+        val watchdogDelayMs: Long? = null,
+    )
+
+    var activeView: V? = null
+        private set
+    var activeOwner: A? = null
+        private set
+    var isAnimatingOut: Boolean = false
+        private set
+    var lastState: HostSwitchProgress? = null
+        private set
+    var lastSeq: Long = -1L
+        private set
+    var lastDark: Boolean? = null
+        private set
+    var lastEnglish: Boolean? = null
+        private set
+    var animGen: Long = 0L
+        private set
+
+    private val liveViews = LinkedHashSet<V>()
+
+    val liveViewCount: Int
+        get() = liveViews.size
+
+    fun containsLiveView(view: V): Boolean = liveViews.contains(view)
+
+    fun evaluateUpdate(
+        owner: A?,
+        ownerAlive: Boolean,
+        state: HostSwitchProgress,
+        isDark: Boolean,
+        isEnglish: Boolean,
+    ): UpdateResult {
+        if (owner == null || !ownerAlive) {
+            return if (activeView != null || liveViews.isNotEmpty()) {
+                UpdateResult(UpdateAction.DISMISS_IMMEDIATELY)
+            } else {
+                UpdateResult(UpdateAction.NO_OP)
+            }
+        }
+        if (!state.active || state.phase == HostSwitchPhase.IDLE) {
+            lastState = state
+            return when {
+                activeView != null && !isAnimatingOut -> UpdateResult(UpdateAction.START_ANIMATE_OUT)
+                activeView == null && liveViews.isNotEmpty() -> UpdateResult(UpdateAction.DISMISS_IMMEDIATELY)
+                else -> UpdateResult(UpdateAction.NO_OP)
+            }
+        }
+
+        val watchdogMs = when (state.phase) {
+            HostSwitchPhase.DONE -> 1800L
+            HostSwitchPhase.FAILED -> 2800L
+            HostSwitchPhase.CONNECTING, HostSwitchPhase.SYNCING -> 12_000L
+            HostSwitchPhase.IDLE -> null
+        }
+
+        val existing = activeView
+        val canReuse = existing != null &&
+            liveViews.contains(existing) &&
+            activeOwner === owner &&
+            lastDark == isDark
+
+        if (canReuse) {
+            val wasAnimatingOut = isAnimatingOut
+            if (!wasAnimatingOut && lastState == state && lastEnglish == isEnglish) {
+                return UpdateResult(UpdateAction.NO_OP)
+            }
+            val isNewSwitch = state.seq != lastSeq
+            if (wasAnimatingOut) {
+                animGen++
+                isAnimatingOut = false
+            }
+            lastState = state
+            lastSeq = state.seq
+            lastDark = isDark
+            lastEnglish = isEnglish
+            return UpdateResult(
+                action = if (wasAnimatingOut) UpdateAction.REUSE_AND_CANCEL_EXIT else UpdateAction.REUSE_EXISTING,
+                isNewSwitch = isNewSwitch,
+                watchdogDelayMs = watchdogMs,
+            )
+        }
+
+        return UpdateResult(
+            action = UpdateAction.RECREATE_AND_ATTACH,
+            isNewSwitch = true,
+            watchdogDelayMs = watchdogMs,
+        )
+    }
+
+    fun onAttachedToWindowManager(
+        owner: A,
+        view: V,
+        state: HostSwitchProgress,
+        isDark: Boolean,
+        isEnglish: Boolean,
+    ) {
+        liveViews.add(view)
+        activeView = view
+        activeOwner = owner
+        isAnimatingOut = false
+        lastState = state
+        lastSeq = state.seq
+        lastDark = isDark
+        lastEnglish = isEnglish
+    }
+
+    fun beginAnimateOut(): Long {
+        isAnimatingOut = true
+        animGen++
+        return animGen
+    }
+
+    fun drainAllForImmediateDismiss(): List<V> {
+        animGen++
+        isAnimatingOut = false
+        val drained = LinkedHashSet<V>(liveViews)
+        activeView?.let { drained.add(it) }
+        liveViews.clear()
+        activeView = null
+        activeOwner = null
+        lastState = null
+        lastSeq = -1L
+        lastDark = null
+        lastEnglish = null
+        return drained.toList()
+    }
+
+    fun onViewDetachedExternally(view: V): Boolean {
+        liveViews.remove(view)
+        if (activeView === view) {
+            animGen++
+            isAnimatingOut = false
+            activeView = null
+            activeOwner = null
+            lastState = null
+            lastSeq = -1L
+            lastDark = null
+            lastEnglish = null
+            return true
+        }
+        return false
+    }
+}
+
+/**
  * 主机切换顶部悬浮进度条（Porcelain / Obsidian Quiet Luxury）。
  * 与 MiloToast 一致挂载于应用级 WindowManager，浮于抽屉、弹窗与设置页之上且不拦截触控。
  */
 object HostSwitchProgressOverlay {
-    private const val COLOR_DONE_EMERALD = 0xFF10B981.toInt()
+    private const val EXIT_ANIM_DURATION_MS = MiloMotion.QUICK_MS
+    private const val EXIT_FALLBACK_DELAY_MS = 240L
     private val handler = Handler(Looper.getMainLooper())
 
-    private var windowManagerRef: WeakReference<WindowManager>? = null
-    private var rootRef: WeakReference<FrameLayout>? = null
+    private val lifecycle = HostSwitchOverlayLifecycle<Activity, FrameLayout>()
+    private val liveWindowManagers = LinkedHashMap<FrameLayout, WindowManager>()
+
     private var cardRef: WeakReference<LinearLayout>? = null
     private var osIconRef: WeakReference<ImageView>? = null
     private var labelRef: WeakReference<TextView>? = null
     private var percentRef: WeakReference<TextView>? = null
     private var statusIconRef: WeakReference<ImageView>? = null
     private var trackRef: WeakReference<SmoothSwitchTrackView>? = null
-    private var activityRef: WeakReference<Activity>? = null
 
-    private var lastState: HostSwitchProgress? = null
-    private var lastSeq: Long = -1L
-    private var lastDark: Boolean? = null
-    private var lastEnglish: Boolean? = null
+    private var exitFallbackRunnable: Runnable? = null
+    private var watchdogRunnable: Runnable? = null
 
     fun update(context: Context, state: HostSwitchProgress) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
@@ -73,61 +240,107 @@ object HostSwitchProgressOverlay {
         }
         val isDark = AppStore.palette.isDark
         val isEnglish = MiloL10n.isEnglish
-        if (!state.active || state.phase == HostSwitchPhase.IDLE) {
-            if (rootRef?.get() != null) {
-                lastState = state
-                animateOut()
-            }
-            return
-        }
-        if (lastState == state && lastDark == isDark && lastEnglish == isEnglish && rootRef?.get()?.isAttachedToWindow == true) {
-            return
-        }
         val activity = context.findActivity()
-        if (activity == null || activity.isFinishing || activity.isDestroyed) return
+        val ownerAlive = activity != null && !activity.isFinishing && !activity.isDestroyed
+        val decision = lifecycle.evaluateUpdate(
+            owner = activity,
+            ownerAlive = ownerAlive,
+            state = state,
+            isDark = isDark,
+            isEnglish = isEnglish,
+        )
 
-        val existingRoot = rootRef?.get()
-        if (existingRoot == null || activityRef?.get() !== activity || !existingRoot.isAttachedToWindow || lastDark != isDark) {
-            dismissImmediately()
-            try {
-                attach(activity, state)
-            } catch (_: RuntimeException) {
+        when (decision.action) {
+            HostSwitchOverlayLifecycle.UpdateAction.NO_OP -> return
+            HostSwitchOverlayLifecycle.UpdateAction.DISMISS_IMMEDIATELY -> {
                 dismissImmediately()
                 return
             }
-        } else {
-            existingRoot.animate().cancel()
-            existingRoot.alpha = 1f
-            existingRoot.translationY = 0f
-            bindState(activity, state, isNewSwitch = (state.seq != lastSeq))
+            HostSwitchOverlayLifecycle.UpdateAction.START_ANIMATE_OUT -> {
+                cancelWatchdog()
+                animateOut()
+                return
+            }
+            HostSwitchOverlayLifecycle.UpdateAction.REUSE_AND_CANCEL_EXIT -> {
+                val existingRoot = lifecycle.activeView ?: return
+                cancelExitFallback()
+                existingRoot.animate().setListener(null).withEndAction(null).cancel()
+                existingRoot.alpha = 1f
+                existingRoot.translationY = 0f
+                bindState(activity!!, state, isNewSwitch = decision.isNewSwitch)
+                decision.watchdogDelayMs?.let { scheduleWatchdog(state.seq, it) }
+            }
+            HostSwitchOverlayLifecycle.UpdateAction.REUSE_EXISTING -> {
+                bindState(activity!!, state, isNewSwitch = decision.isNewSwitch)
+                decision.watchdogDelayMs?.let { scheduleWatchdog(state.seq, it) }
+            }
+            HostSwitchOverlayLifecycle.UpdateAction.RECREATE_AND_ATTACH -> {
+                dismissImmediately()
+                try {
+                    attach(activity!!, state, isDark, isEnglish)
+                    decision.watchdogDelayMs?.let { scheduleWatchdog(state.seq, it) }
+                } catch (_: RuntimeException) {
+                    dismissImmediately()
+                }
+            }
         }
-        lastState = state
-        lastSeq = state.seq
-        lastDark = isDark
-        lastEnglish = isEnglish
     }
 
     fun dismissImmediately() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post { dismissImmediately() }
+            return
+        }
+        cancelExitFallback()
+        cancelWatchdog()
         trackRef?.get()?.stopAnimations()
-        val root = rootRef?.get()
-        val wm = windowManagerRef?.get()
-        rootRef = null
         cardRef = null
         osIconRef = null
         labelRef = null
         percentRef = null
         statusIconRef = null
         trackRef = null
-        windowManagerRef = null
-        activityRef = null
-        lastState = null
-        lastSeq = -1L
-        if (root != null && wm != null && root.isAttachedToWindow) {
-            runCatching { wm.removeViewImmediate(root) }
+
+        val viewsToRemove = LinkedHashSet<FrameLayout>(lifecycle.drainAllForImmediateDismiss())
+        viewsToRemove.addAll(liveWindowManagers.keys)
+        for (root in viewsToRemove) {
+            val wm = liveWindowManagers.remove(root)
+            root.animate().setListener(null).withEndAction(null).cancel()
+            if (wm != null) {
+                // Always remove from WindowManager even if View.isAttachedToWindow is still false
+                // (before the first VSYNC traversal); otherwise WindowManagerGlobal keeps an orphan window forever.
+                runCatching { wm.removeViewImmediate(root) }
+            }
         }
+        liveWindowManagers.clear()
     }
 
-    private fun attach(activity: Activity, state: HostSwitchProgress) {
+    private fun cancelExitFallback() {
+        exitFallbackRunnable?.let { handler.removeCallbacks(it) }
+        exitFallbackRunnable = null
+    }
+
+    private fun cancelWatchdog() {
+        watchdogRunnable?.let { handler.removeCallbacks(it) }
+        watchdogRunnable = null
+    }
+
+    private fun scheduleWatchdog(seq: Long, delayMs: Long) {
+        cancelWatchdog()
+        val task = Runnable {
+            watchdogRunnable = null
+            if (lifecycle.lastSeq == seq && lifecycle.activeView != null) {
+                AppStore.dismissStaleHostSwitchIfNeeded(seq)
+                if (lifecycle.activeView != null && !lifecycle.isAnimatingOut) {
+                    animateOut()
+                }
+            }
+        }
+        watchdogRunnable = task
+        handler.postDelayed(task, delayMs)
+    }
+
+    private fun attach(activity: Activity, state: HostSwitchProgress, isDark: Boolean, isEnglish: Boolean) {
         val p = AppStore.palette
         val ctx = activity
         val shadowPad = ctx.dp(14f)
@@ -233,29 +446,55 @@ object HostSwitchProgressOverlay {
             title = "MiloHostSwitchProgress"
         }
 
+        root.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+
+                override fun onViewDetachedFromWindow(v: View) {
+                    liveWindowManagers.remove(root)
+                    if (lifecycle.onViewDetachedExternally(root)) {
+                        cancelExitFallback()
+                        cancelWatchdog()
+                        track.stopAnimations()
+                        cardRef = null
+                        osIconRef = null
+                        labelRef = null
+                        percentRef = null
+                        statusIconRef = null
+                        trackRef = null
+                    }
+                }
+            },
+        )
+
         val wm = activity.windowManager
+        DisplayRefreshRateHelper.applyPeakRefreshRate(activity, lp, root)
         root.alpha = 0f
         root.translationY = -ctx.dpF(26f)
         wm.addView(root, lp)
 
-        windowManagerRef = WeakReference(wm)
-        rootRef = WeakReference(root)
+        liveWindowManagers[root] = wm
+        lifecycle.onAttachedToWindowManager(activity, root, state, isDark, isEnglish)
         cardRef = WeakReference(card)
         osIconRef = WeakReference(osIcon)
         labelRef = WeakReference(label)
         percentRef = WeakReference(percent)
         statusIconRef = WeakReference(statusIcon)
         trackRef = WeakReference(track)
-        activityRef = WeakReference(activity)
 
         bindState(activity, state, isNewSwitch = true)
 
-        root.animate()
-            .alpha(1f)
-            .translationY(0f)
-            .setInterpolator(OvershootInterpolator(0.85f))
-            .setDuration(260L)
-            .start()
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            root.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setInterpolator(MiloMotion.EASE_OUT)
+                .setDuration(MiloMotion.STANDARD_MS)
+                .start()
+        } else {
+            root.alpha = 1f
+            root.translationY = 0f
+        }
     }
 
     private fun bindState(ctx: Context, state: HostSwitchProgress, isNewSwitch: Boolean) {
@@ -267,7 +506,7 @@ object HostSwitchProgressOverlay {
         val track = trackRef?.get() ?: return
 
         val tint = when (state.phase) {
-            HostSwitchPhase.DONE -> COLOR_DONE_EMERALD
+            HostSwitchPhase.DONE -> p.success
             HostSwitchPhase.FAILED -> p.danger
             else -> p.textPrimary
         }
@@ -278,11 +517,11 @@ object HostSwitchProgressOverlay {
             HostSwitchPhase.DONE -> {
                 percent.visibility = View.GONE
                 statusIcon.visibility = View.VISIBLE
-                statusIcon.setImageDrawable(AppIconDrawable(AppIcon.CHECK, COLOR_DONE_EMERALD, ctx.dpF(2.2f)))
+                statusIcon.setImageDrawable(AppIconDrawable(AppIcon.CHECK, p.success, ctx.dpF(2.2f)))
                 track.applyPhase(
                     targetFraction = 1f,
                     creepCapFraction = 1f,
-                    barColor = COLOR_DONE_EMERALD,
+                    barColor = p.success,
                     shimmer = false,
                     resetStart = isNewSwitch,
                     fastSweep = state.isInstantHotSwap,
@@ -364,19 +603,39 @@ object HostSwitchProgressOverlay {
     }
 
     private fun animateOut() {
-        val root = rootRef?.get() ?: return
-        if (!root.isAttachedToWindow) {
+        val root = lifecycle.activeView ?: run {
+            if (liveWindowManagers.isNotEmpty()) dismissImmediately()
+            return
+        }
+        if (lifecycle.isAnimatingOut) return
+        val gen = lifecycle.beginAnimateOut()
+        cancelWatchdog()
+        cancelExitFallback()
+        trackRef?.get()?.stopAnimations()
+
+        if (!root.isAttachedToWindow || !ValueAnimator.areAnimatorsEnabled()) {
             dismissImmediately()
             return
         }
-        trackRef?.get()?.stopAnimations()
+
+        val fallback = Runnable {
+            if (lifecycle.animGen == gen && lifecycle.activeView === root) {
+                dismissImmediately()
+            }
+        }
+        exitFallbackRunnable = fallback
+        handler.postDelayed(fallback, EXIT_FALLBACK_DELAY_MS)
+
+        root.animate().setListener(null).withEndAction(null).cancel()
         root.animate()
             .alpha(0f)
-            .translationY(-root.context.dpF(18f))
-            .setInterpolator(DecelerateInterpolator())
-            .setDuration(200L)
+            .translationY(-root.context.dpF(16f))
+            .setInterpolator(MiloMotion.EASE_OUT)
+            .setDuration(EXIT_ANIM_DURATION_MS)
             .withEndAction {
-                if (rootRef?.get() === root) dismissImmediately()
+                if (lifecycle.animGen == gen && lifecycle.activeView === root) {
+                    dismissImmediately()
+                }
             }
             .start()
     }
@@ -425,6 +684,14 @@ object HostSwitchProgressOverlay {
 
             val start = if (resetStart) 0.08f else displayFraction.coerceAtLeast(0.08f)
             val clampedTarget = targetFraction.coerceIn(start, 1f)
+            if (!ValueAnimator.areAnimatorsEnabled()) {
+                displayFraction = clampedTarget
+                onDisplayProgressChanged?.invoke((displayFraction * 100f).roundToInt())
+                shimmerAnimator?.cancel()
+                shimmerAnimator = null
+                invalidate()
+                return
+            }
             val durationMs = when {
                 clampedTarget >= 0.999f -> if (fastSweep) 170L else 220L
                 fastSweep -> 140L
@@ -433,7 +700,7 @@ object HostSwitchProgressOverlay {
 
             progressAnimator = ValueAnimator.ofFloat(start, clampedTarget).apply {
                 duration = durationMs
-                interpolator = DecelerateInterpolator(1.6f)
+                interpolator = MiloMotion.EASE_OUT
                 addUpdateListener { anim ->
                     displayFraction = anim.animatedValue as Float
                     onDisplayProgressChanged?.invoke((displayFraction * 100f).roundToInt())
@@ -446,7 +713,7 @@ object HostSwitchProgressOverlay {
                 creepAnimator = ValueAnimator.ofFloat(clampedTarget, creepCapFraction).apply {
                     startDelay = durationMs
                     duration = if (fastSweep) 1800L else 3600L
-                    interpolator = DecelerateInterpolator(2.2f)
+                    interpolator = MiloMotion.EASE_OUT
                     addUpdateListener { anim ->
                         displayFraction = anim.animatedValue as Float
                         onDisplayProgressChanged?.invoke((displayFraction * 100f).roundToInt())

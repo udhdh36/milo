@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"milo.nexusai/daemon/internal/proto"
+	"milo.nexusai/daemon/internal/providers"
 )
 
 // DAGNodeSpec defines one node in a declarative multi-stage agent DAG pipeline.
@@ -425,6 +426,7 @@ func runDAGVerifyCommand(ctx context.Context, workdir, cmdLine string) (bool, st
 	cctx, cancel := context.WithTimeout(ctx, 90*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, "/bin/sh", "-c", cmdLine)
+	cmd.Env = providers.EnrichedEnv()
 	if workdir != "" {
 		cmd.Dir = workdir
 	}

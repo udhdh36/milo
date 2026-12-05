@@ -38,3 +38,16 @@ func TestStartAdvertiserAndProbeLAN(t *testing.T) {
 		t.Fatalf("unexpected ProbeResponse: %+v", res[0])
 	}
 }
+
+func TestVirtualBridgeInterfaceFiltering(t *testing.T) {
+	for _, virt := range []string{"docker0", "br-a1b2c3d4", "virbr0", "veth1234", "cni0", "podman0", "lxdbr0", "vboxnet0"} {
+		if !isVirtualBridgeInterfaceName(virt) {
+			t.Fatalf("expected %q to be classified as virtual bridge", virt)
+		}
+	}
+	for _, phys := range []string{"eth0", "enp3s0", "wlan0", "wlp2s0", "en0", "tailscale0"} {
+		if isVirtualBridgeInterfaceName(phys) {
+			t.Fatalf("expected %q NOT to be classified as virtual bridge", phys)
+		}
+	}
+}

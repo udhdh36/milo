@@ -1,7 +1,6 @@
 package com.nexusai.app.ui.panel
 
 import android.content.Context
-import android.content.res.ColorStateList
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
 import android.view.Gravity
@@ -12,8 +11,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
-import androidx.appcompat.widget.SwitchCompat
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.AppTheme
@@ -22,9 +19,14 @@ import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloSwitchView
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ProviderLogoDrawable
 import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.core.applyLiquidGlass
+import com.nexusai.app.core.applyPressScaleFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -39,6 +41,7 @@ import com.nexusai.app.model.ProviderSubscriptionState
 import com.nexusai.app.model.QuotaSnapshot
 import com.nexusai.app.model.SettingsRoute
 import com.nexusai.app.model.ThemeMode
+import com.nexusai.app.model.computeContrastingBubbleTextColor
 import com.nexusai.app.model.ensureReadableAccentArgb
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.chat.BottomFadeScrimView
@@ -114,8 +117,8 @@ class PanelTabView(
     private val panelSearchPill = object : FrameLayout(context) {
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> animate().scaleX(0.985f).scaleY(0.985f).setDuration(75L).start()
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
+                MotionEvent.ACTION_DOWN -> applyPressScaleFeedback(true, 0.985f)
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> applyPressScaleFeedback(false)
             }
             return super.dispatchTouchEvent(ev)
         }
@@ -134,7 +137,6 @@ class PanelTabView(
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
         )
         setOnClickListener {
-            HapticsEngine.selectionTick(it)
             onOpenGlobalSearch()
         }
     }
@@ -147,7 +149,7 @@ class PanelTabView(
         alpha = 0f
     }
     private val floatingTopBar = FrameLayout(context).apply {
-        setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
+        setPadding(dp(14f), dp(8f), dp(14f), dp(6f))
         clipChildren = false
         clipToPadding = false
     }
@@ -156,7 +158,6 @@ class PanelTabView(
         contentDescription = L("打开会话列表", "Open sidebar")
         addView(drawerIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
         setOnClickListener {
-            HapticsEngine.selectionTick(it)
             if (pullRevealLayout.isOpen) pullRevealLayout.close(false)
             onOpenDrawer()
         }
@@ -172,7 +173,6 @@ class PanelTabView(
         contentDescription = L("扩展插件", "Plugins")
         addView(pluginIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
         setOnClickListener {
-            HapticsEngine.selectionTick(it)
             if (pullRevealLayout.isOpen) pullRevealLayout.close(true) else pullRevealLayout.open(true)
         }
     }
@@ -181,11 +181,10 @@ class PanelTabView(
         contentDescription = L("切换深浅色主题", "Toggle light/dark theme")
         addView(themeIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
         setOnClickListener {
-            HapticsEngine.selectionTick(it)
             AppStore.toggleDarkMode()
         }
         setOnLongClickListener {
-            HapticsEngine.confirmAction(it)
+            HapticsEngine.longPressActivate(it)
             AppStore.syncSystemDarkMode(
                 AppStore.isNightModeConfig(context.resources.configuration.uiMode),
             )
@@ -196,17 +195,18 @@ class PanelTabView(
     }
 
     init {
+        val topBtnSize = dp(MiloRadius.TOP_BAR_BTN_DP)
         topRightActionsRow.addView(
             pluginBtn,
-            LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginEnd = dp(8f) },
+            LinearLayout.LayoutParams(topBtnSize, topBtnSize).apply { marginEnd = dp(8f) },
         )
         topRightActionsRow.addView(
             themeBtn,
-            LinearLayout.LayoutParams(dp(44f), dp(44f)),
+            LinearLayout.LayoutParams(topBtnSize, topBtnSize),
         )
         floatingTopBar.addView(
             drawerBtn,
-            LayoutParams(dp(40f), dp(40f), Gravity.START or Gravity.CENTER_VERTICAL),
+            LayoutParams(topBtnSize, topBtnSize, Gravity.START or Gravity.CENTER_VERTICAL),
         )
         floatingTopBar.addView(
             topRightActionsRow,
@@ -260,7 +260,7 @@ class PanelTabView(
         if (topSafeInsetPx != topPx) {
             topSafeInsetPx = topPx
             pullRevealLayout.topSafeInsetPx = topPx
-            floatingTopBar.setPadding(dp(14f), topPx + dp(6f), dp(14f), dp(6f))
+            floatingTopBar.setPadding(dp(14f), topPx + dp(8f), dp(14f), dp(6f))
             topScrim.topSolidPx = (topPx + dp(50f)).toFloat()
             (topScrim.layoutParams as? LayoutParams)?.let { lp ->
                 val targetH = topPx + dp(116f)
@@ -289,7 +289,8 @@ class PanelTabView(
         panelSearchPill.isEnabled = !hidden
         panelSearchPill.animate()
             .alpha(if (hidden) 0f else 1f)
-            .setDuration(130L)
+            .setDuration(MiloMotion.QUICK_MS)
+            .setInterpolator(MiloMotion.EASE_OUT)
             .start()
     }
 
@@ -333,14 +334,16 @@ class PanelTabView(
     }
 
     private fun updateTopBarAppearance(p: ThemePalette) {
+        val btnRadius = dpF(MiloRadius.TOP_BAR_BTN_RADIUS_DP)
+        val btnElev = MiloRadius.TOP_BAR_BTN_ELEVATION_DP
         drawerBtn.contentDescription = L("打开会话列表", "Open sidebar")
-        drawerBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
+        drawerBtn.applyLiquidGlass(p.isDark, btnRadius, elevationDp = btnElev)
         drawerIcon.setImageDrawable(AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary, dpF(1.9f)))
         pluginBtn.contentDescription = L("扩展插件", "Plugins")
-        pluginBtn.applyLiquidGlass(p.isDark, dpF(22f), elevationDp = 6f)
+        pluginBtn.applyLiquidGlass(p.isDark, btnRadius, elevationDp = btnElev)
         pluginIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUGIN, p.textPrimary, dpF(1.85f)))
         themeBtn.contentDescription = L("切换深浅色主题", "Toggle light/dark theme")
-        themeBtn.applyLiquidGlass(p.isDark, dpF(22f), elevationDp = 6f)
+        themeBtn.applyLiquidGlass(p.isDark, btnRadius, elevationDp = btnElev)
         themeIcon.setImageDrawable(AppIconDrawable(AppIcon.THEME_TOGGLE, p.textPrimary, dpF(1.85f)))
     }
 
@@ -352,30 +355,39 @@ class PanelTabView(
         return false
     }
 
+    private var lastChromeSig = Long.MIN_VALUE
+
     fun render() {
         val p = AppStore.palette
-        pullRevealLayout.isPullEnabled = true
-        pullRevealLayout.hintIdleText = L("下拉打开插件库", "Pull down for plugins")
-        pullRevealLayout.hintReadyText = L("松手打开插件库", "Release to open plugins")
-        pullRevealLayout.applyTheme()
-        contentContainer.setBackgroundColor(p.bgChat)
-        scrollView.setBackgroundColor(p.bgChat)
-        topScrim.baseColor = p.bgChat
-        bottomFadeScrim.baseColor = p.bgChat
-        val pillStroke = dp(0.75f).coerceAtLeast(1)
-        panelSearchPill.background = roundedBg(
-            fillColor = p.composerBg,
-            radiusPx = dpF(BorderlessDockMath.COMPOSER_COLLAPSED_RADIUS_DP),
-            strokeWidthPx = pillStroke,
-            strokeColor = p.border,
-        )
-        applySoftShadow(panelSearchPill, 8f)
-        panelSearchPill.contentDescription = L("搜索", "Search")
-        panelSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, dpF(1.9f)))
-        panelSearchLabel.text = L("搜索", "Search")
-        panelSearchLabel.setTextColor(p.textMuted)
+        val chromeSig = (if (p.isDark) 1L else 0L) or
+            ((if (MiloL10n.isEnglish) 1L else 0L) shl 1) or
+            ((p.bgChat.toLong() and 0xFFFFFFFFL) shl 2) or
+            ((p.composerBg.toLong() and 0xFFFFFFFFL) shl 34)
+        if (chromeSig != lastChromeSig) {
+            lastChromeSig = chromeSig
+            pullRevealLayout.isPullEnabled = true
+            pullRevealLayout.hintIdleText = L("下拉打开插件库", "Pull down for plugins")
+            pullRevealLayout.hintReadyText = L("松手打开插件库", "Release to open plugins")
+            pullRevealLayout.applyTheme()
+            contentContainer.setBackgroundColor(p.bgChat)
+            scrollView.setBackgroundColor(p.bgChat)
+            topScrim.baseColor = p.bgChat
+            bottomFadeScrim.baseColor = p.bgChat
+            val pillStroke = dp(0.75f).coerceAtLeast(1)
+            panelSearchPill.background = roundedBg(
+                fillColor = p.composerBg,
+                radiusPx = dpF(BorderlessDockMath.COMPOSER_COLLAPSED_RADIUS_DP),
+                strokeWidthPx = pillStroke,
+                strokeColor = p.border,
+            )
+            applySoftShadow(panelSearchPill, 8f)
+            panelSearchPill.contentDescription = L("搜索", "Search")
+            panelSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, dpF(1.9f)))
+            panelSearchLabel.text = L("搜索", "Search")
+            panelSearchLabel.setTextColor(p.textMuted)
+            updateTopBarAppearance(p)
+        }
         syncBottomSearchPillPosition()
-        updateTopBarAppearance(p)
         syncTopScrimScrollAlpha()
 
         rebuildPluginVault()
@@ -469,25 +481,17 @@ class PanelTabView(
                 )
             }
             val accentTint = ensureReadableAccentArgb(p.accent, isDarkTheme = true)
-            val toggle = SwitchCompat(context).apply {
-                var isBindingSwitch = true
-                thumbTintList = ColorStateList(
-                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                    intArrayOf(0xFFFFFFFF.toInt(), 0xFFD4D4D4.toInt()),
-                )
-                trackTintList = ColorStateList(
-                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
-                    intArrayOf(accentTint, 0x3DFFFFFF),
-                )
-                isChecked = plugin.isEnabled
-                isBindingSwitch = false
-                setOnCheckedChangeListener { _, checked ->
-                    if (!isBindingSwitch) {
-                        val current = AppStore.plugins.firstOrNull { it.id == plugin.id }?.isEnabled
-                        if (current != null && current != checked) {
-                            HapticsEngine.selectionTick(this)
-                            AppStore.togglePlugin(plugin.id)
-                        }
+            val shelfPalette = AppTheme.Dark.copy(
+                accent = accentTint,
+                onAccent = computeContrastingBubbleTextColor(accentTint),
+            )
+            val toggle = MiloSwitchView(context).apply {
+                contentDescription = localizePluginName(plugin)
+                bind(plugin.isEnabled, shelfPalette, animate = false)
+                onCheckedChange = { checked ->
+                    val current = AppStore.plugins.firstOrNull { it.id == plugin.id }?.isEnabled
+                    if (current != null && current != checked) {
+                        AppStore.togglePlugin(plugin.id)
                     }
                 }
             }
@@ -573,14 +577,6 @@ class PanelTabView(
             },
             LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
         )
-        gridHead.addView(
-            TextView(context).apply {
-                text = L("长按卡片直接拖拽", "Long-press a card to drag")
-                textSize = 11.5f
-                typeface = fontRegular
-                setTextColor(p.textMuted)
-            },
-        )
         mainCol.addView(
             gridHead,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -648,7 +644,6 @@ class PanelTabView(
             isFocusable = true
             contentDescription = a11ySummary
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 AppStore.openSettings(SettingsRoute.SUBSCRIPTIONS)
             }
         }
@@ -689,8 +684,8 @@ class PanelTabView(
                     else -> 0xEBFFFFFF.toInt()
                 }
                 val pctTextColor = when {
-                    rowPct <= 20 -> 0xFFFF6961.toInt()
-                    rowPct <= 45 -> 0xFFFBBF24.toInt()
+                    rowPct <= 20 -> AppTheme.Dark.danger
+                    rowPct <= 45 -> AppTheme.Dark.warning
                     else -> 0xF5FFFFFF.toInt()
                 }
                 val visualPct = when {
@@ -828,7 +823,7 @@ class PanelTabView(
                 addView(
                     TextView(context).apply {
                         text = L("已固定", "Pinned")
-                        textSize = 10.5f
+                        textSize = MiloTypography.BADGE
                         typeface = fontMedium
                         gravity = Gravity.CENTER
                         setTextColor(p.bgSurface)
@@ -848,11 +843,11 @@ class PanelTabView(
             setOnClickListener {
                 if (isPinned) {
                     AppStore.unpinDockItem("dock_${tile.targetId}")
-                    Toast.makeText(context, L("已从底栏移出「$tileTitle」", "Unpinned \"$tileTitle\" from dock"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(context, L("已从底栏移出「$tileTitle」", "Unpinned \"$tileTitle\" from dock"))
                 } else {
                     val ok = AppStore.pinTileToDock(tile, AppStore.dockItems.size)
                     if (ok) {
-                        Toast.makeText(context, L("已固定「$tileTitle」到底栏", "Pinned \"$tileTitle\" to dock"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("已固定「$tileTitle」到底栏", "Pinned \"$tileTitle\" to dock"))
                     } else {
                         HapticsEngine.destructiveWarning(it)
                         MiloToast.show(context, L("底栏已满，请先取消固定其他工具", "Dock is full. Unpin another item first"))
@@ -881,7 +876,6 @@ class PanelTabView(
         )
 
         card.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             onTileClick(tile)
         }
         card.setOnLongClickListener {

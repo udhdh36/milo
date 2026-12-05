@@ -77,8 +77,17 @@ impl DaemonSupervisor {
         candidates.push(PathBuf::from("/usr/local/bin/milod"));
         candidates.push(PathBuf::from("/usr/bin/milod"));
         if let Ok(cwd) = std::env::current_dir() {
+            let arch_dir = if cfg!(target_arch = "aarch64") {
+                "bin-linux-arm64"
+            } else {
+                "bin-linux-amd64"
+            };
+            candidates.push(cwd.join("daemon").join(arch_dir).join("milod"));
+            candidates.push(cwd.join("..").join("daemon").join(arch_dir).join("milod"));
             candidates.push(cwd.join("daemon/bin-linux-amd64/milod"));
             candidates.push(cwd.join("../daemon/bin-linux-amd64/milod"));
+            candidates.push(cwd.join("daemon/bin-linux-arm64/milod"));
+            candidates.push(cwd.join("../daemon/bin-linux-arm64/milod"));
             candidates.push(cwd.join("daemon/bin/milod"));
         }
 
@@ -109,9 +118,41 @@ impl DaemonSupervisor {
     }
 
     pub async fn ensure_running(&self, http: &reqwest::Client, port: u16) -> bool {
+        // Never spawn a local daemon on non-default loopback ports (e.g. SSH tunnels or isolated probes).
+        if port != 8787 {
+            return self.is_healthy(http, port).await;
+        }
         self.active_port.store(port as u64, Ordering::Relaxed);
         if self.is_healthy(http, port).await {
             return true;
+        }
+        // Prefer systemd --user unit on Linux when installed so daemon lifecycle & journald remain clean.
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(out) = tokio::process::Command::new("systemctl")
+                .args(["--user", "is-enabled", "milod.service"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+            {
+                if out.success() {
+                    let _ = tokio::process::Command::new("systemctl")
+                        .args(["--user", "start", "milod.service"])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()
+                        .await;
+                    for _ in 0..35 {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                        if self.is_healthy(http, port).await {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         let Some(bin) = Self::locate_binary() else {
             return false;
@@ -128,18 +169,29 @@ impl DaemonSupervisor {
                 let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
                 let existing_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
                 let enriched_path = format!(
-                    "{}/.local/bin:{}/.cargo/bin:{}/.bun/bin:/usr/local/bin:{}",
+                    "{}:{}/.local/bin:{}/.cargo/bin:{}/.bun/bin:/usr/local/bin:/snap/bin",
+                    existing_path,
                     home.display(),
                     home.display(),
-                    home.display(),
-                    existing_path
+                    home.display()
                 );
                 cmd.env("PATH", enriched_path);
 
                 let log_dir = home.join(".milo");
                 let _ = fs::create_dir_all(&log_dir);
                 let log_path = log_dir.join("milod.log");
-                if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+                #[cfg(unix)]
+                let log_open = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .mode(0o600)
+                        .open(&log_path)
+                };
+                #[cfg(not(unix))]
+                let log_open = OpenOptions::new().create(true).append(true).open(&log_path);
+                if let Ok(file) = log_open {
                     if let Ok(err_file) = file.try_clone() {
                         cmd.stdout(Stdio::from(file));
                         cmd.stderr(Stdio::from(err_file));
@@ -152,6 +204,11 @@ impl DaemonSupervisor {
                     cmd.stderr(Stdio::null());
                 }
                 cmd.stdin(Stdio::null());
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    cmd.process_group(0);
+                }
 
                 if let Ok(child) = cmd.spawn() {
                     *guard = Some(child);
@@ -230,7 +287,17 @@ pub fn derive_http_base(ws_url: &str) -> String {
     "http://127.0.0.1:8787".to_string()
 }
 
+pub fn is_relay_ws_url(ws_url: &str) -> bool {
+    url::Url::parse(ws_url)
+        .ok()
+        .map(|u| u.path().contains("/v1/relay/"))
+        .unwrap_or(false)
+}
+
 pub fn can_use_direct_http_transport(ws_url: &str) -> bool {
+    if is_relay_ws_url(ws_url) {
+        return false;
+    }
     if let Ok(u) = url::Url::parse(ws_url) {
         if u.scheme() == "wss" || u.scheme() == "https" {
             return true;
@@ -244,6 +311,12 @@ pub fn effective_bearer_token(ws_url: &str, remote_token: Option<&str>) -> Optio
     if !can_use_direct_http_transport(ws_url) {
         return None;
     }
+    if let Some(tok) = remote_token
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        return Some(tok);
+    }
     if let Ok(u) = url::Url::parse(ws_url) {
         if is_loopback_host(u.host_str()) {
             if let Some(local) = read_local_auth_token() {
@@ -251,9 +324,23 @@ pub fn effective_bearer_token(ws_url: &str, remote_token: Option<&str>) -> Optio
             }
         }
     }
-    remote_token
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    None
+}
+
+fn pick_http_client<'a>(
+    http: &'a reqwest::Client,
+    http_loopback: &'a reqwest::Client,
+    url_str: &str,
+) -> &'a reqwest::Client {
+    if url::Url::parse(url_str)
+        .ok()
+        .map(|u| is_loopback_host(u.host_str()))
+        .unwrap_or(false)
+    {
+        http_loopback
+    } else {
+        http
+    }
 }
 
 // ============================================================================
@@ -440,6 +527,10 @@ enum ClientCommand {
         timeout: Duration,
         reply: oneshot::Sender<Result<Value, String>>,
     },
+    FireAndForgetRpc {
+        method: String,
+        params: Value,
+    },
     TransientRpc {
         method: String,
         params: Value,
@@ -452,28 +543,38 @@ enum ClientCommand {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairOfferInfo {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub server_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub host_name: String,
-    #[serde(default)]
+    #[serde(default, alias = "pubKey", deserialize_with = "de_null_default")]
     pub host_public_key: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub offer_uri: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub pairing_offer_uri: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub expires_at_unix: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub endpoints: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tailscale_endpoints: Vec<String>,
+    #[serde(default)]
+    pub tunnel_url: Option<String>,
+    #[serde(default)]
+    pub relay_url: Option<String>,
 }
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairExchangeResult {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub ok: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub pending_approval: bool,
+    #[serde(default)]
+    pub status: Option<String>,
     #[serde(default)]
     pub approval_code: Option<String>,
     #[serde(default)]
@@ -496,6 +597,7 @@ pub struct PairExchangeResult {
     pub error: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct UploadedAttachment {
     pub file_name: String,
@@ -517,6 +619,7 @@ pub struct DaemonClient {
     config: Arc<Mutex<ConnectionConfig>>,
     supervisor: Arc<DaemonSupervisor>,
     http: reqwest::Client,
+    http_loopback: reqwest::Client,
     connected: Arc<AtomicBool>,
 }
 
@@ -538,13 +641,18 @@ impl DaemonClient {
             .connect_timeout(Duration::from_secs(5))
             .build()
             .expect("failed to build reqwest client");
+        let http_loopback = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .no_proxy()
+            .build()
+            .expect("failed to build loopback reqwest client");
         let supervisor = Arc::new(DaemonSupervisor::new(8787));
         let config = Arc::new(Mutex::new(initial_cfg.clone()));
         let connected = Arc::new(AtomicBool::new(false));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
 
         let sup_clone = supervisor.clone();
-        let http_clone = http.clone();
+        let http_lb_clone = http_loopback.clone();
         let cfg_clone = config.clone();
         let conn_clone = connected.clone();
 
@@ -555,7 +663,7 @@ impl DaemonClient {
                 event_tx,
                 wake_ui,
                 sup_clone,
-                http_clone,
+                http_lb_clone,
                 cfg_clone,
                 conn_clone,
             )
@@ -568,6 +676,7 @@ impl DaemonClient {
             config,
             supervisor,
             http,
+            http_loopback,
             connected,
         }
     }
@@ -594,12 +703,9 @@ impl DaemonClient {
     }
 
     pub fn fire_rpc(&self, method: impl Into<String>, params: Value) {
-        let (tx, _rx) = oneshot::channel();
-        let _ = self.cmd_tx.send(ClientCommand::Rpc {
+        let _ = self.cmd_tx.send(ClientCommand::FireAndForgetRpc {
             method: method.into(),
             params,
-            timeout: Duration::from_secs(12),
-            reply: tx,
         });
     }
 
@@ -630,13 +736,47 @@ impl DaemonClient {
         let (tx, rx) = oneshot::channel();
         let cfg = self.current_config();
         let http = self.http.clone();
+        let http_lb = self.http_loopback.clone();
+        let cmd_tx = self.cmd_tx.clone();
+        let is_conn = self.is_connected();
         self.runtime.spawn(async move {
+            // Prefer encrypted WebSocket RPC `pair.offer` whenever connected (works over loopback, LAN, Tailscale, Tunnel & Relay).
+            if is_conn {
+                let (rpc_tx, rpc_rx) = oneshot::channel();
+                if cmd_tx
+                    .send(ClientCommand::Rpc {
+                        method: "pair.offer".into(),
+                        params: json!({ "rotate": rotate }),
+                        timeout: Duration::from_secs(6),
+                        reply: rpc_tx,
+                    })
+                    .is_ok()
+                {
+                    if let Ok(Ok(val)) = rpc_rx.await {
+                        if let Ok(info) = serde_json::from_value::<PairOfferInfo>(val) {
+                            let _ = tx.send(Ok(info));
+                            return;
+                        }
+                    }
+                }
+            }
+
+            if !can_use_direct_http_transport(&cfg.ws_url) {
+                let _ = tx.send(Err(t(
+                    "尚未连接到宿主机，无法生成配对二维码",
+                    "Not connected to host; cannot fetch pairing offer",
+                )
+                .into()));
+                return;
+            }
+
             let base = derive_http_base(&cfg.ws_url);
             let url = format!("{base}/v1/pair/offer");
+            let client = pick_http_client(&http, &http_lb, &url);
             let mut req = if rotate {
-                http.post(&url)
+                client.post(&url)
             } else {
-                http.get(&url)
+                client.get(&url)
             }
             .timeout(Duration::from_secs(5));
             if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
@@ -672,20 +812,19 @@ impl DaemonClient {
     ) -> oneshot::Receiver<Result<(PairExchangeResult, String, Option<String>), String>> {
         let (tx, rx) = oneshot::channel();
         let http = self.http.clone();
+        let http_lb = self.http_loopback.clone();
         self.runtime.spawn(async move {
             let trimmed = offer_or_endpoint.trim().to_string();
-            let (base_http, ws_url, offer_token, pinned_pk) =
-                if trimmed.contains("offer=") || trimmed.starts_with("milo://") {
+            let (candidates, offer_token, pinned_pk) =
+                if PairingOffer::is_offer_uri(&trimmed) {
                     match PairingOffer::decode_uri(&trimmed, true) {
                         Ok(offer) => {
-                            let ws = offer
-                                .ts
-                                .as_ref()
-                                .and_then(|v| v.first().cloned())
-                                .or_else(|| offer.ep.as_ref().and_then(|v| v.first().cloned()))
-                                .or_else(|| offer.tu.clone())
-                                .unwrap_or_default();
-                            if ws.is_empty() {
+                            let eps: Vec<String> = offer
+                                .all_candidate_endpoints()
+                                .into_iter()
+                                .map(|ep| normalize_ws_url(&ep))
+                                .collect();
+                            if eps.is_empty() {
                                 let _ = tx.send(Err(t(
                                     "配对链接中没有可用地址",
                                     "No reachable address in pairing link",
@@ -693,14 +832,7 @@ impl DaemonClient {
                                 .into()));
                                 return;
                             }
-                            let norm_ws = normalize_ws_url(&ws);
-                            let http_base = derive_http_base(&norm_ws);
-                            (
-                                http_base,
-                                norm_ws,
-                                offer.ot.unwrap_or_default(),
-                                Some(offer.pk),
-                            )
+                            (eps, offer.ot.unwrap_or_default(), Some(offer.pk))
                         }
                         Err(e) => {
                             let _ = tx.send(Err(e));
@@ -708,73 +840,198 @@ impl DaemonClient {
                         }
                     }
                 } else {
-                    let ws = normalize_ws_url(&trimmed);
-                    let http_base = derive_http_base(&ws);
-                    (http_base, ws, String::new(), None)
+                    (vec![normalize_ws_url(&trimmed)], String::new(), None)
                 };
 
-            let client_kp = ClientKeyPair::generate();
+            let client_kp = ClientKeyPair::load_or_generate();
+            let device_id = format!(
+                "linux_{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..12]
+            );
             let body = json!({
                 "offerToken": offer_token,
+                "deviceId": device_id,
                 "deviceName": device_name,
                 "osKind": "LINUX",
                 "platform": "Linux",
                 "clientPubKey": client_kp.pub_b64,
             });
 
-            let parsed_res: Result<PairExchangeResult, String> =
-                if can_use_direct_http_transport(&ws_url) {
-                    let url = format!("{base_http}/v1/pair/exchange");
-                    let mut req = http
-                        .post(&url)
-                        .json(&body)
-                        .timeout(Duration::from_secs(8));
-                    if let Some(tok) = effective_bearer_token(&ws_url, None) {
-                        req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
-                    }
-                    match req.send().await {
-                        Ok(resp) => resp
-                            .json::<PairExchangeResult>()
-                            .await
-                            .map_err(|e| {
-                                format!(
-                                    "{}: {e}",
-                                    t("解析配对响应失败", "Failed to parse pairing response")
+            let mut last_err = t("无法连接目标主机", "Unable to connect to target host").to_string();
+            let validate_and_finish = |parsed: PairExchangeResult,
+                                       ws_url: String,
+                                       pinned_pk: &Option<String>|
+             -> Result<(PairExchangeResult, String, Option<String>), String> {
+                if let Some(ref pinned) = pinned_pk {
+                    let p_trim = pinned.trim();
+                    if !p_trim.is_empty() {
+                        if let Some(ref got) = parsed.host_pub_key {
+                            let g_trim = got.trim();
+                            if !g_trim.is_empty() && g_trim != p_trim {
+                                return Err(t(
+                                    "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
+                                    "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
                                 )
-                            }),
-                        Err(e) => Err(format!(
-                            "{}: {e}",
-                            t("连接目标主机失败", "Failed to connect to target host")
-                        )),
-                    }
-                } else {
-                    exchange_pair_over_encrypted_ws(&ws_url, pinned_pk.as_deref(), &body).await
-                };
-
-            let res = match parsed_res {
-                Ok(parsed) => {
-                    if let Some(ref pinned) = pinned_pk {
-                        let p_trim = pinned.trim();
-                        if !p_trim.is_empty() {
-                            if let Some(ref got) = parsed.host_pub_key {
-                                let g_trim = got.trim();
-                                if !g_trim.is_empty() && g_trim != p_trim {
-                                    let _ = tx.send(Err(t(
-                                        "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
-                                        "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
-                                    )
-                                    .into()));
-                                    return;
-                                }
+                                .into());
                             }
                         }
                     }
-                    let pk = pinned_pk
-                        .filter(|s| !s.trim().is_empty())
-                        .or_else(|| parsed.host_pub_key.clone().filter(|s| !s.trim().is_empty()));
-                    Ok((parsed, ws_url, pk))
                 }
-                Err(e) => Err(e),
+                let pk = pinned_pk
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| parsed.host_pub_key.clone().filter(|s| !s.trim().is_empty()));
+                Ok((parsed, ws_url, pk))
+            };
+
+            if candidates.len() <= 1 {
+                if let Some(ws_url) = candidates.into_iter().next() {
+                    match attempt_pair_exchange(
+                        &http,
+                        &http_lb,
+                        &ws_url,
+                        pinned_pk.as_deref(),
+                        &client_kp,
+                        &body,
+                    )
+                    .await
+                    {
+                        Ok(parsed) => {
+                            let _ = tx.send(validate_and_finish(parsed, ws_url, &pinned_pk));
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                let _ = tx.send(Err(last_err));
+                return;
+            }
+
+            // Parallel Happy-Eyeballs reachability probes across all candidate endpoints so
+            // unreachable LAN/Tailscale IPs never stall tunnel/relay pairing sequentially.
+            let (probe_tx, mut probe_rx) = mpsc::unbounded_channel::<(usize, String)>();
+            let mut probe_handles = Vec::with_capacity(candidates.len());
+            for (idx, ws_url) in candidates.iter().enumerate() {
+                let p_tx = probe_tx.clone();
+                let p_http = http.clone();
+                let p_http_lb = http_lb.clone();
+                let p_url = ws_url.clone();
+                probe_handles.push(tokio::spawn(async move {
+                    if probe_candidate_reachable(&p_http, &p_http_lb, &p_url).await {
+                        let _ = p_tx.send((idx, p_url));
+                    }
+                }));
+            }
+            drop(probe_tx);
+
+            let mut tried = vec![false; candidates.len()];
+            while let Some((idx, ws_url)) = probe_rx.recv().await {
+                tried[idx] = true;
+                match attempt_pair_exchange(
+                    &http,
+                    &http_lb,
+                    &ws_url,
+                    pinned_pk.as_deref(),
+                    &client_kp,
+                    &body,
+                )
+                .await
+                {
+                    Ok(parsed) => {
+                        for h in &probe_handles {
+                            h.abort();
+                        }
+                        let _ = tx.send(validate_and_finish(parsed, ws_url, &pinned_pk));
+                        return;
+                    }
+                    Err(e) => {
+                        // Do not swallow cryptographic fingerprint or explicit rejection errors silently.
+                        if e.contains("Fail-Closed") || e.contains("过期") || e.contains("expired") {
+                            for h in &probe_handles {
+                                h.abort();
+                            }
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                        last_err = e;
+                    }
+                }
+            }
+
+            // Fallback: try any candidate whose lightweight probe did not respond (e.g. proxy-only endpoint)
+            for (idx, ws_url) in candidates.into_iter().enumerate() {
+                if tried[idx] {
+                    continue;
+                }
+                match attempt_pair_exchange(
+                    &http,
+                    &http_lb,
+                    &ws_url,
+                    pinned_pk.as_deref(),
+                    &client_kp,
+                    &body,
+                )
+                .await
+                {
+                    Ok(parsed) => {
+                        let _ = tx.send(validate_and_finish(parsed, ws_url, &pinned_pk));
+                        return;
+                    }
+                    Err(e) => {
+                        if e.contains("Fail-Closed") || e.contains("过期") || e.contains("expired") {
+                            let _ = tx.send(Err(e));
+                            return;
+                        }
+                        last_err = e;
+                    }
+                }
+            }
+            let _ = tx.send(Err(last_err));
+        });
+        rx
+    }
+
+    pub fn poll_pair_status_future(
+        &self,
+        ws_url: String,
+        pinned_pk: Option<String>,
+        device_id: String,
+        approval_code: String,
+        device_name: String,
+    ) -> oneshot::Receiver<Result<PairExchangeResult, String>> {
+        let (tx, rx) = oneshot::channel();
+        let http = self.http.clone();
+        let http_lb = self.http_loopback.clone();
+        self.runtime.spawn(async move {
+            let res = if can_use_direct_http_transport(&ws_url) {
+                let base_http = derive_http_base(&ws_url);
+                let url = format!(
+                    "{base_http}/v1/pair/status?deviceId={}&approvalCode={}",
+                    urlencoding_simple(&device_id),
+                    urlencoding_simple(&approval_code)
+                );
+                let client = pick_http_client(&http, &http_lb, &url);
+                match client.get(&url).timeout(Duration::from_secs(5)).send().await {
+                    Ok(resp) => resp
+                        .json::<PairExchangeResult>()
+                        .await
+                        .map_err(|e| e.to_string()),
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                let client_kp = ClientKeyPair::load_or_generate();
+                let body = json!({
+                    "deviceId": device_id,
+                    "deviceName": device_name,
+                    "osKind": "LINUX",
+                    "platform": "Linux",
+                    "clientPubKey": client_kp.pub_b64,
+                });
+                exchange_pair_over_encrypted_ws(&ws_url, pinned_pk.as_deref(), &client_kp, &body)
+                    .await
             };
             let _ = tx.send(res);
         });
@@ -826,7 +1083,7 @@ impl DaemonClient {
     ) -> oneshot::Receiver<Result<UploadedAttachment, String>> {
         let (tx, rx) = oneshot::channel();
         let cfg = self.current_config();
-        let http = self.http.clone();
+        let http = pick_http_client(&self.http, &self.http_loopback, &cfg.ws_url).clone();
         let cmd_tx = self.cmd_tx.clone();
         self.runtime.spawn(async move {
             let res = upload_attachment_impl(
@@ -867,7 +1124,7 @@ impl DaemonClient {
             return;
         }
         let cfg = self.current_config();
-        let http = self.http.clone();
+        let http = pick_http_client(&self.http, &self.http_loopback, &cfg.ws_url).clone();
         let cmd_tx = self.cmd_tx.clone();
         self.runtime.spawn(async move {
             abort_attachment_upload_impl(&http, &cfg, &cmd_tx, &clean).await;
@@ -882,7 +1139,7 @@ impl DaemonClient {
     ) -> oneshot::Receiver<Result<PathBuf, String>> {
         let (tx, rx) = oneshot::channel();
         let cfg = self.current_config();
-        let http = self.http.clone();
+        let http = pick_http_client(&self.http, &self.http_loopback, &cfg.ws_url).clone();
         let cmd_tx = self.cmd_tx.clone();
         self.runtime.spawn(async move {
             let res = fetch_attachment_thumb_impl(
@@ -906,7 +1163,7 @@ impl DaemonClient {
     ) -> oneshot::Receiver<Result<PathBuf, String>> {
         let (tx, rx) = oneshot::channel();
         let cfg = self.current_config();
-        let http = self.http.clone();
+        let http = pick_http_client(&self.http, &self.http_loopback, &cfg.ws_url).clone();
         let cmd_tx = self.cmd_tx.clone();
         self.runtime.spawn(async move {
             let res =
@@ -977,16 +1234,205 @@ pub fn normalize_ws_url(raw: &str) -> String {
     format!("ws://{host_port}/ws")
 }
 
+async fn perform_ws_e2ee_handshake<S, R>(
+    ws_url: &str,
+    pinned_pk: Option<&str>,
+    relay_client_kp: Option<&ClientKeyPair>,
+    ws_sink: &mut S,
+    ws_read: &mut R,
+    upg_id: &str,
+) -> Result<(NkV2Session, String, String), String>
+where
+    S: futures_util::Sink<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
+    R: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    if is_relay_ws_url(ws_url) {
+        let kp = relay_client_kp
+            .cloned()
+            .unwrap_or_else(ClientKeyPair::load_or_generate);
+        loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return Err(t("中继握手超时", "Relay handshake timed out").into());
+            }
+            let msg = tokio::time::timeout(rem, ws_read.next())
+                .await
+                .map_err(|_| t("中继握手超时", "Relay handshake timed out").to_string())?
+                .ok_or_else(|| {
+                    t("中继握手时连接关闭", "Connection closed during relay handshake").to_string()
+                })?
+                .map_err(|e| format!("{}: {e}", t("中继读取错误", "Relay read error")))?;
+            let txt = match msg {
+                Message::Text(s) => s.to_string(),
+                Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
+                Message::Ping(p) => {
+                    let _ = ws_sink.send(Message::Pong(p)).await;
+                    continue;
+                }
+                Message::Pong(_) => continue,
+                _ => return Err(t("中继握手通道关闭", "Relay handshake channel closed").into()),
+            };
+            #[derive(Deserialize)]
+            #[serde(rename_all = "camelCase")]
+            struct RelayReady {
+                #[serde(default, rename = "type")]
+                kind: String,
+                #[serde(default)]
+                server_id: String,
+                #[serde(default)]
+                pub_key: String,
+                #[serde(default)]
+                error: Option<String>,
+            }
+            let ctrl: RelayReady = serde_json::from_str(&txt).map_err(|e| {
+                format!("{}: {e}", t("中继响应解析失败", "Failed to parse relay frame"))
+            })?;
+            if ctrl.kind == "relay.ready" {
+                let host_pub = ctrl.pub_key.trim();
+                if host_pub.is_empty() {
+                    return Err(t("中继缺少宿主机公钥", "Relay missing host public key").into());
+                }
+                if let Some(p) = pinned_pk {
+                    if !p.trim().is_empty() && p.trim() != host_pub {
+                        return Err(t(
+                            "宿主机公钥指纹不匹配，已拒绝连接（Fail-Closed）",
+                            "Host public key fingerprint mismatch; connection rejected (Fail-Closed)",
+                        )
+                        .into());
+                    }
+                }
+                let session = NkV2Session::from_relay_handshake(&kp, host_pub, &ctrl.server_id)?;
+                return Ok((session, ctrl.server_id, host_pub.to_string()));
+            }
+            if ctrl.kind == "relay.error" || ctrl.kind == "relay.peer_offline" {
+                let err_msg = ctrl
+                    .error
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        t("宿主机当前离线或中继不可达", "Host offline or relay unreachable")
+                            .to_string()
+                    });
+                return Err(err_msg);
+            }
+        }
+    }
+
+    let client_kp = ClientKeyPair::generate();
+    let client_nonce = random_nonce_b64url(32);
+    let upg_params = json!({
+        "clientPubKey": client_kp.pub_b64,
+        "protocol": "nk-v2",
+        "clientNonce": client_nonce,
+    });
+    let upg_payload = serde_json::to_string(&OutgoingRpc {
+        id: upg_id,
+        method: "e2ee.upgrade",
+        params: &upg_params,
+    })
+    .unwrap();
+    ws_sink
+        .send(Message::Text(upg_payload.into()))
+        .await
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                t("发送加密握手失败", "Failed to send encrypted handshake")
+            )
+        })?;
+
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            return Err(t("E2EE 握手超时", "E2EE handshake timed out").into());
+        }
+        let msg = tokio::time::timeout(rem, ws_read.next())
+            .await
+            .map_err(|_| t("E2EE 握手超时", "E2EE handshake timed out").to_string())?
+            .ok_or_else(|| {
+                t("E2EE 握手时连接关闭", "Connection closed during E2EE handshake").to_string()
+            })?
+            .map_err(|e| format!("{}: {e}", t("E2EE 读取错误", "E2EE read error")))?;
+        let txt = match msg {
+            Message::Text(s) => s.to_string(),
+            Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
+            Message::Ping(p) => {
+                let _ = ws_sink.send(Message::Pong(p)).await;
+                continue;
+            }
+            Message::Pong(_) => continue,
+            _ => return Err(t("非文本 E2EE 响应", "Non-text E2EE response").into()),
+        };
+        let env: RpcEnvelope = serde_json::from_str(&txt).map_err(|e| {
+            format!("{}: {e}", t("E2EE 响应解析失败", "Failed to parse E2EE response"))
+        })?;
+        if env.id.as_deref() != Some(upg_id) && env.id.is_some() {
+            continue;
+        }
+        if env.ok != Some(true) {
+            return Err(env
+                .error
+                .unwrap_or_else(|| t("E2EE 握手被拒绝", "E2EE handshake rejected").into()));
+        }
+        let res = env.result.ok_or_else(|| {
+            t("缺少 E2EE 握手结果", "Missing E2EE handshake result").to_string()
+        })?;
+        let proto_ver = res.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+        if proto_ver != "nk-v2" {
+            return Err(format!(
+                "{}: {proto_ver}",
+                t("不支持的 E2EE 协议", "Unsupported E2EE protocol")
+            ));
+        }
+        let host_pub = res
+            .get("hostPubKey")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| t("缺少宿主机公钥", "Missing host public key").to_string())?;
+        if let Some(p) = pinned_pk {
+            if !p.trim().is_empty() && p.trim() != host_pub.trim() {
+                return Err(t(
+                    "宿主机公钥指纹不匹配，已拒绝连接（Fail-Closed）",
+                    "Host public key fingerprint mismatch; connection rejected (Fail-Closed)",
+                )
+                .into());
+            }
+        }
+        let server_id = res
+            .get("serverId")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let server_nonce = res
+            .get("serverNonce")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        if server_nonce.trim().is_empty() {
+            return Err(t(
+                "缺少服务端随机挑战数 serverNonce（Fail-Closed）",
+                "Missing server challenge serverNonce (Fail-Closed)",
+            )
+            .into());
+        }
+        let session = NkV2Session::from_handshake(
+            &client_kp,
+            host_pub,
+            &server_id,
+            &client_nonce,
+            server_nonce,
+        )?;
+        return Ok((session, server_id, host_pub.trim().to_string()));
+    }
+}
+
 async fn exchange_pair_over_encrypted_ws(
     ws_url: &str,
     pinned_pk: Option<&str>,
+    client_kp: &ClientKeyPair,
     body: &Value,
 ) -> Result<PairExchangeResult, String> {
     let dial_url = match url::Url::parse(ws_url) {
         Ok(mut u) => {
-            if (u.path() == "/ws" || u.path().contains("/v1/relay/"))
-                && !u.query().unwrap_or("").contains("e2ee=")
-            {
+            if u.path() == "/ws" && !u.query().unwrap_or("").contains("e2ee=") {
                 u.query_pairs_mut().append_pair("e2ee", "1");
             }
             u.to_string()
@@ -1005,104 +1451,22 @@ async fn exchange_pair_over_encrypted_ws(
     .map_err(|e| format!("{}: {e}", t("无法连接目标主机", "Unable to connect to target host")))?;
 
     let (mut ws_sink, mut ws_read) = ws_stream.split();
-    let client_kp = ClientKeyPair::generate();
-    let client_nonce = random_nonce_b64url(32);
-    let upg_params = json!({
-        "clientPubKey": client_kp.pub_b64,
-        "protocol": "nk-v2",
-        "clientNonce": client_nonce,
-    });
-    let upg_payload = serde_json::to_string(&OutgoingRpc {
-        id: "pair_upg_1",
-        method: "e2ee.upgrade",
-        params: &upg_params,
-    })
-    .unwrap();
-    ws_sink
-        .send(Message::Text(upg_payload.into()))
-        .await
-        .map_err(|e| {
-            format!(
-                "{}: {e}",
-                t("发送加密握手失败", "Failed to send encrypted handshake")
-            )
-        })?;
-
-    let msg = tokio::time::timeout(Duration::from_secs(4), ws_read.next())
-        .await
-        .map_err(|_| t("E2EE 配对握手超时", "E2EE pairing handshake timed out").to_string())?
-        .ok_or_else(|| {
-            t(
-                "配对握手连接提前关闭",
-                "Pairing handshake connection closed early",
-            )
-            .to_string()
-        })?
-        .map_err(|e| {
-            format!(
-                "{}: {e}",
-                t("配对握手读取错误", "Pairing handshake read error")
-            )
-        })?;
-    let txt = match msg {
-        Message::Text(s) => s.to_string(),
-        Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
-        _ => {
-            return Err(t(
-                "非文本 E2EE 握手响应",
-                "Non-text E2EE handshake response",
-            )
-            .into())
+    let (mut e2ee, _server_id, host_pub) = match perform_ws_e2ee_handshake(
+        ws_url,
+        pinned_pk,
+        Some(client_kp),
+        &mut ws_sink,
+        &mut ws_read,
+        "pair_upg_1",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ws_sink.close().await;
+            return Err(e);
         }
     };
-    let env: RpcEnvelope = serde_json::from_str(&txt)
-        .map_err(|e| format!("{}: {e}", t("E2EE 响应解析失败", "Failed to parse E2EE response")))?;
-    if env.ok != Some(true) {
-        let _ = ws_sink.close().await;
-        return Err(env
-            .error
-            .unwrap_or_else(|| t("E2EE 握手被拒绝", "E2EE handshake rejected").into()));
-    }
-    let res = env.result.ok_or_else(|| {
-        t("缺少 E2EE 握手结果", "Missing E2EE handshake result").to_string()
-    })?;
-    if res.get("protocol").and_then(|v| v.as_str()).unwrap_or("") != "nk-v2" {
-        let _ = ws_sink.close().await;
-        return Err(t(
-            "目标主机不支持 nk-v2 端到端加密",
-            "Target host does not support nk-v2 E2EE",
-        )
-        .into());
-    }
-    let host_pub = res
-        .get("hostPubKey")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| t("缺少宿主机公钥", "Missing host public key").to_string())?;
-    if let Some(p) = pinned_pk {
-        if !p.trim().is_empty() && p.trim() != host_pub.trim() {
-            let _ = ws_sink.close().await;
-            return Err(t(
-                "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
-                "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
-            )
-            .into());
-        }
-    }
-    let server_id = res.get("serverId").and_then(|v| v.as_str()).unwrap_or("");
-    let server_nonce = res
-        .get("serverNonce")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    if server_nonce.trim().is_empty() {
-        let _ = ws_sink.close().await;
-        return Err(t(
-            "缺少服务端随机挑战数 serverNonce",
-            "Missing server challenge serverNonce",
-        )
-        .into());
-    }
-    let mut e2ee =
-        NkV2Session::from_handshake(&client_kp, host_pub, server_id, &client_nonce, server_nonce)?;
 
     let ex_raw = serde_json::to_vec(&OutgoingRpc {
         id: "pair_ex_1",
@@ -1124,8 +1488,17 @@ async fn exchange_pair_over_encrypted_ws(
             )
         })?;
 
+    let reply_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
     let reply_res = loop {
-        let next_msg = tokio::time::timeout(Duration::from_secs(6), ws_read.next())
+        let rem = reply_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break Err(t(
+                "等待加密配对响应超时",
+                "Timed out waiting for encrypted pairing response",
+            )
+            .to_string());
+        }
+        let next_msg = tokio::time::timeout(rem, ws_read.next())
             .await
             .map_err(|_| {
                 t(
@@ -1167,12 +1540,20 @@ async fn exchange_pair_over_encrypted_ws(
         if rep_env.id.as_deref() != Some("pair_ex_1") {
             continue;
         }
+        let val = rep_env.result.unwrap_or(Value::Null);
         if rep_env.ok != Some(true) {
+            if let Ok(mut pending) = serde_json::from_value::<PairExchangeResult>(val) {
+                if pending.pending_approval {
+                    if pending.host_pub_key.as_deref().unwrap_or("").trim().is_empty() {
+                        pending.host_pub_key = Some(host_pub.clone());
+                    }
+                    break Ok(pending);
+                }
+            }
             break Err(rep_env
                 .error
                 .unwrap_or_else(|| t("配对被拒绝", "Pairing rejected").into()));
         }
-        let val = rep_env.result.unwrap_or(Value::Null);
         let mut parsed: PairExchangeResult = serde_json::from_value(val).map_err(|e| {
             format!(
                 "{}: {e}",
@@ -1180,7 +1561,7 @@ async fn exchange_pair_over_encrypted_ws(
             )
         })?;
         if parsed.host_pub_key.as_deref().unwrap_or("").trim().is_empty() {
-            parsed.host_pub_key = Some(host_pub.trim().to_string());
+            parsed.host_pub_key = Some(host_pub.clone());
         }
         break Ok(parsed);
     };
@@ -1238,6 +1619,9 @@ async fn upload_attachment_impl(
         .await
         .map_err(|e| format!("{}: {e}", t("读取文件属性失败", "Failed to read file metadata")))?;
     let file_size = meta.len() as i64;
+    if file_size == 0 {
+        return Err(t("附件为空文件（0 字节），无法上传", "Attachment file is empty (0 bytes)").into());
+    }
     if file_size > 512 * 1024 * 1024 {
         return Err(t(
             "附件超过 512 MiB 上限",
@@ -1313,12 +1697,13 @@ async fn upload_attachment_impl(
                 urlencoding_simple(&name),
                 urlencoding_simple(kind)
             );
+            let timeout_secs = (180 + (file_size / (1024 * 1024)).max(0) as u64).clamp(180, 900);
             let mut req = http
                 .post(&url)
                 .header("Content-Type", "application/octet-stream")
                 .header("X-Milo-Upload-Mode", "raw")
                 .header("Content-Length", file_size.to_string())
-                .timeout(Duration::from_secs(180))
+                .timeout(Duration::from_secs(timeout_secs))
                 .body(reqwest::Body::wrap_stream(stream));
             if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
                 req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
@@ -1361,6 +1746,15 @@ async fn upload_attachment_impl(
                             "Attachment size exceeds host 512 MiB limit",
                         )
                         .into());
+                    } else if status.is_client_error() {
+                        let detail = resp
+                            .json::<UploadResp>()
+                            .await
+                            .ok()
+                            .and_then(|p| p.error)
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("HTTP {}", status.as_u16()));
+                        return Err(detail);
                     }
                 }
                 Err(_) => {
@@ -1441,12 +1835,17 @@ async fn upload_attachment_impl(
                 format!("{}: {e}", t("上传响应无效", "Invalid upload response"))
             })?;
             if parsed.ok {
+                let lp = parsed.local_path.unwrap_or_default();
+                let dp = parsed.download_path.unwrap_or_default();
+                if lp.trim().is_empty() && dp.trim().is_empty() {
+                    return Err(t("上传响应缺少文件路径", "Upload response missing file path").into());
+                }
                 let final_sz = parsed.size_bytes.unwrap_or(file_size);
                 on_progress(final_sz, final_sz);
                 return Ok(UploadedAttachment {
                     file_name: parsed.file_name.unwrap_or(name),
-                    local_path: parsed.local_path.unwrap_or_default(),
-                    download_path: parsed.download_path.unwrap_or_default(),
+                    local_path: lp,
+                    download_path: dp,
                     size_bytes: final_sz,
                     mime_type: parsed.mime_type.unwrap_or_default(),
                 });
@@ -1479,10 +1878,10 @@ async fn fetch_attachment_thumb_impl(
     dest_path: &Path,
     max_dim: u32,
 ) -> Result<PathBuf, String> {
-    if dest_path.is_file()
-        && fs::metadata(dest_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
+    if tokio::fs::metadata(dest_path)
+        .await
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
     {
         return Ok(dest_path.to_path_buf());
     }
@@ -1556,12 +1955,14 @@ async fn fetch_attachment_thumb_impl(
     if bytes.is_empty() {
         return Err(t("缩略图为空", "Thumbnail is empty").into());
     }
-    tokio::fs::write(&part_path, &bytes)
-        .await
-        .map_err(|e| format!("{}: {e}", t("写入缩略图失败", "Failed to write thumbnail")))?;
-    tokio::fs::rename(&part_path, dest_path)
-        .await
-        .map_err(|e| format!("{}: {e}", t("保存缩略图失败", "Failed to save thumbnail")))?;
+    if let Err(e) = tokio::fs::write(&part_path, &bytes).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("{}: {e}", t("写入缩略图失败", "Failed to write thumbnail")));
+    }
+    if let Err(e) = tokio::fs::rename(&part_path, dest_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!("{}: {e}", t("保存缩略图失败", "Failed to save thumbnail")));
+    }
     if rpc_dur_ms > 0 {
         let _ = tokio::fs::write(&dur_path, rpc_dur_ms.to_string()).await;
     }
@@ -1575,10 +1976,10 @@ async fn download_attachment_impl(
     download_path_or_name: &str,
     dest_path: &Path,
 ) -> Result<PathBuf, String> {
-    if dest_path.is_file()
-        && fs::metadata(dest_path)
-            .map(|m| m.len() > 0)
-            .unwrap_or(false)
+    if tokio::fs::metadata(dest_path)
+        .await
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
     {
         return Ok(dest_path.to_path_buf());
     }
@@ -1598,17 +1999,29 @@ async fn download_attachment_impl(
         }
         if let Ok(mut resp) = req.send().await {
             if resp.status().is_success() {
+                let expected_len = resp.content_length();
                 if let Ok(mut out) = tokio::fs::File::create(&part_path).await {
                     let mut total: u64 = 0;
                     let mut ok_stream = true;
-                    while let Ok(Some(chunk)) = resp.chunk().await {
-                        total += chunk.len() as u64;
-                        if total > 512 * 1024 * 1024 || out.write_all(&chunk).await.is_err() {
-                            ok_stream = false;
-                            break;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                total += chunk.len() as u64;
+                                if total > 512 * 1024 * 1024 || out.write_all(&chunk).await.is_err()
+                                {
+                                    ok_stream = false;
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(_) => {
+                                ok_stream = false;
+                                break;
+                            }
                         }
                     }
-                    if ok_stream && out.flush().await.is_ok() {
+                    let size_ok = total > 0 && expected_len.map(|e| e == total).unwrap_or(true);
+                    if ok_stream && size_ok && out.flush().await.is_ok() {
                         drop(out);
                         if tokio::fs::rename(&part_path, dest_path).await.is_ok() {
                             return Ok(dest_path.to_path_buf());
@@ -1654,12 +2067,16 @@ async fn download_attachment_impl(
             .get("dataBase64")
             .and_then(|v| v.as_str())
             .unwrap_or("");
-        let chunk = STANDARD.decode(b64).map_err(|e| {
-            format!(
-                "{}: {e}",
-                t("附件分片解码失败", "Failed to decode attachment chunk")
-            )
-        })?;
+        let chunk = match STANDARD.decode(b64) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!(
+                    "{}: {e}",
+                    t("附件分片解码失败", "Failed to decode attachment chunk")
+                ));
+            }
+        };
         if offset + chunk.len() as i64 > 512 * 1024 * 1024 {
             let _ = tokio::fs::remove_file(&part_path).await;
             return Err(t(
@@ -1669,20 +2086,26 @@ async fn download_attachment_impl(
             .into());
         }
         if !chunk.is_empty() {
-            out.write_all(&chunk).await.map_err(|e| {
-                format!(
+            if let Err(e) = out.write_all(&chunk).await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!(
                     "{}: {e}",
                     t("写入附件缓存失败", "Failed to write attachment cache")
-                )
-            })?;
+                ));
+            }
             offset += chunk.len() as i64;
         }
         let total = val.get("totalBytes").and_then(|v| v.as_i64()).unwrap_or(0);
         let eof = val.get("eof").and_then(|v| v.as_bool()).unwrap_or(false);
         if eof || (chunk.is_empty() && total <= offset) {
-            out.flush()
-                .await
-                .map_err(|e| format!("{}: {e}", t("刷盘失败", "Failed to flush file")))?;
+            if offset == 0 {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(t("下载附件为空", "Downloaded attachment is empty").into());
+            }
+            if let Err(e) = out.flush().await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err(format!("{}: {e}", t("刷盘失败", "Failed to flush file")));
+            }
             break;
         }
         if chunk.is_empty() {
@@ -1691,10 +2114,142 @@ async fn download_attachment_impl(
         }
     }
     drop(out);
-    tokio::fs::rename(&part_path, dest_path)
-        .await
-        .map_err(|e| format!("{}: {e}", t("保存下载文件失败", "Failed to save downloaded file")))?;
+    if let Err(e) = tokio::fs::rename(&part_path, dest_path).await {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!(
+            "{}: {e}",
+            t("保存下载文件失败", "Failed to save downloaded file")
+        ));
+    }
     Ok(dest_path.to_path_buf())
+}
+
+// ============================================================================
+// Parallel Pairing Helpers, Backoff & Single-Pass Browser Frame Fast-Path
+// ============================================================================
+
+async fn probe_candidate_reachable(
+    http: &reqwest::Client,
+    http_lb: &reqwest::Client,
+    ws_url: &str,
+) -> bool {
+    let is_relay = ws_url.contains("/v1/relay/");
+    if is_relay {
+        // Give direct LAN / Tailscale endpoints a brief head-start before racing Relay
+        tokio::time::sleep(Duration::from_millis(180)).await;
+    }
+    if can_use_direct_http_transport(ws_url) {
+        let base_http = derive_http_base(ws_url);
+        let url = format!("{base_http}/v1/health");
+        let client = pick_http_client(http, http_lb, &url);
+        return match client
+            .get(&url)
+            .timeout(Duration::from_millis(2500))
+            .send()
+            .await
+        {
+            Ok(resp) => resp.status().is_success(),
+            Err(_) => false,
+        };
+    }
+    let Ok(u) = url::Url::parse(ws_url) else {
+        return false;
+    };
+    let Some(host) = u.host_str() else {
+        return false;
+    };
+    let port = u
+        .port()
+        .unwrap_or_else(|| if u.scheme().eq_ignore_ascii_case("wss") { 443 } else { 80 });
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    tokio::time::timeout(
+        Duration::from_millis(2500),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .map(|r| r.is_ok())
+    .unwrap_or(false)
+}
+
+async fn attempt_pair_exchange(
+    http: &reqwest::Client,
+    http_lb: &reqwest::Client,
+    ws_url: &str,
+    pinned_pk: Option<&str>,
+    client_kp: &ClientKeyPair,
+    body: &Value,
+) -> Result<PairExchangeResult, String> {
+    if can_use_direct_http_transport(ws_url) {
+        let base_http = derive_http_base(ws_url);
+        let url = format!("{base_http}/v1/pair/exchange");
+        let client = pick_http_client(http, http_lb, &url);
+        let mut req = client
+            .post(&url)
+            .json(body)
+            .timeout(Duration::from_secs(6));
+        if let Some(tok) = effective_bearer_token(ws_url, None) {
+            req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        match req.send().await {
+            Ok(resp) => resp.json::<PairExchangeResult>().await.map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    t("解析配对响应失败", "Failed to parse pairing response")
+                )
+            }),
+            Err(e) => Err(format!(
+                "{}: {e}",
+                t("连接目标主机失败", "Failed to connect to target host")
+            )),
+        }
+    } else {
+        exchange_pair_over_encrypted_ws(ws_url, pinned_pk, client_kp, body).await
+    }
+}
+
+/// Capped exponential backoff schedule (`1s -> 2s -> 4s -> 8s -> 15s`) with bounded jitter.
+pub(crate) fn compute_reconnect_backoff_ms(attempt: u32, jitter_unit: f64) -> u64 {
+    const STEPS_MS: [u64; 5] = [1_000, 2_000, 4_000, 8_000, 15_000];
+    let base = STEPS_MS[(attempt as usize).min(STEPS_MS.len() - 1)] as f64;
+    let clamped = jitter_unit.clamp(0.0, 1.0);
+    // ±10% jitter, strictly capped at 15s
+    let factor = 0.90 + clamped * 0.20;
+    (base * factor).round().clamp(900.0, 15_000.0) as u64
+}
+
+fn next_reconnect_delay(attempt: &mut u32) -> Duration {
+    use rand::Rng;
+    let jitter: f64 = rand::thread_rng().gen_range(0.0..=1.0);
+    let ms = compute_reconnect_backoff_ms(*attempt, jitter);
+    *attempt = attempt.saturating_add(1);
+    Duration::from_millis(ms)
+}
+
+/// Parses flat `{"type":"browser.frame",...}` payloads in a single JSON pass without first
+/// decoding (and discarding the huge base64 JPEG in) `RpcEnvelope`.
+pub(crate) fn try_parse_flat_browser_frame(plain: &[u8]) -> Option<BrowserFrameEvent> {
+    let mut i = 0;
+    while i < plain.len() && plain[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let slice = &plain[i..];
+    if !(slice.starts_with(b"{\"type\":\"browser.frame\"")
+        || slice.starts_with(b"{\"type\": \"browser.frame\""))
+    {
+        return None;
+    }
+    let head = &slice[..slice.len().min(128)];
+    if head
+        .windows(b"\"browserFrame\"".len())
+        .any(|w| w == b"\"browserFrame\"")
+    {
+        return None;
+    }
+    serde_json::from_slice::<BrowserFrameEvent>(slice).ok()
 }
 
 // ============================================================================
@@ -1725,23 +2280,25 @@ async fn run_connection_loop(
 
     let mut req_counter: u64 = 0;
     let mut last_rev: u64 = 0;
+    let mut last_state_hash = String::new();
     let mut last_server_id = String::new();
+    let mut reconnect_attempt: u32 = 0;
 
     loop {
-        // Auto-start local milod if targeting loopback
+        // Auto-start local milod only if targeting default loopback port 8787
         if let Ok(u) = url::Url::parse(&cfg.ws_url) {
             if is_loopback_host(u.host_str()) {
                 let port = u.port().unwrap_or(8787);
-                let _ = supervisor.ensure_running(&http, port).await;
+                if port == 8787 {
+                    let _ = supervisor.ensure_running(&http, port).await;
+                }
             }
         }
 
-        // Build dial URL with ?e2ee=1
+        // Build dial URL with ?e2ee=1 for direct /ws (relay uses /v1/relay/client?serverId=...)
         let dial_url = match url::Url::parse(&cfg.ws_url) {
             Ok(mut u) => {
-                if (u.path() == "/ws" || u.path().contains("/v1/relay/"))
-                    && !u.query().unwrap_or("").contains("e2ee=")
-                {
+                if u.path() == "/ws" && !u.query().unwrap_or("").contains("e2ee=") {
                     u.query_pairs_mut().append_pair("e2ee", "1");
                 }
                 u.to_string()
@@ -1758,7 +2315,19 @@ async fn run_connection_loop(
                     host_info: None,
                     status_message: format!("{}: {e}", t("无效地址", "Invalid address")),
                 });
-                if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                let delay = next_reconnect_delay(&mut reconnect_attempt);
+                if !wait_or_handle_idle_for(
+                    &mut cmd_rx,
+                    &mut cfg,
+                    &shared_cfg,
+                    &mut last_rev,
+                    &mut last_state_hash,
+                    &mut last_server_id,
+                    &mut reconnect_attempt,
+                    delay,
+                )
+                .await
+                {
                     return;
                 }
                 continue;
@@ -1786,7 +2355,19 @@ async fn run_connection_loop(
                     host_info: None,
                     status_message: format!("{} ({e})", t("等待守护进程", "Waiting for daemon")),
                 });
-                if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                let delay = next_reconnect_delay(&mut reconnect_attempt);
+                if !wait_or_handle_idle_for(
+                    &mut cmd_rx,
+                    &mut cfg,
+                    &shared_cfg,
+                    &mut last_rev,
+                    &mut last_state_hash,
+                    &mut last_server_id,
+                    &mut reconnect_attempt,
+                    delay,
+                )
+                .await
+                {
                     return;
                 }
                 continue;
@@ -1800,7 +2381,19 @@ async fn run_connection_loop(
                     status_message: t("连接超时，正在重试…", "Connection timed out, retrying…")
                         .into(),
                 });
-                if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                let delay = next_reconnect_delay(&mut reconnect_attempt);
+                if !wait_or_handle_idle_for(
+                    &mut cmd_rx,
+                    &mut cfg,
+                    &shared_cfg,
+                    &mut last_rev,
+                    &mut last_state_hash,
+                    &mut last_server_id,
+                    &mut reconnect_attempt,
+                    delay,
+                )
+                .await
+                {
                     return;
                 }
                 continue;
@@ -1809,103 +2402,21 @@ async fn run_connection_loop(
 
         let (mut ws_sink, mut ws_read) = ws_stream.split();
 
-        // Step 1: Fail-Closed Noise_NK-v2 E2EE Upgrade
-        let client_kp = ClientKeyPair::generate();
-        let client_nonce = random_nonce_b64url(32);
+        // Step 1: Fail-Closed Noise_NK-v2 E2EE Upgrade (or Relay v2 handshake)
         req_counter += 1;
         let upg_id = format!("rpc_{req_counter}");
-        let upg_params = json!({
-            "clientPubKey": client_kp.pub_b64,
-            "protocol": "nk-v2",
-            "clientNonce": client_nonce,
-        });
-        let upg_payload = serde_json::to_string(&OutgoingRpc {
-            id: &upg_id,
-            method: "e2ee.upgrade",
-            params: &upg_params,
-        })
-        .unwrap();
-
-        if ws_sink.send(Message::Text(upg_payload.into())).await.is_err() {
-            if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
-                return;
-            }
-            continue;
-        }
-
-        let nk_result: Result<(NkV2Session, String), String> = async {
-            let msg = tokio::time::timeout(Duration::from_secs(3), ws_read.next())
-                .await
-                .map_err(|_| t("E2EE 握手超时", "E2EE handshake timed out").to_string())?
-                .ok_or_else(|| {
-                    t("E2EE 握手时连接关闭", "Connection closed during E2EE handshake").to_string()
-                })?
-                .map_err(|e| format!("{}: {e}", t("E2EE 读取错误", "E2EE read error")))?;
-            let txt = match msg {
-                Message::Text(s) => s.to_string(),
-                Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
-                _ => return Err(t("非文本 E2EE 响应", "Non-text E2EE response").into()),
-            };
-            let env: RpcEnvelope = serde_json::from_str(&txt).map_err(|e| {
-                format!("{}: {e}", t("E2EE 响应解析失败", "Failed to parse E2EE response"))
-            })?;
-            if env.ok != Some(true) {
-                return Err(env
-                    .error
-                    .unwrap_or_else(|| t("E2EE 握手被拒绝", "E2EE handshake rejected").into()));
-            }
-            let res = env.result.ok_or_else(|| {
-                t("缺少 E2EE 握手结果", "Missing E2EE handshake result").to_string()
-            })?;
-            let proto_ver = res.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-            if proto_ver != "nk-v2" {
-                return Err(format!(
-                    "{}: {proto_ver}",
-                    t("不支持的 E2EE 协议", "Unsupported E2EE protocol")
-                ));
-            }
-            let host_pub = res
-                .get("hostPubKey")
-                .and_then(|v| v.as_str())
-                .ok_or_else(|| t("缺少宿主机公钥", "Missing host public key").to_string())?;
-            if let Some(ref pinned) = cfg.pinned_host_pub_key {
-                if !pinned.trim().is_empty() && pinned.trim() != host_pub.trim() {
-                    return Err(t(
-                        "宿主机公钥指纹不匹配，已拒绝连接（Fail-Closed）",
-                        "Host public key fingerprint mismatch; connection rejected (Fail-Closed)",
-                    )
-                    .into());
-                }
-            }
-            let server_id = res
-                .get("serverId")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let server_nonce = res
-                .get("serverNonce")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            if server_nonce.trim().is_empty() {
-                return Err(t(
-                    "缺少服务端随机挑战数 serverNonce（Fail-Closed）",
-                    "Missing server challenge serverNonce (Fail-Closed)",
-                )
-                .into());
-            }
-            let session = NkV2Session::from_handshake(
-                &client_kp,
-                host_pub,
-                &server_id,
-                &client_nonce,
-                server_nonce,
-            )?;
-            Ok((session, server_id))
-        }
+        let nk_result = perform_ws_e2ee_handshake(
+            &cfg.ws_url,
+            cfg.pinned_host_pub_key.as_deref(),
+            None,
+            &mut ws_sink,
+            &mut ws_read,
+            &upg_id,
+        )
         .await;
 
-        let (mut e2ee, server_id) = match nk_result {
-            Ok(pair) => pair,
+        let (mut e2ee, server_id, _host_pub) = match nk_result {
+            Ok(triple) => triple,
             Err(err_msg) => {
                 let _ = ws_sink.close().await;
                 connected_flag.store(false, Ordering::Relaxed);
@@ -1915,7 +2426,19 @@ async fn run_connection_loop(
                     host_info: None,
                     status_message: err_msg,
                 });
-                if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                let delay = next_reconnect_delay(&mut reconnect_attempt);
+                if !wait_or_handle_idle_for(
+                    &mut cmd_rx,
+                    &mut cfg,
+                    &shared_cfg,
+                    &mut last_rev,
+                    &mut last_state_hash,
+                    &mut last_server_id,
+                    &mut reconnect_attempt,
+                    delay,
+                )
+                .await
+                {
                     return;
                 }
                 continue;
@@ -1924,13 +2447,14 @@ async fn run_connection_loop(
 
         if !last_server_id.is_empty() && !server_id.is_empty() && last_server_id != server_id {
             last_rev = 0;
+            last_state_hash.clear();
         }
         if !server_id.is_empty() {
             last_server_id = server_id;
         }
         let safety_code = e2ee.safety_code.clone();
 
-        // Step 1.5: On non-loopback ws://, authenticate deviceToken exclusively inside nk-v2 E2EE!
+        // Step 1.5: On non-loopback ws:// or Relay v2, authenticate deviceToken exclusively inside E2EE!
         if !can_use_direct_http_transport(&cfg.ws_url) {
             if let Some(tok) = cfg
                 .device_token
@@ -1947,16 +2471,37 @@ async fn run_connection_loop(
                     params: &auth_params,
                 })
                 .unwrap();
-                let Ok(sealed_auth) = e2ee.seal_frame(&auth_raw) else {
-                    let _ = ws_sink.close().await;
-                    continue;
+                let auth_send_ok = match e2ee.seal_frame(&auth_raw) {
+                    Ok(sealed_auth) => ws_sink.send(Message::Text(sealed_auth.into())).await.is_ok(),
+                    Err(_) => false,
                 };
-                if ws_sink.send(Message::Text(sealed_auth.into())).await.is_err() {
+                if !auth_send_ok {
+                    let _ = ws_sink.close().await;
+                    let delay = next_reconnect_delay(&mut reconnect_attempt);
+                    if !wait_or_handle_idle_for(
+                        &mut cmd_rx,
+                        &mut cfg,
+                        &shared_cfg,
+                        &mut last_rev,
+                        &mut last_state_hash,
+                        &mut last_server_id,
+                        &mut reconnect_attempt,
+                        delay,
+                    )
+                    .await
+                    {
+                        return;
+                    }
                     continue;
                 }
+                let auth_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
                 let auth_check: Result<(), String> = async {
                     loop {
-                        let msg = tokio::time::timeout(Duration::from_secs(4), ws_read.next())
+                        let rem = auth_deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if rem.is_zero() {
+                            return Err(t("加密身份认证超时", "Encrypted authentication timed out").to_string());
+                        }
+                        let msg = tokio::time::timeout(rem, ws_read.next())
                             .await
                             .map_err(|_| {
                                 t("加密身份认证超时", "Encrypted authentication timed out")
@@ -2027,7 +2572,19 @@ async fn run_connection_loop(
                         host_info: None,
                         status_message: auth_err,
                     });
-                    if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+                    let delay = next_reconnect_delay(&mut reconnect_attempt);
+                    if !wait_or_handle_idle_for(
+                        &mut cmd_rx,
+                        &mut cfg,
+                        &shared_cfg,
+                        &mut last_rev,
+                        &mut last_state_hash,
+                        &mut last_server_id,
+                        &mut reconnect_attempt,
+                        delay,
+                    )
+                    .await
+                    {
                         return;
                     }
                     continue;
@@ -2035,33 +2592,60 @@ async fn run_connection_loop(
             }
         }
 
-        // Step 2: Send encrypted `hello`
+        // Step 2: Send encrypted `hello` with lastRev + stateHash
         req_counter += 1;
         let hello_id = format!("rpc_{req_counter}");
-        let hello_params = json!({ "lastRev": last_rev });
+        let hello_params = json!({
+            "lastRev": last_rev,
+            "stateHash": last_state_hash,
+        });
         let hello_raw = serde_json::to_vec(&OutgoingRpc {
             id: &hello_id,
             method: "hello",
             params: &hello_params,
         })
         .unwrap();
-        let Ok(sealed_hello) = e2ee.seal_frame(&hello_raw) else {
-            let _ = ws_sink.close().await;
-            continue;
+        let hello_send_ok = match e2ee.seal_frame(&hello_raw) {
+            Ok(sealed_hello) => ws_sink.send(Message::Text(sealed_hello.into())).await.is_ok(),
+            Err(_) => false,
         };
-        if ws_sink.send(Message::Text(sealed_hello.into())).await.is_err() {
+        if !hello_send_ok {
+            let _ = ws_sink.close().await;
+            let delay = next_reconnect_delay(&mut reconnect_attempt);
+            if !wait_or_handle_idle_for(
+                &mut cmd_rx,
+                &mut cfg,
+                &shared_cfg,
+                &mut last_rev,
+                &mut last_state_hash,
+                &mut last_server_id,
+                &mut reconnect_attempt,
+                delay,
+            )
+            .await
+            {
+                return;
+            }
             continue;
         }
 
         // Active encrypted session loop
+        const CHUNK_COALESCE_MS: u64 = 24;
         let mut pending: HashMap<String, (oneshot::Sender<Result<Value, String>>, tokio::time::Instant)> =
             HashMap::new();
         let mut chunks = ChunkBuffers::default();
-        let mut chunk_tick = tokio::time::interval(Duration::from_millis(24));
-        chunk_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut ping_tick = tokio::time::interval(Duration::from_secs(20));
+        // On-demand armed Sleep: ZERO timer wakeups when idle, 24ms coalescing window while streaming!
+        let chunk_sleep = tokio::time::sleep(Duration::from_secs(3600));
+        tokio::pin!(chunk_sleep);
+        let mut chunk_armed = false;
+        let mut ping_tick = tokio::time::interval(Duration::from_secs(18));
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut resync_in_flight = false;
+        let mut watchdog_tick = tokio::time::interval(Duration::from_secs(2));
+        watchdog_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut awaiting_initial_hello: Option<tokio::time::Instant> = Some(tokio::time::Instant::now());
+        let mut resync_in_flight_since: Option<tokio::time::Instant> = None;
+        let mut last_inbound_at = tokio::time::Instant::now();
+        let mut ping_sent_at: Option<tokio::time::Instant> = None;
         let mut should_exit = false;
         let mut need_reconnect_now = false;
         let mut disconnect_reason: Option<String> = None;
@@ -2072,6 +2656,8 @@ async fn run_connection_loop(
                     let Some(frame_res) = incoming else {
                         break;
                     };
+                    last_inbound_at = tokio::time::Instant::now();
+                    ping_sent_at = None;
                     let raw_text = match frame_res {
                         Ok(Message::Text(t)) => t.to_string(),
                         Ok(Message::Binary(b)) => match String::from_utf8(b.to_vec()) {
@@ -2090,13 +2676,42 @@ async fn run_connection_loop(
                     // Fail-closed E2EE decryption
                     let plain = match e2ee.open_frame(&raw_text) {
                         Ok(p) => p,
-                        Err(_) => {
+                        Err(e) => {
+                            eprintln!("[milo-desktop] E2EE open_frame error: {e}");
                             let _ = ws_sink.close().await;
                             break;
                         }
                     };
-                    let Ok(env) = serde_json::from_slice::<RpcEnvelope>(&plain) else {
+                    // Fast single-pass parse for flat `browser.frame` frames (avoids parsing huge base64 JPEG twice)
+                    if let Some(bf) = try_parse_flat_browser_frame(&plain) {
+                        emit(DaemonEvent::BrowserFrame(bf));
                         continue;
+                    }
+                    let env = match serde_json::from_slice::<RpcEnvelope>(&plain) {
+                        Ok(e) => e,
+                        Err(e) => {
+                            eprintln!("[milo-desktop] RpcEnvelope decode error: {e}");
+                            if resync_in_flight_since.is_none() {
+                                chunks = ChunkBuffers::default();
+                                chunk_armed = false;
+                                resync_in_flight_since = Some(tokio::time::Instant::now());
+                                req_counter += 1;
+                                let rid = format!("rpc_{req_counter}");
+                                let raw = serde_json::to_vec(&OutgoingRpc {
+                                    id: &rid,
+                                    method: "hello",
+                                    params: &json!({"lastRev": 0}),
+                                }).unwrap();
+                                if let Ok(sealed) = e2ee.seal_frame(&raw) {
+                                    if ws_sink.send(Message::Text(sealed.into())).await.is_err() {
+                                        break;
+                                    }
+                                } else {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                     };
 
                     if env.id.as_deref() == Some(hello_id.as_str()) && env.ok == Some(false) {
@@ -2129,9 +2744,13 @@ async fn run_connection_loop(
                     match env.kind.as_deref().unwrap_or("") {
                         "sync.snapshot" => {
                             chunks = ChunkBuffers::default();
-                            resync_in_flight = false;
+                            chunk_armed = false;
+                            awaiting_initial_hello = None;
+                            resync_in_flight_since = None;
+                            reconnect_attempt = 0;
                             if let Some(snap) = env.snapshot {
                                 last_rev = snap.rev;
+                                last_state_hash = snap.state_hash.clone();
                                 let hi = snap.host_info.clone();
                                 let was = connected_flag.swap(true, Ordering::Relaxed);
                                 emit(DaemonEvent::Snapshot(snap));
@@ -2151,21 +2770,32 @@ async fn run_connection_loop(
                                     continue;
                                 }
                                 let gap = last_rev > 0 && delta.rev > last_rev + 1;
-                                if !gap && !resync_in_flight && delta.rev > last_rev {
+                                let resyncing = resync_in_flight_since.is_some();
+                                if !gap && !resyncing && delta.rev > last_rev {
                                     last_rev = delta.rev;
                                 }
-                                if !gap && !resync_in_flight {
+                                if !gap && !resyncing {
                                     if chunks.push_delta(&delta) {
-                                        // Coalesced into 24ms buffer
+                                        // Arm on-demand 24ms coalescing timer only when first chunk enters buffer
+                                        if !chunk_armed {
+                                            chunk_sleep.as_mut().reset(
+                                                tokio::time::Instant::now()
+                                                    + Duration::from_millis(CHUNK_COALESCE_MS),
+                                            );
+                                            chunk_armed = true;
+                                        }
                                     } else {
+                                        chunk_armed = false;
                                         for flushed in chunks.drain_causal() {
                                             emit(DaemonEvent::Delta(flushed));
                                         }
                                         emit(DaemonEvent::Delta(delta));
                                     }
                                 }
-                                if gap && !resync_in_flight {
-                                    resync_in_flight = true;
+                                if gap && !resyncing {
+                                    chunks = ChunkBuffers::default();
+                                    chunk_armed = false;
+                                    resync_in_flight_since = Some(tokio::time::Instant::now());
                                     req_counter += 1;
                                     let rid = format!("rpc_{req_counter}");
                                     let raw = serde_json::to_vec(&OutgoingRpc {
@@ -2173,13 +2803,20 @@ async fn run_connection_loop(
                                         method: "hello",
                                         params: &json!({"lastRev": 0}),
                                     }).unwrap();
-                                    if let Ok(sealed) = e2ee.seal_frame(&raw) {
-                                        let _ = ws_sink.send(Message::Text(sealed.into())).await;
+                                    let sent = match e2ee.seal_frame(&raw) {
+                                        Ok(sealed) => ws_sink.send(Message::Text(sealed.into())).await.is_ok(),
+                                        Err(_) => false,
+                                    };
+                                    if !sent {
+                                        break;
                                     }
                                 }
                             }
                         }
                         "sync.delta_batch" => {
+                            awaiting_initial_hello = None;
+                            reconnect_attempt = 0;
+                            chunk_armed = false;
                             for flushed in chunks.drain_causal() {
                                 emit(DaemonEvent::Delta(flushed));
                             }
@@ -2193,6 +2830,7 @@ async fn run_connection_loop(
                                 });
                             }
                             let mut batch_gap = false;
+                            let resyncing = resync_in_flight_since.is_some();
                             if let Some(deltas) = env.deltas {
                                 for d in deltas {
                                     if d.rev > 0 && last_rev > 0 && d.rev <= last_rev {
@@ -2202,16 +2840,18 @@ async fn run_connection_loop(
                                         batch_gap = true;
                                         break;
                                     }
-                                    if !resync_in_flight && d.rev > last_rev {
+                                    if !resyncing && d.rev > last_rev {
                                         last_rev = d.rev;
                                     }
-                                    if !resync_in_flight {
+                                    if !resyncing {
                                         emit(DaemonEvent::Delta(d));
                                     }
                                 }
                             }
-                            if batch_gap && !resync_in_flight {
-                                resync_in_flight = true;
+                            if batch_gap && !resyncing {
+                                chunks = ChunkBuffers::default();
+                                chunk_armed = false;
+                                resync_in_flight_since = Some(tokio::time::Instant::now());
                                 req_counter += 1;
                                 let rid = format!("rpc_{req_counter}");
                                 let raw = serde_json::to_vec(&OutgoingRpc {
@@ -2219,14 +2859,21 @@ async fn run_connection_loop(
                                     method: "hello",
                                     params: &json!({"lastRev": 0}),
                                 }).unwrap();
-                                if let Ok(sealed) = e2ee.seal_frame(&raw) {
-                                    let _ = ws_sink.send(Message::Text(sealed.into())).await;
+                                let sent = match e2ee.seal_frame(&raw) {
+                                    Ok(sealed) => ws_sink.send(Message::Text(sealed.into())).await.is_ok(),
+                                    Err(_) => false,
+                                };
+                                if !sent {
+                                    break;
                                 }
                             }
                         }
                         "notify" => {
-                            for flushed in chunks.drain_causal() {
-                                emit(DaemonEvent::Delta(flushed));
+                            if resync_in_flight_since.is_none() {
+                                chunk_armed = false;
+                                for flushed in chunks.drain_causal() {
+                                    emit(DaemonEvent::Delta(flushed));
+                                }
                             }
                             if let Some(n) = env.notify {
                                 emit(DaemonEvent::Notify(n));
@@ -2236,6 +2883,9 @@ async fn run_connection_loop(
                             if let Some(bf) = env.parse_browser_frame(&plain) {
                                 emit(DaemonEvent::BrowserFrame(bf));
                             }
+                        }
+                        "turn.phase" => {
+                            // Transient lifecycle signal (e.g. model handshake connected).
                         }
                         _ => {}
                     }
@@ -2271,6 +2921,21 @@ async fn run_connection_loop(
                                 break;
                             }
                         }
+                        Some(ClientCommand::FireAndForgetRpc { method, params }) => {
+                            req_counter += 1;
+                            let rid = format!("ff_{req_counter}");
+                            if let Ok(raw) = serde_json::to_vec(&OutgoingRpc {
+                                id: &rid,
+                                method: &method,
+                                params: &params,
+                            }) {
+                                if let Ok(sealed) = e2ee.seal_frame(&raw) {
+                                    if ws_sink.send(Message::Text(sealed.into())).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         Some(ClientCommand::TransientRpc { method, params }) => {
                             if let Ok(raw) = serde_json::to_vec(&OutgoingRpc {
                                 id: "",
@@ -2288,6 +2953,9 @@ async fn run_connection_loop(
                             cfg = new_cfg;
                             *shared_cfg.lock().unwrap() = cfg.clone();
                             last_rev = 0;
+                            last_state_hash.clear();
+                            last_server_id.clear();
+                            reconnect_attempt = 0;
                             need_reconnect_now = true;
                             let _ = ws_sink.close().await;
                             break;
@@ -2299,22 +2967,11 @@ async fn run_connection_loop(
                         }
                     }
                 }
-                _ = chunk_tick.tick() => {
-                    if !chunks.is_empty() {
+                _ = &mut chunk_sleep, if chunk_armed => {
+                    chunk_armed = false;
+                    if resync_in_flight_since.is_none() && !chunks.is_empty() {
                         for flushed in chunks.drain_causal() {
                             emit(DaemonEvent::Delta(flushed));
-                        }
-                    }
-                    // Expire timed-out RPC requests
-                    let now = tokio::time::Instant::now();
-                    let expired: Vec<String> = pending
-                        .iter()
-                        .filter(|(_, (_, deadline))| *deadline <= now)
-                        .map(|(k, _)| k.clone())
-                        .collect();
-                    for k in expired {
-                        if let Some((tx, _)) = pending.remove(&k) {
-                            let _ = tx.send(Err(t("RPC 请求超时", "RPC request timed out").into()));
                         }
                     }
                 }
@@ -2327,17 +2984,63 @@ async fn run_connection_loop(
                         params: &json!({}),
                     }).unwrap();
                     if let Ok(sealed) = e2ee.seal_frame(&raw) {
+                        if ping_sent_at.is_none() {
+                            ping_sent_at = Some(tokio::time::Instant::now());
+                        }
                         if ws_sink.send(Message::Text(sealed.into())).await.is_err() {
                             break;
                         }
                     }
                 }
+                _ = watchdog_tick.tick() => {
+                    let now = tokio::time::Instant::now();
+                    if !pending.is_empty() {
+                        let expired: Vec<String> = pending
+                            .iter()
+                            .filter(|(_, (_, deadline))| *deadline <= now)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in expired {
+                            if let Some((tx, _)) = pending.remove(&k) {
+                                let _ = tx.send(Err(t("RPC 请求超时", "RPC request timed out").into()));
+                            }
+                        }
+                    }
+                    if let Some(t0) = awaiting_initial_hello {
+                        if now.duration_since(t0) > Duration::from_secs(7) {
+                            disconnect_reason = Some(t("同步初始化超时，正在重连…", "Initial sync timed out, reconnecting…").into());
+                            let _ = ws_sink.close().await;
+                            break;
+                        }
+                    }
+                    if let Some(t0) = resync_in_flight_since {
+                        if now.duration_since(t0) > Duration::from_secs(7) {
+                            disconnect_reason = Some(t("增量重同步超时，正在重连…", "Resync timed out, reconnecting…").into());
+                            let _ = ws_sink.close().await;
+                            break;
+                        }
+                    }
+                    if let Some(pt) = ping_sent_at {
+                        if now.duration_since(pt) > Duration::from_secs(12) {
+                            disconnect_reason = Some(t("心跳超时，正在重连…", "Heartbeat timed out, reconnecting…").into());
+                            let _ = ws_sink.close().await;
+                            break;
+                        }
+                    }
+                    if now.duration_since(last_inbound_at) > Duration::from_secs(42) {
+                        disconnect_reason = Some(t("连接无响应，正在重连…", "Connection unresponsive, reconnecting…").into());
+                        let _ = ws_sink.close().await;
+                        break;
+                    }
+                }
             }
         }
 
-        // Flush remaining chunks & fail pending requests on disconnect
-        for flushed in chunks.drain_causal() {
-            emit(DaemonEvent::Delta(flushed));
+        // Flush remaining chunks (unless a resync invalidated them) & fail pending requests on disconnect
+        if resync_in_flight_since.is_none() {
+            for flushed in chunks.drain_causal() {
+                emit(DaemonEvent::Delta(flushed));
+            }
         }
         for (_, (tx, _)) in pending.drain() {
             let _ = tx.send(Err(t("守护进程连接已断开", "Daemon connection lost").into()));
@@ -2360,19 +3063,60 @@ async fn run_connection_loop(
             return;
         }
         if !need_reconnect_now {
-            if !wait_or_handle_idle(&mut cmd_rx, &mut cfg, &shared_cfg).await {
+            let delay = next_reconnect_delay(&mut reconnect_attempt);
+            if !wait_or_handle_idle_for(
+                &mut cmd_rx,
+                &mut cfg,
+                &shared_cfg,
+                &mut last_rev,
+                &mut last_state_hash,
+                &mut last_server_id,
+                &mut reconnect_attempt,
+                delay,
+            )
+            .await
+            {
                 return;
             }
         }
     }
 }
 
+#[cfg(test)]
 async fn wait_or_handle_idle(
     cmd_rx: &mut mpsc::UnboundedReceiver<ClientCommand>,
     cfg: &mut ConnectionConfig,
     shared_cfg: &Arc<Mutex<ConnectionConfig>>,
+    last_rev: &mut u64,
+    last_state_hash: &mut String,
+    last_server_id: &mut String,
 ) -> bool {
-    let sleep = tokio::time::sleep(Duration::from_millis(1500));
+    let mut attempt = 0u32;
+    wait_or_handle_idle_for(
+        cmd_rx,
+        cfg,
+        shared_cfg,
+        last_rev,
+        last_state_hash,
+        last_server_id,
+        &mut attempt,
+        Duration::from_millis(1500),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn wait_or_handle_idle_for(
+    cmd_rx: &mut mpsc::UnboundedReceiver<ClientCommand>,
+    cfg: &mut ConnectionConfig,
+    shared_cfg: &Arc<Mutex<ConnectionConfig>>,
+    last_rev: &mut u64,
+    last_state_hash: &mut String,
+    last_server_id: &mut String,
+    reconnect_attempt: &mut u32,
+    delay: Duration,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
     tokio::pin!(sleep);
     loop {
         tokio::select! {
@@ -2382,10 +3126,15 @@ async fn wait_or_handle_idle(
                     Some(ClientCommand::Rpc { reply, .. }) => {
                         let _ = reply.send(Err(t("守护进程未连接", "Daemon not connected").into()));
                     }
-                    Some(ClientCommand::TransientRpc { .. }) => {}
+                    Some(ClientCommand::FireAndForgetRpc { .. })
+                    | Some(ClientCommand::TransientRpc { .. }) => {}
                     Some(ClientCommand::Reconnect(new_cfg)) => {
                         *cfg = new_cfg;
                         *shared_cfg.lock().unwrap() = cfg.clone();
+                        *last_rev = 0;
+                        last_state_hash.clear();
+                        last_server_id.clear();
+                        *reconnect_attempt = 0;
                         return true;
                     }
                     Some(ClientCommand::Shutdown) | None => return false,
@@ -2416,7 +3165,7 @@ mod tests {
     }
 
     #[test]
-    fn test_effective_bearer_token_blocks_cleartext_remote_ws() {
+    fn test_effective_bearer_token_blocks_cleartext_remote_ws_and_relay() {
         assert_eq!(
             effective_bearer_token("ws://192.168.1.50:8787/ws", Some("secret_tok")),
             None
@@ -2425,5 +3174,100 @@ mod tests {
             effective_bearer_token("wss://demo.trycloudflare.com/ws", Some("secret_tok")),
             Some("secret_tok".to_string())
         );
+        // Untrusted Relay MUST never receive direct HTTP or Authorization Bearer tokens!
+        assert!(!can_use_direct_http_transport(
+            "wss://relay.example.com/v1/relay/client?serverId=srv_1"
+        ));
+        assert_eq!(
+            effective_bearer_token(
+                "wss://relay.example.com/v1/relay/client?serverId=srv_1",
+                Some("secret_tok")
+            ),
+            None
+        );
+        // SSH tunnel loopback with explicit remote deviceToken MUST prefer remote token over local_auth_token!
+        assert_eq!(
+            effective_bearer_token("ws://127.0.0.1:18787/ws", Some("remote_ssh_tok")),
+            Some("remote_ssh_tok".to_string())
+        );
+    }
+
+    #[test]
+    fn test_wait_or_handle_idle_resets_rev_and_server_id_on_reconnect() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let mut cfg = ConnectionConfig {
+                ws_url: "ws://192.168.1.10:8787/ws".into(),
+                device_token: Some("tok_old".into()),
+                pinned_host_pub_key: Some("pk_old".into()),
+            };
+            let shared = Arc::new(Mutex::new(cfg.clone()));
+            let mut last_rev: u64 = 42;
+            let mut last_state_hash = "hash_old".to_string();
+            let mut last_server_id = "srv_old_host".to_string();
+
+            tx.send(ClientCommand::Reconnect(ConnectionConfig {
+                ws_url: "ws://127.0.0.1:8787/ws".into(),
+                device_token: None,
+                pinned_host_pub_key: None,
+            }))
+            .unwrap();
+
+            let keep_running = wait_or_handle_idle(
+                &mut rx,
+                &mut cfg,
+                &shared,
+                &mut last_rev,
+                &mut last_state_hash,
+                &mut last_server_id,
+            )
+            .await;
+
+            assert!(keep_running);
+            assert_eq!(cfg.ws_url, "ws://127.0.0.1:8787/ws");
+            assert_eq!(last_rev, 0, "Host reconnect while idle must reset last_rev to 0");
+            assert!(last_state_hash.is_empty());
+            assert!(
+                last_server_id.is_empty(),
+                "Host reconnect while idle must clear last_server_id"
+            );
+        });
+    }
+
+    #[test]
+    fn test_reconnect_backoff_curve_and_cap() {
+        // Midpoint jitter (0.5 -> factor 1.0) reproduces exact 1s -> 2s -> 4s -> 8s -> 15s curve
+        assert_eq!(compute_reconnect_backoff_ms(0, 0.5), 1_000);
+        assert_eq!(compute_reconnect_backoff_ms(1, 0.5), 2_000);
+        assert_eq!(compute_reconnect_backoff_ms(2, 0.5), 4_000);
+        assert_eq!(compute_reconnect_backoff_ms(3, 0.5), 8_000);
+        assert_eq!(compute_reconnect_backoff_ms(4, 0.5), 15_000);
+        assert_eq!(compute_reconnect_backoff_ms(99, 0.5), 15_000);
+
+        // Jitter stays bounded and strictly capped at 15s
+        assert!(compute_reconnect_backoff_ms(0, 0.0) >= 900);
+        assert!(compute_reconnect_backoff_ms(0, 1.0) <= 1_100);
+        assert!(compute_reconnect_backoff_ms(10, 1.0) <= 15_000);
+    }
+
+    #[test]
+    fn test_try_parse_flat_browser_frame_single_pass() {
+        let flat = br#"{"type":"browser.frame","sessionId":"bot_1","seq":7,"data":"aGVsbG8=","width":390,"height":760}"#;
+        let bf = try_parse_flat_browser_frame(flat).expect("flat browser.frame parsed");
+        assert_eq!(bf.session_id, "bot_1");
+        assert_eq!(bf.seq, 7);
+        assert_eq!(bf.data, "aGVsbG8=");
+
+        // Wrapped browserFrame falls through to RpcEnvelope path
+        let wrapped = br#"{"type":"browser.frame","browserFrame":{"sessionId":"bot_2","seq":8}}"#;
+        assert!(try_parse_flat_browser_frame(wrapped).is_none());
+
+        // Non-browser frames do not match
+        let delta = br#"{"type":"sync.delta","delta":{"kind":"messageChunk","textAppend":"browser.frame"}}"#;
+        assert!(try_parse_flat_browser_frame(delta).is_none());
     }
 }

@@ -10,14 +10,14 @@ public enum SeedData {
 
     public static func effortMeta(_ effort: ReasoningEffort) -> (levelIndex: Int, label: String, hint: String) {
         switch effort {
-        case .NONE: return (0, L("无思考", "Off"), L("关闭推理过程，极速直出结论", "Skip reasoning for fastest direct answers"))
-        case .MINIMAL: return (1, L("极简", "Minimal"), L("仅作最轻量一步确认，极低延迟", "Lightest single-step check with minimal latency"))
-        case .LOW: return (2, L("低", "Low"), L("浅层快速推演，兼顾响应速度与基础检查", "Quick shallow reasoning balancing speed and basic checks"))
-        case .MEDIUM: return (3, L("中", "Medium"), L("均衡规划与常规工程思考预算", "Balanced planning and everyday engineering budget"))
-        case .HIGH: return (4, L("高", "High"), L("深入推演架构细节、边界异常与替代方案", "Deep architectural reasoning, edge cases & alternatives"))
-        case .XHIGH: return (5, L("超高", "Extra High"), L("超深推理预算，系统级架构推演与多步长程验证", "Extra-deep reasoning for system architecture & multi-step verification"))
-        case .MAX: return (6, L("最高", "Max"), L("最大推理预算，全量验证复杂依赖与并发路径", "Maximum budget for complex dependencies & concurrency paths"))
-        case .ULTRA: return (7, L("极限", "Ultra"), L("突破常规限制的极致思考预算，用于极高难度攻坚", "Extreme thinking budget for the hardest problems"))
+        case .NONE: return (0, L("无思考", "Off"), L("关闭推理，极速直出", "Skip reasoning"))
+        case .MINIMAL: return (1, L("极简", "Minimal"), L("轻量一步确认", "Lightest check"))
+        case .LOW: return (2, L("低", "Low"), L("快速浅层推理", "Quick shallow reasoning"))
+        case .MEDIUM: return (3, L("中", "Medium"), L("均衡工程思考", "Balanced reasoning"))
+        case .HIGH: return (4, L("高", "High"), L("深入推演细节", "Deep reasoning"))
+        case .XHIGH: return (5, L("超高", "Extra High"), L("系统级长程推演", "Extended reasoning"))
+        case .MAX: return (6, L("最高", "Max"), L("最大推理预算", "Maximum budget"))
+        case .ULTRA: return (7, L("极限", "Ultra"), L("极致攻坚预算", "Extreme budget"))
         }
     }
 
@@ -28,10 +28,10 @@ public enum SeedData {
 
     public static func permissionMeta(_ perm: ModelPermission) -> (label: String, hint: String) {
         switch perm {
-        case .READ_ONLY: return (L("只读", "Read-Only"), L("只读查看", "Read-only access"))
-        case .APPROVAL: return (L("需审批", "Ask Approval"), L("执行前询问", "Ask before edits or commands"))
-        case .AUTO_EDIT: return (L("自动改写", "Auto Edit"), L("仅当前工作区", "Workspace edits only; no shell"))
-        case .FULL_ACCESS: return (L("完全放权", "Full Access"), L("自动执行命令", "Auto-run edits & shell commands"))
+        case .READ_ONLY: return (L("只读", "Read-Only"), L("仅读取，不改动", "Read-only access"))
+        case .APPROVAL: return (L("需审批", "Ask Approval"), L("改动和命令前确认", "Ask before edits or shell"))
+        case .AUTO_EDIT: return (L("自动编辑", "Auto Edit"), L("仅读改文件，不执行命令", "Edit files only; no shell"))
+        case .FULL_ACCESS: return (L("完全访问", "Full Access"), L("自动读写与执行命令", "Auto-run edits & shell"))
         }
     }
 
@@ -39,19 +39,19 @@ public enum SeedData {
         switch perm {
         case .READ_ONLY: return L("只读", "Read-Only")
         case .APPROVAL: return L("需审批", "Ask")
-        case .AUTO_EDIT: return L("自动改写", "Auto Edit")
-        case .FULL_ACCESS: return L("完全放权", "Full Access")
+        case .AUTO_EDIT: return L("自动编辑", "Auto Edit")
+        case .FULL_ACCESS: return L("完全访问", "Full Access")
         }
     }
 
     public static func worktreeLocationMeta(_ mode: WorktreeLocationMode) -> (label: String, pathHint: String, description: String) {
         switch mode {
         case .CENTRAL_CACHE:
-            return (L("集中托管目录", "Central Cache"), "~/.milo/worktrees/<project>", L("所有项目分叉 worktree 统一收口管理，不污染源码树（推荐）", "Manage all project worktrees centrally without cluttering source trees (Recommended)"))
+            return (L("集中托管", "Central Cache"), "~/.milo/worktrees/<project>", L("统一管理，不污染源码树（推荐）", "Managed centrally; keeps repos clean"))
         case .SIBLING_DIR:
-            return (L("项目同级目录", "Sibling Folder"), "<workspace>/<project>--<branch>", L("紧邻主仓库生成同级目录，适合桌面 IDE 并排打开对比", "Create sibling directories next to the main repo for side-by-side IDE comparison"))
+            return (L("同级目录", "Sibling Folder"), "<workspace>/<project>--<branch>", L("紧邻主仓库生成，便于并排对比", "Next to main repo for side-by-side diff"))
         case .REPO_HIDDEN:
-            return (L("仓库内子目录", "Hidden Repo Subdir"), "<project>/.worktrees", L("收纳在仓库内部隐藏子目录并自动写入本地忽略规则", "Store inside a hidden repo subfolder with automatic local gitignore rules"))
+            return (L("仓库隐藏目录", "Hidden Subdir"), "<project>/.worktrees", L("置于仓库隐藏目录并自动忽略", "Inside hidden repo folder, auto-ignored"))
         }
     }
 

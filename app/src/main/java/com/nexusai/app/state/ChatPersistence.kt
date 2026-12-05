@@ -17,6 +17,7 @@ import com.nexusai.app.model.ChatSession
 import com.nexusai.app.model.ComposerAttachment
 import com.nexusai.app.model.DockBarItem
 import com.nexusai.app.model.DockItemKind
+import com.nexusai.app.model.HapticConnectStyle
 import com.nexusai.app.model.MidTurnSendMode
 import com.nexusai.app.model.MiniProgramScheme
 import com.nexusai.app.model.ModelPermission
@@ -29,6 +30,8 @@ import com.nexusai.app.model.ThemeMode
 import com.nexusai.app.model.UserBubblePreset
 import com.nexusai.app.model.WorkspaceIsolationMode
 import com.nexusai.app.model.WorktreeLocationMode
+import android.os.Handler
+import android.os.Looper
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -41,6 +44,7 @@ import java.io.OutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Dependency-free atomic binary persistence for the 「会话」 workspace:
@@ -49,7 +53,7 @@ import java.util.concurrent.TimeUnit
  */
 object ChatPersistence {
     private const val MAGIC = 0x4D434854 // "MCHT"
-    private const val VERSION = 12
+    private const val VERSION = 14
     private const val FILE_NAME = "chat_workspace_v1.bin"
 
     data class Snapshot(
@@ -86,6 +90,8 @@ object ChatPersistence {
         val pluginEnabledStates: Map<String, Boolean> = emptyMap(),
         val showOtherDevices: Boolean = false,
         val appLanguage: AppLanguage = AppLanguage.ZH_CN,
+        val themeOverrideSystemIsDark: Boolean? = null,
+        val hapticConnectStyle: HapticConnectStyle = HapticConnectStyle.MAGNETIC,
     )
 
     @Volatile
@@ -97,8 +103,20 @@ object ChatPersistence {
     private val saveExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "milo-chat-persistence").apply { isDaemon = true }
     }
+    private val mainHandler: Handler? = runCatching {
+        Looper.getMainLooper()?.let { Handler(it) }
+    }.getOrNull()
     private val scheduleLock = Any()
     private var pendingTask: ScheduledFuture<*>? = null
+    private val dirty = AtomicBoolean(false)
+    private var mainDebounceScheduled = false
+
+    private val debouncedCaptureRunnable = Runnable {
+        synchronized(scheduleLock) {
+            mainDebounceScheduled = false
+        }
+        captureAndEnqueueWriteIfDirty()
+    }
 
     fun init(filesDir: File) {
         val file = File(filesDir, FILE_NAME)
@@ -119,15 +137,53 @@ object ChatPersistence {
         }
     }
 
-    fun scheduleSave() {
+    /**
+     * Marks chat state dirty and schedules a single debounced snapshot capture.
+     * Avoids synchronously deep-copying all sessions/messages on the main thread before debounce fires.
+     */
+    fun scheduleSave(delayMs: Long = 280L) {
         val file = targetFile ?: return
         if (suppressSave) return
-        val snapshot = captureCurrentSnapshot()
+        dirty.set(true)
+        val h = mainHandler
+        if (h != null) {
+            synchronized(scheduleLock) {
+                h.removeCallbacks(debouncedCaptureRunnable)
+                mainDebounceScheduled = true
+                h.postDelayed(debouncedCaptureRunnable, delayMs)
+            }
+        } else {
+            synchronized(scheduleLock) {
+                pendingTask?.cancel(false)
+                pendingTask = saveExecutor.schedule({
+                    if (!dirty.getAndSet(false)) return@schedule
+                    val snapshot = captureCurrentSnapshot()
+                    writeAtomically(file, snapshot)
+                }, delayMs, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
+
+    /** Captures any pending dirty state immediately (e.g., Activity.onStop) and writes atomically on disk thread. */
+    fun flushNow() {
+        val h = mainHandler
         synchronized(scheduleLock) {
+            if (h != null && mainDebounceScheduled) {
+                h.removeCallbacks(debouncedCaptureRunnable)
+                mainDebounceScheduled = false
+            }
             pendingTask?.cancel(false)
-            pendingTask = saveExecutor.schedule({
-                writeAtomically(file, snapshot)
-            }, 220L, TimeUnit.MILLISECONDS)
+            pendingTask = null
+        }
+        captureAndEnqueueWriteIfDirty()
+    }
+
+    private fun captureAndEnqueueWriteIfDirty() {
+        val file = targetFile ?: return
+        if (suppressSave || !dirty.getAndSet(false)) return
+        val snapshot = captureCurrentSnapshot()
+        saveExecutor.execute {
+            writeAtomically(file, snapshot)
         }
     }
 
@@ -182,6 +238,8 @@ object ChatPersistence {
             pluginEnabledStates = AppStore.plugins.associate { it.id to it.isEnabled },
             showOtherDevices = AppStore.showOtherDevices,
             appLanguage = AppStore.appLanguage,
+            themeOverrideSystemIsDark = AppStore.themeOverrideSystemIsDark,
+            hapticConnectStyle = AppStore.hapticConnectStyle,
         )
     }
 
@@ -286,6 +344,16 @@ object ChatPersistence {
         dos.writeBoolean(snap.showOtherDevices)
         // v11: persisted app language preference
         dos.writeLongString(snap.appLanguage.name)
+        // v13: OS dark-mode baseline recorded when manual LIGHT/DARK override was set
+        dos.writeByte(
+            when (snap.themeOverrideSystemIsDark) {
+                null -> -1
+                false -> 0
+                true -> 1
+            },
+        )
+        // v14: persisted model-connected haptic feel style
+        dos.writeLongString(snap.hapticConnectStyle.name)
         dos.flush()
     }
 
@@ -439,8 +507,25 @@ object ChatPersistence {
         } else {
             AppLanguage.ZH_CN
         }
+        val loadedThemeOverrideBaseline: Boolean? = if (version >= 13) {
+            when (dis.readByte().toInt()) {
+                0 -> false
+                1 -> true
+                else -> null
+            }
+        } else {
+            null
+        }
+
+        val loadedHapticConnectStyle = if (version >= 14) {
+            val styleName = dis.readLongString()
+            HapticConnectStyle.entries.firstOrNull { it.name == styleName } ?: HapticConnectStyle.MAGNETIC
+        } else {
+            HapticConnectStyle.MAGNETIC
+        }
 
         HapticsEngine.isEnabled = haptics
+        HapticsEngine.connectStyle = loadedHapticConnectStyle
 
         return Snapshot(
             projects = projects,
@@ -481,6 +566,8 @@ object ChatPersistence {
             pluginEnabledStates = loadedPlugins,
             showOtherDevices = loadedShowOtherDevices,
             appLanguage = loadedAppLanguage,
+            themeOverrideSystemIsDark = loadedThemeOverrideBaseline,
+            hapticConnectStyle = loadedHapticConnectStyle,
         )
     }
 

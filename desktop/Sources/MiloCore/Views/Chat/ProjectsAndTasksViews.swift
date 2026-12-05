@@ -29,7 +29,7 @@ public struct ProjectFormSheetView: View {
     public var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(initialProject == nil ? L("新建研发项目", "New Project") : L("编辑项目", "Edit Project"))
+                Text(initialProject == nil ? L("新建项目", "New Project") : L("编辑项目", "Edit Project"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
                 MiloIconButton(icon: .CLOSE, size: 14, action: onClose)
@@ -37,39 +37,39 @@ public struct ProjectFormSheetView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(L("项目名称", "Project Name")).font(.system(size: MiloTypography.sm, weight: .semibold))
-                TextField(L("例如 milo-native-mac", "e.g. milo-native-mac"), text: $name)
+                TextField(L("项目名", "Project name"), text: $name)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(10)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(L("目标与描述", "Goal & Description")).font(.system(size: MiloTypography.sm, weight: .semibold))
-                TextField(L("简要描述仓库定位或当前里程碑", "Briefly describe the repo or current milestone"), text: $subtitle)
+                Text(L("描述", "Description")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                TextField(L("简要说明（可选）", "Short description (optional)"), text: $subtitle)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(10)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
             }
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L("默认分支", "Default Branch")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                    Text(L("分支", "Branch")).font(.system(size: MiloTypography.sm, weight: .semibold))
                     TextField("main", text: $branch)
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.base))
                         .padding(10)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L("工作区路径（可选）", "Workspace Path (Optional)")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                    Text(L("路径（可选）", "Path (Optional)")).font(.system(size: MiloTypography.sm, weight: .semibold))
                     HStack(spacing: 6) {
                         TextField("~/Workspace/...", text: $workspacePath)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.base))
                             .padding(10)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                         #if canImport(AppKit)
                         Button {
                             let panel = NSOpenPanel()
@@ -84,10 +84,10 @@ public struct ProjectFormSheetView: View {
                             MiloIconView(.FOLDER, size: 15)
                                 .foregroundStyle(palette.textSecondary)
                                 .frame(width: 38, height: 38)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                         }
                         .buttonStyle(.miloPlain)
-                        .help(L("选择本地文件夹", "Choose local folder"))
+                        .help(L("选择文件夹", "Choose folder"))
                         #endif
                     }
                 }
@@ -99,8 +99,8 @@ public struct ProjectFormSheetView: View {
                     .buttonStyle(.miloPlain)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-                Button(initialProject == nil ? L("创建并进入", "Create & Open") : L("保存更改", "Save Changes")) {
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                Button(initialProject == nil ? L("创建", "Create") : L("保存", "Save")) {
                     guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
                     if let initialProject {
                         store.updateProjectAllSettings(
@@ -131,16 +131,19 @@ public struct ProjectFormSheetView: View {
                 .buttonStyle(.miloPlain)
                 .disabled(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 .font(.system(size: MiloTypography.base, weight: .semibold))
-                .foregroundStyle(palette.bgSurface)
+                .foregroundStyle(palette.onAccent)
                 .padding(.horizontal, 16)
                 .frame(height: 36)
-                .background(palette.textPrimary.opacity(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1), in: RoundedRectangle(cornerRadius: 10))
+                .background(palette.accent.opacity(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1), in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
             }
         }
         .padding(20)
         .frame(width: 480)
         .miloSheetChrome()
         .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
             onClose()
             return .handled
         }
@@ -204,48 +207,48 @@ public struct ScheduledTaskFormSheetView: View {
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(L("任务名称", "Task Name")).font(.system(size: MiloTypography.sm, weight: .semibold))
-                TextField(L("例如：每日构建与风险巡检", "e.g. Daily build & risk check"), text: $title)
+                TextField(L("例如：每日构建巡检", "e.g. Daily build check"), text: $title)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(10)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(L("执行指令 Prompt", "Execution Prompt")).font(.system(size: MiloTypography.sm, weight: .semibold))
-                TextField(L("每次触发时自动向目标线程发送的指令…", "Prompt sent automatically to the target thread on each run…"), text: $prompt, axis: .vertical)
+                Text(L("指令", "Prompt")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                TextField(L("触发时发送的指令…", "Prompt to send on trigger…"), text: $prompt, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .lineLimit(3...5)
                     .padding(10)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
             }
 
             HStack(alignment: .top, spacing: 10) {
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L("触发周期", "Cadence")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                    Text(L("周期", "Cadence")).font(.system(size: MiloTypography.sm, weight: .semibold))
                     Picker(L("周期", "Cadence"), selection: $cadence) {
                         Text(L("每天", "Daily")).tag(TaskRepeatCadence.DAILY)
                         Text(L("工作日", "Weekdays")).tag(TaskRepeatCadence.WEEKDAYS)
-                        Text(L("每 4 小时", "Every 4 Hours")).tag(TaskRepeatCadence.FOUR_HOURS)
-                        Text(L("每周一", "Every Monday")).tag(TaskRepeatCadence.WEEKLY)
-                        Text(L("单次执行", "Once")).tag(TaskRepeatCadence.ONCE)
+                        Text(L("每 4 小时", "Every 4h")).tag(TaskRepeatCadence.FOUR_HOURS)
+                        Text(L("每周一", "Mondays")).tag(TaskRepeatCadence.WEEKLY)
+                        Text(L("单次", "Once")).tag(TaskRepeatCadence.ONCE)
                     }
                     .labelsHidden()
                 }
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(L("触发时刻（24 小时制 HH:mm）", "Time (24h HH:mm)")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                    Text(L("时间", "Time")).font(.system(size: MiloTypography.sm, weight: .semibold))
                     TextField("09:00", text: $timeLabel)
                         .textFieldStyle(.plain)
-                        .font(.system(size: MiloTypography.base))
+                        .font(.system(size: MiloTypography.base).monospacedDigit())
                         .padding(10)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10)
+                            RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
                                 .strokeBorder(isTimeLabelValid ? Color.clear : palette.danger, lineWidth: 1)
                         )
                     if !isTimeLabelValid {
-                        Text(L("请输入合法时刻，如 09:00 或 18:30", "Enter a valid time, e.g. 09:00 or 18:30"))
+                        Text(L("格式 HH:mm，如 09:00", "Use HH:mm, e.g. 09:00"))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.danger)
                     }
@@ -253,13 +256,13 @@ public struct ScheduledTaskFormSheetView: View {
             }
 
             VStack(alignment: .leading, spacing: 6) {
-                Text(L("绑定会话线程", "Target Thread")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                Text(L("目标对话", "Target Chat")).font(.system(size: MiloTypography.sm, weight: .semibold))
                 let safeTargetBinding = Binding<String>(
                     get: { sessions.contains(where: { $0.id == targetSessionId }) ? targetSessionId : "__new__" },
                     set: { targetSessionId = $0 }
                 )
-                Picker(L("目标线程", "Target Thread"), selection: safeTargetBinding) {
-                    Text(L("自动新建独立会话线程", "Create new standalone thread")).tag("__new__")
+                Picker(L("目标对话", "Target Chat"), selection: safeTargetBinding) {
+                    Text(L("新建对话", "New Chat")).tag("__new__")
                     ForEach(sessions) { s in
                         Text(MiloL10n.localize(s.title)).tag(s.id)
                     }
@@ -273,8 +276,8 @@ public struct ScheduledTaskFormSheetView: View {
                     .buttonStyle(.miloPlain)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-                Button(L("保存任务", "Save Task")) {
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                Button(L("保存", "Save")) {
                     guard canSave else { return }
                     let normalizedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
                     let normalizedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -298,16 +301,19 @@ public struct ScheduledTaskFormSheetView: View {
                 .buttonStyle(.miloPlain)
                 .disabled(!canSave)
                 .font(.system(size: MiloTypography.base, weight: .semibold))
-                .foregroundStyle(palette.bgSurface)
+                .foregroundStyle(palette.onAccent)
                 .padding(.horizontal, 16)
                 .frame(height: 36)
-                .background(palette.textPrimary.opacity(canSave ? 1 : 0.35), in: RoundedRectangle(cornerRadius: 10))
+                .background(palette.accent.opacity(canSave ? 1 : 0.35), in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
             }
         }
         .padding(20)
         .frame(width: 500)
         .miloSheetChrome()
         .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
             onClose()
             return .handled
         }
@@ -338,7 +344,7 @@ public struct ProjectsHubView: View {
                 if !store.state.sidebarOpen {
                     MiloIconButton(icon: .PANEL_LEFT) { store.toggleSidebar() }
                 }
-                Text(L("项目工作区", "Projects"))
+                Text(L("项目", "Projects"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
                 Button(action: onCreateProject) {
@@ -347,16 +353,21 @@ public struct ProjectsHubView: View {
                         Text(L("新建项目", "New Project"))
                     }
                     .font(.system(size: MiloTypography.base, weight: .semibold))
-                    .foregroundStyle(palette.bgSurface)
+                    .foregroundStyle(palette.onAccent)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
-            .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+            .frame(height: 50)
+            .background {
+                ZStack {
+                    palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                    MiloWindowDragArea()
+                }
+            }
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             ScrollView {
@@ -364,7 +375,7 @@ public struct ProjectsHubView: View {
                     HStack(spacing: 8) {
                         MiloIconView(.SEARCH, size: 15)
                             .foregroundStyle(palette.textMuted)
-                        TextField(L("筛选项目名称或描述…", "Filter projects by name or description…"), text: $filterText)
+                        TextField(L("筛选项目…", "Filter projects…"), text: $filterText)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.base))
                         if !filterText.isEmpty {
@@ -381,15 +392,15 @@ public struct ProjectsHubView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 10)
                     .frame(maxWidth: .infinity)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 11))
-                    .overlay(RoundedRectangle(cornerRadius: 11).strokeBorder(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).strokeBorder(palette.border, lineWidth: 1))
 
                     if projects.isEmpty {
                         MiloSurfaceCard(padding: 36) {
                             VStack(spacing: 12) {
                                 MiloIconView(.FOLDER, size: 28)
                                     .foregroundStyle(palette.textMuted)
-                                Text(store.state.projects.isEmpty ? L("还没有研发项目", "No Projects Yet") : L("未找到匹配「\(filterText)」的项目", "No projects matching \"\(filterText)\""))
+                                Text(store.state.projects.isEmpty ? L("暂无项目", "No Projects") : L("无匹配项目", "No Matching Projects"))
                                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                                     .foregroundStyle(palette.textPrimary)
                                 if store.state.projects.isEmpty {
@@ -433,7 +444,7 @@ public struct ProjectsHubView: View {
                                                     .foregroundStyle(palette.textSecondary)
                                                     .padding(.horizontal, 10)
                                                     .frame(height: 26)
-                                                    .background(palette.bgElevated, in: Capsule())
+                                                    .background(palette.bgElevated, in: Capsule(style: .circular))
                                                 }
 
                                                 Text(proj.subtitle.isEmpty ? proj.workspacePath : proj.subtitle)
@@ -447,11 +458,11 @@ public struct ProjectsHubView: View {
                                         .buttonStyle(.miloPlain)
 
                                         HStack {
-                                            Text(L("\(count) 个活跃线程", count == 1 ? "1 active thread" : "\(count) active threads"))
-                                                .font(.system(size: MiloTypography.sm))
+                                            Text(L("\(count) 个对话", count == 1 ? "1 chat" : "\(count) chats"))
+                                                .font(.system(size: MiloTypography.sm).monospacedDigit())
                                                 .foregroundStyle(palette.textMuted)
                                             Spacer()
-                                            MiloPillButton(title: L("新线程", "New Thread"), icon: .PLUS) {
+                                            MiloPillButton(title: L("新对话", "New Chat"), icon: .PLUS) {
                                                 store.createSession(projectId: proj.id)
                                             }
                                         }
@@ -466,7 +477,7 @@ public struct ProjectsHubView: View {
                 .padding(24)
             }
         }
-        .background(palette.bgChat)
+        .background(palette.bgPrimary)
     }
 }
 
@@ -529,10 +540,10 @@ public struct ProjectOverviewView: View {
                     projectInlineComposer
 
                     HStack {
-                        Text(L("项目会话线程 (\(projectSessions.count))", "Project Threads (\(projectSessions.count))"))
-                            .font(.system(size: MiloTypography.base, weight: .semibold))
+                        Text(L("对话 (\(projectSessions.count))", "Chats (\(projectSessions.count))"))
+                            .font(.system(size: MiloTypography.base, weight: .semibold).monospacedDigit())
                         Spacer()
-                        MiloPillButton(title: L("空白线程", "Blank Thread"), icon: .PLUS) {
+                        MiloPillButton(title: L("新对话", "New Chat"), icon: .PLUS) {
                             store.createSession(projectId: project.id)
                         }
                     }
@@ -542,7 +553,7 @@ public struct ProjectOverviewView: View {
                             Button {
                                 store.selectSession(sess.id)
                             } label: {
-                                MiloSurfaceCard(padding: 16, radius: 12) {
+                                MiloSurfaceCard(padding: 16, radius: MiloRadius.lg) {
                                     HStack {
                                         ProviderLogoView(provider: sess.providerName, size: 16)
                                         Text(MiloL10n.localize(sess.title))
@@ -568,7 +579,7 @@ public struct ProjectOverviewView: View {
                 .padding(24)
             }
         }
-        .background(palette.bgChat)
+        .background(palette.bgPrimary)
         .onAppear { syncDraftFromStore() }
         .onChange(of: project.id) { oldId, _ in
             draftFlushTask?.cancel()
@@ -621,7 +632,7 @@ public struct ProjectOverviewView: View {
                 .foregroundStyle(palette.textSecondary)
                 .padding(.horizontal, 10)
                 .frame(height: 28)
-                .background(palette.bgElevated, in: Capsule())
+                .background(palette.bgElevated, in: Capsule(style: .circular))
 
             Spacer()
 
@@ -645,8 +656,13 @@ public struct ProjectOverviewView: View {
             MiloPillButton(title: L("编辑项目", "Edit Project"), icon: .EDIT) { editing = true }
         }
         .padding(.horizontal, 20)
-        .frame(height: 52)
-        .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+        .frame(height: 50)
+        .background {
+            ZStack {
+                palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                MiloWindowDragArea()
+            }
+        }
         .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
     }
 
@@ -687,7 +703,7 @@ public struct ProjectOverviewView: View {
             }
 
             TextField(
-                L("在「\(project.name)」直接发起一个新研发线程…", "Start a new thread in \"\(project.name)\"…"),
+                L("在「\(project.name)」新建对话…", "Start a chat in \"\(project.name)\"…"),
                 text: Binding(
                     get: { draftText },
                     set: { newVal in
@@ -723,15 +739,17 @@ public struct ProjectOverviewView: View {
                 MiloModelTriggerPill(config: modelConfig, showPermission: true) {
                     showModelPopover.toggle()
                 }
-                .popover(isPresented: $showModelPopover, arrowEdge: .bottom) {
+                .popover(isPresented: $showModelPopover, arrowEdge: .top) {
                     ModelSelectorPopoverView(config: modelConfig, store: store) { prov, mod, eff, perm, fast in
                         store.setActiveSessionModelConfig(providerName: prov, modelName: mod, effort: eff, permission: perm, fastMode: fast)
                     } onClose: {
                         showModelPopover = false
                     }
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
                 }
 
-                MiloPillButton(title: "Plan", icon: .PLAN, isActive: modelConfig.planMode) {
+                MiloPillButton(title: L("计划", "Plan"), icon: .PLAN, isActive: modelConfig.planMode) {
                     store.toggleSessionPlanMode(targetSessionId: nil)
                 }
 
@@ -741,17 +759,18 @@ public struct ProjectOverviewView: View {
                     startChat(draft: draftText, attachments: attachments)
                 } label: {
                     MiloIconView(.SEND_UP, size: 15)
-                        .foregroundStyle(palette.bgSurface)
+                        .foregroundStyle(canStart ? palette.onAccent : palette.textMuted)
                         .frame(width: 34, height: 34)
-                        .background(palette.textPrimary.opacity(canStart ? 1 : 0.35), in: Circle())
+                        .background(canStart ? palette.accent : palette.bgElevated, in: Circle())
                 }
                 .buttonStyle(.miloPlain)
                 .disabled(!canStart)
             }
         }
         .padding(14)
-        .background(palette.composerBg, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 20, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+        .background(palette.composerBg, in: RoundedRectangle(cornerRadius: MiloRadius.xl, style: .circular))
+        .overlay(RoundedRectangle(cornerRadius: MiloRadius.xl, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
+        .miloShadow(.floating, isDark: palette.isDark)
     }
 
     private func startChat(draft: String, attachments: [ComposerAttachment]) {
@@ -809,16 +828,21 @@ public struct ScheduledTasksView: View {
                         Text(L("新建任务", "New Task"))
                     }
                     .font(.system(size: MiloTypography.base, weight: .semibold))
-                    .foregroundStyle(palette.bgSurface)
+                    .foregroundStyle(palette.onAccent)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
-            .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+            .frame(height: 50)
+            .background {
+                ZStack {
+                    palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                    MiloWindowDragArea()
+                }
+            }
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             ScrollView {
@@ -852,7 +876,7 @@ public struct ScheduledTasksView: View {
                                                 .foregroundStyle(palette.textSecondary)
                                                 .padding(.horizontal, 10)
                                                 .frame(height: 24)
-                                                .background(palette.bgElevated, in: Capsule())
+                                                .background(palette.bgElevated, in: Capsule(style: .circular))
                                         }
                                         Spacer()
                                         HStack(spacing: 8) {
@@ -895,7 +919,7 @@ public struct ScheduledTasksView: View {
                 .padding(24)
             }
         }
-        .background(palette.bgChat)
+        .background(palette.bgPrimary)
         .alert(
             deletingTask.map { L("确认删除定时任务「\($0.title)」？", "Delete scheduled task \"\($0.title)\"?") } ?? L("确认删除定时任务", "Delete Scheduled Task"),
             isPresented: Binding(

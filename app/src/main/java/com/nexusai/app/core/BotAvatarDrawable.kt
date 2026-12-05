@@ -22,7 +22,7 @@ class BotAvatarDrawable(
     accentColor: Int,
     cornerRadiusPx: Float = 0f,
 ) : Drawable() {
-    private val zoo = BotAvatarZoo()
+    private var geometry: BotAvatarGeometry = BotAvatarZoo.geometryFor(style)
     private val lightPaints = AvatarPaints()
     private val darkPaints = AvatarPaints()
     private val compositePaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -109,7 +109,7 @@ class BotAvatarDrawable(
         set(value) {
             if (field == value) return
             field = value
-            zoo.rebuildGeometry(value)
+            geometry = BotAvatarZoo.geometryFor(value)
             refreshComposites()
             invalidateSelf()
         }
@@ -126,7 +126,6 @@ class BotAvatarDrawable(
     var cornerRadiusPx: Float = cornerRadiusPx
 
     init {
-        zoo.rebuildGeometry(style)
         rebuildAppearance()
     }
 
@@ -187,71 +186,72 @@ class BotAvatarDrawable(
         canvas.translate(-pivotX, -pivotY)
 
         // Borderless matte silhouette
-        canvas.drawPath(zoo.bodyPath, paints.bodyPaint)
+        val g = geometry
+        canvas.drawPath(g.bodyPath, paints.bodyPaint)
 
         // Eyes with independent parallax, per-eye scale/wink/tilt, and 10 crisp procedural vector styles
         val eyeDx = (pose.eyeDx * amp).coerceIn(-6.5f, 6.5f)
         val eyeDy = (pose.eyeDy * amp).coerceIn(-6.5f, 6.5f)
-        val leftCx = zoo.leftEyeCx + eyeDx
-        val rightCx = zoo.rightEyeCx + eyeDx
-        val baseCy = zoo.eyeCy + eyeDy
+        val leftCx = g.leftEyeCx + eyeDx
+        val rightCx = g.rightEyeCx + eyeDx
+        val baseCy = g.eyeCy + eyeDy
         val leftCy = baseCy + pose.leftEyeDy
         val rightCy = baseCy + pose.rightEyeDy
 
         when (pose.eyeStyle) {
             BotAvatarEyeStyle.NORMAL -> {
                 drawNormalEye(
-                    canvas, zoo.leftEyePath, zoo.leftEyeCx, zoo.eyeCy,
+                    canvas, g.leftEyePath, g.leftEyeCx, g.eyeCy,
                     eyeDx, eyeDy + pose.leftEyeDy,
                     pose.leftEyeScaleX, pose.leftEyeScaleY, pose.leftEyeRotDeg,
                     paints.eyesPaint,
                 )
                 drawNormalEye(
-                    canvas, zoo.rightEyePath, zoo.rightEyeCx, zoo.eyeCy,
+                    canvas, g.rightEyePath, g.rightEyeCx, g.eyeCy,
                     eyeDx, eyeDy + pose.rightEyeDy,
                     pose.rightEyeScaleX, pose.rightEyeScaleY, pose.rightEyeRotDeg,
                     paints.eyesPaint,
                 )
             }
             BotAvatarEyeStyle.HAPPY_ARC -> {
-                drawHappyArcEye(canvas, leftCx, leftCy, zoo.eyeWidth, zoo.eyeHeight, strokeBoost, paints.eyeStrokePaint)
-                drawHappyArcEye(canvas, rightCx, rightCy, zoo.eyeWidth, zoo.eyeHeight, strokeBoost, paints.eyeStrokePaint)
+                drawHappyArcEye(canvas, leftCx, leftCy, g.eyeWidth, g.eyeHeight, strokeBoost, paints.eyeStrokePaint)
+                drawHappyArcEye(canvas, rightCx, rightCy, g.eyeWidth, g.eyeHeight, strokeBoost, paints.eyeStrokePaint)
             }
             BotAvatarEyeStyle.SPARKLE_STAR -> {
-                val r = (zoo.eyeHeight * 0.46f * (if (compactReadabilityBoost) 1.08f else 1f)).coerceIn(5.6f, 9.4f)
+                val r = (g.eyeHeight * 0.46f * (if (compactReadabilityBoost) 1.08f else 1f)).coerceIn(5.6f, 9.4f)
                 drawSparkleStarEye(canvas, leftCx, leftCy, r, paints.eyesPaint)
                 drawSparkleStarEye(canvas, rightCx, rightCy, r, paints.eyesPaint)
             }
             BotAvatarEyeStyle.CHEVRON_SQUEEZE -> {
-                drawChevronEye(canvas, leftCx, leftCy, zoo.eyeWidth, zoo.eyeHeight, pointsRight = true, strokeBoost, paints.eyeStrokePaint)
-                drawChevronEye(canvas, rightCx, rightCy, zoo.eyeWidth, zoo.eyeHeight, pointsRight = false, strokeBoost, paints.eyeStrokePaint)
+                drawChevronEye(canvas, leftCx, leftCy, g.eyeWidth, g.eyeHeight, pointsRight = true, strokeBoost, paints.eyeStrokePaint)
+                drawChevronEye(canvas, rightCx, rightCy, g.eyeWidth, g.eyeHeight, pointsRight = false, strokeBoost, paints.eyeStrokePaint)
             }
             BotAvatarEyeStyle.SLEEPY_LINE -> {
-                drawSleepyLineEye(canvas, leftCx, leftCy, zoo.eyeWidth, strokeBoost, paints.eyeStrokePaint)
-                drawSleepyLineEye(canvas, rightCx, rightCy, zoo.eyeWidth, strokeBoost, paints.eyeStrokePaint)
+                drawSleepyLineEye(canvas, leftCx, leftCy, g.eyeWidth, strokeBoost, paints.eyeStrokePaint)
+                drawSleepyLineEye(canvas, rightCx, rightCy, g.eyeWidth, strokeBoost, paints.eyeStrokePaint)
             }
             BotAvatarEyeStyle.HEART_EYES -> {
-                val size = (zoo.eyeHeight * 0.48f * (if (compactReadabilityBoost) 1.08f else 1f)).coerceIn(5.6f, 9.2f)
+                val size = (g.eyeHeight * 0.48f * (if (compactReadabilityBoost) 1.08f else 1f)).coerceIn(5.6f, 9.2f)
                 drawHeartEye(canvas, leftCx, leftCy, size, paints.eyesPaint)
                 drawHeartEye(canvas, rightCx, rightCy, size, paints.eyesPaint)
             }
             BotAvatarEyeStyle.WIDE_SURPRISE -> {
-                val r = (zoo.eyeWidth * 0.72f * (if (compactReadabilityBoost) 1.08f else 1f)).coerceIn(4.8f, 7.6f)
+                val r = (g.eyeWidth * 0.72f * (if (compactReadabilityBoost) 1.08f else 1f)).coerceIn(4.8f, 7.6f)
                 drawWideSurpriseEye(canvas, leftCx, leftCy, r, paints.eyesPaint, paints.bodyPaint)
                 drawWideSurpriseEye(canvas, rightCx, rightCy, r, paints.eyesPaint, paints.bodyPaint)
             }
             BotAvatarEyeStyle.SKEPTIC_SLANT -> {
-                drawSkepticSlantEye(canvas, leftCx, leftCy, zoo.eyeWidth, zoo.eyeHeight, isLeft = true, paints.eyesPaint)
-                drawSkepticSlantEye(canvas, rightCx, rightCy, zoo.eyeWidth, zoo.eyeHeight, isLeft = false, paints.eyesPaint)
+                drawSkepticSlantEye(canvas, leftCx, leftCy, g.eyeWidth, g.eyeHeight, isLeft = true, paints.eyesPaint)
+                drawSkepticSlantEye(canvas, rightCx, rightCy, g.eyeWidth, g.eyeHeight, isLeft = false, paints.eyesPaint)
             }
             BotAvatarEyeStyle.DIZZY_RING -> {
-                val r = (zoo.eyeWidth * 0.70f * (if (compactReadabilityBoost) 1.08f else 1f)).coerceIn(4.8f, 7.4f)
+                val r = (g.eyeWidth * 0.70f * (if (compactReadabilityBoost) 1.08f else 1f)).coerceIn(4.8f, 7.4f)
                 drawDizzyRingEye(canvas, leftCx, leftCy, r, strokeBoost, paints.eyeStrokePaint, paints.eyesPaint)
                 drawDizzyRingEye(canvas, rightCx, rightCy, r, strokeBoost, paints.eyeStrokePaint, paints.eyesPaint)
             }
             BotAvatarEyeStyle.GENTLE_COMFORT -> {
-                drawGentleComfortEye(canvas, leftCx, leftCy, zoo.eyeWidth, zoo.eyeHeight, strokeBoost, paints.eyeStrokePaint)
-                drawGentleComfortEye(canvas, rightCx, rightCy, zoo.eyeWidth, zoo.eyeHeight, strokeBoost, paints.eyeStrokePaint)
+                drawGentleComfortEye(canvas, leftCx, leftCy, g.eyeWidth, g.eyeHeight, strokeBoost, paints.eyeStrokePaint)
+                drawGentleComfortEye(canvas, rightCx, rightCy, g.eyeWidth, g.eyeHeight, strokeBoost, paints.eyeStrokePaint)
             }
         }
 
@@ -400,11 +400,12 @@ class BotAvatarDrawable(
     }
 
     private fun drawArtwork(canvas: Canvas, paints: AvatarPaints) {
+        val g = geometry
         val checkpoint = canvas.save()
         canvas.translate(artLeft, artTop)
         canvas.scale(artScale, artScale)
-        canvas.drawPath(zoo.bodyPath, paints.bodyPaint)
-        canvas.drawPath(zoo.eyesPath, paints.eyesPaint)
+        canvas.drawPath(g.bodyPath, paints.bodyPaint)
+        canvas.drawPath(g.eyesPath, paints.eyesPaint)
         canvas.restoreToCount(checkpoint)
     }
 

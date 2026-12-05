@@ -136,60 +136,201 @@ func SignHMACToken(secret, message string) string {
 
 // ---------- RFC 8439 ChaCha20-Poly1305 AEAD (zero external deps, bit-exact with C++20 kernel) ----------
 
-func quarterRound(s *[16]uint32, a, b, c, d int) {
-	s[a] += s[b]
-	s[d] = bits.RotateLeft32(s[d]^s[a], 16)
-	s[c] += s[d]
-	s[b] = bits.RotateLeft32(s[b]^s[c], 12)
-	s[a] += s[b]
-	s[d] = bits.RotateLeft32(s[d]^s[a], 8)
-	s[c] += s[d]
-	s[b] = bits.RotateLeft32(s[b]^s[c], 7)
+const (
+	chachaConst0 uint32 = 0x61707865
+	chachaConst1 uint32 = 0x3320646e
+	chachaConst2 uint32 = 0x79622d32
+	chachaConst3 uint32 = 0x6b206574
+)
+
+func chacha20BlockWords(k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2 uint32) (
+	o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15 uint32,
+) {
+	x0, x1, x2, x3 := chachaConst0, chachaConst1, chachaConst2, chachaConst3
+	x4, x5, x6, x7 := k0, k1, k2, k3
+	x8, x9, x10, x11 := k4, k5, k6, k7
+	x12, x13, x14, x15 := counter, n0, n1, n2
+
+	for i := 0; i < 10; i++ {
+		// Column rounds
+		x0 += x4
+		x12 = bits.RotateLeft32(x12^x0, 16)
+		x8 += x12
+		x4 = bits.RotateLeft32(x4^x8, 12)
+		x0 += x4
+		x12 = bits.RotateLeft32(x12^x0, 8)
+		x8 += x12
+		x4 = bits.RotateLeft32(x4^x8, 7)
+
+		x1 += x5
+		x13 = bits.RotateLeft32(x13^x1, 16)
+		x9 += x13
+		x5 = bits.RotateLeft32(x5^x9, 12)
+		x1 += x5
+		x13 = bits.RotateLeft32(x13^x1, 8)
+		x9 += x13
+		x5 = bits.RotateLeft32(x5^x9, 7)
+
+		x2 += x6
+		x14 = bits.RotateLeft32(x14^x2, 16)
+		x10 += x14
+		x6 = bits.RotateLeft32(x6^x10, 12)
+		x2 += x6
+		x14 = bits.RotateLeft32(x14^x2, 8)
+		x10 += x14
+		x6 = bits.RotateLeft32(x6^x10, 7)
+
+		x3 += x7
+		x15 = bits.RotateLeft32(x15^x3, 16)
+		x11 += x15
+		x7 = bits.RotateLeft32(x7^x11, 12)
+		x3 += x7
+		x15 = bits.RotateLeft32(x15^x3, 8)
+		x11 += x15
+		x7 = bits.RotateLeft32(x7^x11, 7)
+
+		// Diagonal rounds
+		x0 += x5
+		x15 = bits.RotateLeft32(x15^x0, 16)
+		x10 += x15
+		x5 = bits.RotateLeft32(x5^x10, 12)
+		x0 += x5
+		x15 = bits.RotateLeft32(x15^x0, 8)
+		x10 += x15
+		x5 = bits.RotateLeft32(x5^x10, 7)
+
+		x1 += x6
+		x12 = bits.RotateLeft32(x12^x1, 16)
+		x11 += x12
+		x6 = bits.RotateLeft32(x6^x11, 12)
+		x1 += x6
+		x12 = bits.RotateLeft32(x12^x1, 8)
+		x11 += x12
+		x6 = bits.RotateLeft32(x6^x11, 7)
+
+		x2 += x7
+		x13 = bits.RotateLeft32(x13^x2, 16)
+		x8 += x13
+		x7 = bits.RotateLeft32(x7^x8, 12)
+		x2 += x7
+		x13 = bits.RotateLeft32(x13^x2, 8)
+		x8 += x13
+		x7 = bits.RotateLeft32(x7^x8, 7)
+
+		x3 += x4
+		x14 = bits.RotateLeft32(x14^x3, 16)
+		x9 += x14
+		x4 = bits.RotateLeft32(x4^x9, 12)
+		x3 += x4
+		x14 = bits.RotateLeft32(x14^x3, 8)
+		x9 += x14
+		x4 = bits.RotateLeft32(x4^x9, 7)
+	}
+
+	return x0 + chachaConst0, x1 + chachaConst1, x2 + chachaConst2, x3 + chachaConst3,
+		x4 + k0, x5 + k1, x6 + k2, x7 + k3,
+		x8 + k4, x9 + k5, x10 + k6, x11 + k7,
+		x12 + counter, x13 + n0, x14 + n1, x15 + n2
 }
 
 func chacha20Block(key []byte, counter uint32, nonce []byte, out *[64]byte) {
-	var state [16]uint32
-	state[0] = 0x61707865
-	state[1] = 0x3320646e
-	state[2] = 0x79622d32
-	state[3] = 0x6b206574
-	for i := 0; i < 8; i++ {
-		state[4+i] = binary.LittleEndian.Uint32(key[i*4 : (i+1)*4])
-	}
-	state[12] = counter
-	state[13] = binary.LittleEndian.Uint32(nonce[0:4])
-	state[14] = binary.LittleEndian.Uint32(nonce[4:8])
-	state[15] = binary.LittleEndian.Uint32(nonce[8:12])
+	_ = key[31]
+	_ = nonce[11]
+	k0 := binary.LittleEndian.Uint32(key[0:4])
+	k1 := binary.LittleEndian.Uint32(key[4:8])
+	k2 := binary.LittleEndian.Uint32(key[8:12])
+	k3 := binary.LittleEndian.Uint32(key[12:16])
+	k4 := binary.LittleEndian.Uint32(key[16:20])
+	k5 := binary.LittleEndian.Uint32(key[20:24])
+	k6 := binary.LittleEndian.Uint32(key[24:28])
+	k7 := binary.LittleEndian.Uint32(key[28:32])
+	n0 := binary.LittleEndian.Uint32(nonce[0:4])
+	n1 := binary.LittleEndian.Uint32(nonce[4:8])
+	n2 := binary.LittleEndian.Uint32(nonce[8:12])
 
-	working := state
-	for i := 0; i < 10; i++ {
-		quarterRound(&working, 0, 4, 8, 12)
-		quarterRound(&working, 1, 5, 9, 13)
-		quarterRound(&working, 2, 6, 10, 14)
-		quarterRound(&working, 3, 7, 11, 15)
-		quarterRound(&working, 0, 5, 10, 15)
-		quarterRound(&working, 1, 6, 11, 12)
-		quarterRound(&working, 2, 7, 8, 13)
-		quarterRound(&working, 3, 4, 9, 14)
-	}
-	for i := 0; i < 16; i++ {
-		binary.LittleEndian.PutUint32(out[i*4:(i+1)*4], working[i]+state[i])
-	}
+	o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15 := chacha20BlockWords(
+		k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2,
+	)
+	binary.LittleEndian.PutUint32(out[0:4], o0)
+	binary.LittleEndian.PutUint32(out[4:8], o1)
+	binary.LittleEndian.PutUint32(out[8:12], o2)
+	binary.LittleEndian.PutUint32(out[12:16], o3)
+	binary.LittleEndian.PutUint32(out[16:20], o4)
+	binary.LittleEndian.PutUint32(out[20:24], o5)
+	binary.LittleEndian.PutUint32(out[24:28], o6)
+	binary.LittleEndian.PutUint32(out[28:32], o7)
+	binary.LittleEndian.PutUint32(out[32:36], o8)
+	binary.LittleEndian.PutUint32(out[36:40], o9)
+	binary.LittleEndian.PutUint32(out[40:44], o10)
+	binary.LittleEndian.PutUint32(out[44:48], o11)
+	binary.LittleEndian.PutUint32(out[48:52], o12)
+	binary.LittleEndian.PutUint32(out[52:56], o13)
+	binary.LittleEndian.PutUint32(out[56:60], o14)
+	binary.LittleEndian.PutUint32(out[60:64], o15)
 }
 
 func chacha20XOR(dst, src, key, nonce []byte, initialCounter uint32) {
-	var block [64]byte
+	if len(src) == 0 {
+		return
+	}
+	_ = key[31]
+	_ = nonce[11]
+	_ = dst[len(src)-1]
+	k0 := binary.LittleEndian.Uint32(key[0:4])
+	k1 := binary.LittleEndian.Uint32(key[4:8])
+	k2 := binary.LittleEndian.Uint32(key[8:12])
+	k3 := binary.LittleEndian.Uint32(key[12:16])
+	k4 := binary.LittleEndian.Uint32(key[16:20])
+	k5 := binary.LittleEndian.Uint32(key[20:24])
+	k6 := binary.LittleEndian.Uint32(key[24:28])
+	k7 := binary.LittleEndian.Uint32(key[28:32])
+	n0 := binary.LittleEndian.Uint32(nonce[0:4])
+	n1 := binary.LittleEndian.Uint32(nonce[4:8])
+	n2 := binary.LittleEndian.Uint32(nonce[8:12])
+
 	counter := initialCounter
-	for offset := 0; offset < len(src); offset += 64 {
-		chacha20Block(key, counter, nonce, &block)
+	offset := 0
+	for ; offset+64 <= len(src); offset += 64 {
+		o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15 := chacha20BlockWords(
+			k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2,
+		)
 		counter++
+		s := src[offset : offset+64]
+		d := dst[offset : offset+64]
+		binary.LittleEndian.PutUint64(d[0:8], binary.LittleEndian.Uint64(s[0:8])^(uint64(o0)|uint64(o1)<<32))
+		binary.LittleEndian.PutUint64(d[8:16], binary.LittleEndian.Uint64(s[8:16])^(uint64(o2)|uint64(o3)<<32))
+		binary.LittleEndian.PutUint64(d[16:24], binary.LittleEndian.Uint64(s[16:24])^(uint64(o4)|uint64(o5)<<32))
+		binary.LittleEndian.PutUint64(d[24:32], binary.LittleEndian.Uint64(s[24:32])^(uint64(o6)|uint64(o7)<<32))
+		binary.LittleEndian.PutUint64(d[32:40], binary.LittleEndian.Uint64(s[32:40])^(uint64(o8)|uint64(o9)<<32))
+		binary.LittleEndian.PutUint64(d[40:48], binary.LittleEndian.Uint64(s[40:48])^(uint64(o10)|uint64(o11)<<32))
+		binary.LittleEndian.PutUint64(d[48:56], binary.LittleEndian.Uint64(s[48:56])^(uint64(o12)|uint64(o13)<<32))
+		binary.LittleEndian.PutUint64(d[56:64], binary.LittleEndian.Uint64(s[56:64])^(uint64(o14)|uint64(o15)<<32))
+	}
+	if offset < len(src) {
+		var block [64]byte
+		o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15 := chacha20BlockWords(
+			k0, k1, k2, k3, k4, k5, k6, k7, counter, n0, n1, n2,
+		)
+		binary.LittleEndian.PutUint32(block[0:4], o0)
+		binary.LittleEndian.PutUint32(block[4:8], o1)
+		binary.LittleEndian.PutUint32(block[8:12], o2)
+		binary.LittleEndian.PutUint32(block[12:16], o3)
+		binary.LittleEndian.PutUint32(block[16:20], o4)
+		binary.LittleEndian.PutUint32(block[20:24], o5)
+		binary.LittleEndian.PutUint32(block[24:28], o6)
+		binary.LittleEndian.PutUint32(block[28:32], o7)
+		binary.LittleEndian.PutUint32(block[32:36], o8)
+		binary.LittleEndian.PutUint32(block[36:40], o9)
+		binary.LittleEndian.PutUint32(block[40:44], o10)
+		binary.LittleEndian.PutUint32(block[44:48], o11)
+		binary.LittleEndian.PutUint32(block[48:52], o12)
+		binary.LittleEndian.PutUint32(block[52:56], o13)
+		binary.LittleEndian.PutUint32(block[56:60], o14)
+		binary.LittleEndian.PutUint32(block[60:64], o15)
+
 		n := len(src) - offset
-		if n > 64 {
-			n = 64
-		}
 		d := dst[offset : offset+n]
 		s := src[offset : offset+n]
-		// 8-byte word-wide XOR unrolling for arm64 scalar throughput
 		i := 0
 		for ; i+8 <= n; i += 8 {
 			dv := binary.LittleEndian.Uint64(s[i:]) ^ binary.LittleEndian.Uint64(block[i:])

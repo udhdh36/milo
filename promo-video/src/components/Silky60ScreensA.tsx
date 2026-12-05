@@ -13,6 +13,7 @@ import {
   VelocityBlur,
   springWithVel,
   uiAsset,
+  usePromoLang,
 } from "./Silky60PhoneStage";
 
 /** Smooth responsive S-curve (never flat-stalls at t≈0 like cubic!) */
@@ -20,9 +21,13 @@ const easeInOutSine = (t: number): number => 0.5 - 0.5 * Math.cos(Math.PI * clam
 
 /** #9 Poetic Zen Greeting + #3 Floating Morph Composer (TRUE 60FPS Subpixel Spring + Shutter Blur!) */
 export const SilkyGreetingMorphScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const pop = springWithVel(frame, 36, PROMOTION_POPOVER);
   const popS = pop.val;
   const composerCross = easeInOutSine((frame - 36) / 14);
+  const cardTop = isEn ? 1326 : 1302;
+  const cardH = isEn ? 713 : 737;
 
   return (
     <div style={{ position: "absolute", inset: 0, backgroundColor: "#F9F9F9" }}>
@@ -64,16 +69,16 @@ export const SilkyGreetingMorphScreen: React.FC<{ frame: number }> = ({ frame })
             left: 0,
             top: 0,
             width: 513,
-            height: 737,
+            height: cardH,
             borderRadius: 46,
             overflow: "hidden",
             transformOrigin: "14% 100%",
-            transform: `translate3d(33px, ${(1302 + (1 - popS) * 44).toFixed(3)}px, 0) scale(${lerp(0.76, 1.0, popS).toFixed(4)})`,
+            transform: `translate3d(33px, ${(cardTop + (1 - popS) * 44).toFixed(3)}px, 0) scale(${lerp(0.76, 1.0, popS).toFixed(4)})`,
             opacity: clamp01(popS * 1.45),
             boxShadow: `0 ${(26 * popS).toFixed(1)}px ${(64 * popS).toFixed(1)}px rgba(15, 18, 28, ${(0.14 * popS).toFixed(3)}), 0 0 0 1.5px rgba(0,0,0,0.05)`,
           }}
         >
-          <Img src={uiAsset("01_morph_card")} style={{ width: 513, height: 737, display: "block" }} />
+          <Img src={uiAsset("01_morph_card", lang)} style={{ width: 513, height: cardH, display: "block" }} />
         </VelocityBlur>
       )}
 
@@ -84,6 +89,10 @@ export const SilkyGreetingMorphScreen: React.FC<{ frame: number }> = ({ frame })
 
 /** #1 Borderless Kinetic Dock -> #2a ProMotion Frosted Drawer -> ★ NEW Light Sidebar Usage Popover */
 export const SilkyDockFrostedUsageScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
+  const usageTop = isEn ? 968 : 964;
+  const usageH = isEn ? 1192 : 1196;
   const bObj = springWithVel(frame, 42, PROMOTION_PARALLAX);
   const pObj = springWithVel(frame, 92, PROMOTION_PARALLAX);
   const cObj = springWithVel(frame, 142, PROMOTION_PARALLAX);
@@ -165,7 +174,7 @@ export const SilkyDockFrostedUsageScreen: React.FC<{ frame: number }> = ({ frame
         )}
 
         {/* Kinetic Glass Dock Capsule Pill visibly gliding at TRUE 60FPS across the 3 tabs! */}
-        {Math.abs(dockVx) > 2 && (
+        {Math.abs(dockVx) > 1.5 && (
           <VelocityBlur
             id="mb-dock-pill"
             vx={dockVx}
@@ -179,6 +188,7 @@ export const SilkyDockFrostedUsageScreen: React.FC<{ frame: number }> = ({ frame
               borderRadius: 999,
               backgroundColor: "rgba(15, 18, 28, 0.075)",
               border: "2px solid rgba(15, 18, 28, 0.06)",
+              opacity: clamp01((Math.abs(dockVx) - 1.5) / 6),
               transform: `translate3d(${(dockCenterX - 88).toFixed(3)}px, 2212px, 0) scaleX(${(1 + Math.min(0.18, Math.abs(dockVx) * 0.003)).toFixed(4)})`,
               pointerEvents: "none",
             }}
@@ -198,7 +208,10 @@ export const SilkyDockFrostedUsageScreen: React.FC<{ frame: number }> = ({ frame
             position: "absolute",
             inset: 0,
             transform: `translate3d(${lerp(-1080, 0, drawerS).toFixed(3)}px, 0, 0)`,
-            boxShadow: drawerS < 0.992 ? "28px 0 68px rgba(15,18,28,0.16)" : "none",
+            boxShadow:
+              drawerS < 0.998
+                ? `28px 0 68px rgba(15,18,28,${(clamp01((1 - drawerS) * 10) * 0.16).toFixed(4)})`
+                : "none",
           }}
         >
           <FullScreenImg name="02_drawer_light" />
@@ -226,16 +239,16 @@ export const SilkyDockFrostedUsageScreen: React.FC<{ frame: number }> = ({ frame
             left: 0,
             top: 0,
             width: 796,
-            height: 1196,
+            height: usageH,
             borderRadius: 56,
             overflow: "hidden",
             transformOrigin: "78% 100%",
-            transform: `translate3d(251px, ${(964 + (1 - usageS) * 64).toFixed(3)}px, 0) scale(${lerp(0.80, 1.0, usageS).toFixed(4)})`,
+            transform: `translate3d(251px, ${(usageTop + (1 - usageS) * 64).toFixed(3)}px, 0) scale(${lerp(0.80, 1.0, usageS).toFixed(4)})`,
             opacity: clamp01(usageS * 1.45),
             boxShadow: `0 ${(34 * usageS).toFixed(1)}px ${(88 * usageS).toFixed(1)}px rgba(15, 18, 28, ${(0.22 * usageS).toFixed(3)}), 0 0 0 1.5px rgba(0,0,0,0.06)`,
           }}
         >
-          <Img src={uiAsset("02_usage_light_card")} style={{ width: 796, height: 1196, display: "block" }} />
+          <Img src={uiAsset("02_usage_light_card", lang)} style={{ width: 796, height: usageH, display: "block" }} />
           {sheenT > 0 && sheenT < 1 && (
             <div
               style={{
@@ -260,6 +273,8 @@ export const SilkyDockFrostedUsageScreen: React.FC<{ frame: number }> = ({ frame
 
 /** ★ BONUS B: Composer ModelSelectorSheet Popover (pure subpixel transform + velocity blur!) */
 export const SilkyComposerModelPickerScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const openObj = springWithVel(frame, 18, PROMOTION_POPOVER);
   const agyObj = springWithVel(frame, 76, PROMOTION_SHEET);
   const gptObj = springWithVel(frame, 142, PROMOTION_SHEET);
@@ -268,11 +283,19 @@ export const SilkyComposerModelPickerScreen: React.FC<{ frame: number }> = ({ fr
   const toAgy = agyObj.val;
   const toGpt = gptObj.val;
 
-  const cardTop = lerp(887, 437, toAgy) + lerp(0, -3, toGpt);
-  const cardLeft = lerp(38, 33, toAgy);
-  const cardW = lerp(817, 828, toAgy);
-  const cardH = lerp(1173, 1623, toAgy) + lerp(0, 3, toGpt);
-  const velY = -openObj.vel * 76 - agyObj.vel * 450;
+  const clTop = isEn ? 892 : 887;
+  const agTop = isEn ? 448 : 437;
+  const gpTop = isEn ? 466 : 434;
+  const clW = isEn ? 828 : 817;
+  const clH = isEn ? 1172 : 1173;
+  const agH = isEn ? 1616 : 1623;
+  const gpH = isEn ? 1598 : 1626;
+
+  const cardTop = lerp(clTop, agTop, toAgy) + lerp(0, gpTop - agTop, toGpt);
+  const cardLeft = lerp(isEn ? 33 : 38, 33, toAgy);
+  const cardW = lerp(clW, 828, toAgy);
+  const cardH = lerp(clH, agH, toAgy) + lerp(0, gpH - agH, toGpt);
+  const velY = -openObj.vel * 76 - agyObj.vel * (clTop - agTop);
 
   return (
     <div style={{ position: "absolute", inset: 0, backgroundColor: "#F9F9F9" }}>
@@ -320,49 +343,62 @@ export const SilkyComposerModelPickerScreen: React.FC<{ frame: number }> = ({ fr
           }}
         >
           <Img
-            src={uiAsset("03_sheet_claude")}
-            style={{ position: "absolute", left: 0, bottom: 0, width: 817, height: 1173, opacity: 1 - toAgy, display: "block" }}
+            src={uiAsset("03_sheet_claude", lang)}
+            style={{ position: "absolute", left: 0, bottom: 0, width: clW, height: clH, opacity: 1 - toAgy, display: "block" }}
           />
           {toAgy > 0.005 && toGpt < 0.995 && (
             <Img
-              src={uiAsset("03_sheet_antigravity")}
-              style={{ position: "absolute", left: 0, top: 0, width: 828, height: 1623, opacity: toAgy * (1 - toGpt), display: "block" }}
+              src={uiAsset("03_sheet_antigravity", lang)}
+              style={{ position: "absolute", left: 0, top: 0, width: 828, height: agH, opacity: toAgy * (1 - toGpt), display: "block" }}
             />
           )}
           {toGpt > 0.005 && (
             <Img
-              src={uiAsset("03_sheet_chatgpt")}
-              style={{ position: "absolute", left: 0, top: 0, width: 828, height: 1626, opacity: toGpt, display: "block" }}
+              src={uiAsset("03_sheet_chatgpt", lang)}
+              style={{ position: "absolute", left: 0, top: 0, width: 828, height: gpH, opacity: toGpt, display: "block" }}
             />
           )}
         </VelocityBlur>
       )}
 
       <TouchRipple frame={frame} at={16} x={315} y={2112} />
-      <TouchRipple frame={frame} at={74} x={556} y={1210} />
-      <TouchRipple frame={frame} at={140} x={360} y={775} />
+      <TouchRipple frame={frame} at={74} x={isEn ? 535 : 556} y={isEn ? 1168 : 1210} />
+      <TouchRipple frame={frame} at={140} x={isEn ? 340 : 360} y={isEn ? 724 : 775} />
     </div>
   );
 };
 
 /** ★ #12a TRUE 60FPS Native Claude Opus 5.5 Star-Orbit Thinking & Token-by-Token Streaming! */
 export const SilkyClaudeLiveStreamScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const sendObj = springWithVel(frame, 6, PROMOTION_SHEET);
   const sendS = sendObj.val;
   const badgeS = appleSpring(frame, 18, PROMOTION_POPOVER);
   const isDone = frame >= 204;
   const doneT = easeInOutSine((frame - 204) / 14);
 
-  const streamLines = [
-    { kind: "h1", text: "京都三日 · 光影与咖啡" },
-    { kind: "h2", text: "• Day 1 · 东山晨光" },
-    { kind: "body", text: "南禅寺水路阁 → % Arabica 东山首店" },
-    { kind: "h2", text: "• Day 2 · 鸭川几何" },
-    { kind: "body", text: "陶板名画之庭 → Weekenders Coffee" },
-    { kind: "h2", text: "• Day 3 · 岚山静谧" },
-    { kind: "body", text: "福田美术馆 → 桂川日落延时" },
-    { kind: "quote", text: "避开人流高峰，全程步行与电车无缝衔接。" },
-  ];
+  const streamLines = isEn
+    ? [
+        { kind: "h1", text: "Kyoto in 3 Days · Light & Coffee" },
+        { kind: "h2", text: "• Day 1 · Higashiyama Dawn" },
+        { kind: "body", text: "Nanzen-ji Aqueduct → % Arabica Higashiyama" },
+        { kind: "h2", text: "• Day 2 · Kamogawa Geometry" },
+        { kind: "body", text: "Garden of Fine Arts → Weekenders Coffee" },
+        { kind: "h2", text: "• Day 3 · Arashiyama Stillness" },
+        { kind: "body", text: "Fukuda Art Museum → Katsura River Timelapse" },
+        { kind: "quote", text: "Skip peak crowds — seamless walk & rail rhythm." },
+      ]
+    : [
+        { kind: "h1", text: "京都三日 · 光影与咖啡" },
+        { kind: "h2", text: "• Day 1 · 东山晨光" },
+        { kind: "body", text: "南禅寺水路阁 → % Arabica 东山首店" },
+        { kind: "h2", text: "• Day 2 · 鸭川几何" },
+        { kind: "body", text: "陶板名画之庭 → Weekenders Coffee" },
+        { kind: "h2", text: "• Day 3 · 岚山静谧" },
+        { kind: "body", text: "福田美术馆 → 桂川日落延时" },
+        { kind: "quote", text: "避开人流高峰，全程步行与电车无缝衔接。" },
+      ];
   const totalChars = streamLines.reduce((acc, l) => acc + l.text.length, 0);
   const progress = easeInOutSine((frame - 58) / 142);
   const visibleChars = Math.floor(progress * totalChars);
@@ -377,12 +413,17 @@ export const SilkyClaudeLiveStreamScreen: React.FC<{ frame: number }> = ({ frame
 
   const orbitDeg = frame * 6.5;
   const elapsedSec = frame < 110 ? "0s" : frame < 170 ? "1s" : "1.2s";
-  const thinkText =
-    frame < 62
-      ? "正在分析上下文与规划..."
+  const thinkText = isEn
+    ? frame < 62
+      ? "Analyzing context & planning..."
       : isDone
-      ? "已思考 · 1.2s"
-      : "思考：按光影层次串联东山、鸭川与岚山三段路线...";
+      ? "Thought · 1.2s"
+      : "Thinking: Sequencing Higashiyama, Kamogawa & Arashiyama..."
+    : frame < 62
+    ? "正在分析上下文与规划..."
+    : isDone
+    ? "已思考 · 1.2s"
+    : "思考：按光影层次串联东山、鸭川与岚山三段路线...";
 
   return (
     <div style={{ position: "absolute", inset: 0, backgroundColor: "#FAFAFA", fontFamily: FONT_SANS }}>
@@ -468,7 +509,7 @@ export const SilkyClaudeLiveStreamScreen: React.FC<{ frame: number }> = ({ frame
                 color: "#6B6B72",
               }}
             >
-              思考 · 中
+              {isEn ? "Thinking · Medium" : "思考 · 中"}
             </div>
           </div>
         )}
@@ -599,7 +640,13 @@ export const SilkyClaudeLiveStreamScreen: React.FC<{ frame: number }> = ({ frame
                 );
               })}
               <span style={{ fontSize: 28, color: "#888890", marginLeft: 4 }}>
-                {frame < 58 ? "正在推理中..." : "正在继续生成..."}
+                {isEn
+                  ? frame < 58
+                    ? "Reasoning..."
+                    : "Generating..."
+                  : frame < 58
+                  ? "正在推理中..."
+                  : "正在继续生成..."}
               </span>
             </div>
           )}
@@ -636,6 +683,8 @@ export const SilkyClaudeLiveStreamScreen: React.FC<{ frame: number }> = ({ frame
 
 /** ★ #12b Gemini 4 Neon Tool Timeline -> #14 Subagent 2 -> #15a 1M Context Window Ring (Subpixel + Shutter Blur!) */
 export const SilkyTimelineSubagentsContextScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const tlOpen = springWithVel(frame, 18, PROMOTION_SHEET);
   const tlClose = springWithVel(frame, 128, PROMOTION_SHEET);
   const tlAmt = clamp01(tlOpen.val - tlClose.val);
@@ -648,6 +697,12 @@ export const SilkyTimelineSubagentsContextScreen: React.FC<{ frame: number }> = 
   const ctxObj = springWithVel(frame, 256, PROMOTION_POPOVER);
   const ctxS = ctxObj.val;
   const barGlow = clamp01((frame - 275) / 36);
+
+  const subTop = isEn ? 1300 : 1266;
+  const subH = isEn ? 450 : 463;
+  const ctxLeft = isEn ? 300 : 265;
+  const ctxTop = isEn ? 1605 : 1595;
+  const ctxH = isEn ? 447 : 457;
 
   return (
     <div style={{ position: "absolute", inset: 0, backgroundColor: "#F9F9F9" }}>
@@ -679,17 +734,17 @@ export const SilkyTimelineSubagentsContextScreen: React.FC<{ frame: number }> = 
             left: 0,
             top: 0,
             width: 986,
-            height: 463,
+            height: subH,
             borderRadius: 46,
             overflow: "hidden",
             backgroundColor: "#FFFFFF",
             transformOrigin: "18% 100%",
-            transform: `translate3d(47px, ${(1266 + (1 - subAmt) * 52).toFixed(3)}px, 0) scale(${lerp(0.84, 1.0, subAmt).toFixed(4)})`,
+            transform: `translate3d(47px, ${(subTop + (1 - subAmt) * 52).toFixed(3)}px, 0) scale(${lerp(0.84, 1.0, subAmt).toFixed(4)})`,
             opacity: clamp01(subAmt * 1.45),
             boxShadow: `0 ${(26 * subAmt).toFixed(1)}px ${(68 * subAmt).toFixed(1)}px rgba(15, 18, 28, ${(0.18 * subAmt).toFixed(3)}), 0 0 0 1.5px rgba(0,0,0,0.06)`,
           }}
         >
-          <Img src={uiAsset("05_subagent_card")} style={{ width: 986, height: 463, display: "block" }} />
+          <Img src={uiAsset("05_subagent_card", lang)} style={{ width: 986, height: subH, display: "block" }} />
         </VelocityBlur>
       )}
 
@@ -713,16 +768,16 @@ export const SilkyTimelineSubagentsContextScreen: React.FC<{ frame: number }> = 
             left: 0,
             top: 0,
             width: 733,
-            height: 457,
+            height: ctxH,
             borderRadius: 52,
             overflow: "hidden",
             transformOrigin: "78% 100%",
-            transform: `translate3d(265px, ${(1595 + (1 - ctxS) * 54).toFixed(3)}px, 0) scale(${lerp(0.80, 1.0, ctxS).toFixed(4)})`,
+            transform: `translate3d(${ctxLeft}px, ${(ctxTop + (1 - ctxS) * 54).toFixed(3)}px, 0) scale(${lerp(0.80, 1.0, ctxS).toFixed(4)})`,
             opacity: clamp01(ctxS * 1.45),
             boxShadow: `0 ${(30 * ctxS).toFixed(1)}px ${(80 * ctxS).toFixed(1)}px rgba(15, 18, 28, ${(0.22 * ctxS).toFixed(3)}), 0 0 0 1.5px rgba(0,0,0,0.06)`,
           }}
         >
-          <Img src={uiAsset("05_context_card")} style={{ width: 733, height: 457, display: "block" }} />
+          <Img src={uiAsset("05_context_card", lang)} style={{ width: 733, height: ctxH, display: "block" }} />
           {barGlow > 0 && barGlow < 1 && (
             <div
               style={{
@@ -737,8 +792,8 @@ export const SilkyTimelineSubagentsContextScreen: React.FC<{ frame: number }> = 
       )}
 
       <TouchRipple frame={frame} at={16} x={540} y={635} />
-      <TouchRipple frame={frame} at={148} x={235} y={1795} />
-      <TouchRipple frame={frame} at={254} x={795} y={2114} />
+      <TouchRipple frame={frame} at={148} x={isEn ? 207 : 235} y={isEn ? 1787 : 1795} />
+      <TouchRipple frame={frame} at={254} x={isEn ? 666 : 795} y={isEn ? 2118 : 2114} />
     </div>
   );
 };
@@ -765,6 +820,8 @@ export const SilkyEnginesPermsScreen: React.FC<{ frame: number }> = ({ frame }) 
 
 /** ★ #13 Claude Opus 5.5 Approval Card (Amber 待审批 -> Tap -> Emerald 已批准) + Code Diff (+24 -8) Unfurl! */
 export const SilkyApprovalDiffScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const approveS = appleSpring(frame, 42, PROMOTION_POPOVER);
   const diffS = appleSpring(frame, 52, PROMOTION_SHEET);
   const glowPulse = frame >= 42 && frame < 76 ? Math.exp(-(frame - 42) * 0.14) : 0;
@@ -782,7 +839,7 @@ export const SilkyApprovalDiffScreen: React.FC<{ frame: number }> = ({ frame }) 
             width: 1080,
             height: 440,
             backgroundColor: "#FAFAFA",
-            transform: `translate3d(0, ${lerp(1062, 1420, diffS).toFixed(3)}px, 0)`,
+            transform: `translate3d(0, ${lerp(isEn ? 1004 : 1062, 1420, diffS).toFixed(3)}px, 0)`,
             pointerEvents: "none",
           }}
         />
@@ -792,9 +849,9 @@ export const SilkyApprovalDiffScreen: React.FC<{ frame: number }> = ({ frame }) 
         <div
           style={{
             position: "absolute",
-            left: 828,
-            top: 855,
-            padding: "10px 26px",
+            left: isEn ? 842 : 828,
+            top: isEn ? 806 : 855,
+            padding: isEn ? "8px 24px" : "10px 26px",
             borderRadius: 999,
             backgroundColor: "#FEF3C7",
             border: "2px solid #F59E0B",
@@ -805,7 +862,7 @@ export const SilkyApprovalDiffScreen: React.FC<{ frame: number }> = ({ frame }) 
             transform: `scale(${lerp(1.0, 0.85, approveS).toFixed(4)})`,
           }}
         >
-          待审批
+          {isEn ? "Pending" : "待审批"}
         </div>
       )}
 
@@ -814,9 +871,9 @@ export const SilkyApprovalDiffScreen: React.FC<{ frame: number }> = ({ frame }) 
           style={{
             position: "absolute",
             left: 44,
-            top: 826,
+            top: isEn ? 792 : 826,
             width: 992,
-            height: 234,
+            height: isEn ? 204 : 234,
             borderRadius: 36,
             border: `4px solid rgba(16, 185, 129, ${(glowPulse * 0.75).toFixed(3)})`,
             boxShadow: `0 0 ${(44 * glowPulse).toFixed(1)}px rgba(16, 185, 129, ${(glowPulse * 0.35).toFixed(3)})`,
@@ -825,15 +882,19 @@ export const SilkyApprovalDiffScreen: React.FC<{ frame: number }> = ({ frame }) 
         />
       )}
 
-      <TouchRipple frame={frame} at={40} x={885} y={890} />
+      <TouchRipple frame={frame} at={40} x={isEn ? 920 : 885} y={isEn ? 838 : 890} />
     </div>
   );
 };
 
 /** #15b Gemini 4 Neon ForkSessionSheet (ProMotion Bottom Sheet Glide + Vertical Shutter Blur!) */
 export const SilkyForkSessionScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const sheetObj = springWithVel(frame, 18, PROMOTION_SHEET);
   const sheetS = sheetObj.val;
+  const sheetTop = isEn ? 1678 : 1670;
+  const sheetH = isEn ? 722 : 730;
 
   return (
     <div style={{ position: "absolute", inset: 0, backgroundColor: "#F9F9F9" }}>
@@ -859,18 +920,18 @@ export const SilkyForkSessionScreen: React.FC<{ frame: number }> = ({ frame }) =
             left: 0,
             top: 0,
             width: 1080,
-            height: 730,
+            height: sheetH,
             borderRadius: "64px 64px 0 0",
             overflow: "hidden",
-            transform: `translate3d(0, ${(1670 + (1 - sheetS) * 760).toFixed(3)}px, 0)`,
+            transform: `translate3d(0, ${(sheetTop + (1 - sheetS) * 760).toFixed(3)}px, 0)`,
             boxShadow: "0 -24px 64px rgba(0,0,0,0.16)",
           }}
         >
-          <Img src={uiAsset("08_fork_sheet")} style={{ width: 1080, height: 730, display: "block" }} />
+          <Img src={uiAsset("08_fork_sheet", lang)} style={{ width: 1080, height: sheetH, display: "block" }} />
         </VelocityBlur>
       )}
 
-      <TouchRipple frame={frame} at={16} x={315} y={1645} />
+      <TouchRipple frame={frame} at={16} x={isEn ? 358 : 315} y={isEn ? 1576 : 1645} />
       <TouchRipple frame={frame} at={78} x={480} y={1975} />
     </div>
   );
@@ -922,7 +983,7 @@ export const SilkyGroupTopicsReactScreen: React.FC<{ frame: number }> = ({ frame
                 }}
               />
             )}
-            {frame >= 136 && frame < 168 && (
+            {frame >= 136 && frame < 172 && (
               <div
                 style={{
                   position: "absolute",
@@ -937,6 +998,7 @@ export const SilkyGroupTopicsReactScreen: React.FC<{ frame: number }> = ({ frame
                   alignItems: "center",
                   justifyContent: "center",
                   fontSize: 36,
+                  opacity: clamp01((172 - frame) / 12),
                   transform: `scale(${lerp(0.4, 1.0, firePop).toFixed(4)})`,
                   boxShadow: "0 8px 24px rgba(249,115,22,0.22)",
                 }}
@@ -956,16 +1018,21 @@ export const SilkyGroupTopicsReactScreen: React.FC<{ frame: number }> = ({ frame
 
 /** ★ #18 Single-Bot Top Side Chats + SHOWSTOPPER 100% Subpixel GPU translate3d 60fps Drag Reorder + Shutter Blur! */
 export const SilkySideChatsDragScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const toMotion = springWithVel(frame, 42, PROMOTION_PARALLAX);
 
   const liftObj = springWithVel(frame, 88, { damping: 20, stiffness: 210, mass: 0.9 });
   const dropObj = springWithVel(frame, 206, { damping: 22, stiffness: 210, mass: 0.9 });
   const isLifted = clamp01(liftObj.val - dropObj.val);
 
+  const dragStartX = isEn ? 736 : 742;
+  const dragEndX = isEn ? 216 : 232;
+
   // Responsive smooth S-curve (easeInOutSine) — glides continuously on every single frame (ZERO 2-frame stall!)
   const calcDrag = (fr: number) => {
     const t = easeInOutSine((fr - 108) / 92);
-    const x = lerp(742, 232, t);
+    const x = lerp(dragStartX, dragEndX, t);
     const y = 310 - isLifted * 16 - Math.sin(t * Math.PI) * 18;
     return { x, y, t };
   };
@@ -980,20 +1047,20 @@ export const SilkySideChatsDragScreen: React.FC<{ frame: number }> = ({ frame })
   // Sibling pills spring-displace right via PURE subpixel translate3d + horizontal motion blur!
   const shiftLightObj = springWithVel(frame, 138, PROMOTION_PARALLAX);
   const shiftColorObj = springWithVel(frame, 166, PROMOTION_PARALLAX);
-  const lightX = lerp(486, 752, shiftLightObj.val);
-  const colorX = lerp(232, 496, shiftColorObj.val);
+  const lightX = lerp(isEn ? 426 : 486, isEn ? 746 : 752, shiftLightObj.val);
+  const colorX = lerp(isEn ? 216 : 232, isEn ? 536 : 496, shiftColorObj.val);
 
   const pillBaseStyle: React.CSSProperties = {
     position: "absolute",
     left: 0,
     top: 0,
     height: 74,
-    padding: "0 28px",
+    padding: isEn ? "0 24px" : "0 28px",
     borderRadius: 999,
     display: "flex",
     alignItems: "center",
     gap: 10,
-    fontSize: 29,
+    fontSize: isEn ? 27 : 29,
     fontWeight: 500,
     whiteSpace: "nowrap",
     fontFamily: FONT_SANS,
@@ -1021,15 +1088,15 @@ export const SilkySideChatsDragScreen: React.FC<{ frame: number }> = ({ frame })
         <>
           <div style={{ position: "absolute", left: 0, top: 290, width: 1080, height: 112, backgroundColor: "#FAFAFA" }} />
 
-          {/* Pill 0: # 主聊 (fixed) */}
+          {/* Pill 0: # 主聊 / # Main (fixed) */}
           <div style={{ ...pillBaseStyle, transform: "translate3d(42px, 310px, 0)", backgroundColor: "#F1F1F4", color: "#6E6E75" }}>
-            # 主聊
+            {isEn ? "# Main" : "# 主聊"}
           </div>
 
-          {/* Pill 1: # 配色灵感 (pure GPU translate3d + directional blur!) */}
+          {/* Pill 1: # 配色灵感 / # Palette */}
           <VelocityBlur
             id="mb-pill-color"
-            vx={shiftColorObj.vel * 264}
+            vx={shiftColorObj.vel * (isEn ? 320 : 264)}
             style={{
               ...pillBaseStyle,
               transform: `translate3d(${colorX.toFixed(3)}px, 310px, 0)`,
@@ -1037,13 +1104,13 @@ export const SilkySideChatsDragScreen: React.FC<{ frame: number }> = ({ frame })
               color: "#6E6E75",
             }}
           >
-            # 配色灵感
+            {isEn ? "# Palette" : "# 配色灵感"}
           </VelocityBlur>
 
-          {/* Pill 2: # 微距光影 (pure GPU translate3d + directional blur!) */}
+          {/* Pill 2: # 微距光影 / # Macro Light */}
           <VelocityBlur
             id="mb-pill-light"
-            vx={shiftLightObj.vel * 266}
+            vx={shiftLightObj.vel * (isEn ? 320 : 266)}
             style={{
               ...pillBaseStyle,
               transform: `translate3d(${lightX.toFixed(3)}px, 310px, 0)`,
@@ -1051,23 +1118,23 @@ export const SilkySideChatsDragScreen: React.FC<{ frame: number }> = ({ frame })
               color: "#6E6E75",
             }}
           >
-            # 微距光影
+            {isEn ? "# Macro Light" : "# 微距光影"}
           </VelocityBlur>
 
-          {/* Red '拖入删除' floating drop zone */}
+          {/* Red '拖入删除' / 'Drop to delete' floating drop zone */}
           {isLifted > 0.02 && (
             <div
               style={{
                 position: "absolute",
                 left: 0,
                 top: 0,
-                width: 190,
+                width: 240,
                 display: "flex",
                 flexDirection: "column",
                 alignItems: "center",
                 gap: 18,
                 opacity: isLifted,
-                transform: `translate3d(445px, ${(1120 + (1 - isLifted) * 44).toFixed(3)}px, 0) scale(${lerp(0.84, 1.0, isLifted).toFixed(4)})`,
+                transform: `translate3d(420px, ${(1120 + (1 - isLifted) * 44).toFixed(3)}px, 0) scale(${lerp(0.84, 1.0, isLifted).toFixed(4)})`,
               }}
             >
               <div
@@ -1087,11 +1154,13 @@ export const SilkySideChatsDragScreen: React.FC<{ frame: number }> = ({ frame })
                   <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v6M14 11v6" />
                 </svg>
               </div>
-              <div style={{ fontSize: 28, color: "#7B7B82", fontWeight: 500 }}>拖入删除</div>
+              <div style={{ fontSize: 28, color: "#7B7B82", fontWeight: 500, whiteSpace: "nowrap" }}>
+                {isEn ? "Drop to delete" : "拖入删除"}
+              </div>
             </div>
           )}
 
-          {/* DRAGGED Pill: • # 动效曲线 (100% GPU translate3d + 180° velocity blur!) */}
+          {/* DRAGGED Pill: • # 动效曲线 / • # Spring Curves */}
           <VelocityBlur
             id="mb-pill-drag"
             vx={dragVx}
@@ -1112,19 +1181,21 @@ export const SilkySideChatsDragScreen: React.FC<{ frame: number }> = ({ frame })
             }}
           >
             <span style={{ width: 14, height: 14, borderRadius: 99, backgroundColor: "#141416", display: "inline-block" }} />
-            <span># 动效曲线</span>
+            <span>{isEn ? "# Spring Curves" : "# 动效曲线"}</span>
           </VelocityBlur>
         </>
       )}
 
       <TouchRipple frame={frame} at={40} x={845} y={345} />
-      <TouchRipple frame={frame} at={88} x={cur.x + 185} y={cur.y + 56} holdFrames={22} />
+      <TouchRipple frame={frame} at={88} x={cur.x + 165} y={cur.y + 56} holdFrames={22} />
     </div>
   );
 };
 
 /** ★ #20 VIP UPGRADE: REAL accounts.google.com Live Browser Takeover (dur=420f = 7.0s, 2.50s Chat Card + Subpixel Shared-Element Morph!) */
 export const SilkyLiveBrowserTakeoverScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const cardBreath = frame >= 36 && frame < 148 ? 0.5 + 0.5 * Math.sin((frame - 36) * 0.14) : 0;
 
   const expObj = springWithVel(frame, 152, PROMOTION_SHEET);
@@ -1132,14 +1203,17 @@ export const SilkyLiveBrowserTakeoverScreen: React.FC<{ frame: number }> = ({ fr
   const focusT = easeInOutSine((frame - 238) / 12);
   const handbackS = appleSpring(frame, 326, PROMOTION_SHEET);
 
-  // Floating-point subpixel clipPath expansion (ZERO Math.round staircasing!)
-  const clipTop = lerp(900, 0, expS);
-  const clipLeft = lerp(71, 0, expS);
-  const clipRight = lerp(1080 - (71 + 870), 0, expS);
-  const clipBottom = lerp(2400 - (900 + 950), 0, expS);
+  // Floating-point subpixel clipPath expansion matching exact chat preview box!
+  const clipTop = lerp(isEn ? 1139 : 900, 0, expS);
+  const clipLeft = lerp(isEn ? 98 : 71, 0, expS);
+  const clipRight = lerp(isEn ? 1080 - (98 + 843) : 1080 - (71 + 870), 0, expS);
+  const clipBottom = lerp(isEn ? 2400 - (1139 + 861) : 2400 - (900 + 950), 0, expS);
   const clipRad = lerp(42, 0, expS);
 
-  const caretVis = frame >= 244 && frame < 324 ? (Math.floor((frame - 244) / 28) % 2 === 0 ? 1 : 0.08) : 0;
+  const caretVis =
+    frame >= 244 && frame < 324
+      ? 0.2 + 0.8 * Math.pow(0.5 + 0.5 * Math.sin((frame - 244) * 0.14), 2)
+      : 0;
 
   return (
     <div style={{ position: "absolute", inset: 0, backgroundColor: "#F9F9F9" }}>
@@ -1150,8 +1224,8 @@ export const SilkyLiveBrowserTakeoverScreen: React.FC<{ frame: number }> = ({ fr
           style={{
             position: "absolute",
             left: 92,
-            top: 1946,
-            width: 424,
+            top: isEn ? 1938 : 1946,
+            width: isEn ? 423 : 424,
             height: 122,
             borderRadius: 999,
             border: `4px solid rgba(59, 130, 246, ${(0.25 + cardBreath * 0.55).toFixed(3)})`,
@@ -1171,7 +1245,10 @@ export const SilkyLiveBrowserTakeoverScreen: React.FC<{ frame: number }> = ({ fr
             inset: 0,
             clipPath: `inset(${clipTop.toFixed(2)}px ${clipRight.toFixed(2)}px ${clipBottom.toFixed(2)}px ${clipLeft.toFixed(2)}px round ${clipRad.toFixed(2)}px)`,
             opacity: clamp01(expS * 2.2),
-            boxShadow: expS < 0.98 ? "0 30px 90px rgba(0,0,0,0.45)" : "none",
+            boxShadow:
+              expS < 0.998
+                ? `0 30px 90px rgba(0,0,0,${(clamp01((1 - expS) * 10) * 0.45).toFixed(4)})`
+                : "none",
           }}
         >
           <FullScreenImg name="11_tk_fullscreen" />
@@ -1180,7 +1257,7 @@ export const SilkyLiveBrowserTakeoverScreen: React.FC<{ frame: number }> = ({ fr
             <FullScreenImg name="11_tk_focused" opacity={focusT * (1 - handbackS)} />
           )}
 
-          {caretVis > 0 && handbackS < 0.1 && (
+          {!isEn && caretVis > 0 && handbackS < 0.1 && (
             <div
               style={{
                 position: "absolute",
@@ -1199,20 +1276,26 @@ export const SilkyLiveBrowserTakeoverScreen: React.FC<{ frame: number }> = ({ fr
         </VelocityBlur>
       )}
 
-      <TouchRipple frame={frame} at={148} x={304} y={2007} />
-      <TouchRipple frame={frame} at={234} x={390} y={1255} dark={true} />
-      <TouchRipple frame={frame} at={322} x={852} y={214} dark={true} />
+      <TouchRipple frame={frame} at={148} x={303} y={isEn ? 1999 : 2007} />
+      <TouchRipple frame={frame} at={234} x={390} y={isEn ? 1170 : 1255} dark={!isEn} />
+      <TouchRipple frame={frame} at={322} x={isEn ? 794 : 852} y={isEn ? 204 : 214} dark={true} />
     </div>
   );
 };
 
 /** #6a Long-Press Bubble Elastic Reaction Bar & Micro-Haptic Bounce (Subpixel + Shutter Blur!) */
 export const SilkyBubbleReactionScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const openObj = springWithVel(frame, 18, PROMOTION_POPOVER);
   const closeObj = springWithVel(frame, 76, PROMOTION_POPOVER);
   const menuAmt = clamp01(openObj.val - closeObj.val);
   const reactedT = easeInOutSine((frame - 78) / 10);
   const badgePop = appleSpring(frame, 80, { damping: 14, stiffness: 250, mass: 0.75 });
+
+  const menuLeft = isEn ? 70 : 162;
+  const menuTop = isEn ? 475 : 808;
+  const menuH = isEn ? 436 : 442;
 
   return (
     <div style={{ position: "absolute", inset: 0, backgroundColor: "#FAFAFA" }}>
@@ -1239,16 +1322,16 @@ export const SilkyBubbleReactionScreen: React.FC<{ frame: number }> = ({ frame }
             left: 0,
             top: 0,
             width: 597,
-            height: 442,
+            height: menuH,
             borderRadius: 48,
             overflow: "hidden",
             transformOrigin: "32% 0%",
-            transform: `translate3d(162px, ${(808 + (1 - menuAmt) * -22).toFixed(3)}px, 0) scale(${lerp(0.68, 1.0, menuAmt).toFixed(4)})`,
+            transform: `translate3d(${menuLeft}px, ${(menuTop + (1 - menuAmt) * -22).toFixed(3)}px, 0) scale(${lerp(0.68, 1.0, menuAmt).toFixed(4)})`,
             opacity: clamp01(menuAmt * 1.45),
             boxShadow: `0 ${(28 * menuAmt).toFixed(1)}px ${(72 * menuAmt).toFixed(1)}px rgba(15, 18, 28, ${(0.18 * menuAmt).toFixed(3)}), 0 0 0 1.5px rgba(0,0,0,0.05)`,
           }}
         >
-          <Img src={uiAsset("12_bubble_menu")} style={{ width: 597, height: 442, display: "block" }} />
+          <Img src={uiAsset("12_bubble_menu", lang)} style={{ width: 597, height: menuH, display: "block" }} />
         </VelocityBlur>
       )}
 
@@ -1256,8 +1339,8 @@ export const SilkyBubbleReactionScreen: React.FC<{ frame: number }> = ({ frame }
         <div
           style={{
             position: "absolute",
-            left: 966,
-            top: 562,
+            left: isEn ? 146 : 966,
+            top: isEn ? 386 : 562,
             width: 68,
             height: 68,
             borderRadius: 99,
@@ -1268,14 +1351,16 @@ export const SilkyBubbleReactionScreen: React.FC<{ frame: number }> = ({ frame }
         />
       )}
 
-      <TouchRipple frame={frame} at={16} x={435} y={660} holdFrames={8} />
-      <TouchRipple frame={frame} at={74} x={232} y={885} />
+      <TouchRipple frame={frame} at={16} x={isEn ? 450 : 435} y={isEn ? 480 : 660} holdFrames={8} />
+      <TouchRipple frame={frame} at={74} x={isEn ? 160 : 232} y={isEn ? 550 : 885} />
     </div>
   );
 };
 
 /** ★ #10b Avatar Poke Squash-Bounce + #19 Real GPU Frosted SOUL.md Reveal + Smooth 60fps Scroll! */
 export const SilkyProfilePokeSoulScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const pokeRel = frame - 28;
   const pokeOsc =
     pokeRel >= 0 && pokeRel < 44 ? Math.exp(-pokeRel * 0.11) * Math.sin(pokeRel * 0.48) : 0;
@@ -1319,7 +1404,7 @@ export const SilkyProfilePokeSoulScreen: React.FC<{ frame: number }> = ({ frame 
               transform: `scaleX(${pokeScaleX.toFixed(4)}) scaleY(${pokeScaleY.toFixed(4)}) rotate(${pokeRot.toFixed(2)}deg)`,
             }}
           >
-            <Img src={uiAsset("13_avatar_crop")} style={{ width: 200, height: 200, display: "block" }} />
+            <Img src={uiAsset("13_avatar_crop", lang)} style={{ width: 200, height: 200, display: "block" }} />
           </div>
         )}
 
@@ -1344,7 +1429,7 @@ export const SilkyProfilePokeSoulScreen: React.FC<{ frame: number }> = ({ frame 
               pointerEvents: "none",
             }}
           >
-            ✦ 轻触显示职责内容
+            {isEn ? "✦ Tap to reveal role" : "✦ 轻触显示职责内容"}
           </div>
         )}
       </VelocityBlur>

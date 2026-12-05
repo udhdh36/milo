@@ -376,3 +376,195 @@ func TestBroadcastEnvelopeSanitizesNotifyMarkdown(t *testing.T) {
 		t.Fatalf("BroadcastEnvelope mutated caller NotifyEvent pointer")
 	}
 }
+
+func TestBroadcastNotifySanitizesSenderAndPreservesRoutingMetadata(t *testing.T) {
+	s, err := New(t.TempDir(), 0, "")
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	sub := &captureSubscriber{}
+	s.AddSubscriber(sub)
+	defer s.RemoveSubscriber(sub)
+
+	origNotify := &proto.NotifyEvent{
+		Kind:              "task_complete",
+		Title:             "**研发组** · **小狐狸**",
+		Body:              "**小狐狸**: 已完成 [部署报告](https://example.com/r)",
+		TargetID:          "bconv_group_1",
+		TargetType:        "bot",
+		SenderID:          "bot_fox",
+		SenderName:        "**小狐狸**",
+		SenderAvatarStyle: "KITSUNE_FOX",
+		SenderAvatarColor: "#EA580C",
+		ConversationName:  "## **研发组**",
+		TopicID:           "topic_release",
+		SideChatID:        "",
+		BubbleID:          "bb_99",
+		ProjectID:         "proj_1",
+		IsGroup:           true,
+	}
+	s.BroadcastEnvelope(proto.RpcEnvelope{
+		Type:   proto.EventNotify,
+		Notify: origNotify,
+	})
+
+	if len(sub.frames) != 1 {
+		t.Fatalf("expected 1 broadcast frame, got %d", len(sub.frames))
+	}
+	var decoded proto.RpcEnvelope
+	if err := json.Unmarshal(sub.frames[0], &decoded); err != nil {
+		t.Fatalf("unmarshal frame: %v", err)
+	}
+	n := decoded.Notify
+	if n == nil {
+		t.Fatalf("expected decoded notify payload")
+	}
+	if n.SenderName != "小狐狸" || n.ConversationName != "研发组" {
+		t.Fatalf("expected sanitized sender/conversation names, got sender=%q conv=%q", n.SenderName, n.ConversationName)
+	}
+	if n.TargetType != "bot" || n.TargetID != "bconv_group_1" || n.SenderID != "bot_fox" ||
+		n.SenderAvatarStyle != "KITSUNE_FOX" || n.SenderAvatarColor != "#EA580C" ||
+		n.TopicID != "topic_release" || n.BubbleID != "bb_99" || n.ProjectID != "proj_1" || !n.IsGroup {
+		t.Fatalf("routing/avatar metadata lost during broadcast: %+v", n)
+	}
+	if origNotify.SenderName != "**小狐狸**" || origNotify.ConversationName != "## **研发组**" {
+		t.Fatalf("BroadcastEnvelope mutated caller NotifyEvent sender/conversation fields")
+	}
+}
+
+func TestLegacyStateBackfillsMissingDefaultPlugins(t *testing.T) {
+	dir := t.TempDir()
+	// Simulate an older state.json saved before pl_bot_schedule was introduced, with pl_rag explicitly disabled.
+	legacy := DiskState{
+		ServerID: "srv_legacy",
+		Rev:      5,
+		Plugins: []proto.PluginItem{
+			{ID: "pl_rag", Name: "本地知识库", IsEnabled: false},
+			{ID: "pl_memory", Name: "长期记忆", IsEnabled: true},
+		},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy state: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "workspace_state.json"), raw, 0o600); err != nil {
+		t.Fatalf("write legacy workspace_state.json: %v", err)
+	}
+
+	s, err := New(dir, 0, "")
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	snap := s.Snapshot()
+	var foundSchedule, foundRag bool
+	for _, pl := range snap.Plugins {
+		if pl.ID == "pl_bot_schedule" {
+			foundSchedule = true
+			if !pl.IsEnabled {
+				t.Fatalf("expected backfilled pl_bot_schedule to be enabled")
+			}
+		}
+		if pl.ID == "pl_rag" {
+			foundRag = true
+			if pl.IsEnabled {
+				t.Fatalf("expected user's explicit disabled pl_rag preference to be preserved")
+			}
+		}
+	}
+	if !foundSchedule || !foundRag {
+		t.Fatalf("missing expected plugins after backfill: schedule=%v rag=%v plugins=%+v", foundSchedule, foundRag, snap.Plugins)
+	}
+}
+
+func TestRecordProviderUsagePeriodAggregation(t *testing.T) {
+	dir := t.TempDir()
+	s, err := New(dir, 0, "")
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	s.MutateAndEmit("seedSubs", func(d *DiskState) proto.DeltaPatch {
+		d.ProviderSubscriptions = []proto.ProviderSubscription{
+			{Provider: "DeepSeek", PlanLabel: "API", Authenticated: true, IsEnabled: true},
+		}
+		return proto.DeltaPatch{ProviderSubscriptions: d.ProviderSubscriptions}
+	})
+	s.RecordProviderUsage("DeepSeek", "deepseek-chat", 1_000_000, 500_000, false, false)
+
+	statsMap := s.ProviderUsageStatsMap(time.Now())
+	ds, ok := statsMap["DeepSeek"]
+	if !ok {
+		t.Fatalf("expected DeepSeek usage stats")
+	}
+	if ds.Today.Tokens != 1_500_000 || ds.Week.Tokens != 1_500_000 || ds.Month.Tokens != 1_500_000 || ds.Total.Tokens != 1_500_000 {
+		t.Fatalf("unexpected DeepSeek token buckets: %+v", ds)
+	}
+	if ds.Today.CostUSD <= 0 {
+		t.Fatalf("expected positive USD cost for DeepSeek, got %+v", ds)
+	}
+	snap := s.Snapshot()
+	if len(snap.ProviderSubscriptions) != 1 || snap.ProviderSubscriptions[0].UsageStats == nil {
+		t.Fatalf("expected live UsageStats propagated onto ProviderSubscription: %+v", snap.ProviderSubscriptions)
+	}
+	if snap.ProviderSubscriptions[0].UsageStats.Month.Tokens != 1_500_000 {
+		t.Fatalf("expected subscription month tokens 1500000, got %+v", snap.ProviderSubscriptions[0].UsageStats)
+	}
+}
+
+func TestHydrateClearsStaleGroupSessionOverridesButKeepsDirectOverrides(t *testing.T) {
+	dir := t.TempDir()
+	ovrProv := "Antigravity"
+	ovrModel := "Gemini 4 Hydrogen"
+	ovrEff := "HIGH"
+	ovrPerm := "FULL_ACCESS"
+	ovrFast := true
+	legacy := DiskState{
+		ServerID: "srv_grp_ovr",
+		Rev:      3,
+		BotConversations: []proto.BotConversation{
+			{
+				ID:                        "bconv_grp",
+				BotID:                     "bot_a",
+				Kind:                      "GROUP",
+				MemberBotIDs:              []string{"bot_a", "bot_b"},
+				SessionProviderOverride:   &ovrProv,
+				SessionModelOverride:      &ovrModel,
+				SessionEffortOverride:     &ovrEff,
+				SessionPermissionOverride: &ovrPerm,
+				SessionFastModeOverride:   &ovrFast,
+			},
+			{
+				ID:                      "bconv_direct",
+				BotID:                   "bot_a",
+				Kind:                    "DIRECT",
+				SessionProviderOverride: &ovrProv,
+				SessionModelOverride:    &ovrModel,
+			},
+		},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "workspace_state.json"), raw, 0o600); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+
+	s, err := New(dir, 0, "")
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	byID := map[string]proto.BotConversation{}
+	for _, c := range s.Snapshot().BotConversations {
+		byID[c.ID] = c
+	}
+	grp := byID["bconv_grp"]
+	if grp.SessionProviderOverride != nil || grp.SessionModelOverride != nil ||
+		grp.SessionEffortOverride != nil || grp.SessionPermissionOverride != nil ||
+		grp.SessionFastModeOverride != nil {
+		t.Fatalf("expected GROUP session overrides cleared on hydrate, got %+v", grp)
+	}
+	dirConv := byID["bconv_direct"]
+	if dirConv.SessionModelOverride == nil || *dirConv.SessionModelOverride != ovrModel {
+		t.Fatalf("expected DIRECT session model override preserved, got %+v", dirConv.SessionModelOverride)
+	}
+}

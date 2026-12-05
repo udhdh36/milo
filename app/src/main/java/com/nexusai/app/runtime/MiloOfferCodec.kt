@@ -38,8 +38,17 @@ object MiloOfferCodec {
 
     fun isOfferInput(raw: String): Boolean {
         val trimmed = raw.trim()
-        return trimmed.startsWith("milo://", ignoreCase = true) ||
-            trimmed.contains("#offer=", ignoreCase = true) ||
+        if (trimmed.isEmpty()) return false
+        if (trimmed.startsWith("milo://", ignoreCase = true)) {
+            // Only `milo://pair` (optionally followed by #, ?, or /) is a pairing offer;
+            // internal notification or navigation links like `milo://notify/...` are NOT pairing offers.
+            val rest = trimmed.substring("milo://".length)
+            if (!rest.startsWith("pair", ignoreCase = true)) return false
+            if (rest.length == 4) return true
+            val next = rest[4]
+            return next == '#' || next == '?' || next == '/'
+        }
+        return trimmed.contains("#offer=", ignoreCase = true) ||
             trimmed.contains("?offer=", ignoreCase = true) ||
             trimmed.contains("&offer=", ignoreCase = true) ||
             trimmed.startsWith("offer=", ignoreCase = true)
@@ -48,6 +57,9 @@ object MiloOfferCodec {
     fun parsePairingOffer(input: String, rejectExpired: Boolean = true): ParsedPairingOffer? {
         val trimmed = input.trim()
         if (trimmed.isEmpty()) return null
+        if (trimmed.startsWith("milo://", ignoreCase = true) && !isOfferInput(trimmed)) {
+            return null
+        }
 
         var encoded = trimmed
         val hashIdx = trimmed.indexOf("#offer=", ignoreCase = true)

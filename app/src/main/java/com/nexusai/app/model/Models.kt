@@ -344,10 +344,10 @@ enum class ModelPermission(
     private val hintZh: String,
     private val hintEn: String,
 ) {
-    READ_ONLY("只读", "Read-Only", "只读", "Read", "仅阅读与分析上下文，禁止修改内容或执行命令", "Read and analyze only; no file edits or shell commands"),
-    APPROVAL("需确认", "Ask Approval", "确认", "Ask", "执行修改、运行命令或外部调用前需手动确认", "Ask for approval before editing files or running commands"),
-    AUTO_EDIT("自动编辑", "Auto Edit", "自动", "Auto", "自动读写与修改文件，不执行终端命令", "Auto-edit files without running shell commands"),
-    FULL_ACCESS("完全权限", "Full Access", "全权", "Full", "允许自主读写、执行命令与外部调用，无需逐次确认", "Full access to edit files and run commands automatically");
+    READ_ONLY("只读", "Read-Only", "只读", "Read", "仅阅读，不改文件或执行命令", "Read only; no edits or shell"),
+    APPROVAL("需审批", "Ask Approval", "审批", "Ask", "改文件或执行命令前先确认", "Ask before editing files or running shell"),
+    AUTO_EDIT("自动编辑", "Auto Edit", "自动", "Auto", "仅读改文件，不执行命令", "Edit files only; no shell"),
+    FULL_ACCESS("完全访问", "Full Access", "完全", "Full", "允许读写文件与执行命令", "Allow file edits and shell commands");
 
     val label: String get() = L(labelZh, labelEn)
     val shortLabel: String get() = L(shortLabelZh, shortLabelEn)
@@ -607,7 +607,15 @@ enum class ThemeMode(private val labelZh: String, private val labelEn: String) {
 enum class ChatFontScale(private val labelZh: String, private val labelEn: String, val scaleFactor: Float) {
     COMPACT("紧凑", "Compact", 0.92f),
     STANDARD("标准", "Standard", 1.0f),
-    LARGE("偏大", "Large", 1.09f);
+    LARGE("大号", "Large", 1.09f);
+
+    val label: String get() = L(labelZh, labelEn)
+}
+
+enum class HapticConnectStyle(private val labelZh: String, private val labelEn: String) {
+    MAGNETIC("磁吸", "Magnetic"),
+    WARM_PULSE("温润", "Warm"),
+    CHARGE_LOCK("蓄力", "Surge");
 
     val label: String get() = L(labelZh, labelEn)
 }
@@ -757,6 +765,61 @@ data class QuotaWindowItem(
     val resetLabel: String = "",
 )
 
+enum class UsageStatsPeriod(private val labelZh: String, private val labelEn: String) {
+    TODAY("今日", "Today"),
+    WEEK("本周", "This Week"),
+    MONTH("本月", "This Month"),
+    TOTAL("累计", "All Time");
+
+    val label: String get() = L(labelZh, labelEn)
+}
+
+data class UsagePeriodMetrics(
+    val tokens: Long = 0L,
+    val costUsd: Double = 0.0,
+)
+
+data class ProviderUsageStats(
+    val today: UsagePeriodMetrics = UsagePeriodMetrics(),
+    val week: UsagePeriodMetrics = UsagePeriodMetrics(),
+    val month: UsagePeriodMetrics = UsagePeriodMetrics(),
+    val total: UsagePeriodMetrics = UsagePeriodMetrics(),
+) {
+    fun metrics(period: UsageStatsPeriod): UsagePeriodMetrics = when (period) {
+        UsageStatsPeriod.TODAY -> today
+        UsageStatsPeriod.WEEK -> week
+        UsageStatsPeriod.MONTH -> month
+        UsageStatsPeriod.TOTAL -> total
+    }
+}
+
+data class OpenCodeModelConfig(
+    val configPath: String = "",
+    val model: String = "",
+    val smallModel: String = "",
+    val availableModels: List<String> = emptyList(),
+)
+
+data class ProviderUpdateCheckResult(
+    val ok: Boolean,
+    val provider: String,
+    val currentVersion: String = "",
+    val latestVersion: String = "",
+    val updateStatus: String = "unchecked",
+    val error: String? = null,
+)
+
+data class ProviderAuthActionResult(
+    val ok: Boolean,
+    val provider: String,
+    val action: String,
+    val started: Boolean = false,
+    val authUrl: String = "",
+    val command: String = "",
+    val message: String = "",
+    val error: String? = null,
+)
+
 data class ProviderSubscriptionState(
     val provider: String,
     val cliLabel: String,
@@ -769,6 +832,14 @@ data class ProviderSubscriptionState(
     val versionLabel: String = "",
     val authDetail: String = "",
     val quotaWindows: List<QuotaWindowItem> = emptyList(),
+    val hasApiKey: Boolean = false,
+    val baseUrl: String = "",
+    val authMode: String = "",
+    val cliDisplayName: String = "",
+    val latestVersion: String = "",
+    val updateStatus: String = "",
+    val usageStats: ProviderUsageStats? = null,
+    val balanceLabel: String = "",
 )
 
 data class ProviderUserConfig(
@@ -1075,18 +1146,18 @@ data class ComposerAttachment(
 
     fun formattedUploadProgressLabel(): String? = when (uploadStatus) {
         AttachmentUploadStatus.IDLE -> null
-        AttachmentUploadStatus.PREPARING -> "准备中…"
+        AttachmentUploadStatus.PREPARING -> L("准备中…", "Preparing…")
         AttachmentUploadStatus.UPLOADING -> {
             val pct = (uploadProgress.coerceIn(0f, 1f) * 100f).toInt()
             val total = sizeBytes ?: 0L
             if (total > 0L && uploadedBytes > 0L) {
                 "$pct% · ${formatByteCount(uploadedBytes)}/${formatByteCount(total)}"
             } else {
-                "上传中 $pct%"
+                L("上传中 $pct%", "Uploading $pct%")
             }
         }
-        AttachmentUploadStatus.UPLOADED -> "已上传"
-        AttachmentUploadStatus.FAILED -> uploadError?.trim()?.takeIf { it.isNotEmpty() } ?: "上传失败"
+        AttachmentUploadStatus.UPLOADED -> L("已上传", "Uploaded")
+        AttachmentUploadStatus.FAILED -> uploadError?.trim()?.takeIf { it.isNotEmpty() } ?: L("上传失败", "Upload failed")
     }
 
     fun inferredExtension(): String {
@@ -1306,15 +1377,58 @@ enum class BotProactiveMode {
 
     fun localizedLabel(): String = when (this) {
         OFF -> L("关闭", "Off")
-        IMPORTANT_ONLY -> L("仅重要事项", "Important Only")
-        SMART -> L("聪明伙伴", "Smart Pulse")
+        IMPORTANT_ONLY -> L("仅重要", "Important")
+        SMART -> L("智能推荐", "Smart")
     }
 
     fun localizedHint(): String = when (this) {
-        OFF -> L("仅在你提问或显式定时任务时发言", "Only replies when asked or on explicit schedules")
-        IMPORTANT_ONLY -> L("发现跨 Bot 冲突、风险或未闭环事项时主动提醒", "Reaches out only for cross-bot conflicts, blockers, or high-value reminders")
-        SMART -> L("结合全员 Bot 记忆与联网查证，主动分享有用且有趣的发现", "Proactively shares useful insights & interesting finds using team intel and web search")
+        OFF -> L("不主动发言，仅在提问时回复", "Only replies when you message")
+        IMPORTANT_ONLY -> L("仅在发现进展冲突、风险或待办时提醒", "Alerts only for blockers, risks, or follow-ups")
+        SMART -> L("结合记忆、进展与检索，主动分享有用内容", "Shares timely insights from memory, workspace & web")
     }
+}
+
+fun proactiveEffectiveTodaySent(count: Int, lastSentAtMs: Long, nowMs: Long = System.currentTimeMillis()): Int {
+    if (count <= 0 || lastSentAtMs <= 0L) return 0
+    val calNow = java.util.Calendar.getInstance().apply { timeInMillis = nowMs }
+    val calSent = java.util.Calendar.getInstance().apply { timeInMillis = lastSentAtMs }
+    val sameDay = calNow.get(java.util.Calendar.YEAR) == calSent.get(java.util.Calendar.YEAR) &&
+        calNow.get(java.util.Calendar.DAY_OF_YEAR) == calSent.get(java.util.Calendar.DAY_OF_YEAR)
+    return if (sameDay) count else 0
+}
+
+fun proactiveEstimatedGapLabel(dailyLimit: Int, quietHours: String): String {
+    val limit = dailyLimit.coerceIn(1, 12)
+    var activeMin = 24 * 60
+    val trimmed = quietHours.trim()
+    if (trimmed.isNotEmpty() && !trimmed.equals("OFF", ignoreCase = true) &&
+        !trimmed.equals("NONE", ignoreCase = true) && trimmed != "关闭"
+    ) {
+        val parts = trimmed.split("-")
+        if (parts.size == 2) {
+            fun parseHM(raw: String): Int? {
+                val p = raw.trim().split(":")
+                if (p.size != 2) return null
+                val h = p[0].trim().toIntOrNull() ?: return null
+                val m = p[1].trim().toIntOrNull() ?: return null
+                if (h !in 0..23 || m !in 0..59) return null
+                return h * 60 + m
+            }
+            val sm = parseHM(parts[0])
+            val em = parseHM(parts[1])
+            if (sm != null && em != null && sm != em) {
+                val quiet = if (sm < em) (em - sm) else (24 * 60 - sm + em)
+                activeMin = (24 * 60 - quiet).coerceAtLeast(120)
+            }
+        }
+    }
+    val gapMin = ((activeMin.toDouble() / limit.toDouble()) * 0.65).toInt().coerceIn(30, 360)
+    if (gapMin < 60) {
+        return L("约每 ${gapMin} 分钟", "~${gapMin}m gap")
+    }
+    val h = gapMin / 60
+    val m = gapMin % 60
+    return if (m == 0) L("约每 ${h} 小时", "~${h}h gap") else L("约每 ${h} 小时 ${m} 分", "~${h}h ${m}m gap")
 }
 
 fun localizedProactiveKindBadge(raw: String?): String? = when (raw?.trim()?.lowercase()) {
@@ -1363,6 +1477,10 @@ data class BotContact(
     val proactiveScoutPermission: ModelPermission = ModelPermission.READ_ONLY,
     val proactiveScoutFastMode: Boolean = false,
     val proactiveQuietHours: String = "22:30-08:30",
+    val proactiveFocus: String = "",
+    val proactiveTodaySent: Int = 0,
+    val proactiveLastSentAtMs: Long = 0L,
+    val proactiveLastStatus: String = "",
 )
 
 data class BotReplyQuote(
@@ -1411,12 +1529,61 @@ data class BotChatBubble(
 object BotTimeFormat {
     const val SEPARATOR_GAP_MS: Long = 5L * 60L * 1000L
     private const val DAY_MS: Long = 24L * 60L * 60L * 1000L
-    private val WEEKDAYS = listOf("周日", "周一", "周二", "周三", "周四", "周五", "周六")
-    private val WEEKDAYS_EN = listOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
-    private val MONTHS_EN = listOf("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    private val WEEKDAYS = arrayOf("周日", "周一", "周二", "周三", "周四", "周五", "周六")
+    private val WEEKDAYS_EN = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
+    private val MONTHS_EN = arrayOf("", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
-    private fun startOfDay(ms: Long): Long {
-        val c = java.util.Calendar.getInstance()
+    private val TIME_HM_REGEX = Regex("""^(\d{1,2}):(\d{2})$""")
+    private val DAYS_AGO_REGEX = Regex("""^(\d+)\s*天前$""")
+    private val MINUTES_AGO_REGEX = Regex("""^(\d+)\s*分钟前$""")
+    private val HOURS_AGO_REGEX = Regex("""^(\d+)\s*小时前$""")
+
+    /** Returns local epoch day (days since 1970-01-01 in [tz]) without allocating a Calendar. */
+    private fun localEpochDay(ms: Long, tz: java.util.TimeZone = java.util.TimeZone.getDefault()): Long {
+        val localMs = ms + tz.getOffset(ms).toLong()
+        return Math.floorDiv(localMs, DAY_MS)
+    }
+
+    /**
+     * Converts days since 1970-01-01 to packed proleptic Gregorian `(year << 16) | (month << 8) | day`
+     * using Howard Hinnant's zero-allocation civil_from_days algorithm.
+     */
+    private fun civilFromEpochDayPacked(epochDay: Long): Long {
+        val z = epochDay + 719468L
+        val era = (if (z >= 0L) z else z - 146096L) / 146097L
+        val doe = (z - era * 146097L).toInt()
+        val yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+        val y = yoe.toLong() + era * 400L
+        val doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        val mp = (5 * doy + 2) / 153
+        val day = doy - (153 * mp + 2) / 5 + 1
+        val month = mp + (if (mp < 10) 3 else -9)
+        val year = (y + if (month <= 2) 1L else 0L).toInt()
+        return (year.toLong() shl 16) or ((month and 0xFF).toLong() shl 8) or (day and 0xFF).toLong()
+    }
+
+    private fun formatHm(hour: Int, minute: Int): String {
+        val chars = CharArray(5)
+        chars[0] = ('0'.code + hour / 10).toChar()
+        chars[1] = ('0'.code + hour % 10).toChar()
+        chars[2] = ':'
+        chars[3] = ('0'.code + minute / 10).toChar()
+        chars[4] = ('0'.code + minute % 10).toChar()
+        return String(chars)
+    }
+
+    private fun startOfDay(ms: Long, tz: java.util.TimeZone = java.util.TimeZone.getDefault()): Long {
+        val offsetAtMs = tz.getOffset(ms).toLong()
+        val epochDay = Math.floorDiv(ms + offsetAtMs, DAY_MS)
+        val utcMidnight = epochDay * DAY_MS
+        val guess = utcMidnight - offsetAtMs
+        val offsetAtMidnight = tz.getOffset(guess).toLong()
+        val cand = utcMidnight - offsetAtMidnight
+        if (tz.getOffset(cand).toLong() == offsetAtMidnight) {
+            return cand
+        }
+        // Rare midnight-DST transition fallback (e.g., America/Havana spring-forward at 00:00).
+        val c = java.util.Calendar.getInstance(tz)
         c.timeInMillis = ms
         c.set(java.util.Calendar.HOUR_OF_DAY, 0)
         c.set(java.util.Calendar.MINUTE, 0)
@@ -1427,21 +1594,22 @@ object BotTimeFormat {
 
     fun parseLabelToMillis(label: String, nowMs: Long = System.currentTimeMillis()): Long {
         val t = label.trim()
-        val today = startOfDay(nowMs)
-        Regex("""^(\d{1,2}):(\d{2})$""").matchEntire(t)?.let { m ->
+        val tz = java.util.TimeZone.getDefault()
+        val today = startOfDay(nowMs, tz)
+        TIME_HM_REGEX.matchEntire(t)?.let { m ->
             val h = m.groupValues[1].toInt().coerceIn(0, 23)
             val min = m.groupValues[2].toInt().coerceIn(0, 59)
             val at = today + h * 3_600_000L + min * 60_000L
             // A clock label later than now belongs to yesterday.
             return if (at > nowMs) at - DAY_MS else at
         }
-        Regex("""^(\d+)\s*天前$""").matchEntire(t)?.let { m ->
+        DAYS_AGO_REGEX.matchEntire(t)?.let { m ->
             return today - m.groupValues[1].toLong() * DAY_MS + 15L * 3_600_000L
         }
-        Regex("""^(\d+)\s*分钟前$""").matchEntire(t)?.let { m ->
+        MINUTES_AGO_REGEX.matchEntire(t)?.let { m ->
             return nowMs - m.groupValues[1].toLong() * 60_000L
         }
-        Regex("""^(\d+)\s*小时前$""").matchEntire(t)?.let { m ->
+        HOURS_AGO_REGEX.matchEntire(t)?.let { m ->
             return nowMs - m.groupValues[1].toLong() * 3_600_000L
         }
         when (t) {
@@ -1450,9 +1618,8 @@ object BotTimeFormat {
         }
         val wd = WEEKDAYS.indexOf(t)
         if (wd >= 0) {
-            val c = java.util.Calendar.getInstance()
-            c.timeInMillis = today
-            val nowWd = c.get(java.util.Calendar.DAY_OF_WEEK) - 1
+            val todayEpochDay = localEpochDay(nowMs, tz)
+            val nowWd = Math.floorMod(todayEpochDay + 4L, 7L).toInt()
             var back = (nowWd - wd + 7) % 7
             if (back < 2) back += 7
             return today - back * DAY_MS + 10L * 3_600_000L
@@ -1462,43 +1629,52 @@ object BotTimeFormat {
 
     /** Label shown in the centered separator pill. */
     fun separatorLabel(ms: Long, nowMs: Long = System.currentTimeMillis()): String {
-        val c = java.util.Calendar.getInstance()
-        c.timeInMillis = ms
-        val hm = String.format(
-            java.util.Locale.ROOT,
-            "%02d:%02d",
-            c.get(java.util.Calendar.HOUR_OF_DAY),
-            c.get(java.util.Calendar.MINUTE),
-        )
-        val dayDiff = ((startOfDay(nowMs) - startOfDay(ms)) / DAY_MS).toInt()
-        val nowYear = java.util.Calendar.getInstance().apply { timeInMillis = nowMs }.get(java.util.Calendar.YEAR)
-        val month = c.get(java.util.Calendar.MONTH) + 1
-        val day = c.get(java.util.Calendar.DAY_OF_MONTH)
+        val tz = java.util.TimeZone.getDefault()
+        val localMs = ms + tz.getOffset(ms).toLong()
+        val curEpochDay = Math.floorDiv(localMs, DAY_MS)
+        val timeOfDayMs = Math.floorMod(localMs, DAY_MS)
+        val hour = (timeOfDayMs / 3_600_000L).toInt()
+        val minute = ((timeOfDayMs % 3_600_000L) / 60_000L).toInt()
+        val hm = formatHm(hour, minute)
+
+        val nowEpochDay = localEpochDay(nowMs, tz)
+        val dayDiff = (nowEpochDay - curEpochDay).toInt()
+        if (dayDiff <= 0) return hm
+        if (dayDiff == 1) {
+            return if (MiloL10n.isEnglish) "Yesterday $hm" else "昨天 $hm"
+        }
+        if (dayDiff < 7) {
+            val wdIdx = Math.floorMod(curEpochDay + 4L, 7L).toInt()
+            return if (MiloL10n.isEnglish) "${WEEKDAYS_EN[wdIdx]} $hm" else "${WEEKDAYS[wdIdx]} $hm"
+        }
+
+        val curPacked = civilFromEpochDayPacked(curEpochDay)
+        val curYear = (curPacked shr 16).toInt()
+        val month = ((curPacked shr 8) and 0xFFL).toInt()
+        val day = (curPacked and 0xFFL).toInt()
+        val nowYear = (civilFromEpochDayPacked(nowEpochDay) shr 16).toInt()
+
         if (MiloL10n.isEnglish) {
-            val wdEn = WEEKDAYS_EN[c.get(java.util.Calendar.DAY_OF_WEEK) - 1]
             val moEn = MONTHS_EN.getOrElse(month) { month.toString() }
-            return when {
-                dayDiff <= 0 -> hm
-                dayDiff == 1 -> "Yesterday $hm"
-                dayDiff < 7 -> "$wdEn $hm"
-                c.get(java.util.Calendar.YEAR) == nowYear -> "$moEn $day, $hm"
-                else -> "$moEn $day, ${c.get(java.util.Calendar.YEAR)} $hm"
+            return if (curYear == nowYear) {
+                "$moEn $day, $hm"
+            } else {
+                "$moEn $day, $curYear $hm"
             }
         }
-        return when {
-            dayDiff <= 0 -> hm
-            dayDiff == 1 -> "昨天 $hm"
-            dayDiff < 7 -> "${WEEKDAYS[c.get(java.util.Calendar.DAY_OF_WEEK) - 1]} $hm"
-            c.get(java.util.Calendar.YEAR) == nowYear -> "${month}月${day}日 $hm"
-            else -> "${c.get(java.util.Calendar.YEAR)}年${month}月${day}日 $hm"
+        return if (curYear == nowYear) {
+            "${month}月${day}日 $hm"
+        } else {
+            "${curYear}年${month}月${day}日 $hm"
         }
     }
 
     /** Whether a separator is needed between two consecutive message times. */
     fun needsSeparator(prevMs: Long?, curMs: Long): Boolean {
         if (prevMs == null) return true
-        if (startOfDay(prevMs) != startOfDay(curMs)) return true
-        return curMs - prevMs >= SEPARATOR_GAP_MS
+        if (curMs - prevMs >= SEPARATOR_GAP_MS) return true
+        val tz = java.util.TimeZone.getDefault()
+        return localEpochDay(prevMs, tz) != localEpochDay(curMs, tz)
     }
 }
 

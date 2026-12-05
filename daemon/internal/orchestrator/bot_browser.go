@@ -47,8 +47,8 @@ func findLocalChromeBinary() string {
 		"/usr/bin/google-chrome-stable",
 		"/usr/bin/google-chrome",
 		"/usr/bin/chromium",
-		"/usr/bin/chromium-browser",
 		"/snap/bin/chromium",
+		"/usr/bin/chromium-browser",
 		"/usr/bin/brave-browser",
 		"/usr/bin/microsoft-edge",
 		"google-chrome-stable",
@@ -63,6 +63,8 @@ func findLocalChromeBinary() string {
 			if st, err := os.Stat(c); err == nil && !st.IsDir() {
 				return c
 			}
+		} else if p := providers.FindBinary(c); p != "" {
+			return p
 		} else if p, err := exec.LookPath(c); err == nil && p != "" {
 			return p
 		}

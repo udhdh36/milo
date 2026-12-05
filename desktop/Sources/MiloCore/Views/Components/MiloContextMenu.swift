@@ -65,7 +65,7 @@ public struct MiloContextMenuCardView: View {
     }
 
     private var surfaceColor: Color {
-        palette.isDark ? Color(hex: "#2F2F2F") : Color(hex: "#FFFFFF")
+        palette.isDark ? palette.bgElevated : palette.bgSurface
     }
 
     private var borderColor: Color {
@@ -134,9 +134,9 @@ public struct MiloContextMenuCardView: View {
             }
         }
         .coordinateSpace(name: "miloMenuCardSpace")
-        .background(surfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(surfaceColor, in: RoundedRectangle(cornerRadius: 12, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .circular)
                 .stroke(borderColor, lineWidth: 1)
         )
     }
@@ -196,7 +196,7 @@ private struct MiloContextMenuItemRow: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 highlighted ? hoverBg : Color.clear,
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 7, style: .circular)
             )
             .padding(.horizontal, 5)
         }
@@ -399,6 +399,7 @@ public final class MiloContextMenuController {
             .environment(\.miloPalette, paletteSnapshot)
         )
 
+        mainPanel.appearance = NSAppearance(named: paletteSnapshot.isDark ? .darkAqua : .aqua)
         if let existing = mainHostingView {
             existing.rootView = wrapped
         } else {
@@ -482,6 +483,7 @@ public final class MiloContextMenuController {
             )
             .environment(\.miloPalette, currentPalette)
         )
+        sp.appearance = NSAppearance(named: currentPalette.isDark ? .darkAqua : .aqua)
         if let existing = subHostingView {
             existing.rootView = subRoot
         } else {
@@ -1109,10 +1111,17 @@ public final class MiloSessionWindowManager: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
+        let pal = MiloPalette.resolve(
+            isDark: store.effectiveIsDark,
+            preset: store.state.themeColorPreset,
+            customHex: store.state.customThemeColorHex
+        )
         window.minSize = NSSize(width: 680, height: 480)
         window.title = session.title
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.backgroundColor = NSColor(pal.bgChat)
+        window.appearance = NSAppearance(named: pal.isDark ? .darkAqua : .aqua)
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = NSHostingView(rootView: DetachedSessionWindowRootView(store: store, sessionId: sessionId))
@@ -1120,6 +1129,15 @@ public final class MiloSessionWindowManager: NSObject, NSWindowDelegate {
         windowsBySessionId[sessionId] = window
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    public func syncAppearance(palette: MiloPalette) {
+        let targetAppearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
+        let targetBg = NSColor(palette.bgChat)
+        for window in windowsBySessionId.values {
+            window.appearance = targetAppearance
+            window.backgroundColor = targetBg
+        }
     }
 
     public func windowWillClose(_ notification: Notification) {
@@ -1234,6 +1252,7 @@ public final class MiloSessionHoverTooltipController {
             return np
         }()
         panel = p
+        p.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
 
         let card = AnyView(
             MiloSessionHoverCardView(title: title, subtitle: subtitle, updatedAt: updatedAt, hostOs: hostOs)
@@ -1307,11 +1326,11 @@ public struct MiloSessionHoverCardView: View {
         .padding(.vertical, 9)
         .frame(minWidth: 230, maxWidth: 360)
         .background(
-            palette.isDark ? Color(hex: "#2F2F2F") : Color(hex: "#FFFFFF"),
-            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+            palette.isDark ? palette.bgElevated : palette.bgSurface,
+            in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
                 .stroke(palette.isDark ? Color.white.opacity(0.13) : Color.black.opacity(0.10), lineWidth: 1)
         )
     }

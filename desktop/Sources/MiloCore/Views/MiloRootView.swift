@@ -18,7 +18,7 @@ private struct SidebarDepthBlurModifier: ViewModifier {
 private extension AnyTransition {
     static var miloDepthBlurSidebar: AnyTransition {
         .modifier(
-            active: SidebarDepthBlurModifier(blurRadius: 6, offsetX: -32, scale: 1.0, opacity: 0),
+            active: SidebarDepthBlurModifier(blurRadius: 6, offsetX: -32, scale: 0.985, opacity: 0),
             identity: SidebarDepthBlurModifier(blurRadius: 0, offsetX: 0, scale: 1.0, opacity: 1)
         )
     }
@@ -26,9 +26,13 @@ private extension AnyTransition {
 
 public struct MiloRootView: View {
     @Bindable public var store: AppStore
+    @State private var cachedOpenURLAction: OpenURLAction
 
     public init(store: AppStore) {
         self.store = store
+        _cachedOpenURLAction = State(initialValue: OpenURLAction { url in
+            MiloSafeURLRouter.handle(url, store: store)
+        })
     }
 
     private var effectiveDark: Bool {
@@ -101,11 +105,7 @@ public struct MiloRootView: View {
     }
 
     public var body: some View {
-        let palette = MiloPalette.resolve(
-            isDark: effectiveDark,
-            preset: store.state.themeColorPreset,
-            customHex: store.state.customThemeColorHex
-        )
+        let palette = store.resolvedPalette
 
         GeometryReader { geo in
             let totalW = geo.size.width
@@ -142,7 +142,7 @@ public struct MiloRootView: View {
                             .transition(.opacity)
                     }
                     .frame(minWidth: 360, maxWidth: .infinity, maxHeight: .infinity)
-                    .animation(.easeOut(duration: 0.16), value: mainStageTransitionKey)
+                    .animation(MiloMotion.quick, value: mainStageTransitionKey)
                     .zIndex(1)
 
                     if showRightInspector {
@@ -151,15 +151,18 @@ public struct MiloRootView: View {
                             .transition(.move(edge: .trailing))
                     }
                 }
-                .animation(.spring(response: 0.30, dampingFraction: 0.90), value: effectiveSidebarOpen)
-                .animation(.spring(response: 0.24, dampingFraction: 0.92), value: showRightInspector)
+                .animation(MiloMotion.panelSpring, value: effectiveSidebarOpen)
+                .animation(MiloMotion.panelSpring, value: showRightInspector)
 
-                PendingDeviceApprovalOverlay(store: store)
-                    .zIndex(49)
-                if !isAnySheetPresented {
-                    ToastOverlayView(store: store)
-                        .zIndex(50)
+                VStack(alignment: .trailing, spacing: 10) {
+                    PendingDeviceApprovalOverlay(store: store, embedsPadding: false)
+                    if !isAnySheetPresented {
+                        ToastOverlayView(store: store, embedsPadding: false)
+                    }
                 }
+                .padding(.top, 58)
+                .padding(.trailing, 20)
+                .zIndex(50)
             }
             .id(store.effectiveLanguage)
         }
@@ -168,9 +171,7 @@ public struct MiloRootView: View {
         .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
         .environment(\.miloPalette, palette)
         .environment(\.miloLanguage, store.effectiveLanguage)
-        .environment(\.openURL, OpenURLAction { url in
-            MiloSafeURLRouter.handle(url, store: store)
-        })
+        .environment(\.openURL, cachedOpenURLAction)
         .preferredColorScheme(preferredScheme)
         .onAppear {
             store.refreshSystemAppearanceIfLive()
@@ -228,17 +229,18 @@ public struct MiloRootView: View {
                     }
                 }
 
-                PendingDeviceApprovalOverlay(store: store)
-                    .zIndex(98)
-                ToastOverlayView(store: store)
-                    .zIndex(99)
+                VStack(alignment: .trailing, spacing: 10) {
+                    PendingDeviceApprovalOverlay(store: store, embedsPadding: false)
+                    ToastOverlayView(store: store, embedsPadding: false)
+                }
+                .padding(.top, 58)
+                .padding(.trailing, 20)
+                .zIndex(99)
             }
             .id(store.effectiveLanguage)
             .environment(\.miloPalette, palette)
             .environment(\.miloLanguage, store.effectiveLanguage)
-            .environment(\.openURL, OpenURLAction { url in
-                MiloSafeURLRouter.handle(url, store: store)
-            })
+            .environment(\.openURL, cachedOpenURLAction)
             .miloSheetChrome()
         }
         .sheet(item: Binding<ComposerAttachment?>(

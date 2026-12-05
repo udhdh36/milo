@@ -9,13 +9,16 @@ import android.graphics.PixelFormat
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -31,9 +34,11 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.AttachmentMediaPreview
 import com.nexusai.app.core.BotAvatarDrawable
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -118,7 +123,16 @@ class GlobalSearchOverlayView(
     private var rows: List<GlobalSearchRow> = emptyList()
     private var suppressTextWatcher = false
 
-    private val openInterpolator = DecelerateInterpolator(1.8f)
+    private val searchGeneration = AtomicInteger(0)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var pendingSearchRunnable: Runnable? = null
+
+    private companion object {
+        private const val SEARCH_DEBOUNCE_MS = 120L
+        private val searchExecutor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "milo-global-search").apply { isDaemon = true }
+        }
+    }
 
     // Top Category Bar (visible only when query is non-empty)
     private val topCategoryBar = LinearLayout(context).apply {
@@ -229,7 +243,6 @@ class GlobalSearchOverlayView(
                 textSize = 14f
                 setPadding(dp(13f), dp(7f), dp(13f), dp(7f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     selectCategory(cat)
                 }
             }
@@ -289,17 +302,14 @@ class GlobalSearchOverlayView(
         )
 
         filterBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             showFilterPopover()
         }
         clearInputBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             searchInput.setText("")
             searchInput.requestFocus()
             showIme()
         }
         closeBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             close(animate = true)
         }
         searchInput.setOnEditorActionListener { _, actionId, _ ->
@@ -320,8 +330,10 @@ class GlobalSearchOverlayView(
                 override fun afterTextChanged(s: Editable?) {
                     if (suppressTextWatcher) return
                     queryText = s?.toString()?.trim().orEmpty()
-                    refresh()
-                    recyclerView.scrollToPosition(0)
+                    scheduleAsyncRefresh(
+                        debounceMs = if (queryText.isEmpty()) 0L else SEARCH_DEBOUNCE_MS,
+                        scrollToTop = true,
+                    )
                 }
             },
         )
@@ -377,8 +389,8 @@ class GlobalSearchOverlayView(
             animate()
                 .alpha(1f)
                 .translationY(0f)
-                .setDuration(190L)
-                .setInterpolator(openInterpolator)
+                .setDuration(MiloMotion.STANDARD_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .withEndAction {
                     alpha = 1f
                     translationY = 0f
@@ -395,6 +407,7 @@ class GlobalSearchOverlayView(
     fun close(animate: Boolean = true): Boolean {
         if (!isOpen && visibility != View.VISIBLE) return false
         isOpen = false
+        cancelPendingSearch()
         AnchoredPopover.dismissAll()
         hideIme()
         searchInput.clearFocus()
@@ -403,8 +416,8 @@ class GlobalSearchOverlayView(
             animate()
                 .alpha(0f)
                 .translationY(dpF(10f))
-                .setDuration(150L)
-                .setInterpolator(openInterpolator)
+                .setDuration(MiloMotion.QUICK_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .withEndAction {
                     if (!isOpen) {
                         visibility = View.GONE
@@ -494,7 +507,7 @@ class GlobalSearchOverlayView(
         bottomScrim.baseColor = p.bgChat
 
         val stroke = dp(0.75f).coerceAtLeast(1)
-        val pillStroke = if (p.isDark) 0x24FFFFFF else 0x160F172A
+        val pillStroke = p.borderStrong
         inputPill.background = roundedBg(
             fillColor = p.composerBg,
             radiusPx = dpF(24f),
@@ -542,61 +555,121 @@ class GlobalSearchOverlayView(
         filterActiveDot.visibility = if (filterOptions.hasActiveFilterFor(activeCategory)) View.VISIBLE else View.GONE
     }
 
+    private fun cancelPendingSearch() {
+        pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSearchRunnable = null
+        searchGeneration.incrementAndGet()
+    }
+
+    override fun onDetachedFromWindow() {
+        cancelPendingSearch()
+        super.onDetachedFromWindow()
+    }
+
     fun refresh() {
+        scheduleAsyncRefresh(debounceMs = 0L, scrollToTop = false)
+    }
+
+    private fun scheduleAsyncRefresh(debounceMs: Long, scrollToTop: Boolean) {
         if (!isOpen && visibility != View.VISIBLE) return
         applyTheme()
         val hasQuery = queryText.isNotEmpty()
         clearInputBtn.visibility = if (hasQuery) View.VISIBLE else View.GONE
         topCategoryBar.visibility = if (hasQuery) View.VISIBLE else View.GONE
         applyLayoutInsets()
-        rows = buildRows()
-        adapter.notifyDataSetChanged()
+
+        pendingSearchRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSearchRunnable = null
+        val gen = searchGeneration.incrementAndGet()
+        val q = queryText
+        val cat = activeCategory
+        val filters = filterOptions
+
+        val dispatch = Runnable {
+            pendingSearchRunnable = null
+            if (!isOpen || searchGeneration.get() != gen) return@Runnable
+            val corpus = AppStore.captureSearchCorpusSnapshot()
+            searchExecutor.execute {
+                if (searchGeneration.get() != gen) return@execute
+                val (res, computedRows) = buildRowsFromCorpus(q, cat, filters, corpus)
+                if (searchGeneration.get() != gen) return@execute
+                mainHandler.post {
+                    if (!isOpen || searchGeneration.get() != gen) return@post
+                    if (res != null) lastSearchResult = res
+                    rows = computedRows
+                    adapter.notifyDataSetChanged()
+                    if (scrollToTop) {
+                        recyclerView.scrollToPosition(0)
+                    }
+                }
+            }
+        }
+        if (debounceMs > 0L) {
+            pendingSearchRunnable = dispatch
+            mainHandler.postDelayed(dispatch, debounceMs)
+        } else {
+            dispatch.run()
+        }
     }
 
-    private fun buildRows(): List<GlobalSearchRow> {
+    private fun buildRowsFromCorpus(
+        q: String,
+        cat: SearchCategory,
+        filters: SearchFilterOptions,
+        corpus: AppStore.SearchCorpusSnapshot,
+    ): Pair<WorkspaceSearchResult?, List<GlobalSearchRow>> {
         val next = mutableListOf<GlobalSearchRow>()
-        val q = queryText
+        val projectNameById = HashMap<String, String>(corpus.projects.size)
+        for (proj in corpus.projects) {
+            projectNameById[proj.id] = proj.name
+        }
         if (q.isEmpty()) {
-            val recents = AppStore.recentSearches.toList()
+            val recents = corpus.recentSearches
             if (recents.isNotEmpty()) {
                 next.add(GlobalSearchRow.SectionHeader(L("最近搜索", "Recent Searches"), showClearRecent = true))
                 recents.take(6).forEach { next.add(GlobalSearchRow.RecentQueryRow(it)) }
             }
-            val recentFiles = AppStore.recentMediaAndFiles(limit = 10)
+            val recentFiles = AppStore.recentMediaAndFiles(limit = 10, corpus = corpus)
             if (recentFiles.isNotEmpty()) {
                 next.add(GlobalSearchRow.SectionHeader(L("最近的文件", "Recent Files")))
                 next.add(GlobalSearchRow.RecentMediaStrip(recentFiles))
             }
             if (recents.isEmpty() && recentFiles.isEmpty()) {
-                val recentChats = AppStore.searchWorkspace("", SearchCategory.CHATS, filterOptions).sessions.take(5)
+                val recentChats = AppStore.searchWorkspace("", SearchCategory.CHATS, filters, corpus).sessions.take(5)
                 if (recentChats.isNotEmpty()) {
                     next.add(GlobalSearchRow.SectionHeader(L("最近对话", "Recent Chats")))
                     recentChats.forEach { sess ->
-                        val projName = sess.projectId?.let { pid -> AppStore.projects.firstOrNull { it.id == pid }?.name }
-                        next.add(GlobalSearchRow.ChatRow(sess, sess.messages.lastOrNull { it.text.isNotBlank() }?.text, projName))
+                        val projName = sess.projectId?.let { projectNameById[it] }
+                        val lastText = corpus.sessionMessages[sess.id]?.lastOrNull { it.text.isNotBlank() }?.text
+                        next.add(GlobalSearchRow.ChatRow(sess, lastText, projName))
                     }
                 }
             }
-            return next
+            return null to next
         }
 
-        val res = AppStore.searchWorkspace(q, activeCategory, filterOptions)
-        lastSearchResult = res
+        val res = AppStore.searchWorkspace(q, cat, filters, corpus)
 
         if (res.isEmpty) {
-            next.add(GlobalSearchRow.EmptyState(activeCategory, q))
-            return next
+            next.add(GlobalSearchRow.EmptyState(cat, q))
+            return res to next
         }
 
-        fun projectSessionCount(projId: String): Int =
-            AppStore.sessions.count { !it.isArchived && it.parentSessionId == null && it.projectId == projId }
+        val projectSessionCounts = HashMap<String, Int>(corpus.projects.size)
+        for (sess in corpus.sessions) {
+            val pid = sess.projectId
+            if (!sess.isArchived && sess.parentSessionId == null && pid != null) {
+                projectSessionCounts[pid] = (projectSessionCounts[pid] ?: 0) + 1
+            }
+        }
+        fun projectSessionCount(projId: String): Int = projectSessionCounts[projId] ?: 0
 
-        when (activeCategory) {
+        when (cat) {
             SearchCategory.ALL -> {
                 if (res.sessions.isNotEmpty()) {
                     next.add(GlobalSearchRow.SectionHeader(SearchCategory.CHATS.label, moreCategory = if (res.sessions.size > 3) SearchCategory.CHATS else null))
                     res.sessions.take(3).forEach { sess ->
-                        val projName = sess.projectId?.let { pid -> AppStore.projects.firstOrNull { it.id == pid }?.name }
+                        val projName = sess.projectId?.let { projectNameById[it] }
                         next.add(GlobalSearchRow.ChatRow(sess, res.sessionSnippets[sess.id], projName))
                     }
                 }
@@ -633,7 +706,7 @@ class GlobalSearchOverlayView(
             }
             SearchCategory.CHATS -> {
                 res.sessions.forEach { sess ->
-                    val projName = sess.projectId?.let { pid -> AppStore.projects.firstOrNull { it.id == pid }?.name }
+                    val projName = sess.projectId?.let { projectNameById[it] }
                     next.add(GlobalSearchRow.ChatRow(sess, res.sessionSnippets[sess.id], projName))
                 }
             }
@@ -677,7 +750,7 @@ class GlobalSearchOverlayView(
                 }
             }
         }
-        return next
+        return res to next
     }
 
     private fun showFilterPopover() {
@@ -691,8 +764,8 @@ class GlobalSearchOverlayView(
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(
-                    fillColor = if (p.isDark) 0xFF23242D.toInt() else p.bgSurface,
-                    radiusPx = dpF(18f),
+                    fillColor = p.bgSurface,
+                    radiusPx = dpF(MiloRadius.LG),
                     strokeWidthPx = dp(0.5f).coerceAtLeast(1),
                     strokeColor = p.borderStrong,
                 )
@@ -709,7 +782,6 @@ class GlobalSearchOverlayView(
                         background = roundedBg(p.bgElevated, dpF(11f))
                     }
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         onClick()
                         dismiss()
                         refresh()
@@ -957,7 +1029,6 @@ class GlobalSearchOverlayView(
                     setTextColor(p.textSecondary)
                     setPadding(dp(8f), dp(4f), dp(4f), dp(4f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         selectCategory(row.moreCategory)
                     }
                 },
@@ -971,7 +1042,6 @@ class GlobalSearchOverlayView(
                     setTextColor(p.textMuted)
                     setPadding(dp(8f), dp(4f), dp(4f), dp(4f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         AppStore.clearRecentSearches()
                         refresh()
                     }
@@ -988,7 +1058,6 @@ class GlobalSearchOverlayView(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18f), dp(10f), dp(12f), dp(10f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 searchInput.setText(row.query)
                 searchInput.setSelection(row.query.length)
             }
@@ -1020,7 +1089,6 @@ class GlobalSearchOverlayView(
                     LayoutParams(dp(14f), dp(14f), Gravity.CENTER),
                 )
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     AppStore.removeRecentSearch(row.query)
                     refresh()
                 }
@@ -1054,7 +1122,7 @@ class GlobalSearchOverlayView(
                     card.addView(
                         TextView(context).apply {
                             text = tag
-                            textSize = 10f
+                            textSize = MiloTypography.BADGE
                             typeface = fontMedium
                             setTextColor(Color.WHITE)
                             setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
@@ -1066,7 +1134,6 @@ class GlobalSearchOverlayView(
                         },
                     )
                     card.setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         openImageHit(item.hit, allImageHits)
                     }
                 }
@@ -1089,7 +1156,7 @@ class GlobalSearchOverlayView(
                     col.addView(
                         TextView(context).apply {
                             text = item.hit.extensionBadge
-                            textSize = 10f
+                            textSize = MiloTypography.BADGE
                             typeface = fontSemibold
                             setTextColor(Color.WHITE)
                             setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
@@ -1099,7 +1166,6 @@ class GlobalSearchOverlayView(
                     )
                     card.addView(col, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
                     card.setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         openDocumentHit(item.hit)
                     }
                 }
@@ -1130,7 +1196,6 @@ class GlobalSearchOverlayView(
                 background = roundedBg(p.bgElevated, dpF(14f))
                 clipToOutline = true
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     openImageHit(hit, lastSearchResult.images)
                 }
             }
@@ -1142,7 +1207,7 @@ class GlobalSearchOverlayView(
             card.addView(
                 TextView(context).apply {
                     text = imageSourceBadgeLabel(hit.source)
-                    textSize = 9.5f
+                    textSize = MiloTypography.BADGE
                     typeface = fontMedium
                     setTextColor(Color.WHITE)
                     setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
@@ -1199,7 +1264,6 @@ class GlobalSearchOverlayView(
             background = roundedBg(p.bgElevated, dpF(16f))
             clipToOutline = true
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 openImageHit(hit, lastSearchResult.images)
             }
         }
@@ -1224,7 +1288,7 @@ class GlobalSearchOverlayView(
         metaCol.addView(
             TextView(context).apply {
                 text = imageSourceBadgeLabel(hit.source)
-                textSize = 10f
+                textSize = MiloTypography.BADGE
                 typeface = fontSemibold
                 setTextColor(Color.WHITE)
                 setPadding(dp(6.5f), dp(2f), dp(6.5f), dp(2f))
@@ -1261,7 +1325,6 @@ class GlobalSearchOverlayView(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 onClick()
             }
         }
@@ -1544,7 +1607,6 @@ class GlobalSearchOverlayView(
                     setPadding(dp(24f), dp(11f), dp(24f), dp(11f))
                     background = roundedBg(p.textPrimary, dpF(22f))
                     setOnClickListener {
-                        HapticsEngine.confirmAction(it)
                         handleEmptyStateCta(category, query)
                     }
                 },

@@ -74,6 +74,11 @@ public enum MiloIcon: String, CaseIterable, Sendable {
     case WINDOW_PLUS
     case LAPTOP
     case BELL_OFF
+    case USER
+    case SLIDERS
+    case KEY
+    case SWITCH_HORIZONTAL
+    case LOG_IN
 
     /// SVG path data in a 24x24 viewport, copied verbatim from the Android app.
     public var svgPathData: String {
@@ -148,6 +153,11 @@ public enum MiloIcon: String, CaseIterable, Sendable {
         case .WINDOW_PLUS: return "M 3,11 V 6 A 2,2 0 0,1 5,4 H 19 A 2,2 0 0,1 21,6 V 17 A 2,2 0 0,1 19,19 H 12 M 3,8.5 H 21 M 3,16.5 H 9 M 6,13.5 V 19.5"
         case .LAPTOP: return "M 4,6 A 2,2 0 0,1 6,4 H 18 A 2,2 0 0,1 20,6 V 16 H 4 Z M 2,19 H 22"
         case .BELL_OFF: return "M 8.7,3 A 6,6 0 0,1 18,8 C 18,11.09 18.83,13.06 19.65,14.23 M 17,17 H 4 C 5.5,15.5 6,13.5 6,8 A 6,6 0 0,1 6.3,6.1 M 10.3,21 A 1.94,1.94 0 0,0 13.7,21 M 2,2 L 22,22"
+        case .USER: return "M 20,21 V 19 A 4,4 0 0,0 16,15 H 8 A 4,4 0 0,0 4,19 V 21 M 8,7 a 4,4 0 1,0 8,0 a 4,4 0 1,0 -8,0"
+        case .SLIDERS: return "M 4,7 H 10 M 14,7 H 20 M 10,7 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0 M 4,17 H 12 M 16,17 H 20 M 12,17 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0"
+        case .KEY: return "M 21,2 L 19,4 M 11.39,11.61 A 5.5,5.5 0 1,1 7.78,7.78 A 5.5,5.5 0 0,1 11.39,11.61 Z M 11.39,11.61 L 15.5,7.5 M 15.5,7.5 L 18.5,10.5 M 18,5 L 21,8"
+        case .SWITCH_HORIZONTAL: return "M 16,3 L 20,7 L 16,11 M 20,7 H 4 M 8,21 L 4,17 L 8,13 M 4,17 H 20"
+        case .LOG_IN: return "M 15,3 H 19 A 2,2 0 0,1 21,5 V 19 A 2,2 0 0,1 19,21 H 15 M 10,17 L 15,12 L 10,7 M 15,12 H 3"
         }
     }
 }

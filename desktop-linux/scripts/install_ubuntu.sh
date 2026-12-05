@@ -14,6 +14,16 @@ mkdir -p "$HOME/.local/bin" \
          "$HOME/.local/share/icons/hicolor/512x512/apps" \
          "$HOME/.config/systemd/user"
 
+is_linux_elf() {
+    [ -f "$1" ] && [ "$(head -c 4 "$1" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+}
+
+ARCH_SUFFIX="amd64"
+case "$(uname -m)" in
+    aarch64|arm64) ARCH_SUFFIX="arm64" ;;
+    x86_64|amd64) ARCH_SUFFIX="amd64" ;;
+esac
+
 echo "==> [1/5] Building & installing milod + milo Go daemon binaries..."
 if command -v go >/dev/null 2>&1 && [ -d "$REPO_ROOT/daemon" ]; then
     (
@@ -22,14 +32,14 @@ if command -v go >/dev/null 2>&1 && [ -d "$REPO_ROOT/daemon" ]; then
         go build -trimpath -o "$HOME/.local/bin/milo" ./cmd/milo
     )
     chmod 0755 "$HOME/.local/bin/milod" "$HOME/.local/bin/milo"
-elif [ -f "$REPO_ROOT/daemon/bin-linux-amd64/milod" ]; then
-    install -m 0755 "$REPO_ROOT/daemon/bin-linux-amd64/milod" "$HOME/.local/bin/milod"
-    [ -f "$REPO_ROOT/daemon/bin-linux-amd64/milo" ] && install -m 0755 "$REPO_ROOT/daemon/bin-linux-amd64/milo" "$HOME/.local/bin/milo"
-elif [ -f "$REPO_ROOT/daemon/bin/milod" ]; then
+elif is_linux_elf "$REPO_ROOT/daemon/bin-linux-${ARCH_SUFFIX}/milod"; then
+    install -m 0755 "$REPO_ROOT/daemon/bin-linux-${ARCH_SUFFIX}/milod" "$HOME/.local/bin/milod"
+    is_linux_elf "$REPO_ROOT/daemon/bin-linux-${ARCH_SUFFIX}/milo" && install -m 0755 "$REPO_ROOT/daemon/bin-linux-${ARCH_SUFFIX}/milo" "$HOME/.local/bin/milo"
+elif is_linux_elf "$REPO_ROOT/daemon/bin/milod"; then
     install -m 0755 "$REPO_ROOT/daemon/bin/milod" "$HOME/.local/bin/milod"
-    [ -f "$REPO_ROOT/daemon/bin/milo" ] && install -m 0755 "$REPO_ROOT/daemon/bin/milo" "$HOME/.local/bin/milo"
+    is_linux_elf "$REPO_ROOT/daemon/bin/milo" && install -m 0755 "$REPO_ROOT/daemon/bin/milo" "$HOME/.local/bin/milo"
 else
-    echo "ERROR: Go toolchain or prebuilt milod binary not found under $REPO_ROOT/daemon" >&2
+    echo "ERROR: Go toolchain or Linux ELF prebuilt milod binary ($ARCH_SUFFIX) not found under $REPO_ROOT/daemon" >&2
     exit 1
 fi
 
@@ -62,9 +72,9 @@ After=network-online.target
 
 [Service]
 Type=simple
+WorkingDirectory=%h
 ExecStart="%h/.local/bin/milod" -addr 0.0.0.0:8787
-Environment="PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/bin:/usr/bin:/bin"
-Environment="DBUS_SESSION_BUS_ADDRESS=/dev/null"
+Environment="PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 Restart=on-failure
 RestartSec=2
 
@@ -72,9 +82,26 @@ RestartSec=2
 WantedBy=default.target
 EOF
 
-systemctl --user daemon-reload || true
-systemctl --user enable --now milod.service || true
-systemctl --user restart milod.service || true
+# Stop any unmanaged standalone milod instance before starting the systemd user service
+if [ -f "$HOME/.milo/milod.pid" ]; then
+    OLD_PID="$(tr -cd '0-9' < "$HOME/.milo/milod.pid" || true)"
+    if [ -n "$OLD_PID" ] && [ -r "/proc/$OLD_PID/comm" ] && [ "$(cat "/proc/$OLD_PID/comm" 2>/dev/null)" = "milod" ]; then
+        kill "$OLD_PID" 2>/dev/null || true
+        sleep 0.5
+    fi
+fi
+
+if systemctl --user daemon-reload 2>/dev/null; then
+    systemctl --user enable --now milod.service || true
+    systemctl --user restart milod.service || true
+    if systemctl --user is-active --quiet milod.service; then
+        echo "    systemd --user milod.service is active."
+    else
+        echo "    WARNING: milod.service did not report active; inspect with: journalctl --user -u milod.service -n 50" >&2
+    fi
+else
+    echo "    NOTE: systemd user session unavailable in this shell; milo-desktop will auto-launch milod on startup."
+fi
 
 echo "==> [5/5] Installing desktop entry and milo:// URI handler..."
 cat > "$HOME/.local/share/applications/com.nexusai.milo.desktop.desktop" <<EOF

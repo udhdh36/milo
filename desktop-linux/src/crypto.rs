@@ -64,6 +64,7 @@ pub fn random_nonce_b64url(byte_count: usize) -> String {
     URL_SAFE_NO_PAD.encode(&bytes)
 }
 
+#[derive(Clone)]
 pub struct ClientKeyPair {
     pub secret: StaticSecret,
     pub pub_bytes: [u8; 32],
@@ -73,6 +74,10 @@ pub struct ClientKeyPair {
 impl ClientKeyPair {
     pub fn generate() -> Self {
         let secret = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        Self::from_secret(secret)
+    }
+
+    fn from_secret(secret: StaticSecret) -> Self {
         let public = PublicKey::from(&secret);
         let pub_bytes = *public.as_bytes();
         let pub_b64 = STANDARD.encode(pub_bytes);
@@ -82,6 +87,73 @@ impl ClientKeyPair {
             pub_b64,
         }
     }
+
+    /// Loads the persistent client X25519 identity keypair from `~/.config/milo/client_x25519.key`
+    /// (mode 0600), generating and persisting it on first run so Relay v2 and paired device records
+    /// always share the exact same client public key.
+    pub fn load_or_generate() -> Self {
+        #[cfg(test)]
+        {
+            return Self::generate();
+        }
+        #[cfg(not(test))]
+        {
+            static CACHED_IDENTITY_KP: std::sync::OnceLock<ClientKeyPair> =
+                std::sync::OnceLock::new();
+            CACHED_IDENTITY_KP
+                .get_or_init(|| {
+                    let path = client_identity_key_path();
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        if let Ok(bytes) = STANDARD.decode(raw.trim()) {
+                            if bytes.len() == 32 {
+                                let mut arr = [0u8; 32];
+                                arr.copy_from_slice(&bytes);
+                                return Self::from_secret(StaticSecret::from(arr));
+                            }
+                        }
+                    }
+                    let kp = Self::generate();
+                    if let Some(parent) = path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let encoded = STANDARD.encode(kp.secret.to_bytes());
+                    let tmp = path.with_extension("key.tmp");
+                    #[cfg(unix)]
+                    {
+                        use std::io::Write;
+                        use std::os::unix::fs::OpenOptionsExt;
+                        if let Ok(mut f) = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .mode(0o600)
+                            .open(&tmp)
+                        {
+                            if f.write_all(encoded.as_bytes()).is_ok() {
+                                let _ = f.sync_all();
+                                let _ = std::fs::rename(&tmp, &path);
+                            }
+                        }
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        let _ = std::fs::write(&path, encoded.as_bytes());
+                    }
+                    kp
+                })
+                .clone()
+        }
+    }
+}
+
+#[cfg(not(test))]
+fn client_identity_key_path() -> std::path::PathBuf {
+    let base = dirs::config_dir().unwrap_or_else(|| {
+        dirs::home_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+            .join(".config")
+    });
+    base.join("milo").join("client_x25519.key")
 }
 
 pub fn session_context(server_id: &str, client_nonce: &str, server_nonce: &str) -> String {
@@ -137,14 +209,17 @@ pub fn format_safety_code(code: u32) -> String {
     format!("{:03}-{:03}", c / 1000, c % 1000)
 }
 
-/// Active fail-closed nk-v2 E2EE directional session state.
+/// Active fail-closed nk-v2 E2EE directional session state (direct WS or Relay v2).
 #[derive(Clone)]
 pub struct NkV2Session {
     pub c2s_key: [u8; 32],
     pub s2c_key: [u8; 32],
+    c2s_cipher: ChaCha20Poly1305,
+    s2c_cipher: ChaCha20Poly1305,
     pub safety_code: String,
     pub send_seq: u64,
     pub recv_window: ReplayWindow,
+    pub relay_client_pub: Option<[u8; 32]>,
 }
 
 impl NkV2Session {
@@ -173,16 +248,43 @@ impl NkV2Session {
         let ctx_id = session_context(server_id, client_nonce, server_nonce);
         let (c2s_key, s2c_key, code) =
             derive_directional_keys(shared_bytes, &client_kp.pub_bytes, &host_pub_arr, &ctx_id);
+        let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&c2s_key));
+        let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&s2c_key));
         Ok(Self {
             c2s_key,
             s2c_key,
+            c2s_cipher,
+            s2c_cipher,
             safety_code: format_safety_code(code),
             send_seq: 0,
             recv_window: ReplayWindow::default(),
+            relay_client_pub: None,
         })
     }
 
-    /// Seals plaintext into `{"e2ee2":"<base64(seq_le(8) || ciphertext || tag(16))>"}`.
+    /// Rekeys directional session keys and refreshes pre-initialized AEAD ciphers + replay counters.
+    #[allow(dead_code)]
+    pub fn rekey(&mut self, new_c2s_key: [u8; 32], new_s2c_key: [u8; 32]) {
+        self.c2s_key = new_c2s_key;
+        self.s2c_key = new_s2c_key;
+        self.c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&self.c2s_key));
+        self.s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&self.s2c_key));
+        self.send_seq = 0;
+        self.recv_window = ReplayWindow::default();
+    }
+
+    /// Derives a Relay v2 directional E2EE session (matching daemon `DeriveDirectionalSessionAsHost`).
+    pub fn from_relay_handshake(
+        client_kp: &ClientKeyPair,
+        host_pub_b64: &str,
+        server_id: &str,
+    ) -> Result<Self, String> {
+        let mut sess = Self::from_handshake(client_kp, host_pub_b64, server_id, "", "")?;
+        sess.relay_client_pub = Some(client_kp.pub_bytes);
+        Ok(sess)
+    }
+
+    /// Seals plaintext into `{"e2ee2":"..."}` (direct) or `{"type":"relay.msg2","payload":"..."}` (relay).
     pub fn seal_frame(&mut self, plaintext: &[u8]) -> Result<String, String> {
         self.send_seq = self
             .send_seq
@@ -199,8 +301,8 @@ impl NkV2Session {
         aad[0] = DIR_CLIENT_TO_SERVER;
         aad[1..9].copy_from_slice(&seq_le);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.c2s_key));
-        let ct_and_tag = cipher
+        let ct_and_tag = self
+            .c2s_cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -210,6 +312,17 @@ impl NkV2Session {
             )
             .map_err(|_| "e2ee2 encrypt failed".to_string())?;
 
+        if let Some(cli_pub) = self.relay_client_pub {
+            let mut packet = Vec::with_capacity(32 + 8 + ct_and_tag.len());
+            packet.extend_from_slice(&cli_pub);
+            packet.extend_from_slice(&seq_le);
+            packet.extend_from_slice(&ct_and_tag);
+            return Ok(format!(
+                "{{\"type\":\"relay.msg2\",\"payload\":\"{}\"}}",
+                STANDARD.encode(&packet)
+            ));
+        }
+
         let mut packet = Vec::with_capacity(8 + ct_and_tag.len());
         packet.extend_from_slice(&seq_le);
         packet.extend_from_slice(&ct_and_tag);
@@ -217,24 +330,51 @@ impl NkV2Session {
         Ok(format!("{{\"e2ee2\":\"{}\"}}", STANDARD.encode(&packet)))
     }
 
-    /// Opens an incoming `{"e2ee2":"..."}` frame with fail-closed AEAD + replay protection.
+    /// Opens an incoming `{"e2ee2":"..."}` or `{"type":"relay.msg2","payload":"..."}` frame with fail-closed AEAD + replay protection.
     pub fn open_frame(&mut self, wire_text: &str) -> Result<Vec<u8>, String> {
         let trimmed = wire_text.trim();
-        let b64 = if trimmed.starts_with("{\"e2ee2\":\"") && trimmed.ends_with("\"}") {
-            &trimmed[10..trimmed.len() - 2]
-        } else {
+        if self.relay_client_pub.is_some() {
             #[derive(Deserialize)]
-            struct BoxEnv {
-                e2ee2: Option<String>,
+            struct RelayEnv {
+                #[serde(default, rename = "type")]
+                kind: String,
+                #[serde(default)]
+                payload: Option<String>,
+                #[serde(default)]
+                error: Option<String>,
             }
-            let parsed: BoxEnv = serde_json::from_str(trimmed)
-                .map_err(|_| "plaintext or malformed frame on nk-v2 socket".to_string())?;
-            return match parsed.e2ee2 {
-                Some(v) => self.open_b64_packet(&v),
-                None => Err("missing e2ee2 payload on nk-v2 socket".to_string()),
-            };
-        };
-        self.open_b64_packet(b64)
+            let parsed: RelayEnv = serde_json::from_str(trimmed)
+                .map_err(|_| "malformed relay frame on nk-v2 socket".to_string())?;
+            if parsed.kind == "relay.msg2" {
+                let p = parsed
+                    .payload
+                    .ok_or_else(|| "missing relay.msg2 payload".to_string())?;
+                return self.open_b64_packet(&p);
+            }
+            let detail = parsed.error.unwrap_or_else(|| parsed.kind.clone());
+            return Err(format!("relay control/error frame: {detail}"));
+        }
+
+        // Fast path with safe bounds check (min length 12 for `{"e2ee2":""}` and no interior quotes).
+        if trimmed.len() >= 12
+            && trimmed.starts_with("{\"e2ee2\":\"")
+            && trimmed.ends_with("\"}")
+        {
+            let inner = &trimmed[10..trimmed.len() - 2];
+            if !inner.contains('"') {
+                return self.open_b64_packet(inner);
+            }
+        }
+        #[derive(Deserialize)]
+        struct BoxEnv {
+            e2ee2: Option<String>,
+        }
+        let parsed: BoxEnv = serde_json::from_str(trimmed)
+            .map_err(|_| "plaintext or malformed frame on nk-v2 socket".to_string())?;
+        match parsed.e2ee2 {
+            Some(v) => self.open_b64_packet(&v),
+            None => Err("missing e2ee2 payload on nk-v2 socket".to_string()),
+        }
     }
 
     fn open_b64_packet(&mut self, b64: &str) -> Result<Vec<u8>, String> {
@@ -259,8 +399,8 @@ impl NkV2Session {
         aad[0] = DIR_SERVER_TO_CLIENT;
         aad[1..9].copy_from_slice(&seq_le);
 
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.s2c_key));
-        let plain = cipher
+        let plain = self
+            .s2c_cipher
             .decrypt(
                 Nonce::from_slice(&nonce_bytes),
                 Payload {
@@ -313,10 +453,65 @@ impl PairingOffer {
         false
     }
 
+    pub fn all_candidate_endpoints(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |raw: &str| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return;
+            }
+            if !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        };
+        if let Some(ref ts) = self.ts {
+            for u in ts {
+                push_unique(u);
+            }
+        }
+        if let Some(ref ep) = self.ep {
+            for u in ep {
+                push_unique(u);
+            }
+        }
+        if let Some(ref tu) = self.tu {
+            push_unique(tu);
+        }
+        if let Some(ref ru) = self.ru {
+            push_unique(ru);
+        }
+        out
+    }
+
+    pub fn is_offer_uri(input: &str) -> bool {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("milo://") {
+            if !rest.starts_with("pair") {
+                return false;
+            }
+            return match rest.as_bytes().get(4).copied() {
+                None => true,
+                Some(b'#' | b'?' | b'/') => true,
+                _ => false,
+            };
+        }
+        lower.contains("#offer=")
+            || lower.contains("?offer=")
+            || lower.contains("&offer=")
+            || lower.starts_with("offer=")
+    }
+
     pub fn decode_uri(input: &str, reject_expired: bool) -> Result<Self, String> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
             return Err(t("空配对链接", "Empty pairing link").into());
+        }
+        if trimmed.to_ascii_lowercase().starts_with("milo://") && !Self::is_offer_uri(trimmed) {
+            return Err(t("非配对链接", "Not a pairing link").into());
         }
         let mut encoded = if let Some(idx) = trimmed.find("#offer=") {
             &trimmed[idx + 7..]
@@ -451,6 +646,178 @@ mod tests {
         );
         let decoded = PairingOffer::decode_uri(&uri, true).unwrap();
         assert_eq!(decoded.sid, "srv_123");
+        assert!(PairingOffer::is_offer_uri(&uri));
+        assert!(!PairingOffer::is_offer_uri("milo://notify/bot/x_agent?kind=bot_reply"));
+        assert!(PairingOffer::decode_uri("milo://notify/bot/x_agent?kind=bot_reply", false).is_err());
         assert_eq!(decoded.n.as_deref(), Some("Demo-Ubuntu"));
+    }
+
+    #[test]
+    fn test_open_frame_handles_short_malformed_and_extra_json_without_panic() {
+        let client_kp = ClientKeyPair::generate();
+        let host_kp = ClientKeyPair::generate();
+        let mut sess = NkV2Session::from_handshake(
+            &client_kp,
+            &host_kp.pub_b64,
+            "srv_1",
+            "cn",
+            "sn",
+        )
+        .unwrap();
+        // 11-byte frame that starts with `{"e2ee2":"` and ends with `"}` must NEVER panic!
+        assert!(sess.open_frame("{\"e2ee2\":\"}").is_err());
+        assert!(sess.open_frame("{\"e2ee2\":\"\"}").is_err());
+
+        // Frame with extra JSON field must still decrypt cleanly via JSON fallback.
+        let seq_le = 1u64.to_le_bytes();
+        let mut nonce = [0u8; 12];
+        nonce[0] = DIR_SERVER_TO_CLIENT;
+        nonce[4..12].copy_from_slice(&seq_le);
+        let mut aad = [0u8; 9];
+        aad[0] = DIR_SERVER_TO_CLIENT;
+        aad[1..9].copy_from_slice(&seq_le);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&sess.s2c_key));
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: b"ok", aad: &aad })
+            .unwrap();
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&seq_le);
+        pkt.extend_from_slice(&ct);
+        let wire = format!(
+            "{{\"e2ee2\":\"{}\",\"v\":\"2\"}}",
+            STANDARD.encode(&pkt)
+        );
+        assert_eq!(sess.open_frame(&wire).unwrap(), b"ok");
+    }
+
+    #[test]
+    fn test_relay_v2_seal_and_open_roundtrip() {
+        let client_kp = ClientKeyPair::generate();
+        let host_kp = ClientKeyPair::generate();
+        let mut cli = NkV2Session::from_relay_handshake(
+            &client_kp,
+            &host_kp.pub_b64,
+            "srv_relay_1",
+        )
+        .unwrap();
+        let frame = cli.seal_frame(b"{\"method\":\"ping\"}").unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        assert_eq!(parsed.get("type").and_then(|v| v.as_str()), Some("relay.msg2"));
+        let payload = STANDARD
+            .decode(parsed.get("payload").and_then(|v| v.as_str()).unwrap())
+            .unwrap();
+        assert_eq!(&payload[0..32], &client_kp.pub_bytes);
+
+        // Simulate host response wrapped in relay.msg2 (no 32-byte pubkey prefix)
+        let seq_le = 1u64.to_le_bytes();
+        let mut nonce = [0u8; 12];
+        nonce[0] = DIR_SERVER_TO_CLIENT;
+        nonce[4..12].copy_from_slice(&seq_le);
+        let mut aad = [0u8; 9];
+        aad[0] = DIR_SERVER_TO_CLIENT;
+        aad[1..9].copy_from_slice(&seq_le);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&cli.s2c_key));
+        let ct = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: b"{\"ok\":true}", aad: &aad })
+            .unwrap();
+        let mut pkt = Vec::new();
+        pkt.extend_from_slice(&seq_le);
+        pkt.extend_from_slice(&ct);
+        let resp_wire = format!(
+            "{{\"type\":\"relay.msg2\",\"payload\":\"{}\"}}",
+            STANDARD.encode(&pkt)
+        );
+        assert_eq!(cli.open_frame(&resp_wire).unwrap(), b"{\"ok\":true}");
+    }
+
+    #[test]
+    fn test_nk_v2_preinit_cipher_encrypt_decrypt_and_rekey_parity() {
+        let client_kp = ClientKeyPair::generate();
+        let host_kp = ClientKeyPair::generate();
+        let mut sess = NkV2Session::from_handshake(
+            &client_kp,
+            &host_kp.pub_b64,
+            "srv_rekey",
+            "cn_1",
+            "sn_1",
+        )
+        .unwrap();
+
+        let seal_as_host = |key: &[u8; 32], seq: u64, msg: &[u8]| -> String {
+            let seq_le = seq.to_le_bytes();
+            let mut nonce = [0u8; 12];
+            nonce[0] = DIR_SERVER_TO_CLIENT;
+            nonce[4..12].copy_from_slice(&seq_le);
+            let mut aad = [0u8; 9];
+            aad[0] = DIR_SERVER_TO_CLIENT;
+            aad[1..9].copy_from_slice(&seq_le);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+            let ct = cipher
+                .encrypt(Nonce::from_slice(&nonce), Payload { msg, aad: &aad })
+                .unwrap();
+            let mut pkt = Vec::with_capacity(8 + ct.len());
+            pkt.extend_from_slice(&seq_le);
+            pkt.extend_from_slice(&ct);
+            format!("{{\"e2ee2\":\"{}\"}}", STANDARD.encode(&pkt))
+        };
+
+        let open_as_host = |key: &[u8; 32], wire: &str| -> (u64, Vec<u8>) {
+            let v: serde_json::Value = serde_json::from_str(wire).unwrap();
+            let raw = STANDARD.decode(v["e2ee2"].as_str().unwrap()).unwrap();
+            let mut seq_le = [0u8; 8];
+            seq_le.copy_from_slice(&raw[0..8]);
+            let seq = u64::from_le_bytes(seq_le);
+            let mut nonce = [0u8; 12];
+            nonce[0] = DIR_CLIENT_TO_SERVER;
+            nonce[4..12].copy_from_slice(&seq_le);
+            let mut aad = [0u8; 9];
+            aad[0] = DIR_CLIENT_TO_SERVER;
+            aad[1..9].copy_from_slice(&seq_le);
+            let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+            let plain = cipher
+                .decrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: &raw[8..],
+                        aad: &aad,
+                    },
+                )
+                .unwrap();
+            (seq, plain)
+        };
+
+        // Encrypt & decrypt multiple frames using pre-initialized ciphers
+        let old_c2s = sess.c2s_key;
+        let old_s2c = sess.s2c_key;
+        for i in 1..=5u64 {
+            let msg = format!("{{\"i\":{i}}}");
+            let wire_out = sess.seal_frame(msg.as_bytes()).unwrap();
+            let (seq, plain_out) = open_as_host(&old_c2s, &wire_out);
+            assert_eq!(seq, i);
+            assert_eq!(plain_out, msg.as_bytes());
+
+            let wire_in = seal_as_host(&old_s2c, i, msg.as_bytes());
+            let plain_in = sess.open_frame(&wire_in).unwrap();
+            assert_eq!(plain_in, msg.as_bytes());
+        }
+
+        // Rekey to new directional keys: pre-initialized ciphers MUST switch atomically
+        let new_c2s = [0x42u8; 32];
+        let new_s2c = [0x7Au8; 32];
+        sess.rekey(new_c2s, new_s2c);
+        assert_eq!(sess.send_seq, 0);
+
+        // Old s2c ciphertext MUST fail authentication after rekey
+        let stale_in = seal_as_host(&old_s2c, 1, b"stale");
+        assert!(sess.open_frame(&stale_in).is_err());
+
+        // New keys MUST encrypt/decrypt cleanly starting at seq 1
+        let wire_out_new = sess.seal_frame(b"after-rekey").unwrap();
+        let (seq_new, plain_new) = open_as_host(&new_c2s, &wire_out_new);
+        assert_eq!(seq_new, 1);
+        assert_eq!(plain_new, b"after-rekey");
+
+        let wire_in_new = seal_as_host(&new_s2c, 1, b"hello-rekey");
+        assert_eq!(sess.open_frame(&wire_in_new).unwrap(), b"hello-rekey");
     }
 }

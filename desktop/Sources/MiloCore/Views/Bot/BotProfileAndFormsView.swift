@@ -126,6 +126,7 @@ public func localizedBotCronPreset(_ raw: String, isEnglish: Bool = MiloL10n.isE
 
 public struct BotProfileView: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable public var store: AppStore
     public let bot: BotContact
 
@@ -135,10 +136,13 @@ public struct BotProfileView: View {
     @State private var memoryDraft: String
     @State private var newMemoryDraft = ""
     @State private var workspaceDraft: String
+    @State private var proactiveFocusDraft: String
     @State private var editingMemory = false
     @State private var showAvatarPicker = false
     @State private var showModelPopover = false
     @State private var showScoutModelPopover = false
+    @State private var showQuietHoursPopover = false
+    @State private var showProactiveAdvanced = false
     @State private var showHostPopover = false
     @State private var showProjectPathPopover = false
     @State private var showNewSideChatSheet = false
@@ -162,6 +166,7 @@ public struct BotProfileView: View {
         _soulDraft = State(initialValue: bot.soulPrompt)
         _memoryDraft = State(initialValue: bot.memoryMarkdown)
         _workspaceDraft = State(initialValue: bot.workspacePath)
+        _proactiveFocusDraft = State(initialValue: bot.proactiveFocus)
     }
 
     private var currentModelConfig: SessionModelConfig {
@@ -191,7 +196,7 @@ public struct BotProfileView: View {
                 MiloPillButton(title: L("返回", "Back"), icon: .BACK) {
                     store.backToBotChat()
                 }
-                Text(L("助手资料与记忆", "Bot Profile & Memory"))
+                Text(L("助手资料", "Bot Profile"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
 
@@ -224,8 +229,13 @@ public struct BotProfileView: View {
                 }
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
-            .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+            .frame(height: 50)
+            .background {
+                ZStack {
+                    palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                    MiloWindowDragArea()
+                }
+            }
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             ScrollView {
@@ -261,11 +271,11 @@ public struct BotProfileView: View {
                                     .frame(width: 24, height: 24)
                                     .background(palette.bgSurface, in: Circle())
                                     .overlay(Circle().stroke(palette.borderStrong, lineWidth: 1))
-                                    .shadow(color: Color.black.opacity(0.15), radius: 3, y: 1)
+                                    .miloShadow(.subtle, isDark: palette.isDark)
                                 }
                                 .buttonStyle(.miloPlain)
                                 .offset(x: 2, y: 2)
-                                .help(L("更换萌宠头像与配色", "Change mascot avatar & color"))
+                                .help(L("更换头像", "Change avatar"))
                             }
 
                             VStack(alignment: .leading, spacing: 8) {
@@ -275,22 +285,22 @@ public struct BotProfileView: View {
                                         .font(.system(size: MiloTypography.lg, weight: .semibold))
                                         .padding(.horizontal, 10)
                                         .frame(height: 36)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                                        .overlay(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular).stroke(palette.border, lineWidth: 1))
                                         .onSubmit {
                                             commitRename()
                                         }
 
                                     if nameDraft.trimmingCharacters(in: .whitespacesAndNewlines) != bot.name {
-                                        Button(L("保存名称", "Save Name")) {
+                                        Button(L("保存", "Save")) {
                                             commitRename()
                                         }
                                         .buttonStyle(.miloPlain)
                                         .font(.system(size: MiloTypography.sm, weight: .semibold))
-                                        .foregroundStyle(palette.bgSurface)
+                                        .foregroundStyle(palette.onAccent)
                                         .padding(.horizontal, 12)
                                         .frame(height: 36)
-                                        .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                                     }
 
                                     if bot.roleKind == .DISPATCHER {
@@ -299,7 +309,7 @@ public struct BotProfileView: View {
                                             .foregroundStyle(palette.accent)
                                             .padding(.horizontal, 9)
                                             .frame(height: 26)
-                                            .background(palette.accentSoft, in: Capsule())
+                                            .background(palette.accentSoft, in: Capsule(style: .circular))
                                     }
                                 }
 
@@ -316,8 +326,8 @@ public struct BotProfileView: View {
                                         .foregroundStyle(palette.textPrimary)
                                         .padding(.horizontal, 8)
                                         .frame(width: 150, height: 26)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.xs, style: .circular))
+                                        .overlay(RoundedRectangle(cornerRadius: MiloRadius.xs, style: .circular).stroke(palette.border, lineWidth: 1))
                                         .onSubmit {
                                             if store.updateBotRoleTag(bot.id, roleTag: roleTagDraft) {
                                                 store.showToast(L("已更新职能定位", "Updated role tag"))
@@ -348,21 +358,21 @@ public struct BotProfileView: View {
                     MiloSurfaceCard(padding: 18) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text(L("这个助手要帮你做什么？（SOUL.md）", "What should this bot help with? (SOUL.md)"))
+                                Text(L("人设与职责", "Persona & Role"))
                                     .font(.system(size: MiloTypography.base, weight: .semibold))
                                     .foregroundStyle(palette.textPrimary)
                                 Spacer()
                                 if soulDraft.trimmingCharacters(in: .whitespacesAndNewlines) != bot.soulPrompt.trimmingCharacters(in: .whitespacesAndNewlines) {
-                                    Button(L("保存人设", "Save Persona")) {
+                                    Button(L("保存", "Save")) {
                                         store.updateBotSoulPrompt(bot.id, soulPrompt: soulDraft)
                                         store.showToast(L("已保存 SOUL.md", "Saved SOUL.md"))
                                     }
                                     .buttonStyle(.miloPlain)
                                     .font(.system(size: MiloTypography.sm, weight: .semibold))
-                                    .foregroundStyle(palette.bgSurface)
+                                    .foregroundStyle(palette.onAccent)
                                     .padding(.horizontal, 12)
                                     .frame(height: 28)
-                                    .background(palette.textPrimary, in: Capsule())
+                                    .background(palette.accent, in: Capsule(style: .circular))
                                 } else {
                                     Button(L("保存", "Save")) {
                                         store.updateBotSoulPrompt(bot.id, soulPrompt: soulDraft)
@@ -380,8 +390,8 @@ public struct BotProfileView: View {
                                 .foregroundStyle(palette.textPrimary)
                                 .frame(minHeight: 88, maxHeight: 160)
                                 .padding(10)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                                .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
                         }
                     }
 
@@ -437,7 +447,7 @@ public struct BotProfileView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 6)
-                                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                             }
 
                             Rectangle().fill(palette.border).frame(height: 1)
@@ -455,10 +465,10 @@ public struct BotProfileView: View {
                                             } label: {
                                                 Text(rhythm.label)
                                                     .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                                                    .foregroundStyle(active ? palette.bgSurface : palette.textSecondary)
+                                                    .foregroundStyle(active ? palette.onAccent : palette.textSecondary)
                                                     .padding(.horizontal, 12)
                                                     .frame(height: 28)
-                                                    .background(active ? palette.textPrimary : palette.bgElevated, in: Capsule())
+                                                    .background(active ? palette.accent : palette.bgElevated, in: Capsule(style: .circular))
                                             }
                                             .buttonStyle(.miloPlain)
                                         }
@@ -492,8 +502,8 @@ public struct BotProfileView: View {
                                     }
                                     .padding(.horizontal, 12)
                                     .frame(height: 32)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular).stroke(palette.border, lineWidth: 1))
                                 }
                                 .buttonStyle(.miloPlain)
                                 .popover(isPresented: $showHostPopover, arrowEdge: .bottom) {
@@ -528,7 +538,7 @@ public struct BotProfileView: View {
                                     HStack(spacing: 6) {
                                         MiloIconView(.FOLDER, size: 15)
                                             .foregroundStyle(palette.textSecondary)
-                                        Text(L("绑定工作区目录", "Bound Workspace Directory"))
+                                        Text(L("工作区目录", "Workspace Directory"))
                                             .font(.system(size: MiloTypography.sm, weight: .medium))
                                             .foregroundStyle(palette.textSecondary)
                                     }
@@ -576,14 +586,14 @@ public struct BotProfileView: View {
                                         .font(.system(size: MiloTypography.sm, design: .monospaced))
                                         .padding(.horizontal, 10)
                                         .frame(height: 34)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                                        .overlay(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular).stroke(palette.border, lineWidth: 1))
                                         .onSubmit {
                                             store.updateBotWorkspacePath(bot.id, workspacePath: workspaceDraft)
                                             store.showToast(L("已更新工作区路径", "Updated workspace path"))
                                         }
 
-                                    Button(L("保存路径", "Save Path")) {
+                                    Button(L("保存", "Save")) {
                                         store.updateBotWorkspacePath(bot.id, workspacePath: workspaceDraft)
                                         store.showToast(L("已更新工作区路径", "Updated workspace path"))
                                     }
@@ -592,47 +602,8 @@ public struct BotProfileView: View {
                                     .foregroundStyle(palette.textPrimary)
                                     .padding(.horizontal, 12)
                                     .frame(height: 34)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
-                                }
-                            }
-
-                            Rectangle().fill(palette.border).frame(height: 1)
-
-                            // Scheduled Reporting Toggle & Presets
-                            VStack(alignment: .leading, spacing: 10) {
-                                HStack {
-                                    HStack(spacing: 6) {
-                                        MiloIconView(.CLOCK, size: 15)
-                                            .foregroundStyle(palette.textSecondary)
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(L("定时主动汇报", "Scheduled Proactive Reports"))
-                                                .font(.system(size: MiloTypography.sm, weight: .medium))
-                                                .foregroundStyle(palette.textPrimary)
-                                            Text(bot.cronLabel.map { localizedBotCronPreset($0) } ?? L("未启用定时主动汇报，仅按需触发", "Off — responds on demand only"))
-                                                .font(.system(size: MiloTypography.xs))
-                                                .foregroundStyle(palette.textMuted)
-                                        }
-                                    }
-                                    Spacer()
-                                    MiloSwitch(isOn: bot.cronLabel != nil) {
-                                        if bot.cronLabel == nil {
-                                            store.updateBotProfileConfig(bot.id, cronLabel: .some(botCronPresets[0]))
-                                        } else {
-                                            store.updateBotProfileConfig(bot.id, cronLabel: .some(nil))
-                                        }
-                                    }
-                                }
-
-                                if let currentCron = bot.cronLabel {
-                                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 168), spacing: 6)], alignment: .leading, spacing: 6) {
-                                        ForEach(botCronPresets, id: \.self) { preset in
-                                            MiloPillButton(title: localizedBotCronPreset(preset), isActive: currentCron == preset) {
-                                                store.updateBotProfileConfig(bot.id, cronLabel: .some(preset))
-                                            }
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                        }
-                                    }
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular).stroke(palette.border, lineWidth: 1))
                                 }
                             }
 
@@ -642,7 +613,7 @@ public struct BotProfileView: View {
 
                             Rectangle().fill(palette.border).frame(height: 1)
 
-                            profileConfigRow(L("星标置顶（优先展示在联系人顶部）", "Starred (Pin to top of contacts)")) {
+                            profileConfigRow(L("星标置顶", "Starred")) {
                                 MiloSwitch(isOn: bot.isStarred) {
                                     store.toggleBotStarred(bot.id)
                                 }
@@ -673,17 +644,17 @@ public struct BotProfileView: View {
                                 }
 
                                 if memoryDraft != bot.memoryMarkdown || editingMemory {
-                                    Button(L("保存记忆", "Save Memory")) {
+                                    Button(L("保存", "Save")) {
                                         store.updateBotMemoryMarkdown(bot.id, markdown: memoryDraft)
                                         store.showToast(L("已保存 MEMORY.md", "Saved MEMORY.md"))
                                         editingMemory = false
                                     }
                                     .buttonStyle(.miloPlain)
                                     .font(.system(size: MiloTypography.sm, weight: .semibold))
-                                    .foregroundStyle(palette.bgSurface)
+                                    .foregroundStyle(palette.onAccent)
                                     .padding(.horizontal, 12)
                                     .frame(height: 30)
-                                    .background(palette.textPrimary, in: Capsule())
+                                    .background(palette.accent, in: Capsule(style: .circular))
                                 }
                             }
 
@@ -694,8 +665,8 @@ public struct BotProfileView: View {
                                     .foregroundStyle(palette.textPrimary)
                                     .frame(minHeight: 150, maxHeight: 260)
                                     .padding(10)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                             } else {
                                 MarkdownContentView(
                                     text: memoryDraft,
@@ -704,7 +675,7 @@ public struct BotProfileView: View {
                                 )
                                 .padding(12)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                             }
 
                             if !bot.memories.isEmpty {
@@ -724,7 +695,7 @@ public struct BotProfileView: View {
                                         }
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 6)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                                     }
                                 }
                             }
@@ -735,8 +706,8 @@ public struct BotProfileView: View {
                                     .font(.system(size: MiloTypography.sm))
                                     .padding(.horizontal, 10)
                                     .frame(height: 32)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                                     .onSubmit {
                                         if store.addBotMemory(bot.id, bullet: newMemoryDraft) {
                                             newMemoryDraft = ""
@@ -781,12 +752,13 @@ public struct BotProfileView: View {
                                     let mainCount = primaryConv?.messages.count ?? 0
                                     Text(L("\(mainCount) 条消息", mainCount == 1 ? "1 message" : "\(mainCount) messages"))
                                         .font(.system(size: MiloTypography.xs))
+                                        .monospacedDigit()
                                         .foregroundStyle(palette.textMuted)
                                     MiloIconView(.CHEVRON_RIGHT, size: 13).foregroundStyle(palette.textMuted)
                                 }
                                 .padding(.horizontal, 12)
                                 .frame(height: 38)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                             }
                             .buttonStyle(.miloPlain)
 
@@ -803,6 +775,7 @@ public struct BotProfileView: View {
                                                 Spacer()
                                                 Text(L("\(sc.messages.count) 条消息", sc.messages.count == 1 ? "1 message" : "\(sc.messages.count) messages"))
                                                     .font(.system(size: MiloTypography.xs))
+                                                    .monospacedDigit()
                                                     .foregroundStyle(palette.textMuted)
                                             }
                                             .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
@@ -826,13 +799,14 @@ public struct BotProfileView: View {
                                         }
                                     }
                                     .padding(.horizontal, 12)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                                 }
                             }
 
                             if !joinedGroups.isEmpty {
                                 Text(L("所在团队群 (\(joinedGroups.count))", "Team Groups (\(joinedGroups.count))"))
                                     .font(.system(size: MiloTypography.sm, weight: .semibold))
+                                    .monospacedDigit()
                                     .foregroundStyle(palette.textSecondary)
                                     .padding(.top, 4)
 
@@ -849,12 +823,13 @@ public struct BotProfileView: View {
                                             Spacer()
                                             Text(L("\(grpMembers.count) 位成员", "\(grpMembers.count) members"))
                                                 .font(.system(size: MiloTypography.xs))
+                                                .monospacedDigit()
                                                 .foregroundStyle(palette.textMuted)
                                             MiloIconView(.CHEVRON_RIGHT, size: 13).foregroundStyle(palette.textMuted)
                                         }
                                         .padding(.horizontal, 12)
                                         .frame(height: 42)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                                     }
                                     .buttonStyle(.miloPlain)
                                 }
@@ -867,6 +842,7 @@ public struct BotProfileView: View {
                         VStack(alignment: .leading, spacing: 12) {
                             Text(L("查找聊天记录 (\(historyResults.count))", "Search Chat History (\(historyResults.count))"))
                                 .font(.system(size: MiloTypography.base, weight: .semibold))
+                                .monospacedDigit()
                                 .foregroundStyle(palette.textPrimary)
 
                             HStack(spacing: 8) {
@@ -887,8 +863,8 @@ public struct BotProfileView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .frame(height: 34)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                                .overlay(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular).stroke(palette.border, lineWidth: 1))
 
                                 ForEach([
                                     (BotHistoryFilter.ALL, L("全部", "All")),
@@ -940,6 +916,7 @@ public struct BotProfileView: View {
                                             VStack(alignment: .trailing, spacing: 2) {
                                                 Text(BotTimeFormat.formatBubbleDisplayTime(item.bubble))
                                                     .font(.system(size: MiloTypography.xs))
+                                                    .monospacedDigit()
                                                     .foregroundStyle(palette.textMuted)
                                                 Text(item.conversationTitle)
                                                     .font(.system(size: MiloTypography.xs))
@@ -948,7 +925,7 @@ public struct BotProfileView: View {
                                         }
                                         .padding(.horizontal, 10)
                                         .padding(.vertical, 8)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                                     }
                                     .buttonStyle(.miloPlain)
                                 }
@@ -962,7 +939,7 @@ public struct BotProfileView: View {
                                     .foregroundStyle(palette.accent)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 32)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
                                 }
                             }
                         }
@@ -978,8 +955,8 @@ public struct BotProfileView: View {
                         .foregroundStyle(palette.textSecondary)
                         .padding(.horizontal, 14)
                         .frame(height: 36)
-                        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
 
                         Spacer()
 
@@ -992,7 +969,7 @@ public struct BotProfileView: View {
                             .foregroundStyle(palette.danger)
                             .padding(.horizontal, 14)
                             .frame(height: 36)
-                            .background(palette.dangerSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(palette.dangerSoft, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                         }
                     }
                 }
@@ -1001,7 +978,7 @@ public struct BotProfileView: View {
                 .padding(24)
             }
         }
-        .background(palette.bgChat)
+        .background(palette.bgPrimary)
         .onAppear {
             syncDrafts()
             refreshHistory()
@@ -1055,15 +1032,15 @@ public struct BotProfileView: View {
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.base))
                         .padding(10)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                     TextField(L("旁聊临时人设提示词（可选）…", "Temporary persona prompt (optional)…"), text: $newSideChatSoul, axis: .vertical)
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.base))
                         .lineLimit(2...4)
                         .padding(10)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                     HStack {
                         Spacer()
                         Button(L("取消", "Cancel")) { showNewSideChatSheet = false }
@@ -1071,7 +1048,7 @@ public struct BotProfileView: View {
                             .foregroundStyle(palette.textPrimary)
                             .padding(.horizontal, 14)
                             .frame(height: 34)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
                         Button(L("创建并进入", "Create & Open")) {
                             let cleanTitle = newSideChatTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !cleanTitle.isEmpty else { return }
@@ -1080,12 +1057,12 @@ public struct BotProfileView: View {
                         }
                         .buttonStyle(.miloPlain)
                         .font(.system(size: MiloTypography.base, weight: .semibold))
-                        .foregroundStyle(palette.bgSurface)
+                        .foregroundStyle(palette.onAccent)
                         .padding(.horizontal, 16)
                         .frame(height: 34)
                         .background(
-                            palette.textPrimary.opacity(newSideChatTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1),
-                            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                            palette.accent.opacity(newSideChatTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1),
+                            in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
                         )
                         .disabled(newSideChatTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
@@ -1094,6 +1071,9 @@ public struct BotProfileView: View {
                 .frame(width: 440)
                 .foregroundStyle(palette.textPrimary)
                 .onKeyPress(.escape) {
+                    if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                        return .ignored
+                    }
                     showNewSideChatSheet = false
                     return .handled
                 }
@@ -1144,105 +1124,281 @@ public struct BotProfileView: View {
         .onChange(of: bot.roleTag) { _, newVal in roleTagDraft = newVal }
         .onChange(of: bot.soulPrompt) { _, newVal in soulDraft = newVal }
         .onChange(of: bot.workspacePath) { _, newVal in workspaceDraft = newVal }
+        .onChange(of: bot.proactiveFocus) { _, newVal in proactiveFocusDraft = newVal }
     }
 
     @ViewBuilder
     private var proactivePulseSection: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                HStack(spacing: 6) {
+        let isProactiveOn = bot.proactiveMode != .OFF
+        let todaySent = proactiveEffectiveTodaySent(count: bot.proactiveTodaySent, lastSentAtMs: bot.proactiveLastSentAtMs)
+        let gapHint = proactiveEstimatedGapLabel(dailyLimit: bot.proactiveDailyLimit, quietHours: bot.proactiveQuietHours)
+        let subtitleText: String = {
+            if !isProactiveOn {
+                return L("已关闭", "Off")
+            }
+            var parts = [
+                L("今日 \(todaySent)/\(bot.proactiveDailyLimit) 次", "Today \(todaySent)/\(bot.proactiveDailyLimit)"),
+                gapHint
+            ]
+            let statusClean = bot.proactiveLastStatus.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !statusClean.isEmpty {
+                parts.append(MiloL10n.localize(statusClean))
+            }
+            return parts.joined(separator: " · ")
+        }()
+
+        VStack(alignment: .leading, spacing: 12) {
+            // 1. Clean Master Row: Title + Live Status + Preview + Switch
+            HStack(spacing: 10) {
+                HStack(spacing: 8) {
                     MiloIconView(.SPARKLE, size: 15)
-                        .foregroundStyle(palette.accent)
+                        .foregroundStyle(isProactiveOn ? palette.accent : palette.textSecondary)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(bot.roleKind == .DISPATCHER ? L("CEO 主动脉搏（有用 · 有趣）", "CEO Proactive Pulse (Useful & Fun)") : L("主动脉搏（有用 · 有趣）", "Proactive Pulse (Useful & Fun)"))
-                            .font(.system(size: MiloTypography.sm, weight: .medium))
+                        Text(L("主动消息", "Proactive Messages"))
+                            .font(.system(size: MiloTypography.sm, weight: .semibold))
                             .foregroundStyle(palette.textPrimary)
-                        Text(bot.proactiveMode.hint)
+                        Text(subtitleText)
                             .font(.system(size: MiloTypography.xs))
+                            .monospacedDigit()
                             .foregroundStyle(palette.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                     }
                 }
-                Spacer()
-                if bot.proactiveMode != .OFF {
-                    MiloPillButton(title: L("试发一条", "Preview Now"), icon: .SPARKLE) {
+                Spacer(minLength: 8)
+                if isProactiveOn {
+                    MiloPillButton(title: L("试发一条", "Preview"), icon: .SPARKLE) {
                         store.triggerBotProactivePulse(bot.id)
                     }
                 }
+                MiloSwitch(isOn: isProactiveOn) {
+                    let nextMode: BotProactiveMode = isProactiveOn ? .OFF : .SMART
+                    _ = withAnimation(reduceMotion ? nil : MiloMotion.quick) {
+                        store.updateBotProactiveConfig(bot.id, mode: nextMode)
+                    }
+                    store.showToast(nextMode == .OFF ? L("已关闭主动消息", "Proactive messages off") : L("已开启主动消息", "Proactive messages on"))
+                }
             }
 
-            HStack(spacing: 6) {
-                ForEach(BotProactiveMode.allCases, id: \.self) { mode in
+            if isProactiveOn {
+                // 2. Concise 3-row core controls + 1-line focus prompt
+                VStack(alignment: .leading, spacing: 10) {
+                    proactiveDailyLimitRow
+                    proactiveStyleRow
+                    proactiveQuietHoursRow
+                    proactiveFocusRow
+                }
+                .padding(12)
+                .background(palette.bgElevated.opacity(0.65), in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
+                .transition(.opacity)
+            }
+
+            // 3. Collapsed Advanced Disclosure (Scout Model & Scheduled Reports)
+            VStack(alignment: .leading, spacing: 10) {
+                Button {
+                    withAnimation(reduceMotion ? nil : MiloMotion.quick) {
+                        showProactiveAdvanced.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Text(L("高级选项", "Advanced"))
+                            .font(.system(size: MiloTypography.xs, weight: .medium))
+                            .foregroundStyle(palette.textSecondary)
+                        Text(proactiveAdvancedSummary)
+                            .font(.system(size: MiloTypography.xs))
+                            .foregroundStyle(palette.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer()
+                        MiloIconView(.CHEVRON_RIGHT, size: 12)
+                            .foregroundStyle(palette.textMuted)
+                            .rotationEffect(.degrees(showProactiveAdvanced ? 90 : 0))
+                            .animation(reduceMotion ? nil : MiloMotion.quick, value: showProactiveAdvanced)
+                    }
+                    .padding(.vertical, 4)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.miloPlain)
+
+                if showProactiveAdvanced {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if isProactiveOn {
+                            proactiveScoutModelRow
+                            Rectangle().fill(palette.border).frame(height: 1)
+                        }
+                        scheduledReportCompactRow
+                    }
+                    .padding(12)
+                    .background(palette.bgElevated.opacity(0.45), in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
+                    .transition(.opacity)
+                }
+            }
+        }
+        .animation(reduceMotion ? nil : MiloMotion.quick, value: isProactiveOn)
+        .animation(reduceMotion ? nil : MiloMotion.quick, value: showProactiveAdvanced)
+    }
+
+    private var proactiveAdvancedSummary: String {
+        let modelPart = bot.proactiveScoutModel.isEmpty ? L("自动轻量", "Auto Fast") : bot.proactiveScoutModel
+        let cronPart = bot.cronLabel.map { localizedBotCronPreset($0) } ?? L("定时关", "Schedule off")
+        return "· \(modelPart) · \(cronPart)"
+    }
+
+    @ViewBuilder
+    private var proactiveDailyLimitRow: some View {
+        profileConfigRow(L("每日次数", "Daily Limit")) {
+            HStack(spacing: 4) {
+                Button {
+                    store.updateBotProactiveConfig(bot.id, dailyLimit: max(1, bot.proactiveDailyLimit - 1))
+                } label: {
+                    Text("−")
+                        .font(.system(size: MiloTypography.base, weight: .semibold))
+                        .foregroundStyle(bot.proactiveDailyLimit <= 1 ? palette.textMuted : palette.textPrimary)
+                        .frame(width: 28, height: 26)
+                }
+                .buttonStyle(.miloPlain)
+                .disabled(bot.proactiveDailyLimit <= 1)
+
+                Text(L("\(bot.proactiveDailyLimit) 次/天", "\(bot.proactiveDailyLimit)/day"))
+                    .font(.system(size: MiloTypography.sm, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(palette.textPrimary)
+                    .frame(minWidth: 58)
+
+                Button {
+                    store.updateBotProactiveConfig(bot.id, dailyLimit: min(12, bot.proactiveDailyLimit + 1))
+                } label: {
+                    Text("+")
+                        .font(.system(size: MiloTypography.base, weight: .semibold))
+                        .foregroundStyle(bot.proactiveDailyLimit >= 12 ? palette.textMuted : palette.textPrimary)
+                        .frame(width: 28, height: 26)
+                }
+                .buttonStyle(.miloPlain)
+                .disabled(bot.proactiveDailyLimit >= 12)
+            }
+            .padding(.horizontal, 4)
+            .frame(height: 30)
+            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
+        }
+    }
+
+    @ViewBuilder
+    private var proactiveStyleRow: some View {
+        profileConfigRow(L("内容范围", "Content")) {
+            HStack(spacing: 2) {
+                ForEach([BotProactiveMode.SMART, BotProactiveMode.IMPORTANT_ONLY], id: \.self) { mode in
                     let active = bot.proactiveMode == mode
                     Button {
                         store.updateBotProactiveConfig(bot.id, mode: mode)
-                        store.showToast(L("主动脉搏已切换为「\(mode.label)」", "Proactive Pulse: \(mode.label)"))
                     } label: {
                         Text(mode.label)
                             .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? palette.bgSurface : palette.textSecondary)
-                            .padding(.horizontal, 12)
-                            .frame(height: 28)
-                            .background(active ? palette.textPrimary : palette.bgElevated, in: Capsule())
+                            .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                            .padding(.horizontal, 11)
+                            .frame(height: 26)
+                            .background(active ? palette.segmentedActive : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .circular))
                     }
                     .buttonStyle(.miloPlain)
                 }
             }
+            .padding(2)
+            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+        }
+    }
 
-            if bot.proactiveMode != .OFF {
-                proactiveDailyLimitRow
-                proactiveScoutModelRow
-                proactiveQuietHoursRow
+    @ViewBuilder
+    private var proactiveQuietHoursRow: some View {
+        let quietChoices: [(value: String, label: String)] = [
+            ("22:30-08:30", "22:30–08:30"),
+            ("23:00-08:00", "23:00–08:00"),
+            ("00:00-07:00", "00:00–07:00"),
+            ("OFF", L("关闭", "Off")),
+        ]
+        let currentLabel = quietChoices.first(where: { $0.value.caseInsensitiveCompare(bot.proactiveQuietHours) == .orderedSame })?.label
+            ?? (bot.proactiveQuietHours.caseInsensitiveCompare("OFF") == .orderedSame ? L("关闭", "Off") : bot.proactiveQuietHours)
+
+        profileConfigRow(L("免打扰", "Quiet Hours")) {
+            Button {
+                showQuietHoursPopover.toggle()
+            } label: {
+                HStack(spacing: 6) {
+                    Text(currentLabel)
+                        .font(.system(size: MiloTypography.sm, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    MiloIconView(.CHEVRON_DOWN, size: 12)
+                        .foregroundStyle(palette.textMuted)
+                }
+                .padding(.horizontal, 10)
+                .frame(height: 30)
+                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
+            }
+            .buttonStyle(.miloPlain)
+            .popover(isPresented: $showQuietHoursPopover, arrowEdge: .bottom) {
+                VStack(spacing: 2) {
+                    ForEach(quietChoices, id: \.value) { item in
+                        let selected = bot.proactiveQuietHours.caseInsensitiveCompare(item.value) == .orderedSame
+                        MiloPopoverMenuRow(
+                            title: item.label,
+                            subtitle: nil,
+                            isSelected: selected,
+                            leading: {
+                                MiloIconView(.CLOCK, size: 14)
+                                    .foregroundStyle(selected ? palette.accent : palette.textSecondary)
+                            }
+                        ) {
+                            store.updateBotProactiveConfig(bot.id, quietHours: item.value)
+                            showQuietHoursPopover = false
+                        }
+                    }
+                }
+                .padding(6)
+                .frame(width: 180)
+                .miloPopoverChrome()
             }
         }
     }
 
     @ViewBuilder
-    private var proactiveDailyLimitRow: some View {
-        let presets: [Int] = [1, 2, 3, 5, 8]
-        profileConfigRow(L("每日主动条数上限", "Daily Message Limit")) {
-            HStack(spacing: 6) {
-                ForEach(presets, id: \.self) { count in
-                    let active = bot.proactiveDailyLimit == count
-                    Button {
-                        store.updateBotProactiveConfig(bot.id, dailyLimit: count)
-                    } label: {
-                        Text(L("\(count)条", "\(count)"))
-                            .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? palette.bgSurface : palette.textSecondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 26)
-                            .background(active ? palette.textPrimary : palette.bgElevated, in: Capsule())
-                    }
-                    .buttonStyle(.miloPlain)
+    private var proactiveFocusRow: some View {
+        let trimmedDraft = proactiveFocusDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isDirty = trimmedDraft != bot.proactiveFocus.trimmingCharacters(in: .whitespacesAndNewlines)
+        VStack(alignment: .leading, spacing: 6) {
+            Text(L("关注方向（选填）", "Topics to Watch (Optional)"))
+                .font(.system(size: MiloTypography.xs, weight: .medium))
+                .foregroundStyle(palette.textSecondary)
+            HStack(spacing: 8) {
+                TextField(
+                    L("例如：仓库进展、AI 开源新品、未收尾待办…（留空自动判断）", "e.g. repo progress, AI releases, open tasks…"),
+                    text: $proactiveFocusDraft
+                )
+                .textFieldStyle(.plain)
+                .font(.system(size: MiloTypography.sm))
+                .foregroundStyle(palette.textPrimary)
+                .padding(.horizontal, 10)
+                .frame(height: 32)
+                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
+                .onSubmit {
+                    store.updateBotProactiveConfig(bot.id, focus: proactiveFocusDraft)
+                    store.showToast(L("已保存关注方向", "Saved focus topics"))
                 }
-                HStack(spacing: 2) {
-                    Button {
-                        store.updateBotProactiveConfig(bot.id, dailyLimit: max(1, bot.proactiveDailyLimit - 1))
-                    } label: {
-                        Text("−")
-                            .font(.system(size: MiloTypography.sm, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-                            .frame(width: 24, height: 24)
+
+                if isDirty {
+                    Button(L("保存", "Save")) {
+                        store.updateBotProactiveConfig(bot.id, focus: proactiveFocusDraft)
+                        store.showToast(L("已保存关注方向", "Saved focus topics"))
                     }
                     .buttonStyle(.miloPlain)
-                    Text(L("\(bot.proactiveDailyLimit)条/天", "\(bot.proactiveDailyLimit)/day"))
-                        .font(.system(size: MiloTypography.xs, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                        .padding(.horizontal, 4)
-                    Button {
-                        store.updateBotProactiveConfig(bot.id, dailyLimit: min(12, bot.proactiveDailyLimit + 1))
-                    } label: {
-                        Text("+")
-                            .font(.system(size: MiloTypography.sm, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-                            .frame(width: 24, height: 24)
-                    }
-                    .buttonStyle(.miloPlain)
+                    .font(.system(size: MiloTypography.xs, weight: .semibold))
+                    .foregroundStyle(palette.onAccent)
+                    .padding(.horizontal, 12)
+                    .frame(height: 32)
+                    .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                 }
-                .padding(.horizontal, 4)
-                .frame(height: 26)
-                .background(palette.bgElevated, in: Capsule())
-                .overlay(Capsule().stroke(palette.border, lineWidth: 1))
             }
         }
     }
@@ -1260,13 +1416,13 @@ public struct BotProfileView: View {
         let permText = SeedData.permissionShortLabel(bot.proactiveScoutPermission)
         let permColor: Color = switch bot.proactiveScoutPermission {
         case .FULL_ACCESS:
-            palette.isDark ? Color(hex: "#FB923C") : Color(hex: "#EA580C")
+            palette.caution
         case .AUTO_EDIT:
             palette.accent
         case .APPROVAL, .READ_ONLY:
             palette.textSecondary
         }
-        profileConfigRow(L("侦察模型与权限（Scout）", "Scout Model & Permissions")) {
+        profileConfigRow(L("侦察模型", "Scout Model")) {
             Button {
                 showScoutModelPopover.toggle()
             } label: {
@@ -1302,8 +1458,8 @@ public struct BotProfileView: View {
                 }
                 .padding(.horizontal, 10)
                 .frame(height: 30)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
             }
             .buttonStyle(.miloPlain)
             .popover(isPresented: $showScoutModelPopover, arrowEdge: .bottom) {
@@ -1327,33 +1483,33 @@ public struct BotProfileView: View {
                 } onClose: {
                     showScoutModelPopover = false
                 }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloPopoverChrome()
             }
         }
     }
 
     @ViewBuilder
-    private var proactiveQuietHoursRow: some View {
-        let quietChoices: [(value: String, label: String)] = [
-            ("22:30-08:30", "22:30–08:30"),
-            ("23:00-08:00", "23:00–08:00"),
-            ("00:00-07:00", "00:00–07:00"),
-            ("OFF", L("不免打扰", "Off")),
-        ]
-        profileConfigRow(L("免打扰时段", "Quiet Hours")) {
-            HStack(spacing: 6) {
-                ForEach(quietChoices, id: \.value) { item in
-                    let active = bot.proactiveQuietHours.caseInsensitiveCompare(item.value) == .orderedSame
-                    Button {
-                        store.updateBotProactiveConfig(bot.id, quietHours: item.value)
-                    } label: {
-                        Text(item.label)
-                            .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? palette.bgSurface : palette.textSecondary)
-                            .padding(.horizontal, 9)
-                            .frame(height: 26)
-                            .background(active ? palette.textPrimary : palette.bgElevated, in: Capsule())
+    private var scheduledReportCompactRow: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            profileConfigRow(L("固定定时汇报", "Scheduled Reports")) {
+                MiloSwitch(isOn: bot.cronLabel != nil) {
+                    if bot.cronLabel == nil {
+                        store.updateBotProfileConfig(bot.id, cronLabel: .some(botCronPresets[0]))
+                    } else {
+                        store.updateBotProfileConfig(bot.id, cronLabel: .some(nil))
                     }
-                    .buttonStyle(.miloPlain)
+                }
+            }
+            if let currentCron = bot.cronLabel {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 160), spacing: 6)], alignment: .leading, spacing: 6) {
+                    ForEach(botCronPresets, id: \.self) { preset in
+                        MiloPillButton(title: localizedBotCronPreset(preset), isActive: currentCron == preset) {
+                            store.updateBotProfileConfig(bot.id, cronLabel: .some(preset))
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
             }
         }
@@ -1375,6 +1531,7 @@ public struct BotProfileView: View {
         soulDraft = bot.soulPrompt
         memoryDraft = bot.memoryMarkdown
         workspaceDraft = bot.workspacePath
+        proactiveFocusDraft = bot.proactiveFocus
     }
 
     private func refreshHistory() {
@@ -1436,7 +1593,7 @@ public struct AvatarPickerSheet: View {
 
         VStack(alignment: .leading, spacing: 14) {
             HStack {
-                Text(L("选择萌宠矢量头像（50 款）", "Choose Mascot Avatar (50 Styles)"))
+                Text(L("选择头像", "Choose Avatar"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                 Spacer()
@@ -1459,14 +1616,14 @@ public struct AvatarPickerSheet: View {
                             .foregroundStyle(palette.textMuted)
                             .padding(.horizontal, 7)
                             .frame(height: 20)
-                            .background(palette.bgSurface, in: Capsule())
+                            .background(palette.bgSurface, in: Capsule(style: .circular))
                     }
                 }
                 Spacer()
             }
             .padding(14)
-            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
+            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .circular).stroke(palette.border, lineWidth: 1))
 
             // 10 Curated Swatches + Reset to Default Color
             HStack(spacing: 8) {
@@ -1487,7 +1644,7 @@ public struct AvatarPickerSheet: View {
                                 )
                             if isSel {
                                 MiloIconView(.CHECK, size: 13, lineWidth: 2.2)
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(MiloColorMath.relativeLuminance(hex: hex) > 0.42 ? Color(hex: "#0D0D0D") : Color.white)
                             }
                         }
                         .frame(width: 28, height: 28)
@@ -1506,7 +1663,7 @@ public struct AvatarPickerSheet: View {
                 .foregroundStyle(hasCustomColor ? palette.accent : palette.textMuted)
                 .padding(.horizontal, 10)
                 .frame(height: 26)
-                .background(palette.bgElevated, in: Capsule())
+                .background(palette.bgElevated, in: Capsule(style: .circular))
             }
 
             // Category Filter Tabs (全部 50 + 5 Categories)
@@ -1545,9 +1702,9 @@ public struct AvatarPickerSheet: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 8)
                             .padding(.horizontal, 4)
-                            .background(active ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(active ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                RoundedRectangle(cornerRadius: 12, style: .circular)
                                     .stroke(active ? palette.accent : Color.clear, lineWidth: 1.5)
                             )
                         }
@@ -1566,23 +1723,30 @@ public struct AvatarPickerSheet: View {
                     .foregroundStyle(palette.textPrimary)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
 
-                Button(L("确认使用「\(meta.label)」", "Use \"\(meta.label)\"")) {
+                Button(L("使用「\(meta.label)」", "Use \"\(meta.label)\"")) {
                     onSelect(pickedStyle, pickedColor)
                 }
                 .buttonStyle(.miloPlain)
                 .font(.system(size: MiloTypography.base, weight: .semibold))
-                .foregroundStyle(palette.bgSurface)
+                .foregroundStyle(palette.onAccent)
                 .padding(.horizontal, 16)
                 .frame(height: 36)
-                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
             }
         }
         .padding(20)
         .frame(width: 590)
         .foregroundStyle(palette.textPrimary)
         .miloSheetChrome()
+        .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
+            onClose()
+            return .handled
+        }
     }
 }
 
@@ -1625,8 +1789,8 @@ public struct GroupProfileView: View {
 
         VStack(spacing: 0) {
             HStack(spacing: 10) {
-                MiloPillButton(title: L("返回群聊", "Back to Group"), icon: .BACK) { store.backToBotChat() }
-                Text(L("团队群资料与协作模式", "Group Profile & Collaboration"))
+                MiloPillButton(title: L("返回", "Back"), icon: .BACK) { store.backToBotChat() }
+                Text(L("群资料", "Group Profile"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
                 Spacer()
@@ -1640,8 +1804,13 @@ public struct GroupProfileView: View {
                 }
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
-            .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+            .frame(height: 50)
+            .background {
+                ZStack {
+                    palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                    MiloWindowDragArea()
+                }
+            }
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             ScrollView {
@@ -1657,18 +1826,18 @@ public struct GroupProfileView: View {
                                         .font(.system(size: MiloTypography.lg, weight: .semibold))
                                         .padding(.horizontal, 10)
                                         .frame(height: 36)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
+                                        .overlay(RoundedRectangle(cornerRadius: 9, style: .circular).stroke(palette.border, lineWidth: 1))
                                         .onSubmit { saveTitle() }
 
                                     if titleDraft.trimmingCharacters(in: .whitespacesAndNewlines) != conv.title {
-                                        Button(L("保存名称", "Save Name")) { saveTitle() }
+                                        Button(L("保存", "Save")) { saveTitle() }
                                             .buttonStyle(.miloPlain)
                                             .font(.system(size: MiloTypography.sm, weight: .semibold))
-                                            .foregroundStyle(palette.bgSurface)
+                                            .foregroundStyle(palette.onAccent)
                                             .padding(.horizontal, 12)
                                             .frame(height: 36)
-                                            .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                            .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                                     }
                                 }
 
@@ -1722,8 +1891,8 @@ public struct GroupProfileView: View {
                                         MiloCheckCircle(checked: active)
                                     }
                                     .padding(11)
-                                    .background(active ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(active ? palette.accent : Color.clear, lineWidth: 1))
+                                    .background(active ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(active ? palette.accent : Color.clear, lineWidth: 1))
                                 }
                                 .buttonStyle(.miloPlain)
                             }
@@ -1735,6 +1904,7 @@ public struct GroupProfileView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             Text(L("群内话题 (\(conv.topics.count))", "Group Topics (\(conv.topics.count))"))
                                 .font(.system(size: MiloTypography.base, weight: .semibold))
+                                .monospacedDigit()
 
                             ForEach(conv.topics) { topic in
                                 HStack(spacing: 8) {
@@ -1744,7 +1914,7 @@ public struct GroupProfileView: View {
                                             .font(.system(size: MiloTypography.sm))
                                             .padding(.horizontal, 8)
                                             .frame(height: 30)
-                                            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 7))
+                                            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: MiloRadius.xs, style: .circular))
                                         Button(L("保存", "Save")) {
                                             _ = store.renameGroupTopic(conv.id, topicId: topic.id, newTitle: editingTopicTitle)
                                             editingTopicId = nil
@@ -1766,6 +1936,7 @@ public struct GroupProfileView: View {
                                                 Spacer()
                                                 Text(L("\(topic.messages.count) 条消息", topic.messages.count == 1 ? "1 message" : "\(topic.messages.count) messages"))
                                                     .font(.system(size: MiloTypography.xs))
+                                                    .monospacedDigit()
                                                     .foregroundStyle(palette.textMuted)
                                             }
                                             .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
@@ -1784,7 +1955,7 @@ public struct GroupProfileView: View {
                                     }
                                 }
                                 .padding(.horizontal, 10)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
                             }
 
                             HStack(spacing: 8) {
@@ -1793,8 +1964,8 @@ public struct GroupProfileView: View {
                                     .font(.system(size: MiloTypography.sm))
                                     .padding(.horizontal, 10)
                                     .frame(height: 34)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 9, style: .circular).stroke(palette.border, lineWidth: 1))
                                 MiloPillButton(title: L("新建话题", "New Topic"), icon: .PLUS) {
                                     store.createGroupTopic(conv.id, title: newTopicDraft)
                                     newTopicDraft = ""
@@ -1807,8 +1978,9 @@ public struct GroupProfileView: View {
                     MiloSurfaceCard(padding: 18) {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text(L("群成员管理 (\(conv.memberBotIds.count))", "Group Members (\(conv.memberBotIds.count))"))
+                                Text(L("群成员 (\(conv.memberBotIds.count))", "Members (\(conv.memberBotIds.count))"))
                                     .font(.system(size: MiloTypography.base, weight: .semibold))
+                                    .monospacedDigit()
                                 Spacer()
                                 HStack(spacing: 6) {
                                     MiloIconView(.SEARCH, size: 13).foregroundStyle(palette.textMuted)
@@ -1818,7 +1990,7 @@ public struct GroupProfileView: View {
                                 }
                                 .padding(.horizontal, 9)
                                 .frame(width: 190, height: 30)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                             }
 
                             LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 8)], spacing: 8) {
@@ -1864,8 +2036,8 @@ public struct GroupProfileView: View {
                                         .help(joined ? L("移出群聊", "Remove from group") : L("加入群聊", "Add to group"))
                                     }
                                     .padding(9)
-                                    .background(joined ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(joined ? palette.accent : Color.clear, lineWidth: 1))
+                                    .background(joined ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(joined ? palette.accent : Color.clear, lineWidth: 1))
                                 }
                             }
                         }
@@ -1874,8 +2046,9 @@ public struct GroupProfileView: View {
                     // Group History Search Card
                     MiloSurfaceCard(padding: 18) {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text(L("群聊天记录检索 (\(history.count))", "Search Group History (\(history.count))"))
+                            Text(L("聊天记录 (\(history.count))", "Group History (\(history.count))"))
                                 .font(.system(size: MiloTypography.base, weight: .semibold))
+                                .monospacedDigit()
                             HStack(spacing: 8) {
                                 HStack(spacing: 7) {
                                     MiloIconView(.SEARCH, size: 14).foregroundStyle(palette.textMuted)
@@ -1885,8 +2058,8 @@ public struct GroupProfileView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .frame(height: 34)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                                .overlay(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular).stroke(palette.border, lineWidth: 1))
 
                                 ForEach([
                                     (BotHistoryFilter.ALL, L("全部", "All")),
@@ -1926,7 +2099,7 @@ public struct GroupProfileView: View {
                                             }
                                         }
                                         .padding(9)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
                                     }
                                     .buttonStyle(.miloPlain)
                                 }
@@ -1940,7 +2113,7 @@ public struct GroupProfileView: View {
                                     .foregroundStyle(palette.accent)
                                     .frame(maxWidth: .infinity)
                                     .frame(height: 32)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
                                 }
                             }
                         }
@@ -1955,8 +2128,8 @@ public struct GroupProfileView: View {
                         .foregroundStyle(palette.textSecondary)
                         .padding(.horizontal, 14)
                         .frame(height: 36)
-                        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
 
                         Spacer()
 
@@ -1968,7 +2141,7 @@ public struct GroupProfileView: View {
                         .foregroundStyle(palette.danger)
                         .padding(.horizontal, 14)
                         .frame(height: 36)
-                        .background(palette.dangerSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(palette.dangerSoft, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                     }
                 }
                 .frame(maxWidth: 820)
@@ -1976,7 +2149,7 @@ public struct GroupProfileView: View {
                 .padding(24)
             }
         }
-        .background(palette.bgChat)
+        .background(palette.bgPrimary)
         .onChange(of: conv.id) { _, _ in
             titleDraft = conv.title
             historyLimit = 40
@@ -2095,8 +2268,13 @@ public struct CreateBotView: View {
                 Spacer()
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
-            .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+            .frame(height: 50)
+            .background {
+                ZStack {
+                    palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                    MiloWindowDragArea()
+                }
+            }
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             ScrollView {
@@ -2129,15 +2307,15 @@ public struct CreateBotView: View {
                                     .textFieldStyle(.plain)
                                     .font(.system(size: MiloTypography.base))
                                     .padding(11)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
 
                                 TextField(L("专业职能定位（如 内存安全审查）", "Specialty tag (e.g. Memory Safety Audit)"), text: $roleTag)
                                     .textFieldStyle(.plain)
                                     .font(.system(size: MiloTypography.base))
                                     .padding(11)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                             }
 
                             VStack(alignment: .leading, spacing: 8) {
@@ -2202,8 +2380,8 @@ public struct CreateBotView: View {
                                             .foregroundStyle(palette.textPrimary)
                                             .padding(.horizontal, 11)
                                             .frame(height: 30)
-                                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                                            .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                                         }
                                         .buttonStyle(.miloPlain)
                                         .popover(isPresented: $showHostPopover, arrowEdge: .bottom) {
@@ -2238,8 +2416,8 @@ public struct CreateBotView: View {
                                     .foregroundStyle(palette.textPrimary)
                                     .frame(minHeight: 80, maxHeight: 140)
                                     .padding(10)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                             }
 
                             HStack {
@@ -2291,10 +2469,10 @@ public struct CreateBotView: View {
                                 }
                                 .buttonStyle(.miloPlain)
                                 .font(.system(size: MiloTypography.base, weight: .semibold))
-                                .foregroundStyle(palette.bgSurface)
+                                .foregroundStyle(palette.onAccent)
                                 .padding(.horizontal, 18)
                                 .frame(height: 38)
-                                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                             }
                         }
                     }
@@ -2304,7 +2482,7 @@ public struct CreateBotView: View {
                 .padding(24)
             }
         }
-        .background(palette.bgChat)
+        .background(palette.bgPrimary)
         .sheet(isPresented: $showPicker) {
             AvatarPickerSheet(selectedStyle: avatarStyle, selectedColor: avatarColor) { style, color in
                 avatarStyle = style
@@ -2342,8 +2520,8 @@ public struct CreateBotView: View {
             }
             .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(active ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(active ? palette.accent : palette.border, lineWidth: 1))
+            .background(active ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 11, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .circular).stroke(active ? palette.accent : palette.border, lineWidth: 1))
         }
         .buttonStyle(.miloPlain)
     }
@@ -2389,8 +2567,13 @@ public struct CreateGroupView: View {
                 Spacer()
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
-            .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+            .frame(height: 50)
+            .background {
+                ZStack {
+                    palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                    MiloWindowDragArea()
+                }
+            }
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             ScrollView {
@@ -2404,8 +2587,8 @@ public struct CreateGroupView: View {
                                 .textFieldStyle(.plain)
                                 .font(.system(size: MiloTypography.base))
                                 .padding(11)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                         }
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -2436,8 +2619,8 @@ public struct CreateGroupView: View {
                                         }
                                         .padding(10)
                                         .frame(maxWidth: .infinity, minHeight: 62, alignment: .leading)
-                                        .background(active ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(active ? palette.accent : palette.border, lineWidth: 1))
+                                        .background(active ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                        .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(active ? palette.accent : palette.border, lineWidth: 1))
                                     }
                                     .buttonStyle(.miloPlain)
                                 }
@@ -2446,8 +2629,9 @@ public struct CreateGroupView: View {
 
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text(L("选择群成员 · 已选 \(selectedOrder.count) 位", "Select Members · \(selectedOrder.count) selected"))
+                                Text(L("选择成员 · 已选 \(selectedOrder.count) 位", "Select Members · \(selectedOrder.count) selected"))
                                     .font(.system(size: MiloTypography.sm, weight: .semibold))
+                                    .monospacedDigit()
                                     .foregroundStyle(palette.textSecondary)
                                 Spacer()
                                 HStack(spacing: 6) {
@@ -2458,7 +2642,7 @@ public struct CreateGroupView: View {
                                 }
                                 .padding(.horizontal, 9)
                                 .frame(width: 170, height: 28)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
 
                                 let allSelected = !store.state.bots.isEmpty && selectedOrder.count == store.state.bots.count
                                 Button(allSelected ? L("清空", "Clear") : L("全选", "Select All")) {
@@ -2500,13 +2684,14 @@ public struct CreateGroupView: View {
                                             if let chosenIndex {
                                                 Text("#\(chosenIndex + 1)")
                                                     .font(.system(size: MiloTypography.xs, weight: .semibold))
+                                                    .monospacedDigit()
                                                     .foregroundStyle(palette.accent)
                                             }
                                             MiloCheckCircle(checked: chosen)
                                         }
                                         .padding(9)
-                                        .background(chosen ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(chosen ? palette.accent : Color.clear, lineWidth: 1))
+                                        .background(chosen ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                                        .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(chosen ? palette.accent : Color.clear, lineWidth: 1))
                                     }
                                     .buttonStyle(.miloPlain)
                                 }
@@ -2526,12 +2711,12 @@ public struct CreateGroupView: View {
                             }
                             .buttonStyle(.miloPlain)
                             .font(.system(size: MiloTypography.base, weight: .semibold))
-                            .foregroundStyle(palette.bgSurface)
+                            .foregroundStyle(palette.onAccent)
                             .padding(.horizontal, 18)
                             .frame(height: 38)
                             .background(
-                                palette.textPrimary.opacity(selectedOrder.count >= 2 ? 1 : 0.35),
-                                in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                palette.accent.opacity(selectedOrder.count >= 2 ? 1 : 0.35),
+                                in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
                             )
                             .disabled(selectedOrder.count < 2)
                         }
@@ -2542,7 +2727,7 @@ public struct CreateGroupView: View {
                 .padding(24)
             }
         }
-        .background(palette.bgChat)
+        .background(palette.bgPrimary)
         .onChange(of: store.state.bots.map(\.id)) { _, validList in
             let validSet = Set(validList)
             selectedOrder.removeAll { !validSet.contains($0) }

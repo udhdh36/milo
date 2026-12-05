@@ -4,16 +4,107 @@ use crate::daemon::ConnectionConfig;
 use crate::i18n::{is_english, localize_dynamic, t};
 use crate::icons::{brand_emblem_widget, icon_widget, provider_icon_widget, qr_code_widget, MiloIcon};
 use crate::models::*;
-use crate::ui::{clear_box, make_scrolled_list, AppController};
+use crate::theme::parse_hex_rgba_f64;
+use crate::ui::{attach_escape_to_close, clear_box, make_scrolled_list, AppController};
+use gtk4::gdk;
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Entry, Label, Orientation, PasswordEntry, Switch, Window,
+    Align, Box as GtkBox, Button, DrawingArea, Entry, EventControllerKey, HeaderBar, Label,
+    Orientation, PasswordEntry, Popover, ScrolledWindow, Switch, UriLauncher, Window,
 };
 use serde_json::json;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::time::Duration;
+
+#[derive(Default)]
+struct SubscriptionsUiState {
+    expanded_provider: Option<String>,
+    period_by_provider: HashMap<String, UsageStatsPeriod>,
+    checking_update: HashSet<String>,
+    updating_cli: HashSet<String>,
+    pending_confirm_update: Option<String>,
+    auth_busy_provider: Option<String>,
+    editing_api_provider: Option<String>,
+    opencode_config_expanded: bool,
+    opencode_config_loading: bool,
+    opencode_model: String,
+    opencode_small_model: String,
+    opencode_available_models: Vec<String>,
+    show_add_custom: bool,
+}
+
+fn mutate_live_settings(ctrl: &Rc<AppController>, f: impl FnOnce(&mut ExecutionSettings)) {
+    let next = {
+        let mut st = ctrl.state.borrow_mut();
+        f(&mut st.settings);
+        st.settings.clone()
+    };
+    if let Ok(v) = serde_json::to_value(&next) {
+        ctrl.daemon.fire_rpc("settings.update", v);
+    }
+}
+
+fn start_pending_pair_approval_poll(
+    ctrl: Rc<AppController>,
+    ws_url: String,
+    pinned_pk: Option<String>,
+    device_id: String,
+    approval_code: String,
+    device_name: String,
+) {
+    if device_id.is_empty() && approval_code.is_empty() {
+        return;
+    }
+    glib::MainContext::default().spawn_local(async move {
+        for _ in 0..48 {
+            glib::timeout_future(Duration::from_millis(2500)).await;
+            let rx = ctrl.daemon.poll_pair_status_future(
+                ws_url.clone(),
+                pinned_pk.clone(),
+                device_id.clone(),
+                approval_code.clone(),
+                device_name.clone(),
+            );
+            match rx.await {
+                Ok(Ok(ex)) => {
+                    if let Some(tok) = ex.device_token.filter(|s| !s.is_empty()) {
+                        {
+                            let mut st = ctrl.state.borrow_mut();
+                            st.prefs.daemon_ws_url = ws_url.clone();
+                            st.prefs.remote_device_token = Some(tok.clone());
+                            st.prefs.remote_host_pub_key = pinned_pk.clone();
+                            st.prefs.remote_host_name = ex.host_name.clone();
+                            st.save_prefs();
+                        }
+                        ctrl.daemon.reconnect(ConnectionConfig {
+                            ws_url,
+                            device_token: Some(tok),
+                            pinned_host_pub_key: pinned_pk,
+                        });
+                        ctrl.show_toast(t(
+                            "目标宿主机已批准，已建立加密连接！",
+                            "Approved on target host — encrypted connection active!",
+                        ));
+                        ctrl.notify_settings_refresh();
+                        return;
+                    }
+                    if !ex.pending_approval {
+                        if let Some(err) = ex.error.filter(|e| !e.is_empty()) {
+                            ctrl.show_toast(&format!("{}{err}", t("配对未通过：", "Pairing rejected: ")));
+                        }
+                        return;
+                    }
+                }
+                Ok(Err(_)) => {}
+                Err(_) => return,
+            }
+        }
+    });
+}
 
 // ============================================================================
 // Preferences Modal (Ctrl+,)
@@ -23,21 +114,30 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
     let win = Window::builder()
         .transient_for(&ctrl.window)
         .modal(true)
-        .title(t("偏好设置", "Preferences"))
-        .default_width(860)
-        .default_height(610)
+        .title(t("设置", "Settings"))
+        .default_width(840)
+        .default_height(600)
         .build();
     win.add_css_class("milo-window");
+    let modal_hb = HeaderBar::new();
+    modal_hb.add_css_class("milo-titlebar");
+    win.set_titlebar(Some(&modal_hb));
+    attach_escape_to_close(&win);
 
     let active_cat = Rc::new(RefCell::new(initial_cat));
+    let last_rendered_cat = Rc::new(RefCell::new(initial_cat));
+    let auto_offer_requested = Rc::new(Cell::new(false));
+    let subs_ui_state = Rc::new(RefCell::new(SubscriptionsUiState::default()));
     let root = GtkBox::new(Orientation::Horizontal, 0);
     root.set_hexpand(true);
     root.set_vexpand(true);
 
     let nav_slot = GtkBox::new(Orientation::Vertical, 4);
     nav_slot.add_css_class("milo-sidebar");
-    nav_slot.set_width_request(210);
-    nav_slot.set_margin_top(0);
+    nav_slot.set_width_request(200);
+    let nav_sc = make_scrolled_list(&nav_slot);
+    nav_sc.set_hexpand(false);
+    nav_sc.set_width_request(200);
 
     let content_slot = GtkBox::new(Orientation::Vertical, 16);
     content_slot.set_margin_top(20);
@@ -47,7 +147,8 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
     content_slot.set_hexpand(true);
 
     let right_sc = make_scrolled_list(&content_slot);
-    root.append(&nav_slot);
+    right_sc.add_css_class("milo-panel-canvas");
+    root.append(&nav_sc);
     root.append(&right_sc);
     win.set_child(Some(&root));
 
@@ -55,12 +156,26 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
     let render_ref = render.clone();
     let ctrl_c = ctrl.clone();
     let active_c = active_cat.clone();
+    let last_cat_c = last_rendered_cat.clone();
+    let auto_offer_c = auto_offer_requested.clone();
+    let subs_ui_c = subs_ui_state.clone();
     let nav_c = nav_slot.clone();
     let content_c = content_slot.clone();
-    let win_c = win.clone();
+    let right_sc_c = right_sc.clone();
+    let win_weak = win.downgrade();
 
     let rebuild: Rc<dyn Fn()> = Rc::new(move || {
+        let Some(win_up) = win_weak.upgrade() else {
+            return;
+        };
         let cur = *active_c.borrow();
+        let prev_cat = *last_cat_c.borrow();
+        let saved_scroll = if cur == prev_cat {
+            right_sc_c.vadjustment().value()
+        } else {
+            0.0
+        };
+        *last_cat_c.borrow_mut() = cur;
         clear_box(&nav_c);
         clear_box(&content_c);
 
@@ -110,6 +225,7 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
                 b.add_css_class("active");
             }
             let r = GtkBox::new(Orientation::Horizontal, 9);
+            r.set_valign(Align::Center);
             r.append(&icon_widget(ic, 16, None, 1.85));
             let l = Label::new(Some(label));
             l.set_xalign(0.0);
@@ -138,21 +254,64 @@ pub fn open_settings_modal(ctrl: &Rc<AppController>, initial_cat: SettingsCatego
 
         match cur {
             SettingsCategory::Appearance => {
-                build_appearance_settings(&ctrl_c, &content_c, &win_c, trigger)
+                build_appearance_settings(&ctrl_c, &content_c, &win_up, trigger)
             }
             SettingsCategory::Execution => build_execution_settings(&ctrl_c, &content_c, trigger),
-            SettingsCategory::Hosts => build_hosts_settings(&ctrl_c, &content_c, &win_c, trigger),
+            SettingsCategory::Hosts => {
+                build_hosts_settings(&ctrl_c, &content_c, &win_up, &auto_offer_c, trigger)
+            }
             SettingsCategory::Subscriptions => {
-                build_subscriptions_settings(&ctrl_c, &content_c, trigger)
+                build_subscriptions_settings(&ctrl_c, &content_c, &subs_ui_c, trigger)
             }
             SettingsCategory::ProjectManagement => {
                 build_project_settings(&ctrl_c, &content_c, trigger)
             }
             SettingsCategory::About => build_about_settings(&ctrl_c, &content_c),
         }
+
+        let sc_restore = right_sc_c.clone();
+        glib::idle_add_local_once(move || {
+            let adj = sc_restore.vadjustment();
+            let max_v = (adj.upper() - adj.page_size()).max(0.0);
+            adj.set_value(saved_scroll.clamp(0.0, max_v));
+        });
     });
 
     *render.borrow_mut() = Some(rebuild.clone());
+
+    // Live-refresh Settings modal on daemon deltas/snapshots (skip while editing text input!)
+    {
+        let rf_live = render.clone();
+        let w_live = win.downgrade();
+        ctrl.set_settings_refresh_hook(Some(Rc::new(move || {
+            let Some(w) = w_live.upgrade() else {
+                return;
+            };
+            if let Some(fw) = gtk4::prelude::GtkWindowExt::focus(&w) {
+                if fw.is::<gtk4::Editable>()
+                    || fw.is::<Entry>()
+                    || fw.is::<PasswordEntry>()
+                    || fw.is::<gtk4::Text>()
+                {
+                    return;
+                }
+            }
+            if let Some(f) = rf_live.borrow().as_ref() {
+                f();
+            }
+        })));
+    }
+    // Break Rc self-cycle & unregister refresh hook cleanly on close
+    {
+        let rf_cl = render.clone();
+        let c_cl = ctrl.clone();
+        win.connect_close_request(move |_| {
+            c_cl.set_settings_refresh_hook(None);
+            *rf_cl.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+    }
+
     rebuild();
     win.present();
 }
@@ -195,11 +354,13 @@ fn build_appearance_settings(
             b.add_css_class("active");
         }
         let c = ctrl.clone();
-        let w = win.clone();
+        let w = win.downgrade();
         let rm = refresh_modal.clone();
         b.connect_clicked(move |_| {
             c.set_app_language(lang);
-            w.set_title(Some(t("偏好设置", "Preferences")));
+            if let Some(win_up) = w.upgrade() {
+                win_up.set_title(Some(t("设置", "Settings")));
+            }
             rm();
         });
         lang_row.append(&b);
@@ -218,9 +379,9 @@ fn build_appearance_settings(
 
     let mode_row = GtkBox::new(Orientation::Horizontal, 8);
     for (m, lbl) in [
-        (ThemeMode::SYSTEM, t("跟随系统", "Follow System")),
-        (ThemeMode::LIGHT, t("浅色 · 瓷白", "Light · Porcelain")),
-        (ThemeMode::DARK, t("深色 · 曜黑", "Dark · Obsidian")),
+        (ThemeMode::SYSTEM, t("跟随系统", "System")),
+        (ThemeMode::LIGHT, t("浅色", "Light")),
+        (ThemeMode::DARK, t("深色", "Dark")),
     ] {
         let b = Button::with_label(lbl);
         b.add_css_class("milo-pill-btn");
@@ -237,6 +398,8 @@ fn build_appearance_settings(
     }
     card1.append(&mode_row);
 
+    let is_dark_now = ctrl.state.borrow().effective_dark();
+
     // Theme color presets
     let l2 = Label::new(Some(t("主题色预设", "Accent Color Preset")));
     l2.add_css_class("milo-title");
@@ -250,11 +413,42 @@ fn build_appearance_settings(
     preset_flow.set_row_spacing(6);
     preset_flow.set_column_spacing(6);
     for &p in ThemeColorPreset::ALL {
-        let b = Button::with_label(p.label());
+        let b = Button::new();
         b.add_css_class("milo-pill-btn");
+        b.set_valign(Align::Center);
         if preset == p {
             b.add_css_class("active");
         }
+        let inner = GtkBox::new(Orientation::Horizontal, 6);
+        inner.set_valign(Align::Center);
+        let swatch_hex = p.swatch_hex(is_dark_now, &custom_hex);
+        let dot = DrawingArea::new();
+        dot.set_content_width(11);
+        dot.set_content_height(11);
+        dot.set_valign(Align::Center);
+        dot.set_halign(Align::Center);
+        let dot_hex = swatch_hex.clone();
+        let dot_border = if is_dark_now {
+            (1.0, 1.0, 1.0, 0.14)
+        } else {
+            (0.0, 0.0, 0.0, 0.11)
+        };
+        dot.set_draw_func(move |_w, cr, width, height| {
+            let side = (width.min(height) as f64).max(1.0);
+            let cx = width as f64 * 0.5;
+            let cy = height as f64 * 0.5;
+            let r = side * 0.5 - 0.75;
+            let (rr, gg, bb, aa) = parse_hex_rgba_f64(&dot_hex);
+            cr.set_source_rgba(rr, gg, bb, aa);
+            cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+            let _ = cr.fill_preserve();
+            cr.set_source_rgba(dot_border.0, dot_border.1, dot_border.2, dot_border.3);
+            cr.set_line_width(0.9);
+            let _ = cr.stroke();
+        });
+        inner.append(&dot);
+        inner.append(&Label::new(Some(p.label())));
+        b.set_child(Some(&inner));
         let c = ctrl.clone();
         let rm = refresh_modal.clone();
         b.connect_clicked(move |_| {
@@ -273,6 +467,7 @@ fn build_appearance_settings(
 
     if preset == ThemeColorPreset::CUSTOM {
         let row = GtkBox::new(Orientation::Horizontal, 6);
+        row.set_valign(Align::Center);
         let hex_e = Entry::new();
         hex_e.add_css_class("milo-entry");
         hex_e.set_text(&custom_hex);
@@ -338,6 +533,56 @@ fn build_appearance_settings(
     }
     card1.append(&sc_row);
     box_el.append(&card1);
+
+    // Desktop Notification preferences
+    let (n_approval, n_complete) = {
+        let st = ctrl.state.borrow();
+        (st.prefs.notify_on_approval, st.prefs.notify_on_complete)
+    };
+    let notif_card = GtkBox::new(Orientation::Vertical, 10);
+    notif_card.add_css_class("milo-card-flat");
+    let ln = Label::new(Some(t("桌面通知", "Desktop Notifications")));
+    ln.add_css_class("milo-title");
+    ln.set_xalign(0.0);
+    notif_card.append(&ln);
+
+    for (label_txt, cur_val, is_approval) in [
+        (
+            t("需要审批权限或确认时推送通知", "Notify when approval is required"),
+            n_approval,
+            true,
+        ),
+        (
+            t("任务完成与助手主动消息通知", "Notify on task completion & proactive alerts"),
+            n_complete,
+            false,
+        ),
+    ] {
+        let nr = GtkBox::new(Orientation::Horizontal, 8);
+        nr.set_valign(Align::Center);
+        let nl = Label::new(Some(label_txt));
+        nl.add_css_class("milo-secondary");
+        nl.set_xalign(0.0);
+        nl.set_hexpand(true);
+        let sw = Switch::new();
+        sw.set_active(cur_val);
+        sw.set_valign(Align::Center);
+        let c = ctrl.clone();
+        sw.connect_state_set(move |_, active| {
+            let mut st = c.state.borrow_mut();
+            if is_approval {
+                st.prefs.notify_on_approval = active;
+            } else {
+                st.prefs.notify_on_complete = active;
+            }
+            st.save_prefs();
+            glib::Propagation::Proceed
+        });
+        nr.append(&nl);
+        nr.append(&sw);
+        notif_card.append(&nr);
+    }
+    box_el.append(&notif_card);
 }
 
 fn build_execution_settings(
@@ -379,15 +624,9 @@ fn build_execution_settings(
             b.add_css_class("active");
         }
         let c = ctrl.clone();
-        let st_base = settings.clone();
         let rm = refresh_modal.clone();
         b.connect_clicked(move |_| {
-            let mut st_next = st_base.clone();
-            st_next.default_model_permission = code.into();
-            if let Ok(v) = serde_json::to_value(&st_next) {
-                c.daemon.fire_rpc("settings.update", v);
-            }
-            c.state.borrow_mut().settings = st_next;
+            mutate_live_settings(&c, |s| s.default_model_permission = code.into());
             rm();
         });
         p_row.append(&b);
@@ -404,8 +643,8 @@ fn build_execution_settings(
 
     let m_row = GtkBox::new(Orientation::Horizontal, 6);
     for (code, lbl) in [
-        ("QUEUE", t("排队等待本轮结束", "Queue Until Turn Ends")),
-        ("STEER", t("实时插队引导", "Steer Mid-Turn")),
+        ("QUEUE", t("加入队列", "Queue")),
+        ("STEER", t("实时引导", "Steer")),
     ] {
         let b = Button::with_label(lbl);
         b.add_css_class("milo-pill-btn");
@@ -415,15 +654,9 @@ fn build_execution_settings(
             b.add_css_class("active");
         }
         let c = ctrl.clone();
-        let st_base = settings.clone();
         let rm = refresh_modal.clone();
         b.connect_clicked(move |_| {
-            let mut st_next = st_base.clone();
-            st_next.mid_turn_send_mode = code.into();
-            if let Ok(v) = serde_json::to_value(&st_next) {
-                c.daemon.fire_rpc("settings.update", v);
-            }
-            c.state.borrow_mut().settings = st_next;
+            mutate_live_settings(&c, |s| s.mid_turn_send_mode = code.into());
             rm();
         });
         m_row.append(&b);
@@ -443,36 +676,37 @@ fn build_execution_settings(
             b.add_css_class("active");
         }
         let r = GtkBox::new(Orientation::Horizontal, 8);
+        r.set_valign(Align::Center);
         r.append(&provider_icon_widget(&m.provider, 15));
         let ctx_str = format_token_count(m.context_window_tokens);
-        let ctx_part = if ctx_str.is_empty() { String::new() } else { format!(" · {ctx_str}") };
-        let lbl = Label::new(Some(&format!(
-            "{} · {} ({}){}",
-            m.name,
-            m.provider,
-            localize_dynamic(&m.tag),
-            ctx_part
-        )));
+        let ctx_part = if ctx_str.is_empty() {
+            String::new()
+        } else {
+            format!(" · {ctx_str}")
+        };
+        let lbl = Label::new(Some(&if m.tag.trim().is_empty() {
+            format!("{} · {}{}", m.name, m.provider, ctx_part)
+        } else {
+            format!("{} · {} ({}){}", m.name, m.provider, localize_dynamic(&m.tag), ctx_part)
+        }));
         lbl.set_xalign(0.0);
+        lbl.set_hexpand(true);
+        lbl.set_ellipsize(pango::EllipsizeMode::End);
         r.append(&lbl);
         b.set_child(Some(&r));
         let c = ctrl.clone();
-        let st_base = settings.clone();
         let prov = m.provider.clone();
         let name = m.name.clone();
         let eff = m.default_effort.clone();
         let rm = refresh_modal.clone();
         b.connect_clicked(move |_| {
-            let mut st_next = st_base.clone();
-            st_next.default_provider_name = prov.clone();
-            st_next.default_model_name = name.clone();
-            if !eff.is_empty() {
-                st_next.default_reasoning_effort = eff.clone();
-            }
-            if let Ok(v) = serde_json::to_value(&st_next) {
-                c.daemon.fire_rpc("settings.update", v);
-            }
-            c.state.borrow_mut().settings = st_next;
+            mutate_live_settings(&c, |s| {
+                s.default_provider_name = prov.clone();
+                s.default_model_name = name.clone();
+                if !eff.is_empty() {
+                    s.default_reasoning_effort = eff.clone();
+                }
+            });
             c.show_toast(&format!(
                 "{}{name}",
                 t("已设置默认模型：", "Default model set: ")
@@ -481,7 +715,7 @@ fn build_execution_settings(
         });
         model_list.append(&b);
     }
-    let model_sc = gtk4::ScrolledWindow::new();
+    let model_sc = ScrolledWindow::new();
     model_sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     model_sc.set_max_content_height(280);
     model_sc.set_propagate_natural_height(true);
@@ -495,6 +729,7 @@ fn build_hosts_settings(
     ctrl: &Rc<AppController>,
     box_el: &GtkBox,
     _win: &Window,
+    auto_offer_requested: &Rc<Cell<bool>>,
     refresh_modal: Rc<dyn Fn()>,
 ) {
     let h = Label::new(Some(t(
@@ -505,12 +740,13 @@ fn build_hosts_settings(
     h.set_xalign(0.0);
     box_el.append(&h);
 
-    let (hi, current_ws, safety) = {
+    let (hi, current_ws, safety, connected) = {
         let st = ctrl.state.borrow();
         (
             st.host_info.clone(),
             st.prefs.daemon_ws_url.clone(),
             st.safety_code.clone(),
+            st.connected,
         )
     };
 
@@ -519,6 +755,25 @@ fn build_hosts_settings(
     qr_card.add_css_class("milo-card");
 
     let offer_uri = hi.pairing_offer_uri.clone().unwrap_or_default();
+    if offer_uri.is_empty() && connected && !auto_offer_requested.get() {
+        auto_offer_requested.set(true);
+        let c_auto = ctrl.clone();
+        let rm_auto = refresh_modal.clone();
+        let rx = ctrl.daemon.fetch_pair_offer_future(false);
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(Ok(info)) = rx.await {
+                let uri = if !info.pairing_offer_uri.is_empty() {
+                    info.pairing_offer_uri
+                } else {
+                    info.offer_uri
+                };
+                if !uri.is_empty() {
+                    c_auto.state.borrow_mut().host_info.pairing_offer_uri = Some(uri);
+                    rm_auto();
+                }
+            }
+        });
+    }
     if !offer_uri.is_empty() {
         qr_card.append(&qr_code_widget(&offer_uri, 164));
     } else {
@@ -532,17 +787,14 @@ fn build_hosts_settings(
 
     let info_col = GtkBox::new(Orientation::Vertical, 8);
     info_col.set_hexpand(true);
-    let t_lbl = Label::new(Some(t(
-        "扫码免密安全配对（10 分钟有效）",
-        "Passwordless QR Pairing (Valid 10 min)",
-    )));
+    let t_lbl = Label::new(Some(t("扫码配对", "QR Pairing")));
     t_lbl.add_css_class("milo-title");
     t_lbl.set_xalign(0.0);
     info_col.append(&t_lbl);
 
     let desc = Label::new(Some(t(
-        "使用 Milo 手机端扫描二维码即可建立端到端加密（Noise_NK-v2）直连。刷新二维码或撤销设备将立即作废旧令牌。",
-        "Scan this QR code with Milo Mobile to establish an end-to-end encrypted (Noise_NK-v2) connection. Refreshing the QR code or revoking a device invalidates old tokens immediately.",
+        "10 分钟内有效 · 手机扫码配对，刷新或撤销设备后旧链接立即作废。",
+        "Valid 10 min · Scan with Milo Mobile to pair. Refreshing or revoking invalidates old links.",
     )));
     desc.add_css_class("milo-secondary");
     desc.set_wrap(true);
@@ -614,8 +866,9 @@ fn build_hosts_settings(
 
     // Require Device Approval Switch
     let ap_row = GtkBox::new(Orientation::Horizontal, 8);
+    ap_row.set_valign(Align::Center);
     let ap_lbl = Label::new(Some(t(
-        "新设备连接需在本机点「允许」审批",
+        "新设备需本机确认",
         "Require local confirmation for new devices",
     )));
     ap_lbl.add_css_class("milo-secondary");
@@ -623,6 +876,7 @@ fn build_hosts_settings(
     ap_lbl.set_hexpand(true);
     let ap_sw = Switch::new();
     ap_sw.set_active(hi.require_device_approval);
+    ap_sw.set_valign(Align::Center);
     let c_ap = ctrl.clone();
     ap_sw.connect_state_set(move |_, active| {
         c_ap.daemon
@@ -656,6 +910,7 @@ fn build_hosts_settings(
     } else {
         for d in &hi.paired_devices {
             let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.set_valign(Align::Center);
             let col = GtkBox::new(Orientation::Vertical, 1);
             col.set_hexpand(true);
             let nl = Label::new(Some(&format!("{} ({})", d.device_name, d.status)));
@@ -688,10 +943,34 @@ fn build_hosts_settings(
                 rv_b.add_css_class("milo-chip-btn");
                 let cr = ctrl.clone();
                 let did = d.device_id.clone();
+                let rm_rv = refresh_modal.clone();
                 rv_b.connect_clicked(move |_| {
-                    cr.daemon
-                        .fire_rpc("device.revoke", json!({ "deviceId": did }));
-                    cr.show_toast(t("已撤销设备令牌", "Device token revoked"));
+                    let rx = cr
+                        .daemon
+                        .call_rpc_future("device.revoke", json!({ "deviceId": did }), 8);
+                    let c_after = cr.clone();
+                    let rm_after = rm_rv.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        let _ = rx.await;
+                        c_after.show_toast(t(
+                            "已撤销设备令牌并刷新二维码",
+                            "Device token revoked; refreshing QR code",
+                        ));
+                        // REVIEW_FIXES.md: revoking a device invalidates the old offerToken immediately,
+                        // so pull the freshly rotated QR offer right away.
+                        let rx_offer = c_after.daemon.fetch_pair_offer_future(false);
+                        if let Ok(Ok(info)) = rx_offer.await {
+                            let uri = if !info.pairing_offer_uri.is_empty() {
+                                info.pairing_offer_uri
+                            } else {
+                                info.offer_uri
+                            };
+                            if !uri.is_empty() {
+                                c_after.state.borrow_mut().host_info.pairing_offer_uri = Some(uri);
+                            }
+                        }
+                        rm_after();
+                    });
                 });
                 row.append(&rv_b);
             }
@@ -712,6 +991,7 @@ fn build_hosts_settings(
     net_card.append(&nt);
 
     let tun_row = GtkBox::new(Orientation::Horizontal, 8);
+    tun_row.set_valign(Align::Center);
     let tun_state = hi
         .tunnel_status
         .as_deref()
@@ -761,9 +1041,11 @@ fn build_hosts_settings(
     cur_lbl.add_css_class("milo-mono");
     cur_lbl.add_css_class("milo-muted");
     cur_lbl.set_xalign(0.0);
+    cur_lbl.set_ellipsize(pango::EllipsizeMode::Middle);
     net_card.append(&cur_lbl);
 
     let remote_row = GtkBox::new(Orientation::Horizontal, 6);
+    remote_row.set_valign(Align::Center);
     let remote_e = Entry::new();
     remote_e.add_css_class("milo-entry");
     remote_e.set_placeholder_text(Some(t(
@@ -817,11 +1099,20 @@ fn build_hosts_settings(
                     }
                     if ex.pending_approval {
                         let code = ex.approval_code.unwrap_or_default();
+                        let dev_id = ex.device_id.unwrap_or_default();
                         c2.show_toast(&if is_english() {
-                            format!("Click Allow on the target host (Code: {code})")
+                            format!("Click Allow on the target host (Code: {code}) — waiting automatically…")
                         } else {
-                            format!("请在目标宿主机点「允许」（验证码：{code}）")
+                            format!("请在目标宿主机点「允许」（验证码：{code}），正在自动等待…")
                         });
+                        start_pending_pair_approval_poll(
+                            c2.clone(),
+                            ws_url,
+                            pinned_pk,
+                            dev_id,
+                            code,
+                            format!("{host_label} (Linux)"),
+                        );
                     } else {
                         c2.show_toast(&format!(
                             "{}{}",
@@ -852,8 +1143,8 @@ fn build_hosts_settings(
         }
         c_loc.daemon.reconnect(ConnectionConfig::default());
         c_loc.show_toast(t(
-            "已切换回本机 Ubuntu 守护进程",
-            "Switched back to local Linux daemon",
+            "已切换回本机守护进程",
+            "Switched back to local daemon",
         ));
         rm_loc();
     });
@@ -868,232 +1159,1362 @@ fn build_hosts_settings(
 fn build_subscriptions_settings(
     ctrl: &Rc<AppController>,
     box_el: &GtkBox,
+    ui_state: &Rc<RefCell<SubscriptionsUiState>>,
     refresh_modal: Rc<dyn Fn()>,
 ) {
     let hdr_row = GtkBox::new(Orientation::Horizontal, 10);
     hdr_row.set_valign(Align::Center);
-    let model_count = ctrl.state.borrow().model_catalog.len();
-    let h = Label::new(Some(&format!(
-        "{} ({})",
-        t("提供商与用量", "Providers & Usage"),
-        format!("{} {}", model_count, t("个可用模型", "models"))
-    )));
+    let h = Label::new(Some(t("提供商与用量", "Providers & Usage")));
     h.add_css_class("milo-title-lg");
     h.set_xalign(0.0);
     h.set_hexpand(true);
     hdr_row.append(&h);
 
     let refresh_btn = Button::new();
-    refresh_btn.add_css_class("milo-pill-btn");
-    let rb_inner = GtkBox::new(Orientation::Horizontal, 6);
-    rb_inner.append(&icon_widget(MiloIcon::Refresh, 13, None, 1.9));
-    rb_inner.append(&Label::new(Some(t(
-        "刷新模型与用量",
-        "Refresh Models & Usage",
-    ))));
-    refresh_btn.set_child(Some(&rb_inner));
-    let c_ref = ctrl.clone();
-    let rm_ref = refresh_modal.clone();
-    refresh_btn.connect_clicked(move |_| {
-        c_ref.daemon.fire_rpc("subscriptions.refresh", serde_json::json!({}));
-        c_ref.show_toast(t(
-            "正在重新探测模型列表与订阅用量…",
-            "Refreshing models & usage…",
-        ));
-        rm_ref();
-    });
+    refresh_btn.add_css_class("milo-icon-btn");
+    refresh_btn.set_valign(Align::Center);
+    refresh_btn.set_tooltip_text(Some(t("刷新提供商与用量", "Refresh Providers & Usage")));
+    refresh_btn.set_child(Some(&icon_widget(MiloIcon::Refresh, 15, None, 1.9)));
+    {
+        let c_ref = ctrl.clone();
+        let rm_ref = refresh_modal.clone();
+        refresh_btn.connect_clicked(move |_| {
+            c_ref
+                .daemon
+                .fire_rpc("subscriptions.refresh", serde_json::json!({}));
+            c_ref.show_toast(t("正在刷新用量…", "Refreshing usage…"));
+            rm_ref();
+        });
+    }
     hdr_row.append(&refresh_btn);
     box_el.append(&hdr_row);
 
-    let (subs, cfgs) = {
+    let (subs, cfgs, catalog) = {
         let st = ctrl.state.borrow();
-        (st.provider_subscriptions.clone(), st.provider_configs.clone())
+        (
+            st.provider_subscriptions.clone(),
+            st.provider_configs.clone(),
+            st.model_catalog.clone(),
+        )
     };
 
-    for prov_name in ["Antigravity", "Claude", "ChatGPT", "DeepSeek", "Custom"] {
-        let sub = subs.iter().find(|s| s.provider == prov_name);
-        let cfg = cfgs.get(prov_name);
+    let list_col = GtkBox::new(Orientation::Vertical, 20);
+    list_col.set_margin_top(6);
 
-        let card = GtkBox::new(Orientation::Vertical, 8);
-        card.add_css_class("milo-card-flat");
+    for sub in &subs {
+        let prov = sub.provider.clone();
+        let prov_str = prov.as_str();
+        let cfg = cfgs.get(prov_str);
+        let is_account_cli = matches!(prov_str, "Claude" | "ChatGPT" | "Antigravity");
+        let is_api_only = matches!(prov_str, "DeepSeek" | "Custom");
 
+        let (
+            is_expanded,
+            cur_period,
+            is_checking_upd,
+            is_updating_cli,
+            show_confirm_upd,
+            is_auth_busy,
+            is_editing_api,
+            oc_expanded,
+            oc_loading,
+        ) = {
+            let st = ui_state.borrow();
+            (
+                st.expanded_provider.as_deref() == Some(prov_str),
+                st.period_by_provider
+                    .get(prov_str)
+                    .copied()
+                    .unwrap_or(UsageStatsPeriod::Month),
+                st.checking_update.contains(prov_str),
+                st.updating_cli.contains(prov_str),
+                st.pending_confirm_update.as_deref() == Some(prov_str),
+                st.auth_busy_provider.as_deref() == Some(prov_str),
+                st.editing_api_provider.as_deref() == Some(prov_str),
+                st.opencode_config_expanded,
+                st.opencode_config_loading,
+            )
+        };
+
+        let tier_text = if prov_str == "DeepSeek" {
+            "API".to_string()
+        } else if prov_str == "OpenCode" && sub.authenticated {
+            t("免费", "Free").to_string()
+        } else {
+            let c = compact_plan_tier(&sub.provider, &sub.plan_label);
+            if !sub.authenticated && matches!(c.as_str(), "未登录" | "未配置" | "未安装") {
+                String::new()
+            } else {
+                c
+            }
+        };
+
+        let block = GtkBox::new(Orientation::Vertical, 8);
+
+        // Header Row: [Logo] [Name] [Tier] [Chevron]   ...   [Action Icon] [Switch]
         let top = GtkBox::new(Orientation::Horizontal, 8);
         top.set_valign(Align::Center);
-        top.append(&provider_icon_widget(prov_name, 16));
-        let tl = Label::new(Some(prov_name));
+
+        let expand_btn = Button::new();
+        expand_btn.add_css_class("milo-provider-flat-btn");
+        expand_btn.set_hexpand(true);
+        let exp_inner = GtkBox::new(Orientation::Horizontal, 8);
+        exp_inner.set_valign(Align::Center);
+        exp_inner.append(&provider_icon_widget(prov_str, 19));
+        let tl = Label::new(Some(prov_str));
         tl.add_css_class("milo-title");
         tl.set_xalign(0.0);
-        top.append(&tl);
-        if let Some(s) = sub {
-            let tier = compact_plan_tier(&s.provider, &s.plan_label);
-            if !tier.is_empty() {
-                let tier_lbl = Label::new(Some(&tier));
-                tier_lbl.add_css_class("milo-muted");
-                top.append(&tier_lbl);
-            }
+        exp_inner.append(&tl);
+        if !tier_text.is_empty() {
+            let tier_lbl = Label::new(Some(&tier_text));
+            tier_lbl.add_css_class("milo-muted");
+            exp_inner.append(&tier_lbl);
         }
-        let sp = GtkBox::new(Orientation::Horizontal, 0);
-        sp.set_hexpand(true);
-        top.append(&sp);
-        if let Some(s) = sub {
-            let b = Label::new(Some(if s.authenticated {
-                t("CLI 已登录", "CLI Signed In")
-            } else if s.has_api_key {
-                t("已配 API Key", "API Key Set")
-            } else if s.installed {
-                t("CLI 已安装", "CLI Installed")
+        exp_inner.append(&icon_widget(
+            if is_expanded {
+                MiloIcon::ChevronUp
             } else {
-                t("仅 API 模式", "API Only")
-            }));
-            b.add_css_class(if s.authenticated || s.has_api_key {
-                "milo-badge-success"
-            } else {
-                "milo-badge"
-            });
-            top.append(&b);
-        }
-        card.append(&top);
-
-        if let Some(s) = sub {
-            if s.authenticated && s.has_quota_window {
-                let bars = GtkBox::new(Orientation::Vertical, 6);
-                if !s.quota_windows.is_empty() {
-                    for win in &s.quota_windows {
-                        let w_label = compact_window_label(&win.id, &win.label);
-                        let w_reset = compact_reset_countdown(&win.reset_label);
-                        bars.append(&crate::ui::rail::build_quota_window_bar(
-                            &w_label,
-                            &w_reset,
-                            win.remaining_percent,
-                            s.is_enabled,
-                        ));
+                MiloIcon::ChevronDown
+            },
+            13,
+            None,
+            1.9,
+        ));
+        expand_btn.set_child(Some(&exp_inner));
+        {
+            let ui_c = ui_state.clone();
+            let pname = prov.clone();
+            let auth = sub.authenticated;
+            let rm_c = refresh_modal.clone();
+            expand_btn.connect_clicked(move |_| {
+                {
+                    let mut st = ui_c.borrow_mut();
+                    if st.expanded_provider.as_deref() == Some(pname.as_str()) {
+                        st.expanded_provider = None;
+                        st.pending_confirm_update = None;
+                        st.editing_api_provider = None;
+                        st.opencode_config_expanded = false;
+                    } else {
+                        st.expanded_provider = Some(pname.clone());
+                        st.pending_confirm_update = None;
+                        st.opencode_config_expanded = false;
+                        st.editing_api_provider =
+                            if !auth && matches!(pname.as_str(), "DeepSeek" | "Custom") {
+                                Some(pname.clone())
+                            } else {
+                                None
+                            };
                     }
-                } else {
-                    let w_reset = compact_reset_countdown(&s.window_reset_label);
-                    bars.append(&crate::ui::rail::build_quota_window_bar(
-                        t("额度", "Quota"),
+                }
+                rm_c();
+            });
+        }
+        top.append(&expand_btn);
+
+        let action_icon = match prov_str {
+            "Claude" | "ChatGPT" | "Antigravity" => MiloIcon::User,
+            "OpenCode" | "Ollama" => MiloIcon::Sliders,
+            _ => MiloIcon::Key,
+        };
+        let act_btn = Button::new();
+        act_btn.add_css_class("milo-icon-btn");
+        act_btn.set_valign(Align::Center);
+        act_btn.set_child(Some(&icon_widget(action_icon, 16, None, 1.8)));
+        {
+            let ui_c = ui_state.clone();
+            let pname = prov.clone();
+            let auth = sub.authenticated;
+            let rm_c = refresh_modal.clone();
+            act_btn.connect_clicked(move |_| {
+                {
+                    let mut st = ui_c.borrow_mut();
+                    if !auth && matches!(pname.as_str(), "DeepSeek" | "Custom") {
+                        st.expanded_provider = Some(pname.clone());
+                        st.editing_api_provider = Some(pname.clone());
+                    } else if st.expanded_provider.as_deref() == Some(pname.as_str()) {
+                        st.expanded_provider = None;
+                        st.pending_confirm_update = None;
+                        st.editing_api_provider = None;
+                        st.opencode_config_expanded = false;
+                    } else {
+                        st.expanded_provider = Some(pname.clone());
+                        st.pending_confirm_update = None;
+                        st.editing_api_provider = None;
+                        st.opencode_config_expanded = false;
+                    }
+                }
+                rm_c();
+            });
+        }
+        top.append(&act_btn);
+
+        let en_sw = Switch::new();
+        en_sw.set_active(sub.is_enabled);
+        en_sw.set_valign(Align::Center);
+        en_sw.set_tooltip_text(Some(t("启用或停用此模型通道", "Enable or disable this provider")));
+        {
+            let c_en = ctrl.clone();
+            let ui_en = ui_state.clone();
+            let pname_en = prov.clone();
+            let auth_en = sub.authenticated;
+            let rm_en = refresh_modal.clone();
+            en_sw.connect_state_set(move |sw, active| {
+                if active && !auth_en {
+                    sw.set_active(false);
+                    c_en.show_toast(t(
+                        "请先完成登录或配置 API 密钥",
+                        "Sign in or configure API key first",
+                    ));
+                    {
+                        let mut st = ui_en.borrow_mut();
+                        st.expanded_provider = Some(pname_en.clone());
+                        if matches!(pname_en.as_str(), "DeepSeek" | "Custom") {
+                            st.editing_api_provider = Some(pname_en.clone());
+                        }
+                    }
+                    rm_en();
+                    return glib::Propagation::Stop;
+                }
+                if !active {
+                    let enabled_count = c_en
+                        .state
+                        .borrow()
+                        .provider_subscriptions
+                        .iter()
+                        .filter(|s| s.is_enabled)
+                        .count();
+                    if enabled_count <= 1 {
+                        sw.set_active(true);
+                        c_en.show_toast(t(
+                            "至少需保留一个启用中的提供商",
+                            "At least one provider must stay enabled",
+                        ));
+                        return glib::Propagation::Stop;
+                    }
+                }
+                c_en.daemon.fire_rpc(
+                    "subscriptions.toggle",
+                    json!({ "provider": pname_en, "enabled": active }),
+                );
+                glib::Propagation::Proceed
+            });
+        }
+        top.append(&en_sw);
+        block.append(&top);
+
+        // Usage / Status Strip directly below header
+        let usage_wrap = GtkBox::new(Orientation::Vertical, 6);
+        if sub.authenticated && !sub.is_enabled {
+            usage_wrap.set_opacity(0.48);
+        }
+        if sub.authenticated && sub.has_quota_window {
+            if !sub.quota_windows.is_empty() {
+                for win in &sub.quota_windows {
+                    let w_label = compact_window_label(&win.id, &win.label);
+                    let w_reset = compact_reset_countdown(&win.reset_label);
+                    usage_wrap.append(&crate::ui::rail::build_quota_window_bar(
+                        &w_label,
                         &w_reset,
-                        s.window_remaining_percent,
-                        s.is_enabled,
+                        win.remaining_percent,
+                        sub.is_enabled,
                     ));
                 }
-                card.append(&bars);
+            } else {
+                let w_reset = compact_reset_countdown(&sub.window_reset_label);
+                usage_wrap.append(&crate::ui::rail::build_quota_window_bar(
+                    t("额度", "Quota"),
+                    &w_reset,
+                    sub.window_remaining_percent,
+                    sub.is_enabled,
+                ));
             }
-        }
+        } else if sub.authenticated {
+            let metrics = sub
+                .usage_stats
+                .as_ref()
+                .map(|u| u.metrics(cur_period).clone())
+                .unwrap_or_default();
+            let is_paid_api = is_api_only
+                || (sub.has_api_key && !sub.has_quota_window)
+                || metrics.cost_usd > 0.0;
 
-        let key_e = PasswordEntry::new();
-        key_e.set_show_peek_icon(true);
-        key_e.set_placeholder_text(Some(if cfg.map(|c| c.has_api_key).unwrap_or(false) {
-            t(
-                "已保存 API Key（留空保持不变）",
-                "API Key saved (leave blank to keep)",
-            )
-        } else {
-            t(
-                "API Key（可选，留空优先使用本地 CLI 登录态）",
-                "API Key (optional; blank uses local CLI auth first)",
-            )
-        }));
+            let flat = GtkBox::new(Orientation::Horizontal, 10);
+            flat.add_css_class("milo-usage-flat-row");
+            flat.set_valign(Align::Center);
 
-        let base_e = Entry::new();
-        base_e.add_css_class("milo-entry");
-        base_e.set_placeholder_text(Some(t(
-            "自定义 Base URL（可选）",
-            "Custom Base URL (optional)",
-        )));
-        if let Some(u) = cfg.and_then(|c| c.base_url.as_deref()) {
-            base_e.set_text(u);
-        }
-
-        let models_e = Entry::new();
-        models_e.add_css_class("milo-entry");
-        models_e.set_placeholder_text(Some(t(
-            "自定义模型列表（逗号分隔，可选）",
-            "Custom model IDs (comma-separated, optional)",
-        )));
-        if let Some(c) = cfg {
-            if !c.custom_models.is_empty() {
-                models_e.set_text(&c.custom_models.join(", "));
-            }
-        }
-
-        let action_row = GtkBox::new(Orientation::Horizontal, 8);
-        action_row.set_halign(Align::End);
-
-        if cfg.map(|c| c.has_api_key).unwrap_or(false) {
-            let clear_key = Button::with_label(t("清除已存 Key", "Clear Saved Key"));
-            clear_key.add_css_class("milo-chip-btn");
-            let c_clr = ctrl.clone();
-            let pname_clr = prov_name.to_string();
-            let ke_clr = key_e.clone();
-            clear_key.connect_clicked(move |_| {
-                ke_clr.set_text("");
-                c_clr.daemon.fire_rpc(
-                    "provider.configure",
-                    json!({
-                        "provider": pname_clr,
-                        "clearApiKey": true,
-                    }),
-                );
-                c_clr.show_toast(&if is_english() {
-                    format!("Cleared saved API Key for {pname_clr}")
-                } else {
-                    format!("已清除 {pname_clr} 的已保存 API Key")
+            let period_btn = Button::new();
+            period_btn.add_css_class("milo-provider-flat-btn");
+            let pb_row = GtkBox::new(Orientation::Horizontal, 4);
+            pb_row.set_valign(Align::Center);
+            let p_lbl = Label::new(Some(t(cur_period.label_zh(), cur_period.label_en())));
+            p_lbl.add_css_class("milo-muted");
+            pb_row.append(&p_lbl);
+            pb_row.append(&icon_widget(MiloIcon::ChevronDown, 12, None, 2.0));
+            period_btn.set_child(Some(&pb_row));
+            {
+                let ui_p = ui_state.clone();
+                let pname_p = prov.clone();
+                let rm_p = refresh_modal.clone();
+                period_btn.connect_clicked(move |btn| {
+                    let pop = Popover::new();
+                    pop.connect_closed(|p| p.unparent());
+                    let menu = GtkBox::new(Orientation::Vertical, 2);
+                    menu.set_margin_top(4);
+                    menu.set_margin_bottom(4);
+                    menu.set_margin_start(4);
+                    menu.set_margin_end(4);
+                    for opt in UsageStatsPeriod::all() {
+                        let b = Button::new();
+                        b.add_css_class("milo-sidebar-row");
+                        let r = GtkBox::new(Orientation::Horizontal, 8);
+                        r.set_valign(Align::Center);
+                        if *opt == cur_period {
+                            r.append(&icon_widget(MiloIcon::Check, 13, None, 2.1));
+                        } else {
+                            let ph = GtkBox::new(Orientation::Horizontal, 0);
+                            ph.set_size_request(13, 13);
+                            r.append(&ph);
+                        }
+                        let ol = Label::new(Some(t(opt.label_zh(), opt.label_en())));
+                        ol.set_xalign(0.0);
+                        r.append(&ol);
+                        b.set_child(Some(&r));
+                        let ui_o = ui_p.clone();
+                        let pn_o = pname_p.clone();
+                        let rm_o = rm_p.clone();
+                        let opt_v = *opt;
+                        let pop_w = pop.downgrade();
+                        b.connect_clicked(move |_| {
+                            ui_o.borrow_mut().period_by_provider.insert(pn_o.clone(), opt_v);
+                            if let Some(p) = pop_w.upgrade() {
+                                p.popdown();
+                            }
+                            rm_o();
+                        });
+                        menu.append(&b);
+                    }
+                    pop.set_child(Some(&menu));
+                    pop.set_parent(btn);
+                    pop.popup();
                 });
-            });
-            action_row.append(&clear_key);
+            }
+            flat.append(&period_btn);
+
+            let sp = GtkBox::new(Orientation::Horizontal, 0);
+            sp.set_hexpand(true);
+            flat.append(&sp);
+
+            let tok_lbl = Label::new(Some(&compact_tokens_label(metrics.tokens)));
+            tok_lbl.add_css_class("milo-quota-pill-pct");
+            flat.append(&tok_lbl);
+
+            let tok_unit = Label::new(Some("Tokens"));
+            tok_unit.add_css_class("milo-muted");
+            flat.append(&tok_unit);
+
+            if is_paid_api {
+                let cost_lbl = Label::new(Some(&compact_cost_usd_label(metrics.cost_usd)));
+                cost_lbl.add_css_class("milo-quota-pill-pct");
+                cost_lbl.set_margin_start(10);
+                flat.append(&cost_lbl);
+            }
+            usage_wrap.append(&flat);
+        } else {
+            let status_txt = if is_api_only {
+                t("未连接 API", "API Not Connected")
+            } else if prov_str == "OpenCode" {
+                t("未安装 OpenCode", "OpenCode Not Installed")
+            } else {
+                t("未登录", "Signed Out")
+            };
+            let action_txt = if is_api_only {
+                t("配置密钥", "Configure Key")
+            } else if prov_str == "OpenCode" {
+                t("查看详情", "Details")
+            } else {
+                t("登录或配置", "Sign In / Key")
+            };
+            let empty_btn = Button::new();
+            empty_btn.add_css_class("milo-usage-flat-row");
+            let er = GtkBox::new(Orientation::Horizontal, 8);
+            er.set_valign(Align::Center);
+            let sl = Label::new(Some(status_txt));
+            sl.add_css_class("milo-muted");
+            sl.set_xalign(0.0);
+            sl.set_hexpand(true);
+            er.append(&sl);
+            let al = Label::new(Some(action_txt));
+            al.add_css_class("milo-quota-pill-label");
+            er.append(&al);
+            er.append(&icon_widget(MiloIcon::ChevronRight, 13, None, 1.9));
+            empty_btn.set_child(Some(&er));
+            {
+                let ui_c = ui_state.clone();
+                let pname = prov.clone();
+                let rm_c = refresh_modal.clone();
+                empty_btn.connect_clicked(move |_| {
+                    {
+                        let mut st = ui_c.borrow_mut();
+                        st.expanded_provider = Some(pname.clone());
+                        if matches!(pname.as_str(), "DeepSeek" | "Custom") {
+                            st.editing_api_provider = Some(pname.clone());
+                        }
+                    }
+                    rm_c();
+                });
+            }
+            usage_wrap.append(&empty_btn);
+        }
+        block.append(&usage_wrap);
+
+        // Expandable Inline Drawer
+        if is_expanded {
+            let drawer = GtkBox::new(Orientation::Vertical, 6);
+            drawer.add_css_class("milo-provider-drawer");
+
+            let add_info_row = |parent: &GtkBox, label: &str, val: &str, dot: Option<bool>| {
+                let row = GtkBox::new(Orientation::Horizontal, 8);
+                row.set_valign(Align::Center);
+                row.set_margin_top(3);
+                row.set_margin_bottom(3);
+                let l = Label::new(Some(label));
+                l.add_css_class("milo-muted");
+                l.set_xalign(0.0);
+                l.set_hexpand(true);
+                row.append(&l);
+                if let Some(online) = dot {
+                    let d = GtkBox::new(Orientation::Horizontal, 0);
+                    d.add_css_class(if online {
+                        "milo-status-dot-online"
+                    } else {
+                        "milo-status-dot-offline"
+                    });
+                    d.set_valign(Align::Center);
+                    row.append(&d);
+                }
+                let v = Label::new(Some(val));
+                v.add_css_class("milo-quota-pill-label");
+                row.append(&v);
+                parent.append(&row);
+            };
+
+            let make_action_row = |title: &str, icon: MiloIcon, disabled: bool| -> Button {
+                let btn = Button::new();
+                btn.add_css_class("milo-provider-flat-btn");
+                btn.set_sensitive(!disabled);
+                let r = GtkBox::new(Orientation::Horizontal, 8);
+                r.set_valign(Align::Center);
+                let l = Label::new(Some(title));
+                l.add_css_class(if disabled {
+                    "milo-muted"
+                } else {
+                    "milo-quota-pill-label"
+                });
+                l.set_xalign(0.0);
+                l.set_hexpand(true);
+                r.append(&l);
+                r.append(&icon_widget(icon, 15, None, 1.8));
+                btn.set_child(Some(&r));
+                btn
+            };
+
+            let append_api_editor = |parent: &GtkBox| {
+                let ed = GtkBox::new(Orientation::Vertical, 6);
+                ed.set_margin_top(4);
+                let key_e = PasswordEntry::new();
+                key_e.add_css_class("milo-entry");
+                key_e.set_show_peek_icon(true);
+                key_e.set_placeholder_text(Some(if cfg.map(|c| c.has_api_key).unwrap_or(false) {
+                    t("已保存 API Key（留空保持不变）", "API Key saved (leave blank to keep)")
+                } else {
+                    t("输入 API Key", "Enter API Key")
+                }));
+                if prov_str != "Ollama" {
+                    ed.append(&key_e);
+                }
+                let base_e = Entry::new();
+                base_e.add_css_class("milo-entry");
+                base_e.set_placeholder_text(Some(if prov_str == "Ollama" {
+                    "http://127.0.0.1:11434"
+                } else {
+                    t("Base URL（可选）", "Base URL (optional)")
+                }));
+                if let Some(u) = cfg.and_then(|c| c.base_url.as_deref()) {
+                    base_e.set_text(u);
+                }
+                ed.append(&base_e);
+
+                let models_e = Entry::new();
+                models_e.add_css_class("milo-entry");
+                models_e.set_placeholder_text(Some(t(
+                    "自定义模型（逗号分隔，可选）",
+                    "Custom models (comma-separated, optional)",
+                )));
+                if let Some(c) = cfg {
+                    if !c.custom_models.is_empty() {
+                        models_e.set_text(&c.custom_models.join(", "));
+                    }
+                }
+                if matches!(prov_str, "Custom" | "Ollama") {
+                    ed.append(&models_e);
+                }
+
+                let act = GtkBox::new(Orientation::Horizontal, 8);
+                act.set_halign(Align::End);
+                if cfg.map(|c| c.has_api_key).unwrap_or(false) && is_account_cli {
+                    let clr = Button::with_label(t("清除密钥", "Clear Key"));
+                    clr.add_css_class("milo-chip-btn");
+                    let c_clr = ctrl.clone();
+                    let pn_clr = prov.clone();
+                    let rm_clr = refresh_modal.clone();
+                    clr.connect_clicked(move |_| {
+                        let rx = c_clr.daemon.call_rpc_future(
+                            "provider.configure",
+                            json!({ "provider": pn_clr, "clearApiKey": true }),
+                            10,
+                        );
+                        let c2 = c_clr.clone();
+                        let rm2 = rm_clr.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            match rx.await {
+                                Ok(Ok(_)) => {
+                                    c2.show_toast(t("已清除 API 密钥", "Cleared API key"));
+                                    rm2();
+                                }
+                                Ok(Err(e)) => c2.show_toast(&e),
+                                Err(_) => {}
+                            }
+                        });
+                    });
+                    act.append(&clr);
+                }
+                let save = Button::with_label(t("保存", "Save"));
+                save.add_css_class("milo-pill-btn");
+                {
+                    let c_s = ctrl.clone();
+                    let ui_s = ui_state.clone();
+                    let pn_s = prov.clone();
+                    let ke = key_e.clone();
+                    let be = base_e.clone();
+                    let me = models_e.clone();
+                    let rm_s = refresh_modal.clone();
+                    save.connect_clicked(move |_| {
+                        let api_key = ke.text().trim().to_string();
+                        let base_url = be.text().trim().to_string();
+                        let custom_models: Vec<String> = me
+                            .text()
+                            .split(',')
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let mut body = json!({
+                            "provider": pn_s,
+                            "baseUrl": base_url,
+                            "defaultModel": custom_models.first().cloned().unwrap_or_default(),
+                            "customModels": custom_models,
+                            "enabled": true,
+                        });
+                        if !api_key.is_empty() {
+                            body["apiKey"] = json!(api_key);
+                        }
+                        let rx = c_s.daemon.call_rpc_future("provider.configure", body, 12);
+                        let c2 = c_s.clone();
+                        let ui2 = ui_s.clone();
+                        let rm2 = rm_s.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            match rx.await {
+                                Ok(Ok(_)) => {
+                                    ui2.borrow_mut().editing_api_provider = None;
+                                    c2.show_toast(t("已保存配置", "Saved configuration"));
+                                    rm2();
+                                }
+                                Ok(Err(e)) => c2.show_toast(&e),
+                                Err(_) => {}
+                            }
+                        });
+                    });
+                }
+                act.append(&save);
+                ed.append(&act);
+                parent.append(&ed);
+            };
+
+            let append_cli_footer = |parent: &GtkBox| {
+                let ver_raw = sub.version_label.as_deref().unwrap_or("");
+                let cli_name = sub
+                    .cli_display_name
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(match prov_str {
+                        "Claude" => "Claude Code",
+                        "ChatGPT" => "Codex CLI",
+                        "Antigravity" => "agy CLI",
+                        "OpenCode" => "OpenCode",
+                        _ => prov_str,
+                    });
+                if ver_raw.is_empty() && sub.cli_display_name.as_deref().unwrap_or("").is_empty() {
+                    return;
+                }
+                let sep = GtkBox::new(Orientation::Horizontal, 0);
+                sep.add_css_class("milo-quota-divider");
+                sep.set_margin_top(4);
+                sep.set_margin_bottom(4);
+                parent.append(&sep);
+
+                let ver_row = GtkBox::new(Orientation::Horizontal, 8);
+                ver_row.set_valign(Align::Center);
+                let ver_show = if ver_raw.is_empty() {
+                    t("已安装", "Installed")
+                } else {
+                    ver_raw
+                };
+                let vl = Label::new(Some(&format!("{cli_name} · {ver_show}")));
+                vl.add_css_class("milo-muted");
+                vl.set_xalign(0.0);
+                vl.set_hexpand(true);
+                ver_row.append(&vl);
+
+                let upd_status = sub.update_status.as_deref().unwrap_or("");
+                if is_updating_cli {
+                    let ul = Label::new(Some(t("更新中…", "Updating…")));
+                    ul.add_css_class("milo-muted");
+                    ver_row.append(&ul);
+                } else if is_checking_upd {
+                    let cl = Label::new(Some(t("检测中…", "Checking…")));
+                    cl.add_css_class("milo-muted");
+                    ver_row.append(&cl);
+                } else if upd_status == "available" || upd_status == "manual" {
+                    let up_btn = Button::with_label(t("更新", "Update"));
+                    up_btn.add_css_class("milo-chip-btn");
+                    let ui_u = ui_state.clone();
+                    let pn_u = prov.clone();
+                    let rm_u = refresh_modal.clone();
+                    up_btn.connect_clicked(move |_| {
+                        {
+                            let mut st = ui_u.borrow_mut();
+                            if st.pending_confirm_update.as_deref() == Some(pn_u.as_str()) {
+                                st.pending_confirm_update = None;
+                            } else {
+                                st.pending_confirm_update = Some(pn_u.clone());
+                            }
+                        }
+                        rm_u();
+                    });
+                    ver_row.append(&up_btn);
+                } else if upd_status == "latest" {
+                    let ok_btn = Button::new();
+                    ok_btn.add_css_class("milo-provider-flat-btn");
+                    let r = GtkBox::new(Orientation::Horizontal, 4);
+                    r.set_valign(Align::Center);
+                    let pal_ok = ctrl.palette();
+                    r.append(&icon_widget(MiloIcon::Check, 12, Some(&pal_ok.success), 2.2));
+                    let ok_l = Label::new(Some(t("最新", "Up to date")));
+                    ok_l.add_css_class("milo-update-ok-label");
+                    r.append(&ok_l);
+                    ok_btn.set_child(Some(&r));
+                    let c_ck = ctrl.clone();
+                    let ui_ck = ui_state.clone();
+                    let pn_ck = prov.clone();
+                    let rm_ck = refresh_modal.clone();
+                    ok_btn.connect_clicked(move |_| {
+                        ui_ck.borrow_mut().checking_update.insert(pn_ck.clone());
+                        rm_ck();
+                        let rx = c_ck
+                            .daemon
+                            .call_rpc_future("provider.checkUpdate", json!({ "provider": pn_ck }), 10);
+                        let c2 = c_ck.clone();
+                        let ui2 = ui_ck.clone();
+                        let pn2 = pn_ck.clone();
+                        let rm2 = rm_ck.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            let res = rx.await;
+                            ui2.borrow_mut().checking_update.remove(&pn2);
+                            if let Ok(Err(e)) = res {
+                                c2.show_toast(&e);
+                            }
+                            rm2();
+                        });
+                    });
+                    ver_row.append(&ok_btn);
+                } else {
+                    let ck_btn = Button::new();
+                    ck_btn.add_css_class("milo-provider-flat-btn");
+                    let cl = Label::new(Some(t("待检测", "Check")));
+                    cl.add_css_class("milo-muted");
+                    ck_btn.set_child(Some(&cl));
+                    let c_ck = ctrl.clone();
+                    let ui_ck = ui_state.clone();
+                    let pn_ck = prov.clone();
+                    let rm_ck = refresh_modal.clone();
+                    ck_btn.connect_clicked(move |_| {
+                        ui_ck.borrow_mut().checking_update.insert(pn_ck.clone());
+                        rm_ck();
+                        let rx = c_ck
+                            .daemon
+                            .call_rpc_future("provider.checkUpdate", json!({ "provider": pn_ck }), 10);
+                        let c2 = c_ck.clone();
+                        let ui2 = ui_ck.clone();
+                        let pn2 = pn_ck.clone();
+                        let rm2 = rm_ck.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            match rx.await {
+                                Ok(Ok(v)) => {
+                                    if v.get("updateStatus").and_then(|x| x.as_str()) == Some("latest") {
+                                        c2.show_toast(t("已是最新版本", "Up to date"));
+                                    }
+                                }
+                                Ok(Err(e)) => c2.show_toast(&e),
+                                Err(_) => {}
+                            }
+                            ui2.borrow_mut().checking_update.remove(&pn2);
+                            rm2();
+                        });
+                    });
+                    ver_row.append(&ck_btn);
+                }
+                parent.append(&ver_row);
+
+                if show_confirm_upd && !is_updating_cli {
+                    let cf = GtkBox::new(Orientation::Horizontal, 8);
+                    cf.set_valign(Align::Center);
+                    let latest_s = sub.latest_version.as_deref().unwrap_or("");
+                    let diff_txt = if !latest_s.is_empty() && !ver_raw.is_empty() {
+                        format!("v{ver_raw} → v{latest_s}")
+                    } else {
+                        t("运行官方 CLI 更新命令", "Run official CLI updater").to_string()
+                    };
+                    let dl = Label::new(Some(&diff_txt));
+                    dl.add_css_class("milo-muted");
+                    dl.set_xalign(0.0);
+                    dl.set_hexpand(true);
+                    cf.append(&dl);
+
+                    let cancel_b = Button::with_label(t("取消", "Cancel"));
+                    cancel_b.add_css_class("milo-chip-btn");
+                    {
+                        let ui_c = ui_state.clone();
+                        let rm_c = refresh_modal.clone();
+                        cancel_b.connect_clicked(move |_| {
+                            ui_c.borrow_mut().pending_confirm_update = None;
+                            rm_c();
+                        });
+                    }
+                    cf.append(&cancel_b);
+
+                    let ok_b = Button::with_label(t("更新 CLI", "Update CLI"));
+                    ok_b.add_css_class("milo-pill-btn");
+                    {
+                        let c_u = ctrl.clone();
+                        let ui_u = ui_state.clone();
+                        let pn_u = prov.clone();
+                        let rm_u = refresh_modal.clone();
+                        ok_b.connect_clicked(move |_| {
+                            {
+                                let mut st = ui_u.borrow_mut();
+                                st.pending_confirm_update = None;
+                                st.updating_cli.insert(pn_u.clone());
+                            }
+                            c_u.show_toast(t("正在更新 CLI…", "Updating CLI…"));
+                            rm_u();
+                            let rx = c_u.daemon.call_rpc_future(
+                                "provider.updateCli",
+                                json!({ "provider": pn_u }),
+                                125,
+                            );
+                            let c2 = c_u.clone();
+                            let ui2 = ui_u.clone();
+                            let pn2 = pn_u.clone();
+                            let rm2 = rm_u.clone();
+                            glib::MainContext::default().spawn_local(async move {
+                                match rx.await {
+                                    Ok(Ok(_)) => c2.show_toast(t("CLI 更新完成", "CLI updated")),
+                                    Ok(Err(e)) => c2.show_toast(&e),
+                                    Err(_) => {}
+                                }
+                                ui2.borrow_mut().updating_cli.remove(&pn2);
+                                rm2();
+                            });
+                        });
+                    }
+                    cf.append(&ok_b);
+                    parent.append(&cf);
+                }
+            };
+
+            if is_account_cli {
+                let auth_mode_val = sub
+                    .auth_mode
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(localize_dynamic)
+                    .unwrap_or_else(|| match prov_str {
+                        "Claude" => t("Claude 账户", "Claude Account").to_string(),
+                        "ChatGPT" => t("ChatGPT 账户", "ChatGPT Account").to_string(),
+                        _ => t("Google 账户", "Google Account").to_string(),
+                    });
+                add_info_row(&drawer, t("认证方式", "Auth Method"), &auth_mode_val, None);
+                add_info_row(
+                    &drawer,
+                    t("账户状态", "Account Status"),
+                    if sub.authenticated {
+                        t("已登录", "Signed In")
+                    } else {
+                        t("未登录", "Signed Out")
+                    },
+                    Some(sub.authenticated),
+                );
+
+                let switch_btn = make_action_row(
+                    if is_auth_busy {
+                        t("正在发起账户切换…", "Switching account…")
+                    } else {
+                        t("切换账户", "Switch Account")
+                    },
+                    MiloIcon::SwitchHorizontal,
+                    is_auth_busy,
+                );
+                {
+                    let c_a = ctrl.clone();
+                    let ui_a = ui_state.clone();
+                    let pn_a = prov.clone();
+                    let rm_a = refresh_modal.clone();
+                    switch_btn.connect_clicked(move |_| {
+                        ui_a.borrow_mut().auth_busy_provider = Some(pn_a.clone());
+                        rm_a();
+                        let rx = c_a.daemon.call_rpc_future(
+                            "provider.authAction",
+                            json!({ "provider": pn_a, "action": "switch" }),
+                            12,
+                        );
+                        let c2 = c_a.clone();
+                        let ui2 = ui_a.clone();
+                        let rm2 = rm_a.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            match rx.await {
+                                Ok(Ok(v)) => {
+                                    if let Some(u) = v
+                                        .get("authUrl")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        UriLauncher::new(u).launch(
+                                            None::<&Window>,
+                                            None::<&gtk4::gio::Cancellable>,
+                                            |_| {},
+                                        );
+                                    }
+                                    let msg = v
+                                        .get("message")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(t("已发起账户切换", "Started account switch"));
+                                    c2.show_toast(msg);
+                                }
+                                Ok(Err(e)) => c2.show_toast(&e),
+                                Err(_) => {}
+                            }
+                            ui2.borrow_mut().auth_busy_provider = None;
+                            rm2();
+                        });
+                    });
+                }
+                drawer.append(&switch_btn);
+
+                let relogin_btn = make_action_row(
+                    if sub.authenticated {
+                        t("重新登录", "Sign In Again")
+                    } else {
+                        t("登录账户", "Sign In")
+                    },
+                    MiloIcon::LogIn,
+                    is_auth_busy,
+                );
+                {
+                    let c_a = ctrl.clone();
+                    let ui_a = ui_state.clone();
+                    let pn_a = prov.clone();
+                    let rm_a = refresh_modal.clone();
+                    relogin_btn.connect_clicked(move |_| {
+                        ui_a.borrow_mut().auth_busy_provider = Some(pn_a.clone());
+                        rm_a();
+                        let rx = c_a.daemon.call_rpc_future(
+                            "provider.authAction",
+                            json!({ "provider": pn_a, "action": "relogin" }),
+                            12,
+                        );
+                        let c2 = c_a.clone();
+                        let ui2 = ui_a.clone();
+                        let rm2 = rm_a.clone();
+                        glib::MainContext::default().spawn_local(async move {
+                            match rx.await {
+                                Ok(Ok(v)) => {
+                                    if let Some(u) = v
+                                        .get("authUrl")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        UriLauncher::new(u).launch(
+                                            None::<&Window>,
+                                            None::<&gtk4::gio::Cancellable>,
+                                            |_| {},
+                                        );
+                                    }
+                                    let msg = v
+                                        .get("message")
+                                        .and_then(|x| x.as_str())
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or(t("已发起重新登录", "Started sign in"));
+                                    c2.show_toast(msg);
+                                }
+                                Ok(Err(e)) => c2.show_toast(&e),
+                                Err(_) => {}
+                            }
+                            ui2.borrow_mut().auth_busy_provider = None;
+                            rm2();
+                        });
+                    });
+                }
+                drawer.append(&relogin_btn);
+
+                let api_toggle = make_action_row(
+                    if is_editing_api {
+                        t("收起 API 密钥配置", "Hide API Key Settings")
+                    } else if sub.has_api_key {
+                        t("API 密钥（已配置）", "API Key (Configured)")
+                    } else {
+                        t("配置 API 密钥", "Configure API Key")
+                    },
+                    if is_editing_api {
+                        MiloIcon::ChevronUp
+                    } else {
+                        MiloIcon::ChevronRight
+                    },
+                    false,
+                );
+                {
+                    let ui_c = ui_state.clone();
+                    let pn_c = prov.clone();
+                    let rm_c = refresh_modal.clone();
+                    api_toggle.connect_clicked(move |_| {
+                        {
+                            let mut st = ui_c.borrow_mut();
+                            st.editing_api_provider =
+                                if st.editing_api_provider.as_deref() == Some(pn_c.as_str()) {
+                                    None
+                                } else {
+                                    Some(pn_c.clone())
+                                };
+                        }
+                        rm_c();
+                    });
+                }
+                drawer.append(&api_toggle);
+                if is_editing_api {
+                    append_api_editor(&drawer);
+                }
+                append_cli_footer(&drawer);
+            } else if prov_str == "OpenCode" {
+                let mc_btn = make_action_row(
+                    t("模型配置", "Model Configuration"),
+                    if oc_expanded {
+                        MiloIcon::ChevronUp
+                    } else {
+                        MiloIcon::ChevronRight
+                    },
+                    false,
+                );
+                {
+                    let c_oc = ctrl.clone();
+                    let ui_oc = ui_state.clone();
+                    let rm_oc = refresh_modal.clone();
+                    mc_btn.connect_clicked(move |_| {
+                        let will_open = !ui_oc.borrow().opencode_config_expanded;
+                        {
+                            let mut st = ui_oc.borrow_mut();
+                            st.opencode_config_expanded = will_open;
+                            if will_open {
+                                st.opencode_config_loading = true;
+                            }
+                        }
+                        rm_oc();
+                        if will_open {
+                            let rx = c_oc
+                                .daemon
+                                .call_rpc_future("provider.opencodeConfig.get", json!({}), 8);
+                            let ui2 = ui_oc.clone();
+                            let rm2 = rm_oc.clone();
+                            glib::MainContext::default().spawn_local(async move {
+                                if let Ok(Ok(v)) = rx.await {
+                                    let mut st = ui2.borrow_mut();
+                                    st.opencode_model = v
+                                        .get("model")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    st.opencode_small_model = v
+                                        .get("smallModel")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    st.opencode_available_models = v
+                                        .get("availableModels")
+                                        .and_then(|x| x.as_array())
+                                        .map(|arr| {
+                                            arr.iter()
+                                                .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                }
+                                ui2.borrow_mut().opencode_config_loading = false;
+                                rm2();
+                            });
+                        }
+                    });
+                }
+                drawer.append(&mc_btn);
+
+                if oc_expanded {
+                    if oc_loading {
+                        let ld = Label::new(Some(t(
+                            "正在读取 OpenCode 配置…",
+                            "Loading OpenCode config…",
+                        )));
+                        ld.add_css_class("milo-muted");
+                        ld.set_xalign(0.0);
+                        drawer.append(&ld);
+                    } else {
+                        let (cur_m, cur_sm, avail_models) = {
+                            let st = ui_state.borrow();
+                            let mut list = st.opencode_available_models.clone();
+                            if list.is_empty() {
+                                list = catalog
+                                    .iter()
+                                    .filter(|m| m.provider == "OpenCode")
+                                    .map(|m| {
+                                        m.slug
+                                            .as_deref()
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or(&m.name)
+                                            .to_string()
+                                    })
+                                    .collect();
+                            }
+                            (st.opencode_model.clone(), st.opencode_small_model.clone(), list)
+                        };
+                        let m_e = Entry::new();
+                        m_e.add_css_class("milo-entry");
+                        m_e.set_placeholder_text(Some(t("主模型 (model)", "Primary model")));
+                        m_e.set_text(&cur_m);
+                        drawer.append(&m_e);
+
+                        let sm_e = Entry::new();
+                        sm_e.add_css_class("milo-entry");
+                        sm_e.set_placeholder_text(Some(t(
+                            "轻量模型 (small_model，可选)",
+                            "Small model (optional)",
+                        )));
+                        sm_e.set_text(&cur_sm);
+                        drawer.append(&sm_e);
+
+                        if !avail_models.is_empty() {
+                            let hint = Label::new(Some(&format!(
+                                "{}: {}",
+                                t("可用模型", "Available"),
+                                avail_models.iter().take(4).cloned().collect::<Vec<_>>().join(", ")
+                            )));
+                            hint.add_css_class("milo-muted");
+                            hint.set_xalign(0.0);
+                            hint.set_wrap(true);
+                            drawer.append(&hint);
+                        }
+
+                        let save_row = GtkBox::new(Orientation::Horizontal, 8);
+                        save_row.set_halign(Align::End);
+                        let save_oc = Button::with_label(t("保存配置", "Save"));
+                        save_oc.add_css_class("milo-pill-btn");
+                        {
+                            let c_s = ctrl.clone();
+                            let ui_s = ui_state.clone();
+                            let me = m_e.clone();
+                            let sme = sm_e.clone();
+                            let rm_s = refresh_modal.clone();
+                            save_oc.connect_clicked(move |_| {
+                                let m = me.text().trim().to_string();
+                                let sm = sme.text().trim().to_string();
+                                let rx = c_s.daemon.call_rpc_future(
+                                    "provider.opencodeConfig.set",
+                                    json!({ "model": m, "smallModel": sm }),
+                                    12,
+                                );
+                                let c2 = c_s.clone();
+                                let ui2 = ui_s.clone();
+                                let rm2 = rm_s.clone();
+                                glib::MainContext::default().spawn_local(async move {
+                                    match rx.await {
+                                        Ok(Ok(_)) => {
+                                            ui2.borrow_mut().opencode_config_expanded = false;
+                                            c2.show_toast(t(
+                                                "已更新 OpenCode 模型配置",
+                                                "Updated OpenCode model config",
+                                            ));
+                                            rm2();
+                                        }
+                                        Ok(Err(e)) => c2.show_toast(&e),
+                                        Err(_) => {}
+                                    }
+                                });
+                            });
+                        }
+                        save_row.append(&save_oc);
+                        drawer.append(&save_row);
+                    }
+                }
+                append_cli_footer(&drawer);
+            } else if prov_str == "Ollama" {
+                add_info_row(
+                    &drawer,
+                    t("认证方式", "Auth Method"),
+                    t("本地 Ollama", "Local Ollama"),
+                    None,
+                );
+                if let Some(u) = sub.base_url.as_deref().filter(|s| !s.is_empty()) {
+                    add_info_row(&drawer, t("服务地址", "Endpoint"), u, None);
+                }
+                let ed_btn = make_action_row(
+                    if is_editing_api {
+                        t("收起端点配置", "Hide Endpoint Settings")
+                    } else {
+                        t("编辑端点与模型", "Edit Endpoint & Models")
+                    },
+                    if is_editing_api {
+                        MiloIcon::ChevronUp
+                    } else {
+                        MiloIcon::ChevronRight
+                    },
+                    false,
+                );
+                {
+                    let ui_c = ui_state.clone();
+                    let pn_c = prov.clone();
+                    let rm_c = refresh_modal.clone();
+                    ed_btn.connect_clicked(move |_| {
+                        {
+                            let mut st = ui_c.borrow_mut();
+                            st.editing_api_provider =
+                                if st.editing_api_provider.as_deref() == Some(pn_c.as_str()) {
+                                    None
+                                } else {
+                                    Some(pn_c.clone())
+                                };
+                        }
+                        rm_c();
+                    });
+                }
+                drawer.append(&ed_btn);
+                if is_editing_api {
+                    append_api_editor(&drawer);
+                }
+            } else {
+                add_info_row(&drawer, t("认证方式", "Auth Method"), "API Key", None);
+                if sub.authenticated {
+                    if let Some(bal) = sub.balance_label.as_deref().filter(|s| !s.is_empty()) {
+                        add_info_row(&drawer, t("账户余额", "Balance"), bal, None);
+                    }
+                    let ed_btn = make_action_row(
+                        if is_editing_api {
+                            t("收起密钥配置", "Hide Key Settings")
+                        } else {
+                            t("编辑密钥与端点", "Edit Key & Endpoint")
+                        },
+                        if is_editing_api {
+                            MiloIcon::ChevronUp
+                        } else {
+                            MiloIcon::ChevronRight
+                        },
+                        false,
+                    );
+                    {
+                        let ui_c = ui_state.clone();
+                        let pn_c = prov.clone();
+                        let rm_c = refresh_modal.clone();
+                        ed_btn.connect_clicked(move |_| {
+                            {
+                                let mut st = ui_c.borrow_mut();
+                                st.editing_api_provider =
+                                    if st.editing_api_provider.as_deref() == Some(pn_c.as_str()) {
+                                        None
+                                    } else {
+                                        Some(pn_c.clone())
+                                    };
+                            }
+                            rm_c();
+                        });
+                    }
+                    drawer.append(&ed_btn);
+                    if is_editing_api {
+                        append_api_editor(&drawer);
+                    }
+
+                    let disc = Button::with_label(t("断开连接", "Disconnect"));
+                    disc.add_css_class("milo-chip-btn");
+                    disc.set_hexpand(true);
+                    disc.set_margin_top(4);
+                    {
+                        let c_d = ctrl.clone();
+                        let ui_d = ui_state.clone();
+                        let pn_d = prov.clone();
+                        let rm_d = refresh_modal.clone();
+                        disc.connect_clicked(move |_| {
+                            let rx = c_d.daemon.call_rpc_future(
+                                "provider.configure",
+                                json!({
+                                    "provider": pn_d,
+                                    "clearApiKey": true,
+                                    "baseUrl": "",
+                                    "defaultModel": "",
+                                    "customModels": [],
+                                    "enabled": false,
+                                }),
+                                12,
+                            );
+                            let c2 = c_d.clone();
+                            let ui2 = ui_d.clone();
+                            let rm2 = rm_d.clone();
+                            glib::MainContext::default().spawn_local(async move {
+                                match rx.await {
+                                    Ok(Ok(_)) => {
+                                        {
+                                            let mut st = ui2.borrow_mut();
+                                            st.expanded_provider = None;
+                                            st.editing_api_provider = None;
+                                        }
+                                        c2.show_toast(t("已断开连接", "Disconnected"));
+                                        rm2();
+                                    }
+                                    Ok(Err(e)) => c2.show_toast(&e),
+                                    Err(_) => {}
+                                }
+                            });
+                        });
+                    }
+                    drawer.append(&disc);
+                } else {
+                    append_api_editor(&drawer);
+                }
+            }
+
+            block.append(&drawer);
         }
 
-        let save = Button::with_label(t("保存通道配置", "Save Channel"));
-        save.add_css_class("milo-pill-btn");
-        let c_s = ctrl.clone();
-        let pname = prov_name.to_string();
-        let ke = key_e.clone();
-        let be = base_e.clone();
-        let me = models_e.clone();
-        save.connect_clicked(move |_| {
-            let api_key = ke.text().trim().to_string();
-            let base_url = be.text().trim().to_string();
-            let custom_models: Vec<String> = me
-                .text()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let key_val = if api_key.is_empty() {
-                serde_json::Value::Null
-            } else {
-                json!(api_key)
-            };
-            let base_val = if base_url.is_empty() {
-                serde_json::Value::Null
-            } else {
-                json!(base_url)
-            };
-            c_s.daemon.fire_rpc(
-                "provider.configure",
-                json!({
-                    "provider": pname,
-                    "apiKey": key_val,
-                    "baseUrl": base_val,
-                    "defaultModel": custom_models.first(),
-                    "customModels": custom_models,
-                }),
-            );
-            c_s.show_toast(&if is_english() {
-                format!("Updated {pname} channel settings")
-            } else {
-                format!("已更新 {pname} 通道配置")
-            });
-        });
-        action_row.append(&save);
-
-        card.append(&key_e);
-        card.append(&base_e);
-        card.append(&models_e);
-        card.append(&action_row);
-        box_el.append(&card);
+        list_col.append(&block);
     }
+
+    if !subs.iter().any(|s| s.provider == "Custom") {
+        let show_custom = ui_state.borrow().show_add_custom;
+        if show_custom {
+            let custom_box = GtkBox::new(Orientation::Vertical, 8);
+            custom_box.add_css_class("milo-provider-drawer");
+            let ct = Label::new(Some(t("自定义通道", "Custom Provider")));
+            ct.add_css_class("milo-title");
+            ct.set_xalign(0.0);
+            custom_box.append(&ct);
+            let ke = PasswordEntry::new();
+            ke.add_css_class("milo-entry");
+            ke.set_placeholder_text(Some("API Key"));
+            custom_box.append(&ke);
+            let be = Entry::new();
+            be.add_css_class("milo-entry");
+            be.set_placeholder_text(Some("Base URL (https://api.openai.com/v1)"));
+            be.set_text("https://api.openai.com/v1");
+            custom_box.append(&be);
+            let me = Entry::new();
+            me.add_css_class("milo-entry");
+            me.set_placeholder_text(Some(t(
+                "模型列表（逗号分隔，可选）",
+                "Models (comma-separated, optional)",
+            )));
+            custom_box.append(&me);
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.set_halign(Align::End);
+            let cancel = Button::with_label(t("取消", "Cancel"));
+            cancel.add_css_class("milo-chip-btn");
+            {
+                let ui_c = ui_state.clone();
+                let rm_c = refresh_modal.clone();
+                cancel.connect_clicked(move |_| {
+                    ui_c.borrow_mut().show_add_custom = false;
+                    rm_c();
+                });
+            }
+            row.append(&cancel);
+            let save = Button::with_label(t("保存并连接", "Save & Connect"));
+            save.add_css_class("milo-pill-btn");
+            {
+                let c_s = ctrl.clone();
+                let ui_s = ui_state.clone();
+                let rm_s = refresh_modal.clone();
+                save.connect_clicked(move |_| {
+                    let api_key = ke.text().trim().to_string();
+                    let base_url = be.text().trim().to_string();
+                    let models: Vec<String> = me
+                        .text()
+                        .split(',')
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let rx = c_s.daemon.call_rpc_future(
+                        "provider.configure",
+                        json!({
+                            "provider": "Custom",
+                            "apiKey": api_key,
+                            "baseUrl": base_url,
+                            "defaultModel": models.first().cloned().unwrap_or_default(),
+                            "customModels": models,
+                            "enabled": true,
+                        }),
+                        12,
+                    );
+                    let c2 = c_s.clone();
+                    let ui2 = ui_s.clone();
+                    let rm2 = rm_s.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        match rx.await {
+                            Ok(Ok(_)) => {
+                                ui2.borrow_mut().show_add_custom = false;
+                                c2.show_toast(t("已添加自定义通道", "Added Custom provider"));
+                                rm2();
+                            }
+                            Ok(Err(e)) => c2.show_toast(&e),
+                            Err(_) => {}
+                        }
+                    });
+                });
+            }
+            row.append(&save);
+            custom_box.append(&row);
+            list_col.append(&custom_box);
+        } else {
+            let add_btn = Button::new();
+            add_btn.add_css_class("milo-provider-flat-btn");
+            let r = GtkBox::new(Orientation::Horizontal, 6);
+            r.set_valign(Align::Center);
+            r.append(&icon_widget(MiloIcon::Plus, 14, None, 1.9));
+            let l = Label::new(Some(t("添加通道", "Add Provider")));
+            l.add_css_class("milo-muted");
+            r.append(&l);
+            add_btn.set_child(Some(&r));
+            let ui_c = ui_state.clone();
+            let rm_c = refresh_modal.clone();
+            add_btn.connect_clicked(move |_| {
+                ui_c.borrow_mut().show_add_custom = true;
+                rm_c();
+            });
+            list_col.append(&add_btn);
+        }
+    }
+
+    box_el.append(&list_col);
 }
 
 fn build_project_settings(
@@ -1101,10 +2522,7 @@ fn build_project_settings(
     box_el: &GtkBox,
     _refresh_modal: Rc<dyn Fn()>,
 ) {
-    let h = Label::new(Some(t(
-        "项目与 Worktree 隔离设置",
-        "Projects & Worktree Isolation",
-    )));
+    let h = Label::new(Some(t("项目与 Worktree", "Projects & Worktree")));
     h.add_css_class("milo-title-lg");
     h.set_xalign(0.0);
     box_el.append(&h);
@@ -1122,8 +2540,10 @@ fn build_project_settings(
 
     let auto_git = Switch::new();
     auto_git.set_active(settings.auto_init_git_on_create);
+    auto_git.set_valign(Align::Center);
     let auto_pull = Switch::new();
     auto_pull.set_active(settings.auto_pull_before_worktree);
+    auto_pull.set_valign(Align::Center);
 
     let l_root = Label::new(Some(t("默认项目根目录", "Default Projects Directory")));
     l_root.set_xalign(0.0);
@@ -1138,6 +2558,7 @@ fn build_project_settings(
     card.append(&prefix_e);
 
     let r1 = GtkBox::new(Orientation::Horizontal, 8);
+    r1.set_valign(Align::Center);
     let l1 = Label::new(Some(t(
         "创建项目时自动初始化 Git 仓库",
         "Auto-initialize Git repository on project creation",
@@ -1149,6 +2570,7 @@ fn build_project_settings(
     card.append(&r1);
 
     let r2 = GtkBox::new(Orientation::Horizontal, 8);
+    r2.set_valign(Align::Center);
     let l2 = Label::new(Some(t(
         "创建 Worktree 前自动同步远端最新提交",
         "Auto-pull latest remote commits before creating worktree",
@@ -1159,21 +2581,21 @@ fn build_project_settings(
     r2.append(&auto_pull);
     card.append(&r2);
 
-    let save = Button::with_label(t("保存 Worktree 设置", "Save Worktree Settings"));
+    let save = Button::with_label(t("保存", "Save"));
     save.add_css_class("milo-primary-btn");
     save.set_halign(Align::End);
     let c = ctrl.clone();
-    let s_base = settings.clone();
     save.connect_clicked(move |_| {
-        let mut s_next = s_base.clone();
-        s_next.default_projects_root_path = root_e.text().trim().to_string();
-        s_next.default_branch_prefix = prefix_e.text().trim().to_string();
-        s_next.auto_init_git_on_create = auto_git.is_active();
-        s_next.auto_pull_before_worktree = auto_pull.is_active();
-        if let Ok(v) = serde_json::to_value(&s_next) {
-            c.daemon.fire_rpc("settings.update", v);
-        }
-        c.state.borrow_mut().settings = s_next;
+        let root_val = root_e.text().trim().to_string();
+        let pref_val = prefix_e.text().trim().to_string();
+        let ag_val = auto_git.is_active();
+        let ap_val = auto_pull.is_active();
+        mutate_live_settings(&c, |s_next| {
+            s_next.default_projects_root_path = root_val;
+            s_next.default_branch_prefix = pref_val;
+            s_next.auto_init_git_on_create = ag_val;
+            s_next.auto_pull_before_worktree = ap_val;
+        });
         c.show_toast(t(
             "已保存项目与 Worktree 设置",
             "Project & Worktree settings saved",
@@ -1193,15 +2615,14 @@ fn build_about_settings(ctrl: &Rc<AppController>, box_el: &GtkBox) {
     card.set_halign(Align::Fill);
 
     let head = GtkBox::new(Orientation::Horizontal, 16);
+    head.set_valign(Align::Center);
     head.append(&brand_emblem_widget(64, ctrl.palette().is_dark));
     let col = GtkBox::new(Orientation::Vertical, 3);
-    let t_lbl = Label::new(Some("Milo Desktop for Linux"));
+    col.set_valign(Align::Center);
+    let t_lbl = Label::new(Some("Milo"));
     t_lbl.add_css_class("milo-title-lg");
     t_lbl.set_xalign(0.0);
-    let v = Label::new(Some(t(
-        "版本 2.35.8 · 原生 Rust + GTK4 (Vulkan/Wayland) + Go milod",
-        "Version 2.35.8 · Native Rust + GTK4 (Vulkan/Wayland) + Go milod",
-    )));
+    let v = Label::new(Some(&format!("v{}", env!("CARGO_PKG_VERSION"))));
     v.add_css_class("milo-secondary");
     v.set_xalign(0.0);
     col.append(&t_lbl);
@@ -1209,37 +2630,26 @@ fn build_about_settings(ctrl: &Rc<AppController>, box_el: &GtkBox) {
     head.append(&col);
     card.append(&head);
 
-    let lines = [
-        format!(
-            "{}{} (v{})",
-            t("守护进程状态：", "Daemon Status: "),
-            if connected {
-                t("已加密连接", "Connected (Encrypted)")
-            } else {
-                t("离线 / 重连中", "Offline / Reconnecting")
-            },
-            hi.version
-        ),
-        format!(
-            "{}{} · ServerID {}",
-            t("宿主机：", "Host: "),
-            hi.name,
-            hi.server_id
-        ),
-        format!(
-            "{}{}",
-            t(
-                "端到端加密：Noise_NK-v2 (X25519 + ChaCha20-Poly1305) · 安全码 ",
-                "End-to-End Encryption: Noise_NK-v2 (X25519 + ChaCha20-Poly1305) · Safety Code ",
-            ),
-            safety.as_deref().unwrap_or("—")
-        ),
-        t(
-            "渲染引擎：GTK 4.22 Native Wayland + Cairo 矢量图标 + 50 款 Grokbot 头像矩阵",
-            "Renderer: GTK4 Native Wayland + Cairo Vector Icons + 50 Grokbot Mascots",
-        )
-        .into(),
-    ];
+    let mut lines = vec![format!(
+        "{}{}{}",
+        t("守护进程：", "Daemon: "),
+        if connected {
+            t("已连接", "Connected")
+        } else {
+            t("离线", "Offline")
+        },
+        if hi.version.is_empty() {
+            String::new()
+        } else {
+            format!(" (v{})", hi.version)
+        }
+    )];
+    if !hi.name.trim().is_empty() {
+        lines.push(format!("{}{}", t("宿主机：", "Host: "), hi.name.trim()));
+    }
+    if let Some(code) = safety.as_deref().filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("{}{}", t("安全码：", "Safety Code: "), code));
+    }
     for l in lines {
         let lbl = Label::new(Some(&l));
         lbl.add_css_class("milo-secondary");
@@ -1291,6 +2701,9 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
         .default_height(560)
         .build();
     win.add_css_class("milo-window");
+    let modal_hb = HeaderBar::new();
+    modal_hb.add_css_class("milo-titlebar");
+    win.set_titlebar(Some(&modal_hb));
 
     let root = GtkBox::new(Orientation::Vertical, 10);
     root.set_margin_top(14);
@@ -1306,11 +2719,13 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
     let entry = Entry::new();
     entry.add_css_class("milo-entry");
     entry.set_hexpand(true);
+    entry.set_valign(Align::Center);
     entry.set_placeholder_text(Some(t("搜索", "Search")));
     search_bar.append(&entry);
 
     let clear_btn = Button::new();
     clear_btn.add_css_class("milo-icon-btn");
+    clear_btn.set_valign(Align::Center);
     clear_btn.set_child(Some(&icon_widget(MiloIcon::Close, 13, None, 1.85)));
     clear_btn.set_visible(false);
     search_bar.append(&clear_btn);
@@ -1319,16 +2734,19 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
 
     // Scrollable 9-category pill bar + filter toggle (visible when query is non-empty)
     let tabs_strip_wrap = GtkBox::new(Orientation::Horizontal, 8);
+    tabs_strip_wrap.set_valign(Align::Center);
     tabs_strip_wrap.set_visible(false);
 
     let filter_btn = Button::new();
     filter_btn.add_css_class("milo-pill-btn");
+    filter_btn.set_valign(Align::Center);
     tabs_strip_wrap.append(&filter_btn);
 
     let tabs_row = GtkBox::new(Orientation::Horizontal, 6);
     let tabs_sc = gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_height(true)
         .hexpand(true)
         .child(&tabs_row)
         .build();
@@ -1342,6 +2760,27 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
     let active_cat = Rc::new(RefCell::new(SearchCategory::All));
     let active_filters = Rc::new(RefCell::new(SearchFilterOptions::default()));
     let render_fn: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let first_activate_cb: Rc<RefCell<Option<Rc<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+
+    // Contextual Escape: clear non-empty query first, close modal when query is empty
+    {
+        let key_ctrl = EventControllerKey::new();
+        let en_k = entry.clone();
+        let w_k = win.downgrade();
+        key_ctrl.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                if !en_k.text().is_empty() {
+                    en_k.set_text("");
+                    en_k.grab_focus();
+                } else if let Some(w) = w_k.upgrade() {
+                    w.close();
+                }
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        win.add_controller(key_ctrl);
+    }
 
     let rebuild: Rc<dyn Fn()> = {
         let c = ctrl.clone();
@@ -1351,14 +2790,19 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
         let fb = filter_btn.clone();
         let cb = clear_btn.clone();
         let en = entry.clone();
-        let w = win.clone();
+        let w_weak = win.downgrade();
         let ac = active_cat.clone();
         let af = active_filters.clone();
         let rf = render_fn.clone();
+        let first_cb = first_activate_cb.clone();
 
         Rc::new(move || {
+            let Some(w) = w_weak.upgrade() else {
+                return;
+            };
             clear_box(&rb);
             clear_box(&tr);
+            *first_cb.borrow_mut() = None;
 
             let query_raw = en.text().to_string();
             let trimmed = query_raw.trim().to_string();
@@ -1644,14 +3088,20 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
                     r.append(&tag);
                     b.set_child(Some(&r));
                     let cc = c.clone();
-                    let ww = w.clone();
+                    let ww = w.downgrade();
                     let sid = s.id.clone();
                     let qr = q_record.clone();
-                    b.connect_clicked(move |_| {
+                    let act: Rc<dyn Fn()> = Rc::new(move || {
                         cc.state.borrow_mut().record_recent_search(&qr);
-                        ww.close();
+                        if let Some(win_up) = ww.upgrade() {
+                            win_up.close();
+                        }
                         cc.select_session(&sid);
                     });
+                    if first_cb.borrow().is_none() {
+                        *first_cb.borrow_mut() = Some(act.clone());
+                    }
+                    b.connect_clicked(move |_| act());
                     rb.append(&b);
                 }
             }
@@ -1686,9 +3136,10 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
                     l.set_xalign(0.0);
                     l.set_ellipsize(pango::EllipsizeMode::End);
                     col.append(&l);
+                    let handle_clean = bot.handle.trim().trim_start_matches('@');
                     let handle_lbl = Label::new(Some(&format!(
                         "@{} · {}",
-                        bot.handle,
+                        handle_clean,
                         localize_dynamic(&bot.role_tag)
                     )));
                     handle_lbl.add_css_class("milo-muted");
@@ -1841,11 +3292,42 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
                         .unwrap_or(false);
                     if has_local {
                         if let Some(ref lp) = img.local_path {
-                            let pic = gtk4::Picture::for_filename(lp);
+                            let pic = gtk4::Picture::new();
+                            crate::ui::set_picture_cached_file(&pic, std::path::Path::new(lp));
+                            pic.set_content_fit(gtk4::ContentFit::Contain);
                             pic.set_height_request(104);
                             pic.set_can_shrink(true);
                             v.append(&pic);
                         }
+                    } else if let Some(ref rp) = img.remote_path.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let pic = gtk4::Picture::new();
+                        pic.set_content_fit(gtk4::ContentFit::Contain);
+                        pic.set_height_request(104);
+                        pic.set_can_shrink(true);
+                        let att_stub = Attachment {
+                            id: img.id.clone(),
+                            kind: "IMAGE".into(),
+                            name: img.file_name.clone(),
+                            remote_path: Some((*rp).to_string()),
+                            ..Default::default()
+                        };
+                        let thumb_dest = c.attachment_thumb_cache_path(&att_stub, 320);
+                        if thumb_dest.is_file() {
+                            crate::ui::set_picture_cached_file(&pic, &thumb_dest);
+                        } else {
+                            let rx = c.daemon.fetch_attachment_thumb_future(
+                                (*rp).to_string(),
+                                thumb_dest,
+                                320,
+                            );
+                            let pic_c = pic.clone();
+                            glib::MainContext::default().spawn_local(async move {
+                                if let Ok(Ok(tp)) = rx.await {
+                                    crate::ui::set_picture_cached_file(&pic_c, &tp);
+                                }
+                            });
+                        }
+                        v.append(&pic);
                     } else {
                         let placeholder = GtkBox::new(Orientation::Vertical, 4);
                         placeholder.set_height_request(86);
@@ -2272,18 +3754,68 @@ pub fn open_search_modal(ctrl: &Rc<AppController>) {
         en_clear.grab_focus();
     });
 
-    let rf_change = render_fn.clone();
-    entry.connect_changed(move |_| {
-        if let Some(f) = rf_change.borrow().as_ref() {
-            f();
+    // Debounce Ctrl+K search typing by 100ms so fast keystrokes never stall on 9-category full scans
+    let search_debounce: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+    {
+        let rf_change = render_fn.clone();
+        let db_change = search_debounce.clone();
+        entry.connect_changed(move |e| {
+            if let Some(prev) = db_change.borrow_mut().take() {
+                prev.remove();
+            }
+            if e.text().trim().is_empty() {
+                if let Some(f) = rf_change.borrow().as_ref() {
+                    f();
+                }
+                return;
+            }
+            let rf_run = rf_change.clone();
+            let db_clear = db_change.clone();
+            let sid = glib::timeout_add_local_once(
+                std::time::Duration::from_millis(100),
+                move || {
+                    *db_clear.borrow_mut() = None;
+                    if let Some(f) = rf_run.borrow().as_ref() {
+                        f();
+                    }
+                },
+            );
+            *db_change.borrow_mut() = Some(sid);
+        });
+    }
+
+    let c_act = ctrl.clone();
+    let fc_act = first_activate_cb.clone();
+    let rf_act = render_fn.clone();
+    let db_act = search_debounce.clone();
+    entry.connect_activate(move |e| {
+        if let Some(prev) = db_act.borrow_mut().take() {
+            prev.remove();
+            if let Some(f) = rf_act.borrow().as_ref() {
+                f();
+            }
+        }
+        let txt = e.text().to_string();
+        c_act.state.borrow_mut().record_recent_search(&txt);
+        if let Some(cb) = fc_act.borrow().clone() {
+            cb();
         }
     });
 
-    let c_act = ctrl.clone();
-    entry.connect_activate(move |e| {
-        let txt = e.text().to_string();
-        c_act.state.borrow_mut().record_recent_search(&txt);
-    });
+    // Break Rc self-cycle & cancel pending debounce on close so search modal frees all widgets immediately
+    {
+        let rf_cl = render_fn.clone();
+        let fc_cl = first_activate_cb.clone();
+        let db_cl = search_debounce.clone();
+        win.connect_close_request(move |_| {
+            if let Some(prev) = db_cl.borrow_mut().take() {
+                prev.remove();
+            }
+            *rf_cl.borrow_mut() = None;
+            *fc_cl.borrow_mut() = None;
+            glib::Propagation::Proceed
+        });
+    }
 
     rebuild();
     win.present();
@@ -2302,6 +3834,10 @@ pub fn open_pair_confirm_dialog(ctrl: &Rc<AppController>, offer: PairingOffer, r
         .default_width(440)
         .build();
     win.add_css_class("milo-window");
+    let modal_hb = HeaderBar::new();
+    modal_hb.add_css_class("milo-titlebar");
+    win.set_titlebar(Some(&modal_hb));
+    attach_escape_to_close(&win);
 
     let bx = GtkBox::new(Orientation::Vertical, 12);
     bx.set_margin_top(18);
@@ -2336,29 +3872,39 @@ pub fn open_pair_confirm_dialog(ctrl: &Rc<AppController>, offer: PairingOffer, r
     row.set_halign(Align::End);
     let cancel = Button::with_label(t("取消", "Cancel"));
     cancel.add_css_class("milo-pill-btn");
-    let wc = win.clone();
-    cancel.connect_clicked(move |_| wc.close());
+    let wc = win.downgrade();
+    cancel.connect_clicked(move |_| {
+        if let Some(w) = wc.upgrade() {
+            w.close();
+        }
+    });
 
     let confirm = Button::with_label(t("信任并配对", "Trust & Pair"));
     confirm.add_css_class("milo-primary-btn");
     let c = ctrl.clone();
-    let ws = win.clone();
+    let ws = win.downgrade();
+    let fallback_host = host_name.to_string();
     confirm.connect_clicked(move |_| {
-        ws.close();
+        if let Some(w) = ws.upgrade() {
+            w.close();
+        }
         let host = gethostname_fallback();
+        let dev_name = format!("{host} (Linux)");
         let c2 = c.clone();
+        let fh = fallback_host.clone();
         let rx = c
             .daemon
-            .exchange_remote_pair_future(raw_uri.clone(), format!("{host} (Linux)"));
+            .exchange_remote_pair_future(raw_uri.clone(), dev_name.clone());
         glib::MainContext::default().spawn_local(async move {
             match rx.await {
                 Ok(Ok((ex, ws_url, pinned_pk))) => {
-                    if let Some(tok) = ex.device_token {
+                    if let Some(tok) = ex.device_token.filter(|s| !s.is_empty()) {
                         {
                             let mut st = c2.state.borrow_mut();
                             st.prefs.daemon_ws_url = ws_url.clone();
                             st.prefs.remote_device_token = Some(tok.clone());
                             st.prefs.remote_host_pub_key = pinned_pk.clone();
+                            st.prefs.remote_host_name = ex.host_name.clone().or(Some(fh));
                             st.save_prefs();
                         }
                         c2.daemon.reconnect(ConnectionConfig {
@@ -2372,11 +3918,27 @@ pub fn open_pair_confirm_dialog(ctrl: &Rc<AppController>, offer: PairingOffer, r
                         ));
                     } else if ex.pending_approval {
                         let code = ex.approval_code.unwrap_or_default();
+                        let dev_id = ex.device_id.unwrap_or_default();
                         c2.show_toast(&if is_english() {
-                            format!("Please approve on the target host (Code {code})")
+                            format!("Please approve on the target host (Code {code}) — waiting automatically…")
                         } else {
-                            format!("请在目标主机确认审批（验证码 {code}）")
+                            format!("请在目标主机确认审批（验证码 {code}），正在自动等待…")
                         });
+                        start_pending_pair_approval_poll(
+                            c2.clone(),
+                            ws_url,
+                            pinned_pk,
+                            dev_id,
+                            code,
+                            dev_name,
+                        );
+                    } else {
+                        c2.show_toast(&format!(
+                            "{}{}",
+                            t("配对失败：", "Pairing failed: "),
+                            ex.error
+                                .unwrap_or_else(|| t("被目标主机拒绝", "Rejected by host").into())
+                        ));
                     }
                 }
                 Ok(Err(e)) => {
@@ -2399,5 +3961,5 @@ fn gethostname_fallback() -> String {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Ubuntu".into())
+        .unwrap_or_else(|| "Linux".into())
 }

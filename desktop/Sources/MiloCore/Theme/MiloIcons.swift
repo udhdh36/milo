@@ -438,19 +438,22 @@ public struct ProviderLogoView: View {
     @Environment(\.miloPalette) private var palette
     public let provider: String
     public var size: CGFloat = 16
+    public var onDarkSurface: Bool = false
 
-    public init(provider: String, size: CGFloat = 16) {
+    public init(provider: String, size: CGFloat = 16, onDarkSurface: Bool = false) {
         self.provider = provider
         self.size = size
+        self.onDarkSurface = onDarkSurface
     }
 
     public var body: some View {
+        let monochromeTint = onDarkSurface ? Color.white.opacity(0.94) : palette.textPrimary
         Group {
             switch provider {
             case "Claude":
                 FittedLogoShape(source: MiloLogoCache.claude).fill(Color(hex: "#D97757"))
             case "ChatGPT":
-                FittedLogoShape(source: MiloLogoCache.chatGPT).fill(palette.textPrimary)
+                FittedLogoShape(source: MiloLogoCache.chatGPT).fill(monochromeTint)
             case "Antigravity":
                 FittedLogoShape(source: MiloLogoCache.antigravity).fill(
                     LinearGradient(
@@ -460,7 +463,7 @@ public struct ProviderLogoView: View {
                     )
                 )
             case "OpenCode":
-                FittedLogoShape(source: MiloLogoCache.openCode).fill(palette.textPrimary, style: FillStyle(eoFill: true))
+                FittedLogoShape(source: MiloLogoCache.openCode).fill(monochromeTint, style: FillStyle(eoFill: true))
             case "Ollama":
                 FittedLogoShape(source: MiloLogoCache.ollama).fill(Color(hex: "#0F766E"), style: FillStyle(eoFill: true))
             case "DeepSeek":
@@ -468,7 +471,7 @@ public struct ProviderLogoView: View {
             case "Custom":
                 FittedLogoShape(source: MiloLogoCache.customProvider).fill(Color(hex: "#6D28D9"), style: FillStyle(eoFill: true))
             default:
-                FittedLogoShape(source: MiloLogoCache.customProvider).fill(palette.textPrimary, style: FillStyle(eoFill: true))
+                FittedLogoShape(source: MiloLogoCache.customProvider).fill(monochromeTint, style: FillStyle(eoFill: true))
             }
         }
         .frame(width: size, height: size)

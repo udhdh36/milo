@@ -479,12 +479,14 @@ func (e *Engine) distillReactionPreference(botID, emoji, replyExcerpt string) {
 	}
 
 	var bot proto.BotContact
-	for _, b := range e.store.Snapshot().Bots {
-		if b.ID == botID {
-			bot = b
-			break
+	e.store.Read(func(d *store.DiskState) {
+		for _, b := range d.Bots {
+			if b.ID == botID {
+				bot = store.CloneBotContact(b)
+				break
+			}
 		}
-	}
+	})
 	if bot.ID == "" {
 		return
 	}

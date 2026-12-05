@@ -8,9 +8,10 @@ import android.view.Gravity
 import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -20,6 +21,7 @@ import com.nexusai.app.core.fontSemibold
 import com.nexusai.app.core.roundedBg
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.components.AnchoredPopover
+import com.nexusai.app.ui.components.MiloToast
 
 /**
  * Compact 120Hz zero-allocation circular gauge rendered inside the expanded composer toolbar.
@@ -88,7 +90,7 @@ object ContextWindowSheet {
             val p = AppStore.palette
             val rootCard = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundedBg(p.bgSurface, context.dpF(22f), context.dp(0.5f).coerceAtLeast(1), p.borderStrong)
+                background = roundedBg(p.bgSurface, context.dpF(MiloRadius.LG), context.dp(0.5f).coerceAtLeast(1), p.borderStrong)
                 setPadding(context.dp(16f), context.dp(15f), context.dp(16f), context.dp(15f))
             }
             applySoftShadow(rootCard, 16f)
@@ -131,6 +133,7 @@ object ContextWindowSheet {
                         text = L("已用 ${breakdown.usagePercent}%", "${breakdown.usagePercent}% used")
                         textSize = 12.5f
                         typeface = fontSemibold
+                        fontFeatureSettings = "tnum"
                         setTextColor(usageColor)
                     },
                 )
@@ -140,8 +143,9 @@ object ContextWindowSheet {
                 rootCard.addView(
                     TextView(context).apply {
                         text = "${AppStore.formatTokenCount(breakdown.usedTokens)} / ${AppStore.formatTokenCount(breakdown.maxTokens)} tokens"
-                        textSize = 18.5f
+                        textSize = MiloTypography.TITLE
                         typeface = fontSemibold
+                        fontFeatureSettings = "tnum"
                         setTextColor(p.textPrimary)
                     },
                     LinearLayout.LayoutParams(
@@ -161,6 +165,7 @@ object ContextWindowSheet {
                         )
                         textSize = 11.5f
                         typeface = fontRegular
+                        fontFeatureSettings = "tnum"
                         setTextColor(p.textMuted)
                     },
                     LinearLayout.LayoutParams(
@@ -225,14 +230,13 @@ object ContextWindowSheet {
                             onConfirmed = {
                                 val saved = AppStore.compactActiveSessionContext(resolvedSessionId)
                                 if (saved > 0) {
-                                    Toast.makeText(
+                                    MiloToast.show(
                                         context,
                                         L(
-                                            "已压缩历史上下文，释放 ${AppStore.formatTokenCount(saved)} tokens",
-                                            "Compacted history, freed ${AppStore.formatTokenCount(saved)} tokens",
+                                            "已释放 ${AppStore.formatTokenCount(saved)} tokens",
+                                            "Freed ${AppStore.formatTokenCount(saved)} tokens",
                                         ),
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
+                                    )
                                 }
                                 dismissPopover()
                             },
@@ -267,7 +271,7 @@ object ContextWindowSheet {
             val p = AppStore.palette
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
-                background = roundedBg(p.bgSurface, context.dpF(20f), context.dp(0.5f).coerceAtLeast(1), p.borderStrong)
+                background = roundedBg(p.bgSurface, context.dpF(MiloRadius.LG), context.dp(0.5f).coerceAtLeast(1), p.borderStrong)
                 setPadding(context.dp(16f), context.dp(15f), context.dp(16f), context.dp(15f))
             }
             applySoftShadow(card, 18f)
@@ -275,7 +279,7 @@ object ContextWindowSheet {
             card.addView(
                 TextView(context).apply {
                     text = L("确认压缩上下文？", "Compact Context?")
-                    textSize = 15.5f
+                    textSize = MiloTypography.TITLE
                     typeface = fontSemibold
                     setTextColor(p.textPrimary)
                 },
@@ -283,11 +287,12 @@ object ContextWindowSheet {
             card.addView(
                 TextView(context).apply {
                     text = L(
-                        "将精简早期历史消息，预计可释放约 ${AppStore.formatTokenCount(estimatedSave)} tokens。",
-                        "Earlier messages will be summarized, freeing about ${AppStore.formatTokenCount(estimatedSave)} tokens.",
+                        "预计释放约 ${AppStore.formatTokenCount(estimatedSave)} tokens。",
+                        "Frees about ${AppStore.formatTokenCount(estimatedSave)} tokens.",
                     )
                     textSize = 12.5f
                     typeface = fontRegular
+                    fontFeatureSettings = "tnum"
                     setTextColor(p.textSecondary)
                     setLineSpacing(context.dpF(3f), 1f)
                 },
@@ -322,7 +327,6 @@ object ContextWindowSheet {
                 background = roundedBg(p.textPrimary, context.dpF(12f))
                 setPadding(context.dp(10f), context.dp(10f), context.dp(10f), context.dp(10f))
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     dismissConfirm()
                     onConfirmed()
                 }

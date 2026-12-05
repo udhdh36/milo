@@ -2,9 +2,11 @@ package orchestrator
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"milo.nexusai/daemon/internal/proto"
@@ -417,5 +419,64 @@ func TestMultiAgentPriorHistoryAndNonProjectPrompts(t *testing.T) {
 		if !strings.Contains(sp.prompt, "前序对话上下文") || !strings.Contains(sp.systemPrompt, "其他助手/Bot") {
 			t.Fatalf("project spec %d missing context/bot-isolation guardrail", i)
 		}
+	}
+}
+
+type captureTurnPhaseSub struct {
+	mu   sync.Mutex
+	msgs [][]byte
+}
+
+func (c *captureTurnPhaseSub) SendBytes(b []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	cp := make([]byte, len(b))
+	copy(cp, b)
+	c.msgs = append(c.msgs, cp)
+}
+
+func TestEmitModelConnectedBroadcastsTurnPhaseWithoutBumpingRev(t *testing.T) {
+	st, err := store.New(t.TempDir(), 0, "")
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	sub := &captureTurnPhaseSub{}
+	st.AddSubscriber(sub)
+	defer st.RemoveSubscriber(sub)
+
+	revBefore := st.Snapshot().Rev
+	emitSessionModelConnected(st, "sess_1", "a_msg_1")
+	topic := "topic_1"
+	side := "side_1"
+	emitBotModelConnected(st, "bconv_1", &topic, &side, "bb_9")
+
+	if revAfter := st.Snapshot().Rev; revAfter != revBefore {
+		t.Fatalf("turn.phase must be transient and not bump rev: before=%d after=%d", revBefore, revAfter)
+	}
+
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	if len(sub.msgs) != 2 {
+		t.Fatalf("expected 2 broadcast envelopes, got %d", len(sub.msgs))
+	}
+
+	var env1, env2 proto.RpcEnvelope
+	if err := json.Unmarshal(sub.msgs[0], &env1); err != nil {
+		t.Fatalf("unmarshal session turn.phase: %v", err)
+	}
+	if env1.Type != proto.EventTurnPhase || env1.TurnPhase == nil ||
+		env1.TurnPhase.TargetType != "session" || env1.TurnPhase.Phase != "connected" ||
+		env1.TurnPhase.SessionID != "sess_1" || env1.TurnPhase.MessageID != "a_msg_1" {
+		t.Fatalf("unexpected session turn.phase envelope: %+v", env1)
+	}
+
+	if err := json.Unmarshal(sub.msgs[1], &env2); err != nil {
+		t.Fatalf("unmarshal bot turn.phase: %v", err)
+	}
+	if env2.Type != proto.EventTurnPhase || env2.TurnPhase == nil ||
+		env2.TurnPhase.TargetType != "bot" || env2.TurnPhase.Phase != "connected" ||
+		env2.TurnPhase.BotConvID != "bconv_1" || env2.TurnPhase.TopicID != "topic_1" ||
+		env2.TurnPhase.SideChatID != "side_1" || env2.TurnPhase.BubbleID != "bb_9" {
+		t.Fatalf("unexpected bot turn.phase envelope: %+v", env2)
 	}
 }

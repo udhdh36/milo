@@ -3,12 +3,14 @@ package providers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"milo.nexusai/daemon/internal/proto"
 )
@@ -857,5 +859,181 @@ EOF
 	}
 	if len(resOnce.Steps) != 0 || len(emittedOnce) != 0 {
 		t.Fatalf("expected runAgyOnce to emit no synthetic agy_thought_usage step, got res.Steps=%+v emitted=%+v", resOnce.Steps, emittedOnce)
+	}
+}
+
+func TestWrapCallbacksForModelConnectedFiresAtMostOnce(t *testing.T) {
+	// 1. Warning-only process steps and empty deltas must NOT trigger OnModelConnected.
+	count := 0
+	wrapped := wrapCallbacksForModelConnected(StreamCallbacks{
+		OnModelConnected: func() { count++ },
+	})
+	wrapped.OnThinkingDelta("")
+	wrapped.OnTextDelta("")
+	wrapped.OnProcessStep(proto.BotProcessStep{Title: "错误", IsWarning: true})
+	if count != 0 {
+		t.Fatalf("expected 0 connected signals for empty/warning events, got %d", count)
+	}
+
+	// 2. Explicit handshake + subsequent session bound + deltas fire OnModelConnected exactly once.
+	wrapped.OnModelConnected()
+	wrapped.OnSessionBound("sid_1")
+	wrapped.OnThinkingDelta("思考中")
+	wrapped.OnTextDelta("正文")
+	wrapped.OnProcessStep(proto.BotProcessStep{Title: "读取文件", IsWarning: false})
+	if count != 1 {
+		t.Fatalf("expected OnModelConnected to fire exactly once, got %d", count)
+	}
+
+	// 3. Fallback path without explicit OnModelConnected still triggers once on first valid non-warning signal.
+	fallbackCount := 0
+	var seenThought string
+	wrapped2 := wrapCallbacksForModelConnected(StreamCallbacks{
+		OnModelConnected: func() { fallbackCount++ },
+		OnThinkingDelta:  func(d string) { seenThought += d },
+	})
+	wrapped2.OnThinkingDelta("先看代码")
+	wrapped2.OnThinkingDelta("再排查")
+	if fallbackCount != 1 || seenThought != "先看代码再排查" {
+		t.Fatalf("expected fallback connected=1 and forwarded thinking, got count=%d thought=%q", fallbackCount, seenThought)
+	}
+}
+
+func TestGeminiModelSupportsThoughts(t *testing.T) {
+	if !geminiModelSupportsThoughts("gemini-2.5-pro", "MEDIUM") {
+		t.Fatalf("expected gemini-2.5-pro with MEDIUM effort to request thoughts")
+	}
+	if !geminiModelSupportsThoughts("gemini-4-neon", "") {
+		t.Fatalf("expected gemini-4-neon with default effort to request thoughts")
+	}
+	if geminiModelSupportsThoughts("gemini-2.5-pro", "OFF") {
+		t.Fatalf("expected OFF effort to disable includeThoughts")
+	}
+	if geminiModelSupportsThoughts("gemini-1.5-pro", "HIGH") {
+		t.Fatalf("expected legacy gemini-1.5-pro not to send thinkingConfig")
+	}
+}
+
+func TestWarmAgyACPPoolReusesProcessSkipsRedundantConfigAndRecoversFromStaleExit(t *testing.T) {
+	CloseWarmAgyACPPool()
+	t.Cleanup(CloseWarmAgyACPPool)
+
+	tmpDir := t.TempDir()
+	// 1. Multi-turn fake `agy acp` binary records how many times initialize & set_config_option are invoked.
+	logFile := filepath.Join(tmpDir, "rpc.log")
+	scriptPath := filepath.Join(tmpDir, "fake-agy")
+	script := `#!/usr/bin/env python3
+import json, sys
+
+log_path = ` + fmt.Sprintf("%q", logFile) + `
+with open(log_path, "a") as lf:
+    lf.write("SPAWN\n")
+
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    with open(log_path, "a") as lf:
+        lf.write(f"RPC:{meth}\n")
+    if meth == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"resume":{}}}}}), flush=True)
+    elif meth in ("session/new", "session/resume"):
+        sid = msg.get("params", {}).get("sessionId") or "11111111-2222-3333-4444-555555555555"
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{
+            "sessionId": sid,
+            "configOptions": [
+                {"id":"model","currentValue":"gemini-4-neon","options":[{"value":"gemini-4-neon","name":"Gemini 4 Neon"}]},
+                {"id":"thought_level","currentValue":"medium","options":[{"value":"low"},{"value":"medium"},{"value":"high"}]}
+            ]
+        }}), flush=True)
+    elif meth == "session/set_config_option":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[]}}), flush=True)
+    elif meth == "session/prompt":
+        txt = msg.get("params", {}).get("prompt", [{}])[0].get("text", "")
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking:"+txt}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply:"+txt}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":5,"thoughtTokens":3}}}), flush=True)
+`
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake agy: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	res1 := runAgyACP(ctx, scriptPath, TurnRequest{
+		Provider:        "Antigravity",
+		Model:           "gemini-4-neon",
+		ReasoningEffort: "MEDIUM",
+		Prompt:          "turn1",
+		Workdir:         tmpDir,
+	}, StreamCallbacks{})
+	if res1.Error != nil || res1.FullText != "reply:turn1" || res1.ThinkingText != "thinking:turn1" {
+		t.Fatalf("turn 1 failed: %+v", res1)
+	}
+
+	res2 := runAgyACP(ctx, scriptPath, TurnRequest{
+		Provider:          "Antigravity",
+		Model:             "gemini-4-neon",
+		ReasoningEffort:   "MEDIUM",
+		ProviderSessionID: res1.ProviderSessionID,
+		Prompt:            "turn2",
+		Workdir:           tmpDir,
+	}, StreamCallbacks{})
+	if res2.Error != nil || res2.FullText != "reply:turn2" || res2.ThinkingText != "thinking:turn2" {
+		t.Fatalf("turn 2 failed: %+v", res2)
+	}
+
+	rawLog, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatalf("read rpc log: %v", err)
+	}
+	logStr := string(rawLog)
+	if strings.Count(logStr, "SPAWN") != 1 {
+		t.Fatalf("expected warm worker reuse with exactly 1 SPAWN, got log:\n%s", logStr)
+	}
+	if strings.Count(logStr, "RPC:initialize") != 1 {
+		t.Fatalf("expected initialize to run only once across warm turns, got log:\n%s", logStr)
+	}
+	if strings.Contains(logStr, "RPC:session/set_config_option") {
+		t.Fatalf("expected redundant set_config_option RPCs skipped when currentValue already matches, got log:\n%s", logStr)
+	}
+
+	// 2. Single-turn fake binary exits after turn 1; turn 2 must transparently retry cold without failing.
+	CloseWarmAgyACPPool()
+	oneShotPath := filepath.Join(tmpDir, "fake-agy-oneshot")
+	oneShot := `#!/usr/bin/env python3
+import json, sys
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    mid = msg.get("id")
+    meth = msg.get("method")
+    if meth == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"protocolVersion":1}}), flush=True)
+    elif meth == "session/new":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"sessionId":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}}), flush=True)
+    elif meth == "session/set_config_option":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"configOptions":[]}}), flush=True)
+    elif meth == "session/prompt":
+        print(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"oneshot-ok"}}}}), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn"}}), flush=True)
+        sys.exit(0)
+`
+	if err := os.WriteFile(oneShotPath, []byte(oneShot), 0o755); err != nil {
+		t.Fatalf("write oneshot fake agy: %v", err)
+	}
+	rA := runAgyACP(ctx, oneShotPath, TurnRequest{Provider: "Antigravity", Model: "gemini-4-neon", Prompt: "a", Workdir: tmpDir}, StreamCallbacks{})
+	if rA.Error != nil || rA.FullText != "oneshot-ok" {
+		t.Fatalf("oneshot turn A failed: %+v", rA)
+	}
+	rB := runAgyACP(ctx, oneShotPath, TurnRequest{Provider: "Antigravity", Model: "gemini-4-neon", Prompt: "b", Workdir: tmpDir}, StreamCallbacks{})
+	if rB.Error != nil || rB.FullText != "oneshot-ok" {
+		t.Fatalf("oneshot turn B should transparently recover via cold retry, got: %+v", rB)
 	}
 }

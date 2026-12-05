@@ -324,29 +324,43 @@ type codexUsageResult struct {
 	Models       []proto.ModelOption
 }
 
-func startProcessGroupCmdWithStdin(ctx context.Context, bin string, args []string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, error) {
+func startProcessGroupCmdWithStdin(ctx context.Context, bin string, args []string) (*exec.Cmd, io.WriteCloser, io.ReadCloser, func(), error) {
 	cmd := exec.Command(bin, args...)
 	cmd.Env = EnrichedEnv()
 	configureProcAttr(&cmd.SysProcAttr)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	cmd.Stderr = nil
 	if err := cmd.Start(); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
+	stopWatch := func() {}
 	if ctx.Done() != nil {
+		done := make(chan struct{})
+		exited := make(chan struct{})
 		go func(p *os.Process) {
-			<-ctx.Done()
-			terminateProcessGroup(p)
+			defer close(exited)
+			select {
+			case <-ctx.Done():
+				terminateProcessGroup(p)
+			case <-done:
+			}
 		}(cmd.Process)
+		var once sync.Once
+		stopWatch = func() {
+			once.Do(func() {
+				close(done)
+				<-exited
+			})
+		}
 	}
-	return cmd, stdin, stdout, nil
+	return cmd, stdin, stdout, stopWatch, nil
 }
 
 func parseCodexPlanLabel(planType string) string {
@@ -630,18 +644,19 @@ func probeCodexUsage(ctx context.Context, bin string) codexUsageResult {
 	}
 	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd, stdin, stdout, err := startProcessGroupCmdWithStdin(pctx, bin, []string{"app-server"})
+	cmd, stdin, stdout, stopWatch, err := startProcessGroupCmdWithStdin(pctx, bin, []string{"app-server"})
 	if err != nil {
 		return codexUsageResult{}
 	}
 	defer func() {
+		stopWatch()
 		_ = stdin.Close()
 		terminateProcessGroup(cmd.Process)
 		_ = cmd.Wait()
 	}()
 
 	reqs := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"milo","version":"2.35.8"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"milo","version":"2.35.10"}}}`,
 		`{"jsonrpc":"2.0","method":"initialized","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}`,
@@ -1182,21 +1197,26 @@ func probeAgyACP(ctx context.Context, agyBin string) agyACPInfo {
 	}
 	pctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd, stdin, stdout, err := startProcessGroupCmdWithStdin(pctx, agyBin, []string{"acp"})
+	cmd, stdin, stdout, stopWatch, err := startProcessGroupCmdWithStdin(pctx, agyBin, []string{"acp"})
 	if err != nil {
 		return agyACPInfo{}
 	}
 	defer func() {
+		stopWatch()
 		_ = stdin.Close()
 		terminateProcessGroup(cmd.Process)
 		_ = cmd.Wait()
 	}()
 
 	cwd, _ := os.Getwd()
-	if cwd == "" {
-		cwd = "/tmp"
+	if cwd == "" || cwd == "/" {
+		if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+			cwd = home
+		} else {
+			cwd = "/tmp"
+		}
 	}
-	_, _ = io.WriteString(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"milo","version":"2.35.8"}}}`+"\n")
+	_, _ = io.WriteString(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"milo","version":"2.35.10"}}}`+"\n")
 	req2, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -1363,30 +1383,38 @@ func probeClaudeAuthStatus(ctx context.Context, bin string) claudeAuthProbe {
 	if bin == "" {
 		return claudeAuthProbe{}
 	}
-	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, "auth", "status")
 	cmd.Env = EnrichedEnv()
 	cmd.Stdin = nil
 	out, _ := cmd.CombinedOutput()
 	s := string(out)
-	idx := strings.IndexByte(s, '{')
-	if idx < 0 {
-		return claudeAuthProbe{}
+	if idx := strings.IndexByte(s, '{'); idx >= 0 {
+		var st struct {
+			LoggedIn         bool   `json:"loggedIn"`
+			SubscriptionType string `json:"subscriptionType"`
+			AuthMethod       string `json:"authMethod"`
+		}
+		if json.Unmarshal([]byte(s[idx:]), &st) == nil {
+			return claudeAuthProbe{
+				LoggedIn:         st.LoggedIn,
+				SubscriptionType: strings.TrimSpace(st.SubscriptionType),
+				AuthMethod:       strings.TrimSpace(st.AuthMethod),
+			}
+		}
 	}
-	var st struct {
-		LoggedIn         bool   `json:"loggedIn"`
-		SubscriptionType string `json:"subscriptionType"`
-		AuthMethod       string `json:"authMethod"`
+	// Fallback for headless Linux / slow cold start: inspect local OAuth credentials directly.
+	if home, hErr := os.UserHomeDir(); hErr == nil && home != "" {
+		if creds := readClaudeOAuthCredentials(ctx, home); creds.AccessToken != "" {
+			return claudeAuthProbe{
+				LoggedIn:         true,
+				SubscriptionType: creds.SubscriptionType,
+				AuthMethod:       "oauth",
+			}
+		}
 	}
-	if json.Unmarshal([]byte(s[idx:]), &st) != nil {
-		return claudeAuthProbe{}
-	}
-	return claudeAuthProbe{
-		LoggedIn:         st.LoggedIn,
-		SubscriptionType: strings.TrimSpace(st.SubscriptionType),
-		AuthMethod:       strings.TrimSpace(st.AuthMethod),
-	}
+	return claudeAuthProbe{}
 }
 
 type claudeUsageResult struct {
@@ -1448,12 +1476,32 @@ func parseClaudeCredentialsJSON(raw []byte) claudeOAuthCreds {
 	}
 }
 
+type claudeOAuthCacheEntry struct {
+	key   string
+	creds claudeOAuthCreds
+	exp   time.Time
+}
+
+var (
+	claudeOAuthCacheMu sync.Mutex
+	claudeOAuthCache   claudeOAuthCacheEntry
+)
+
 func readClaudeOAuthCredentials(ctx context.Context, home string) claudeOAuthCreds {
-	for _, rel := range []string{
-		filepath.Join(".claude", ".credentials.json"),
-		filepath.Join(".claude", "credentials.json"),
-	} {
-		b, err := os.ReadFile(filepath.Join(home, rel))
+	cfgDir := strings.TrimSpace(os.Getenv("CLAUDE_CONFIG_DIR"))
+	var paths []string
+	if cfgDir != "" {
+		paths = append(paths,
+			filepath.Join(cfgDir, ".credentials.json"),
+			filepath.Join(cfgDir, "credentials.json"),
+		)
+	}
+	paths = append(paths,
+		filepath.Join(home, ".claude", ".credentials.json"),
+		filepath.Join(home, ".claude", "credentials.json"),
+	)
+	for _, p := range paths {
+		b, err := os.ReadFile(p)
 		if err != nil || len(b) == 0 {
 			continue
 		}
@@ -1461,6 +1509,19 @@ func readClaudeOAuthCredentials(ctx context.Context, home string) claudeOAuthCre
 			return creds
 		}
 	}
+
+	// Cache Keychain / secret-tool subprocess lookups for 60s to avoid repeated OS credential spawns.
+	cacheKey := fmt.Sprintf("%s\x00%s\x00%d", home, cfgDir, currentSecretsRevision())
+	now := time.Now()
+	claudeOAuthCacheMu.Lock()
+	if claudeOAuthCache.key == cacheKey && now.Before(claudeOAuthCache.exp) {
+		cached := claudeOAuthCache.creds
+		claudeOAuthCacheMu.Unlock()
+		return cached
+	}
+	claudeOAuthCacheMu.Unlock()
+
+	var found claudeOAuthCreds
 	if runtime.GOOS == "darwin" {
 		if secBin, err := exec.LookPath("security"); err == nil {
 			kctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
@@ -1468,12 +1529,34 @@ func readClaudeOAuthCredentials(ctx context.Context, home string) claudeOAuthCre
 			cmd := exec.CommandContext(kctx, secBin, "find-generic-password", "-s", "Claude Code-credentials", "-w")
 			if out, kErr := cmd.Output(); kErr == nil && len(out) > 0 {
 				if creds := parseClaudeCredentialsJSON(out); creds.AccessToken != "" || creds.SubscriptionType != "" {
-					return creds
+					found = creds
+				}
+			}
+		}
+	} else if runtime.GOOS == "linux" {
+		dbusAddr := strings.TrimSpace(os.Getenv("DBUS_SESSION_BUS_ADDRESS"))
+		if dbusAddr != "" && dbusAddr != "/dev/null" {
+			if stBin := FindBinary("secret-tool"); stBin != "" {
+				kctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+				defer cancel()
+				cmd := exec.CommandContext(kctx, stBin, "lookup", "service", "Claude Code-credentials")
+				if out, kErr := cmd.Output(); kErr == nil && len(out) > 0 {
+					if creds := parseClaudeCredentialsJSON(out); creds.AccessToken != "" || creds.SubscriptionType != "" {
+						found = creds
+					}
 				}
 			}
 		}
 	}
-	return claudeOAuthCreds{}
+
+	claudeOAuthCacheMu.Lock()
+	claudeOAuthCache = claudeOAuthCacheEntry{
+		key:   cacheKey,
+		creds: found,
+		exp:   time.Now().Add(60 * time.Second),
+	}
+	claudeOAuthCacheMu.Unlock()
+	return found
 }
 
 func parseClaudeResetTime(raw string) time.Time {
@@ -1626,7 +1709,7 @@ func probeClaudeUsage(ctx context.Context, home, version string) claudeUsageResu
 			req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 			req.Header.Set("User-Agent", "claude-code/"+uaVer)
 			req.Header.Set("Accept", "application/json")
-			client := &http.Client{Timeout: 5 * time.Second}
+			client := pooledHTTPClient(5*time.Second, "https://api.anthropic.com/api/oauth/usage")
 			if resp, rErr := client.Do(req); rErr == nil {
 				defer resp.Body.Close()
 				if resp.StatusCode >= 200 && resp.StatusCode < 300 {
@@ -1662,7 +1745,7 @@ func probeDeepSeekBalance(ctx context.Context, apiKey string) (bool, string) {
 		return false, ""
 	}
 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	resp, err := pooledHTTPClient(3*time.Second, base+"/user/balance").Do(req)
 	if err != nil {
 		return false, ""
 	}
@@ -1963,7 +2046,7 @@ func probeAnthropicModelsAPI(ctx context.Context, home, apiKey, baseURL string) 
 		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
 	}
 
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := pooledHTTPClient(5*time.Second, endpoint)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil
@@ -2187,7 +2270,7 @@ func probeClaudeLiveModels(ctx context.Context, claudeBin, home, apiKey, baseURL
 
 	if claudeBin != "" {
 		pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
-		cmd, stdin, stdout, err := startProcessGroupCmdWithStdin(pctx, claudeBin, []string{
+		cmd, stdin, stdout, stopWatch, err := startProcessGroupCmdWithStdin(pctx, claudeBin, []string{
 			"--print",
 			"--verbose",
 			"--input-format", "stream-json",
@@ -2340,6 +2423,7 @@ func probeClaudeLiveModels(ctx context.Context, claudeBin, home, apiKey, baseURL
 				}
 			}
 
+			stopWatch()
 			_ = stdin.Close()
 			terminateProcessGroup(cmd.Process)
 			_ = cmd.Wait()
@@ -2374,7 +2458,7 @@ func probeOpenAIModelsAPI(ctx context.Context, apiKey, baseURL string) []proto.M
 		return nil
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+	resp, err := pooledHTTPClient(4*time.Second, endpoint).Do(req)
 	if err != nil {
 		return nil
 	}
@@ -2459,7 +2543,7 @@ func probeGeminiModelsAPI(ctx context.Context, apiKey, baseURL string) []proto.M
 		return nil
 	}
 	req.Header.Set("x-goog-api-key", key)
-	resp, err := (&http.Client{Timeout: 4 * time.Second}).Do(req)
+	resp, err := pooledHTTPClient(4*time.Second, endpoint).Do(req)
 	if err != nil {
 		return nil
 	}
@@ -2547,7 +2631,7 @@ func probeDeepSeekModelsAPI(ctx context.Context, apiKey, baseURL string) []proto
 		return nil
 	}
 	req.Header.Set("Authorization", "Bearer "+key)
-	resp, err := (&http.Client{Timeout: 3 * time.Second}).Do(req)
+	resp, err := pooledHTTPClient(3*time.Second, endpoint).Do(req)
 	if err != nil {
 		return nil
 	}
@@ -2614,10 +2698,7 @@ func probeCustomOpenAIModels(ctx context.Context, apiKey, baseURL string) ([]pro
 	if key := strings.TrimSpace(apiKey); key != "" {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
-	client := &http.Client{Timeout: 2 * time.Second}
-	if strings.Contains(endpoint, "127.0.0.1") || strings.Contains(endpoint, "localhost") || strings.Contains(endpoint, "[::1]") {
-		client.Transport = &http.Transport{Proxy: nil}
-	}
+	client := pooledHTTPClient(2*time.Second, endpoint)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, nil

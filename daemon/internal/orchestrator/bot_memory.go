@@ -525,29 +525,140 @@ func (e *Engine) botArchivePath(botID string) string {
 	return filepath.Join(e.store.DataDir(), "bots", safe, "memory_archive.jsonl")
 }
 
-func (e *Engine) loadArchiveLocked(botID string) []ArchiveMemoryEntry {
+type cachedArchiveBM25 struct {
+	exists  bool
+	mtime   int64
+	size    int64
+	entries []ArchiveMemoryEntry
+	docTF   []map[string]int
+	docLen  []float64
+	df      map[string]int
+	avgLen  float64
+}
+
+func buildArchiveBM25Index(entries []ArchiveMemoryEntry) *cachedArchiveBM25 {
+	idx := &cachedArchiveBM25{
+		entries: entries,
+		docTF:   make([]map[string]int, len(entries)),
+		docLen:  make([]float64, len(entries)),
+		df:      make(map[string]int),
+	}
+	if len(entries) == 0 {
+		idx.avgLen = 1
+		return idx
+	}
+	totalLen := 0.0
+	for i, it := range entries {
+		toks := tokenizeForMemory(it.Section + " " + it.Text)
+		idx.docLen[i] = float64(len(toks))
+		totalLen += idx.docLen[i]
+		tf := make(map[string]int, len(toks))
+		for _, t := range toks {
+			tf[t]++
+		}
+		idx.docTF[i] = tf
+		for t := range tf {
+			idx.df[t]++
+		}
+	}
+	idx.avgLen = totalLen / float64(len(entries))
+	if idx.avgLen < 1 {
+		idx.avgLen = 1
+	}
+	return idx
+}
+
+func scoreArchiveBM25(query string, idx *cachedArchiveBM25) []float64 {
+	if idx == nil || len(idx.entries) == 0 {
+		return nil
+	}
+	qTokens := tokenizeForMemory(query)
+	if len(qTokens) == 0 {
+		return make([]float64, len(idx.entries))
+	}
+	qSet := make(map[string]struct{}, len(qTokens))
+	for _, qt := range qTokens {
+		qSet[qt] = struct{}{}
+	}
+	const k1 = 1.5
+	const b = 0.75
+	N := float64(len(idx.entries))
+	avgLen := idx.avgLen
+	scores := make([]float64, len(idx.entries))
+	for i := range idx.entries {
+		if idx.docLen[i] == 0 {
+			continue
+		}
+		tf := idx.docTF[i]
+		var s float64
+		for qt := range qSet {
+			f := float64(tf[qt])
+			if f == 0 {
+				continue
+			}
+			n := float64(idx.df[qt])
+			idf := math.Log(1.0 + (N-n+0.5)/(n+0.5))
+			denom := f + k1*(1.0-b+b*(idx.docLen[i]/avgLen))
+			s += idf * ((f * (k1 + 1.0)) / denom)
+		}
+		scores[i] = s
+	}
+	return scores
+}
+
+func (e *Engine) loadArchiveBM25Locked(botID string) *cachedArchiveBM25 {
 	p := e.botArchivePath(botID)
 	if p == "" {
 		return nil
 	}
-	f, err := os.Open(p)
-	if err != nil {
+	var exists bool
+	var mtime, size int64
+	if st, sErr := os.Stat(p); sErr == nil && !st.IsDir() {
+		exists = true
+		mtime = st.ModTime().UnixNano()
+		size = st.Size()
+	}
+	if e.archiveCache != nil {
+		if c, ok := e.archiveCache[p]; ok && c.exists == exists && c.mtime == mtime && c.size == size {
+			return c
+		}
+	}
+	var entries []ArchiveMemoryEntry
+	if exists {
+		if f, err := os.Open(p); err == nil {
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 8*1024), 512*1024)
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" {
+					continue
+				}
+				var item ArchiveMemoryEntry
+				if json.Unmarshal([]byte(line), &item) == nil && strings.TrimSpace(item.Text) != "" {
+					entries = append(entries, item)
+				}
+			}
+			_ = f.Close()
+		}
+	}
+	idx := buildArchiveBM25Index(entries)
+	idx.exists = exists
+	idx.mtime = mtime
+	idx.size = size
+	if e.archiveCache == nil {
+		e.archiveCache = make(map[string]*cachedArchiveBM25)
+	}
+	e.archiveCache[p] = idx
+	return idx
+}
+
+func (e *Engine) loadArchiveLocked(botID string) []ArchiveMemoryEntry {
+	idx := e.loadArchiveBM25Locked(botID)
+	if idx == nil || len(idx.entries) == 0 {
 		return nil
 	}
-	defer f.Close()
-	var out []ArchiveMemoryEntry
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 8*1024), 512*1024)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" {
-			continue
-		}
-		var item ArchiveMemoryEntry
-		if json.Unmarshal([]byte(line), &item) == nil && strings.TrimSpace(item.Text) != "" {
-			out = append(out, item)
-		}
-	}
+	out := make([]ArchiveMemoryEntry, len(idx.entries))
+	copy(out, idx.entries)
 	return out
 }
 
@@ -574,7 +685,11 @@ func (e *Engine) saveArchiveLocked(botID string, entries []ArchiveMemoryEntry) e
 		sb.Write(b)
 		sb.WriteByte('\n')
 	}
-	return writeFileAtomic(p, []byte(sb.String()), 0o600)
+	err := writeFileAtomic(p, []byte(sb.String()), 0o600)
+	if e.archiveCache != nil {
+		delete(e.archiveCache, p)
+	}
+	return err
 }
 
 func (e *Engine) appendArchiveEntries(botID string, items []ArchiveMemoryEntry) {
@@ -806,12 +921,14 @@ func (e *Engine) SearchBotMemories(botID, query string, topK int) []MemorySearch
 		topK = 8
 	}
 	var bot proto.BotContact
-	for _, b := range e.store.Snapshot().Bots {
-		if b.ID == botID {
-			bot = b
-			break
+	e.store.Read(func(d *store.DiskState) {
+		for _, b := range d.Bots {
+			if b.ID == botID {
+				bot = store.CloneBotContact(b)
+				break
+			}
 		}
-	}
+	})
 	type candidate struct {
 		tier    string
 		section string
@@ -901,6 +1018,7 @@ func (e *Engine) SearchBotMemories(botID, query string, topK int) []MemorySearch
 }
 
 // RecallRelevantArchiveMemories returns top-K L2 archived memories relevant to the current user prompt.
+// Uses an mtime-cached pre-tokenized BM25 index to avoid re-reading JSONL and re-tokenizing on every turn.
 func (e *Engine) RecallRelevantArchiveMemories(botID, prompt string, topK int) []string {
 	if strings.TrimSpace(prompt) == "" || safeIdentifier(botID) == "" {
 		return nil
@@ -909,29 +1027,29 @@ func (e *Engine) RecallRelevantArchiveMemories(botID, prompt string, topK int) [
 		topK = 5
 	}
 	e.memoryMu.Lock()
-	arc := e.loadArchiveLocked(botID)
-	e.memoryMu.Unlock()
-	if len(arc) == 0 {
+	idx := e.loadArchiveBM25Locked(botID)
+	if idx == nil || len(idx.entries) == 0 {
+		e.memoryMu.Unlock()
 		return nil
 	}
-	docs := make([]string, len(arc))
-	for i, it := range arc {
-		docs[i] = it.Section + " " + it.Text
-	}
-	scores := bm25ScoreDocs(prompt, docs)
+	scores := scoreArchiveBM25(prompt, idx)
 	type scored struct {
-		idx   int
+		text  string
 		score float64
 	}
 	var ranked []scored
 	for i, s := range scores {
 		if s > 0.25 {
-			w := arc[i].Weight
+			w := idx.entries[i].Weight
 			if w <= 0 {
 				w = 0.8
 			}
-			ranked = append(ranked, scored{idx: i, score: s * w})
+			ranked = append(ranked, scored{text: idx.entries[i].Text, score: s * w})
 		}
+	}
+	e.memoryMu.Unlock()
+	if len(ranked) == 0 {
+		return nil
 	}
 	sort.Slice(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
 	if len(ranked) > topK {
@@ -939,7 +1057,7 @@ func (e *Engine) RecallRelevantArchiveMemories(botID, prompt string, topK int) [
 	}
 	out := make([]string, 0, len(ranked))
 	for _, r := range ranked {
-		out = append(out, arc[r.idx].Text)
+		out = append(out, r.text)
 	}
 	return out
 }
@@ -1016,30 +1134,85 @@ func parseSkillMarkdown(slug, raw string) SkillDocument {
 	return sk
 }
 
-// ListSkills returns all saved procedural skills visible to botID (global + bot-owned).
+type cachedSkillFileSig struct {
+	name  string
+	mtime int64
+	size  int64
+}
+
+type cachedSkillsSnapshot struct {
+	dir     string
+	loaded  bool
+	sigs    []cachedSkillFileSig
+	allDocs []SkillDocument
+}
+
+func skillFileSigsEqual(a, b []cachedSkillFileSig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ListSkills returns all saved procedural skills visible to botID (global + bot-owned),
+// mtime-cached per file so repeated bot turns & capability card builds avoid re-reading every .md file.
 func (e *Engine) ListSkills(botID string) []SkillDocument {
 	e.memoryMu.Lock()
 	defer e.memoryMu.Unlock()
-	entries, err := os.ReadDir(e.skillsDir())
+	dir := e.skillsDir()
+	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
 	}
-	var out []SkillDocument
+	sigs := make([]cachedSkillFileSig, 0, len(entries))
 	for _, de := range entries {
 		if de.IsDir() || !strings.HasSuffix(de.Name(), ".md") {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(e.skillsDir(), de.Name()))
-		if err != nil {
+		info, iErr := de.Info()
+		if iErr != nil {
 			continue
 		}
-		slug := strings.TrimSuffix(de.Name(), ".md")
-		sk := parseSkillMarkdown(slug, string(raw))
+		sigs = append(sigs, cachedSkillFileSig{
+			name:  de.Name(),
+			mtime: info.ModTime().UnixNano(),
+			size:  info.Size(),
+		})
+	}
+
+	var allDocs []SkillDocument
+	if e.skillsCache.loaded && e.skillsCache.dir == dir && skillFileSigsEqual(e.skillsCache.sigs, sigs) {
+		allDocs = e.skillsCache.allDocs
+	} else {
+		allDocs = make([]SkillDocument, 0, len(sigs))
+		for _, sig := range sigs {
+			raw, rErr := os.ReadFile(filepath.Join(dir, sig.name))
+			if rErr != nil {
+				continue
+			}
+			slug := strings.TrimSuffix(sig.name, ".md")
+			allDocs = append(allDocs, parseSkillMarkdown(slug, string(raw)))
+		}
+		sort.Slice(allDocs, func(i, j int) bool { return allDocs[i].Slug < allDocs[j].Slug })
+		e.skillsCache = cachedSkillsSnapshot{
+			dir:     dir,
+			loaded:  true,
+			sigs:    sigs,
+			allDocs: allDocs,
+		}
+	}
+
+	var out []SkillDocument
+	for _, sk := range allDocs {
 		if botID == "" || sk.BotID == "" || sk.BotID == botID {
 			out = append(out, sk)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Slug < out[j].Slug })
 	return out
 }
 
@@ -1082,6 +1255,7 @@ func (e *Engine) SaveSkill(botID, name, summary string, triggers []string, steps
 	}
 	e.memoryMu.Lock()
 	err := writeFileAtomic(filepath.Join(e.skillsDir(), slug+".md"), []byte(serializeSkillMarkdown(sk)), 0o600)
+	e.skillsCache.loaded = false
 	e.memoryMu.Unlock()
 	if err != nil {
 		return SkillDocument{}, err
@@ -1244,8 +1418,12 @@ func (e *Engine) invokeLLMReflector(ctx context.Context, bot proto.BotContact, u
 		return hook(ctx, bot, userProfileMD, userPrompt, assistantReply, reactionEmoji)
 	}
 
-	snap := e.store.Snapshot()
-	prov, mod, ok := e.hasLiveReflectorProvider(snap, bot.ProviderName)
+	var subSnap proto.WorkspaceSyncSnapshot
+	e.store.Read(func(d *store.DiskState) {
+		subSnap.ProviderSubscriptions = store.CloneProviderSubs(d.ProviderSubscriptions)
+		subSnap.ModelCatalog = store.CloneModelCatalog(d.ModelCatalog)
+	})
+	prov, mod, ok := e.hasLiveReflectorProvider(subSnap, bot.ProviderName)
 	if !ok {
 		return MemoryReflectionPlan{Noop: true}, fmt.Errorf("no live provider configured")
 	}
@@ -1308,12 +1486,14 @@ func (e *Engine) reflectBotTurn(botID, userPrompt, assistantReply string) {
 		return
 	}
 	var bot proto.BotContact
-	for _, b := range e.store.Snapshot().Bots {
-		if b.ID == botID {
-			bot = b
-			break
+	e.store.Read(func(d *store.DiskState) {
+		for _, b := range d.Bots {
+			if b.ID == botID {
+				bot = store.CloneBotContact(b)
+				break
+			}
 		}
-	}
+	})
 	if bot.ID == "" || !bot.AutoUpdateMemory {
 		return
 	}

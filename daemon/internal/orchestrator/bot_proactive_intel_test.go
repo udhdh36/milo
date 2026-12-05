@@ -460,3 +460,124 @@ func TestHumanizeCronScheduleAndRoutineSync(t *testing.T) {
 		t.Fatalf("expected raw 5-field cron preserved in routines.json, got %+v", rts)
 	}
 }
+
+func TestProactiveDynamicPacingBackoffResetReadRecoveryAndJSONExtraction(t *testing.T) {
+	st, eng := setupTeamAndProactiveEngine(t)
+
+	// 1. Dynamic pacing: 8/day with 22:30-08:30 (14h active) must NOT stay stuck at legacy 4h gap or 90m idle.
+	cfg8 := ProactiveConfig{
+		Mode:             proactiveModeSmart,
+		DailyLimit:       8,
+		QuietHours:       "22:30-08:30",
+		MinGapHours:      defaultProactiveMinGapHours, // legacy serialized 4h on existing disk
+		IdleAfterChatMin: defaultProactiveIdleAfterChat,
+	}
+	gap8 := effectiveProactiveMinGap(cfg8)
+	if gap8 >= 90*time.Minute || gap8 < 45*time.Minute {
+		t.Fatalf("expected 8/day auto min gap ~68m (not legacy 4h), got %v", gap8)
+	}
+	idle8 := effectiveProactiveIdleWindow(cfg8)
+	if idle8 != 15*time.Minute {
+		t.Fatalf("expected 8/day idle window 15m (not legacy 90m), got %v", idle8)
+	}
+
+	// 2. Two old ignored messages must NOT crush 8/day down to 1/day + 24h cliff.
+	daytime := time.Date(2026, 12, 4, 15, 0, 0, 0, time.Local)
+	conv := proto.BotConversation{ID: "bconv_chief_main", BotID: "bot_chief", RunState: "IDLE"}
+	twoIgnored := []ProactiveHistoryEntry{
+		{ID: "p1", ConvID: conv.ID, CreatedAtMs: daytime.Add(-12 * time.Hour).UnixMilli()},
+		{ID: "p2", ConvID: conv.ID, CreatedAtMs: daytime.Add(-8 * time.Hour).UnixMilli()},
+	}
+	allow2, reason2 := evaluateProactiveGate(cfg8, conv, twoIgnored, ProactiveState{}, daytime, false)
+	if !allow2 {
+		t.Fatalf("expected 2 ignored messages NOT to block 8/day after 8h gap, blocked: %s", reason2)
+	}
+
+	// 3. Four old (>30h) ignored entries pause, and RecordProactiveConvRead / late reply / config update permanently clear via BackoffResetAtMs.
+	old30h := time.Now().Add(-30 * time.Hour).UnixMilli()
+	seed4Ignored := func() {
+		eng.proactiveMu.Lock()
+		_ = eng.saveProactiveHistoryLocked("bot_chief", []ProactiveHistoryEntry{
+			{ID: "o1", BubbleID: "b1", BotID: "bot_chief", ConvID: "bconv_chief_main", Kind: proactiveBucketCeoRadar, TopicKey: "t1", CreatedAtMs: old30h - 4000},
+			{ID: "o2", BubbleID: "b2", BotID: "bot_chief", ConvID: "bconv_chief_main", Kind: proactiveBucketMemoryEcho, TopicKey: "t2", CreatedAtMs: old30h - 3000},
+			{ID: "o3", BubbleID: "b3", BotID: "bot_chief", ConvID: "bconv_chief_main", Kind: proactiveBucketSerendipity, TopicKey: "t3", CreatedAtMs: old30h - 2000},
+			{ID: "o4", BubbleID: "b4", BotID: "bot_chief", ConvID: "bconv_chief_main", Kind: proactiveBucketCeoRadar, TopicKey: "t4", CreatedAtMs: old30h - 1000},
+		})
+		eng.saveProactiveStateLocked("bot_chief", ProactiveState{PausedByBackoff: true, ConsecutiveIgnored: 4})
+		eng.proactiveMu.Unlock()
+	}
+
+	// 3a. Opening/reading conversation clears backoff.
+	seed4Ignored()
+	eng.RecordProactiveConvRead("bconv_chief_main")
+	eng.proactiveMu.Lock()
+	stAfterRead := eng.loadProactiveStateLocked("bot_chief")
+	histAfterRead := eng.loadProactiveHistoryLocked("bot_chief")
+	eng.proactiveMu.Unlock()
+	if stAfterRead.PausedByBackoff || countConsecutiveIgnoredSince(histAfterRead, stAfterRead.BackoffResetAtMs, time.Now()) != 0 {
+		t.Fatalf("RecordProactiveConvRead failed to reset backoff watermark: state=%+v", stAfterRead)
+	}
+
+	// 3b. Replying >24h later clears backoff AND marks latest entry replied.
+	seed4Ignored()
+	eng.RecordProactiveUserReply("bot_chief", "bconv_chief_main", "看到了，继续推进")
+	eng.proactiveMu.Lock()
+	stAfterReply := eng.loadProactiveStateLocked("bot_chief")
+	histAfterReply := eng.loadProactiveHistoryLocked("bot_chief")
+	eng.proactiveMu.Unlock()
+	if stAfterReply.PausedByBackoff || histAfterReply[len(histAfterReply)-1].Feedback != "replied" ||
+		countConsecutiveIgnoredSince(histAfterReply, stAfterReply.BackoffResetAtMs, time.Now()) != 0 {
+		t.Fatalf("late RecordProactiveUserReply failed to clear backoff: state=%+v last=%+v", stAfterReply, histAfterReply[len(histAfterReply)-1])
+	}
+
+	// 3c. Updating focus / dailyLimit clears backoff permanently AND mirrors proactiveFocus onto BotContact.
+	seed4Ignored()
+	lim8 := 8
+	focusTxt := "仓库进展、AI Agent 开源项目"
+	viewUpd, err := eng.UpdateBotProactiveConfig("bot_chief", ProactiveUpdatePatch{
+		DailyLimit: &lim8,
+		Focus:      &focusTxt,
+	})
+	if err != nil {
+		t.Fatalf("UpdateBotProactiveConfig: %v", err)
+	}
+	if viewUpd.PausedByBackoff || viewUpd.ConsecutiveIgnored != 0 || viewUpd.Config.Focus != focusTxt {
+		t.Fatalf("expected config update to clear backoff and save focus, got %+v", viewUpd)
+	}
+	if gotFocus := st.Snapshot().Bots[0].ProactiveFocus; gotFocus != focusTxt {
+		t.Fatalf("expected BotContact.ProactiveFocus=%q, got %q", focusTxt, gotFocus)
+	}
+
+	// 4. Auto Fast Scout must skip unauthenticated Installed-only provider.
+	st.MutateAndEmit("unauthSub", func(d *store.DiskState) proto.DeltaPatch {
+		d.ProviderSubscriptions = []proto.ProviderSubscription{
+			{Provider: "Claude", IsEnabled: true, Installed: true, Authenticated: false, HasAPIKey: false},
+			{Provider: "Gemini", IsEnabled: true, Installed: true, Authenticated: true, HasAPIKey: false},
+		}
+		return proto.DeltaPatch{}
+	})
+	snap2 := st.Snapshot()
+	scProv, scMod, _, _, _ := eng.resolveProactiveScoutEngine(snap2.Bots[0], defaultProactiveConfigForBot(snap2.Bots[0]), snap2)
+	if scProv != "Gemini" || scMod != "Gemini 3.1 Flash" {
+		t.Fatalf("expected Auto Fast to skip unauthenticated Claude CLI and pick Gemini 3.1 Flash, got %s / %s", scProv, scMod)
+	}
+
+	// 5. Balanced JSON extraction handles prose with braces before the final JSON payload.
+	noisy := "先检查了配置 {debug: true}，结论如下：\n```json\n{\"should_send\": true, \"bucket\": \"spark\", \"topic_key\": \"rust_async\", \"usefulness_score\": 8, \"fun_score\": 7, \"evidence\": [\"https://example.com/rust\"], \"angle\": \"新发布工具\"}\n```"
+	prop, ok := extractProactiveProposalJSON(noisy)
+	if !ok || !prop.ShouldSend || prop.TopicKey != "rust_async" || prop.UsefulnessScore != 8 {
+		t.Fatalf("extractProactiveProposalJSON failed on noisy output: ok=%v prop=%+v", ok, prop)
+	}
+	normB, bOK := normalizeProactiveBucket(prop.Bucket, []string{proactiveBucketCeoRadar, proactiveBucketSerendipity})
+	if !bOK || normB != proactiveBucketSerendipity {
+		t.Fatalf("expected bucket alias 'spark' -> serendipity, got %q ok=%v", normB, bOK)
+	}
+
+	// 6. Missing pl_bot_schedule in legacy Plugins list defaults to enabled (explicit false still disables).
+	if !proactiveSchedulePluginEnabled([]proto.PluginItem{{ID: "pl_memory", IsEnabled: true}}) {
+		t.Fatalf("missing pl_bot_schedule should default to enabled")
+	}
+	if proactiveSchedulePluginEnabled([]proto.PluginItem{{ID: "pl_bot_schedule", IsEnabled: false}}) {
+		t.Fatalf("explicitly disabled pl_bot_schedule must still disable ticks")
+	}
+}

@@ -81,7 +81,7 @@ internal fun computeAutoFitTextSizeSp(
     text: String,
     availableWidthPx: Float,
     maxSp: Float = 12.5f,
-    minSp: Float = 9.0f,
+    minSp: Float = 11.0f,
     measureAtSp: (Float) -> Float,
 ): Float {
     val safeMax = maxOf(maxSp, minSp)
@@ -173,9 +173,18 @@ internal fun buildTopAtmosphericGradientStops(
 class AutoFitSingleLineTextView(
     context: Context,
     var maxTextSizeSp: Float = 12.5f,
-    var minTextSizeSp: Float = 9.0f,
+    var minTextSizeSp: Float = 11.0f,
 ) : androidx.appcompat.widget.AppCompatTextView(context) {
     private val scratchPaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+    private var memoText: String? = null
+    private var memoAvailW: Float = Float.NaN
+    private var memoMaxSp: Float = Float.NaN
+    private var memoMinSp: Float = Float.NaN
+    private var memoTypeface: Typeface? = null
+    private var memoLetterSpacing: Float = Float.NaN
+    private var memoScaledDensity: Float = Float.NaN
+    private var memoOptimalSp: Float = Float.NaN
+    private var lastAppliedSp: Float = Float.NaN
 
     init {
         maxLines = 1
@@ -183,38 +192,71 @@ class AutoFitSingleLineTextView(
         ellipsize = TextUtils.TruncateAt.END
         includeFontPadding = false
         super.setTextSize(TypedValue.COMPLEX_UNIT_SP, maxTextSizeSp)
+        lastAppliedSp = maxTextSizeSp
     }
 
     override fun setTextSize(unit: Int, size: Float) {
         if (unit == TypedValue.COMPLEX_UNIT_SP) {
             maxTextSizeSp = size
+            lastAppliedSp = size
+        } else {
+            lastAppliedSp = Float.NaN
         }
+        memoText = null
         super.setTextSize(unit, size)
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val mode = MeasureSpec.getMode(widthMeasureSpec)
         val contentStr = text?.toString().orEmpty()
-        if ((mode == MeasureSpec.AT_MOST || mode == MeasureSpec.EXACTLY) && contentStr.isNotEmpty()) {
+        val targetSp = if ((mode == MeasureSpec.AT_MOST || mode == MeasureSpec.EXACTLY) && contentStr.isNotEmpty()) {
             val availW = (MeasureSpec.getSize(widthMeasureSpec) - compoundPaddingLeft - compoundPaddingRight)
                 .toFloat()
                 .coerceAtLeast(0f)
             val dm = resources.displayMetrics
-            scratchPaint.set(paint)
-            scratchPaint.typeface = typeface
-            scratchPaint.letterSpacing = letterSpacing
-            val optimalSp = computeAutoFitTextSizeSp(
-                text = contentStr,
-                availableWidthPx = availW,
-                maxSp = maxTextSizeSp,
-                minSp = minTextSizeSp,
-            ) { candidateSp ->
-                scratchPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, candidateSp, dm)
-                scratchPaint.measureText(contentStr)
+            @Suppress("DEPRECATION")
+            val scaleFactor = dm.scaledDensity
+            val tf = typeface
+            val ls = letterSpacing
+            if (memoText == contentStr &&
+                memoAvailW == availW &&
+                memoMaxSp == maxTextSizeSp &&
+                memoMinSp == minTextSizeSp &&
+                memoTypeface == tf &&
+                memoLetterSpacing == ls &&
+                memoScaledDensity == scaleFactor &&
+                !memoOptimalSp.isNaN()
+            ) {
+                memoOptimalSp
+            } else {
+                scratchPaint.set(paint)
+                scratchPaint.typeface = tf
+                scratchPaint.letterSpacing = ls
+                val computed = computeAutoFitTextSizeSp(
+                    text = contentStr,
+                    availableWidthPx = availW,
+                    maxSp = maxTextSizeSp,
+                    minSp = minTextSizeSp,
+                ) { candidateSp ->
+                    scratchPaint.textSize = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, candidateSp, dm)
+                    scratchPaint.measureText(contentStr)
+                }
+                memoText = contentStr
+                memoAvailW = availW
+                memoMaxSp = maxTextSizeSp
+                memoMinSp = minTextSizeSp
+                memoTypeface = tf
+                memoLetterSpacing = ls
+                memoScaledDensity = scaleFactor
+                memoOptimalSp = computed
+                computed
             }
-            super.setTextSize(TypedValue.COMPLEX_UNIT_SP, optimalSp)
         } else {
-            super.setTextSize(TypedValue.COMPLEX_UNIT_SP, maxTextSizeSp)
+            maxTextSizeSp
+        }
+        if (lastAppliedSp != targetSp) {
+            lastAppliedSp = targetSp
+            super.setTextSize(TypedValue.COMPLEX_UNIT_SP, targetSp)
         }
         super.onMeasure(widthMeasureSpec, heightMeasureSpec)
     }
@@ -226,7 +268,7 @@ class AutoFitSingleLineTextView(
  */
 class ModelTriggerCapsuleLayout(context: Context) : ViewGroup(context) {
     val logoView = ImageView(context)
-    val labelView = AutoFitSingleLineTextView(context, maxTextSizeSp = 12.5f, minTextSizeSp = 9.0f).apply {
+    val labelView = AutoFitSingleLineTextView(context, maxTextSizeSp = 12.5f, minTextSizeSp = 11.0f).apply {
         typeface = fontMedium
     }
     val chevronView = ImageView(context)
@@ -457,11 +499,12 @@ fun topRoundedBg(
     setColor(fillColor)
 }
 
-fun applySoftShadow(view: View, elevationDp: Float) {
-    view.elevation = view.dpF(elevationDp)
+fun applySoftShadow(view: View, elevationDp: Float, isDark: Boolean? = null) {
+    val dark = isDark ?: ((view.resources.configuration.uiMode and android.content.res.Configuration.UI_MODE_NIGHT_MASK) == android.content.res.Configuration.UI_MODE_NIGHT_YES)
+    view.elevation = view.dpF(if (dark) elevationDp else elevationDp * 0.85f)
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-        view.outlineAmbientShadowColor = 0x1A000000
-        view.outlineSpotShadowColor = 0x20000000
+        view.outlineAmbientShadowColor = if (dark) 0x38000000 else 0x0D000000
+        view.outlineSpotShadowColor = if (dark) 0x48000000 else 0x14000000
     }
 }
 
@@ -542,6 +585,11 @@ enum class AppIcon {
     POINTER_HAND,
     CLIPBOARD_PASTE,
     KEYBOARD,
+    USER,
+    SLIDERS,
+    KEY,
+    SWITCH_HORIZONTAL,
+    LOG_IN,
 }
 
 /**
@@ -859,6 +907,21 @@ class AppIconDrawable(
 
             AppIcon.KEYBOARD ->
                 "M 4,6 H 20 A 2,2 0 0,1 22,8 V 16 A 2,2 0 0,1 20,18 H 4 A 2,2 0 0,1 2,16 V 8 A 2,2 0 0,1 4,6 Z M 6,10 H 6.01 M 10,10 H 10.01 M 14,10 H 14.01 M 18,10 H 18.01 M 8,14 H 16"
+
+            AppIcon.USER ->
+                "M 20,21 V 19 A 4,4 0 0,0 16,15 H 8 A 4,4 0 0,0 4,19 V 21 M 8,7 a 4,4 0 1,0 8,0 a 4,4 0 1,0 -8,0"
+
+            AppIcon.SLIDERS ->
+                "M 4,7 H 10 M 14,7 H 20 M 10,7 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0 M 4,17 H 12 M 16,17 H 20 M 12,17 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0"
+
+            AppIcon.KEY ->
+                "M 21,2 L 19,4 M 11.39,11.61 A 5.5,5.5 0 1,1 7.78,7.78 A 5.5,5.5 0 0,1 11.39,11.61 Z M 11.39,11.61 L 15.5,7.5 M 15.5,7.5 L 18.5,10.5 M 18,5 L 21,8"
+
+            AppIcon.SWITCH_HORIZONTAL ->
+                "M 16,3 L 20,7 L 16,11 M 20,7 H 4 M 8,21 L 4,17 L 8,13 M 4,17 H 20"
+
+            AppIcon.LOG_IN ->
+                "M 15,3 H 19 A 2,2 0 0,1 21,5 V 19 A 2,2 0 0,1 19,21 H 15 M 10,17 L 15,12 L 10,7 M 15,12 H 3"
         }
     }
 }
@@ -871,25 +934,33 @@ class ProviderLogoDrawable(
     private val monochromeColor: Int,
 ) : Drawable() {
 
+    private val providerKey: String = when (provider) {
+        "Claude", "ChatGPT", "Antigravity", "OpenCode", "DeepSeek", "Ollama", "Custom" -> provider
+        else -> "Custom"
+    }
+
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
 
     private val drawPath = Path()
     private val scaleMatrix = Matrix()
+    private var preparedBoundsValid = false
 
-    override fun draw(canvas: Canvas) {
-        val b = bounds
-        if (b.isEmpty) return
+    override fun onBoundsChange(bounds: Rect) {
+        super.onBoundsChange(bounds)
+        rebuildForBounds(bounds)
+    }
+
+    private fun rebuildForBounds(b: Rect) {
+        if (b.isEmpty) {
+            preparedBoundsValid = false
+            return
+        }
         val w = b.width().toFloat()
         val h = b.height().toFloat()
-
-        val key = when (provider) {
-            "Claude", "ChatGPT", "Antigravity", "OpenCode", "DeepSeek", "Ollama", "Custom" -> provider
-            else -> "Custom"
-        }
-        val rawPath = cachedPath(key)
-        val rb = cachedBounds(key, rawPath)
+        val rawPath = cachedPath(providerKey)
+        val rb = cachedBounds(providerKey, rawPath)
 
         val inset = min(w, h) * 0.04f
         val availW = (w - inset * 2f).coerceAtLeast(1f)
@@ -905,14 +976,14 @@ class ProviderLogoDrawable(
         scaleMatrix.postTranslate(dx, dy)
         drawPath.reset()
         rawPath.transform(scaleMatrix, drawPath)
-        drawPath.fillType = if (key == "OpenCode") Path.FillType.EVEN_ODD else Path.FillType.WINDING
+        drawPath.fillType = if (providerKey == "OpenCode") Path.FillType.EVEN_ODD else Path.FillType.WINDING
 
-        when (key) {
+        when (providerKey) {
             "Claude" -> {
                 fillPaint.shader = null
                 fillPaint.color = 0xFFD97757.toInt()
             }
-            "ChatGPT" -> {
+            "ChatGPT", "OpenCode", "Ollama", "Custom" -> {
                 fillPaint.shader = null
                 fillPaint.color = monochromeColor
             }
@@ -933,22 +1004,19 @@ class ProviderLogoDrawable(
                     Shader.TileMode.CLAMP,
                 )
             }
-            "OpenCode" -> {
-                fillPaint.shader = null
-                fillPaint.color = monochromeColor
-            }
-            "Ollama" -> {
-                fillPaint.shader = null
-                fillPaint.color = monochromeColor
-            }
-            "Custom" -> {
-                fillPaint.shader = null
-                fillPaint.color = monochromeColor
-            }
             else -> {
                 fillPaint.shader = null
                 fillPaint.color = 0xFF4D6BFE.toInt()
             }
+        }
+        preparedBoundsValid = true
+    }
+
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        if (b.isEmpty) return
+        if (!preparedBoundsValid) {
+            rebuildForBounds(b)
         }
         canvas.drawPath(drawPath, fillPaint)
     }
@@ -1019,13 +1087,20 @@ class HostOsLogoDrawable(
 
     private val drawPath = Path()
     private val scaleMatrix = Matrix()
+    private var preparedBoundsValid = false
 
-    override fun draw(canvas: Canvas) {
-        val b = bounds
-        if (b.isEmpty) return
+    override fun onBoundsChange(bounds: Rect) {
+        super.onBoundsChange(bounds)
+        rebuildForBounds(bounds)
+    }
+
+    private fun rebuildForBounds(b: Rect) {
+        if (b.isEmpty) {
+            preparedBoundsValid = false
+            return
+        }
         val w = b.width().toFloat()
         val h = b.height().toFloat()
-
         val rawPath = cachedPath(osKind)
         val rb = cachedBounds(osKind, rawPath)
 
@@ -1044,7 +1119,15 @@ class HostOsLogoDrawable(
         drawPath.reset()
         drawPath.fillType = rawPath.fillType
         rawPath.transform(scaleMatrix, drawPath)
+        preparedBoundsValid = true
+    }
 
+    override fun draw(canvas: Canvas) {
+        val b = bounds
+        if (b.isEmpty) return
+        if (!preparedBoundsValid) {
+            rebuildForBounds(b)
+        }
         canvas.drawPath(drawPath, fillPaint)
     }
 
@@ -1124,11 +1207,11 @@ class HostOsLogoDrawable(
 class ActivityStatusView(context: Context) : View(context) {
 
     private var currentState: ActivityIndicatorState = ActivityIndicatorState.NONE
-    private var accentColor: Int = 0xFF181920.toInt()
-    private var warningColor: Int = 0xFFD97706.toInt()
-    private var dangerColor: Int = 0xFFDC2626.toInt()
-    private var mutedColor: Int = 0xFF8E919E.toInt()
-    private var haloColor: Int = 0xFFFFFFFF.toInt()
+    private var accentColor: Int = AppTheme.Light.accent
+    private var warningColor: Int = AppTheme.Light.warning
+    private var dangerColor: Int = AppTheme.Light.danger
+    private var mutedColor: Int = AppTheme.Light.textMuted
+    private var haloColor: Int = AppTheme.Light.bgSurface
     private var showMutedWhenIdle: Boolean = false
     private var showHaloBorder: Boolean = false
 
@@ -1165,7 +1248,21 @@ class ActivityStatusView(context: Context) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (currentState == ActivityIndicatorState.RUNNING && visibility == VISIBLE) {
+        if (currentState == ActivityIndicatorState.RUNNING && isShown) {
+            invalidate()
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && isShown && currentState == ActivityIndicatorState.RUNNING) {
+            invalidate()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE && isShown && currentState == ActivityIndicatorState.RUNNING) {
             invalidate()
         }
     }
@@ -1248,53 +1345,62 @@ enum class ReasoningVisualState {
 }
 
 /**
- * 120Hz orbital breathing indicator for the reasoning trace pill:
- * - STREAMING: soft breathing aura + rotating variable-length orbital arc + luminous center core.
- * - COMPLETED: settled soft circle with crisp check vector & gentle completion settle bounce.
- * - WARNING / ERROR: calm semantic badge dot.
+ * Quiet-Luxury breathing ink indicator for reasoning & tool traces:
+ * - STREAMING: single calm monochrome breathing dot with whisper-soft ambient halo (zero spinning radar).
+ * - COMPLETED: understated hairline check in muted ink without bouncy overshoot.
+ * - WARNING / ERROR: calm semantic dot.
  */
 class ReasoningOrbitalView(context: Context) : View(context) {
 
     private var state: ReasoningVisualState = ReasoningVisualState.STREAMING
-    private var accentColor: Int = 0xFF181920.toInt()
-    private var warningColor: Int = 0xFFD97706.toInt()
-    private var dangerColor: Int = 0xFFDC2626.toInt()
-    private var mutedColor: Int = 0xFF8E93A2.toInt()
-    private var settledAtMs: Long = 0L
+    private var accentColor: Int = AppTheme.Light.accent
+    private var warningColor: Int = AppTheme.Light.warning
+    private var dangerColor: Int = AppTheme.Light.danger
+    private var mutedColor: Int = AppTheme.Light.textMuted
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-    }
-    private val arcPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
     }
     private val checkPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
         strokeJoin = Paint.Join.ROUND
     }
-    private val oval = RectF()
     private val checkPath = Path()
 
     fun bind(state: ReasoningVisualState, palette: ThemePalette) {
-        val prevState = this.state
+        val changed = this.state != state ||
+            this.accentColor != palette.accent ||
+            this.warningColor != palette.warning ||
+            this.dangerColor != palette.danger ||
+            this.mutedColor != palette.textMuted
         this.state = state
         this.accentColor = palette.accent
         this.warningColor = palette.warning
         this.dangerColor = palette.danger
         this.mutedColor = palette.textMuted
-        if (prevState == ReasoningVisualState.STREAMING && state == ReasoningVisualState.COMPLETED) {
-            settledAtMs = SystemClock.uptimeMillis()
-        } else if (state == ReasoningVisualState.STREAMING) {
-            settledAtMs = 0L
+        if (changed) {
+            invalidate()
         }
-        invalidate()
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (state == ReasoningVisualState.STREAMING && visibility == VISIBLE) {
+        if (state == ReasoningVisualState.STREAMING && isShown) {
+            invalidate()
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && isShown && state == ReasoningVisualState.STREAMING) {
+            invalidate()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE && isShown && state == ReasoningVisualState.STREAMING) {
             invalidate()
         }
     }
@@ -1312,30 +1418,16 @@ class ReasoningOrbitalView(context: Context) : View(context) {
 
         when (state) {
             ReasoningVisualState.STREAMING -> {
-                val breath = if (animEnabled) {
-                    (0.5f + 0.5f * sin((nowMs % 1800L) / 1800f * (2f * PI.toFloat())))
-                } else {
-                    0.65f
-                }
-                val haloR = r * (0.86f + 0.14f * breath)
-                fillPaint.color = ColorUtils.setAlphaComponent(accentColor, (26 + 24 * breath).roundToInt())
+                // Slow, serene 2.4s cosine breath — calm and completely non-glaring.
+                val phase = if (animEnabled) (nowMs % 2400L) / 2400f else 0.5f
+                val breath = 0.5f - 0.5f * cos(phase * 2f * PI.toFloat())
+
+                val haloR = r * (0.72f + 0.24f * breath)
+                fillPaint.color = ColorUtils.setAlphaComponent(accentColor, (12 + 22 * breath).roundToInt())
                 canvas.drawCircle(cx, cy, haloR, fillPaint)
 
-                val stroke = (r * 0.24f).coerceIn(dpF(1.35f), dpF(1.9f))
-                arcPaint.strokeWidth = stroke
-                val arcR = (r * 0.80f - stroke * 0.5f).coerceAtLeast(1f)
-                oval.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
-
-                arcPaint.color = ColorUtils.setAlphaComponent(accentColor, 44)
-                canvas.drawArc(oval, 0f, 360f, false, arcPaint)
-
-                val spinPhase = if (animEnabled) (nowMs % 1100L) / 1100f else 0.15f
-                val sweep = 104f + 116f * breath
-                arcPaint.color = accentColor
-                canvas.drawArc(oval, spinPhase * 360f - 90f, sweep, false, arcPaint)
-
-                val coreR = r * (0.28f + 0.08f * breath)
-                fillPaint.color = accentColor
+                val coreR = r * (0.38f + 0.09f * breath)
+                fillPaint.color = ColorUtils.setAlphaComponent(accentColor, (115 + 115 * breath).roundToInt())
                 canvas.drawCircle(cx, cy, coreR, fillPaint)
 
                 if (animEnabled && isAttachedToWindow && isShown) {
@@ -1343,59 +1435,43 @@ class ReasoningOrbitalView(context: Context) : View(context) {
                 }
             }
             ReasoningVisualState.COMPLETED -> {
-                val settleElapsed = if (settledAtMs > 0L) (nowMs - settledAtMs).coerceAtLeast(0L) else 1000L
-                val settleScale = if (animEnabled && settleElapsed < 260L) {
-                    val t = settleElapsed / 260f
-                    // Gentle overshoot settle 0.84 -> 1.06 -> 1.0
-                    val s = sin(t * PI.toFloat()) * 0.08f
-                    0.92f + 0.08f * t + s
-                } else {
-                    1f
-                }
-                canvas.save()
-                canvas.scale(settleScale, settleScale, cx, cy)
-                val bgR = r * 0.86f
-                fillPaint.color = ColorUtils.setAlphaComponent(mutedColor, 34)
+                val bgR = r * 0.82f
+                fillPaint.color = ColorUtils.setAlphaComponent(mutedColor, 26)
                 canvas.drawCircle(cx, cy, bgR, fillPaint)
 
-                checkPaint.color = mutedColor
-                checkPaint.strokeWidth = (r * 0.22f).coerceIn(dpF(1.25f), dpF(1.7f))
+                checkPaint.color = ColorUtils.setAlphaComponent(mutedColor, 210)
+                checkPaint.strokeWidth = (r * 0.21f).coerceIn(dpF(1.15f), dpF(1.55f))
                 checkPath.reset()
-                checkPath.moveTo(cx - bgR * 0.36f, cy + bgR * 0.03f)
-                checkPath.lineTo(cx - bgR * 0.08f, cy + bgR * 0.31f)
-                checkPath.lineTo(cx + bgR * 0.40f, cy - bgR * 0.24f)
+                checkPath.moveTo(cx - bgR * 0.35f, cy + bgR * 0.03f)
+                checkPath.lineTo(cx - bgR * 0.08f, cy + bgR * 0.29f)
+                checkPath.lineTo(cx + bgR * 0.38f, cy - bgR * 0.23f)
                 canvas.drawPath(checkPath, checkPaint)
-                canvas.restore()
-
-                if (animEnabled && settleElapsed < 260L && isAttachedToWindow && isShown) {
-                    postInvalidateOnAnimation()
-                }
             }
             ReasoningVisualState.WARNING -> {
-                fillPaint.color = ColorUtils.setAlphaComponent(warningColor, 38)
-                canvas.drawCircle(cx, cy, r * 0.84f, fillPaint)
+                fillPaint.color = ColorUtils.setAlphaComponent(warningColor, 32)
+                canvas.drawCircle(cx, cy, r * 0.80f, fillPaint)
                 fillPaint.color = warningColor
-                canvas.drawCircle(cx, cy, r * 0.38f, fillPaint)
+                canvas.drawCircle(cx, cy, r * 0.36f, fillPaint)
             }
             ReasoningVisualState.ERROR -> {
-                fillPaint.color = ColorUtils.setAlphaComponent(dangerColor, 40)
-                canvas.drawCircle(cx, cy, r * 0.84f, fillPaint)
+                fillPaint.color = ColorUtils.setAlphaComponent(dangerColor, 34)
+                canvas.drawCircle(cx, cy, r * 0.80f, fillPaint)
                 fillPaint.color = dangerColor
-                canvas.drawCircle(cx, cy, r * 0.38f, fillPaint)
+                canvas.drawCircle(cx, cy, r * 0.36f, fillPaint)
             }
         }
     }
 }
 
 /**
- * Single-line TextView with zero-allocation linear highlight shimmer while actively streaming.
- * Preserves standard TextView text/accessibility semantics and disables shader cleanly when idle.
+ * Single-line TextView with a whisper-soft, low-contrast monochrome silk sheen while streaming.
+ * Avoids harsh white glare sweeps; cleanly disables shader when idle.
  */
 open class ShimmerTextView(context: Context) : AppCompatTextView(context) {
 
     private var shimmerEnabled = false
-    private var baseTextColor: Int = 0xFF0D0D0D.toInt()
-    private var highlightTextColor: Int = 0xFF8E93A2.toInt()
+    private var baseTextColor: Int = 0xFF5D5D5D.toInt()
+    private var highlightTextColor: Int = 0xFF1F1F1F.toInt()
     private var shimmerShader: LinearGradient? = null
     private val shimmerMatrix = Matrix()
     private var lastShaderSpan: Float = 0f
@@ -1425,21 +1501,36 @@ open class ShimmerTextView(context: Context) : AppCompatTextView(context) {
         }
     }
 
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && isShown && shimmerEnabled) {
+            invalidate()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE && isShown && shimmerEnabled) {
+            invalidate()
+        }
+    }
+
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         paint.shader = null
     }
 
     private fun rebuildShader() {
-        val span = maxOf(width.toFloat(), dpF(140f)) * 0.55f
+        val span = maxOf(width.toFloat(), dpF(160f)) * 0.85f
         lastShaderSpan = span
+        val midSoft = ColorUtils.blendARGB(baseTextColor, highlightTextColor, 0.45f)
         shimmerShader = LinearGradient(
             0f,
             0f,
             span,
             0f,
-            intArrayOf(baseTextColor, highlightTextColor, baseTextColor),
-            floatArrayOf(0f, 0.5f, 1f),
+            intArrayOf(baseTextColor, midSoft, highlightTextColor, midSoft, baseTextColor),
+            floatArrayOf(0f, 0.28f, 0.5f, 0.72f, 1f),
             Shader.TileMode.CLAMP,
         )
     }
@@ -1456,10 +1547,10 @@ open class ShimmerTextView(context: Context) : AppCompatTextView(context) {
                 shimmerShader
             }
             if (shader != null) {
-                val periodMs = 1850L
+                val periodMs = 2800L
                 val phase = (SystemClock.uptimeMillis() % periodMs) / periodMs.toFloat()
                 val travelStart = -lastShaderSpan
-                val travelEnd = width.toFloat() + lastShaderSpan * 0.25f
+                val travelEnd = width.toFloat() + lastShaderSpan * 0.35f
                 val tx = travelStart + (travelEnd - travelStart) * phase
                 shimmerMatrix.setTranslate(tx, 0f)
                 shader.setLocalMatrix(shimmerMatrix)
@@ -1478,12 +1569,12 @@ open class ShimmerTextView(context: Context) : AppCompatTextView(context) {
 }
 
 /**
- * Three-dot harmonic wave indicator communicating continuous AI aliveness during TTFT & streaming.
+ * Minimal Quiet-Luxury single breathing ink dot for inline streaming status rows (zero bouncing clutter).
  */
 class StreamingWaveDotsView(context: Context) : View(context) {
 
     private var active = false
-    private var dotColor: Int = 0xFF181920.toInt()
+    private var dotColor: Int = AppTheme.Light.accent
     private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
     }
@@ -1499,7 +1590,21 @@ class StreamingWaveDotsView(context: Context) : View(context) {
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (active && visibility == VISIBLE) {
+        if (active && isShown) {
+            invalidate()
+        }
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && isShown && active) {
+            invalidate()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE && isShown && active) {
             invalidate()
         }
     }
@@ -1509,29 +1614,19 @@ class StreamingWaveDotsView(context: Context) : View(context) {
         if (width <= 0 || height <= 0) return
         val animEnabled = active && ValueAnimator.areAnimatorsEnabled()
         val nowMs = SystemClock.uptimeMillis()
-        val periodMs = 1150L
-        val basePhase = if (animEnabled) (nowMs % periodMs) / periodMs.toFloat() else 0f
+        val phase = if (animEnabled) (nowMs % 2400L) / 2400f else 0.5f
+        val breath = 0.5f - 0.5f * cos(phase * 2f * PI.toFloat())
 
-        val dotRadius = dpF(2.1f)
-        val spacing = dpF(6.2f)
-        val totalSpan = spacing * 2f
-        val startX = (width - totalSpan) * 0.5f
-        val baseCy = height * 0.54f
-        val amp = dpF(2.2f)
+        val cx = width * 0.5f
+        val cy = height * 0.5f
+        val haloR = dpF(4.8f + 1.4f * breath)
+        val coreR = dpF(2.5f + 0.5f * breath)
 
-        for (i in 0 until 3) {
-            val p = (basePhase - i * 0.16f + 1f) % 1f
-            val wave = if (animEnabled) {
-                val angle = p * 2f * PI.toFloat()
-                (0.5f + 0.5f * cos(angle))
-            } else {
-                0.5f
-            }
-            val dy = if (animEnabled) -amp * (wave - 0.35f) else 0f
-            val alpha = (95 + 160 * wave).roundToInt().coerceIn(70, 255)
-            dotPaint.color = ColorUtils.setAlphaComponent(dotColor, alpha)
-            canvas.drawCircle(startX + i * spacing, baseCy + dy, dotRadius * (0.88f + 0.16f * wave), dotPaint)
-        }
+        dotPaint.color = ColorUtils.setAlphaComponent(dotColor, (12 + 22 * breath).roundToInt())
+        canvas.drawCircle(cx, cy, haloR, dotPaint)
+
+        dotPaint.color = ColorUtils.setAlphaComponent(dotColor, (110 + 115 * breath).roundToInt())
+        canvas.drawCircle(cx, cy, coreR, dotPaint)
 
         if (animEnabled && isAttachedToWindow && isShown) {
             postInvalidateOnAnimation()
@@ -1540,13 +1635,13 @@ class StreamingWaveDotsView(context: Context) : View(context) {
 }
 
 /**
- * Live streaming status row combining harmonic wave dots with a subtle shimmer text label.
+ * Calm inline status row pairing a single breathing ink dot with a whisper-soft monochrome sheen label.
  */
 class LiveStreamingStatusRow(context: Context) : LinearLayout(context) {
 
     private val dotsView = StreamingWaveDotsView(context)
     private val labelView = ShimmerTextView(context).apply {
-        typeface = fontRegular
+        typeface = fontMedium
         includeFontPadding = false
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
@@ -1557,8 +1652,8 @@ class LiveStreamingStatusRow(context: Context) : LinearLayout(context) {
         gravity = Gravity.CENTER_VERTICAL
         addView(
             dotsView,
-            LayoutParams(dp(22f), dp(16f)).apply {
-                marginEnd = dp(6f)
+            LayoutParams(dp(12f), dp(12f)).apply {
+                marginEnd = dp(8f)
             },
         )
         addView(
@@ -1567,17 +1662,13 @@ class LiveStreamingStatusRow(context: Context) : LinearLayout(context) {
         )
     }
 
-    fun bind(text: String, palette: ThemePalette, active: Boolean, textSizeSp: Float = 13.5f) {
+    fun bind(text: String, palette: ThemePalette, active: Boolean, textSizeSp: Float = 13f) {
         if (labelView.text?.toString() != text) {
             labelView.text = text
         }
         labelView.setTextSize(TypedValue.COMPLEX_UNIT_SP, textSizeSp)
-        val baseColor = palette.textSecondary
-        val highlight = if (palette.isDark) {
-            ColorUtils.blendARGB(0xFFFFFFFF.toInt(), palette.accent, 0.24f)
-        } else {
-            ColorUtils.blendARGB(palette.textSecondary, palette.accent, 0.55f)
-        }
+        val baseColor = ColorUtils.blendARGB(palette.textMuted, palette.textSecondary, 0.45f)
+        val highlight = ColorUtils.blendARGB(palette.textSecondary, palette.textPrimary, 0.72f)
         dotsView.bind(palette.accent, active)
         labelView.setShimmerState(active, baseColor, highlight)
     }

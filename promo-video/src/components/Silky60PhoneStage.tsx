@@ -4,8 +4,20 @@ import { appleSpring, beatGlow, clamp01, easeInOutCubic, lerp } from "../appleBe
 import { FONT_SANS } from "../theme";
 import type { CameraMotion } from "./ApplePhoneStage";
 
+export type PromoLang = "zh" | "en";
+
+const PromoLangContext = React.createContext<PromoLang>("zh");
+export const PromoLangProvider = PromoLangContext.Provider;
+export const usePromoLang = () => React.useContext(PromoLangContext);
+
 /** Lossless 1080x2400 UI layer image helper */
-export const uiAsset = (name: string) => staticFile(`ui_layers/${name}.png`);
+export const uiAsset = (name: string, lang: PromoLang = "zh") =>
+  staticFile(`${lang === "en" ? "ui_layers_en" : "ui_layers"}/${name}.png`);
+
+export const useUiAsset = (name: string) => {
+  const lang = usePromoLang();
+  return uiAsset(name, lang);
+};
 
 /** Exact Apple ProMotion liquid-silk spring presets (eliminates 140px/frame twitchy strobe!) */
 export const PROMOTION_SLIDE = { damping: 26, stiffness: 135, mass: 1.0 };
@@ -39,9 +51,9 @@ export const VelocityBlur: React.FC<{
   children: React.ReactNode;
 }> = ({ id, vx = 0, vy = 0, shutter = 0.24, style, children }) => {
   const k = shutter * 0.56;
-  const bx = Math.min(11.5, Math.max(0, Math.abs(vx) * k - 0.25));
-  const by = Math.min(11.5, Math.max(0, Math.abs(vy) * k - 0.25));
-  const active = bx > 0.08 || by > 0.08;
+  const bx = Math.min(11.5, Math.max(0, Math.abs(vx) * k - 0.55));
+  const by = Math.min(11.5, Math.max(0, Math.abs(vy) * k - 0.55));
+  const active = bx > 0.12 || by > 0.12;
 
   return (
     <>
@@ -85,21 +97,24 @@ export const FullScreenImg: React.FC<{
   name: string;
   opacity?: number;
   style?: React.CSSProperties;
-}> = ({ name, opacity = 1, style }) => (
-  <Img
-    src={uiAsset(name)}
-    style={{
-      position: "absolute",
-      top: 0,
-      left: 0,
-      width: 1080,
-      height: 2400,
-      display: "block",
-      opacity,
-      ...style,
-    }}
-  />
-);
+}> = ({ name, opacity = 1, style }) => {
+  const lang = usePromoLang();
+  return (
+    <Img
+      src={uiAsset(name, lang)}
+      style={{
+        position: "absolute",
+        top: 0,
+        left: 0,
+        width: 1080,
+        height: 2400,
+        display: "block",
+        opacity,
+        ...style,
+      }}
+    />
+  );
+};
 
 /** Subtle Apple-Keynote fingertip touch feedback ring in 1080x2400 screen coordinates (pure subpixel translate3d!) */
 export const TouchRipple: React.FC<{
@@ -217,7 +232,10 @@ export const ParallaxPushView: React.FC<{
             position: "absolute",
             inset: 0,
             transform: `translate3d(${pushedX.toFixed(3)}px, 0, 0)`,
-            boxShadow: p < 0.995 ? "-28px 0 64px rgba(0,0,0,0.20)" : "none",
+            boxShadow:
+              p < 0.998
+                ? `-28px 0 64px rgba(0,0,0,${(clamp01((1 - p) * 10) * 0.20).toFixed(4)})`
+                : "none",
           }}
         >
           {pushed}
@@ -352,6 +370,7 @@ export const Silky60PhoneStage: React.FC<{
   isDark?: boolean;
   flipDarkAtFrame?: number;
   headlineFadeOutAt?: number;
+  headlineSwapAtFrames?: number[];
   camera: CameraMotion;
   entryStyle?: "rise" | "cut" | "glideLeft" | "glideRight";
   ambientTint?: string;
@@ -366,6 +385,7 @@ export const Silky60PhoneStage: React.FC<{
   isDark = false,
   flipDarkAtFrame,
   headlineFadeOutAt,
+  headlineSwapAtFrames,
   camera,
   entryStyle = "rise",
   ambientTint,
@@ -425,9 +445,12 @@ export const Silky60PhoneStage: React.FC<{
       ? darkHeadline
       : headline;
 
+  const swapDip = headlineSwapAtFrames
+    ? headlineSwapAtFrames.reduce((acc, sf) => acc * clamp01(Math.abs(localFrame - sf) / 6), 1)
+    : 1;
   const phoneTopY = (activeHeadline ? 748 : 720) + panY + enterY - 616 * (scale + flipBump);
   const clearanceFade = clamp01((phoneTopY - 108) / 38);
-  const headOpacity = clamp01(headIn * 1.4) * headOut * clearanceFade;
+  const headOpacity = clamp01(headIn * 1.4) * headOut * clearanceFade * swapDip;
   const shadowOpacity = clamp01(1 - (scale - 1.04) * 3.5);
 
   return (
@@ -506,8 +529,6 @@ export const Silky60PhoneStage: React.FC<{
             transform: `translate3d(${(panX + enterX).toFixed(3)}px, ${(panY + enterY).toFixed(3)}px, 0) scale(${(
               scale + flipBump
             ).toFixed(5)}) rotateY(${rotY.toFixed(3)}deg) rotateX(${rotX.toFixed(3)}deg)`,
-            transformStyle: "preserve-3d",
-            willChange: "transform",
           }}
         >
           <SilkyPhoneFrame
@@ -530,6 +551,7 @@ export const SilkyDualPhoneStage: React.FC<{
   globalFrame: number;
   durationFrames: number;
 }> = ({ leftLayer, rightLayer, localFrame, globalFrame, durationFrames }) => {
+  const lang = usePromoLang();
   const sLObj = springWithVel(localFrame, 0, { damping: 24, stiffness: 155, mass: 0.95 });
   const sRObj = springWithVel(localFrame, 6, { damping: 24, stiffness: 155, mass: 0.95 });
   const sL = sLObj.val;
@@ -594,7 +616,7 @@ export const SilkyDualPhoneStage: React.FC<{
               zIndex: 25,
             }}
           >
-            瓷白
+            {lang === "en" ? "Porcelain" : "瓷白"}
           </div>
           <div
             style={{
@@ -612,7 +634,7 @@ export const SilkyDualPhoneStage: React.FC<{
               zIndex: 25,
             }}
           >
-            曜黑
+            {lang === "en" ? "Obsidian" : "曜黑"}
           </div>
         </>
       )}

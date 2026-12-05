@@ -12,16 +12,19 @@ import com.nexusai.app.model.ProviderUserConfig
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.charset.StandardCharsets
 import java.security.KeyStore
 import java.util.Base64
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -37,22 +40,46 @@ object MobileDirectApiClient {
     private const val KEYSTORE_ALIAS = "milo_mobile_direct_aes_key_v1"
     private const val ENC_PREF_PREFIX = "enc_v1:"
 
+    private val keyStoreLock = Any()
+    @Volatile
+    private var cachedAesKey: SecretKey? = null
+    @Volatile
+    private var keyStoreUnavailable: Boolean = false
+
+    // Authoritative in-memory caches avoid repeating AndroidKeyStore TEE Binder IPC on every read.
+    private val decryptedKeyCache = ConcurrentHashMap<String, String>()
+    private val baseUrlCache = ConcurrentHashMap<String, String>()
+
     private fun getOrCreateKeyStoreAesKey(): SecretKey? {
-        return runCatching {
-            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return it }
-            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            val spec = KeyGenParameterSpec.Builder(
-                KEYSTORE_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-            kg.init(spec)
-            kg.generateKey()
-        }.getOrNull()
+        cachedAesKey?.let { return it }
+        if (keyStoreUnavailable) return null
+        synchronized(keyStoreLock) {
+            cachedAesKey?.let { return it }
+            if (keyStoreUnavailable) return null
+            val resolved = runCatching {
+                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
+                val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                val spec = KeyGenParameterSpec.Builder(
+                    KEYSTORE_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+                kg.init(spec)
+                kg.generateKey()
+            }.getOrNull()
+            if (resolved != null) {
+                cachedAesKey = resolved
+            } else {
+                // In JVM unit tests AndroidKeyStore provider is absent; avoid repeated provider lookup failures.
+                val hasProvider = java.security.Security.getProvider("AndroidKeyStore") != null
+                if (!hasProvider) keyStoreUnavailable = true
+            }
+            return resolved
+        }
     }
 
     private fun encryptSecret(plain: String): String? {
@@ -88,20 +115,27 @@ object MobileDirectApiClient {
         if (apiKey != null) {
             val cleanKey = apiKey.trim()
             if (cleanKey.isEmpty()) {
+                decryptedKeyCache[provider] = ""
                 prefs.remove("key_$provider")
             } else {
                 val enc = encryptSecret(cleanKey)
                 if (enc != null) {
+                    decryptedKeyCache[provider] = cleanKey
                     prefs.putString("key_$provider", enc)
                 }
             }
         }
-        if (baseUrl != null) prefs.putString("base_$provider", baseUrl.trim())
+        if (baseUrl != null) {
+            val cleanBase = baseUrl.trim()
+            baseUrlCache[provider] = cleanBase
+            prefs.putString("base_$provider", cleanBase)
+        }
         if (model != null) prefs.putString("model_$provider", model.trim())
         prefs.apply()
     }
 
     fun clearApiKey(context: Context, provider: String) {
+        decryptedKeyCache[provider] = ""
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .remove("key_$provider")
             .apply()
@@ -230,6 +264,8 @@ object MobileDirectApiClient {
         systemPrompt: String,
         messages: List<Pair<String, String>>,
         lastTurnAttachments: List<ComposerAttachment> = emptyList(),
+        onModelConnected: (() -> Unit)? = null,
+        onThinkingDelta: ((String) -> Unit)? = null,
         onChunk: (String) -> Unit,
     ): String? {
         val withSys = if (systemPrompt.isNotBlank()) {
@@ -237,13 +273,28 @@ object MobileDirectApiClient {
         } else {
             messages
         }
-        return streamCompletion(context, provider, model, withSys, lastTurnAttachments, onChunk).exceptionOrNull()?.message
+        return streamCompletion(
+            context = context,
+            provider = provider,
+            model = model,
+            messages = withSys,
+            lastTurnAttachments = lastTurnAttachments,
+            onModelConnected = onModelConnected,
+            onThinkingDelta = onThinkingDelta,
+            onDelta = onChunk,
+        ).exceptionOrNull()?.message
     }
 
     fun getKey(context: Context, provider: String): String {
+        decryptedKeyCache[provider]?.let { return it }
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val stored = prefs.getString("key_$provider", null) ?: return ""
+        val stored = prefs.getString("key_$provider", null)
+        if (stored == null) {
+            decryptedKeyCache[provider] = ""
+            return ""
+        }
         val plain = decryptSecret(stored) ?: return ""
+        decryptedKeyCache[provider] = plain
         if (!stored.startsWith(ENC_PREF_PREFIX) && plain.isNotBlank()) {
             encryptSecret(plain)?.takeIf { it.startsWith(ENC_PREF_PREFIX) }?.let { enc ->
                 prefs.edit().putString("key_$provider", enc).apply()
@@ -252,8 +303,19 @@ object MobileDirectApiClient {
         return plain
     }
 
-    fun getBaseUrl(context: Context, provider: String): String =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("base_$provider", "") ?: ""
+    fun getBaseUrl(context: Context, provider: String): String {
+        baseUrlCache[provider]?.let { return it }
+        val resolved = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("base_$provider", "") ?: ""
+        baseUrlCache[provider] = resolved
+        return resolved
+    }
+
+    private fun writeUtf8RequestBody(conn: HttpURLConnection, body: String) {
+        BufferedWriter(OutputStreamWriter(conn.outputStream, StandardCharsets.UTF_8), 16 * 1024).use { writer ->
+            writer.write(body)
+        }
+    }
 
     fun streamCompletion(
         context: Context,
@@ -261,6 +323,8 @@ object MobileDirectApiClient {
         model: String,
         messages: List<Pair<String, String>>,
         lastTurnAttachments: List<ComposerAttachment> = emptyList(),
+        onModelConnected: (() -> Unit)? = null,
+        onThinkingDelta: ((String) -> Unit)? = null,
         onDelta: (String) -> Unit,
     ): Result<String> {
         val key = getKey(context, provider)
@@ -280,13 +344,13 @@ object MobileDirectApiClient {
                 else -> "https://api.openai.com"
             }
             if (provider == "Claude") {
-                return@runCatching runAnthropic(baseUrl, key, mapClaudeModel(model), messages, payloads, onDelta)
+                return@runCatching runAnthropic(baseUrl, key, mapClaudeModel(model), messages, payloads, onModelConnected, onThinkingDelta, onDelta)
             }
             if (provider == "Antigravity") {
-                return@runCatching runGemini(baseUrl, key, mapGeminiModel(model), messages, payloads, onDelta)
+                return@runCatching runGemini(baseUrl, key, mapGeminiModel(model), messages, payloads, onModelConnected, onThinkingDelta, onDelta)
             }
             val path = if (baseUrl.endsWith("/v1")) "/chat/completions" else "/v1/chat/completions"
-            runOpenAICompat("$baseUrl$path", key, mapOpenAIModel(provider, model), messages, payloads, onDelta)
+            runOpenAICompat("$baseUrl$path", key, mapOpenAIModel(provider, model), messages, payloads, onModelConnected, onThinkingDelta, onDelta)
         }
     }
 
@@ -296,6 +360,8 @@ object MobileDirectApiClient {
         modelSlug: String,
         messages: List<Pair<String, String>>,
         lastPayloads: List<DirectAttachmentPayload>,
+        onModelConnected: (() -> Unit)?,
+        onThinkingDelta: ((String) -> Unit)?,
         onDelta: (String) -> Unit,
     ): String {
         val lastUserIdx = messages.indexOfLast { it.first == "user" }
@@ -353,12 +419,13 @@ object MobileDirectApiClient {
             setRequestProperty("Content-Type", "application/json")
             if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
         }
-        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        writeUtf8RequestBody(conn, body)
         if (conn.responseCode >= 400) {
             val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
             conn.disconnect()
             throw IllegalStateException("HTTP ${conn.responseCode}: ${err.take(240)}")
         }
+        onModelConnected?.invoke()
         val sb = StringBuilder()
         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
             while (true) {
@@ -368,14 +435,20 @@ object MobileDirectApiClient {
                 val data = t.removePrefix("data:").trim()
                 if (data == "[DONE]") break
                 val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
-                val delta = obj.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta")?.optString("content", "") ?: ""
+                val deltaObj = obj.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
+                val reasoning = deltaObj.optString("reasoning_content", "")
+                    .ifEmpty { deltaObj.optString("reasoning", "") }
+                if (reasoning.isNotEmpty()) {
+                    onThinkingDelta?.invoke(reasoning)
+                }
+                val delta = deltaObj.optString("content", "")
                 if (delta.isNotEmpty()) {
                     sb.append(delta)
                     onDelta(delta)
                 }
             }
         }
-        conn.disconnect()
+        // Keep healthy 2xx HTTP/1.1 connection eligible for keep-alive pooling (closing inputStream returns socket to pool).
         return sb.toString()
     }
 
@@ -385,6 +458,8 @@ object MobileDirectApiClient {
         modelSlug: String,
         messages: List<Pair<String, String>>,
         lastPayloads: List<DirectAttachmentPayload>,
+        onModelConnected: (() -> Unit)?,
+        onThinkingDelta: ((String) -> Unit)?,
         onDelta: (String) -> Unit,
     ): String {
         val sysText = messages.filter { it.first == "system" }.joinToString("\n\n") { it.second }.trim()
@@ -451,12 +526,13 @@ object MobileDirectApiClient {
             setRequestProperty("x-api-key", key)
             setRequestProperty("anthropic-version", "2023-06-01")
         }
-        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        writeUtf8RequestBody(conn, body)
         if (conn.responseCode >= 400) {
             val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
             conn.disconnect()
             throw IllegalStateException("HTTP ${conn.responseCode}: ${err.take(240)}")
         }
+        onModelConnected?.invoke()
         val sb = StringBuilder()
         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
             while (true) {
@@ -465,7 +541,12 @@ object MobileDirectApiClient {
                 if (!t.startsWith("data:")) continue
                 val obj = runCatching { JSONObject(t.removePrefix("data:").trim()) }.getOrNull() ?: continue
                 if (obj.optString("type") == "content_block_delta") {
-                    val delta = obj.optJSONObject("delta")?.optString("text", "") ?: ""
+                    val deltaObj = obj.optJSONObject("delta") ?: continue
+                    val thinking = deltaObj.optString("thinking", "")
+                    if (thinking.isNotEmpty()) {
+                        onThinkingDelta?.invoke(thinking)
+                    }
+                    val delta = deltaObj.optString("text", "")
                     if (delta.isNotEmpty()) {
                         sb.append(delta)
                         onDelta(delta)
@@ -473,7 +554,7 @@ object MobileDirectApiClient {
                 }
             }
         }
-        conn.disconnect()
+        // Keep healthy 2xx HTTP/1.1 connection eligible for keep-alive pooling.
         return sb.toString()
     }
 
@@ -483,6 +564,8 @@ object MobileDirectApiClient {
         modelSlug: String,
         messages: List<Pair<String, String>>,
         lastPayloads: List<DirectAttachmentPayload>,
+        onModelConnected: (() -> Unit)?,
+        onThinkingDelta: ((String) -> Unit)?,
         onDelta: (String) -> Unit,
     ): String {
         val urlStr = "$baseUrl/v1beta/models/$modelSlug:streamGenerateContent?alt=sse"
@@ -490,6 +573,19 @@ object MobileDirectApiClient {
         val chatMsgs = messages.filter { it.first != "system" }
         val lastUserIdx = chatMsgs.indexOfLast { it.first != "assistant" }
         val body = JSONObject().apply {
+            val lowerModel = modelSlug.trim().lowercase()
+            if (lowerModel.startsWith("gemini-2.5") ||
+                lowerModel.startsWith("gemini-3") ||
+                lowerModel.startsWith("gemini-4") ||
+                lowerModel.contains("thinking")
+            ) {
+                put(
+                    "generationConfig",
+                    JSONObject().apply {
+                        put("thinkingConfig", JSONObject().apply { put("includeThoughts", true) })
+                    },
+                )
+            }
             if (sysText.isNotBlank()) {
                 put("systemInstruction", JSONObject().apply {
                     put("parts", JSONArray().apply { put(JSONObject().apply { put("text", sysText) }) })
@@ -551,13 +647,14 @@ object MobileDirectApiClient {
             setRequestProperty("Accept", "text/event-stream")
             if (key.isNotBlank()) setRequestProperty("x-goog-api-key", key)
         }
-        conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        writeUtf8RequestBody(conn, body)
         if (conn.responseCode >= 400) {
             val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
             conn.disconnect()
             val sanitized = if (key.isNotBlank()) err.replace(key, "***") else err
             throw IllegalStateException("HTTP ${conn.responseCode}: ${sanitized.take(240)}")
         }
+        onModelConnected?.invoke()
         val sb = StringBuilder()
         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
             while (true) {
@@ -571,16 +668,18 @@ object MobileDirectApiClient {
                     ?.optJSONObject("content")?.optJSONArray("parts") ?: continue
                 for (i in 0 until partsArr.length()) {
                     val part = partsArr.optJSONObject(i) ?: continue
-                    if (part.optBoolean("thought", false)) continue
                     val delta = part.optString("text", "")
-                    if (delta.isNotEmpty()) {
-                        sb.append(delta)
-                        onDelta(delta)
+                    if (delta.isEmpty()) continue
+                    if (part.optBoolean("thought", false)) {
+                        onThinkingDelta?.invoke(delta)
+                        continue
                     }
+                    sb.append(delta)
+                    onDelta(delta)
                 }
             }
         }
-        conn.disconnect()
+        // Keep healthy 2xx HTTP/1.1 connection eligible for keep-alive pooling.
         return sb.toString()
     }
 

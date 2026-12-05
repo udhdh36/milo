@@ -47,7 +47,6 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
 import android.webkit.MimeTypeMap
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -58,7 +57,6 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.widget.AppCompatImageView
@@ -76,6 +74,7 @@ import com.nexusai.app.model.ComposerAttachment
 import com.nexusai.app.runtime.MiloRemoteClient
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.chat.ChatMarkdownRenderer
+import com.nexusai.app.ui.components.MiloToast
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -113,6 +112,8 @@ object AttachmentMediaPreview {
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     private val decodeExecutor = Executors.newFixedThreadPool(3)
+    private val networkDownloadExecutor = Executors.newFixedThreadPool(3)
+    private val pdfRenderExecutor = Executors.newSingleThreadExecutor()
     private val downloadLocks = ConcurrentHashMap<String, Any>()
     private val durationCache = ConcurrentHashMap<String, String>()
 
@@ -480,7 +481,7 @@ object AttachmentMediaPreview {
             FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", file)
         }.getOrNull()
         if (contentUri == null) {
-            Toast.makeText(activity, L("无法读取文件以供分享", "Unable to access file for sharing"), Toast.LENGTH_SHORT).show()
+            MiloToast.show(activity, L("无法读取文件以供分享", "Unable to access file for sharing"))
             return
         }
         val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -492,7 +493,7 @@ object AttachmentMediaPreview {
         runCatching {
             activity.startActivity(Intent.createChooser(sendIntent, L("分享文件", "Share File")))
         }.onFailure {
-            Toast.makeText(activity, L("未找到可用的分享应用", "No sharing app found"), Toast.LENGTH_SHORT).show()
+            MiloToast.show(activity, L("未找到可用的分享应用", "No sharing app found"))
         }
     }
 
@@ -501,7 +502,7 @@ object AttachmentMediaPreview {
         decodeExecutor.execute {
             val (_, msg) = saveAttachmentToDeviceBlocking(appCtx, file, att)
             mainHandler.post {
-                if (!activity.isDestroyed) Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                if (!activity.isDestroyed) MiloToast.show(activity, msg)
             }
         }
     }
@@ -539,7 +540,6 @@ object AttachmentMediaPreview {
                 },
             )
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 onTap()
             }
         }
@@ -557,24 +557,29 @@ object AttachmentMediaPreview {
             return
         }
         val activity = context.findActivity()
-        val localNow = resolveLocalFile(context, att)
-        if (localNow != null) {
-            openResolvedFileOrPreview(activity ?: context, localNow, att)
-            return
-        }
-        if (activity != null && !activity.isDestroyed) {
-            showFileDownloadDialog(activity, att)
-            return
-        }
-        Toast.makeText(context, L("正在准备文件「${att.name}」…", "Preparing file \"${att.name}\"…"), Toast.LENGTH_SHORT).show()
         val appCtx = context.applicationContext
         decodeExecutor.execute {
-            val fetched = resolveOrDownloadFileBlocking(appCtx, att)
+            val localNow = resolveLocalFile(appCtx, att)
             mainHandler.post {
-                if (fetched != null) {
-                    openResolvedFileOrPreview(appCtx, fetched, att)
-                } else if (!openAttachmentExternally(appCtx, att)) {
-                    Toast.makeText(appCtx, L("无法下载或读取文件：${att.name}", "Unable to download or read file: ${att.name}"), Toast.LENGTH_SHORT).show()
+                if (activity != null && activity.isDestroyed) return@post
+                if (localNow != null) {
+                    openResolvedFileOrPreview(activity ?: appCtx, localNow, att)
+                    return@post
+                }
+                if (activity != null) {
+                    showFileDownloadDialog(activity, att)
+                    return@post
+                }
+                MiloToast.show(appCtx, L("正在准备文件「${att.name}」…", "Preparing file \"${att.name}\"…"))
+                networkDownloadExecutor.execute {
+                    val fetched = resolveOrDownloadFileBlocking(appCtx, att)
+                    mainHandler.post {
+                        if (fetched != null) {
+                            openResolvedFileOrPreview(appCtx, fetched, att)
+                        } else if (!openAttachmentExternally(appCtx, att)) {
+                            MiloToast.show(appCtx, L("无法下载或读取文件：${att.name}", "Unable to download or read file: ${att.name}"))
+                        }
+                    }
                 }
             }
         }
@@ -648,11 +653,12 @@ object AttachmentMediaPreview {
             setContentView(card)
             window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             window?.setLayout((activity.resources.displayMetrics.widthPixels * 0.86f).roundToInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+            DisplayRefreshRateHelper.applyPeakRefreshRate(window, activity, card)
             setOnCancelListener { cancelFlag.set(true) }
         }
         dialog.show()
         val appCtx = activity.applicationContext
-        decodeExecutor.execute {
+        networkDownloadExecutor.execute {
             val fetched = resolveOrDownloadFileBlocking(
                 context = appCtx,
                 att = att,
@@ -676,7 +682,7 @@ object AttachmentMediaPreview {
                 if (fetched != null) {
                     openResolvedFileOrPreview(activity, fetched, att)
                 } else if (!openAttachmentExternally(activity, att)) {
-                    Toast.makeText(activity, L("无法下载或读取文件：${att.name}", "Unable to download or read file: ${att.name}"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(activity, L("无法下载或读取文件：${att.name}", "Unable to download or read file: ${att.name}"))
                 }
             }
         }
@@ -714,7 +720,7 @@ object AttachmentMediaPreview {
                     mainHandler.post {
                         if (activity.isDestroyed) return@post
                         if (snippet != null) {
-                            showTextFilePreviewDialog(activity, file, att, snippet, truncated)
+                            showTextFilePreviewDialog(activity, file, att, snippet, truncated, fileLen)
                         } else {
                             showFileInfoSheet(activity, file, att)
                         }
@@ -727,7 +733,7 @@ object AttachmentMediaPreview {
         }
         val opened = openAttachmentExternally(context, att.copy(uriString = Uri.fromFile(file).toString()), useChooser = true)
         if (!opened) {
-            Toast.makeText(context, L("未找到可打开 .${ext.ifBlank { "bin" }} 文件的应用", "No app found to open .${ext.ifBlank { "bin" }} files"), Toast.LENGTH_SHORT).show()
+            MiloToast.show(context, L("未找到可打开 .${ext.ifBlank { "bin" }} 文件的应用", "No app found to open .${ext.ifBlank { "bin" }} files"))
         }
     }
 
@@ -737,10 +743,14 @@ object AttachmentMediaPreview {
         att: ComposerAttachment,
         content: String,
         truncated: Boolean = false,
+        knownFileSizeBytes: Long = -1L,
     ) {
         val p = AppStore.palette
         val ext = file.extension.lowercase(Locale.US).ifEmpty { att.inferredExtension().lowercase(Locale.US) }
         val isMarkdown = ext == "md" || ext == "markdown"
+        val formattedFileSize = ComposerAttachment.formatByteCount(
+            if (knownFileSizeBytes >= 0L) knownFileSizeBytes else (att.sizeBytes?.takeIf { it > 0L } ?: file.length()),
+        )
         var wrapLines = true
         var renderMarkdown = isMarkdown
 
@@ -772,7 +782,7 @@ object AttachmentMediaPreview {
                 )
                 val metaParts = mutableListOf<String>()
                 att.inferredExtension().takeIf { it.isNotBlank() }?.let { metaParts.add(it) }
-                metaParts.add(ComposerAttachment.formatByteCount(file.length()))
+                metaParts.add(formattedFileSize)
                 val lineCount = content.count { it == '\n' } + 1
                 metaParts.add(L("${lineCount} 行", "$lineCount lines"))
                 titleCol.addView(
@@ -795,7 +805,6 @@ object AttachmentMediaPreview {
                         },
                     )
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dismiss()
                     }
                 }
@@ -827,7 +836,7 @@ object AttachmentMediaPreview {
                             onCopyCode = { code ->
                                 val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                                 cm?.setPrimaryClip(ClipData.newPlainText("code", code))
-                                Toast.makeText(activity, L("已复制代码", "Copied code"), Toast.LENGTH_SHORT).show()
+                                MiloToast.show(activity, L("已复制代码", "Copied code"))
                             },
                         )
                         mdScroll.addView(mdCol, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
@@ -871,7 +880,6 @@ object AttachmentMediaPreview {
                         setPadding(activity.dp(12f), activity.dp(6f), activity.dp(12f), activity.dp(6f))
                         background = roundedBg(p.bgElevated, activity.dpF(12f), activity.dp(0.75f).coerceAtLeast(1), p.border)
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             renderMarkdown = !renderMarkdown
                             text = if (renderMarkdown) L("查看源码", "Raw Source") else L("渲染预览", "Rendered")
                             rebuildContent()
@@ -888,7 +896,6 @@ object AttachmentMediaPreview {
                     setPadding(activity.dp(12f), activity.dp(6f), activity.dp(12f), activity.dp(6f))
                     background = roundedBg(p.bgElevated, activity.dpF(12f), activity.dp(0.75f).coerceAtLeast(1), p.border)
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         wrapLines = !wrapLines
                         text = if (wrapLines) L("自动换行：开", "Wrap: On") else L("自动换行：关", "Wrap: Off")
                         rebuildContent()
@@ -904,10 +911,9 @@ object AttachmentMediaPreview {
                     setPadding(activity.dp(12f), activity.dp(6f), activity.dp(12f), activity.dp(6f))
                     background = roundedBg(p.bgElevated, activity.dpF(12f), activity.dp(0.75f).coerceAtLeast(1), p.border)
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText(att.name, content))
-                        Toast.makeText(activity, L("已复制到剪贴板", "Copied to clipboard"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(activity, L("已复制到剪贴板", "Copied to clipboard"))
                     }
                 }
                 toolRow.addView(copyAllBtn)
@@ -917,8 +923,8 @@ object AttachmentMediaPreview {
                     root.addView(
                         TextView(activity).apply {
                             text = L(
-                                "文件较大（${ComposerAttachment.formatByteCount(file.length())}），当前仅预览前 256 KB，可保存或外部打开查看完整内容",
-                                "Large file (${ComposerAttachment.formatByteCount(file.length())}); showing first 256 KB. Save or open externally for full file.",
+                                "文件较大（$formattedFileSize），当前仅预览前 256 KB，可保存或外部打开查看完整内容",
+                                "Large file ($formattedFileSize); showing first 256 KB. Save or open externally for full file.",
                             )
                             textSize = 12f
                             typeface = fontRegular
@@ -948,7 +954,7 @@ object AttachmentMediaPreview {
                 }
                 val openPill = makeActionPillButton(activity, AppIcon.FOLDER_OUTPUT, L("外部打开", "Open")) {
                     if (!openAttachmentExternally(activity, att.copy(uriString = Uri.fromFile(file).toString()), useChooser = true)) {
-                        Toast.makeText(activity, L("未找到外部应用", "No external app found"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(activity, L("未找到外部应用", "No external app found"))
                     }
                 }
                 bottomActions.addView(savePill, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = activity.dp(8f) })
@@ -970,6 +976,7 @@ object AttachmentMediaPreview {
                     WindowCompat.setDecorFitsSystemWindows(this, false)
                     setBackgroundDrawable(ColorDrawable(p.bgSurface))
                     setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, root)
                 }
             }
         }
@@ -982,25 +989,48 @@ object AttachmentMediaPreview {
         file: File,
         att: ComposerAttachment,
     ) {
-        val openedRenderer: Pair<ParcelFileDescriptor, PdfRenderer>? = runCatching {
-            val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-            val renderer = PdfRenderer(pfd)
-            if (renderer.pageCount <= 0) {
-                renderer.close()
-                pfd.close()
-                null
-            } else {
-                pfd to renderer
+        pdfRenderExecutor.execute {
+            val fileSizeBytes = runCatching { file.length() }.getOrDefault((att.sizeBytes ?: 0L).coerceAtLeast(0L))
+            val openedRenderer: Pair<ParcelFileDescriptor, PdfRenderer>? = runCatching {
+                val pfd = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+                val renderer = PdfRenderer(pfd)
+                if (renderer.pageCount <= 0) {
+                    renderer.close()
+                    pfd.close()
+                    null
+                } else {
+                    pfd to renderer
+                }
+            }.getOrNull()
+            mainHandler.post {
+                if (activity.isDestroyed) {
+                    if (openedRenderer != null) {
+                        pdfRenderExecutor.execute {
+                            runCatching { openedRenderer.second.close() }
+                            runCatching { openedRenderer.first.close() }
+                        }
+                    }
+                    return@post
+                }
+                if (openedRenderer == null) {
+                    showFileInfoSheet(activity, file, att)
+                } else {
+                    presentPdfPreviewDialog(activity, file, att, openedRenderer.first, openedRenderer.second, fileSizeBytes)
+                }
             }
-        }.getOrNull()
-
-        if (openedRenderer == null) {
-            showFileInfoSheet(activity, file, att)
-            return
         }
+    }
 
-        val (pfd, renderer) = openedRenderer
+    private fun presentPdfPreviewDialog(
+        activity: Activity,
+        file: File,
+        att: ComposerAttachment,
+        pfd: ParcelFileDescriptor,
+        renderer: PdfRenderer,
+        fileSizeBytes: Long,
+    ) {
         val pageCount = renderer.pageCount
+        val formattedFileSize = ComposerAttachment.formatByteCount(fileSizeBytes)
         val renderLock = Any()
         val closed = AtomicBoolean(false)
         val pageCache = object : LruCache<Int, Bitmap>(16 * 1024 * 1024) {
@@ -1034,7 +1064,7 @@ object AttachmentMediaPreview {
                     },
                 )
                 val pageIndicator = TextView(activity).apply {
-                    text = L("PDF · 第 1 / $pageCount 页 · ${ComposerAttachment.formatByteCount(file.length())}", "PDF · Page 1 / $pageCount · ${ComposerAttachment.formatByteCount(file.length())}")
+                    text = L("PDF · 第 1 / $pageCount 页 · $formattedFileSize", "PDF · Page 1 / $pageCount · $formattedFileSize")
                     textSize = 12f
                     typeface = fontRegular
                     setTextColor(p.textMuted)
@@ -1052,7 +1082,6 @@ object AttachmentMediaPreview {
                         },
                     )
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dismiss()
                     }
                 }
@@ -1116,7 +1145,7 @@ object AttachmentMediaPreview {
                                 return
                             }
                             iv.setImageDrawable(null)
-                            decodeExecutor.execute {
+                            pdfRenderExecutor.execute {
                                 if (closed.get()) return@execute
                                 val rendered = synchronized(renderLock) {
                                     if (closed.get()) return@synchronized null
@@ -1124,7 +1153,7 @@ object AttachmentMediaPreview {
                                         renderer.openPage(position).use { page ->
                                             val scale = (targetW.toFloat() / max(1, page.width).toFloat()).coerceIn(0.5f, 3.0f)
                                             val bw = (page.width * scale).roundToInt().coerceIn(64, 2048)
-                                            val bh = (page.height * scale).roundToInt().coerceIn(64, 3200)
+                                            val bh = (page.height * scale).roundToInt().coerceAtLeast(64).coerceAtMost(3200)
                                             val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
                                             bmp.eraseColor(Color.WHITE)
                                             page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
@@ -1145,12 +1174,16 @@ object AttachmentMediaPreview {
                     }
                     addOnScrollListener(
                         object : RecyclerView.OnScrollListener() {
+                            private var lastShownPage = 0
                             override fun onScrolled(recyclerView: RecyclerView, dx: Int, dy: Int) {
                                 val first = lm.findFirstVisibleItemPosition().coerceIn(0, pageCount - 1)
-                                pageIndicator.text = L(
-                                    "PDF · 第 ${first + 1} / $pageCount 页 · ${ComposerAttachment.formatByteCount(file.length())}",
-                                    "PDF · Page ${first + 1} / $pageCount · ${ComposerAttachment.formatByteCount(file.length())}",
-                                )
+                                if (first != lastShownPage) {
+                                    lastShownPage = first
+                                    pageIndicator.text = L(
+                                        "PDF · 第 ${first + 1} / $pageCount 页 · $formattedFileSize",
+                                        "PDF · Page ${first + 1} / $pageCount · $formattedFileSize",
+                                    )
+                                }
                             }
                         },
                     )
@@ -1172,7 +1205,7 @@ object AttachmentMediaPreview {
                 }
                 val openPill = makeActionPillButton(activity, AppIcon.FOLDER_OUTPUT, L("外部打开", "Open")) {
                     if (!openAttachmentExternally(activity, att.copy(uriString = Uri.fromFile(file).toString()), useChooser = true)) {
-                        Toast.makeText(activity, L("未找到可打开 PDF 的外部应用", "No external PDF app found"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(activity, L("未找到可打开 PDF 的外部应用", "No external PDF app found"))
                     }
                 }
                 bottomActions.addView(savePill, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = activity.dp(8f) })
@@ -1192,16 +1225,19 @@ object AttachmentMediaPreview {
                     WindowCompat.setDecorFitsSystemWindows(this, false)
                     setBackgroundDrawable(ColorDrawable(p.bgPrimary))
                     setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, root)
                 }
             }
         }
         dialog.setOnDismissListener {
             closed.set(true)
-            synchronized(renderLock) {
-                runCatching { renderer.close() }
-                runCatching { pfd.close() }
-            }
             pageCache.evictAll()
+            pdfRenderExecutor.execute {
+                synchronized(renderLock) {
+                    runCatching { renderer.close() }
+                    runCatching { pfd.close() }
+                }
+            }
         }
         dialog.show()
     }
@@ -1273,7 +1309,6 @@ object AttachmentMediaPreview {
             background = roundedBg(p.accent, activity.dpF(24f))
             addView(playIconIv, FrameLayout.LayoutParams(activity.dp(20f), activity.dp(20f), Gravity.CENTER))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 val mp = mediaPlayer ?: return@setOnClickListener
                 if (!isPrepared) return@setOnClickListener
                 if (mp.isPlaying) {
@@ -1287,7 +1322,6 @@ object AttachmentMediaPreview {
         }
 
         speedBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             speedIdx = (speedIdx + 1) % speeds.size
             val sp = speeds[speedIdx]
             speedBtn.text = if (sp == 1.0f || sp == 2.0f) "${sp.toInt()}.0x" else "${sp}x"
@@ -1418,7 +1452,7 @@ object AttachmentMediaPreview {
         actionRow.addView(
             makeActionPillButton(activity, AppIcon.FOLDER_OUTPUT, L("打开", "Open")) {
                 if (!openAttachmentExternally(activity, att.copy(uriString = Uri.fromFile(file).toString()), useChooser = true)) {
-                    Toast.makeText(activity, L("未找到外部应用", "No external app found"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(activity, L("未找到外部应用", "No external app found"))
                 }
             },
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f),
@@ -1429,6 +1463,7 @@ object AttachmentMediaPreview {
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setLayout((activity.resources.displayMetrics.widthPixels * 0.90f).roundToInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+            DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, card)
         }
         dialog.setOnDismissListener {
             mainHandler.removeCallbacks(tickRunnable)
@@ -1453,7 +1488,7 @@ object AttachmentMediaPreview {
                     seekBar.progress = 1000
                 }
                 setOnErrorListener { _, _, _ ->
-                    Toast.makeText(activity, L("音频无法内置播放，请点击「打开」使用外部应用", "Cannot play audio inline; tap Open for external app"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(activity, L("音频无法内置播放，请点击「打开」使用外部应用", "Cannot play audio inline; tap Open for external app"))
                     true
                 }
                 prepareAsync()
@@ -1529,7 +1564,7 @@ object AttachmentMediaPreview {
 
         val openPrimaryBtn = makeActionPillButton(activity, AppIcon.FOLDER_OUTPUT, L("用其他应用打开", "Open With App"), accent = true) {
             if (!openAttachmentExternally(activity, att.copy(uriString = Uri.fromFile(file).toString()), useChooser = true)) {
-                Toast.makeText(activity, L("未找到可打开 .${ext.lowercase(Locale.US)} 文件的应用，可先保存到下载目录", "No app found to open .${ext.lowercase(Locale.US)} files; you can save to Downloads"), Toast.LENGTH_LONG).show()
+                MiloToast.show(activity, L("未找到可打开 .${ext.lowercase(Locale.US)} 文件的应用，可先保存到下载目录", "No app found to open .${ext.lowercase(Locale.US)} files; you can save to Downloads"))
             }
         }
         card.addView(
@@ -1582,6 +1617,7 @@ object AttachmentMediaPreview {
         dialog.window?.apply {
             setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
             setLayout((activity.resources.displayMetrics.widthPixels * 0.88f).roundToInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+            DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, card)
         }
         dialog.show()
     }
@@ -1749,7 +1785,10 @@ object AttachmentMediaPreview {
         }
 
         val appCtx = imageView.context.applicationContext
-        decodeExecutor.execute {
+        val isLocalOnly = attachment.remotePath.isNullOrBlank() &&
+            attachment.uriString?.let { it.startsWith("file://") || it.startsWith("content://") } == true
+        val targetExecutor = if (isLocalOnly) decodeExecutor else networkDownloadExecutor
+        targetExecutor.execute {
             val (decoded, durationLabel) = decodeAttachmentBitmapAndDuration(
                 context = appCtx,
                 att = attachment,
@@ -1863,21 +1902,45 @@ object AttachmentMediaPreview {
         if (w <= 0 || h <= 0) return 0.0 to false
         val stepX = (w / 20).coerceAtLeast(1)
         val stepY = (h / 20).coerceAtLeast(1)
-        val samples = ArrayList<Double>(420)
-        var y = 0
-        while (y < h) {
-            var x = 0
-            while (x < w) {
-                val px = bmp.getPixel(x, y)
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                samples.add(r * 0.299 + g * 0.587 + b * 0.114)
-                x += stepX
+        val cols = (w + stepX - 1) / stepX
+        val rows = (h + stepY - 1) / stepY
+        val samples = DoubleArray(cols * rows)
+        var idx = 0
+        if (w.toLong() * h.toLong() <= 2_500_000L) {
+            val pixels = IntArray(w * h)
+            bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+            var y = 0
+            while (y < h) {
+                val rowBase = y * w
+                var x = 0
+                while (x < w) {
+                    val px = pixels[rowBase + x]
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    samples[idx++] = r * 0.299 + g * 0.587 + b * 0.114
+                    x += stepX
+                }
+                y += stepY
             }
-            y += stepY
+        } else {
+            val rowPixels = IntArray(w)
+            var y = 0
+            while (y < h) {
+                bmp.getPixels(rowPixels, 0, w, 0, y, w, 1)
+                var x = 0
+                while (x < w) {
+                    val px = rowPixels[x]
+                    val r = (px shr 16) and 0xFF
+                    val g = (px shr 8) and 0xFF
+                    val b = px and 0xFF
+                    samples[idx++] = r * 0.299 + g * 0.587 + b * 0.114
+                    x += stepX
+                }
+                y += stepY
+            }
         }
-        return scorePosterLumaSamples(samples.toDoubleArray())
+        return scorePosterLumaSamples(if (idx == samples.size) samples else samples.copyOf(idx))
     }
 
     private fun decodeAttachmentBitmapAndDuration(
@@ -1929,8 +1992,13 @@ object AttachmentMediaPreview {
                         }.getOrNull() ?: continue
                         val (score, ok) = scorePosterBitmap(candidate)
                         if (bestFrame == null || score > bestScore) {
+                            if (bestFrame != null && !bestFrame.isRecycled) {
+                                bestFrame.recycle()
+                            }
                             bestFrame = candidate
                             bestScore = score
+                        } else if (!candidate.isRecycled) {
+                            candidate.recycle()
                         }
                         if (ok) break
                     }
@@ -2004,7 +2072,11 @@ object AttachmentMediaPreview {
         val ratio = targetMax.toFloat() / curMax.toFloat()
         val dstW = (bmp.width * ratio).roundToInt().coerceAtLeast(1)
         val dstH = (bmp.height * ratio).roundToInt().coerceAtLeast(1)
-        return Bitmap.createScaledBitmap(bmp, dstW, dstH, true)
+        val scaled = Bitmap.createScaledBitmap(bmp, dstW, dstH, true)
+        if (scaled !== bmp && !bmp.isRecycled) {
+            bmp.recycle()
+        }
+        return scaled
     }
 
     private fun applyExifOrientationIfFile(uri: Uri, bmp: Bitmap): Bitmap {
@@ -2020,7 +2092,11 @@ object AttachmentMediaPreview {
             }
             if (deg == 0f) return bmp
             val m = Matrix().apply { postRotate(deg) }
-            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            val rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+            if (rotated !== bmp && !bmp.isRecycled) {
+                bmp.recycle()
+            }
+            rotated
         } catch (_: Throwable) {
             bmp
         }
@@ -2081,6 +2157,7 @@ object AttachmentMediaPreview {
                         isAppearanceLightStatusBars = false
                         isAppearanceLightNavigationBars = false
                     }
+                    DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, root)
                 }
             }
         }
@@ -2099,14 +2176,14 @@ object AttachmentMediaPreview {
         val titleView = TextView(activity).apply {
             textSize = 15f
             typeface = fontSemibold
-            setTextColor(0xFFF9FAFB.toInt())
+            setTextColor(0xFFECECEC.toInt())
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.MIDDLE
         }
         val indexPill = TextView(activity).apply {
             textSize = 12.5f
             typeface = fontMedium
-            setTextColor(0xFFF3F4F6.toInt())
+            setTextColor(0xFFECECEC.toInt())
             setPadding(activity.dp(10f), activity.dp(4f), activity.dp(10f), activity.dp(4f))
             background = roundedBg(0x38FFFFFF, activity.dpF(12f))
         }
@@ -2146,7 +2223,7 @@ object AttachmentMediaPreview {
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(0xFFFFFFFF.toInt())
             setPadding(activity.dp(12f), activity.dp(5f), activity.dp(12f), activity.dp(5f))
-            background = roundedBg(0xCC14161D.toInt(), activity.dpF(12f), activity.dp(0.75f).coerceAtLeast(1), 0x44FFFFFF)
+            background = roundedBg(0xCC171717.toInt(), activity.dpF(12f), activity.dp(0.75f).coerceAtLeast(1), 0x44FFFFFF)
             visibility = View.GONE
             gravity = Gravity.CENTER
         }
@@ -2165,14 +2242,14 @@ object AttachmentMediaPreview {
             text = "0:00"
             textSize = 12f
             typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(0xFFF3F4F6.toInt())
+            setTextColor(0xFFECECEC.toInt())
             minWidth = activity.dp(40f)
         }
         val videoDurTimeTv = TextView(activity).apply {
             text = "0:00"
             textSize = 12f
             typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(0xFFD1D5DB.toInt())
+            setTextColor(0xFFB4B4B4.toInt())
             minWidth = activity.dp(40f)
             gravity = Gravity.END
         }
@@ -2218,7 +2295,7 @@ object AttachmentMediaPreview {
             text = L("声音", "Sound")
             textSize = 12.5f
             typeface = fontMedium
-            setTextColor(0xFFF9FAFB.toInt())
+            setTextColor(0xFFECECEC.toInt())
             gravity = Gravity.CENTER
             minimumHeight = activity.dp(38f)
             setPadding(activity.dp(12f), activity.dp(6f), activity.dp(12f), activity.dp(6f))
@@ -2229,7 +2306,7 @@ object AttachmentMediaPreview {
             text = "1.0x"
             textSize = 12.5f
             typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(0xFFF9FAFB.toInt())
+            setTextColor(0xFFECECEC.toInt())
             gravity = Gravity.CENTER
             minimumHeight = activity.dp(38f)
             setPadding(activity.dp(12f), activity.dp(6f), activity.dp(12f), activity.dp(6f))
@@ -2240,7 +2317,7 @@ object AttachmentMediaPreview {
             text = "-10s"
             textSize = 12f
             typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(0xFFE5E7EB.toInt())
+            setTextColor(0xFFECECEC.toInt())
             gravity = Gravity.CENTER
             minimumHeight = activity.dp(38f)
             setPadding(activity.dp(10f), activity.dp(6f), activity.dp(10f), activity.dp(6f))
@@ -2251,7 +2328,7 @@ object AttachmentMediaPreview {
             text = "+10s"
             textSize = 12f
             typeface = android.graphics.Typeface.MONOSPACE
-            setTextColor(0xFFE5E7EB.toInt())
+            setTextColor(0xFFECECEC.toInt())
             gravity = Gravity.CENTER
             minimumHeight = activity.dp(38f)
             setPadding(activity.dp(10f), activity.dp(6f), activity.dp(10f), activity.dp(6f))
@@ -2282,7 +2359,7 @@ object AttachmentMediaPreview {
                 addView(
                     ImageView(activity).apply {
                         layoutParams = LinearLayout.LayoutParams(activity.dp(15f), activity.dp(15f)).apply { marginEnd = activity.dp(6f) }
-                        setImageDrawable(AppIconDrawable(icon, 0xFFF9FAFB.toInt(), activity.dpF(1.85f)))
+                        setImageDrawable(AppIconDrawable(icon, 0xFFECECEC.toInt(), activity.dpF(1.85f)))
                     },
                 )
                 addView(
@@ -2290,11 +2367,10 @@ object AttachmentMediaPreview {
                         text = label
                         textSize = 13.5f
                         typeface = fontMedium
-                        setTextColor(0xFFF9FAFB.toInt())
+                        setTextColor(0xFFECECEC.toInt())
                     },
                 )
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onTap()
                 }
             }
@@ -2322,7 +2398,7 @@ object AttachmentMediaPreview {
 
         fun launchShareWithUri(att: ComposerAttachment, contentUri: Uri?) {
             if (contentUri == null) {
-                Toast.makeText(activity, L("无法获取媒体文件以供分享", "Unable to access media file for sharing"), Toast.LENGTH_SHORT).show()
+                MiloToast.show(activity, L("无法获取媒体文件以供分享", "Unable to access media file for sharing"))
                 return
             }
             val sendIntent = Intent(Intent.ACTION_SEND).apply {
@@ -2334,77 +2410,84 @@ object AttachmentMediaPreview {
             runCatching {
                 activity.startActivity(Intent.createChooser(sendIntent, L("分享附件", "Share Attachment")))
             }.onFailure {
-                Toast.makeText(activity, L("未找到可用的分享应用", "No sharing app found"), Toast.LENGTH_SHORT).show()
+                MiloToast.show(activity, L("未找到可用的分享应用", "No sharing app found"))
             }
         }
 
         val saveBtn = makeDarkFooterBtn(AppIcon.FOLDER_INPUT, L("保存", "Save")) {
             val att = visualItems[currentIndex]
-            val localFile = resolveLocalFile(activity, att)
             val appCtx = activity.applicationContext
-            if (localFile != null) {
-                saveResolvedFileWithToast(activity, localFile, att)
-            } else {
-                Toast.makeText(activity, L("正在下载原文件以保存…", "Downloading original file to save…"), Toast.LENGTH_SHORT).show()
-                decodeExecutor.execute {
-                    val fetched = resolveOrDownloadFileBlocking(appCtx, att)
-                    val msg = if (fetched != null) {
-                        saveAttachmentToDeviceBlocking(appCtx, fetched, att).second
-                    } else {
-                        L("下载失败，无法保存到相册", "Download failed, cannot save to Gallery")
-                    }
+            networkDownloadExecutor.execute {
+                val localFile = resolveLocalFile(appCtx, att)
+                val targetFile = if (localFile != null) {
+                    localFile
+                } else {
                     mainHandler.post {
-                        if (!activity.isDestroyed) Toast.makeText(activity, msg, Toast.LENGTH_SHORT).show()
+                        if (!activity.isDestroyed) {
+                            MiloToast.show(activity, L("正在下载原文件以保存…", "Downloading original file to save…"))
+                        }
                     }
+                    resolveOrDownloadFileBlocking(appCtx, att)
+                }
+                val msg = if (targetFile != null) {
+                    saveAttachmentToDeviceBlocking(appCtx, targetFile, att).second
+                } else {
+                    L("下载失败，无法保存到相册", "Download failed, cannot save to Gallery")
+                }
+                mainHandler.post {
+                    if (!activity.isDestroyed) MiloToast.show(activity, msg)
                 }
             }
         }
         val shareBtn = makeDarkFooterBtn(AppIcon.SHARE, L("分享", "Share")) {
             val att = visualItems[currentIndex]
-            val localFile = resolveLocalFile(activity, att)
             val rawUri = att.uriString?.trim().orEmpty()
             val uri = rawUri.takeIf { it.isNotEmpty() }?.let { Uri.parse(it) }
-            when {
-                localFile != null -> {
-                    val contentUri = runCatching {
-                        FileProvider.getUriForFile(activity, "${activity.packageName}.fileprovider", localFile)
-                    }.getOrNull()
-                    launchShareWithUri(att, contentUri)
-                }
-                uri != null && uri.scheme == "content" -> launchShareWithUri(att, uri)
-                else -> {
-                    Toast.makeText(activity, L("正在下载附件以便分享…", "Downloading attachment to share…"), Toast.LENGTH_SHORT).show()
-                    val appCtx = activity.applicationContext
-                    decodeExecutor.execute {
-                        val fetched = resolveOrDownloadFileBlocking(appCtx, att)
-                        val fetchedUri = fetched?.let {
-                            runCatching { FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", it) }.getOrNull()
-                        }
-                        mainHandler.post {
-                            if (!activity.isDestroyed) launchShareWithUri(att, fetchedUri)
+            if (uri != null && uri.scheme == "content") {
+                launchShareWithUri(att, uri)
+                return@makeDarkFooterBtn
+            }
+            val appCtx = activity.applicationContext
+            networkDownloadExecutor.execute {
+                val localFile = resolveLocalFile(appCtx, att)
+                val resolved = if (localFile != null) {
+                    localFile
+                } else {
+                    mainHandler.post {
+                        if (!activity.isDestroyed) {
+                            MiloToast.show(activity, L("正在下载附件以便分享…", "Downloading attachment to share…"))
                         }
                     }
+                    resolveOrDownloadFileBlocking(appCtx, att)
+                }
+                val fetchedUri = resolved?.let {
+                    runCatching { FileProvider.getUriForFile(appCtx, "${appCtx.packageName}.fileprovider", it) }.getOrNull()
+                }
+                mainHandler.post {
+                    if (!activity.isDestroyed) launchShareWithUri(att, fetchedUri)
                 }
             }
         }
         val openExtBtn = makeDarkFooterBtn(AppIcon.FOLDER_OUTPUT, L("打开", "Open")) {
             val att = visualItems[currentIndex]
             activeVideoPage?.pausePlayback()
-            val localFile = resolveLocalFile(activity, att)
-            if (localFile != null) {
-                if (!openAttachmentExternally(activity, att.copy(uriString = Uri.fromFile(localFile).toString()), useChooser = true)) {
-                    Toast.makeText(activity, L("未找到外部应用", "No external app found"), Toast.LENGTH_SHORT).show()
-                }
-            } else {
-                Toast.makeText(activity, L("正在下载原文件…", "Downloading original file…"), Toast.LENGTH_SHORT).show()
-                val appCtx = activity.applicationContext
-                decodeExecutor.execute {
-                    val fetched = resolveOrDownloadFileBlocking(appCtx, att)
+            val appCtx = activity.applicationContext
+            networkDownloadExecutor.execute {
+                val localFile = resolveLocalFile(appCtx, att)
+                val fetched = if (localFile != null) {
+                    localFile
+                } else {
                     mainHandler.post {
-                        if (activity.isDestroyed) return@post
-                        if (fetched == null || !openAttachmentExternally(activity, att.copy(uriString = Uri.fromFile(fetched).toString()), useChooser = true)) {
-                            Toast.makeText(activity, L("无法在外部打开该媒体", "Unable to open media externally"), Toast.LENGTH_SHORT).show()
+                        if (!activity.isDestroyed) {
+                            MiloToast.show(activity, L("正在下载原文件…", "Downloading original file…"))
                         }
+                    }
+                    resolveOrDownloadFileBlocking(appCtx, att)
+                }
+                mainHandler.post {
+                    if (activity.isDestroyed) return@post
+                    if (fetched == null || !openAttachmentExternally(activity, att.copy(uriString = Uri.fromFile(fetched).toString()), useChooser = true)) {
+                        MiloToast.show(activity, L("无法在外部打开该媒体", "Unable to open media externally"))
                     }
                 }
             }
@@ -2427,8 +2510,8 @@ object AttachmentMediaPreview {
                 if (animate) {
                     topBar.animate().cancel()
                     bottomContainer.animate().cancel()
-                    topBar.animate().alpha(1f).setDuration(160L).start()
-                    bottomContainer.animate().alpha(1f).setDuration(160L).start()
+                    topBar.animate().alpha(1f).setDuration(MiloMotion.QUICK_MS).setInterpolator(MiloMotion.EASE_OUT).start()
+                    bottomContainer.animate().alpha(1f).setDuration(MiloMotion.QUICK_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                 } else {
                     topBar.alpha = 1f
                     bottomContainer.alpha = 1f
@@ -2440,10 +2523,10 @@ object AttachmentMediaPreview {
                 if (animate) {
                     topBar.animate().cancel()
                     bottomContainer.animate().cancel()
-                    topBar.animate().alpha(0f).setDuration(160L).withEndAction {
+                    topBar.animate().alpha(0f).setDuration(MiloMotion.QUICK_MS).setInterpolator(MiloMotion.EASE_OUT).withEndAction {
                         if (!chromeVisible) topBar.visibility = View.GONE
                     }.start()
-                    bottomContainer.animate().alpha(0f).setDuration(160L).withEndAction {
+                    bottomContainer.animate().alpha(0f).setDuration(MiloMotion.QUICK_MS).setInterpolator(MiloMotion.EASE_OUT).withEndAction {
                         if (!chromeVisible) bottomContainer.visibility = View.GONE
                     }.start()
                 } else {
@@ -2499,32 +2582,27 @@ object AttachmentMediaPreview {
         }
 
         videoPlayPauseBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             activeVideoPage?.togglePlayPause()
             updateVideoHudControls(activeVideoPage)
             scheduleAutoHideIfPlaying()
         }
         videoSeekBackBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             activeVideoPage?.seekRelativeMs(-10_000)
             updateVideoHudControls(activeVideoPage)
             scheduleAutoHideIfPlaying()
         }
         videoSeekFwdBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             activeVideoPage?.seekRelativeMs(10_000)
             updateVideoHudControls(activeVideoPage)
             scheduleAutoHideIfPlaying()
         }
         videoMuteBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             isMuted = !isMuted
             activeVideoPage?.setMuted(isMuted)
             updateVideoHudControls(activeVideoPage)
             scheduleAutoHideIfPlaying()
         }
         videoSpeedBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             currentSpeedIndex = (currentSpeedIndex + 1) % playbackSpeeds.size
             activeVideoPage?.setSpeed(playbackSpeeds[currentSpeedIndex])
             updateVideoHudControls(activeVideoPage)
@@ -2691,14 +2769,14 @@ object AttachmentMediaPreview {
                         orientation = LinearLayout.VERTICAL
                         gravity = Gravity.CENTER_HORIZONTAL
                         setPadding(activity.dp(18f), activity.dp(12f), activity.dp(18f), activity.dp(12f))
-                        background = roundedBg(0xCC111318.toInt(), activity.dpF(16f), activity.dp(0.75f).coerceAtLeast(1), 0x33FFFFFF)
+                        background = roundedBg(0xCC171717.toInt(), activity.dpF(16f), activity.dp(0.75f).coerceAtLeast(1), 0x33FFFFFF)
                         visibility = View.GONE
                     }
                     val statusLabel = TextView(activity).apply {
                         text = L("正在加载高清图片…", "Loading high-res image…")
                         textSize = 13f
                         typeface = fontMedium
-                        setTextColor(0xFFE5E7EB.toInt())
+                        setTextColor(0xFFECECEC.toInt())
                     }
                     val statusProgress = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
                         max = 100
@@ -2793,7 +2871,6 @@ object AttachmentMediaPreview {
                         val snapView = snapHelper.findSnapView(layoutManager) ?: return
                         val pos = layoutManager.getPosition(snapView)
                         if (pos != RecyclerView.NO_POSITION && pos != currentIndex) {
-                            HapticsEngine.selectionTick(recyclerView)
                             onPageActivated(pos, autoPlayVideo = true)
                         }
                     }
@@ -2808,18 +2885,15 @@ object AttachmentMediaPreview {
 
         prevBtn.setOnClickListener {
             if (currentIndex > 0) {
-                HapticsEngine.selectionTick(it)
                 pager.smoothScrollToPosition(currentIndex - 1)
             }
         }
         nextBtn.setOnClickListener {
             if (currentIndex < visualItems.lastIndex) {
-                HapticsEngine.selectionTick(it)
                 pager.smoothScrollToPosition(currentIndex + 1)
             }
         }
         closeCircle.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             dismissWithAnimation()
         }
 
@@ -2965,8 +3039,8 @@ object AttachmentMediaPreview {
                             .alpha(0f)
                             .scaleX(0.76f)
                             .scaleY(0.76f)
-                            .setDuration(170L)
-                            .setInterpolator(DecelerateInterpolator())
+                            .setDuration(MiloMotion.QUICK_MS)
+                            .setInterpolator(MiloMotion.EASE_OUT)
                             .withEndAction { onDismissTriggered() }
                             .start()
                     } else {
@@ -2975,8 +3049,8 @@ object AttachmentMediaPreview {
                             .translationY(0f)
                             .scaleX(1f)
                             .scaleY(1f)
-                            .setDuration(200L)
-                            .setInterpolator(DecelerateInterpolator())
+                            .setDuration(MiloMotion.STANDARD_MS)
+                            .setInterpolator(MiloMotion.EASE_OUT)
                             .withEndAction { onDragSettled() }
                             .start()
                     }
@@ -3036,7 +3110,6 @@ object AttachmentMediaPreview {
                 },
             )
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 togglePlayPause()
             }
         }
@@ -3045,21 +3118,21 @@ object AttachmentMediaPreview {
             typeface = fontSemibold
             setTextColor(0xFFFFFFFF.toInt())
             setPadding(activity.dp(16f), activity.dp(8f), activity.dp(16f), activity.dp(8f))
-            background = roundedBg(0xCC111318.toInt(), activity.dpF(18f), activity.dp(0.75f).coerceAtLeast(1), 0x44FFFFFF)
+            background = roundedBg(0xCC171717.toInt(), activity.dpF(18f), activity.dp(0.75f).coerceAtLeast(1), 0x44FFFFFF)
             visibility = View.GONE
         }
         private val statusBox = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setPadding(activity.dp(18f), activity.dp(12f), activity.dp(18f), activity.dp(12f))
-            background = roundedBg(0xCC111318.toInt(), activity.dpF(16f), activity.dp(0.75f).coerceAtLeast(1), 0x33FFFFFF)
+            background = roundedBg(0xCC171717.toInt(), activity.dpF(16f), activity.dp(0.75f).coerceAtLeast(1), 0x33FFFFFF)
             visibility = View.GONE
         }
         private val statusLabel = TextView(activity).apply {
             text = L("正在缓冲视频…", "Buffering video…")
             textSize = 13f
             typeface = fontMedium
-            setTextColor(0xFFE5E7EB.toInt())
+            setTextColor(0xFFECECEC.toInt())
         }
         private val statusProgress = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
@@ -3077,7 +3150,7 @@ object AttachmentMediaPreview {
         }
 
         private val hideFeedbackRunnable = Runnable {
-            seekFeedbackPill.animate().alpha(0f).setDuration(180L).withEndAction {
+            seekFeedbackPill.animate().alpha(0f).setDuration(MiloMotion.STANDARD_MS).setInterpolator(MiloMotion.EASE_OUT).withEndAction {
                 seekFeedbackPill.visibility = View.GONE
                 seekFeedbackPill.alpha = 1f
             }.start()
@@ -3213,11 +3286,11 @@ object AttachmentMediaPreview {
             wantAutoPlay = true
             if (isLoadingVideo) return
 
-            val immediateLocal = resolveLocalFile(activity, att)?.let { Uri.fromFile(it) }
+            val cachedOrContent = resolvedLocalUri
                 ?: att.uriString?.takeIf { it.startsWith("content://") }?.let { Uri.parse(it) }
-            if (immediateLocal != null) {
-                resolvedLocalUri = immediateLocal
-                prepareMediaPlayer(immediateLocal)
+            if (cachedOrContent != null) {
+                resolvedLocalUri = cachedOrContent
+                prepareMediaPlayer(cachedOrContent)
                 return
             }
 
@@ -3238,9 +3311,29 @@ object AttachmentMediaPreview {
                 statusBox.visibility = View.GONE
                 centerPlayBadge.visibility = View.VISIBLE
             }
-            statusBox.visibility = View.VISIBLE
             val appCtx = activity.applicationContext
-            decodeExecutor.execute {
+            networkDownloadExecutor.execute {
+                val existingLocal = resolveLocalFile(appCtx, att)
+                if (existingLocal != null) {
+                    val localUri = Uri.fromFile(existingLocal)
+                    mainHandler.post {
+                        if (activity.isDestroyed || boundAttachment?.id != att.id) return@post
+                        isLoadingVideo = false
+                        statusBox.visibility = View.GONE
+                        if (dlCancel.get()) {
+                            centerPlayBadge.visibility = View.VISIBLE
+                            return@post
+                        }
+                        resolvedLocalUri = localUri
+                        prepareMediaPlayer(localUri)
+                    }
+                    return@execute
+                }
+                mainHandler.post {
+                    if (!dlCancel.get() && !activity.isDestroyed && boundAttachment?.id == att.id && isLoadingVideo) {
+                        statusBox.visibility = View.VISIBLE
+                    }
+                }
                 val localFile = resolveOrDownloadFileBlocking(appCtx, att, cancelFlag = dlCancel) { recv, total ->
                     mainHandler.post {
                         if (dlCancel.get() || activity.isDestroyed || boundAttachment?.id != att.id) return@post
@@ -3270,7 +3363,7 @@ object AttachmentMediaPreview {
                     }
                     if (localFile == null) {
                         centerPlayBadge.visibility = View.VISIBLE
-                        Toast.makeText(activity, L("无法获取视频文件，请检查网络连接", "Unable to load video file"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(activity, L("无法获取视频文件，请检查网络连接", "Unable to load video file"))
                         return@post
                     }
                     val uri = Uri.fromFile(localFile)
@@ -3334,7 +3427,7 @@ object AttachmentMediaPreview {
                         posterView.visibility = View.VISIBLE
                         textureView.visibility = View.INVISIBLE
                         centerPlayBadge.visibility = View.VISIBLE
-                        Toast.makeText(activity, L("内置播放器无法解码此视频，可点右下角「打开」使用系统播放器", "Cannot decode video inline; tap Open to use an external player"), Toast.LENGTH_LONG).show()
+                        MiloToast.show(activity, L("内置播放器无法解码此视频，可点右下角「打开」使用系统播放器", "Cannot decode video inline; tap Open to use an external player"))
                         onPlaybackStateChanged()
                         true
                     }
@@ -3345,7 +3438,7 @@ object AttachmentMediaPreview {
                 posterView.visibility = View.VISIBLE
                 textureView.visibility = View.INVISIBLE
                 centerPlayBadge.visibility = View.VISIBLE
-                Toast.makeText(activity, L("视频无法播放", "Cannot play video"), Toast.LENGTH_SHORT).show()
+                MiloToast.show(activity, L("视频无法播放", "Cannot play video"))
             }
         }
 
@@ -3627,7 +3720,7 @@ object AttachmentMediaPreview {
             }
             zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
                 duration = durationMs
-                interpolator = DecelerateInterpolator()
+                interpolator = MiloMotion.EASE_OUT
                 addUpdateListener { anim ->
                     val t = anim.animatedValue as Float
                     currentScale = startScale + (endScale - startScale) * t

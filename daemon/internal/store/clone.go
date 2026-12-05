@@ -351,6 +351,10 @@ func cloneProviderSubs(in []proto.ProviderSubscription) []proto.ProviderSubscrip
 			copy(qw, p.QuotaWindows)
 			p.QuotaWindows = qw
 		}
+		if p.UsageStats != nil {
+			cp := *p.UsageStats
+			p.UsageStats = &cp
+		}
 		out[i] = p
 	}
 	return out
@@ -505,6 +509,78 @@ func CloneBotContact(b proto.BotContact) proto.BotContact {
 
 func CloneBotConv(c proto.BotConversation) proto.BotConversation {
 	return cloneBotConv(c)
+}
+
+func CloneSettings(s proto.ExecutionSettings) proto.ExecutionSettings {
+	return cloneSettings(s)
+}
+
+func CloneModelCatalog(in []proto.ModelOption) []proto.ModelOption {
+	return cloneModelCatalog(in)
+}
+
+func CloneProviderSubs(in []proto.ProviderSubscription) []proto.ProviderSubscription {
+	return cloneProviderSubs(in)
+}
+
+func CloneProviderConfigs(in map[string]proto.ProviderUserConfig) map[string]proto.ProviderUserConfig {
+	return cloneProviderConfigs(in)
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneStringInt64Map(in map[string]int64) map[string]int64 {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]int64, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneDiskState(d *DiskState) DiskState {
+	out := *d
+	out.DeviceTokens = cloneStringMap(d.DeviceTokens)
+	out.ApprovalAckCodes = cloneStringMap(d.ApprovalAckCodes)
+	out.ApprovalAckExpiresAt = cloneStringInt64Map(d.ApprovalAckExpiresAt)
+	if d.PairedDevices != nil {
+		pd := make([]proto.PairedDevice, len(d.PairedDevices))
+		copy(pd, d.PairedDevices)
+		out.PairedDevices = pd
+	}
+	out.Projects = cloneProjects(d.Projects)
+	out.Sessions = cloneSessions(d.Sessions)
+	out.Bots = cloneBotContacts(d.Bots)
+	out.BotConversations = cloneBotConvs(d.BotConversations)
+	out.ScheduledTasks = cloneScheduledTasks(d.ScheduledTasks)
+	out.ProviderSubscriptions = cloneProviderSubs(d.ProviderSubscriptions)
+	out.ModelCatalog = cloneModelCatalog(d.ModelCatalog)
+	if d.ConnectedHosts != nil {
+		ch := make([]proto.ConnectedHost, len(d.ConnectedHosts))
+		copy(ch, d.ConnectedHosts)
+		out.ConnectedHosts = ch
+	}
+	out.Settings = cloneSettings(d.Settings)
+	out.Plugins = clonePlugins(d.Plugins)
+	out.ProviderConfigs = cloneProviderConfigs(d.ProviderConfigs)
+	out.StudioArtworks = cloneStudioArtworks(d.StudioArtworks)
+	if d.ProviderUsageDaily != nil {
+		pu := make([]proto.ProviderUsageBucket, len(d.ProviderUsageDaily))
+		copy(pu, d.ProviderUsageDaily)
+		out.ProviderUsageDaily = pu
+	}
+	return out
 }
 
 func isEmptyDeltaPatch(p proto.DeltaPatch) bool {

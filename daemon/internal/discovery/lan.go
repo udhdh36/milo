@@ -65,12 +65,161 @@ type TailscaleInfo struct {
 	Endpoints []string `json:"endpoints,omitempty"`
 }
 
-var (
-	tsCacheMu      sync.Mutex
-	tsCacheAt      time.Time
-	tsCachePort    int
-	tsCacheVal     TailscaleInfo
+type tailscaleRawState struct {
+	installed bool
+	running   bool
+	selfIP    string
+	dnsName   string
+	ips       []string
+}
+
+type addrRawState struct {
+	lan        []string
+	tailscale  []string
+	virtualLAN []string
+}
+
+const (
+	tailscaleCacheTTL = 30 * time.Second
+	addrCacheTTL      = 15 * time.Second
 )
+
+var (
+	tsCacheMu         sync.Mutex
+	tsCacheAt         time.Time
+	tsCachePopulated  bool
+	tsCacheRefreshing bool
+	tsCacheRaw        tailscaleRawState
+
+	addrCacheMu         sync.Mutex
+	addrCacheAt         time.Time
+	addrCachePopulated  bool
+	addrCacheRefreshing bool
+	addrCacheRaw        addrRawState
+)
+
+// WarmAsync triggers non-blocking background warmup of network interface and Tailscale caches
+// so callers holding locks (e.g. store hostInfo snapshots) never stall on OS probes.
+func WarmAsync() {
+	addrCacheMu.Lock()
+	needAddr := !addrCachePopulated && !addrCacheRefreshing
+	if needAddr {
+		addrCacheRefreshing = true
+	}
+	addrCacheMu.Unlock()
+	if needAddr {
+		go refreshAddrCache()
+	}
+
+	tsCacheMu.Lock()
+	needTS := !tsCachePopulated && !tsCacheRefreshing
+	if needTS {
+		tsCacheRefreshing = true
+	}
+	tsCacheMu.Unlock()
+	if needTS {
+		go refreshTailscaleCache()
+	}
+}
+
+func formatTailscaleInfo(raw tailscaleRawState, port int) TailscaleInfo {
+	out := TailscaleInfo{
+		Installed: raw.installed,
+		Running:   raw.running,
+		SelfIP:    raw.selfIP,
+		DNSName:   raw.dnsName,
+	}
+	if raw.running {
+		eps := make([]string, 0, len(raw.ips)+1)
+		for _, ip := range raw.ips {
+			eps = append(eps, fmt.Sprintf("ws://%s:%d/ws", ip, port))
+		}
+		if raw.dnsName != "" {
+			// Prefer direct daemon port over unverified port-443 Tailscale Serve.
+			eps = append(eps, fmt.Sprintf("ws://%s:%d/ws", raw.dnsName, port))
+		}
+		out.Endpoints = eps
+	}
+	return out
+}
+
+func probeTailscaleRaw() tailscaleRawState {
+	var out tailscaleRawState
+	cliStatusParsed := false
+	bin, err := exec.LookPath("tailscale")
+	if err != nil {
+		// Check macOS Tailscale app bundle and common Linux/Snap install paths
+		for _, cand := range []string{
+			"/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+			"/usr/bin/tailscale",
+			"/usr/sbin/tailscale",
+			"/usr/local/bin/tailscale",
+			"/snap/bin/tailscale",
+		} {
+			if st, stErr := os.Stat(cand); stErr == nil && !st.IsDir() {
+				bin = cand
+				break
+			}
+		}
+	}
+	if bin != "" {
+		out.installed = true
+		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
+		raw, rErr := exec.CommandContext(ctx, bin, "status", "--json").Output()
+		cancel()
+		if rErr == nil && len(raw) > 0 {
+			var doc struct {
+				BackendState string `json:"BackendState"`
+				Self         struct {
+					DNSName      string   `json:"DNSName"`
+					TailscaleIPs []string `json:"TailscaleIPs"`
+				} `json:"Self"`
+			}
+			if json.Unmarshal(raw, &doc) == nil {
+				cliStatusParsed = true
+				out.running = strings.EqualFold(doc.BackendState, "Running")
+				if out.running {
+					for _, ipStr := range doc.Self.TailscaleIPs {
+						ip := net.ParseIP(strings.TrimSpace(ipStr))
+						if ip != nil && ip.To4() != nil {
+							s := ip.String()
+							if out.selfIP == "" {
+								out.selfIP = s
+							}
+							out.ips = append(out.ips, s)
+						}
+					}
+					dns := strings.TrimSuffix(strings.TrimSpace(doc.Self.DNSName), ".")
+					if dns != "" {
+						out.dnsName = dns
+					}
+				}
+			}
+		}
+	}
+	// Fallback: include any 100.64.0.0/10 interface IP only when tailscale CLI wasn't available/parsed.
+	if !cliStatusParsed && len(out.ips) == 0 {
+		rawAddrs := getCachedAddrsRaw()
+		for _, ipStr := range rawAddrs.tailscale {
+			out.running = true
+			out.ips = append(out.ips, ipStr)
+			if out.selfIP == "" {
+				out.selfIP = ipStr
+			}
+		}
+	}
+	return out
+}
+
+func refreshTailscaleCache() {
+	raw := probeTailscaleRaw()
+	tsCacheMu.Lock()
+	tsCacheRaw = raw
+	tsCacheAt = time.Now()
+	tsCachePopulated = true
+	tsCacheRefreshing = false
+	tsCacheMu.Unlock()
+}
 
 // IsLoopbackListenAddr reports whether addr binds exclusively to a loopback interface
 // (e.g. 127.0.0.1:8787, localhost:8787, [::1]:8787). Empty addr or wildcard hosts return false.
@@ -101,106 +250,64 @@ var tailscaleCGNAT = func() *net.IPNet {
 	return n
 }()
 
-// DetectTailscaleStatus queries the local tailscale CLI (cached 10s) to discover
-// 100.64.0.0/10 Tailnet IPv4 and MagicDNS endpoints for private-mesh direct mobile access.
+// DetectTailscaleStatus queries the local tailscale CLI via a stale-while-revalidate cache
+// so callers (including store snapshots under mutex) NEVER block on a 700ms subprocess.
 func DetectTailscaleStatus(port int) TailscaleInfo {
 	tsCacheMu.Lock()
-	if tsCachePort == port && time.Since(tsCacheAt) < 10*time.Second {
-		cached := tsCacheVal
-		tsCacheMu.Unlock()
-		return cached
+	populated := tsCachePopulated
+	raw := tsCacheRaw
+	stale := !populated || time.Since(tsCacheAt) >= tailscaleCacheTTL
+	trigger := stale && !tsCacheRefreshing
+	if trigger {
+		tsCacheRefreshing = true
 	}
 	tsCacheMu.Unlock()
 
-	var out TailscaleInfo
-	cliStatusParsed := false
-	bin, err := exec.LookPath("tailscale")
-	if err != nil {
-		// Also check macOS Tailscale app bundle CLI path
-		macBin := "/Applications/Tailscale.app/Contents/MacOS/Tailscale"
-		if _, stErr := os.Stat(macBin); stErr == nil {
-			bin = macBin
-		}
+	if trigger {
+		go refreshTailscaleCache()
 	}
-	if bin != "" {
-		out.Installed = true
-		ctx, cancel := context.WithTimeout(context.Background(), 700*time.Millisecond)
-		raw, rErr := exec.CommandContext(ctx, bin, "status", "--json").Output()
-		cancel()
-		if rErr == nil && len(raw) > 0 {
-			var doc struct {
-				BackendState string `json:"BackendState"`
-				Self         struct {
-					DNSName      string   `json:"DNSName"`
-					TailscaleIPs []string `json:"TailscaleIPs"`
-				} `json:"Self"`
-			}
-			if json.Unmarshal(raw, &doc) == nil {
-				cliStatusParsed = true
-				out.Running = strings.EqualFold(doc.BackendState, "Running")
-				if out.Running {
-					for _, ipStr := range doc.Self.TailscaleIPs {
-						ip := net.ParseIP(strings.TrimSpace(ipStr))
-						if ip != nil && ip.To4() != nil {
-							if out.SelfIP == "" {
-								out.SelfIP = ip.String()
-							}
-							out.Endpoints = append(out.Endpoints, fmt.Sprintf("ws://%s:%d/ws", ip.String(), port))
-						}
-					}
-					dns := strings.TrimSuffix(strings.TrimSpace(doc.Self.DNSName), ".")
-					if dns != "" {
-						out.DNSName = dns
-						// Prefer direct daemon port over unverified port-443 Tailscale Serve.
-						out.Endpoints = append(out.Endpoints, fmt.Sprintf("ws://%s:%d/ws", dns, port))
-					}
-				}
-			}
-		}
+	if populated {
+		return formatTailscaleInfo(raw, port)
 	}
-	// Fallback: include any 100.64.0.0/10 interface IP only when tailscale CLI wasn't available/parsed.
-	if !cliStatusParsed && len(out.Endpoints) == 0 && tailscaleCGNAT != nil {
-		for _, ep := range EnumerateAddresses(port) {
-			hostPart := strings.TrimPrefix(ep, "ws://")
-			hostPart = strings.TrimSuffix(hostPart, "/ws")
-			h, _, splitErr := net.SplitHostPort(hostPart)
-			if splitErr != nil {
-				continue
-			}
-			ip := net.ParseIP(h)
-			if ip == nil || ip.To4() == nil || !tailscaleCGNAT.Contains(ip) {
-				continue
-			}
-			out.Running = true
-			out.Endpoints = append(out.Endpoints, ep)
-			if out.SelfIP == "" {
-				out.SelfIP = ip.String()
-			}
-		}
+	// Cold-start non-blocking fallback: synthesize from cached 100.64.0.0/10 interfaces while
+	// the background tailscale CLI probe populates MagicDNS + Installed status.
+	var fallback tailscaleRawState
+	addrCacheMu.Lock()
+	addrReady := addrCachePopulated
+	tsIPs := addrCacheRaw.tailscale
+	addrCacheMu.Unlock()
+	if addrReady && len(tsIPs) > 0 {
+		fallback.running = true
+		fallback.selfIP = tsIPs[0]
+		fallback.ips = tsIPs
 	}
-
-	tsCacheMu.Lock()
-	tsCacheAt = time.Now()
-	tsCachePort = port
-	tsCacheVal = out
-	tsCacheMu.Unlock()
-	return out
+	return formatTailscaleInfo(fallback, port)
 }
 
-// EnumerateAddresses lists 127.0.0.1, LAN IPv4 addresses, and Tailscale 100.64.0.0/10 addresses.
-func EnumerateAddresses(port int) []string {
-	var lan []string
-	var tailscale []string
+func isVirtualBridgeInterfaceName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for _, prefix := range []string{
+		"docker", "br-", "virbr", "veth", "cni", "podman", "flannel", "cali",
+		"lxdbr", "incusbr", "vboxnet", "vmnet", "awdl", "llw", "anpi", "utun",
+		"wg", "tun", "tap", "kube-", "cilium",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func probeAddrsRaw() addrRawState {
+	var out addrRawState
 	seen := map[string]bool{}
-
-	_, tsNet, _ := net.ParseCIDR("100.64.0.0/10")
-
 	ifaces, err := net.Interfaces()
 	if err == nil {
 		for _, iface := range ifaces {
 			if (iface.Flags&net.FlagUp) == 0 || (iface.Flags&net.FlagLoopback) != 0 {
 				continue
 			}
+			isVirt := isVirtualBridgeInterfaceName(iface.Name)
 			addrs, err := iface.Addrs()
 			if err != nil {
 				continue
@@ -214,23 +321,80 @@ func EnumerateAddresses(port int) []string {
 				if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() {
 					continue
 				}
-				ep := fmt.Sprintf("ws://%s:%d/ws", ip4.String(), port)
-				if seen[ep] {
+				ipStr := ip4.String()
+				if seen[ipStr] {
 					continue
 				}
-				seen[ep] = true
-				if tsNet != nil && tsNet.Contains(ip4) {
-					tailscale = append(tailscale, ep)
+				seen[ipStr] = true
+				if tailscaleCGNAT != nil && tailscaleCGNAT.Contains(ip4) {
+					out.tailscale = append(out.tailscale, ipStr)
+				} else if isVirt {
+					out.virtualLAN = append(out.virtualLAN, ipStr)
 				} else {
-					lan = append(lan, ep)
+					out.lan = append(out.lan, ipStr)
 				}
 			}
 		}
 	}
+	return out
+}
 
-	out := make([]string, 0, len(lan)+len(tailscale)+1)
-	out = append(out, lan...)
-	out = append(out, tailscale...)
+func refreshAddrCache() {
+	raw := probeAddrsRaw()
+	addrCacheMu.Lock()
+	addrCacheRaw = raw
+	addrCacheAt = time.Now()
+	addrCachePopulated = true
+	addrCacheRefreshing = false
+	addrCacheMu.Unlock()
+}
+
+func getCachedAddrsRaw() addrRawState {
+	addrCacheMu.Lock()
+	populated := addrCachePopulated
+	raw := addrCacheRaw
+	stale := !populated || time.Since(addrCacheAt) >= addrCacheTTL
+	trigger := populated && stale && !addrCacheRefreshing
+	if trigger {
+		addrCacheRefreshing = true
+	}
+	addrCacheMu.Unlock()
+
+	if populated {
+		if trigger {
+			go refreshAddrCache()
+		}
+		return raw
+	}
+	// First cold call: probe once synchronously (<1ms) so initial LAN addresses are immediately available.
+	raw = probeAddrsRaw()
+	addrCacheMu.Lock()
+	addrCacheRaw = raw
+	addrCacheAt = time.Now()
+	addrCachePopulated = true
+	addrCacheRefreshing = false
+	addrCacheMu.Unlock()
+	return raw
+}
+
+// EnumerateAddresses lists LAN IPv4 addresses, Tailscale 100.64.0.0/10 addresses, and 127.0.0.1.
+// Virtual container/VM bridge interfaces (docker0, br-*, virbr*, veth*, etc.) are deprioritized
+// behind real LAN NICs so pairing QR codes always prioritize reachable host LAN addresses.
+// Uses stale-while-revalidate caching so repeated calls never block on net.Interfaces().
+func EnumerateAddresses(port int) []string {
+	raw := getCachedAddrsRaw()
+	out := make([]string, 0, len(raw.lan)+len(raw.tailscale)+len(raw.virtualLAN)+1)
+	for _, ip := range raw.lan {
+		out = append(out, fmt.Sprintf("ws://%s:%d/ws", ip, port))
+	}
+	for _, ip := range raw.tailscale {
+		out = append(out, fmt.Sprintf("ws://%s:%d/ws", ip, port))
+	}
+	if len(raw.lan) == 0 {
+		for _, ip := range raw.virtualLAN {
+			out = append(out, fmt.Sprintf("ws://%s:%d/ws", ip, port))
+		}
+	}
 	out = append(out, fmt.Sprintf("ws://127.0.0.1:%d/ws", port))
 	return out
 }
@@ -294,21 +458,63 @@ func StartAdvertiser(ctx context.Context, info proto.HostInfo) *Advertiser {
 		}()
 	}
 
-	// 2. macOS Bonjour registration via native dns-sd (zero external deps).
-	// Skip Bonjour registration when bound exclusively to loopback (e.g. unit/integration tests).
-	// Wrap via stdin-EOF parent-death pipe so dns-sd terminates even if milod receives SIGKILL.
-	if !loopbackOnly && runtime.GOOS == "darwin" {
-		if path, lErr := exec.LookPath("dns-sd"); lErr == nil {
-			dnsArgs := []string{
-				"-R",
-				"Milo-" + info.Name,
-				"_milo._tcp",
-				"local",
-				fmt.Sprintf("%d", info.Port),
-				"id=" + info.ServerID,
-				"os=" + info.OSKind,
-				"v=" + info.Version,
+	// 2. mDNS registration: macOS Bonjour (dns-sd) or Linux Avahi (avahi-publish-service).
+	// Skip mDNS registration when bound exclusively to loopback (e.g. unit/integration tests).
+	// Wrap via stdin-EOF parent-death pipe so the publisher terminates even if milod receives SIGKILL.
+	if !loopbackOnly && (runtime.GOOS == "darwin" || runtime.GOOS == "linux") {
+		var mdnsPath string
+		var mdnsArgs []string
+		if runtime.GOOS == "darwin" {
+			if path, lErr := exec.LookPath("dns-sd"); lErr == nil {
+				mdnsPath = path
+				mdnsArgs = []string{
+					"-R",
+					"Milo-" + info.Name,
+					"_milo._tcp",
+					"local",
+					fmt.Sprintf("%d", info.Port),
+					"id=" + info.ServerID,
+					"os=" + info.OSKind,
+					"v=" + info.Version,
+				}
 			}
+		} else if runtime.GOOS == "linux" {
+			for _, cand := range []string{"avahi-publish-service", "/usr/bin/avahi-publish-service", "avahi-publish", "/usr/bin/avahi-publish"} {
+				var found string
+				if strings.HasPrefix(cand, "/") {
+					if st, stErr := os.Stat(cand); stErr == nil && !st.IsDir() {
+						found = cand
+					}
+				} else if p, lErr := exec.LookPath(cand); lErr == nil {
+					found = p
+				}
+				if found != "" {
+					mdnsPath = found
+					if strings.HasSuffix(found, "avahi-publish-service") {
+						mdnsArgs = []string{
+							"Milo-" + info.Name,
+							"_milo._tcp",
+							fmt.Sprintf("%d", info.Port),
+							"id=" + info.ServerID,
+							"os=" + info.OSKind,
+							"v=" + info.Version,
+						}
+					} else {
+						mdnsArgs = []string{
+							"-s",
+							"Milo-" + info.Name,
+							"_milo._tcp",
+							fmt.Sprintf("%d", info.Port),
+							"id=" + info.ServerID,
+							"os=" + info.OSKind,
+							"v=" + info.Version,
+						}
+					}
+					break
+				}
+			}
+		}
+		if mdnsPath != "" {
 			var cmd *exec.Cmd
 			var pipeR, pipeW *os.File
 			if shPath, shErr := exec.LookPath("sh"); shErr == nil {
@@ -317,14 +523,14 @@ func StartAdvertiser(ctx context.Context, info proto.HostInfo) *Advertiser {
 					shArgs := append([]string{
 						"-c",
 						`trap 'kill "$p" 2>/dev/null' TERM INT HUP EXIT; "$0" "$@" >/dev/null 2>&1 & p=$!; read _ || true; kill "$p" 2>/dev/null; wait "$p" 2>/dev/null`,
-						path,
-					}, dnsArgs...)
+						mdnsPath,
+					}, mdnsArgs...)
 					cmd = exec.CommandContext(actx, shPath, shArgs...)
 					cmd.Stdin = pipeR
 				}
 			}
 			if cmd == nil {
-				cmd = exec.CommandContext(actx, path, dnsArgs...)
+				cmd = exec.CommandContext(actx, mdnsPath, mdnsArgs...)
 			}
 			configureMDNSProcAttr(cmd)
 			if sErr := cmd.Start(); sErr == nil {
@@ -337,7 +543,7 @@ func StartAdvertiser(ctx context.Context, info proto.HostInfo) *Advertiser {
 				adv.mdnsPipeW = pipeW
 				adv.mdnsDone = done
 				adv.mu.Unlock()
-				// Single dedicated reaper prevents zombie/orphan dns-sd processes.
+				// Single dedicated reaper prevents zombie/orphan mDNS processes.
 				go func() {
 					_ = cmd.Wait()
 					close(done)

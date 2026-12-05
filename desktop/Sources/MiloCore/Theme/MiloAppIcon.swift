@@ -517,7 +517,7 @@ public struct MiloBrandEmblemView: View {
     }
 
     private var isDark: Bool {
-        palette.isDark || colorScheme == .dark
+        palette.isDark
     }
 
     public var body: some View {
@@ -527,9 +527,9 @@ public struct MiloBrandEmblemView: View {
             .resizable()
             .interpolation(.high)
             .frame(width: size, height: size)
-            .clipShape(RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: radius, style: .circular))
             .overlay(
-                RoundedRectangle(cornerRadius: radius, style: .continuous)
+                RoundedRectangle(cornerRadius: radius, style: .circular)
                     .stroke(
                         isDark ? Color.white.opacity(0.16) : Color.black.opacity(0.09),
                         lineWidth: 1

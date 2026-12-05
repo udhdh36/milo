@@ -1,10 +1,23 @@
 use crate::i18n::{self, t};
 use crate::models::*;
 use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedSessionTokens {
+    msg_count: usize,
+    message_seq: i32,
+    last_text_len: usize,
+    last_thinking_len: usize,
+    raw_tokens: usize,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -88,18 +101,27 @@ pub struct AppState {
 
     // Pending UI toast & system theme tracking
     pub system_is_dark: bool,
+    pub has_synced_system_dark: bool,
     pub toast_message: Option<String>,
     pub dismissed_approval_ids: HashSet<String>,
+    pub pending_notify_target: Option<NotifyEvent>,
+
+    // O(1) cached session token estimates (invalidated on snapshot/delta & validated by msg signature)
+    session_tokens_cache: RefCell<HashMap<String, CachedSessionTokens>>,
 }
 
 impl AppState {
     pub fn new(system_is_dark: bool) -> Self {
+        Self::new_with_system_dark(system_is_dark, true)
+    }
+
+    pub fn new_with_system_dark(system_is_dark: bool, authoritative: bool) -> Self {
         #[cfg(not(test))]
         let prefs = load_prefs();
         #[cfg(test)]
         let prefs = DesktopPrefs::default();
         i18n::sync_from_pref(prefs.app_language);
-        Self {
+        let mut st = Self {
             connected: false,
             connection_status: t("正在连接本地守护进程…", "Connecting to local daemon…").into(),
             safety_code: None,
@@ -158,12 +180,22 @@ impl AppState {
             expanded_steps: HashSet::new(),
             collapsed_live_steps: HashSet::new(),
             bot_reply_quote: None,
+            #[cfg(not(test))]
             bot_read_watermarks: load_bot_read_watermarks(),
+            #[cfg(test)]
+            bot_read_watermarks: HashMap::new(),
             pending_bot_mark_reads: HashMap::new(),
             system_is_dark,
+            has_synced_system_dark: authoritative,
             toast_message: None,
             dismissed_approval_ids: HashSet::new(),
+            pending_notify_target: None,
+            session_tokens_cache: RefCell::new(HashMap::new()),
+        };
+        if authoritative {
+            st.reconcile_persisted_theme_with_system(system_is_dark);
         }
+        st
     }
 
     pub fn has_uploading_attachments(list: &[Attachment]) -> bool {
@@ -206,6 +238,132 @@ impl AppState {
             && self.active_bot_conv_id.as_deref() == Some(conv_id)
     }
 
+    pub fn is_bot_conv_scope_actively_viewed(
+        &self,
+        conv_id: &str,
+        topic_id: &str,
+        side_chat_id: &str,
+    ) -> bool {
+        if !self.is_bot_conv_actively_viewed(conv_id) {
+            return false;
+        }
+        let Some(conv) = self.bot_conversations.iter().find(|c| c.id == conv_id) else {
+            return true;
+        };
+        if conv.kind == "GROUP" {
+            if topic_id.is_empty() {
+                return true;
+            }
+            let active_topic = conv
+                .active_topic_id
+                .as_deref()
+                .or_else(|| conv.topics.first().map(|t| t.id.as_str()))
+                .unwrap_or("");
+            active_topic.is_empty() || active_topic == topic_id
+        } else {
+            let active_side = conv.active_side_chat_id.as_deref().unwrap_or("");
+            active_side == side_chat_id
+        }
+    }
+
+    pub fn is_session_actively_viewed(&self, session_id: &str) -> bool {
+        !session_id.is_empty()
+            && self.active_dock == ActiveDock::Chat
+            && self.chat_sub_page == ChatSubPage::Chat
+            && self.active_session_id == session_id
+    }
+
+    pub fn infer_notify_target_type(&self, note: &NotifyEvent) -> &'static str {
+        match note.target_type.trim().to_ascii_lowercase().as_str() {
+            "bot" => return "bot",
+            "session" => return "session",
+            "device" => return "device",
+            _ => {}
+        }
+        if note.kind == "deviceApprovalRequired" {
+            return "device";
+        }
+        if note.is_group
+            || !note.topic_id.is_empty()
+            || !note.side_chat_id.is_empty()
+            || matches!(
+                note.kind.as_str(),
+                "routine_alert" | "proactive_spark" | "proactive_status"
+            )
+        {
+            return "bot";
+        }
+        if !note.target_id.is_empty() {
+            if self.bot_conversations.iter().any(|c| c.id == note.target_id)
+                || note.target_id.starts_with("bconv_")
+            {
+                return "bot";
+            }
+            if self.sessions.iter().any(|s| s.id == note.target_id) {
+                return "session";
+            }
+            return "session";
+        }
+        ""
+    }
+
+    pub fn build_notify_id(
+        target_type: &str,
+        target_id: &str,
+        topic_id: &str,
+        side_chat_id: &str,
+    ) -> String {
+        match target_type {
+            "device" => {
+                if target_id.is_empty() {
+                    "device:approval".to_string()
+                } else {
+                    format!("device:{target_id}")
+                }
+            }
+            "bot" => {
+                if !topic_id.is_empty() {
+                    format!("bot:{target_id}:topic:{topic_id}")
+                } else if !side_chat_id.is_empty() {
+                    format!("bot:{target_id}:side:{side_chat_id}")
+                } else {
+                    format!("bot:{target_id}:main")
+                }
+            }
+            "session" => format!("session:{target_id}"),
+            _ => {
+                if target_id.is_empty() {
+                    "milo:general".to_string()
+                } else {
+                    format!("milo:{target_id}")
+                }
+            }
+        }
+    }
+
+    pub fn strip_redundant_sender_prefix(body: &str, sender_name: &str) -> String {
+        let clean_sender = sender_name.trim();
+        if clean_sender.is_empty() {
+            return body.to_string();
+        }
+        for sep in [": ", "：", ":"] {
+            let prefix = format!("{clean_sender}{sep}");
+            if let Some(rest) = body.strip_prefix(&prefix) {
+                return rest.trim().to_string();
+            }
+        }
+        body.to_string()
+    }
+
+    fn watermark_storage_key(&self, conv_id: &str) -> String {
+        let sid = self.host_info.server_id.trim();
+        if sid.is_empty() {
+            conv_id.to_string()
+        } else {
+            format!("{sid}::{conv_id}")
+        }
+    }
+
     pub fn record_bot_read_watermark(
         &mut self,
         conv: &BotConversation,
@@ -214,40 +372,56 @@ impl AppState {
         clear_all_scopes: bool,
     ) {
         let latest = latest_bot_conv_bubble_id(conv);
-        let entry = self
-            .bot_read_watermarks
-            .entry(conv.id.clone())
-            .or_default();
+        let key = self.watermark_storage_key(&conv.id);
+        let entry = self.bot_read_watermarks.entry(key).or_default();
+        let mut dirty = false;
         if conv.read_seq > entry.read_seq {
             entry.read_seq = conv.read_seq;
+            dirty = true;
         }
-        if !latest.is_empty() {
+        if !latest.is_empty() && entry.last_read_bubble_id != latest {
             entry.last_read_bubble_id = latest;
+            dirty = true;
         }
         if clear_all_scopes {
             for t in &conv.topics {
-                entry.read_topic_ids.insert(t.id.clone());
+                if entry.read_topic_ids.insert(t.id.clone()) {
+                    dirty = true;
+                }
             }
             for s in &conv.side_chats {
-                entry.read_side_chat_ids.insert(s.id.clone());
+                if entry.read_side_chat_ids.insert(s.id.clone()) {
+                    dirty = true;
+                }
             }
         } else {
             if let Some(tid) = topic_id.or(conv.active_topic_id.as_deref()) {
-                if !tid.is_empty() {
-                    entry.read_topic_ids.insert(tid.to_string());
+                if !tid.is_empty() && entry.read_topic_ids.insert(tid.to_string()) {
+                    dirty = true;
                 }
             }
             if let Some(sid) = side_chat_id.or(conv.active_side_chat_id.as_deref()) {
-                if !sid.is_empty() {
-                    entry.read_side_chat_ids.insert(sid.to_string());
+                if !sid.is_empty() && entry.read_side_chat_ids.insert(sid.to_string()) {
+                    dirty = true;
                 }
             }
         }
-        save_bot_read_watermarks(&self.bot_read_watermarks);
+        if dirty {
+            #[cfg(not(test))]
+            save_bot_read_watermarks(&self.bot_read_watermarks);
+        }
     }
 
     pub fn clear_bot_read_watermark(&mut self, conv_id: &str) {
-        if self.bot_read_watermarks.remove(conv_id).is_some() {
+        let key = self.watermark_storage_key(conv_id);
+        let r1 = self.bot_read_watermarks.remove(&key).is_some();
+        let r2 = if key != conv_id {
+            self.bot_read_watermarks.remove(conv_id).is_some()
+        } else {
+            false
+        };
+        if r1 || r2 {
+            #[cfg(not(test))]
             save_bot_read_watermarks(&self.bot_read_watermarks);
         }
         self.pending_bot_mark_reads.remove(conv_id);
@@ -271,6 +445,7 @@ impl AppState {
     }
 
     fn reconcile_incoming_bot_conv(&mut self, conv: &mut BotConversation) {
+        conv.clear_group_session_overrides();
         if conv.unread_count < 0 {
             conv.unread_count = 0;
         }
@@ -309,7 +484,13 @@ impl AppState {
             return;
         }
 
-        if let Some(wm) = self.bot_read_watermarks.get(&conv.id).cloned() {
+        let wm_key = self.watermark_storage_key(&conv.id);
+        if let Some(wm) = self
+            .bot_read_watermarks
+            .get(&wm_key)
+            .or_else(|| self.bot_read_watermarks.get(&conv.id))
+            .cloned()
+        {
             let explicit_unread =
                 conv.read_seq > wm.read_seq && conv.last_read_bubble_id.is_empty();
             if !explicit_unread {
@@ -368,13 +549,50 @@ impl AppState {
         }
     }
 
-    /// Updates cached OS dark appearance. Returns true iff the effective theme changed.
-    pub fn sync_system_dark_mode(&mut self, is_dark: bool) -> bool {
-        if self.system_is_dark == is_dark {
-            return false;
+    /// Reconciles persisted theme preference against an authoritative startup/portal OS dark state.
+    /// If the OS changed while the app was closed, system takes highest priority and restores SYSTEM.
+    pub fn reconcile_persisted_theme_with_system(&mut self, current_system_dark: bool) -> bool {
+        let prev_mode = self.prefs.theme_mode;
+        let prev_dark = self.effective_dark();
+        self.system_is_dark = current_system_dark;
+        self.has_synced_system_dark = true;
+        if self.prefs.theme_mode == ThemeMode::SYSTEM {
+            self.prefs.theme_override_system_is_dark = None;
+        } else if let Some(baseline) = self.prefs.theme_override_system_is_dark {
+            if baseline != current_system_dark {
+                self.prefs.theme_mode = ThemeMode::SYSTEM;
+                self.prefs.theme_override_system_is_dark = None;
+                self.save_prefs();
+            }
+        } else {
+            self.prefs.theme_override_system_is_dark = Some(current_system_dark);
         }
+        prev_mode != self.prefs.theme_mode || prev_dark != self.effective_dark()
+    }
+
+    /// Updates cached OS dark appearance with system-highest-priority semantics:
+    /// whenever the OS transitions between light/dark (or diverges from a manual override's baseline),
+    /// system takes over immediately and restores ThemeMode::SYSTEM.
+    /// Returns true iff theme_mode or effective_dark changed.
+    pub fn sync_system_dark_mode(&mut self, is_dark: bool) -> bool {
+        let prev_mode = self.prefs.theme_mode;
+        let prev_dark = self.effective_dark();
+        let os_transitioned = self.has_synced_system_dark && self.system_is_dark != is_dark;
+        let baseline_diverged = self.prefs.theme_mode != ThemeMode::SYSTEM
+            && self
+                .prefs
+                .theme_override_system_is_dark
+                .map_or(false, |b| b != is_dark);
+
+        self.has_synced_system_dark = true;
         self.system_is_dark = is_dark;
-        self.prefs.theme_mode == ThemeMode::SYSTEM
+
+        if self.prefs.theme_mode != ThemeMode::SYSTEM && (os_transitioned || baseline_diverged) {
+            self.prefs.theme_mode = ThemeMode::SYSTEM;
+            self.prefs.theme_override_system_is_dark = None;
+            self.save_prefs();
+        }
+        prev_mode != self.prefs.theme_mode || prev_dark != self.effective_dark()
     }
 
     /// Updates user theme mode (and optionally refreshes system_is_dark), persisting prefs.
@@ -383,12 +601,40 @@ impl AppState {
         let prev_dark = self.effective_dark();
         if let Some(sys_dark) = system_is_dark {
             self.system_is_dark = sys_dark;
+            self.has_synced_system_dark = true;
         }
         self.prefs.theme_mode = mode;
+        self.prefs.theme_override_system_is_dark = if mode == ThemeMode::SYSTEM {
+            None
+        } else if self.has_synced_system_dark {
+            Some(self.system_is_dark)
+        } else {
+            None
+        };
         self.save_prefs();
         prev_mode != mode || prev_dark != self.effective_dark()
     }
 
+    /// Quick-toggles effective dark mode; toggling back to match the current OS appearance
+    /// automatically returns to ThemeMode::SYSTEM instead of locking a manual override.
+    #[allow(dead_code)]
+    pub fn toggle_dark_mode(&mut self) -> bool {
+        let target_dark = !self.effective_dark();
+        if self.has_synced_system_dark && target_dark == self.system_is_dark {
+            self.set_theme_mode(ThemeMode::SYSTEM, None)
+        } else {
+            self.set_theme_mode(
+                if target_dark {
+                    ThemeMode::DARK
+                } else {
+                    ThemeMode::LIGHT
+                },
+                None,
+            )
+        }
+    }
+
+    #[allow(dead_code)]
     pub fn effective_is_english(&self) -> bool {
         let sys_en = if self.prefs.app_language == AppLanguage::SYSTEM {
             i18n::detect_system_is_english()
@@ -410,17 +656,38 @@ impl AppState {
     }
 
     pub fn apply_snapshot(&mut self, snap: WorkspaceSyncSnapshot) {
+        let host_switched = !self.host_info.server_id.is_empty()
+            && !snap.host_info.server_id.is_empty()
+            && self.host_info.server_id != snap.host_info.server_id;
+        if host_switched {
+            self.git_statuses.clear();
+            self.workspace_scripts.clear();
+            self.pull_requests.clear();
+            self.issues.clear();
+            self.staged_attachments.clear();
+            self.bot_staged_attachments.clear();
+            self.pending_bot_mark_reads.clear();
+            self.bot_reply_quote = None;
+            self.dismissed_approval_ids.clear();
+            self.viewing_project_id = None;
+            self.viewing_bot_profile_id = None;
+        }
+
         self.rev = snap.rev;
+        self.session_tokens_cache.borrow_mut().clear();
         self.host_info = snap.host_info;
         self.projects = snap.projects;
 
         // Always preserve local drafts (including empty strings after deletion/send);
         // never let stale remote draft_text resurrect deleted composer text.
-        let prev_drafts: HashMap<String, String> = self
-            .sessions
-            .iter()
-            .map(|s| (s.id.clone(), s.draft_text.clone()))
-            .collect();
+        let prev_drafts: HashMap<String, String> = if host_switched {
+            HashMap::new()
+        } else {
+            self.sessions
+                .iter()
+                .map(|s| (s.id.clone(), s.draft_text.clone()))
+                .collect()
+        };
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.sessions = snap.sessions;
         for s in &mut self.sessions {
@@ -479,8 +746,15 @@ impl AppState {
         }
     }
 
-    /// Returns a coarse classification of what changed so the GTK UI only refreshes affected widgets!
-    pub fn apply_delta(&mut self, delta: DeltaPatch) -> DeltaChangeKind {
+    /// Invalidates cached token estimate for `session_id` (call after local mutations).
+    pub fn invalidate_session_token_cache(&self, session_id: &str) {
+        self.session_tokens_cache.borrow_mut().remove(session_id);
+    }
+
+    /// Applies an incremental delta and returns fine-grained `DirtyFlags` so the GTK UI
+    /// updates ONLY affected regions (never rebuilding active chat or sidebar on quota or
+    /// background session/bot deltas).
+    pub fn apply_delta(&mut self, delta: DeltaPatch) -> DeltaOutcome {
         if delta.rev > self.rev {
             self.rev = delta.rev;
         }
@@ -489,6 +763,9 @@ impl AppState {
             "messageChunk" => {
                 if let (Some(sid), Some(mid)) = (&delta.session_id, &delta.message_id) {
                     if delta.text_replace.is_some() || delta.text_append.is_some() {
+                        let is_active = self.active_session_id == *sid;
+                        let on_chat_dock = self.active_dock == ActiveDock::Chat;
+                        let running_lbl = t("进行中", "Running");
                         if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == sid) {
                             if let Some(msg) = sess.messages.iter_mut().rev().find(|m| &m.id == mid) {
                                 if let Some(ref rep) = delta.text_replace {
@@ -496,20 +773,40 @@ impl AppState {
                                 } else if let Some(ref append) = delta.text_append {
                                     msg.text.push_str(append);
                                 }
-                                sess.updated_at = t("进行中", "Running").into();
-                                return DeltaChangeKind::ChatStreamChunk {
-                                    session_id: sid.clone(),
-                                    message_id: mid.clone(),
+                                let status_changed = sess.updated_at != running_lbl;
+                                if status_changed {
+                                    sess.updated_at = running_lbl.into();
+                                }
+                                self.session_tokens_cache.borrow_mut().remove(sid);
+                                let mut dirty = DirtyFlags::NONE;
+                                if status_changed && on_chat_dock {
+                                    dirty.insert(DirtyFlags::SIDEBAR);
+                                }
+                                if is_active {
+                                    dirty.insert(DirtyFlags::ACTIVE_CHAT_STREAM);
+                                    return DeltaOutcome {
+                                        dirty,
+                                        chat_stream: Some((sid.clone(), mid.clone())),
+                                        bot_stream: None,
+                                    };
+                                }
+                                return DeltaOutcome {
+                                    dirty,
+                                    chat_stream: None,
+                                    bot_stream: None,
                                 };
                             }
                         }
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             "thinkingChunk" => {
                 if let (Some(sid), Some(mid)) = (&delta.session_id, &delta.message_id) {
                     if delta.text_replace.is_some() || delta.text_append.is_some() {
+                        let is_active = self.active_session_id == *sid;
+                        let on_chat_dock = self.active_dock == ActiveDock::Chat;
+                        let running_lbl = t("进行中", "Running");
                         if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == sid) {
                             if let Some(msg) = sess.messages.iter_mut().rev().find(|m| &m.id == mid) {
                                 if let Some(ref rep) = delta.text_replace {
@@ -517,35 +814,71 @@ impl AppState {
                                 } else if let Some(ref append) = delta.text_append {
                                     msg.thinking_text.push_str(append);
                                 }
-                                sess.updated_at = t("进行中", "Running").into();
-                                return DeltaChangeKind::ChatStreamChunk {
-                                    session_id: sid.clone(),
-                                    message_id: mid.clone(),
+                                let status_changed = sess.updated_at != running_lbl;
+                                if status_changed {
+                                    sess.updated_at = running_lbl.into();
+                                }
+                                self.session_tokens_cache.borrow_mut().remove(sid);
+                                let mut dirty = DirtyFlags::NONE;
+                                if status_changed && on_chat_dock {
+                                    dirty.insert(DirtyFlags::SIDEBAR);
+                                }
+                                if is_active {
+                                    dirty.insert(DirtyFlags::ACTIVE_CHAT_STREAM);
+                                    return DeltaOutcome {
+                                        dirty,
+                                        chat_stream: Some((sid.clone(), mid.clone())),
+                                        bot_stream: None,
+                                    };
+                                }
+                                return DeltaOutcome {
+                                    dirty,
+                                    chat_stream: None,
+                                    bot_stream: None,
                                 };
                             }
                         }
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             "sessionProcessStep" => {
                 if let (Some(sid), Some(mid), Some(step)) =
                     (&delta.session_id, &delta.message_id, delta.process_step)
                 {
+                    let is_active = self.active_session_id == *sid;
+                    let on_chat_dock = self.active_dock == ActiveDock::Chat;
+                    let running_lbl = t("进行中", "Running");
                     if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == sid) {
                         if let Some(msg) = sess.messages.iter_mut().rev().find(|m| &m.id == mid) {
                             upsert_process_step(&mut msg.process_steps, step);
-                            sess.updated_at = t("进行中", "Running").into();
-                            return DeltaChangeKind::ChatUpdated(sid.clone());
+                            let status_changed = sess.updated_at != running_lbl;
+                            if status_changed {
+                                sess.updated_at = running_lbl.into();
+                            }
+                            let mut dirty = DirtyFlags::NONE;
+                            if is_active {
+                                dirty.insert(DirtyFlags::ACTIVE_CHAT_LIST);
+                            }
+                            if status_changed && on_chat_dock {
+                                dirty.insert(DirtyFlags::SIDEBAR);
+                            }
+                            return DeltaOutcome {
+                                dirty,
+                                ..Default::default()
+                            };
                         }
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             "sessionAttachment" => {
                 if let (Some(sid), Some(mid), Some(att)) =
                     (&delta.session_id, &delta.message_id, delta.attachment)
                 {
+                    let is_active = self.active_session_id == *sid;
+                    let on_chat_dock = self.active_dock == ActiveDock::Chat;
+                    let running_lbl = t("进行中", "Running");
                     if let Some(sess) = self.sessions.iter_mut().find(|s| &s.id == sid) {
                         if let Some(msg) = sess.messages.iter_mut().rev().find(|m| &m.id == mid) {
                             let exists = msg.attachments.iter().any(|existing| {
@@ -555,17 +888,31 @@ impl AppState {
                             });
                             if !exists {
                                 msg.attachments.push(att);
-                                sess.updated_at = t("进行中", "Running").into();
-                                return DeltaChangeKind::ChatUpdated(sid.clone());
+                                let status_changed = sess.updated_at != running_lbl;
+                                if status_changed {
+                                    sess.updated_at = running_lbl.into();
+                                }
+                                let mut dirty = DirtyFlags::NONE;
+                                if is_active {
+                                    dirty.insert(DirtyFlags::ACTIVE_CHAT_LIST);
+                                }
+                                if status_changed && on_chat_dock {
+                                    dirty.insert(DirtyFlags::SIDEBAR);
+                                }
+                                return DeltaOutcome {
+                                    dirty,
+                                    ..Default::default()
+                                };
                             }
                         }
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             "botThinkingChunk" => {
                 if let (Some(cid), Some(bid)) = (&delta.bot_conv_id, &delta.bubble_id) {
                     if delta.text_replace.is_some() || delta.text_append.is_some() {
+                        let is_active = self.active_bot_conv_id.as_deref() == Some(cid.as_str());
                         if let Some(conv) = self.bot_conversations.iter_mut().find(|c| &c.id == cid) {
                             update_bot_bubbles(
                                 conv,
@@ -580,18 +927,23 @@ impl AppState {
                                     }
                                 },
                             );
-                            return DeltaChangeKind::BotStreamChunk {
-                                conv_id: cid.clone(),
-                                bubble_id: bid.clone(),
-                            };
+                            if is_active {
+                                return DeltaOutcome {
+                                    dirty: DirtyFlags::ACTIVE_BOT_STREAM,
+                                    chat_stream: None,
+                                    bot_stream: Some((cid.clone(), bid.clone())),
+                                };
+                            }
+                            return DeltaOutcome::default();
                         }
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             "botBubbleChunk" => {
                 if let (Some(cid), Some(bid)) = (&delta.bot_conv_id, &delta.bubble_id) {
                     if delta.text_replace.is_some() || delta.text_append.is_some() {
+                        let is_active = self.active_bot_conv_id.as_deref() == Some(cid.as_str());
                         if let Some(conv) = self.bot_conversations.iter_mut().find(|c| &c.id == cid) {
                             update_bot_bubbles(
                                 conv,
@@ -607,20 +959,36 @@ impl AppState {
                                     b.activity_label.clear();
                                 },
                             );
-                            return DeltaChangeKind::BotStreamChunk {
-                                conv_id: cid.clone(),
-                                bubble_id: bid.clone(),
-                            };
+                            if is_active {
+                                return DeltaOutcome {
+                                    dirty: DirtyFlags::ACTIVE_BOT_STREAM,
+                                    chat_stream: None,
+                                    bot_stream: Some((cid.clone(), bid.clone())),
+                                };
+                            }
+                            return DeltaOutcome::default();
                         }
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             "botActivity" => {
                 if let Some(cid) = &delta.bot_conv_id {
+                    let is_active = self.active_bot_conv_id.as_deref() == Some(cid.as_str());
+                    let on_bot_dock = self.active_dock == ActiveDock::Bot;
+                    let has_bubble = delta.bubble_id.is_some();
                     if let Some(conv) = self.bot_conversations.iter_mut().find(|c| &c.id == cid) {
                         if let Some(ls) = delta.live_status_text {
                             conv.live_status_text = ls;
+                        }
+                        if delta.live_emoji.is_some() {
+                            conv.live_emoji = delta.live_emoji;
+                        }
+                        if delta.live_action.is_some() {
+                            conv.live_action = delta.live_action;
+                        }
+                        if delta.live_eye.is_some() {
+                            conv.live_eye = delta.live_eye;
                         }
                         if let Some(bid) = &delta.bubble_id {
                             let act = delta.activity_label.unwrap_or_default();
@@ -632,15 +1000,29 @@ impl AppState {
                                 |b| b.activity_label = act.clone(),
                             );
                         }
-                        return DeltaChangeKind::BotUpdated(cid.clone());
+                        let mut dirty = DirtyFlags::NONE;
+                        if is_active {
+                            dirty.insert(DirtyFlags::ACTIVE_BOT_CHROME);
+                            if has_bubble {
+                                dirty.insert(DirtyFlags::ACTIVE_BOT_LIST);
+                            }
+                        }
+                        if on_bot_dock {
+                            dirty.insert(DirtyFlags::SIDEBAR);
+                        }
+                        return DeltaOutcome {
+                            dirty,
+                            ..Default::default()
+                        };
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             "botProcessStep" => {
                 if let (Some(cid), Some(bid), Some(step)) =
                     (&delta.bot_conv_id, &delta.bubble_id, delta.process_step)
                 {
+                    let is_active = self.active_bot_conv_id.as_deref() == Some(cid.as_str());
                     if let Some(conv) = self.bot_conversations.iter_mut().find(|c| &c.id == cid) {
                         update_bot_bubbles(
                             conv,
@@ -649,15 +1031,23 @@ impl AppState {
                             bid,
                             |b| upsert_process_step(&mut b.process_steps, step.clone()),
                         );
-                        return DeltaChangeKind::BotUpdated(cid.clone());
+                        let mut dirty = DirtyFlags::NONE;
+                        if is_active {
+                            dirty.insert(DirtyFlags::ACTIVE_BOT_LIST);
+                        }
+                        return DeltaOutcome {
+                            dirty,
+                            ..Default::default()
+                        };
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             "botBubbleAttachment" => {
                 if let (Some(cid), Some(bid), Some(att)) =
                     (&delta.bot_conv_id, &delta.bubble_id, delta.attachment)
                 {
+                    let is_active = self.active_bot_conv_id.as_deref() == Some(cid.as_str());
                     if let Some(conv) = self.bot_conversations.iter_mut().find(|c| &c.id == cid) {
                         let mut changed = false;
                         update_bot_bubbles(
@@ -677,29 +1067,61 @@ impl AppState {
                                 }
                             },
                         );
-                        if changed {
-                            return DeltaChangeKind::BotUpdated(cid.clone());
+                        if changed && is_active {
+                            return DeltaOutcome {
+                                dirty: DirtyFlags::ACTIVE_BOT_LIST,
+                                ..Default::default()
+                            };
                         }
                     }
                 }
-                return DeltaChangeKind::None;
+                return DeltaOutcome::default();
             }
             _ => {}
         }
 
-        // Structural deltas
+        // Fine-grained structural deltas: compute exact DirtyFlags per mutated domain slice!
+        let mut dirty = DirtyFlags::NONE;
+
         if let Some(cfgs) = delta.provider_configs {
             self.provider_configs = cfgs;
+            dirty.insert(DirtyFlags::SETTINGS);
+            dirty.insert(DirtyFlags::COMPOSER);
+            if self.active_dock == ActiveDock::Panel {
+                dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+            }
         }
         if let Some(pls) = delta.plugins {
             if !pls.is_empty() {
                 self.plugins = pls;
+                dirty.insert(DirtyFlags::SETTINGS);
+                if self.active_dock == ActiveDock::Panel {
+                    dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+                }
             }
         }
         if let Some(st) = delta.settings {
             self.settings = st;
+            dirty.insert(DirtyFlags::SETTINGS);
+            dirty.insert(DirtyFlags::COMPOSER);
+            dirty.insert(DirtyFlags::HEADER);
         }
+
+        let unread_chat_before = self.unread_chat_exists();
+        let active_sid_before = self.active_session_id.clone();
+        let mut any_session_touched = false;
+        let mut active_session_touched = false;
+        let mut subagent_of_active_touched = false;
+
         if let Some(mut sess) = delta.session {
+            any_session_touched = true;
+            self.session_tokens_cache.borrow_mut().remove(&sess.id);
+            if sess.id == active_sid_before {
+                active_session_touched = true;
+            }
+            if sess.parent_session_id.as_deref() == Some(active_sid_before.as_str()) {
+                subagent_of_active_touched = true;
+            }
             let now_ms = chrono::Utc::now().timestamp_millis();
             if sess.updated_at_ms <= 0 {
                 sess.updated_at_ms = resolve_session_updated_at_ms(&sess, now_ms);
@@ -716,8 +1138,18 @@ impl AppState {
             }
         }
         if let Some(list) = delta.sessions {
+            if !list.is_empty() {
+                any_session_touched = true;
+            }
             let now_ms = chrono::Utc::now().timestamp_millis();
             for mut sess in list {
+                self.session_tokens_cache.borrow_mut().remove(&sess.id);
+                if sess.id == active_sid_before {
+                    active_session_touched = true;
+                }
+                if sess.parent_session_id.as_deref() == Some(active_sid_before.as_str()) {
+                    subagent_of_active_touched = true;
+                }
                 if sess.updated_at_ms <= 0 {
                     sess.updated_at_ms = resolve_session_updated_at_ms(&sess, now_ms);
                 }
@@ -735,6 +1167,14 @@ impl AppState {
         }
         if let Some(del_sid) = delta.deleted_session_id {
             if !del_sid.is_empty() {
+                any_session_touched = true;
+                self.session_tokens_cache.borrow_mut().remove(&del_sid);
+                if self.sessions.iter().any(|s| {
+                    s.id == del_sid
+                        && s.parent_session_id.as_deref() == Some(active_sid_before.as_str())
+                }) {
+                    subagent_of_active_touched = true;
+                }
                 self.sessions.retain(|s| {
                     s.id != del_sid && s.parent_session_id.as_deref() != Some(del_sid.as_str())
                 });
@@ -748,14 +1188,66 @@ impl AppState {
                         .or_else(|| self.sessions.first())
                         .map(|s| s.id.clone())
                         .unwrap_or_default();
+                    active_session_touched = true;
                 }
             }
         }
+        if any_session_touched {
+            if self.active_session_id.is_empty() && !self.sessions.is_empty() {
+                self.active_session_id = self
+                    .sessions
+                    .iter()
+                    .find(|s| !s.is_archived && s.parent_session_id.is_none())
+                    .or_else(|| self.sessions.first())
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default();
+                active_session_touched = true;
+            }
+            if self.active_dock == ActiveDock::Chat {
+                dirty.insert(DirtyFlags::SIDEBAR);
+                if matches!(
+                    self.chat_sub_page,
+                    ChatSubPage::ProjectsHub | ChatSubPage::ProjectOverview
+                ) {
+                    dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+                }
+            }
+            if self.unread_chat_exists() != unread_chat_before {
+                dirty.insert(DirtyFlags::RAIL);
+            }
+            if active_session_touched {
+                dirty.insert(DirtyFlags::ACTIVE_CHAT_LIST);
+                dirty.insert(DirtyFlags::HEADER);
+                dirty.insert(DirtyFlags::COMPOSER);
+                dirty.insert(DirtyFlags::INSPECTOR);
+            } else if subagent_of_active_touched {
+                dirty.insert(DirtyFlags::INSPECTOR);
+            }
+        }
+
         if let Some(proj) = delta.project {
+            let pid = proj.id.clone();
             if let Some(existing) = self.projects.iter_mut().find(|p| p.id == proj.id) {
                 *existing = proj;
             } else {
                 self.projects.insert(0, proj);
+            }
+            if self.active_dock == ActiveDock::Chat {
+                dirty.insert(DirtyFlags::SIDEBAR);
+                if matches!(
+                    self.chat_sub_page,
+                    ChatSubPage::ProjectsHub | ChatSubPage::ProjectOverview
+                ) {
+                    dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+                }
+            }
+            if self
+                .active_session()
+                .and_then(|s| s.project_id.as_deref())
+                == Some(pid.as_str())
+            {
+                dirty.insert(DirtyFlags::HEADER);
+                dirty.insert(DirtyFlags::INSPECTOR);
             }
         }
         if let Some(del_pid) = delta.deleted_project_id {
@@ -767,6 +1259,12 @@ impl AppState {
                         self.chat_sub_page = ChatSubPage::Chat;
                     }
                 }
+                if self.active_dock == ActiveDock::Chat {
+                    dirty.insert(DirtyFlags::SIDEBAR);
+                    dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+                    dirty.insert(DirtyFlags::HEADER);
+                    dirty.insert(DirtyFlags::INSPECTOR);
+                }
             }
         }
         if let Some(bot) = delta.bot {
@@ -774,6 +1272,13 @@ impl AppState {
                 *existing = bot;
             } else {
                 self.bots.insert(0, bot);
+            }
+            if self.active_dock == ActiveDock::Bot {
+                dirty.insert(DirtyFlags::SIDEBAR);
+                dirty.insert(DirtyFlags::ACTIVE_BOT_CHROME);
+                dirty.insert(DirtyFlags::ACTIVE_BOT_LIST);
+            } else if self.active_dock == ActiveDock::Panel {
+                dirty.insert(DirtyFlags::NON_CHAT_STAGE);
             }
         }
         if let Some(del_bid) = delta.deleted_bot_id {
@@ -785,9 +1290,26 @@ impl AppState {
                         self.bot_view_mode = BotViewMode::Chat;
                     }
                 }
+                if self.active_dock == ActiveDock::Bot {
+                    dirty.insert(DirtyFlags::SIDEBAR);
+                    dirty.insert(DirtyFlags::ACTIVE_BOT_CHROME);
+                    dirty.insert(DirtyFlags::ACTIVE_BOT_LIST);
+                } else if self.active_dock == ActiveDock::Panel {
+                    dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+                }
             }
         }
+
+        let unread_bots_before = self.total_unread_bots();
+        let active_cid_before = self.active_bot_conv_id.clone();
+        let mut any_bot_conv_touched = false;
+        let mut active_bot_conv_touched = false;
+
         if let Some(mut bc) = delta.bot_conv {
+            any_bot_conv_touched = true;
+            if active_cid_before.as_deref() == Some(bc.id.as_str()) {
+                active_bot_conv_touched = true;
+            }
             let prev = self
                 .bot_conversations
                 .iter()
@@ -803,55 +1325,123 @@ impl AppState {
         }
         if let Some(del_cid) = delta.deleted_bot_conv_id {
             if !del_cid.is_empty() {
+                any_bot_conv_touched = true;
                 self.bot_conversations.retain(|c| c.id != del_cid);
                 self.clear_bot_read_watermark(&del_cid);
                 if self.active_bot_conv_id.as_deref() == Some(del_cid.as_str()) {
                     self.active_bot_conv_id = self.bot_conversations.first().map(|c| c.id.clone());
+                    active_bot_conv_touched = true;
                 }
             }
         }
+        if any_bot_conv_touched {
+            if self.active_bot_conv_id.is_none() && !self.bot_conversations.is_empty() {
+                self.active_bot_conv_id = self.bot_conversations.first().map(|c| c.id.clone());
+                active_bot_conv_touched = true;
+            }
+            if self.active_dock == ActiveDock::Bot {
+                dirty.insert(DirtyFlags::SIDEBAR);
+            }
+            if self.total_unread_bots() != unread_bots_before {
+                dirty.insert(DirtyFlags::RAIL);
+            }
+            if active_bot_conv_touched {
+                dirty.insert(DirtyFlags::ACTIVE_BOT_LIST);
+                dirty.insert(DirtyFlags::ACTIVE_BOT_CHROME);
+            }
+        }
+
         if let Some(task) = delta.scheduled_task {
             if let Some(existing) = self.scheduled_tasks.iter_mut().find(|t| t.id == task.id) {
                 *existing = task;
             } else {
                 self.scheduled_tasks.insert(0, task);
             }
+            if self.active_dock == ActiveDock::Chat
+                && self.chat_sub_page == ChatSubPage::ScheduledTasks
+            {
+                dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+            }
+            dirty.insert(DirtyFlags::SETTINGS);
         }
         if let Some(del_tid) = delta.deleted_task_id {
             if !del_tid.is_empty() {
                 self.scheduled_tasks.retain(|t| t.id != del_tid);
+                if self.active_dock == ActiveDock::Chat
+                    && self.chat_sub_page == ChatSubPage::ScheduledTasks
+                {
+                    dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+                }
+                dirty.insert(DirtyFlags::SETTINGS);
             }
         }
         if let Some(subs) = delta.provider_subscriptions {
             self.provider_subscriptions = subs;
+            dirty.insert(DirtyFlags::QUOTA);
+            dirty.insert(DirtyFlags::RAIL);
+            dirty.insert(DirtyFlags::SETTINGS);
+            if self.active_dock == ActiveDock::Panel {
+                dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+            }
         }
         if let Some(mc) = delta.model_catalog {
             if !mc.is_empty() {
                 self.model_catalog = sanitize_model_catalog(mc);
+                dirty.insert(DirtyFlags::COMPOSER);
+                dirty.insert(DirtyFlags::SETTINGS);
+                if self.active_dock == ActiveDock::Bot {
+                    dirty.insert(DirtyFlags::ACTIVE_BOT_CHROME);
+                }
             }
         }
         if let Some(hosts) = delta.connected_hosts {
             self.connected_hosts = hosts;
+            dirty.insert(DirtyFlags::SETTINGS);
         }
         if let Some(q) = delta.quota {
             self.quota = q;
+            dirty.insert(DirtyFlags::QUOTA);
+            dirty.insert(DirtyFlags::RAIL);
+            dirty.insert(DirtyFlags::SETTINGS);
+            if self.active_dock == ActiveDock::Panel {
+                dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+            }
         }
         if let Some(hi) = delta.host_info {
+            let name_changed = self.host_info.name != hi.name;
             self.host_info = hi;
+            dirty.insert(DirtyFlags::HEADER);
+            dirty.insert(DirtyFlags::APPROVALS);
+            dirty.insert(DirtyFlags::SETTINGS);
+            if name_changed {
+                dirty.insert(DirtyFlags::RAIL);
+            }
         }
         if let Some(arts) = delta.studio_artworks {
             self.replace_studio_artworks(arts);
+            if self.active_dock == ActiveDock::Panel {
+                dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+            }
         }
         if let Some(art) = delta.studio_artwork {
             self.upsert_studio_artwork(art);
+            if self.active_dock == ActiveDock::Panel {
+                dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+            }
         }
         if let Some(del_aid) = delta.deleted_artwork_id {
             if !del_aid.is_empty() {
                 self.studio_artworks.retain(|a| a.id != del_aid);
+                if self.active_dock == ActiveDock::Panel {
+                    dirty.insert(DirtyFlags::NON_CHAT_STAGE);
+                }
             }
         }
 
-        DeltaChangeKind::Structural
+        DeltaOutcome {
+            dirty,
+            ..Default::default()
+        }
     }
 
     pub fn replace_studio_artworks(&mut self, incoming: Vec<StudioArtwork>) {
@@ -1110,7 +1700,9 @@ impl AppState {
                 if sess.is_archived && !filters.include_archived_chats {
                     continue;
                 }
-                if is_empty_placeholder && sess.title == "新对话" {
+                if is_empty_placeholder
+                    && (sess.title == "新对话" || sess.title.eq_ignore_ascii_case("New Chat"))
+                {
                     continue;
                 }
 
@@ -1838,15 +2430,48 @@ impl AppState {
     }
 
     pub fn context_usage_fraction(&self, sess: &ChatSession) -> (usize, usize, f64) {
-        let mut tokens = 0usize;
-        for m in &sess.messages {
-            tokens += estimate_tokens(&m.text);
-            if !m.thinking_text.is_empty() {
-                tokens += estimate_tokens(&m.thinking_text) / 3;
-            }
+        let last_text_len = sess.messages.last().map(|m| m.text.len()).unwrap_or(0);
+        let last_thinking_len = sess
+            .messages
+            .last()
+            .map(|m| m.thinking_text.len())
+            .unwrap_or(0);
+        let raw_tokens = {
+            let cache = self.session_tokens_cache.borrow();
+            cache
+                .get(&sess.id)
+                .filter(|c| {
+                    c.msg_count == sess.messages.len()
+                        && c.message_seq == sess.message_seq
+                        && c.last_text_len == last_text_len
+                        && c.last_thinking_len == last_thinking_len
+                })
+                .map(|c| c.raw_tokens)
         }
+        .unwrap_or_else(|| {
+            let mut sum = 0usize;
+            for m in &sess.messages {
+                sum += estimate_tokens(&m.text);
+                if !m.thinking_text.is_empty() {
+                    sum += estimate_tokens(&m.thinking_text) / 3;
+                }
+            }
+            if !sess.id.is_empty() {
+                self.session_tokens_cache.borrow_mut().insert(
+                    sess.id.clone(),
+                    CachedSessionTokens {
+                        msg_count: sess.messages.len(),
+                        message_seq: sess.message_seq,
+                        last_text_len,
+                        last_thinking_len,
+                        raw_tokens: sum,
+                    },
+                );
+            }
+            sum
+        });
         let saved = sess.compacted_tokens_saved.max(0) as usize;
-        tokens = tokens.saturating_sub(saved);
+        let tokens = raw_tokens.saturating_sub(saved);
         let window = self
             .model_catalog
             .iter()
@@ -1858,14 +2483,59 @@ impl AppState {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DeltaChangeKind {
-    None,
-    ChatStreamChunk { session_id: String, message_id: String },
-    ChatUpdated(String),
-    BotStreamChunk { conv_id: String, bubble_id: String },
-    BotUpdated(String),
-    Structural,
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DirtyFlags(u32);
+
+#[allow(dead_code)]
+impl DirtyFlags {
+    pub const NONE: Self = Self(0);
+    pub const HEADER: Self = Self(1 << 0);
+    pub const RAIL: Self = Self(1 << 1);
+    pub const SIDEBAR: Self = Self(1 << 2);
+    pub const ACTIVE_CHAT_LIST: Self = Self(1 << 3);
+    pub const ACTIVE_CHAT_STREAM: Self = Self(1 << 4);
+    pub const ACTIVE_BOT_LIST: Self = Self(1 << 5);
+    pub const ACTIVE_BOT_STREAM: Self = Self(1 << 6);
+    pub const ACTIVE_BOT_CHROME: Self = Self(1 << 7);
+    pub const INSPECTOR: Self = Self(1 << 8);
+    pub const COMPOSER: Self = Self(1 << 9);
+    pub const QUOTA: Self = Self(1 << 10);
+    pub const CONNECTION: Self = Self(1 << 11);
+    pub const NON_CHAT_STAGE: Self = Self(1 << 12);
+    pub const APPROVALS: Self = Self(1 << 13);
+    pub const SETTINGS: Self = Self(1 << 14);
+    pub const FULL: Self = Self(0x7FFF);
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeltaOutcome {
+    pub dirty: DirtyFlags,
+    pub chat_stream: Option<(String, String)>,
+    pub bot_stream: Option<(String, String)>,
 }
 
 fn upsert_process_step(steps: &mut Vec<BotProcessStep>, step: BotProcessStep) {
@@ -2161,6 +2831,7 @@ pub fn step_target_text(step: &BotProcessStep) -> String {
         }
         let prefix = format!("{} ", tool);
         if cleaned.len() > prefix.len()
+            && cleaned.is_char_boundary(prefix.len())
             && cleaned[..prefix.len()].eq_ignore_ascii_case(&prefix)
         {
             return cleaned[prefix.len()..].trim().to_string();
@@ -2383,6 +3054,29 @@ pub fn visible_process_steps(steps: &[BotProcessStep]) -> Vec<BotProcessStep> {
         .collect()
 }
 
+/// Computes whether the unified top trace (thinking + leading steps) should be expanded.
+/// Always collapsed by default (even while actively reasoning or running tools);
+/// expands strictly when explicitly clicked by the user.
+pub fn resolve_effective_process_expanded(
+    _is_streaming: bool,
+    _displayed_text: &str,
+    thinking: &str,
+    steps: &[BotProcessStep],
+    manually_expanded: bool,
+    manually_collapsed_live: bool,
+) -> bool {
+    let visible = visible_process_steps(steps);
+    let has_thinking = !thinking.trim().is_empty();
+    let has_steps = !visible.is_empty();
+    if !has_thinking && !has_steps {
+        return false;
+    }
+    if manually_collapsed_live && !manually_expanded {
+        return false;
+    }
+    manually_expanded
+}
+
 /// Computes the unified top trace header `(title, duration_meta)` merging Thinking and
 /// pre-text/leading steps into a single concise Quiet-Luxury summary.
 pub fn summarize_unified_trace(
@@ -2413,10 +3107,8 @@ pub fn summarize_unified_trace(
                     s
                 }
             }
-        } else if has_thinking {
-            t("正在思考…", "Thinking…").into()
         } else {
-            t("正在分析上下文与规划…", "Analyzing context & planning…").into()
+            t("思考中", "Thinking").into()
         }
     } else {
         match (has_thinking, has_steps) {
@@ -2600,33 +3292,53 @@ pub fn resolve_bottom_streaming_hint(
         if !steps.is_empty() {
             return Some(
                 if thinking.trim().is_empty() {
-                    t("正在整理工具结果并回复…", "Reviewing tool output & replying…")
+                    t("正在整理结果…", "Synthesizing output…")
                 } else {
-                    t("正在整理工具结果并思考…", "Reviewing tool output & thinking…")
+                    t("正在整理结果并思考…", "Reviewing output & thinking…")
                 }
                 .into(),
             );
         }
-        return Some(
-            if thinking.trim().is_empty() {
-                t("正在推理中…", "Reasoning…")
-            } else {
-                t("正在推进任务并整理回复…", "Working on task & drafting reply…")
-            }
-            .into(),
-        );
+        // Top editorial trace row already displays "思考中" / live thinking — avoid double-stacking.
+        return None;
     }
-    if !steps.is_empty() && !has_running {
+    if has_inline && !steps.is_empty() && !has_running {
         return Some(
             if thinking.trim().is_empty() {
-                t("正在整理结果并继续回复…", "Processing results & continuing…")
+                t("正在整理结果…", "Synthesizing…")
             } else {
                 t("正在整理结果并继续思考…", "Processing results & thinking…")
             }
             .into(),
         );
     }
-    Some(t("正在继续生成…", "Continuing response…").into())
+    // Active prose streaming itself is the cleanest indicator — zero footer churn.
+    None
+}
+
+/// Pure scroll-follow decision for Linux GTK4 chat and bot message feeds.
+/// Ensures entering a session/bot/topic/side-chat, returning from a non-chat mode,
+/// or populating messages from 0 -> N (cold start / snapshot sync) always lands at
+/// the bottom, while respecting manual upward scrolling during background updates.
+pub fn should_scroll_to_bottom_on_refresh(
+    force_scroll: bool,
+    scope_changed: bool,
+    returned_to_chat_mode: bool,
+    prev_message_count: usize,
+    next_message_count: usize,
+    was_near_bottom: bool,
+    user_scrolled_up: bool,
+) -> bool {
+    if next_message_count == 0 {
+        return false;
+    }
+    if force_scroll || scope_changed || returned_to_chat_mode {
+        return true;
+    }
+    if prev_message_count == 0 {
+        return true;
+    }
+    !user_scrolled_up && was_near_bottom
 }
 
 fn update_bot_bubbles<F>(
@@ -2677,7 +3389,22 @@ pub fn load_prefs() -> DesktopPrefs {
         .unwrap_or_default()
 }
 
-fn write_private_file_atomic(path: &Path, content: &str) {
+struct PendingPrivateWrite {
+    content: String,
+    not_before: Instant,
+}
+
+#[derive(Default)]
+struct PrivateWriterState {
+    pending: HashMap<PathBuf, PendingPrivateWrite>,
+    requested_flush_gen: u64,
+    completed_flush_gen: u64,
+}
+
+static PRIVATE_WRITER: OnceLock<Arc<(Mutex<PrivateWriterState>, Condvar)>> = OnceLock::new();
+static TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_private_file_atomic_sync(path: &Path, content: &str) {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
         #[cfg(unix)]
@@ -2686,7 +3413,8 @@ fn write_private_file_atomic(path: &Path, content: &str) {
             let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
         }
     }
-    let tmp_path = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let seq = TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
     let mut opts = OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -2695,12 +3423,121 @@ fn write_private_file_atomic(path: &Path, content: &str) {
         opts.mode(0o600);
     }
     if let Ok(mut f) = opts.open(&tmp_path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+        }
         if f.write_all(content.as_bytes()).is_ok() && f.sync_all().is_ok() {
             let _ = fs::rename(&tmp_path, path);
             return;
         }
     }
     let _ = fs::remove_file(&tmp_path);
+}
+
+fn ensure_private_writer() -> &'static Arc<(Mutex<PrivateWriterState>, Condvar)> {
+    PRIVATE_WRITER.get_or_init(|| {
+        let shared = Arc::new((Mutex::new(PrivateWriterState::default()), Condvar::new()));
+        let bg = shared.clone();
+        let _ = std::thread::Builder::new()
+            .name("milo-prefs-writer".into())
+            .spawn(move || {
+                let (lock, cvar) = &*bg;
+                loop {
+                    let (batch, flush_target) = {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            let flush_pending = st.requested_flush_gen > st.completed_flush_gen;
+                            if flush_pending {
+                                let all: Vec<(PathBuf, String)> = st
+                                    .pending
+                                    .drain()
+                                    .map(|(p, w)| (p, w.content))
+                                    .collect();
+                                break (all, Some(st.requested_flush_gen));
+                            }
+                            if st.pending.is_empty() {
+                                st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+                                continue;
+                            }
+                            let now = Instant::now();
+                            let earliest = st
+                                .pending
+                                .values()
+                                .map(|w| w.not_before)
+                                .min()
+                                .unwrap_or(now);
+                            if earliest <= now {
+                                let due_paths: Vec<PathBuf> = st
+                                    .pending
+                                    .iter()
+                                    .filter(|(_, w)| w.not_before <= now)
+                                    .map(|(p, _)| p.clone())
+                                    .collect();
+                                let mut due = Vec::with_capacity(due_paths.len());
+                                for p in due_paths {
+                                    if let Some(w) = st.pending.remove(&p) {
+                                        due.push((p, w.content));
+                                    }
+                                }
+                                break (due, None);
+                            }
+                            let wait_dur = earliest.saturating_duration_since(now);
+                            let (next_st, _) =
+                                cvar.wait_timeout(st, wait_dur).unwrap_or_else(|e| e.into_inner());
+                            st = next_st;
+                        }
+                    };
+
+                    for (path, content) in batch {
+                        write_private_file_atomic_sync(&path, &content);
+                    }
+
+                    if let Some(target_gen) = flush_target {
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.completed_flush_gen < target_gen {
+                            st.completed_flush_gen = target_gen;
+                        }
+                        cvar.notify_all();
+                    }
+                }
+            });
+        shared
+    })
+}
+
+/// Offloads atomic `0600` private file persistence + `fsync` to a debounced background writer thread
+/// so the GTK4 main thread never stalls on disk I/O.
+pub(crate) fn write_private_file_atomic(path: &Path, content: &str) {
+    let shared = ensure_private_writer();
+    let (lock, cvar) = &**shared;
+    {
+        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.pending.insert(
+            path.to_path_buf(),
+            PendingPrivateWrite {
+                content: content.to_string(),
+                not_before: Instant::now() + Duration::from_millis(250),
+            },
+        );
+    }
+    cvar.notify_one();
+}
+
+/// Synchronously flushes all queued debounced private file writes (used on clean shutdown & tests).
+pub fn flush_private_file_writes() {
+    let Some(shared) = PRIVATE_WRITER.get() else {
+        return;
+    };
+    let (lock, cvar) = &**shared;
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    st.requested_flush_gen = st.requested_flush_gen.saturating_add(1);
+    let target = st.requested_flush_gen;
+    cvar.notify_all();
+    while st.completed_flush_gen < target {
+        st = cvar.wait(st).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 #[allow(dead_code)]
@@ -2749,7 +3586,7 @@ pub fn latest_bot_conv_bubble_id(conv: &BotConversation) -> String {
             } else {
                 b.id.clone()
             };
-            if b.created_at_ms >= best_ms {
+            if b.created_at_ms > best_ms || (b.created_at_ms == best_ms && !key.is_empty()) {
                 best_ms = b.created_at_ms;
                 best_id = key;
             }
@@ -2813,6 +3650,7 @@ pub fn preserve_bot_conv_drafts(
     }
 }
 
+#[cfg(not(test))]
 fn bot_read_watermarks_path() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| {
         dirs::home_dir()
@@ -2822,6 +3660,7 @@ fn bot_read_watermarks_path() -> PathBuf {
     base.join("milo").join("bot-read-watermarks.json")
 }
 
+#[cfg(not(test))]
 fn load_bot_read_watermarks() -> HashMap<String, BotReadWatermark> {
     let path = bot_read_watermarks_path();
     fs::read_to_string(&path)
@@ -2830,6 +3669,7 @@ fn load_bot_read_watermarks() -> HashMap<String, BotReadWatermark> {
         .unwrap_or_default()
 }
 
+#[cfg(not(test))]
 fn save_bot_read_watermarks(map: &HashMap<String, BotReadWatermark>) {
     let path = bot_read_watermarks_path();
     if let Ok(json) = serde_json::to_string_pretty(map) {
@@ -2858,17 +3698,58 @@ mod theme_tests {
         assert!(st.sync_system_dark_mode(false));
         assert!(!st.effective_dark());
 
-        // Fixed modes ignore OS theme transitions for effective_dark, while still caching latest OS state
-        st.prefs.theme_mode = ThemeMode::DARK;
-        assert!(!st.sync_system_dark_mode(true));
+        // Temporary manual DARK while OS is Light: holds on redundant Light sync,
+        // but OS switching Light -> Dark has highest priority and reclaims ThemeMode::SYSTEM.
+        assert!(st.set_theme_mode(ThemeMode::DARK, None));
+        assert_eq!(st.prefs.theme_override_system_is_dark, Some(false));
         assert!(st.effective_dark());
         assert!(!st.sync_system_dark_mode(false));
+        assert_eq!(st.prefs.theme_mode, ThemeMode::DARK);
+
+        assert!(st.sync_system_dark_mode(true));
+        assert_eq!(st.prefs.theme_mode, ThemeMode::SYSTEM);
+        assert_eq!(st.prefs.theme_override_system_is_dark, None);
         assert!(st.effective_dark());
 
-        // Switching back to SYSTEM immediately picks up latest OS state
-        st.prefs.theme_mode = ThemeMode::SYSTEM;
+        // Subsequent OS switch Dark -> Light immediately follows system
+        assert!(st.sync_system_dark_mode(false));
+        assert_eq!(st.prefs.theme_mode, ThemeMode::SYSTEM);
         assert!(!st.effective_dark());
+
+        // Quick-toggle from SYSTEM(dark) -> LIGHT, then toggling back to match OS returns to SYSTEM
         assert!(st.sync_system_dark_mode(true));
+        assert!(st.toggle_dark_mode());
+        assert_eq!(st.prefs.theme_mode, ThemeMode::LIGHT);
+        assert_eq!(st.prefs.theme_override_system_is_dark, Some(true));
+        assert!(!st.effective_dark());
+        assert!(st.toggle_dark_mode());
+        assert_eq!(st.prefs.theme_mode, ThemeMode::SYSTEM);
+        assert_eq!(st.prefs.theme_override_system_is_dark, None);
+        assert!(st.effective_dark());
+
+        // Cold-start reconciliation: OS changed while closed -> reclaims SYSTEM
+        st.prefs.theme_mode = ThemeMode::LIGHT;
+        st.prefs.theme_override_system_is_dark = Some(true);
+        assert!(st.reconcile_persisted_theme_with_system(false));
+        assert_eq!(st.prefs.theme_mode, ThemeMode::SYSTEM);
+        assert_eq!(st.prefs.theme_override_system_is_dark, None);
+        assert!(!st.effective_dark());
+
+        // Cold-start reconciliation: OS unchanged -> preserves manual override
+        st.prefs.theme_mode = ThemeMode::LIGHT;
+        st.prefs.theme_override_system_is_dark = Some(true);
+        assert!(!st.reconcile_persisted_theme_with_system(true));
+        assert_eq!(st.prefs.theme_mode, ThemeMode::LIGHT);
+        assert!(!st.effective_dark());
+
+        // Legacy prefs without baseline: preserved once and anchored, then next OS change reclaims SYSTEM
+        st.prefs.theme_mode = ThemeMode::DARK;
+        st.prefs.theme_override_system_is_dark = None;
+        assert!(!st.reconcile_persisted_theme_with_system(false));
+        assert_eq!(st.prefs.theme_mode, ThemeMode::DARK);
+        assert_eq!(st.prefs.theme_override_system_is_dark, Some(false));
+        assert!(st.sync_system_dark_mode(true));
+        assert_eq!(st.prefs.theme_mode, ThemeMode::SYSTEM);
         assert!(st.effective_dark());
     }
 
@@ -3025,8 +3906,19 @@ mod theme_tests {
         let parsed: DesktopPrefs = serde_json::from_str(legacy_json).expect("legacy prefs");
         assert_eq!(parsed.app_language, AppLanguage::ZH_CN);
         assert_eq!(parsed.theme_mode, ThemeMode::DARK);
+        assert_eq!(parsed.theme_override_system_is_dark, None);
         assert_eq!(parsed.theme_color_preset, ThemeColorPreset::OCEAN_BLUE);
         assert!(!parsed.sidebar_open);
+
+        // Round-trip theme_override_system_is_dark in DesktopPrefs
+        let mut override_prefs = DesktopPrefs::default();
+        override_prefs.theme_mode = ThemeMode::LIGHT;
+        override_prefs.theme_override_system_is_dark = Some(true);
+        let override_raw = serde_json::to_string(&override_prefs).expect("serialize override prefs");
+        let override_back: DesktopPrefs =
+            serde_json::from_str(&override_raw).expect("deserialize override prefs");
+        assert_eq!(override_back.theme_mode, ThemeMode::LIGHT);
+        assert_eq!(override_back.theme_override_system_is_dark, Some(true));
 
         // Round-trip all AppLanguage variants in DesktopPrefs
         for lang in [AppLanguage::SYSTEM, AppLanguage::ZH_CN, AppLanguage::EN] {
@@ -3123,6 +4015,38 @@ mod theme_tests {
         let mut stopped = sess.clone();
         stopped.is_running = false;
         assert_eq!(resolve_streaming_assistant_id(&stopped), None);
+    }
+
+    #[test]
+    fn step_target_text_handles_multibyte_utf8_without_panic() {
+        let step = BotProcessStep {
+            tool_kind: "read".into(),
+            tool_name: "read".into(),
+            command: "读取文件中文路径/测试.rs".into(),
+            ..Default::default()
+        };
+        let out = step_target_text(&step);
+        assert!(out.contains("读取文件中文路径"));
+    }
+
+    #[test]
+    fn apply_snapshot_host_switch_clears_cross_host_caches() {
+        let _guard = i18n::TEST_I18N_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut st = AppState::new(false);
+        st.host_info.server_id = "srv_host_a".into();
+        st.git_statuses.insert("p1".into(), GitStatusSummary::default());
+        st.staged_attachments.insert("s1".into(), vec![Attachment::default()]);
+        st.viewing_project_id = Some("p1".into());
+
+        let mut snap = WorkspaceSyncSnapshot::default();
+        snap.host_info.server_id = "srv_host_b".into();
+        st.apply_snapshot(snap);
+
+        assert!(st.git_statuses.is_empty());
+        assert!(st.staged_attachments.is_empty());
+        assert!(st.viewing_project_id.is_none());
     }
 
     #[test]
@@ -3291,9 +4215,23 @@ mod theme_tests {
         running_web.status = "running".into();
         running_web.duration_ms = 0;
         assert_eq!(
-            resolve_bottom_streaming_hint(true, "", "思考中", &[running_web], false),
+            resolve_bottom_streaming_hint(true, "", "思考中", &[running_web.clone()], false),
             None
         );
+
+        // Quiet-Luxury streaming trace: concise wait, always collapsed by default until user clicks, no redundant footers
+        let (wait_title, wait_meta) = summarize_unified_trace("", &[], true);
+        assert_eq!(wait_title, "思考中");
+        assert_eq!(wait_meta, "");
+        assert!(!resolve_effective_process_expanded(true, "", "", &[], false, false));
+        assert!(!resolve_effective_process_expanded(true, "", "正在推理", &[], false, false));
+        assert!(!resolve_effective_process_expanded(true, "", "正在推理", &[running_web.clone()], false, false));
+        assert!(!resolve_effective_process_expanded(true, "正文输出", "正在推理", &[], false, false));
+        assert!(resolve_effective_process_expanded(true, "", "正在推理", &[running_web], true, false));
+        assert!(resolve_effective_process_expanded(true, "正文输出", "正在推理", &[], true, false));
+        assert!(!resolve_effective_process_expanded(true, "", "正在推理", &[], false, true));
+        assert_eq!(resolve_bottom_streaming_hint(true, "", "", &[], false), None);
+        assert_eq!(resolve_bottom_streaming_hint(true, "正文输出", "思路", &[], false), None);
     }
 
     #[test]
@@ -3677,5 +4615,429 @@ mod theme_tests {
         assert_eq!(format_token_count(500_000), "500K");
         assert_eq!(format_token_count(272_000), "272K");
         assert_eq!(format_token_count(200_000), "200K");
+    }
+
+    #[test]
+    fn notification_attribution_legacy_decode_and_scope_checks() {
+        // Enriched notify JSON decode
+        let full: NotifyEvent = serde_json::from_str(
+            r##"{
+                "kind": "task_complete",
+                "title": "研发作战室 · 小狐狸",
+                "body": "小狐狸: 压测已完成",
+                "targetId": "bconv_grp",
+                "targetType": "bot",
+                "senderId": "bot_fox",
+                "senderName": "小狐狸",
+                "senderAvatarStyle": "KITSUNE_FOX",
+                "senderAvatarColor": "#EA580C",
+                "conversationName": "研发作战室",
+                "topicId": "topic_perf",
+                "bubbleId": "bb_1",
+                "isGroup": true
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(full.target_type, "bot");
+        assert_eq!(full.sender_id, "bot_fox");
+        assert_eq!(full.sender_avatar_style, "KITSUNE_FOX");
+        assert_eq!(full.topic_id, "topic_perf");
+        assert!(full.is_group);
+        assert!(full.is_navigable());
+
+        // Legacy 4-field JSON decode still works cleanly
+        let legacy: NotifyEvent = serde_json::from_str(
+            r#"{"kind":"task_complete","title":"幕僚长 已回复","body":"你好","targetId":"bconv_1"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.target_id, "bconv_1");
+        assert!(legacy.target_type.is_empty());
+        assert!(!legacy.is_group);
+
+        // Redundant speaker prefix stripped cleanly
+        assert_eq!(
+            AppState::strip_redundant_sender_prefix("小狐狸: 压测已完成", "小狐狸"),
+            "压测已完成"
+        );
+        assert_eq!(
+            AppState::strip_redundant_sender_prefix("小狐狸：压测已完成", "小狐狸"),
+            "压测已完成"
+        );
+
+        // Distinct per-sender/scope notification IDs
+        let ids = [
+            AppState::build_notify_id("bot", "bconv_a", "", ""),
+            AppState::build_notify_id("bot", "bconv_b", "", ""),
+            AppState::build_notify_id("bot", "bconv_a", "", "side_1"),
+            AppState::build_notify_id("bot", "bconv_grp", "topic_1", ""),
+            AppState::build_notify_id("bot", "bconv_grp", "topic_2", ""),
+            AppState::build_notify_id("session", "sess_1", "", ""),
+            AppState::build_notify_id("device", "dev_1", "", ""),
+        ];
+        let unique: HashSet<&str> = ids.iter().map(|s| s.as_str()).collect();
+        assert_eq!(unique.len(), ids.len());
+
+        // Scope-aware active view detection for DM side-chat, Group topic, and Chat session
+        let mut st = AppState::new(true);
+        st.sessions.push(ChatSession {
+            id: "sess_1".into(),
+            title: "会话一".into(),
+            ..Default::default()
+        });
+        st.bot_conversations.push(BotConversation {
+            id: "bconv_fox".into(),
+            bot_id: "bot_fox".into(),
+            kind: "DIRECT".into(),
+            active_side_chat_id: Some("side_gpu".into()),
+            ..Default::default()
+        });
+        st.bot_conversations.push(BotConversation {
+            id: "bconv_grp".into(),
+            kind: "GROUP".into(),
+            active_topic_id: Some("topic_a".into()),
+            ..Default::default()
+        });
+
+        assert_eq!(st.infer_notify_target_type(&legacy), "bot");
+        assert_eq!(
+            st.infer_notify_target_type(&NotifyEvent {
+                kind: "approval_required".into(),
+                target_id: "sess_1".into(),
+                ..Default::default()
+            }),
+            "session"
+        );
+        assert_eq!(
+            st.infer_notify_target_type(&NotifyEvent {
+                kind: "deviceApprovalRequired".into(),
+                ..Default::default()
+            }),
+            "device"
+        );
+
+        st.active_dock = ActiveDock::Chat;
+        st.chat_sub_page = ChatSubPage::Chat;
+        st.active_session_id = "sess_1".into();
+        assert!(st.is_session_actively_viewed("sess_1"));
+        assert!(!st.is_session_actively_viewed("sess_2"));
+
+        st.active_dock = ActiveDock::Bot;
+        st.bot_view_mode = BotViewMode::Chat;
+        st.active_bot_conv_id = Some("bconv_fox".into());
+        assert!(st.is_bot_conv_scope_actively_viewed("bconv_fox", "", "side_gpu"));
+        assert!(!st.is_bot_conv_scope_actively_viewed("bconv_fox", "", ""));
+
+        st.active_bot_conv_id = Some("bconv_grp".into());
+        assert!(st.is_bot_conv_scope_actively_viewed("bconv_grp", "topic_a", ""));
+        assert!(!st.is_bot_conv_scope_actively_viewed("bconv_grp", "topic_b", ""));
+    }
+
+    #[test]
+    fn refresh_scroll_policy_lands_at_bottom_on_entry_scope_switch_and_cold_load() {
+        // Switching session / bot / topic / side-chat must scroll to bottom even if user was scrolled up before
+        assert!(should_scroll_to_bottom_on_refresh(
+            false, true, false, 30, 12, false, true
+        ));
+        // Returning from BotProfile / CreateBot / CreateGroup back to BotChat must scroll to bottom
+        assert!(should_scroll_to_bottom_on_refresh(
+            false, false, true, 12, 12, false, true
+        ));
+        // Cold start / snapshot arrival (0 -> N messages in same scope) must scroll to bottom
+        assert!(should_scroll_to_bottom_on_refresh(
+            false, false, false, 0, 15, false, false
+        ));
+        // Explicit force_scroll (e.g. re-clicking session/bot or sending) scrolls to bottom
+        assert!(should_scroll_to_bottom_on_refresh(
+            true, false, false, 15, 15, false, true
+        ));
+        // Background update while user intentionally scrolled up preserves reading position
+        assert!(!should_scroll_to_bottom_on_refresh(
+            false, false, false, 15, 16, false, true
+        ));
+        // Already near bottom and not scrolled up -> keep following bottom
+        assert!(should_scroll_to_bottom_on_refresh(
+            false, false, false, 15, 16, true, false
+        ));
+        // Empty conversation does not trigger bottom scroll
+        assert!(!should_scroll_to_bottom_on_refresh(
+            true, true, true, 0, 0, true, false
+        ));
+    }
+
+    #[test]
+    fn provider_subscription_usage_stats_serde_and_formatters() {
+        let raw = r#"{
+            "provider": "DeepSeek",
+            "cliLabel": "DeepSeek API 直连",
+            "planLabel": "API",
+            "windowRemainingPercent": 100,
+            "windowResetLabel": "按需计量",
+            "isEnabled": true,
+            "installed": true,
+            "authenticated": true,
+            "hasQuotaWindow": false,
+            "hasApiKey": true,
+            "authMode": "API Key",
+            "cliDisplayName": "",
+            "latestVersion": "",
+            "updateStatus": "",
+            "balanceLabel": "¥12.40",
+            "usageStats": {
+                "today": {"tokens": 1200, "costUsd": 0.01},
+                "week": {"tokens": 450000, "costUsd": 0.42},
+                "month": {"tokens": 12840000, "costUsd": 3.26},
+                "total": {"tokens": 20000000, "costUsd": 5.50}
+            }
+        }"#;
+        let sub: ProviderSubscription = serde_json::from_str(raw).expect("decode subscription");
+        assert_eq!(sub.auth_mode.as_deref(), Some("API Key"));
+        assert_eq!(sub.balance_label.as_deref(), Some("¥12.40"));
+        let stats = sub.usage_stats.expect("usageStats present");
+        assert_eq!(stats.metrics(UsageStatsPeriod::Month).tokens, 12_840_000);
+        assert_eq!(compact_tokens_label(2_360_000), "2.36M");
+        assert_eq!(compact_cost_usd_label(3.26), "$3.26");
+        assert_eq!(compact_cost_usd_label(0.0), "$0.00");
+    }
+
+    #[test]
+    fn group_bot_conversation_strips_session_model_overrides_while_direct_keeps_them() {
+        let mut st = AppState::new(false);
+        let mut group_conv = BotConversation {
+            id: "bconv_grp_1".into(),
+            bot_id: "bot_a".into(),
+            title: "核心协作群".into(),
+            kind: "GROUP".into(),
+            member_bot_ids: vec!["bot_a".into(), "bot_b".into()],
+            session_provider_override: Some("Antigravity".into()),
+            session_model_override: Some("Gemini 4 Hydrogen".into()),
+            session_effort_override: Some("HIGH".into()),
+            session_permission_override: Some("FULL_ACCESS".into()),
+            session_fast_mode_override: Some(true),
+            ..Default::default()
+        };
+        let wire_group = group_conv.without_drafts();
+        assert!(wire_group.session_provider_override.is_none());
+        assert!(wire_group.session_model_override.is_none());
+        assert!(wire_group.session_effort_override.is_none());
+        assert!(wire_group.session_permission_override.is_none());
+        assert!(wire_group.session_fast_mode_override.is_none());
+
+        st.reconcile_incoming_bot_conv(&mut group_conv);
+        assert!(group_conv.session_provider_override.is_none());
+        assert!(group_conv.session_model_override.is_none());
+        assert!(group_conv.session_effort_override.is_none());
+        assert!(group_conv.session_permission_override.is_none());
+        assert!(group_conv.session_fast_mode_override.is_none());
+
+        let mut direct_conv = BotConversation {
+            id: "bconv_dir_1".into(),
+            bot_id: "bot_a".into(),
+            title: "首席注册官".into(),
+            kind: "DIRECT".into(),
+            session_provider_override: Some("ChatGPT".into()),
+            session_model_override: Some("GPT-6.2-Sol".into()),
+            ..Default::default()
+        };
+        let wire_direct = direct_conv.without_drafts();
+        assert_eq!(wire_direct.session_provider_override.as_deref(), Some("ChatGPT"));
+        assert_eq!(wire_direct.session_model_override.as_deref(), Some("GPT-6.2-Sol"));
+        st.reconcile_incoming_bot_conv(&mut direct_conv);
+        assert_eq!(direct_conv.session_model_override.as_deref(), Some("GPT-6.2-Sol"));
+    }
+
+    #[test]
+    fn dirty_flags_filter_quota_and_background_deltas_from_active_chat() {
+        let mut st = AppState::new(false);
+        st.active_dock = ActiveDock::Chat;
+        st.chat_sub_page = ChatSubPage::Chat;
+        st.active_session_id = "sess_active".into();
+        st.active_bot_conv_id = Some("bconv_active".into());
+        st.sessions = vec![
+            ChatSession {
+                id: "sess_active".into(),
+                title: "Active".into(),
+                messages: vec![ChatMessage {
+                    id: "msg_1".into(),
+                    text: "hello".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ChatSession {
+                id: "sess_bg".into(),
+                title: "Background".into(),
+                updated_at: t("进行中", "Running").into(),
+                messages: vec![ChatMessage {
+                    id: "msg_bg".into(),
+                    text: "working".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+        st.bot_conversations = vec![
+            BotConversation {
+                id: "bconv_active".into(),
+                title: "Active Bot".into(),
+                messages: vec![BotChatBubble {
+                    id: "bb_1".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            BotConversation {
+                id: "bconv_bg".into(),
+                title: "BG Bot".into(),
+                messages: vec![BotChatBubble {
+                    id: "bb_bg".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+
+        // 1. Quota delta must ONLY dirty QUOTA | RAIL | SETTINGS (never ACTIVE_CHAT_LIST or SIDEBAR!)
+        let q_out = st.apply_delta(DeltaPatch {
+            rev: 10,
+            kind: "quota".into(),
+            quota: Some(QuotaSnapshot {
+                remaining_percent: 82,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(q_out.dirty.contains(DirtyFlags::QUOTA));
+        assert!(q_out.dirty.contains(DirtyFlags::RAIL));
+        assert!(!q_out.dirty.intersects(DirtyFlags::ACTIVE_CHAT_LIST));
+        assert!(!q_out.dirty.intersects(DirtyFlags::SIDEBAR));
+        assert!(!q_out.dirty.intersects(DirtyFlags::COMPOSER));
+
+        // 2. Provider subscriptions delta must NEVER dirty active chat or sidebar
+        let sub_out = st.apply_delta(DeltaPatch {
+            rev: 11,
+            kind: "providerSubscriptions".into(),
+            provider_subscriptions: Some(vec![ProviderSubscription {
+                provider: "Claude".into(),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        assert!(sub_out.dirty.contains(DirtyFlags::QUOTA));
+        assert!(!sub_out.dirty.intersects(DirtyFlags::ACTIVE_CHAT_LIST));
+        assert!(!sub_out.dirty.intersects(DirtyFlags::SIDEBAR));
+
+        // 3. Background session streaming chunk must NOT dirty active chat or sidebar
+        let bg_chunk = st.apply_delta(DeltaPatch {
+            rev: 12,
+            kind: "messageChunk".into(),
+            session_id: Some("sess_bg".into()),
+            message_id: Some("msg_bg".into()),
+            text_append: Some(" more".into()),
+            ..Default::default()
+        });
+        assert!(!bg_chunk.dirty.intersects(DirtyFlags::ACTIVE_CHAT_LIST));
+        assert!(!bg_chunk.dirty.intersects(DirtyFlags::ACTIVE_CHAT_STREAM));
+        assert!(bg_chunk.chat_stream.is_none());
+
+        // 4. Background session structural update updates sidebar, NEVER active chat list
+        let bg_sess = st.apply_delta(DeltaPatch {
+            rev: 13,
+            kind: "session".into(),
+            session: Some(ChatSession {
+                id: "sess_bg".into(),
+                title: "Background Renamed".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert!(bg_sess.dirty.contains(DirtyFlags::SIDEBAR));
+        assert!(!bg_sess.dirty.intersects(DirtyFlags::ACTIVE_CHAT_LIST));
+        assert!(!bg_sess.dirty.intersects(DirtyFlags::COMPOSER));
+
+        // 5. Background bot chunk must produce ZERO dirty flags
+        let bg_bot = st.apply_delta(DeltaPatch {
+            rev: 14,
+            kind: "botBubbleChunk".into(),
+            bot_conv_id: Some("bconv_bg".into()),
+            bubble_id: Some("bb_bg".into()),
+            text_append: Some("ping".into()),
+            ..Default::default()
+        });
+        assert!(bg_bot.dirty.is_empty());
+        assert!(bg_bot.bot_stream.is_none());
+
+        // 6. Active session chunk MUST set ACTIVE_CHAT_STREAM and NOT ACTIVE_CHAT_LIST
+        let act_chunk = st.apply_delta(DeltaPatch {
+            rev: 15,
+            kind: "messageChunk".into(),
+            session_id: Some("sess_active".into()),
+            message_id: Some("msg_1".into()),
+            text_append: Some(" world".into()),
+            ..Default::default()
+        });
+        assert!(act_chunk.dirty.contains(DirtyFlags::ACTIVE_CHAT_STREAM));
+        assert!(!act_chunk.dirty.intersects(DirtyFlags::ACTIVE_CHAT_LIST));
+        assert_eq!(
+            act_chunk.chat_stream,
+            Some(("sess_active".into(), "msg_1".into()))
+        );
+    }
+
+    #[test]
+    fn session_token_cache_matches_exact_count_and_invalidates_on_delta() {
+        let mut st = AppState::new(false);
+        st.sessions.push(ChatSession {
+            id: "sess_tok".into(),
+            model_name: "Gemini 3 Pro".into(),
+            messages: vec![ChatMessage {
+                id: "m1".into(),
+                text: "hello world ".repeat(100),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let (t1, w1, _) = st.context_usage_fraction(&st.sessions[0]);
+        let (t2, w2, _) = st.context_usage_fraction(&st.sessions[0]);
+        assert_eq!((t1, w1), (t2, w2));
+        assert!(t1 > 0);
+
+        st.apply_delta(DeltaPatch {
+            rev: 2,
+            kind: "messageChunk".into(),
+            session_id: Some("sess_tok".into()),
+            message_id: Some("m1".into()),
+            text_append: Some("extra tokens ".repeat(200)),
+            ..Default::default()
+        });
+        let (t3, _, _) = st.context_usage_fraction(&st.sessions[0]);
+        assert!(t3 > t1, "Token cache must invalidate after delta chunk");
+    }
+
+    #[test]
+    fn background_private_file_writer_preserves_0600_and_flushes_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "milo_priv_writer_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("prefs.json");
+
+        // Enqueue multiple rapid writes to verify coalescing + clean flush
+        write_private_file_atomic(&path, "{\"v\":1}");
+        write_private_file_atomic(&path, "{\"v\":2}");
+        flush_private_file_writes();
+
+        let content = fs::read_to_string(&path).expect("flushed private file must exist");
+        assert_eq!(content, "{\"v\":2}");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "Private file permissions must stay 0600");
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "Private parent dir permissions must stay 0700");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

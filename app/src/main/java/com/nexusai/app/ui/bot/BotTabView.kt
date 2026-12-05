@@ -1,5 +1,6 @@
 package com.nexusai.app.ui.bot
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
@@ -42,6 +43,9 @@ import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.LiquidGlassLinearLayout
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.PinyinIndexer
 import com.nexusai.app.core.applyLiquidGlass
@@ -133,6 +137,8 @@ class BotTabView(
     val isDarkShelfOpen: Boolean get() = pullRevealLayout.isDarkShelfVisible
     private var lastDarkShelfVisible = false
     private var lastMiniShelfSig = ""
+    private var lastChromeSig = Long.MIN_VALUE
+    private var contactsDirty = true
 
     private val pagerSpring = ChoreographerSpringAnimator(
         stiffness = 440f,
@@ -233,7 +239,7 @@ class BotTabView(
         setPadding(0, 0, 0, 0)
     }
     private val inlineSearchClose = ImageView(context).apply {
-        setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
+        setPadding(dp(11f), dp(11f), dp(11f), dp(11f))
     }
 
     // Horizontal 120Hz Swipe Pager between 消息 (0f) & 联系人 (1f)
@@ -275,20 +281,17 @@ class BotTabView(
     init {
         drawerBtn.addView(drawerIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
         drawerBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             if (pullRevealLayout.isOpen) pullRevealLayout.close(false)
             onOpenDrawer()
         }
 
         searchBtn.addView(searchIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
         searchBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             toggleSearch(true)
         }
 
         plusBtn.addView(plusIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
         plusBtn.setOnClickListener { btn ->
-            HapticsEngine.selectionTick(btn)
             showTopPlusPopover(btn)
         }
 
@@ -309,7 +312,7 @@ class BotTabView(
 
         inlineSearchBar.addView(inlineSearchIcon, LinearLayout.LayoutParams(dp(15f), dp(15f)).apply { marginEnd = dp(8f) })
         inlineSearchBar.addView(inlineSearchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        inlineSearchBar.addView(inlineSearchClose, LinearLayout.LayoutParams(dp(26f), dp(26f)))
+        inlineSearchBar.addView(inlineSearchClose, LinearLayout.LayoutParams(dp(44f), dp(40f)))
         inlineSearchInput.addTextChangedListener(
             object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -330,7 +333,6 @@ class BotTabView(
             }
         }
         inlineSearchClose.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             toggleSearch(false)
         }
         floatingTopBar.addView(
@@ -456,12 +458,28 @@ class BotTabView(
 
     private fun toggleSearch(open: Boolean) {
         isSearchExpanded = open
-        inlineSearchBar.visibility = if (open) View.VISIBLE else View.GONE
-        drawerBtn.visibility = if (open) View.INVISIBLE else View.VISIBLE
-        segmentedTabs.visibility = if (open) View.INVISIBLE else View.VISIBLE
-        topRightActionsRow.visibility = if (open) View.INVISIBLE else View.VISIBLE
+        inlineSearchBar.animate().cancel()
+        val animate = ValueAnimator.areAnimatorsEnabled() && isAttachedToWindow
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         if (open) {
+            drawerBtn.visibility = View.INVISIBLE
+            segmentedTabs.visibility = View.INVISIBLE
+            topRightActionsRow.visibility = View.INVISIBLE
+            inlineSearchBar.visibility = View.VISIBLE
+            if (animate) {
+                inlineSearchBar.alpha = 0f
+                inlineSearchBar.translationY = -dpF(8f)
+                inlineSearchBar.animate()
+                    .alpha(1f)
+                    .translationY(0f)
+                    .setDuration(MiloMotion.STANDARD_MS)
+                    .setInterpolator(MiloMotion.EASE_OUT)
+                    .withEndAction(null)
+                    .start()
+            } else {
+                inlineSearchBar.alpha = 1f
+                inlineSearchBar.translationY = 0f
+            }
             inlineSearchInput.requestFocus()
             imm?.showSoftInput(inlineSearchInput, InputMethodManager.SHOW_IMPLICIT)
         } else {
@@ -469,6 +487,28 @@ class BotTabView(
             inlineSearchInput.clearFocus()
             AppStore.setBotSearchQuery("")
             imm?.hideSoftInputFromWindow(inlineSearchInput.windowToken, 0)
+            drawerBtn.visibility = View.VISIBLE
+            segmentedTabs.visibility = View.VISIBLE
+            topRightActionsRow.visibility = View.VISIBLE
+            if (animate && inlineSearchBar.visibility == View.VISIBLE) {
+                inlineSearchBar.animate()
+                    .alpha(0f)
+                    .translationY(-dpF(8f))
+                    .setDuration(MiloMotion.STANDARD_MS)
+                    .setInterpolator(MiloMotion.EASE_OUT)
+                    .withEndAction {
+                        if (!isSearchExpanded) {
+                            inlineSearchBar.visibility = View.GONE
+                            inlineSearchBar.alpha = 1f
+                            inlineSearchBar.translationY = 0f
+                        }
+                    }
+                    .start()
+            } else {
+                inlineSearchBar.visibility = View.GONE
+                inlineSearchBar.alpha = 1f
+                inlineSearchBar.translationY = 0f
+            }
         }
         onSearchExpandedChanged?.invoke(open)
     }
@@ -479,8 +519,8 @@ class BotTabView(
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(8f), dp(8f), dp(8f), dp(8f))
-                background = roundedBg(p.bgSurface, dpF(20f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
-                applySoftShadow(this, 14f)
+                background = roundedBg(p.bgSurface, dpF(MiloRadius.LG), dp(0.5f).coerceAtLeast(1), p.borderStrong)
+                applySoftShadow(this, 14f, p.isDark)
             }
             fun addItem(icon: AppIcon, title: String, onTap: () -> Unit) {
                 val row = LinearLayout(context).apply {
@@ -489,7 +529,6 @@ class BotTabView(
                     setPadding(dp(11f), dp(10.5f), dp(11f), dp(10.5f))
                     background = roundedBg(Color.TRANSPARENT, dpF(12f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dismiss()
                         onTap()
                     }
@@ -551,7 +590,6 @@ class BotTabView(
                         setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
                         background = roundedBg(if (isSel) p.textPrimary else p.bgElevated, dpF(10f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             AppStore.selectBotSubTab(BotSubTab.MESSAGES)
                             AppStore.setBotListFilter(f)
                             dismiss()
@@ -594,33 +632,43 @@ class BotTabView(
         }
 
         val botPullActive = AppStore.miniProgramScheme != MiniProgramScheme.SCHEME_2_PANEL_FIXED
-        pullRevealLayout.isPullEnabled = botPullActive
-        pullRevealLayout.hintIdleText = L("下拉打开小程序", "Pull down for mini apps")
-        pullRevealLayout.hintReadyText = L("松手打开小程序", "Release to open mini apps")
-        pullRevealLayout.applyTheme()
+        val chromeSig = (if (p.isDark) 1L else 0L) or
+            ((if (MiloL10n.isEnglish) 1L else 0L) shl 1) or
+            ((if (botPullActive) 1L else 0L) shl 2) or
+            ((p.bgChat.toLong() and 0xFFFFFFFFL) shl 3) or
+            ((p.textPrimary.toLong() and 0xFFFFFFFFL) shl 35)
+        if (chromeSig != lastChromeSig) {
+            lastChromeSig = chromeSig
+            pullRevealLayout.isPullEnabled = botPullActive
+            pullRevealLayout.hintIdleText = L("下拉打开小程序", "Pull down for mini apps")
+            pullRevealLayout.hintReadyText = L("松手打开小程序", "Release to open mini apps")
+            pullRevealLayout.applyTheme()
 
-        msgRecycler.setBackgroundColor(p.bgChat)
-        contactsRecycler.setBackgroundColor(p.bgPrimary)
+            msgRecycler.setBackgroundColor(p.bgChat)
+            contactsRecycler.setBackgroundColor(p.bgPrimary)
+
+            drawerBtn.contentDescription = L("打开会话列表", "Open sidebar")
+            drawerBtn.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
+            drawerIcon.setImageDrawable(AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary, dpF(1.9f)))
+            searchBtn.contentDescription = L("搜索消息或联系人", "Search messages or contacts")
+            searchBtn.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
+            searchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, dpF(1.9f)))
+            plusBtn.contentDescription = L("新建助手、群聊或筛选", "New bot, group, or filter")
+            plusBtn.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
+            plusIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.95f)))
+
+            inlineSearchBar.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
+            inlineSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textMuted, dpF(1.85f)))
+            inlineSearchInput.hint = L("搜索消息、联系人或技能…", "Search messages, contacts, or skills…")
+            inlineSearchInput.setTextColor(p.textPrimary)
+            inlineSearchInput.setHintTextColor(p.textMuted)
+            inlineSearchClose.setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textSecondary, dpF(1.9f)))
+
+            alphabetBar.applyTheme()
+        }
         val currentBg = ColorUtils.blendARGB(p.bgChat, p.bgPrimary, currentPageProgress)
         setBackgroundColor(currentBg)
         topScrim.baseColor = currentBg
-
-        drawerBtn.contentDescription = L("打开会话列表", "Open sidebar")
-        drawerBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
-        drawerIcon.setImageDrawable(AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary, dpF(1.9f)))
-        searchBtn.contentDescription = L("搜索消息或联系人", "Search messages or contacts")
-        searchBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
-        searchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, dpF(1.9f)))
-        plusBtn.contentDescription = L("新建助手、群聊或筛选", "New bot, group, or filter")
-        plusBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
-        plusIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.95f)))
-
-        inlineSearchBar.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 8f)
-        inlineSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textMuted, dpF(1.85f)))
-        inlineSearchInput.hint = L("搜索消息、联系人或技能…", "Search messages, contacts, or skills…")
-        inlineSearchInput.setTextColor(p.textPrimary)
-        inlineSearchInput.setHintTextColor(p.textMuted)
-        inlineSearchClose.setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textSecondary, dpF(1.9f)))
 
         val unreadTotal = AppStore.sortedBotConversations(BotListFilter.ALL, "")
             .filter { !it.isMuted }
@@ -634,10 +682,14 @@ class BotTabView(
             segmentedTabs.updateState(AppStore.activeBotSubTab, unreadTotal)
         }
 
-        alphabetBar.applyTheme()
         rebuildMiniProgramShelf()
         msgAdapter.submit(buildFeedRows())
-        contactsAdapter.submit(buildContactRows())
+        if (!isMessages || isDraggingPager || pagerSpring.isRunning || contactsContainer.visibility == View.VISIBLE) {
+            contactsDirty = false
+            contactsAdapter.submit(buildContactRows())
+        } else {
+            contactsDirty = true
+        }
     }
 
     private fun enablePagerLayers() {
@@ -646,6 +698,10 @@ class BotTabView(
         }
         if (contactsContainer.visibility != View.VISIBLE) {
             contactsContainer.visibility = View.VISIBLE
+        }
+        if (contactsDirty) {
+            contactsDirty = false
+            contactsAdapter.submit(buildContactRows())
         }
         pullRevealLayout.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
         contactsContainer.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
@@ -742,7 +798,7 @@ class BotTabView(
                 return
             }
             val dtSec = if (listAvatarLastNanos == 0L) {
-                1f / 60f
+                1f / 120f
             } else {
                 ((frameTimeNanos - listAvatarLastNanos) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.06f)
             }
@@ -760,7 +816,7 @@ class BotTabView(
                     anyStepped = true
                 }
             }
-            if (!anyStepped && animatedListAvatars.isEmpty()) {
+            if (!anyStepped) {
                 listAvatarAnimRunning = false
                 listAvatarLastNanos = 0L
                 return
@@ -771,12 +827,14 @@ class BotTabView(
 
     private fun registerAnimatedListAvatar(iv: ImageView, dr: BotAvatarDrawable) {
         animatedListAvatars[dr] = iv
-        startListAvatarAnimIfNeeded()
+        if (dr.isAnimating) {
+            startListAvatarAnimIfNeeded()
+        }
     }
 
     private fun startListAvatarAnimIfNeeded() {
         if (listAvatarAnimRunning || !isAttachedToWindow || !isShown || isReduceMotionEnabled(context)) return
-        if (animatedListAvatars.isEmpty()) return
+        if (animatedListAvatars.isEmpty() || animatedListAvatars.keys.none { it.isAnimating }) return
         listAvatarAnimRunning = true
         listAvatarLastNanos = 0L
         Choreographer.getInstance().postFrameCallback(listAvatarFrameCb)
@@ -1055,7 +1113,6 @@ class BotTabView(
                             )
                         }
                         if (targetTab != AppStore.activeBotSubTab) {
-                            HapticsEngine.selectionTick(this@BotTabView)
                             AppStore.selectBotSubTab(targetTab)
                         }
                     }
@@ -1216,7 +1273,7 @@ class BotTabView(
                 text = L("最近使用的小程序", "Recent Mini Apps")
                 textSize = 13f
                 typeface = fontMedium
-                setTextColor(0xFFE5E7EB.toInt())
+                setTextColor(0xFFE8E8E8.toInt())
             },
             LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -1405,7 +1462,6 @@ class BotTabView(
                 typeface = fontMedium
                 setPadding(dp(8f), dp(3f), dp(4f), dp(3f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     AppStore.setBotListFilter(BotListFilter.ALL)
                 }
             }
@@ -1469,11 +1525,12 @@ class BotTabView(
                 scaleType = ImageView.ScaleType.FIT_XY
             }
             private val unreadBadge = TextView(context).apply {
-                textSize = 9.5f
+                textSize = MiloTypography.BADGE
                 typeface = fontMedium
+                fontFeatureSettings = "tnum"
                 setTextColor(0xFFFFFFFF.toInt())
                 gravity = Gravity.CENTER
-                minWidth = dp(16f)
+                minWidth = dp(18f)
                 setPadding(dp(4f), 0, dp(4f), 0)
             }
             private val mutedDot = View(context)
@@ -1487,6 +1544,7 @@ class BotTabView(
             private val timeView = TextView(context).apply {
                 textSize = 11.5f
                 typeface = fontRegular
+                fontFeatureSettings = "tnum"
             }
             private val previewView = TextView(context).apply {
                 textSize = 13.5f
@@ -1599,11 +1657,10 @@ class BotTabView(
                 divider.visibility = if (isLast) View.GONE else View.VISIBLE
 
                 root.setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onOpenBotConversation(conv.id)
                 }
                 root.setOnLongClickListener { view ->
-                    HapticsEngine.contextMenuPop(view)
+                    HapticsEngine.longPressActivate(view)
                     showConversationContextPopover(view, conv)
                     true
                 }
@@ -1731,7 +1788,6 @@ class BotTabView(
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dismiss()
                         onTap()
                     }
@@ -1825,7 +1881,6 @@ class BotTabView(
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dismiss()
                         onTap()
                     }
@@ -2029,7 +2084,6 @@ class BotTabView(
                 divider.setBackgroundColor(p.border)
                 divider.visibility = if (entry.isLast) View.GONE else View.VISIBLE
                 root.setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     entry.onTap()
                 }
             }
@@ -2116,11 +2170,10 @@ class BotTabView(
                 divider.visibility = if (isLastInSection) View.GONE else View.VISIBLE
 
                 root.setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onOpenBotProfile(bot.id)
                 }
                 root.setOnLongClickListener { view ->
-                    HapticsEngine.contextMenuPop(view)
+                    HapticsEngine.longPressActivate(view)
                     showContactContextPopover(view, bot)
                     true
                 }
@@ -2208,7 +2261,7 @@ private class AlphabetSideBarView(
                 val idx = ChatScrollMath.computeAlphabetIndex(event.y, dpF(4f), cellH, letters.size)
                 if (idx != activeIndex) {
                     activeIndex = idx
-                    HapticsEngine.selectionTick(this)
+                    HapticsEngine.gestureDetent(this)
                     invalidate()
                 }
                 onLetterChanged(letters[idx])
@@ -2238,6 +2291,7 @@ private class LiquidSegmentedTabsView(
 
     private val msgLabel = TextView(context).apply {
         textSize = 13f
+        fontFeatureSettings = "tnum"
         gravity = Gravity.CENTER
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
@@ -2257,10 +2311,10 @@ private class LiquidSegmentedTabsView(
     private val pillRect = RectF()
 
     private val spring = ChoreographerSpringAnimator(
-        stiffness = 440f,
-        dampingRatio = 0.86f,
+        stiffness = MiloMotion.SPRING_SNAPPY_STIFFNESS,
+        dampingRatio = MiloMotion.SPRING_SNAPPY_DAMPING,
         onUpdate = { pos ->
-            springPos = pos
+            springPos = pos / MiloMotion.SPRING_NORM_SCALE
             invalidate()
         },
     )
@@ -2274,11 +2328,9 @@ private class LiquidSegmentedTabsView(
             gravity = Gravity.CENTER_VERTICAL
         }
         msgLabel.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             onSelect(BotSubTab.MESSAGES)
         }
         contactLabel.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             onSelect(BotSubTab.CONTACTS)
         }
         row.addView(msgLabel, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
@@ -2297,7 +2349,7 @@ private class LiquidSegmentedTabsView(
 
     fun updateLabelsAndTheme(activeMsg: Boolean, unreadTotal: Int) {
         val p = AppStore.palette
-        applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 8f)
+        applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
         currentSubTab = if (activeMsg) BotSubTab.MESSAGES else BotSubTab.CONTACTS
         msgLabel.text = if (unreadTotal > 0) L("消息 · $unreadTotal", "Chats · $unreadTotal") else L("消息", "Chats")
         contactLabel.text = L("联系人", "Contacts")
@@ -2316,12 +2368,12 @@ private class LiquidSegmentedTabsView(
 
     fun updateState(subTab: BotSubTab, unreadTotal: Int) {
         val p = AppStore.palette
-        applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 8f)
+        applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
 
         val target = if (subTab == BotSubTab.MESSAGES) 0f else 1f
         if (currentSubTab != subTab) {
             currentSubTab = subTab
-            spring.animateTo(springPos, target)
+            spring.animateTo(springPos * MiloMotion.SPRING_NORM_SCALE, target * MiloMotion.SPRING_NORM_SCALE)
         } else if (!spring.isRunning) {
             springPos = target
         }

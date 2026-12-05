@@ -21,6 +21,7 @@ import android.text.InputType
 import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -31,7 +32,6 @@ import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
@@ -47,14 +47,18 @@ import android.widget.TextView
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
 import androidx.appcompat.widget.AppCompatEditText
+import androidx.core.graphics.ColorUtils
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
-import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.fontMedium
@@ -73,53 +77,79 @@ import java.io.File
 import java.io.FileOutputStream
 import kotlin.concurrent.thread
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
-private const val MUSE_BLUE_HEX = "#2B7FFF"
-private const val MUSE_DANGER_HEX = "#EF4444"
-
 /**
- * Slim 2.5dp top browser loading progress bar (Safari / Muse style):
+ * Slim 2.5dp top browser loading progress bar synchronized to 120Hz Choreographer:
  * jumps immediately to 18% on navigation/tap, eases toward 88% while loading,
  * and glides to 100% + fades out smoothly when settled.
  */
-class LiveBrowserProgressBar(context: Context) : View(context) {
+class LiveBrowserProgressBar(context: Context) : View(context), Choreographer.FrameCallback {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private var progress = 0f
     private var loading = false
     private var fadingOut = false
-
-    private val tickRunnable = object : Runnable {
-        override fun run() {
-            if (!isAttachedToWindow) return
-            if (loading) {
-                progress += (0.88f - progress) * 0.085f
-                invalidate()
-                postDelayed(this, 32L)
-            } else if (fadingOut) {
-                progress += (1f - progress) * 0.35f
-                if (progress >= 0.992f) {
-                    progress = 1f
-                    invalidate()
-                    animate().alpha(0f).setDuration(180L).withEndAction {
-                        if (!loading) {
-                            fadingOut = false
-                            progress = 0f
-                            visibility = GONE
-                            alpha = 1f
-                        }
-                    }.start()
-                } else {
-                    invalidate()
-                    postDelayed(this, 24L)
-                }
-            }
-        }
-    }
+    private var frameScheduled = false
+    private var lastFrameNanos = 0L
 
     init {
         visibility = GONE
+    }
+
+    private fun scheduleFrame(resetClock: Boolean) {
+        if (frameScheduled || !isAttachedToWindow) return
+        frameScheduled = true
+        if (resetClock) lastFrameNanos = 0L
+        Choreographer.getInstance().postFrameCallback(this)
+    }
+
+    private fun cancelFrame() {
+        if (frameScheduled) {
+            frameScheduled = false
+            Choreographer.getInstance().removeFrameCallback(this)
+        }
+        lastFrameNanos = 0L
+    }
+
+    override fun doFrame(frameTimeNanos: Long) {
+        frameScheduled = false
+        if (!isAttachedToWindow) {
+            lastFrameNanos = 0L
+            return
+        }
+        val dtSec = if (lastFrameNanos == 0L) {
+            1f / 120f
+        } else {
+            ((frameTimeNanos - lastFrameNanos) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.05f)
+        }
+        lastFrameNanos = frameTimeNanos
+
+        if (loading) {
+            val alphaStep = (1f - exp(-2.78f * dtSec)).coerceIn(0f, 1f)
+            progress += (0.88f - progress) * alphaStep
+            invalidate()
+            scheduleFrame(resetClock = false)
+        } else if (fadingOut) {
+            val alphaStep = (1f - exp(-17.95f * dtSec)).coerceIn(0f, 1f)
+            progress += (1f - progress) * alphaStep
+            if (progress >= 0.992f) {
+                progress = 1f
+                invalidate()
+                animate().alpha(0f).setDuration(MiloMotion.STANDARD_MS).setInterpolator(MiloMotion.EASE_OUT).withEndAction {
+                    if (!loading) {
+                        fadingOut = false
+                        progress = 0f
+                        visibility = GONE
+                        alpha = 1f
+                    }
+                }.start()
+            } else {
+                invalidate()
+                scheduleFrame(resetClock = false)
+            }
+        }
     }
 
     fun pulseStart() {
@@ -130,10 +160,11 @@ class LiveBrowserProgressBar(context: Context) : View(context) {
         if (!loading) {
             loading = true
             progress = maxOf(progress, 0.18f)
-            removeCallbacks(tickRunnable)
-            post(tickRunnable)
+            cancelFrame()
+            scheduleFrame(resetClock = true)
         } else if (progress < 0.22f) {
             progress = 0.22f
+            if (!frameScheduled) scheduleFrame(resetClock = true)
         }
         invalidate()
     }
@@ -144,8 +175,15 @@ class LiveBrowserProgressBar(context: Context) : View(context) {
         } else if (loading) {
             loading = false
             fadingOut = true
-            removeCallbacks(tickRunnable)
-            post(tickRunnable)
+            cancelFrame()
+            scheduleFrame(resetClock = true)
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (loading || fadingOut) {
+            scheduleFrame(resetClock = true)
         }
     }
 
@@ -153,13 +191,13 @@ class LiveBrowserProgressBar(context: Context) : View(context) {
         super.onDraw(canvas)
         if (progress <= 0f) return
         val p = AppStore.palette
-        paint.color = if (p.isDark) Color.parseColor("#60A5FA") else Color.parseColor(MUSE_BLUE_HEX)
+        paint.color = p.accent
         canvas.drawRect(0f, 0f, width * progress.coerceIn(0f, 1f), height.toFloat(), paint)
     }
 
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
-        removeCallbacks(tickRunnable)
+        cancelFrame()
         animate().cancel()
     }
 }
@@ -443,8 +481,8 @@ class LiveBrowserCanvasView(
             return
         }
         zoomAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = 180L
-            interpolator = DecelerateInterpolator(2f)
+            duration = MiloMotion.STANDARD_MS
+            interpolator = MiloMotion.EASE_OUT
             addUpdateListener { anim ->
                 val t = anim.animatedValue as Float
                 zoomScale = startScale + (1f - startScale) * t
@@ -613,8 +651,8 @@ class LiveBrowserCanvasView(
                 val t = elapsed.toFloat() / dur.toFloat()
                 val radius = dpF(7f) + dpF(18f) * t
                 val alpha = ((1f - t) * 165f).roundToInt().coerceIn(0, 255)
-                rippleFillPaint.color = Color.argb((alpha * 0.22f).roundToInt(), 43, 127, 255)
-                rippleStrokePaint.color = Color.argb(alpha, 43, 127, 255)
+                rippleFillPaint.color = ColorUtils.setAlphaComponent(p.accent, (alpha * 0.22f).roundToInt().coerceIn(0, 255))
+                rippleStrokePaint.color = ColorUtils.setAlphaComponent(p.accent, alpha)
                 canvas.drawCircle(rippleX, rippleY, radius, rippleFillPaint)
                 canvas.drawCircle(rippleX, rippleY, radius, rippleStrokePaint)
                 postInvalidateOnAnimation()
@@ -800,7 +838,6 @@ class LiveBrowserCanvasView(
                             rippleX = upX
                             rippleY = upY
                             rippleStartMs = SystemClock.uptimeMillis()
-                            HapticsEngine.selectionTick(this)
                             invalidate()
                         }
                         onMouseDragStream?.invoke("mouseUp", norm.first, norm.second, wasTap)
@@ -883,7 +920,6 @@ class LiveBrowserCanvasView(
                         rippleX = upX
                         rippleY = upY
                         rippleStartMs = SystemClock.uptimeMillis()
-                        HapticsEngine.selectionTick(this)
                         invalidate()
                         onTapAt?.invoke(norm.first, norm.second)
                     }
@@ -1016,7 +1052,7 @@ class InlineBrowserTakeoverCardView(
                 gravity = Gravity.CENTER_VERTICAL
             }
             row.addView(
-                View(context).apply { background = roundedBg(Color.parseColor("#22C55E"), dpF(3.5f)) },
+                View(context).apply { background = roundedBg(p.success, dpF(3.5f)) },
                 LayoutParams(dp(7f), dp(7f)).apply { marginEnd = dp(7f) },
             )
             row.addView(
@@ -1045,7 +1081,6 @@ class InlineBrowserTakeoverCardView(
                 minimumHeight = dp(38f)
                 contentDescription = L("已收起的浏览器卡片，点按展开", "Collapsed browser card, tap to expand")
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     LiveBrowserManager.expandBubble(bubbleId)
                     applyCollapsedState(collapsed = false, animated = true)
                 }
@@ -1090,7 +1125,6 @@ class InlineBrowserTakeoverCardView(
                 setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
                 background = roundedBg(p.bgSurface, dpF(9f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     LiveBrowserManager.expandBubble(bubbleId)
                     applyCollapsedState(collapsed = false, animated = true)
                 }
@@ -1108,7 +1142,6 @@ class InlineBrowserTakeoverCardView(
                     FrameLayout.LayoutParams(dp(14f), dp(14f), Gravity.CENTER),
                 )
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     detachLiveStream()
                     LiveBrowserManager.clearBubbleFoldState(bubbleId)
                     onDismiss()
@@ -1129,7 +1162,7 @@ class InlineBrowserTakeoverCardView(
         }
         header.addView(
             View(context).apply {
-                background = roundedBg(Color.parseColor(MUSE_BLUE_HEX), dpF(3.5f))
+                background = roundedBg(p.accent, dpF(3.5f))
             },
             LayoutParams(dp(7f), dp(7f)).apply { marginEnd = dp(6f) },
         )
@@ -1166,7 +1199,6 @@ class InlineBrowserTakeoverCardView(
             minimumHeight = dp(32f)
             setPadding(dp(8f), dp(4f), dp(6f), dp(4f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 LiveBrowserManager.collapseBubble(bubbleId)
                 applyCollapsedState(collapsed = true, animated = true)
             }
@@ -1247,10 +1279,9 @@ class InlineBrowserTakeoverCardView(
             typeface = fontSemibold
             setTextColor(Color.WHITE)
             setPadding(dp(14f), dp(7.5f), dp(14f), dp(7.5f))
-            background = roundedBg(Color.argb(215, 22, 24, 30), dpF(18f))
+            background = roundedBg(Color.argb(215, 26, 26, 26), dpF(18f))
             contentDescription = L("全屏打开浏览器", "Open browser full screen")
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 openFullScreen()
             }
         }
@@ -1281,12 +1312,11 @@ class InlineBrowserTakeoverCardView(
             textSize = 13f
             typeface = fontSemibold
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+            setTextColor(p.onAccent)
             minimumHeight = dp(42f)
             setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
-            background = roundedBg(Color.parseColor(MUSE_BLUE_HEX), dpF(21f))
+            background = roundedBg(p.accent, dpF(21f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 openFullScreen()
             }
         }
@@ -1300,7 +1330,6 @@ class InlineBrowserTakeoverCardView(
             setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
             background = roundedBg(p.bgSurface, dpF(21f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
             setOnClickListener {
-                HapticsEngine.confirmAction(it)
                 detachLiveStream()
                 LiveBrowserManager.recordRecentSite(context, latestUrl)
                 LiveBrowserManager.clearBubbleFoldState(bubbleId)
@@ -1436,11 +1465,12 @@ object LiveBrowserTakeoverSheet {
         if (bubbleId.isNotBlank()) LiveBrowserManager.touchBubbleInteraction(bubbleId)
 
         val p = AppStore.palette
-        val museBlue = Color.parseColor(MUSE_BLUE_HEX)
-        val museDanger = Color.parseColor(MUSE_DANGER_HEX)
-        val chromeBg = if (p.isDark) Color.parseColor("#171717") else p.bgSurface
-        val surfacePillBg = if (p.isDark) Color.parseColor("#2F2F2F") else p.bgElevated
-        val borderTint = if (p.isDark) Color.parseColor("#3A3A3A") else p.borderStrong
+        val accentColor = p.accent
+        val onAccentColor = p.onAccent
+        val dangerColor = p.danger
+        val chromeBg = p.bgSurface
+        val surfacePillBg = p.bgElevated
+        val borderTint = p.borderStrong
 
         val dialog = ComponentDialog(context, android.R.style.Theme_Translucent_NoTitleBar)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
@@ -1487,8 +1517,8 @@ object LiveBrowserTakeoverSheet {
                 .scaleX(0.96f)
                 .scaleY(0.96f)
                 .translationY(context.dpF(18f))
-                .setDuration(150L)
-                .setInterpolator(DecelerateInterpolator())
+                .setDuration(MiloMotion.QUICK_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .withEndAction {
                     dialog.dismiss()
                     afterDismiss?.invoke()
@@ -1517,7 +1547,6 @@ object LiveBrowserTakeoverSheet {
                     FrameLayout.LayoutParams(context.dp(18f), context.dp(18f), Gravity.CENTER),
                 )
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onTap()
                 }
             }
@@ -1554,10 +1583,10 @@ object LiveBrowserTakeoverSheet {
             textSize = 13.5f
             typeface = fontSemibold
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+            setTextColor(onAccentColor)
             minimumHeight = context.dp(36f)
             setPadding(context.dp(16f), context.dp(7f), context.dp(16f), context.dp(7f))
-            background = roundedBg(museBlue, context.dpF(18f))
+            background = roundedBg(accentColor, context.dpF(18f))
             contentDescription = L("交回控制权给 $displayBot", "Hand control back to $displayBot")
         }
 
@@ -1592,7 +1621,6 @@ object LiveBrowserTakeoverSheet {
                     FrameLayout.LayoutParams(context.dp(18f), context.dp(18f), Gravity.CENTER),
                 )
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onTap()
                 }
             }
@@ -1782,10 +1810,10 @@ object LiveBrowserTakeoverSheet {
             visibility = if (LiveBrowserManager.isBlankPageUrl(currentUrl)) View.VISIBLE else View.GONE
         }
         val startIconBubble = FrameLayout(context).apply {
-            background = roundedBg(if (p.isDark) Color.parseColor("#1D222E") else Color.parseColor("#EFF4FF"), context.dpF(34f))
+            background = roundedBg(p.accentSoft, context.dpF(34f))
             addView(
                 ImageView(context).apply {
-                    setImageDrawable(AppIconDrawable(AppIcon.GLOBE, museBlue, context.dpF(2f)))
+                    setImageDrawable(AppIconDrawable(AppIcon.GLOBE, accentColor, context.dpF(2f)))
                 },
                 FrameLayout.LayoutParams(context.dp(32f), context.dp(32f), Gravity.CENTER),
             )
@@ -1803,7 +1831,7 @@ object LiveBrowserTakeoverSheet {
         )
         startScreenOverlay.addView(
             TextView(context).apply {
-                text = L("在顶部输入网址或搜索词，登录态会自动保留在宿主机", "Enter a URL or search query above. Sessions stay saved on your host.")
+                text = L("输入网址或搜索词", "Enter a URL or search query")
                 textSize = 13f
                 typeface = fontRegular
                 setTextColor(p.textSecondary)
@@ -1854,7 +1882,6 @@ object LiveBrowserTakeoverSheet {
                     setPadding(context.dp(14f), context.dp(8f), context.dp(14f), context.dp(8f))
                     background = roundedBg(surfacePillBg, context.dpF(19f), context.dp(0.5f).coerceAtLeast(1), borderTint)
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         navigateToRawInput(site.url)
                     }
                 },
@@ -1882,7 +1909,7 @@ object LiveBrowserTakeoverSheet {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(context.dp(14f), context.dp(9f), context.dp(14f), context.dp(9f))
-            background = roundedBg(Color.argb(232, 20, 22, 28), context.dpF(20f))
+            background = roundedBg(Color.argb(232, 23, 23, 23), context.dpF(20f))
             visibility = View.GONE
             contentDescription = L("检测到密码框，点此加密填充密码", "Password field detected, tap for encrypted autofill")
             addView(
@@ -1900,7 +1927,6 @@ object LiveBrowserTakeoverSheet {
                 },
             )
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 showPrivateCredentialDialog(context, sid, currentUrl)
             }
         }
@@ -1924,11 +1950,10 @@ object LiveBrowserTakeoverSheet {
             text = L("打开授权", "Open Link")
             textSize = 12f
             typeface = fontSemibold
-            setTextColor(Color.WHITE)
+            setTextColor(onAccentColor)
             setPadding(context.dp(10f), context.dp(6f), context.dp(10f), context.dp(6f))
-            background = roundedBg(museBlue, context.dpF(9f))
+            background = roundedBg(accentColor, context.dpF(9f))
             setOnClickListener {
-                HapticsEngine.confirmAction(it)
                 val target = detectedQrText.trim()
                 if (target.startsWith("http://", ignoreCase = true) || target.startsWith("https://", ignoreCase = true)) {
                     runCatching {
@@ -1977,9 +2002,9 @@ object LiveBrowserTakeoverSheet {
             noticeCard.text = message
             noticeCard.alpha = 0f
             noticeCard.visibility = View.VISIBLE
-            noticeCard.animate().alpha(1f).setDuration(140L).start()
+            noticeCard.animate().alpha(1f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
             val hide = Runnable {
-                noticeCard.animate().alpha(0f).setDuration(180L).withEndAction {
+                noticeCard.animate().alpha(0f).setDuration(MiloMotion.STANDARD_MS).setInterpolator(MiloMotion.EASE_OUT).withEndAction {
                     noticeCard.visibility = View.GONE
                 }.start()
             }
@@ -1993,17 +2018,16 @@ object LiveBrowserTakeoverSheet {
             typeface = fontSemibold
             setTextColor(Color.WHITE)
             setPadding(context.dp(12f), context.dp(6f), context.dp(12f), context.dp(6f))
-            background = roundedBg(Color.argb(214, 20, 23, 30), context.dpF(16f), context.dp(0.6f).coerceAtLeast(1), Color.argb(46, 255, 255, 255))
+            background = roundedBg(Color.argb(214, 23, 23, 23), context.dpF(16f), context.dp(0.6f).coerceAtLeast(1), Color.argb(46, 255, 255, 255))
             elevation = context.dpF(6f)
             visibility = View.GONE
             contentDescription = L("还原缩放比例", "Reset zoom")
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 canvasView.resetZoomAnimated()
             }
         }
 
-        val capsuleBgColor = Color.argb(232, 24, 27, 34)
+        val capsuleBgColor = Color.argb(232, 26, 26, 26)
         val capsuleBorderColor = Color.argb(38, 255, 255, 255)
         val userControlCapsule = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -2029,7 +2053,6 @@ object LiveBrowserTakeoverSheet {
                     FrameLayout.LayoutParams(context.dp(20f), context.dp(20f), Gravity.CENTER),
                 )
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onTap()
                 }
             }
@@ -2038,8 +2061,8 @@ object LiveBrowserTakeoverSheet {
         fun refreshHandModeBtnUI() {
             canvasView.selectDragMode = selectDragMode
             if (selectDragMode) {
-                handModeBtn.background = roundedBg(museBlue, context.dpF(19f))
-                handIconDrawable.setColor(Color.WHITE)
+                handModeBtn.background = roundedBg(accentColor, context.dpF(19f))
+                handIconDrawable.setColor(onAccentColor)
             } else {
                 handModeBtn.background = null
                 handIconDrawable.setColor(Color.argb(215, 255, 255, 255))
@@ -2050,9 +2073,9 @@ object LiveBrowserTakeoverSheet {
             selectDragMode = !selectDragMode
             refreshHandModeBtnUI()
             if (selectDragMode) {
-                showBrowserNotice(L("已开启划选/拖拽模式：单指拖动可选文字，再点右侧复制", "Select/Drag mode on: drag with one finger to select text, then tap Copy"))
+                showBrowserNotice(L("划选模式：拖动选中文字后点复制", "Select mode: drag to select text, then copy"))
             } else {
-                showBrowserNotice(L("已切换回丝滑浏览滑动模式", "Switched back to smooth scroll mode"), 1600L)
+                showBrowserNotice(L("浏览模式", "Browse mode"), 1600L)
             }
         }
 
@@ -2075,12 +2098,11 @@ object LiveBrowserTakeoverSheet {
                 val txt = selected.orEmpty()
                 if (txt.isNotEmpty()) {
                     copyToClipboard(context, txt)
-                    HapticsEngine.confirmAction(userControlCapsule)
                     showBrowserNotice(L("已复制到手机剪贴板", "Copied to clipboard"))
                 } else {
                     showBrowserNotice(
-                        L("没有可复制的内容。请先点左侧选字按钮选择文字，再点“复制”。", "Nothing to copy. Tap the Select button on the left to highlight text first, then tap Copy."),
-                        2800L,
+                        L("请先选中文字再复制", "Select text first before copying"),
+                        2200L,
                     )
                 }
             }
@@ -2094,7 +2116,6 @@ object LiveBrowserTakeoverSheet {
             }
             LiveBrowserManager.pasteText(sid, clipText) { ok ->
                 if (ok) {
-                    HapticsEngine.confirmAction(userControlCapsule)
                     showBrowserNotice(L("粘贴内容已发送到浏览器", "Pasted into browser"))
                 } else {
                     showBrowserNotice(L("粘贴失败，请先点击网页输入框", "Paste failed. Tap a webpage input field first"), 2200L)
@@ -2145,8 +2166,8 @@ object LiveBrowserTakeoverSheet {
             textSize = 13f
             typeface = fontSemibold
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
-            background = roundedBg(museBlue, context.dpF(16f))
+            setTextColor(onAccentColor)
+            background = roundedBg(accentColor, context.dpF(16f))
         }
         val watchStatusLabel = TextView(context).apply {
             text = L("${displayBot}正在使用浏览器", "$displayBot is using the browser")
@@ -2161,10 +2182,10 @@ object LiveBrowserTakeoverSheet {
             textSize = 13.5f
             typeface = fontSemibold
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+            setTextColor(onAccentColor)
             minimumHeight = context.dp(36f)
             setPadding(context.dp(18f), context.dp(7f), context.dp(18f), context.dp(7f))
-            background = roundedBg(museBlue, context.dpF(18f))
+            background = roundedBg(accentColor, context.dpF(18f))
             contentDescription = L("接管浏览器控制权", "Take over browser control")
         }
         watchBottomBar.addView(botBadge, LinearLayout.LayoutParams(context.dp(32f), context.dp(32f)).apply { marginEnd = context.dp(10f) })
@@ -2286,7 +2307,6 @@ object LiveBrowserTakeoverSheet {
 
         // Wire `交回` (Hand Back to Bot) & `接管` (Takeover) transitions
         handBackPill.setOnClickListener {
-            HapticsEngine.confirmAction(it)
             urlInput.clearFocus()
             imeInput.clearFocus()
             hideSoftKeyboard(context, urlInput)
@@ -2304,7 +2324,6 @@ object LiveBrowserTakeoverSheet {
         }
 
         takeOverPill.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             controlMode = "USER"
             isTakingOver = true
             refreshHeaderAndControlUI()
@@ -2415,11 +2434,10 @@ object LiveBrowserTakeoverSheet {
                 textSize = 15f
                 typeface = fontSemibold
                 gravity = Gravity.CENTER
-                setTextColor(Color.WHITE)
+                setTextColor(p.onDanger)
                 minimumHeight = context.dp(48f)
-                background = roundedBg(museDanger, context.dpF(24f))
+                background = roundedBg(dangerColor, context.dpF(24f))
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     stopDialog.dismiss()
                     LiveBrowserManager.detach(subToken)
                     subToken = null
@@ -2453,6 +2471,7 @@ object LiveBrowserTakeoverSheet {
             stopDialog.window?.let { w ->
                 WindowCompat.setDecorFitsSystemWindows(w, false)
                 w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
+                DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, backdrop)
             }
             stopDialog.show()
         }
@@ -2479,12 +2498,11 @@ object LiveBrowserTakeoverSheet {
                 minimumHeight = context.dp(44f)
                 setPadding(context.dp(14f), context.dp(10f), context.dp(18f), context.dp(10f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     menuScrim.visibility = View.GONE
                     onTap()
                 }
             }
-            val tint = if (isDanger) museDanger else p.textPrimary
+            val tint = if (isDanger) dangerColor else p.textPrimary
             row.addView(
                 ImageView(context).apply {
                     setImageDrawable(AppIconDrawable(icon, tint, context.dpF(1.85f)))
@@ -2585,7 +2603,6 @@ object LiveBrowserTakeoverSheet {
         root.addView(menuScrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
         moreBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             modeMenuItemLabel.text = if (currentViewportMode == "DESKTOP") L("切换为手机版", "Mobile Site") else L("切换为电脑版", "Desktop Site")
             menuCardLp.topMargin = topBar.bottom + context.dp(4f)
             menuCard.layoutParams = menuCardLp
@@ -2758,6 +2775,7 @@ object LiveBrowserTakeoverSheet {
             WindowCompat.setDecorFitsSystemWindows(w, false)
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING)
+            DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, root)
         }
         dialog.onBackPressedDispatcher.addCallback(
             dialog,
@@ -2795,8 +2813,8 @@ object LiveBrowserTakeoverSheet {
                     .scaleX(1f)
                     .scaleY(1f)
                     .translationY(0f)
-                    .setDuration(200L)
-                    .setInterpolator(DecelerateInterpolator(2.2f))
+                    .setDuration(MiloMotion.STANDARD_MS)
+                    .setInterpolator(MiloMotion.EASE_OUT)
                     .start()
             }
         }
@@ -2825,21 +2843,21 @@ object LiveBrowserTakeoverSheet {
         val sheet = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(context.dp(18f), context.dp(16f), context.dp(18f), context.dp(20f))
-            background = topRoundedBg(p.bgSurface, context.dpF(22f))
+            background = topRoundedBg(p.bgSurface, context.dpF(MiloRadius.SHEET))
             isClickable = true
         }
 
         sheet.addView(
             TextView(context).apply {
                 text = title
-                textSize = 16.5f
+                textSize = MiloTypography.TITLE
                 typeface = fontSemibold
                 setTextColor(p.textPrimary)
             },
         )
         sheet.addView(
             TextView(context).apply {
-                text = L("输入网址或点选下方常用站点，留空则直接打开当前网页", "Enter a URL or tap a recent site. Leave blank to open the current page.")
+                text = L("输入网址或选择常用站点", "Enter a URL or pick a recent site")
                 textSize = 12f
                 typeface = fontRegular
                 setTextColor(p.textSecondary)
@@ -2895,7 +2913,6 @@ object LiveBrowserTakeoverSheet {
                     background = roundedBg(p.bgElevated, context.dpF(11f), context.dp(0.5f).coerceAtLeast(1), p.borderStrong)
                     contentDescription = L("打开 ${site.host}", "Open ${site.host}")
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         LiveBrowserManager.recordRecentSite(context, site.url)
                         dialog.dismiss()
                         onConfirm(site.url)
@@ -2941,11 +2958,10 @@ object LiveBrowserTakeoverSheet {
             textSize = 14f
             typeface = fontSemibold
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+            setTextColor(p.onAccent)
             minimumHeight = context.dp(46f)
-            background = roundedBg(Color.parseColor(MUSE_BLUE_HEX), context.dpF(12f))
+            background = roundedBg(p.accent, context.dpF(12f))
             setOnClickListener {
-                HapticsEngine.confirmAction(it)
                 submitUrl()
             }
         }
@@ -2966,6 +2982,7 @@ object LiveBrowserTakeoverSheet {
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
             @Suppress("DEPRECATION")
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, backdrop)
         }
         dialog.show()
     }
@@ -2991,7 +3008,7 @@ object LiveBrowserTakeoverSheet {
         val sheet = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(context.dp(18f), context.dp(16f), context.dp(18f), context.dp(20f))
-            background = topRoundedBg(p.bgSurface, context.dpF(22f))
+            background = topRoundedBg(p.bgSurface, context.dpF(MiloRadius.SHEET))
             isClickable = true
         }
 
@@ -2999,7 +3016,7 @@ object LiveBrowserTakeoverSheet {
             TextView(context).apply {
                 val hostDisp = LiveBrowserManager.displayHost(pageUrl)
                 text = L("私密填充 · $hostDisp", "Private Autofill · $hostDisp")
-                textSize = 16.5f
+                textSize = MiloTypography.TITLE
                 typeface = fontSemibold
                 setTextColor(p.textPrimary)
             },
@@ -3007,8 +3024,8 @@ object LiveBrowserTakeoverSheet {
         sheet.addView(
             TextView(context).apply {
                 text = L(
-                    "账号密码走端到端加密直达网页输入框，AI 不可见、不落盘、不留聊天记录。",
-                    "Credentials go end-to-end encrypted directly into the webpage. Invisible to AI, never saved or logged.",
+                    "端到端加密直填网页，AI 不可见且不落盘。",
+                    "End-to-end encrypted directly into the webpage. Never seen by AI or saved.",
                 )
                 textSize = 12f
                 typeface = fontRegular
@@ -3068,7 +3085,6 @@ object LiveBrowserTakeoverSheet {
             setPadding(context.dp(10f), context.dp(8f), context.dp(10f), context.dp(8f))
             background = roundedBg(p.bgElevated, context.dpF(10f), context.dp(0.5f).coerceAtLeast(1), p.borderStrong)
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 autoSubmit = !autoSubmit
                 text = if (autoSubmit) L("✓ 填入后自动点击登录按钮", "✓ Auto-submit after filling") else L("○ 仅填入不自动提交", "○ Fill only, don't auto-submit")
             }
@@ -3091,9 +3107,9 @@ object LiveBrowserTakeoverSheet {
             textSize = 14f
             typeface = fontSemibold
             gravity = Gravity.CENTER
-            setTextColor(Color.WHITE)
+            setTextColor(p.onAccent)
             minimumHeight = context.dp(46f)
-            background = roundedBg(Color.parseColor(MUSE_BLUE_HEX), context.dpF(12f))
+            background = roundedBg(p.accent, context.dpF(12f))
         }
         fillBtn.setOnClickListener {
             val u = userField.text?.toString().orEmpty()
@@ -3103,7 +3119,6 @@ object LiveBrowserTakeoverSheet {
                 MiloToast.show(context, L("请至少填写账号、密码或验证码之一", "Enter at least a username, password, or code"))
                 return@setOnClickListener
             }
-            HapticsEngine.confirmAction(it)
             fillBtn.isEnabled = false
             fillBtn.text = L("正在加密填入…", "Filling securely…")
             LiveBrowserManager.fillCredentials(sessionId, u, pw, otp, autoSubmit) { ok, summary ->
@@ -3139,6 +3154,7 @@ object LiveBrowserTakeoverSheet {
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
             @Suppress("DEPRECATION")
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, backdrop)
         }
         dialog.show()
     }

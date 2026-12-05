@@ -69,6 +69,20 @@ func TestSchedulerCronStepRangesSunday7AndOnceDate(t *testing.T) {
 	if !isScheduledTaskDue(wedTask, wed0900) {
 		t.Fatalf("Wednesday WEEKLY task should fire on Wednesday 09:00")
 	}
+
+	// Localized/mixed-case cadence tokens and HOURLY must fire cleanly (Linux/macOS/Android parity)
+	if !isScheduledTaskDue(proto.ScheduledTask{ID: "t_zh_daily", IsEnabled: true, Cadence: "每天", TimeLabel: "09:00"}, mon0900) {
+		t.Fatalf("localized '每天' cadence should normalize to DAILY")
+	}
+	if !isScheduledTaskDue(proto.ScheduledTask{ID: "t_en_daily", IsEnabled: true, Cadence: "Daily", TimeLabel: "09:00"}, mon0900) {
+		t.Fatalf("mixed-case 'Daily' cadence should normalize to DAILY")
+	}
+	if !isScheduledTaskDue(proto.ScheduledTask{ID: "t_hourly", IsEnabled: true, Cadence: "HOURLY", TimeLabel: "14:15"}, time.Date(2026, 12, 7, 16, 15, 0, 0, time.Local)) {
+		t.Fatalf("HOURLY cadence should fire at matching minute")
+	}
+	if isScheduledTaskDue(proto.ScheduledTask{ID: "t_hourly_miss", IsEnabled: true, Cadence: "每小时", TimeLabel: "14:15"}, time.Date(2026, 12, 7, 16, 20, 0, 0, time.Local)) {
+		t.Fatalf("HOURLY cadence should not fire at non-matching minute")
+	}
 }
 
 func TestRunScheduledTaskNowDoesNotRecreateDeletedSession(t *testing.T) {

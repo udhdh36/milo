@@ -68,7 +68,7 @@ func runGitWithTimeout(ctx context.Context, timeout time.Duration, trimLeading b
 	cmd := exec.CommandContext(cctx, "git", fullArgs...)
 	cmd.Dir = dir
 	cmd.WaitDelay = 2 * time.Second
-	env := append(os.Environ(), "LC_ALL=C", "GIT_TERMINAL_PROMPT=0")
+	env := append(os.Environ(), "LC_MESSAGES=C", "GIT_TERMINAL_PROMPT=0")
 	if len(extraEnv) > 0 {
 		env = append(env, extraEnv...)
 	}
@@ -98,6 +98,178 @@ func runGitRaw(ctx context.Context, dir string, extraEnv []string, args ...strin
 	return runGitWithTimeout(ctx, 15*time.Second, false, dir, extraEnv, args...)
 }
 
+func isHexSHA(s string) bool {
+	if len(s) != 40 && len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolveGitDir locates the repository's gitDir and commonDir in pure Go without spawning git.
+// Supports normal repositories, subdirectories, and linked worktrees (.git file with gitdir: + commondir).
+func resolveGitDir(dir string) (gitDir, commonDir string, ok bool) {
+	if dir == "" {
+		return "", "", false
+	}
+	cur := filepath.Clean(dir)
+	if abs, err := filepath.Abs(cur); err == nil {
+		cur = abs
+	}
+	// Reject paths located inside a .git metadata directory (matches git rev-parse --is-inside-work-tree).
+	for check := cur; ; {
+		if filepath.Base(check) == ".git" {
+			return "", "", false
+		}
+		parent := filepath.Dir(check)
+		if parent == check {
+			break
+		}
+		check = parent
+	}
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		st, err := os.Stat(dotGit)
+		if err == nil {
+			if st.IsDir() {
+				if _, hErr := os.Stat(filepath.Join(dotGit, "HEAD")); hErr == nil {
+					return dotGit, dotGit, true
+				}
+			} else if st.Size() > 0 && st.Size() <= 4096 {
+				if raw, rErr := os.ReadFile(dotGit); rErr == nil {
+					line := strings.TrimSpace(string(raw))
+					if strings.HasPrefix(line, "gitdir:") {
+						gd := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+						if gd != "" {
+							if !filepath.IsAbs(gd) {
+								gd = filepath.Join(cur, gd)
+							}
+							gd = filepath.Clean(gd)
+							if _, hErr := os.Stat(filepath.Join(gd, "HEAD")); hErr == nil {
+								cd := gd
+								if cRaw, cErr := os.ReadFile(filepath.Join(gd, "commondir")); cErr == nil {
+									relCD := strings.TrimSpace(string(cRaw))
+									if relCD != "" {
+										if !filepath.IsAbs(relCD) {
+											cd = filepath.Clean(filepath.Join(gd, relCD))
+										} else {
+											cd = filepath.Clean(relCD)
+										}
+									}
+								}
+								return gd, cd, true
+							}
+						}
+					}
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return "", "", false
+}
+
+// hasGitRemote checks .git/config in pure Go to avoid running `git fetch` on local-only repositories.
+func hasGitRemote(dir string) bool {
+	_, commonDir, ok := resolveGitDir(dir)
+	if !ok {
+		return false
+	}
+	raw, err := os.ReadFile(filepath.Join(commonDir, "config"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(raw), "[remote ")
+}
+
+// resolveGitRefSHA resolves HEAD or a full ref (e.g. refs/heads/main, refs/remotes/origin/main)
+// to its commit hex SHA in pure Go via loose refs and packed-refs. Returns "" for unborn/reftable/missing refs.
+func resolveGitRefSHA(gitDir, commonDir, ref string) string {
+	cur := strings.TrimSpace(ref)
+	for depth := 0; depth < 6 && cur != ""; depth++ {
+		if isHexSHA(cur) {
+			return strings.ToLower(cur)
+		}
+		// 1. Loose ref in gitDir (handles HEAD and per-worktree refs), then commonDir.
+		var raw []byte
+		var err error
+		if cur == "HEAD" {
+			raw, err = os.ReadFile(filepath.Join(gitDir, "HEAD"))
+		} else {
+			rel := filepath.FromSlash(cur)
+			raw, err = os.ReadFile(filepath.Join(gitDir, rel))
+			if err != nil && commonDir != "" && commonDir != gitDir {
+				raw, err = os.ReadFile(filepath.Join(commonDir, rel))
+			}
+		}
+		if err == nil {
+			val := strings.TrimSpace(string(raw))
+			if strings.HasPrefix(val, "ref:") {
+				cur = strings.TrimSpace(strings.TrimPrefix(val, "ref:"))
+				continue
+			}
+			if isHexSHA(val) {
+				return strings.ToLower(val)
+			}
+			return ""
+		}
+		// 2. Fallback to packed-refs in commonDir.
+		if cur != "HEAD" && commonDir != "" {
+			if packed, pErr := os.ReadFile(filepath.Join(commonDir, "packed-refs")); pErr == nil {
+				for _, line := range strings.Split(string(packed), "\n") {
+					if len(line) < 42 || line[0] == '#' || line[0] == '^' {
+						continue
+					}
+					sp := strings.IndexByte(line, ' ')
+					if sp <= 0 {
+						continue
+					}
+					name := strings.TrimSpace(line[sp+1:])
+					if name == cur {
+						sha := strings.TrimSpace(line[:sp])
+						if isHexSHA(sha) {
+							return strings.ToLower(sha)
+						}
+					}
+				}
+			}
+		}
+		return ""
+	}
+	return ""
+}
+
+func readGitHEADPureGo(dir string) (branch string, detached bool, shortSHA string, ok bool) {
+	gitDir, _, found := resolveGitDir(dir)
+	if !found {
+		return "", false, "", false
+	}
+	raw, err := os.ReadFile(filepath.Join(gitDir, "HEAD"))
+	if err != nil {
+		return "", false, "", false
+	}
+	head := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(head, "ref: refs/heads/") {
+		b := strings.TrimPrefix(head, "ref: refs/heads/")
+		if b != "" {
+			return b, false, "", true
+		}
+	}
+	if isHexSHA(head) {
+		return "", true, strings.ToLower(head[:7]), true
+	}
+	return "", false, "", false
+}
+
 func IsGitRepo(dir string) bool {
 	if dir == "" {
 		return false
@@ -106,12 +278,17 @@ func IsGitRepo(dir string) bool {
 	if err != nil || !st.IsDir() {
 		return false
 	}
-	_, err = runGit(context.Background(), dir, nil, "rev-parse", "--is-inside-work-tree")
-	return err == nil
+	if _, _, ok := resolveGitDir(dir); ok {
+		return true
+	}
+	return false
 }
 
 // CurrentBranchStrict distinguishes an attached branch from a detached HEAD state.
 func CurrentBranchStrict(dir string) (branch string, detached bool, err error) {
+	if b, det, _, ok := readGitHEADPureGo(dir); ok {
+		return b, det, nil
+	}
 	b, sErr := runGit(context.Background(), dir, nil, "symbolic-ref", "--short", "-q", "HEAD")
 	if sErr == nil && b != "" {
 		return b, false, nil
@@ -132,6 +309,17 @@ func CurrentBranchStrict(dir string) (branch string, detached bool, err error) {
 }
 
 func CurrentBranch(dir string) string {
+	if b, det, shortSHA, ok := readGitHEADPureGo(dir); ok {
+		if !det && b != "" {
+			return b
+		}
+		if det {
+			if shortSHA != "" {
+				return "detached@" + shortSHA
+			}
+			return "HEAD"
+		}
+	}
 	b, detached, err := CurrentBranchStrict(dir)
 	if err == nil && !detached && b != "" {
 		return b
@@ -213,10 +401,6 @@ func EnsureSessionWorktreeWithStrategy(
 	if !IsGitRepo(repoPath) {
 		return repoPath, "main", nil
 	}
-	if autoPull {
-		// Best-effort fast-forward check without failing offline sessions
-		_, _ = runGitNet(ctx, repoPath, nil, "fetch", "--quiet", "--prune")
-	}
 
 	slug := sanitizeSlug(sessionID)
 	if branchPrefix == "" {
@@ -244,11 +428,18 @@ func EnsureSessionWorktreeWithStrategy(
 		wtPath = filepath.Join(home, ".milo", "worktrees", projSlug, slug)
 	}
 
+	// Fast path: reuse existing worktree via pure-Go checks BEFORE any remote `git fetch`.
 	if st, sErr := os.Stat(wtPath); sErr == nil && st.IsDir() && IsGitRepo(wtPath) {
 		return wtPath, CurrentBranch(wtPath), nil
 	}
 	if mkErr := os.MkdirAll(filepath.Dir(wtPath), 0o755); mkErr != nil {
 		return repoPath, CurrentBranch(repoPath), mkErr
+	}
+
+	// Only fetch when actually creating a brand-new worktree on a repo with a configured remote,
+	// with a short bounded timeout so unreachable remotes never stall turn startup.
+	if autoPull && hasGitRemote(repoPath) {
+		_, _ = runGitWithTimeout(ctx, 8*time.Second, true, repoPath, nil, "fetch", "--quiet", "--prune")
 	}
 
 	switch strategy {
@@ -282,10 +473,22 @@ func EnsureSessionWorktreeWithStrategy(
 			startRef = tb
 		}
 	} else if autoPull {
-		for _, cand := range []string{"origin/main", "origin/master"} {
-			if _, err := runGit(ctx, repoPath, nil, "rev-parse", "--verify", "--quiet", cand); err == nil {
-				startRef = cand
-				break
+		if gitDir, commonDir, ok := resolveGitDir(repoPath); ok {
+			for _, cand := range []struct{ name, full string }{
+				{"origin/main", "refs/remotes/origin/main"},
+				{"origin/master", "refs/remotes/origin/master"},
+			} {
+				if resolveGitRefSHA(gitDir, commonDir, cand.full) != "" {
+					startRef = cand.name
+					break
+				}
+			}
+		} else {
+			for _, cand := range []string{"origin/main", "origin/master"} {
+				if _, err := runGit(ctx, repoPath, nil, "rev-parse", "--verify", "--quiet", cand); err == nil {
+					startRef = cand
+					break
+				}
 			}
 		}
 	}
@@ -549,8 +752,19 @@ func CommitAll(ctx context.Context, rawDir, message string, push bool) (string, 
 func runGH(ctx context.Context, dir string, args ...string) (string, error) {
 	ghBin, err := exec.LookPath("gh")
 	if err != nil {
-		for _, cand := range []string{"/opt/homebrew/bin/gh", "/usr/local/bin/gh"} {
-			if _, sErr := os.Stat(cand); sErr == nil {
+		home, _ := os.UserHomeDir()
+		cands := []string{
+			"/opt/homebrew/bin/gh",
+			"/usr/local/bin/gh",
+			"/usr/bin/gh",
+			"/snap/bin/gh",
+			"/home/linuxbrew/.linuxbrew/bin/gh",
+		}
+		if home != "" {
+			cands = append(cands, filepath.Join(home, ".local", "bin", "gh"))
+		}
+		for _, cand := range cands {
+			if st, sErr := os.Stat(cand); sErr == nil && !st.IsDir() {
 				ghBin = cand
 				break
 			}
@@ -689,6 +903,13 @@ func CaptureTurnCheckpointWithMode(ctx context.Context, workdir, sessionID strin
 			return "", nil
 		}
 		return treeHash, nil
+	}
+	// Fast path: when working tree & index have zero local/untracked changes, HEAD^{tree}
+	// is already the exact tree snapshot — skip temp index copy, `git add -A`, and `git write-tree`.
+	if statusOut, sErr := runGitRaw(ctx, dir, nil, "status", "--porcelain", "--untracked-files=normal"); sErr == nil && strings.TrimSpace(statusOut) == "" {
+		if treeHash, tErr := runGit(ctx, dir, nil, "rev-parse", "--verify", "--quiet", "HEAD^{tree}"); tErr == nil && treeHash != "" {
+			return treeHash, nil
+		}
 	}
 	tmpFile, err := os.CreateTemp("", "milo-idx-*.idx")
 	if err != nil {
@@ -1016,7 +1237,25 @@ func ComputeDualDiffs(ctx context.Context, workdir, preTurnTree string) (files [
 	seenLast := make(map[string]bool)
 	seenBranch := make(map[string]bool)
 
-	if preTurnTree != "" {
+	baseRef := resolveBaseRef(ctx, dir)
+	statusOut, statusErr := runGitRaw(ctx, dir, nil, "status", "--porcelain", "--untracked-files=all")
+	cleanTree := statusErr == nil && strings.TrimSpace(statusOut) == ""
+
+	if cleanTree && baseRef == "HEAD" && preTurnTree == "" {
+		return nil, 0, 0
+	}
+
+	skipLastDiff := false
+	if cleanTree && preTurnTree != "" {
+		if headTree, tErr := runGit(ctx, dir, nil, "rev-parse", "--verify", "--quiet", "HEAD^{tree}"); tErr == nil && headTree == preTurnTree {
+			skipLastDiff = true
+			if baseRef == "HEAD" {
+				return nil, 0, 0
+			}
+		}
+	}
+
+	if preTurnTree != "" && !skipLastDiff {
 		rawLast, _ := runGitRaw(ctx, dir, nil, "diff", "--no-color", "--unified=3", preTurnTree)
 		lastFiles, addL, delL := ParseUnifiedDiff(rawLast, "last_turn")
 		for _, f := range lastFiles {
@@ -1027,23 +1266,23 @@ func ComputeDualDiffs(ctx context.Context, workdir, preTurnTree string) (files [
 		removedTotal += delL
 	}
 
-	baseRef := resolveBaseRef(ctx, dir)
-	rawBranch, _ := runGitRaw(ctx, dir, nil, "diff", "--no-color", "--unified=3", baseRef)
-	branchFiles, addB, delB := ParseUnifiedDiff(rawBranch, "branch")
-	for _, f := range branchFiles {
-		seenBranch[f.Path] = true
-	}
-	files = append(files, branchFiles...)
+	if !(cleanTree && baseRef == "HEAD") {
+		rawBranch, _ := runGitRaw(ctx, dir, nil, "diff", "--no-color", "--unified=3", baseRef)
+		branchFiles, addB, delB := ParseUnifiedDiff(rawBranch, "branch")
+		for _, f := range branchFiles {
+			seenBranch[f.Path] = true
+		}
+		files = append(files, branchFiles...)
 
-	if preTurnTree == "" {
-		addedTotal = addB
-		removedTotal = delB
+		if preTurnTree == "" {
+			addedTotal = addB
+			removedTotal = delB
+		}
 	}
 
 	// Always include untracked new files (even when tracked files also have diffs),
 	// and fallback to status entries when git diff produced nothing (e.g. unborn HEAD).
 	// Cap untracked scanning so huge directories (e.g. ~/Documents) never bloat sync snapshots.
-	statusOut, _ := runGitRaw(ctx, dir, nil, "status", "--porcelain", "--untracked-files=all")
 	hadTrackedDiffs := len(files) > 0
 	lastCount := len(seenLast)
 	branchCount := len(seenBranch)
@@ -1119,16 +1358,41 @@ func ComputeDualDiffs(ctx context.Context, workdir, preTurnTree string) (files [
 }
 
 func resolveBaseRef(ctx context.Context, dir string) string {
-	for _, cand := range []string{"origin/main", "origin/master", "main", "master", "HEAD"} {
-		if _, err := runGit(ctx, dir, nil, "rev-parse", "--verify", "--quiet", cand); err == nil {
-			if cand == "HEAD" {
-				return "HEAD"
+	// Fast pure-Go ref resolution: zero git subprocesses for standard loose/packed refs.
+	if gitDir, commonDir, ok := resolveGitDir(dir); ok {
+		headSHA := resolveGitRefSHA(gitDir, commonDir, "HEAD")
+		if headSHA != "" {
+			for _, cand := range []struct{ name, full string }{
+				{"origin/main", "refs/remotes/origin/main"},
+				{"origin/master", "refs/remotes/origin/master"},
+				{"main", "refs/heads/main"},
+				{"master", "refs/heads/master"},
+			} {
+				if target := resolveGitRefSHA(gitDir, commonDir, cand.full); target != "" && target != headSHA {
+					return cand.name
+				}
 			}
-			cur, _ := runGit(ctx, dir, nil, "rev-parse", "HEAD")
-			target, _ := runGit(ctx, dir, nil, "rev-parse", cand)
-			if cur != "" && target != "" && cur != target {
-				return cand
-			}
+			return "HEAD"
+		}
+	}
+	// Single-command fallback for reftable or unusual git layouts.
+	out, err := runGit(ctx, dir, nil, "for-each-ref", "--format=%(refname:short) %(objectname)", "refs/remotes/origin/main", "refs/remotes/origin/master", "refs/heads/main", "refs/heads/master")
+	if err != nil || out == "" {
+		return "HEAD"
+	}
+	headSHA, hErr := runGit(ctx, dir, nil, "rev-parse", "--verify", "--quiet", "HEAD")
+	if hErr != nil || headSHA == "" {
+		return "HEAD"
+	}
+	refMap := make(map[string]string, 4)
+	for _, line := range strings.Split(out, "\n") {
+		if sp := strings.IndexByte(line, ' '); sp > 0 {
+			refMap[strings.TrimSpace(line[:sp])] = strings.TrimSpace(line[sp+1:])
+		}
+	}
+	for _, cand := range []string{"origin/main", "origin/master", "main", "master"} {
+		if target := refMap[cand]; target != "" && target != headSHA {
+			return cand
 		}
 	}
 	return "HEAD"

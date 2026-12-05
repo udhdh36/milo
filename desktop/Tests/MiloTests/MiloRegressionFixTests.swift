@@ -268,7 +268,7 @@ final class MiloRegressionFixTests: XCTestCase {
         XCTAssertEqual(store.currentHostId(), initialLocal.id)
     }
 
-    // MARK: - Follow-System Dark Mode Regression Gate
+    // MARK: - Follow-System Dark Mode Regression Gate (System Highest Priority)
 
     @MainActor
     func testFollowSystemThemeTracksLiveSystemDarkChangesAndPersists() throws {
@@ -276,32 +276,52 @@ final class MiloRegressionFixTests: XCTestCase {
         XCTAssertEqual(SeedData.createProductionInitialState().themeMode, .SYSTEM)
 
         let store = AppStore(inMemory: true)
+        store.syncSystemDarkMode(false)
         store.setThemeMode(.DARK)
         XCTAssertTrue(store.effectiveIsDark)
+        XCTAssertEqual(store.state.themeOverrideSystemIsDark, false)
 
-        // System switches while manual override is active: effectiveIsDark stays pinned,
-        // but systemIsDark still caches the latest OS appearance.
+        // Redundant sync with unchanged OS appearance keeps the temporary manual override intact.
         store.syncSystemDarkMode(false)
-        XCTAssertTrue(store.effectiveIsDark)
-        store.syncSystemDarkMode(true)
+        XCTAssertEqual(store.state.themeMode, .DARK)
         XCTAssertTrue(store.effectiveIsDark)
 
-        // Switching to .SYSTEM immediately reflects cached system dark state (even after manual .LIGHT/.DARK)
+        // OS switches Light -> Dark: system has highest priority and automatically reclaims .SYSTEM.
+        store.syncSystemDarkMode(true)
+        XCTAssertEqual(store.state.themeMode, .SYSTEM)
+        XCTAssertNil(store.state.themeOverrideSystemIsDark)
+        XCTAssertTrue(store.effectiveIsDark)
+
+        // Subsequent OS transition Dark -> Light immediately updates effectiveIsDark.
+        store.syncSystemDarkMode(false)
+        XCTAssertEqual(store.state.themeMode, .SYSTEM)
+        XCTAssertFalse(store.effectiveIsDark)
+
+        // Manual LIGHT override while OS is Dark: stays LIGHT while OS stays Dark,
+        // then immediately reclaims .SYSTEM as soon as OS switches Dark -> Light.
+        store.syncSystemDarkMode(true)
         store.setThemeMode(.LIGHT)
         XCTAssertFalse(store.effectiveIsDark)
-        store.setThemeMode(.SYSTEM)
-        XCTAssertTrue(store.effectiveIsDark)
-
-        // Live OS transitions update effectiveIsDark immediately
+        XCTAssertEqual(store.state.themeOverrideSystemIsDark, true)
+        store.syncSystemDarkMode(true)
+        XCTAssertEqual(store.state.themeMode, .LIGHT)
+        XCTAssertFalse(store.effectiveIsDark)
         store.syncSystemDarkMode(false)
+        XCTAssertEqual(store.state.themeMode, .SYSTEM)
+        XCTAssertNil(store.state.themeOverrideSystemIsDark)
         XCTAssertFalse(store.effectiveIsDark)
         store.syncSystemDarkMode(true)
         XCTAssertTrue(store.effectiveIsDark)
 
-        // toggleDarkMode from SYSTEM(dark) switches to LIGHT rather than redundantly setting DARK
+        // toggleDarkMode from SYSTEM(dark) temporarily overrides to LIGHT;
+        // toggling back to Dark (matching OS) automatically restores .SYSTEM instead of locking .DARK.
         store.toggleDarkMode()
         XCTAssertEqual(store.state.themeMode, .LIGHT)
         XCTAssertFalse(store.effectiveIsDark)
+        store.toggleDarkMode()
+        XCTAssertEqual(store.state.themeMode, .SYSTEM)
+        XCTAssertNil(store.state.themeOverrideSystemIsDark)
+        XCTAssertTrue(store.effectiveIsDark)
 
         // Render MiloRootView on a blank chat session inside a window previously pinned to .aqua
         // and verify SYSTEM->Dark renders dark surface, then SYSTEM->Light flips live to light surface.
@@ -344,7 +364,7 @@ final class MiloRegressionFixTests: XCTestCase {
         XCTAssertGreaterThan(lightChatSample.redComponent, 0.90, "SYSTEM + light OS must flip chat surface back to light live")
         XCTAssertGreaterThan(lightRailSample.redComponent, 0.90, "SYSTEM + light OS must flip rail back to light live")
 
-        // Persistence round-trip preserves ThemeMode.SYSTEM
+        // Persistence round-trip preserves ThemeMode.SYSTEM and reconciles offline OS changes on cold start
         let tmpDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("milo_theme_system_test_\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
@@ -354,6 +374,28 @@ final class MiloRegressionFixTests: XCTestCase {
         try encoded.write(to: stateURL, options: .atomic)
         let decoded = try JSONDecoder().decode(AppState.self, from: Data(contentsOf: stateURL))
         XCTAssertEqual(decoded.themeMode, .SYSTEM)
+
+        // Cold-start reconciliation: if OS switched while app was closed (baseline != liveOS), reclaim .SYSTEM
+        let liveDark = MiloSystemAppearanceMonitor.detectSystemDarkMode()
+        var staleManual = store.state
+        staleManual.themeMode = liveDark ? .LIGHT : .DARK
+        staleManual.themeOverrideSystemIsDark = !liveDark
+        let staleURL = tmpDir.appendingPathComponent("state_stale_override.json")
+        try JSONEncoder().encode(staleManual).write(to: staleURL, options: .atomic)
+        let reclaimedStore = AppStore(inMemory: false, storageURLOverride: staleURL, liveDaemonURL: nil)
+        XCTAssertEqual(reclaimedStore.state.themeMode, .SYSTEM, "OS change while app was closed must reclaim manual override to .SYSTEM")
+        XCTAssertNil(reclaimedStore.state.themeOverrideSystemIsDark)
+        XCTAssertEqual(reclaimedStore.effectiveIsDark, liveDark)
+
+        // Cold-start with matching baseline preserves temporary manual override until next OS change
+        var currentManual = store.state
+        currentManual.themeMode = liveDark ? .LIGHT : .DARK
+        currentManual.themeOverrideSystemIsDark = liveDark
+        let currentURL = tmpDir.appendingPathComponent("state_current_override.json")
+        try JSONEncoder().encode(currentManual).write(to: currentURL, options: .atomic)
+        let preservedStore = AppStore(inMemory: false, storageURLOverride: currentURL, liveDaemonURL: nil)
+        XCTAssertEqual(preservedStore.state.themeMode, currentManual.themeMode)
+        XCTAssertEqual(preservedStore.effectiveIsDark, !liveDark)
     }
 
     // MARK: - Link Normalization, Autolink & Attachment Media/Upload Regressions
@@ -694,6 +736,217 @@ final class MiloRegressionFixTests: XCTestCase {
         XCTAssertEqual(docView.debugVisibleOverlappingTileRowCount, 0)
     }
 
+    @MainActor
+    func testEnteringSessionAndBotConversationsAlwaysLandsAtBottom() throws {
+        let store = AppStore(inMemory: true)
+        store.setThemeMode(.LIGHT)
+
+        func makeLongSessionMessages(prefix: String, count: Int) -> [[String: Any]] {
+            (0..<count).map { i in
+                let isUser = (i % 2 == 0)
+                let body = isUser
+                    ? "第 \(i + 1) 条提问（\(prefix)）：请详细分析全栈渲染链路与滚动状态机。"
+                    : (1...4).map { sec in
+                        "### \(prefix) 回复 #\(i + 1)-\(sec)\n- 检查端侧布局时序与视口裁剪边界。\n- 确认切换会话、群话题、旁聊及快照回填都稳定停留在最底部。"
+                    }.joined(separator: "\n\n")
+                return [
+                    "id": "\(prefix)_m_\(i)",
+                    "isUser": isUser,
+                    "text": body,
+                    "timestamp": "14:\(String(format: "%02d", i % 60))",
+                    "providerName": "OpenAI",
+                    "modelName": "GPT-5.4"
+                ]
+            }
+        }
+
+        let sessA = store.createSession(projectId: nil, title: "长会话 A")
+        let sessB = store.createSession(projectId: nil, title: "长会话 B")
+        let sessCold = store.createSession(projectId: nil, title: "冷启动空会话")
+
+        func applySessionMessages(_ session: ChatSession, prefix: String, count: Int, rev: Int) throws {
+            let patch: [String: Any] = [
+                "rev": rev,
+                "kind": "session",
+                "session": [
+                    "id": session.id,
+                    "title": session.title,
+                    "providerName": "OpenAI",
+                    "modelName": "GPT-5.4",
+                    "reasoningEffort": "LOW",
+                    "isRunning": false,
+                    "messages": makeLongSessionMessages(prefix: prefix, count: count)
+                ]
+            ]
+            let data = try JSONSerialization.data(withJSONObject: patch)
+            store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: data))
+        }
+
+        try applySessionMessages(sessA, prefix: "sA", count: 16, rev: 700)
+        try applySessionMessages(sessB, prefix: "sB", count: 10, rev: 701)
+
+        // Populate a Bot DM conversation with long history + a side chat
+        let botConv = try XCTUnwrap(store.state.botConversations.first)
+        let dmBubbles: [[String: Any]] = (0..<14).map { i in
+            let isUser = (i % 2 == 0)
+            let body = isUser
+                ? "Bot 第 \(i + 1) 条消息：汇总今天所有端侧测试进展。"
+                : "### Bot 汇报 #\(i + 1)\n- Android / macOS / Linux 三端滚动位置已逐项核查。\n- 切换任意会话与助手对话均需默认停留在最新消息最底部。\n- 保留用户手动向上翻阅时的阅读位置。"
+            return [
+                "id": "bot_m_\(i)",
+                "isFromUser": isUser,
+                "text": body,
+                "timestamp": "15:\(String(format: "%02d", i % 60))",
+                "deliveryStatus": "DONE",
+                "createdAtMs": 1_764_000_000_000 + i * 60_000
+            ]
+        }
+        let sideBubbles: [[String: Any]] = (0..<12).map { i in
+            [
+                "id": "side_m_\(i)",
+                "isFromUser": (i % 2 == 0),
+                "text": "旁聊记录 #\(i + 1)：\n" + String(repeating: "详细上下文内容段落与代码检查结论。\n", count: 4),
+                "timestamp": "16:\(String(format: "%02d", i % 60))",
+                "deliveryStatus": "DONE",
+                "createdAtMs": 1_764_100_000_000 + i * 60_000
+            ]
+        }
+        let botPatch: [String: Any] = [
+            "rev": 702,
+            "kind": "botConv",
+            "botConv": [
+                "id": botConv.id,
+                "botId": botConv.botId,
+                "kind": botConv.kind.rawValue,
+                "title": botConv.title,
+                "messages": dmBubbles,
+                "sideChats": [
+                    [
+                        "id": "side_scroll_test",
+                        "title": "滚动专项旁聊",
+                        "messages": sideBubbles
+                    ]
+                ]
+            ]
+        ]
+        store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: JSONSerialization.data(withJSONObject: botPatch)))
+
+        store.selectSession(sessA.id)
+
+        let palette = MiloPalette.forDark(false)
+        let host = NSHostingView(
+            rootView: MiloRootView(store: store)
+                .frame(width: 1180, height: 760)
+                .environment(\.miloPalette, palette)
+                .preferredColorScheme(.light)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 1180, height: 760)
+        let win = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 1180, height: 760),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        defer {
+            win.contentView = nil
+            win.orderOut(nil)
+        }
+        win.appearance = NSAppearance(named: .aqua)
+        win.contentView = host
+
+        func findVirtualDoc(in view: NSView) -> MiloVirtualDocumentNSView? {
+            if let doc = view as? MiloVirtualDocumentNSView { return doc }
+            for sub in view.subviews {
+                if let found = findVirtualDoc(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func pumpLayout(seconds: TimeInterval = 0.20) {
+            host.layoutSubtreeIfNeeded()
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+                host.layoutSubtreeIfNeeded()
+            }
+        }
+
+        func assertAtBottom(_ label: String, file: StaticString = #filePath, line: UInt = #line) throws {
+            let doc = try XCTUnwrap(findVirtualDoc(in: host), "\(label): missing MiloVirtualDocumentNSView", file: file, line: line)
+            let scrollView = try XCTUnwrap(doc.enclosingScrollView, "\(label): missing enclosingScrollView", file: file, line: line)
+            let clip = scrollView.contentView
+            XCTAssertGreaterThan(
+                doc.frame.height,
+                clip.bounds.height + 150,
+                "\(label): test fixture must actually overflow viewport (docH=\(doc.frame.height), clipH=\(clip.bounds.height))",
+                file: file,
+                line: line
+            )
+            let distanceFromBottom = doc.frame.height - clip.bounds.maxY
+            XCTAssertLessThanOrEqual(
+                distanceFromBottom,
+                4.0,
+                "\(label): expected viewport at bottom, but distanceFromBottom=\(distanceFromBottom) (originY=\(clip.bounds.origin.y), clipH=\(clip.bounds.height), docH=\(doc.frame.height))",
+                file: file,
+                line: line
+            )
+        }
+
+        // 1) Initial mount into long Chat session A must land at the bottom
+        pumpLayout()
+        try assertAtBottom("Initial Chat Session A")
+
+        // 2) Scroll up to top of Session A, then switch to shorter long Session B -> must land at bottom of B
+        do {
+            let doc = try XCTUnwrap(findVirtualDoc(in: host))
+            let sv = try XCTUnwrap(doc.enclosingScrollView)
+            sv.contentView.scroll(to: NSPoint(x: 0, y: 0))
+            sv.reflectScrolledClipView(sv.contentView)
+            pumpLayout(seconds: 0.08)
+            XCTAssertLessThan(sv.contentView.bounds.origin.y, 10.0)
+        }
+        store.selectSession(sessB.id)
+        pumpLayout()
+        try assertAtBottom("Switch Session A (top) -> Session B")
+
+        // 3) Re-selecting the same Session B after scrolling up must return to bottom
+        do {
+            let doc = try XCTUnwrap(findVirtualDoc(in: host))
+            let sv = try XCTUnwrap(doc.enclosingScrollView)
+            sv.contentView.scroll(to: NSPoint(x: 0, y: 0))
+            sv.reflectScrolledClipView(sv.contentView)
+            pumpLayout(seconds: 0.08)
+        }
+        store.selectSession(sessB.id)
+        pumpLayout(seconds: 0.35)
+        try assertAtBottom("Re-select same Session B")
+
+        // 4) Cold-start / empty-to-populated 0 -> N snapshot arrival on same session must land at bottom
+        store.selectSession(sessCold.id)
+        pumpLayout(seconds: 0.12)
+        try applySessionMessages(sessCold, prefix: "sCold", count: 12, rev: 703)
+        pumpLayout()
+        try assertAtBottom("Empty 0 -> N snapshot load on Session Cold")
+
+        // 5) Opening Bot DM conversation from Chat must land at bottom
+        store.openBotConversation(botConv.id)
+        pumpLayout()
+        try assertAtBottom("Open Bot DM conversation")
+
+        // 6) Scroll up in Bot DM, then switch to Bot side-chat -> must land at bottom of side-chat
+        do {
+            let doc = try XCTUnwrap(findVirtualDoc(in: host))
+            let sv = try XCTUnwrap(doc.enclosingScrollView)
+            sv.contentView.scroll(to: NSPoint(x: 0, y: 0))
+            sv.reflectScrolledClipView(sv.contentView)
+            pumpLayout(seconds: 0.08)
+        }
+        store.openBotConversation(botConv.id, targetSideChatId: "side_scroll_test", forceScope: true)
+        pumpLayout()
+        try assertAtBottom("Switch Bot DM -> Side-Chat")
+    }
+
     // MARK: - Notification Markdown Sanitization
 
     @MainActor
@@ -789,12 +1042,12 @@ final class MiloRegressionFixTests: XCTestCase {
             "PanelDashboardView must slide and fade feature studio previews instead of hard-cutting"
         )
         XCTAssertTrue(
-            panelSrc.contains(".animation(.spring(response: 0.28, dampingFraction: 0.90), value: previewingFeatureTile?.id)"),
-            "PanelDashboardView must spring-animate preview feature entry and dismissal"
+            panelSrc.contains(".animation(MiloMotion.panelSpring, value: previewingFeatureTile?.id)"),
+            "PanelDashboardView must spring-animate preview feature entry and dismissal with MiloMotion.panelSpring"
         )
         XCTAssertTrue(
-            panelSrc.contains(".animation(.easeOut(duration: 0.18), value: state.activePanelSection)"),
-            "PanelDashboardView must smoothly animate panel section switches"
+            panelSrc.contains(".animation(MiloMotion.standard, value: state.activePanelSection)"),
+            "PanelDashboardView must smoothly animate panel section switches with MiloMotion.standard"
         )
 
         let rootSrc = try String(
@@ -806,8 +1059,383 @@ final class MiloRegressionFixTests: XCTestCase {
             "MiloRootView must compute a route key for smooth main stage transitions"
         )
         XCTAssertTrue(
-            rootSrc.contains(".animation(.easeOut(duration: 0.16), value: mainStageTransitionKey)"),
-            "MiloRootView must animate top-level stage transitions without hard-cutting"
+            rootSrc.contains(".animation(MiloMotion.quick, value: mainStageTransitionKey)"),
+            "MiloRootView must animate top-level stage transitions with MiloMotion.quick without hard-cutting"
         )
+    }
+
+    func testSyncDeltaBatchWithOmittedOrEmptyDeltasMarksConnected() throws {
+        final class EventCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var values: [Bool] = []
+            func append(_ v: Bool) {
+                lock.lock()
+                values.append(v)
+                lock.unlock()
+            }
+            func snapshot() -> [Bool] {
+                lock.lock()
+                defer { lock.unlock() }
+                return values
+            }
+        }
+        for rawJSON in [
+            #"{"id":"h1","type":"sync.delta_batch","ok":true}"#,
+            #"{"id":"h2","type":"sync.delta_batch","ok":true,"deltas":[]}"#,
+        ] {
+            let client = MiloDaemonClient()
+            let collector = EventCollector()
+            client.configure(
+                onSnapshot: { _ in },
+                onDelta: { _ in },
+                onNotify: { _ in },
+                onConnectionChanged: { connected, _ in
+                    collector.append(connected)
+                },
+                seedProvider: { nil }
+            )
+            XCTAssertFalse(client.isConnected)
+            client.handleDecodedEnvelope(rawData: Data(rawJSON.utf8))
+            XCTAssertTrue(client.isConnected, "sync.delta_batch (\(rawJSON)) must transition client to connected")
+            XCTAssertEqual(collector.snapshot(), [true], "onConnectionChanged(true) must fire once for \(rawJSON)")
+        }
+    }
+
+    func testAllMacOSAnimationsRunAtNative120HzWithoutSub120HzThrottle() throws {
+        let coreDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore")
+
+        let animatedViewFiles = [
+            "Views/Components/BotAvatarView.swift",
+            "Views/Bot/BotWorkspaceView.swift",
+            "Views/Components/SharedControls.swift",
+            "Views/Panel/PanelAndStudiosView.swift",
+        ]
+        for rel in animatedViewFiles {
+            let src = try String(contentsOf: coreDir.appendingPathComponent(rel), encoding: .utf8)
+            XCTAssertFalse(src.contains("minimumInterval: 1.0 / 20.0"), "\(rel) must not throttle animation to 20Hz")
+            XCTAssertFalse(src.contains("minimumInterval: 1.0 / 24.0"), "\(rel) must not throttle animation to 24Hz")
+            XCTAssertFalse(src.contains("minimumInterval: 1.0 / 30.0"), "\(rel) must not throttle animation to 30Hz")
+            XCTAssertFalse(src.contains("minimumInterval: 1.0 / 60.0"), "\(rel) must not throttle animation to 60Hz")
+            XCTAssertFalse(src.contains("by: active ? 0.14"), "\(rel) must not throttle voice waveform to 7Hz")
+        }
+
+        let motionSrc = try String(contentsOf: coreDir.appendingPathComponent("Views/Components/BotAvatarMotion.swift"), encoding: .utf8)
+        XCTAssertTrue(motionSrc.contains("1.0 / 120.0"), "BotAvatarMotionController must use 120Hz initial dt fallback")
+        XCTAssertFalse(motionSrc.contains("dt = 1.0 / 60.0"), "BotAvatarMotionController must not use 60Hz initial dt fallback")
+
+        let clientSrc = try String(contentsOf: coreDir.appendingPathComponent("Runtime/MiloDaemonClient.swift"), encoding: .utf8)
+        XCTAssertTrue(clientSrc.contains("deadline: .now() + .milliseconds(24), leeway: .milliseconds(4)"), "MiloDaemonClient chunk flush timer must pace at 24ms coalescing cadence")
+    }
+
+    @MainActor
+    func testSenderAttributedNotificationsScopeSuppressionAndClickRouting() throws {
+        // 1. WireNotifyEvent decodes both enriched payloads and legacy 4-field payloads.
+        let fullJSON = #"""
+        {
+          "kind": "task_complete",
+          "title": "研发作战室 · 小狐狸",
+          "body": "小狐狸: 已完成基准测试",
+          "targetId": "bconv_grp",
+          "targetType": "bot",
+          "senderId": "bot_fox",
+          "senderName": "小狐狸",
+          "senderAvatarStyle": "KITSUNE_FOX",
+          "senderAvatarColor": "#EA580C",
+          "conversationName": "研发作战室",
+          "topicId": "topic_perf",
+          "bubbleId": "bb_perf_1",
+          "isGroup": true
+        }
+        """#
+        let decodedFull = try JSONDecoder().decode(WireNotifyEvent.self, from: Data(fullJSON.utf8))
+        XCTAssertEqual(decodedFull.targetType, "bot")
+        XCTAssertEqual(decodedFull.senderId, "bot_fox")
+        XCTAssertEqual(decodedFull.senderName, "小狐狸")
+        XCTAssertEqual(decodedFull.senderAvatarStyle, "KITSUNE_FOX")
+        XCTAssertEqual(decodedFull.conversationName, "研发作战室")
+        XCTAssertEqual(decodedFull.topicId, "topic_perf")
+        XCTAssertEqual(decodedFull.bubbleId, "bb_perf_1")
+        XCTAssertEqual(decodedFull.isGroup, true)
+
+        let legacyJSON = #"{"kind":"task_complete","title":"幕僚长 已回复","body":"你好","targetId":"bconv_1"}"#
+        let decodedLegacy = try JSONDecoder().decode(WireNotifyEvent.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(decodedLegacy.targetId, "bconv_1")
+        XCTAssertNil(decodedLegacy.targetType)
+        XCTAssertNil(decodedLegacy.isGroup)
+
+        // 2. Store foreground attribution, scope-aware suppression, background handling, and click routing.
+        let store = AppStore(inMemory: true)
+        store.setNotifyOnTaskComplete(true)
+        store.setNotifyOnApprovalRequired(true)
+
+        let fox = BotContact(
+            id: "bot_fox",
+            name: "小狐狸",
+            roleTag: "运维",
+            category: "运维",
+            model: "Gemini 4 Neon",
+            avatarColor: "#EA580C",
+            avatarGlyph: "狐",
+            isStarred: false,
+            statusText: "空闲",
+            handle: "@fox",
+            hostId: "srv_mac_test",
+            providerName: "Antigravity",
+            fallbackModel: "Gemini 3 Pro",
+            effort: .HIGH,
+            permission: .APPROVAL,
+            roleKind: .SPECIALIST,
+            workspacePath: "/tmp",
+            runState: .IDLE,
+            skills: [],
+            memories: [],
+            avatarStyle: .KITSUNE_FOX,
+            soulPrompt: "",
+            memoryMarkdown: ""
+        )
+        let dmFox = BotConversation(
+            botId: fox.id,
+            unreadCount: 0,
+            lastTime: "刚刚",
+            messages: [],
+            id: "bconv_fox",
+            title: fox.name,
+            kind: .DIRECT,
+            memberBotIds: [fox.id],
+            hostId: fox.hostId,
+            sideChats: [BotSideChat(id: "side_gpu", title: "GPU 抢卡", messages: [])],
+            activeSideChatId: "side_gpu"
+        )
+        let grp = BotConversation(
+            botId: "",
+            unreadCount: 0,
+            lastTime: "刚刚",
+            messages: [],
+            id: "bconv_grp",
+            title: "研发作战室",
+            kind: .GROUP,
+            memberBotIds: [fox.id],
+            hostId: fox.hostId,
+            topics: [
+                BotGroupTopic(id: "topic_daily", title: "日常", messages: []),
+                BotGroupTopic(id: "topic_perf", title: "性能", messages: []),
+            ],
+            activeTopicId: "topic_daily"
+        )
+        func makeSession(id: String, title: String) -> ChatSession {
+            ChatSession(
+                id: id,
+                title: title,
+                projectId: nil,
+                groupLabel: "今天",
+                modelName: "Gemini 4 Neon",
+                updatedAt: "刚刚",
+                messages: [],
+                providerName: "Antigravity",
+                reasoningEffort: .HIGH,
+                permission: .APPROVAL,
+                fastMode: false,
+                planMode: false,
+                multiAgentMode: false,
+                draftText: ""
+            )
+        }
+        let sessA = makeSession(id: "sess_alpha", title: "Alpha 会话")
+        let sessB = makeSession(id: "sess_beta", title: "Beta 会话")
+        store.state.bots.append(fox)
+        store.state.botConversations.append(contentsOf: [dmFox, grp])
+        store.state.sessions.append(contentsOf: [sessA, sessB])
+
+        // Viewing sess_alpha -> sess_alpha notify is suppressed in foreground, sess_beta is NOT.
+        store.selectSession("sess_alpha")
+        store.toasts.removeAll()
+        store.setAppActive(true)
+        store.handleRemoteNotify(
+            WireNotifyEvent(
+                kind: "task_complete",
+                title: "Alpha 会话 已完成",
+                body: "当前会话完成",
+                targetId: "sess_alpha",
+                targetType: "session",
+                senderName: "Alpha 会话"
+            )
+        )
+        XCTAssertTrue(store.toasts.isEmpty, "Actively viewed Chat session must suppress foreground toast")
+
+        // Group notify strips redundant speaker prefix and builds clickable card with avatar & routing target.
+        store.handleRemoteNotify(decodedFull)
+        let groupToast = try XCTUnwrap(store.toasts.last)
+        XCTAssertEqual(groupToast.senderTitle, "研发作战室 · 小狐狸")
+        XCTAssertEqual(groupToast.detailBody, "已完成基准测试")
+        XCTAssertEqual(groupToast.avatarStyle, .KITSUNE_FOX)
+        XCTAssertEqual(groupToast.navigationTarget?.targetType, "bot")
+        XCTAssertEqual(groupToast.navigationTarget?.targetId, "bconv_grp")
+        XCTAssertEqual(groupToast.navigationTarget?.topicId, "topic_perf")
+        XCTAssertEqual(groupToast.navigationTarget?.bubbleId, "bb_perf_1")
+
+        // Clicking group target jumps directly into Bot group + topic_perf + bubble highlight.
+        XCTAssertTrue(store.openNotificationTarget(try XCTUnwrap(groupToast.navigationTarget)))
+        XCTAssertEqual(store.state.activeDockId, SeedData.coreBotId)
+        XCTAssertEqual(store.state.activeBotConversationId, "bconv_grp")
+        XCTAssertEqual(
+            store.state.botConversations.first(where: { $0.id == "bconv_grp" })?.activeTopicId,
+            "topic_perf"
+        )
+        XCTAssertEqual(store.state.pendingBotJumpBubbleId, "bb_perf_1")
+
+        // Opening Fox main-chat notification resets activeSideChatId from side_gpu back to nil.
+        XCTAssertTrue(
+            store.openNotificationTarget(
+                NotificationNavigationTarget(targetType: "bot", targetId: "bconv_fox", bubbleId: "bb_main")
+            )
+        )
+        XCTAssertEqual(store.state.activeBotConversationId, "bconv_fox")
+        XCTAssertNil(store.state.botConversations.first(where: { $0.id == "bconv_fox" })?.activeSideChatId)
+
+        // While viewing Fox main chat, a Fox side-chat notify is NOT suppressed!
+        store.toasts.removeAll()
+        store.handleRemoteNotify(
+            WireNotifyEvent(
+                kind: "approval_required",
+                title: "小狐狸 需要审批",
+                body: "GPU 重启",
+                targetId: "bconv_fox",
+                targetType: "bot",
+                senderId: fox.id,
+                senderName: fox.name,
+                sideChatId: "side_gpu"
+            )
+        )
+        XCTAssertEqual(store.toasts.count, 1)
+        XCTAssertEqual(store.toasts.last?.navigationTarget?.sideChatId, "side_gpu")
+
+        // Clicking Chat session notification jumps into sess_beta.
+        XCTAssertTrue(
+            store.openNotificationTarget(
+                NotificationNavigationTarget(targetType: "session", targetId: "sess_beta")
+            )
+        )
+        XCTAssertEqual(store.state.activeDockId, SeedData.coreChatId)
+        XCTAssertEqual(store.state.activeSessionId, "sess_beta")
+
+        // Clicking Device approval notification opens Settings -> HOSTS.
+        XCTAssertTrue(
+            store.openNotificationTarget(
+                NotificationNavigationTarget(targetType: "device", targetId: "dev_9", kind: "deviceApprovalRequired")
+            )
+        )
+        XCTAssertTrue(store.state.settingsOpen)
+        XCTAssertEqual(store.state.settingsCategory, .HOSTS)
+
+        // Deferred navigation for not-yet-synced target is fulfilled on delta arrival.
+        XCTAssertFalse(
+            store.openNotificationTarget(
+                NotificationNavigationTarget(targetType: "session", targetId: "sess_future")
+            )
+        )
+        store.applyRemoteDelta(
+            WireDeltaPatch(
+                rev: 500,
+                kind: "sessionUpsert",
+                session: WireChatSession(domain: makeSession(id: "sess_future", title: "延迟同步会话"))
+            )
+        )
+        XCTAssertEqual(store.state.activeSessionId, "sess_future")
+        XCTAssertFalse(store.state.settingsOpen)
+    }
+
+    @MainActor
+    func testApplyRemoteSnapshotHostSwitchClearsInspectorAndProviderCaches() throws {
+        let store = AppStore(inMemory: true)
+        let hostA = try JSONDecoder().decode(
+            WireHostInfo.self,
+            from: Data(#"{"serverId":"srv_host_a","name":"Mac-A","platform":"darwin/arm64","osKind":"MACOS","listenAddr":"127.0.0.1:8787","port":8787,"endpoints":[]}"#.utf8)
+        )
+        let settings = try JSONDecoder().decode(
+            WireExecutionSettings.self,
+            from: Data(#"{"defaultWorkspaceIsolation":"LOCAL","defaultProjectsRootPath":"~/Workspace","worktreeLocationMode":"PROJECT_ADJACENT","defaultBranchPrefix":"feat/","autoInitGitOnCreate":true,"autoPullBeforeWorktree":false}"#.utf8)
+        )
+        let openAICfg = try JSONDecoder().decode(
+            ProviderUserConfig.self,
+            from: Data(#"{"provider":"OpenAI","baseUrl":"https://api.host-a.example/v1","defaultModel":"gpt-5","customModels":["gpt-5"],"hasApiKey":true}"#.utf8)
+        )
+        let snapA = WireWorkspaceSnapshot(
+            rev: 1,
+            stateHash: "hash_a_1",
+            hostInfo: hostA,
+            projects: [],
+            sessions: [],
+            bots: [],
+            botConversations: [],
+            scheduledTasks: [],
+            providerSubscriptions: [],
+            modelCatalog: [],
+            quota: store.state.quota,
+            connectedHosts: [],
+            settings: settings,
+            plugins: nil,
+            providerConfigs: ["OpenAI": openAICfg],
+            studioArtworks: nil
+        )
+        store.applyRemoteSnapshot(snapA)
+
+        // Populate inspector caches while connected to Host A
+        store.workspaceScripts["proj_1"] = [
+            try JSONDecoder().decode(
+                WorkspaceScript.self,
+                from: Data(#"{"id":"s1","name":"test","command":"go test","category":"test"}"#.utf8)
+            )
+        ]
+        store.gitStatuses["proj_1"] = try JSONDecoder().decode(
+            GitStatusSummary.self,
+            from: Data(#"{"branch":"main","ahead":0,"behind":0,"dirtyCount":1,"branches":["main"],"hasGhCli":true}"#.utf8)
+        )
+        store.pullRequestsByProject["proj_1"] = [
+            try JSONDecoder().decode(
+                PullRequestSummary.self,
+                from: Data(#"{"number":42,"title":"Host A PR","state":"OPEN","headRefName":"feat/a","url":"https://example.com/pr/42","author":"dev"}"#.utf8)
+            )
+        ]
+        store.issuesByProject["proj_1"] = [
+            try JSONDecoder().decode(
+                IssueSummary.self,
+                from: Data(#"{"number":7,"title":"Host A Issue","state":"OPEN","url":"https://example.com/issues/7"}"#.utf8)
+            )
+        ]
+
+        // Switch to Host B (different serverId, nil providerConfigs)
+        let hostB = try JSONDecoder().decode(
+            WireHostInfo.self,
+            from: Data(#"{"serverId":"srv_host_b","name":"Linux-B","platform":"linux/amd64","osKind":"LINUX","listenAddr":"100.64.0.2:8787","port":8787,"endpoints":[]}"#.utf8)
+        )
+        let snapB = WireWorkspaceSnapshot(
+            rev: 1,
+            stateHash: "hash_b_1",
+            hostInfo: hostB,
+            projects: [],
+            sessions: [],
+            bots: [],
+            botConversations: [],
+            scheduledTasks: [],
+            providerSubscriptions: [],
+            modelCatalog: [],
+            quota: store.state.quota,
+            connectedHosts: [],
+            settings: settings,
+            plugins: nil,
+            providerConfigs: nil,
+            studioArtworks: nil
+        )
+        store.applyRemoteSnapshot(snapB)
+
+        XCTAssertTrue(store.workspaceScripts.isEmpty, "Host switch must clear stale workspaceScripts")
+        XCTAssertTrue(store.gitStatuses.isEmpty, "Host switch must clear stale gitStatuses")
+        XCTAssertTrue(store.pullRequestsByProject.isEmpty, "Host switch must clear stale pullRequestsByProject")
+        XCTAssertTrue(store.issuesByProject.isEmpty, "Host switch must clear stale issuesByProject")
+        XCTAssertTrue(store.providerConfigs.isEmpty, "Host switch must clear stale providerConfigs when new host has none")
     }
 }

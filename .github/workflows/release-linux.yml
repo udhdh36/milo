@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing GitHub Release tag to attach Linux packages to (e.g. v2.35.8)"
+        description: "Existing GitHub Release tag to attach Linux packages to (e.g. v2.35.10)"
         required: true
-        default: "v2.35.8"
+        default: "v2.35.10"
         type: string
 
 permissions:
@@ -55,6 +55,7 @@ jobs:
       - name: Build Linux GTK4 desktop client (milo-desktop)
         working-directory: desktop-linux
         run: |
+          cargo test
           cargo build --release
           cp target/release/milo-desktop ../dist/bin/milo-desktop
 
@@ -76,7 +77,10 @@ jobs:
           install -m 0755 dist/bin/milod "$PORTABLE_DIR/milod"
           install -m 0755 dist/bin/milo "$PORTABLE_DIR/milo"
           cp "$ICON_DIR"/*.png "$PORTABLE_DIR/icons/"
-          cp LICENSE README.md desktop-linux/README.md "$PORTABLE_DIR/" 2>/dev/null || cp LICENSE README.md "$PORTABLE_DIR/"
+          cp LICENSE README.md "$PORTABLE_DIR/"
+          if [ -f desktop-linux/README.md ]; then
+            cp desktop-linux/README.md "$PORTABLE_DIR/README-linux.md"
+          fi
           tar -C dist -czf "dist/${PORTABLE_NAME}.tar.gz" "${PORTABLE_NAME}"
 
           # 2. Debian/Ubuntu .deb installer
@@ -109,8 +113,9 @@ jobs:
             "" \
             "[Service]" \
             "Type=simple" \
+            "WorkingDirectory=%h" \
             "ExecStart=/usr/bin/milod -addr 0.0.0.0:8787" \
-            "Environment=\"DBUS_SESSION_BUS_ADDRESS=/dev/null\"" \
+            "Environment=\"PATH=%h/.local/bin:%h/.cargo/bin:%h/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\"" \
             "Restart=on-failure" \
             "RestartSec=2" \
             "" \
@@ -141,13 +146,43 @@ jobs:
             "Priority: optional" \
             "Architecture: amd64" \
             "Installed-Size: ${INSTALLED_KB}" \
-            "Depends: libc6, libgtk-4-1 (>= 4.12)" \
+            "Depends: libc6 (>= 2.38), libgtk-4-1 (>= 4.12)" \
+            "Recommends: libgstreamer1.0-0, gstreamer1.0-plugins-good, avahi-utils, librsvg2-bin, ffmpeg, libsecret-tools" \
             "Maintainer: Milo Team <188133967+udhdh36@users.noreply.github.com>" \
             "Homepage: https://github.com/udhdh36/milo" \
             "Description: Milo native AI workspace desktop client, daemon (milod), and CLI (milo)" \
             " End-to-end encrypted cross-device AI workspace and multi-agent suite." \
             " Includes the GTK4 desktop client, local Go orchestration daemon, and CLI." \
             > "$DEB_ROOT/DEBIAN/control"
+
+          cat > "$DEB_ROOT/DEBIAN/postinst" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          fi
+          if command -v systemctl >/dev/null 2>&1; then
+            systemctl --global enable milod.service >/dev/null 2>&1 || true
+          fi
+          EOF
+          sed -i 's/^          //' "$DEB_ROOT/DEBIAN/postinst"
+          chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
+
+          cat > "$DEB_ROOT/DEBIAN/postrm" <<'EOF'
+          #!/bin/sh
+          set -e
+          if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+            gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+          fi
+          if command -v update-desktop-database >/dev/null 2>&1; then
+            update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+          fi
+          EOF
+          sed -i 's/^          //' "$DEB_ROOT/DEBIAN/postrm"
+          chmod 0755 "$DEB_ROOT/DEBIAN/postrm"
 
           dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/${DEB_NAME}"
           ls -lh "dist/${DEB_NAME}" "dist/${PORTABLE_NAME}.tar.gz"

@@ -1,6 +1,15 @@
+import os
 import SwiftUI
 
-public struct MiloPalette: Sendable {
+private struct MiloPaletteCacheKey: Hashable, Sendable {
+    let isDark: Bool
+    let preset: ThemeColorPreset
+    let customHex: String
+}
+
+private let miloPaletteResolveCache = OSAllocatedUnfairLock<[MiloPaletteCacheKey: MiloPalette]>(initialState: [:])
+
+public struct MiloPalette: Sendable, Equatable {
     public let isDark: Bool
     public let bgPrimary: Color
     public let bgChat: Color
@@ -23,10 +32,20 @@ public struct MiloPalette: Sendable {
     public let heroAccent: Color
     public let accentHex: String
     public let userBubbleHex: String
+    public let success: Color
+    public let successSoft: Color
+    public let successHex: String
+    public let caution: Color
+    public let cautionHex: String
     public let danger: Color
     public let dangerSoft: Color
+    public let dangerHex: String
+    public let onDanger: Color
     public let warning: Color
     public let warningSoft: Color
+    public let diffAdded: Color
+    public let diffRemoved: Color
+    public let diffHunk: Color
     public let userBubble: Color
     public let userBubbleText: Color
     public let botBubbleIn: Color
@@ -64,6 +83,25 @@ public struct MiloPalette: Sendable {
         preset: ThemeColorPreset = .OBSIDIAN,
         customHex: String = "#2563EB"
     ) -> MiloPalette {
+        let key = MiloPaletteCacheKey(isDark: isDark, preset: preset, customHex: customHex)
+        if let cached = miloPaletteResolveCache.withLock({ $0[key] }) {
+            return cached
+        }
+        let resolved = computeResolvedPalette(isDark: isDark, preset: preset, customHex: customHex)
+        miloPaletteResolveCache.withLock { cache in
+            if cache.count >= 64 {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[key] = resolved
+        }
+        return resolved
+    }
+
+    private static func computeResolvedPalette(
+        isDark: Bool,
+        preset: ThemeColorPreset,
+        customHex: String
+    ) -> MiloPalette {
         let bubbleHex = preset.swatchHex(isDark: isDark, customHex: customHex)
         let bubbleInkHex = MiloColorMath.contrastingInkHex(fillHex: bubbleHex)
         let resolvedAccentHex = resolveAccentHex(preset: preset, customHex: customHex, isDark: isDark)
@@ -75,6 +113,11 @@ public struct MiloPalette: Sendable {
         let bubbleTextColor = Color(hex: bubbleInkHex)
 
         if isDark {
+            let successColor = Color(hex: "#19C396")
+            let dangerColor = Color(hex: "#FF5147")
+            let cautionColor = Color(hex: "#FB923C")
+            let warningColor = Color(hex: "#F59E0B")
+            let heroAccentColor = Color(hex: resolvedHeroAccentHex)
             return MiloPalette(
                 isDark: true,
                 bgPrimary: Color(hex: "#181818"),
@@ -95,13 +138,23 @@ public struct MiloPalette: Sendable {
                 accent: accentColor,
                 accentSoft: accentColor.opacity(0.16),
                 onAccent: Color(hex: resolvedOnAccentHex),
-                heroAccent: Color(hex: resolvedHeroAccentHex),
+                heroAccent: heroAccentColor,
                 accentHex: resolvedAccentHex,
                 userBubbleHex: bubbleHex,
-                danger: Color(hex: "#FF5147"),
-                dangerSoft: Color(hex: "#FF5147").opacity(0.16),
-                warning: Color(hex: "#F59E0B"),
-                warningSoft: Color(hex: "#F59E0B").opacity(0.16),
+                success: successColor,
+                successSoft: successColor.opacity(0.16),
+                successHex: "#19C396",
+                caution: cautionColor,
+                cautionHex: "#FB923C",
+                danger: dangerColor,
+                dangerSoft: dangerColor.opacity(0.16),
+                dangerHex: "#FF5147",
+                onDanger: Color(hex: "#FFFFFF"),
+                warning: warningColor,
+                warningSoft: warningColor.opacity(0.16),
+                diffAdded: successColor,
+                diffRemoved: dangerColor,
+                diffHunk: heroAccentColor.opacity(0.82),
                 userBubble: bubbleColor,
                 userBubbleText: bubbleTextColor,
                 botBubbleIn: Color(hex: "#2A2A2A"),
@@ -114,6 +167,11 @@ public struct MiloPalette: Sendable {
                 segmentedActive: Color(hex: "#3A3A3A")
             )
         }
+        let successColor = Color(hex: "#0F8A68")
+        let dangerColor = Color(hex: "#E53935")
+        let cautionColor = Color(hex: "#EA580C")
+        let warningColor = Color(hex: "#D97706")
+        let heroAccentColor = Color(hex: resolvedHeroAccentHex)
         return MiloPalette(
             isDark: false,
             bgPrimary: Color(hex: "#F4F4F4"),
@@ -134,13 +192,23 @@ public struct MiloPalette: Sendable {
             accent: accentColor,
             accentSoft: accentColor.opacity(0.11),
             onAccent: Color(hex: resolvedOnAccentHex),
-            heroAccent: Color(hex: resolvedHeroAccentHex),
+            heroAccent: heroAccentColor,
             accentHex: resolvedAccentHex,
             userBubbleHex: bubbleHex,
-            danger: Color(hex: "#E53935"),
-            dangerSoft: Color(hex: "#E53935").opacity(0.11),
-            warning: Color(hex: "#D97706"),
-            warningSoft: Color(hex: "#D97706").opacity(0.11),
+            success: successColor,
+            successSoft: successColor.opacity(0.11),
+            successHex: "#0F8A68",
+            caution: cautionColor,
+            cautionHex: "#EA580C",
+            danger: dangerColor,
+            dangerSoft: dangerColor.opacity(0.11),
+            dangerHex: "#E53935",
+            onDanger: Color(hex: "#FFFFFF"),
+            warning: warningColor,
+            warningSoft: warningColor.opacity(0.11),
+            diffAdded: successColor,
+            diffRemoved: dangerColor,
+            diffHunk: heroAccentColor.opacity(0.82),
             userBubble: bubbleColor,
             userBubbleText: bubbleTextColor,
             botBubbleIn: Color(hex: "#F3F3F3"),
@@ -155,13 +223,56 @@ public struct MiloPalette: Sendable {
     }
 }
 
+public enum MiloRadius {
+    public static let xs: CGFloat = 6
+    public static let sm: CGFloat = 8
+    public static let md: CGFloat = 10
+    public static let lg: CGFloat = 14
+    public static let xl: CGFloat = 18
+}
+
+public enum MiloMotion {
+    public static let press: Animation = .easeOut(duration: 0.08)
+    public static let hover: Animation = .easeOut(duration: 0.12)
+    public static let quick: Animation = .easeOut(duration: 0.16)
+    public static let standard: Animation = .easeOut(duration: 0.18)
+    public static let greeting: Animation = .easeOut(duration: 0.24)
+    public static let snappySpring: Animation = .spring(response: 0.24, dampingFraction: 0.88)
+    public static let panelSpring: Animation = .spring(response: 0.28, dampingFraction: 0.92)
+    public static let reactionPop: Animation = .spring(response: 0.24, dampingFraction: 0.72)
+    public static let ambientBreath: Animation = .easeInOut(duration: 1.2).repeatForever(autoreverses: true)
+}
+
+public enum MiloShadow: Sendable {
+    case subtle
+    case card
+    case floating
+    case popover
+}
+
+public extension View {
+    @ViewBuilder
+    func miloShadow(_ level: MiloShadow, isDark: Bool) -> some View {
+        switch level {
+        case .subtle:
+            self.shadow(color: Color.black.opacity(isDark ? 0.26 : 0.05), radius: 2, y: 1)
+        case .card:
+            self.shadow(color: Color.black.opacity(isDark ? 0.26 : 0.05), radius: 8, y: 2)
+        case .floating:
+            self.shadow(color: Color.black.opacity(isDark ? 0.30 : 0.06), radius: 10, y: 4)
+        case .popover:
+            self.shadow(color: Color.black.opacity(isDark ? 0.38 : 0.08), radius: 14, y: 5)
+        }
+    }
+}
+
 public enum MiloTypography {
     public static let xs: CGFloat = 13.0
     public static let sm: CGFloat = 13.5
     public static let base: CGFloat = 14.5
     public static let lg: CGFloat = 17.0
     public static let xl: CGFloat = 22.0
-    public static let hero: CGFloat = 28.0
+    public static let hero: CGFloat = 26.0
     public static let mono: CGFloat = 13.5
 
     public static func chat(_ scale: ChatFontScale) -> CGFloat {
@@ -187,11 +298,12 @@ public extension EnvironmentValues {
 /// Renders an `AppIconName` (seed data icons: dock, slash commands, tiles, mini programs)
 /// with the Android app's own vector icon of the same name.
 public struct AppIconView: View {
+    @Environment(\.miloPalette) private var palette
     public let name: AppIconName
     public var size: CGFloat = 16
-    public var color: Color = .primary
+    public var color: Color? = nil
 
-    public init(name: AppIconName, size: CGFloat = 16, color: Color = .primary) {
+    public init(name: AppIconName, size: CGFloat = 16, color: Color? = nil) {
         self.name = name
         self.size = size
         self.color = color
@@ -199,7 +311,7 @@ public struct AppIconView: View {
 
     public var body: some View {
         MiloIconView(name.miloIcon, size: max(13, size))
-            .foregroundStyle(color)
+            .foregroundStyle(color ?? palette.textPrimary)
     }
 }
 
@@ -212,6 +324,7 @@ public extension AppIconName {
 
 public struct ContextRingGaugeView: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let fraction: Double
     public var size: CGFloat = 18
     public var warningThreshold: Double = 0.65
@@ -234,6 +347,7 @@ public struct ContextRingGaugeView: View {
                 .trim(from: 0, to: clamped > 0 ? max(0.08, clamped) : 0)
                 .stroke(ringColor, style: StrokeStyle(lineWidth: 2.3, lineCap: .round))
                 .rotationEffect(.degrees(-90))
+                .animation(reduceMotion ? nil : MiloMotion.standard, value: clamped)
         }
         .frame(width: size, height: size)
     }

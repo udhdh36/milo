@@ -11,7 +11,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
@@ -20,7 +19,11 @@ import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.HostOsLogoDrawable
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloSwitchView
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ProviderLogoDrawable
+import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.fontMedium
@@ -31,6 +34,7 @@ import com.nexusai.app.core.roundedBg
 import com.nexusai.app.model.AppLanguage
 import com.nexusai.app.model.BotAvatarStyle
 import com.nexusai.app.model.ChatFontScale
+import com.nexusai.app.model.HapticConnectStyle
 import com.nexusai.app.model.HostOsKind
 import com.nexusai.app.model.MiniProgramScheme
 import com.nexusai.app.model.ModelPermission
@@ -43,12 +47,17 @@ import com.nexusai.app.model.WorktreeLocationMode
 import com.nexusai.app.model.WorkspaceIsolationMode
 import com.nexusai.app.model.bubbleNeedsContrastOutline
 import com.nexusai.app.model.computeBubbleRelativeLuminance
-import com.nexusai.app.model.formatBubbleHexColor
 import com.nexusai.app.MainActivity
 import com.nexusai.app.runtime.MiloHostDiscovery
 import com.nexusai.app.runtime.MiloOfferCodec
+import android.content.Intent
+import android.net.Uri
+import com.nexusai.app.model.ProviderSubscriptionState
+import com.nexusai.app.model.UsagePeriodMetrics
+import com.nexusai.app.model.UsageStatsPeriod
 import com.nexusai.app.runtime.NearbyHostCandidate
 import com.nexusai.app.state.AppStore
+import com.nexusai.app.ui.components.AnchoredPopover
 import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
 import com.nexusai.app.ui.components.QuotaDisplayFormatter
@@ -69,6 +78,12 @@ class SettingsView(context: Context) : FrameLayout(context) {
     private var isScanningNearby = false
     private var lastNearbyScanAtMs = 0L
     private var advancedConnectionExpanded = false
+    private var expandedSubscriptionProvider: String? = null
+    private val usagePeriodByProvider = mutableMapOf<String, UsageStatsPeriod>()
+    private val checkingUpdateProviders = mutableSetOf<String>()
+    private val updatingProviders = mutableSetOf<String>()
+    private var pendingConfirmUpdateProvider: String? = null
+    private var authBusyProvider: String? = null
 
     private val scrollView = ScrollView(context).apply {
         isVerticalScrollBarEnabled = false
@@ -262,7 +277,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(
                 fillColor = p.bgSurface,
-                radiusPx = dpF(18f),
+                radiusPx = dpF(MiloRadius.LG),
                 strokeWidthPx = dp(0.5f).coerceAtLeast(1),
                 strokeColor = p.borderStrong,
             )
@@ -285,7 +300,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onClick()
                 }
             }
@@ -383,7 +397,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     onSelect()
                 }
             }
@@ -491,16 +504,20 @@ class SettingsView(context: Context) : FrameLayout(context) {
             if (showDividerAbove) {
                 card.addView(makeDivider(context, p.border, startMarginDp = 14f))
             }
+            val switchView = MiloSwitchView(context).apply {
+                applyPalette(p)
+                setChecked(checked, animate = false)
+                isClickable = false
+                isFocusable = false
+            }
             val row = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
                 setOnClickListener {
-                    val next = !checked
+                    val next = !switchView.isChecked
+                    switchView.setChecked(next, animate = true)
                     onToggle(next)
-                    if (AppStore.hapticsEnabled) {
-                        if (next) HapticsEngine.confirmAction(it) else HapticsEngine.selectionTick(it)
-                    }
                 }
             }
             val textCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
@@ -527,7 +544,10 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 )
             }
             row.addView(textCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            row.addView(buildTogglePill(checked))
+            row.addView(
+                switchView,
+                LinearLayout.LayoutParams(dp(44f), dp(26f)).apply { marginStart = dp(10f) },
+            )
             card.addView(row)
         }
 
@@ -560,7 +580,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
             val track = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
-                background = roundedBg(p.segmentedTrackBg, dpF(11f))
+                background = roundedBg(p.segmentedTrackBg, dpF(MiloRadius.SEGMENTED_TRACK))
             }
             items.forEach { (value, label) ->
                 val isSelected = value == selected
@@ -573,9 +593,8 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     gravity = Gravity.CENTER
                     setTextColor(if (isSelected) p.textPrimary else p.textMuted)
                     setPadding(dp(4f), dp(7f), dp(4f), dp(7f))
-                    background = if (isSelected) roundedBg(p.segmentedActiveBg, dpF(8.5f)) else null
+                    background = if (isSelected) roundedBg(p.segmentedActiveBg, dpF(MiloRadius.SM)) else null
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         onSelect(value)
                     }
                 }
@@ -728,12 +747,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     }
                 }
                 listCol.addView(langCard)
-                addSectionFooter(
-                    L(
-                        "切换语言后全界面与通知提示会即时生效，同时自动同步给已连接的宿主机守护进程。",
-                        "Changes apply immediately across the app and notifications, and sync with your connected host daemon.",
-                    ),
-                )
             }
 
             SettingsRoute.HOSTS -> {
@@ -756,7 +769,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     )
                     setPadding(dp(8f), dp(11f), dp(8f), dp(11f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         onClick()
                     }
                     val ink = if (primary) p.onAccent else p.textPrimary
@@ -829,7 +841,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 statusMetaRow.addView(
                     View(context).apply {
                         background = roundedBg(
-                            if (isConnected) 0xFF10B981.toInt() else p.textMuted,
+                            if (isConnected) p.success else p.textMuted,
                             dpF(4f),
                         )
                     },
@@ -895,7 +907,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         setPadding(dp(14f), dp(11f), dp(12f), dp(11f))
                     }
                     clipRow.addView(
-                        View(context).apply { background = roundedBg(0xFF10B981.toInt(), dpF(4f)) },
+                        View(context).apply { background = roundedBg(p.success, dpF(4f)) },
                         LinearLayout.LayoutParams(dp(7f), dp(7f)).apply { marginEnd = dp(9f) },
                     )
                     clipRow.addView(
@@ -918,7 +930,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             background = roundedBg(p.accent, dpF(9f))
                             setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
                             setOnClickListener {
-                                HapticsEngine.confirmAction(it)
                                 connectOfferOrEndpoint(clipRaw)
                             }
                         },
@@ -956,7 +967,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         contentDescription = L("刷新附近电脑", "Refresh nearby computers")
                         setPadding(dp(8f), dp(4f), dp(4f), dp(4f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             triggerNearbyHostScan(force = true)
                             rebuildContent()
                         }
@@ -985,7 +995,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             gravity = Gravity.CENTER_VERTICAL
                             setPadding(dp(14f), dp(12f), dp(12f), dp(12f))
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 connectOfferOrEndpoint(host.wsUrl)
                             }
                         }
@@ -1015,7 +1024,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             gravity = Gravity.CENTER_VERTICAL
                         }
                         wifiSub.addView(
-                            View(context).apply { background = roundedBg(0xFF10B981.toInt(), dpF(3.5f)) },
+                            View(context).apply { background = roundedBg(p.success, dpF(3.5f)) },
                             LinearLayout.LayoutParams(dp(6f), dp(6f)).apply { marginEnd = dp(5f) },
                         )
                         wifiSub.addView(
@@ -1124,7 +1133,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     minimumHeight = dp(48f)
                     setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         advancedConnectionExpanded = !advancedConnectionExpanded
                         rebuildContent()
                     }
@@ -1165,7 +1173,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             minimumHeight = dp(46f)
                             setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 onClick()
                             }
                         }
@@ -1294,302 +1301,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
             }
 
             SettingsRoute.SUBSCRIPTIONS -> {
-                fun triggerModelsAndUsageRefresh(anchor: View) {
-                    if (AppStore.isRefreshingHostModels) return
-                    HapticsEngine.confirmAction(anchor)
-                    Toast.makeText(context, L("正在刷新模型列表与订阅用量…", "Refreshing models & usage…"), Toast.LENGTH_SHORT).show()
-                    AppStore.refreshHostSubscriptionsAsync { ok, activeCount ->
-                        post {
-                            val totalModels = AppStore.modelCatalog.size
-                            val msg = if (ok) {
-                                L("已刷新 $activeCount 个启用通道 · 共 $totalModels 个可用模型", "Refreshed $activeCount channel(s) · $totalModels models")
-                            } else {
-                                L("未能连接宿主机，当前显示本地缓存", "Unable to reach host; showing local cache")
-                            }
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                }
-
-                val isRefreshing = AppStore.isRefreshingHostModels
-                val headerRow = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(6f), dp(4f), dp(4f), dp(7f))
-                }
-                headerRow.addView(
-                    TextView(context).apply {
-                        text = L("CLI 通道 · ${activeHost?.name ?: "主机"}", "CLI Providers · ${activeHost?.name ?: "Host"}")
-                        textSize = 12f
-                        typeface = fontSemibold
-                        setTextColor(p.textMuted)
-                    },
-                    LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-                )
-                val headerRefreshBtn = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = dp(32f)
-                    alpha = if (isRefreshing) 0.55f else 1f
-                    contentDescription = L("手动刷新模型列表与用量", "Refresh models and usage")
-                    setPadding(dp(10f), dp(5.5f), dp(11f), dp(5.5f))
-                    background = roundedBg(
-                        fillColor = p.bgSurface,
-                        radiusPx = dpF(10f),
-                        strokeWidthPx = dp(0.5f).coerceAtLeast(1),
-                        strokeColor = p.borderStrong,
-                    )
-                    isEnabled = !isRefreshing
-                    setOnClickListener { triggerModelsAndUsageRefresh(it) }
-                }
-                headerRefreshBtn.addView(
-                    ImageView(context).apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(13.5f), dp(13.5f)).apply { marginEnd = dp(5f) }
-                        setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.accent, dpF(1.85f)))
-                    },
-                )
-                headerRefreshBtn.addView(
-                    TextView(context).apply {
-                        text = if (isRefreshing) L("刷新中…", "Refreshing…") else L("刷新模型", "Refresh Models")
-                        textSize = 12f
-                        typeface = fontMedium
-                        setTextColor(p.accent)
-                    },
-                )
-                headerRow.addView(headerRefreshBtn)
-                listCol.addView(
-                    headerRow,
-                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
-                )
-                val subsCard = makeCard()
-                AppStore.providerSubscriptions.forEachIndexed { idx, sub ->
-                    if (idx > 0) {
-                        subsCard.addView(makeDivider(context, p.border, startMarginDp = 55f))
-                    }
-                    val rowCol = LinearLayout(context).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-                        setOnClickListener {
-                            val wasEnabled = sub.isEnabled
-                            val next = AppStore.toggleProviderSubscription(sub.provider)
-                            if (wasEnabled && next) {
-                                HapticsEngine.destructiveWarning(it)
-                                Toast.makeText(context, L("至少需保留一个启用中的提供商", "At least one provider must stay enabled"), Toast.LENGTH_SHORT).show()
-                            } else if (AppStore.hapticsEnabled) {
-                                if (next) HapticsEngine.confirmAction(it) else HapticsEngine.selectionTick(it)
-                            }
-                        }
-                    }
-                    val topRow = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                    }
-                    val logoBox = FrameLayout(context).apply {
-                        background = roundedBg(
-                            fillColor = p.bgElevated,
-                            radiusPx = dpF(8.5f),
-                            strokeWidthPx = dp(0.5f).coerceAtLeast(1),
-                            strokeColor = p.border,
-                        )
-                        addView(
-                            ImageView(context).apply {
-                                layoutParams = FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER)
-                                setImageDrawable(ProviderLogoDrawable(sub.provider, p.textPrimary))
-                            },
-                        )
-                    }
-                    topRow.addView(
-                        logoBox,
-                        LinearLayout.LayoutParams(dp(30f), dp(30f)).apply { marginEnd = dp(11f) },
-                    )
-                    val titleCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                    val nameLine = LinearLayout(context).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                    }
-                    nameLine.addView(
-                        TextView(context).apply {
-                            text = sub.provider
-                            textSize = 14.5f
-                            typeface = fontSemibold
-                            setTextColor(p.textPrimary)
-                        },
-                    )
-                    val tierText = QuotaDisplayFormatter.compactPlanTier(sub.provider, sub.planLabel)
-                    if (tierText.isNotEmpty()) {
-                        nameLine.addView(
-                            TextView(context).apply {
-                                text = tierText
-                                textSize = 12.5f
-                                typeface = fontRegular
-                                setTextColor(p.textMuted)
-                                maxLines = 1
-                                ellipsize = TextUtils.TruncateAt.END
-                            },
-                            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                                marginStart = dp(6f)
-                            },
-                        )
-                    }
-                    titleCol.addView(nameLine)
-                    topRow.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-                    val pctColor = when {
-                        !sub.authenticated || !sub.isEnabled -> p.textMuted
-                        !sub.hasQuotaWindow -> p.textSecondary
-                        sub.windowRemainingPercent <= 20 -> p.danger
-                        sub.windowRemainingPercent <= 45 -> p.warning
-                        else -> p.accent
-                    }
-                    val providerCfg = AppStore.providerConfigs[sub.provider]
-                    val hasCustomCfg = providerCfg?.hasApiKey == true || !providerCfg?.baseUrl.isNullOrBlank()
-                    val hasWindowBars = sub.authenticated && sub.hasQuotaWindow && sub.quotaWindows.isNotEmpty()
-                    topRow.addView(
-                        TextView(context).apply {
-                            text = if (hasCustomCfg) L("已配置", "Configured") else L("配置Key", "API Key")
-                            textSize = 11.5f
-                            typeface = fontMedium
-                            setTextColor(p.accent)
-                            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
-                            background = roundedBg(p.bgElevated, dpF(8f), dp(0.5f).coerceAtLeast(1), p.border)
-                            setOnClickListener {
-                                HapticsEngine.selectionTick(it)
-                                MonochromeDialog.showProviderConfigDialog(context, sub.provider)
-                            }
-                        },
-                        LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                            marginEnd = if (hasWindowBars) 0 else dp(8f)
-                        },
-                    )
-                    if (!hasWindowBars) {
-                        topRow.addView(
-                            TextView(context).apply {
-                                text = when {
-                                    !sub.authenticated -> L("未登录", "Signed Out")
-                                    !sub.isEnabled -> L("已停用", "Disabled")
-                                    !sub.hasQuotaWindow -> L("按需", "On-Demand")
-                                    else -> "${sub.windowRemainingPercent}%"
-                                }
-                                textSize = 12.5f
-                                typeface = fontSemibold
-                                setTextColor(pctColor)
-                            },
-                        )
-                    }
-                    topRow.addView(buildTogglePill(sub.isEnabled))
-                    rowCol.addView(topRow)
-
-                    val barWrap = LinearLayout(context).apply {
-                        orientation = LinearLayout.VERTICAL
-                        setPadding(dp(41f), dp(8f), 0, 0)
-                    }
-                    if (hasWindowBars) {
-                        sub.quotaWindows.forEach { win ->
-                            val bar = QuotaWindowBarView(
-                                context = context,
-                                palette = p,
-                                label = QuotaDisplayFormatter.compactWindowLabel(win.id, win.label),
-                                resetLabel = QuotaDisplayFormatter.compactResetCountdown(win.resetLabel),
-                                remainingPercent = win.remainingPercent,
-                                isEnabled = sub.isEnabled,
-                                heightDp = 34f,
-                            )
-                            barWrap.addView(
-                                bar,
-                                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(34f)).apply {
-                                    bottomMargin = dp(6f)
-                                },
-                            )
-                        }
-                        val verSuffix = if (sub.versionLabel.isNotBlank() && !sub.cliLabel.contains(sub.versionLabel)) " (${sub.versionLabel})" else ""
-                        val detailSuffix = if (sub.authDetail.isNotBlank()) " · ${MiloL10n.localize(sub.authDetail)}" else ""
-                        barWrap.addView(
-                            TextView(context).apply {
-                                text = "${MiloL10n.localize(sub.cliLabel)}$verSuffix$detailSuffix"
-                                textSize = 11.5f
-                                typeface = fontRegular
-                                setTextColor(p.textMuted)
-                            },
-                        )
-                    } else {
-                        if (sub.authenticated && sub.hasQuotaWindow) {
-                            val bar = QuotaWindowBarView(
-                                context = context,
-                                palette = p,
-                                label = L("额度", "Quota"),
-                                resetLabel = QuotaDisplayFormatter.compactResetCountdown(sub.windowResetLabel),
-                                remainingPercent = sub.windowRemainingPercent,
-                                isEnabled = sub.isEnabled,
-                                heightDp = 34f,
-                            )
-                            barWrap.addView(
-                                bar,
-                                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(34f)).apply {
-                                    bottomMargin = dp(6f)
-                                },
-                            )
-                        }
-                        val verSuffix = if (sub.versionLabel.isNotBlank() && !sub.cliLabel.contains(sub.versionLabel)) " (${sub.versionLabel})" else ""
-                        val authBadge = MiloL10n.localize(if (sub.windowResetLabel.isNotBlank()) sub.windowResetLabel else sub.authDetail)
-                        barWrap.addView(
-                            TextView(context).apply {
-                                text = if (authBadge.isNotBlank()) "${MiloL10n.localize(sub.cliLabel)}$verSuffix · $authBadge" else "${MiloL10n.localize(sub.cliLabel)}$verSuffix"
-                                textSize = 11.5f
-                                typeface = fontRegular
-                                setTextColor(p.textMuted)
-                            },
-                        )
-                    }
-                    rowCol.addView(barWrap)
-                    subsCard.addView(rowCol)
-                }
-                listCol.addView(subsCard)
-
-                val refreshCard = makeCard()
-                val syncRow = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    minimumHeight = dp(48f)
-                    alpha = if (isRefreshing) 0.55f else 1f
-                    contentDescription = L("刷新模型列表与订阅用量", "Refresh Models & Usage")
-                    setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
-                    isEnabled = !isRefreshing
-                    setOnClickListener { triggerModelsAndUsageRefresh(it) }
-                }
-                syncRow.addView(
-                    ImageView(context).apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(16f), dp(16f)).apply { marginEnd = dp(8f) }
-                        setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.accent, dpF(1.9f)))
-                    },
-                )
-                syncRow.addView(
-                    TextView(context).apply {
-                        text = if (isRefreshing) {
-                            L("正在重新探测模型与用量…", "Probing models & usage…")
-                        } else {
-                            L("刷新模型列表与订阅用量", "Refresh Models & Usage")
-                        }
-                        textSize = 14f
-                        typeface = fontMedium
-                        setTextColor(p.accent)
-                    },
-                    LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
-                )
-                syncRow.addView(
-                    TextView(context).apply {
-                        text = L("${AppStore.modelCatalog.size} 个模型", "${AppStore.modelCatalog.size} models")
-                        textSize = 12f
-                        typeface = fontRegular
-                        setTextColor(p.textMuted)
-                    },
-                )
-                refreshCard.addView(syncRow)
-                listCol.addView(
-                    refreshCard,
-                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(12f)
-                    },
-                )
-                addSectionFooter(L("手机端直接复用宿主机已登录的 Claude Code、Codex 与 Antigravity CLI 会员订阅。", "Mobile reuses the Claude Code, Codex, and Antigravity CLI subscriptions signed in on your host."))
+                buildSubscriptionsScreen(p)
             }
 
             SettingsRoute.EXECUTION -> {
@@ -1738,16 +1450,15 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     }
                 }
                 listCol.addView(permCard)
-                addSectionFooter(L("控制宿主机 CLI 在修改文件、运行 Shell 命令或外部调用前是否需要手机端确认拦截。", "Controls whether host CLI tools require approval on mobile before editing files or running shell commands."))
             }
 
             SettingsRoute.APPEARANCE -> {
                 addSectionTitle(L("主题模式", "Theme Mode"), topDp = 4f)
                 val themeCard = makeCard()
                 val themeRows = listOf(
-                    ThemeMode.SYSTEM to L("自动跟随系统深浅色外观切换", "Automatically match system light or dark appearance"),
-                    ThemeMode.LIGHT to L("浅灰画布搭配纯净白内容卡片", "Porcelain light canvas with crisp white cards"),
-                    ThemeMode.DARK to L("柔和暗灰低眩光夜间对比度", "Obsidian low-glare dark contrast for night reading"),
+                    ThemeMode.SYSTEM to L("跟随系统外观", "Match system appearance"),
+                    ThemeMode.LIGHT to L("明亮浅色界面", "Light canvas"),
+                    ThemeMode.DARK to L("低眩光深色界面", "Low-glare dark canvas"),
                 )
                 themeRows.forEachIndexed { idx, (mode, desc) ->
                     val badge = if (mode == ThemeMode.SYSTEM && AppStore.themeMode == ThemeMode.SYSTEM) {
@@ -1775,7 +1486,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
 
                 addSectionTitle(L("主题颜色", "Theme Accent"))
                 val bubbleCard = makeCard()
-                val currentHex = formatBubbleHexColor(p.userChatBubble)
                 val previewCanvas = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     background = roundedBg(
@@ -1890,7 +1600,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                 )
                             }
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 if (preset == UserBubblePreset.CUSTOM) {
                                     MonochromeDialog.showCustomBubbleColorDialog(
                                         context = context,
@@ -1952,77 +1661,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     )
                 }
                 bubbleCard.addView(gridContainer)
-
-                bubbleCard.addView(makeDivider(context, p.border, startMarginDp = 14f))
-                val customPickerRow = LinearLayout(context).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-                    setOnClickListener {
-                        HapticsEngine.selectionTick(it)
-                        MonochromeDialog.showCustomBubbleColorDialog(
-                            context = context,
-                            initialColor = AppStore.palette.userChatBubble,
-                        ) { chosen ->
-                            AppStore.setCustomUserBubbleColor(chosen)
-                        }
-                    }
-                }
-                val activeDot = View(context).apply {
-                    background = roundedBg(
-                        fillColor = p.userChatBubble,
-                        radiusPx = dpF(9f),
-                        strokeWidthPx = dp(0.75f).coerceAtLeast(1),
-                        strokeColor = p.borderStrong,
-                    )
-                }
-                customPickerRow.addView(activeDot, LinearLayout.LayoutParams(dp(18f), dp(18f)).apply { marginEnd = dp(10f) })
-                val customTitleCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-                val activeTitle = if (AppStore.userBubblePreset == UserBubblePreset.OBSIDIAN) {
-                    L("当前：曜石黑（默认）", "Active: Obsidian (Default)")
-                } else {
-                    L("当前：${AppStore.userBubblePreset.label}", "Active: ${AppStore.userBubblePreset.label}")
-                }
-                customTitleCol.addView(
-                    TextView(context).apply {
-                        text = L("自定义主题颜色", "Custom Theme Color")
-                        textSize = 14.5f
-                        typeface = fontMedium
-                        setTextColor(p.textPrimary)
-                    },
-                )
-                customTitleCol.addView(
-                    TextView(context).apply {
-                        text = L("$activeTitle · 自动匹配文字反差", "$activeTitle · Auto text contrast")
-                        textSize = 12f
-                        typeface = fontRegular
-                        setTextColor(p.textMuted)
-                    },
-                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                        topMargin = dp(1.5f)
-                    },
-                )
-                customPickerRow.addView(customTitleCol, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-                customPickerRow.addView(
-                    TextView(context).apply {
-                        text = currentHex
-                        textSize = 11.5f
-                        typeface = fontMedium
-                        setTextColor(p.textSecondary)
-                        background = roundedBg(p.bgElevated, dpF(7f))
-                        setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
-                    },
-                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                        marginEnd = dp(8f)
-                    },
-                )
-                customPickerRow.addView(
-                    ImageView(context).apply {
-                        layoutParams = LinearLayout.LayoutParams(dp(14f), dp(14f))
-                        setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.textMuted, dpF(1.9f)))
-                    },
-                )
-                bubbleCard.addView(customPickerRow)
                 listCol.addView(bubbleCard)
 
                 addSectionTitle(L("会话阅读排版", "Chat Typography"))
@@ -2056,7 +1694,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             textColor = p.textPrimary,
                             scaleFactor = scaleFactor,
                         )
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f * scaleFactor)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, MiloTypography.CHAT_BODY * scaleFactor)
                         typeface = fontRegular
                         setTextColor(p.textPrimary)
                         setLineSpacing(dpF(4f), 1f)
@@ -2119,21 +1757,30 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     checked = AppStore.hapticsEnabled,
                 ) { enabled ->
                     AppStore.setHapticsEnabled(enabled)
-                    if (enabled) HapticsEngine.confirmAction(this)
+                    if (enabled) HapticsEngine.modelConnectedPulse(this)
+                }
+                if (AppStore.hapticsEnabled) {
+                    addSegmentedRow(
+                        card = hapticsCard,
+                        blockTitle = L("连接触感", "Connection Feel"),
+                        items = HapticConnectStyle.entries.map { it to it.label },
+                        selected = AppStore.hapticConnectStyle,
+                        showDividerAbove = true,
+                    ) { style ->
+                        AppStore.setHapticConnectStyle(style)
+                        HapticsEngine.modelConnectedPulse(this, style)
+                    }
                 }
                 listCol.addView(hapticsCard)
 
                 addSectionTitle(L("小程序唤起方式", "Mini-App Entry Layout"))
                 val mpCard = makeCard()
-                MiniProgramScheme.entries.forEachIndexed { idx, scheme ->
-                    addOptionCheckRow(
-                        card = mpCard,
-                        rowTitle = scheme.label,
-                        rowSubtitle = scheme.description,
-                        selected = scheme == AppStore.miniProgramScheme,
-                        showDividerAbove = idx > 0,
-                    ) { AppStore.setMiniProgramScheme(scheme) }
-                }
+                addSegmentedRow(
+                    card = mpCard,
+                    blockTitle = L("入口布局", "Entry Layout"),
+                    items = MiniProgramScheme.entries.map { it to it.label },
+                    selected = AppStore.miniProgramScheme,
+                ) { AppStore.setMiniProgramScheme(it) }
                 listCol.addView(mpCard)
             }
 
@@ -2158,12 +1805,10 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
                     setOnClickListener {
                         val cleared = AppStore.clearMobileLocalCache()
-                        if (AppStore.hapticsEnabled) HapticsEngine.confirmAction(it)
-                        Toast.makeText(
+                        MiloToast.show(
                             context,
-                            if (cleared) L("已清理手机本地临时缓存（宿主机数据不受影响）", "Local cache cleared (host data untouched)") else L("当前暂无可清理的本地缓存", "No local cache to clear"),
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                            if (cleared) L("已清理本地缓存", "Local cache cleared") else L("暂无可清理缓存", "No cache to clear"),
+                        )
                     }
                 }
                 cacheRow.addView(
@@ -2260,9 +1905,8 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                     background = roundedBg(p.bgElevated, dpF(8f), dp(0.5f).coerceAtLeast(1), p.border)
                                     setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
                                     setOnClickListener {
-                                        HapticsEngine.confirmAction(it)
                                         AppStore.toggleSessionLocked(sess.id)
-                                        Toast.makeText(context, L("已解除「${sess.title}」锁定", "Unlocked \"${sess.title}\""), Toast.LENGTH_SHORT).show()
+                                        MiloToast.show(context, L("已解除「${sess.title}」锁定", "Unlocked \"${sess.title}\""))
                                     }
                                 },
                                 LinearLayout.LayoutParams(
@@ -2283,9 +1927,8 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                 )
                                 setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
                                 setOnClickListener {
-                                    HapticsEngine.confirmAction(it)
                                     AppStore.toggleSessionArchived(sess.id)
-                                    Toast.makeText(context, L("已恢复「${sess.title}」", "Restored \"${sess.title}\""), Toast.LENGTH_SHORT).show()
+                                    MiloToast.show(context, L("已恢复「${sess.title}」", "Restored \"${sess.title}\""))
                                 }
                             },
                             LinearLayout.LayoutParams(
@@ -2307,7 +1950,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                 setOnClickListener {
                                     if (sess.isLocked) {
                                         HapticsEngine.destructiveWarning(it)
-                                        Toast.makeText(context, L("该聊天已锁定，请先点击左侧「解锁」后再删除", "This thread is locked. Unlock it first before deleting."), Toast.LENGTH_SHORT).show()
+                                        MiloToast.show(context, L("该聊天已锁定，请先解锁后再删除", "This thread is locked; unlock it first"))
                                     } else {
                                         HapticsEngine.destructiveWarning(it)
                                         MonochromeDialog.showConfirmDestructive(
@@ -2317,7 +1960,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                             confirmLabel = L("彻底删除", "Delete Permanently"),
                                         ) {
                                             AppStore.deleteSession(sess.id)
-                                            Toast.makeText(context, L("已彻底删除归档对话", "Archived thread deleted"), Toast.LENGTH_SHORT).show()
+                                            MiloToast.show(context, L("已删除", "Deleted"))
                                         }
                                     }
                                 }
@@ -2352,11 +1995,10 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         presets = listOf("~/Workspace", "~/Projects", "~/Documents", "~/Code", "/srv/repos"),
                     ) { newPath ->
                         AppStore.setDefaultProjectsRootPath(newPath)
-                        Toast.makeText(
+                        MiloToast.show(
                             context,
                             L("默认保存路径已设为 ${AppStore.defaultProjectsRootPath}", "Default root set to ${AppStore.defaultProjectsRootPath}"),
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        )
                     }
                 }
                 addNavRow(
@@ -2386,24 +2028,21 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         presets = listOf("feat/", "ai/", "dev/", "fix/", "task/"),
                     ) { prefix ->
                         AppStore.setDefaultBranchPrefix(prefix)
-                        Toast.makeText(
+                        MiloToast.show(
                             context,
                             L("新分支前缀已设为 ${AppStore.defaultBranchPrefix}", "Branch prefix set to ${AppStore.defaultBranchPrefix}"),
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        )
                     }
                 }
                 addSwitchRow(
                     card = gitCard,
                     rowTitle = L("新建项目自动初始化 Git", "Auto-Init Git on New Project"),
-                    rowSubtitle = L("在宿主机创建新项目时自动执行 git init 与初始提交", "Run git init & initial commit when creating projects"),
                     checked = AppStore.autoInitGitOnCreate,
                     showDividerAbove = true,
                 ) { AppStore.setAutoInitGitOnCreate(it) }
                 addSwitchRow(
                     card = gitCard,
                     rowTitle = L("检出前自动同步远端", "Auto-Pull Before Checkout"),
-                    rowSubtitle = L("创建 Worktree 或新分支前自动拉取最新远端基准", "Pull latest remote baseline before creating a worktree"),
                     checked = AppStore.autoPullBeforeWorktree,
                     showDividerAbove = true,
                 ) { AppStore.setAutoPullBeforeWorktree(it) }
@@ -2421,7 +2060,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             AppStore.openSettingsProjectDetail(proj.id)
                         }
                     }
@@ -2470,7 +2108,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         row.addView(
                             TextView(context).apply {
                                 text = L("置顶", "Pinned")
-                                textSize = 10.5f
+                                textSize = MiloTypography.BADGE
                                 typeface = fontMedium
                                 setTextColor(p.textSecondary)
                                 background = roundedBg(p.bgElevated, dpF(6f))
@@ -2503,14 +2141,12 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     gravity = Gravity.CENTER
                     setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         MonochromeDialog.showCreateProject(context) { name, desc ->
                             val created = AppStore.createProjectRecordOnly(name = name, subtitle = desc)
-                            Toast.makeText(
+                            MiloToast.show(
                                 context,
                                 L("已创建项目至 ${created.workspacePath}", "Created project at ${created.workspacePath}"),
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            )
                         }
                     }
                 }
@@ -2598,7 +2234,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             ),
                         ) { newPath ->
                             AppStore.updateProjectWorkspacePath(proj.id, newPath)
-                            Toast.makeText(context, L("已更新项目保存路径", "Project directory updated"), Toast.LENGTH_SHORT).show()
+                            MiloToast.show(context, L("已更新项目保存路径", "Project directory updated"))
                         }
                     }
                     addNavRow(
@@ -2617,7 +2253,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             presets = listOf("main", "master", "develop", "release"),
                         ) { br ->
                             if (AppStore.updateProjectBranch(proj.id, br)) {
-                                Toast.makeText(context, L("基准分支已设为 ${br.trim()}", "Base branch set to ${br.trim()}"), Toast.LENGTH_SHORT).show()
+                                MiloToast.show(context, L("基准分支已设为 ${br.trim()}", "Base branch set to ${br.trim()}"))
                             }
                         }
                     }
@@ -2650,11 +2286,10 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             )
                             val ok = AppStore.pinTileToDock(tile, AppStore.dockItems.size)
                             if (!ok) {
-                                Toast.makeText(
+                                MiloToast.show(
                                     context,
                                     L("底栏已满（最多 ${AppStore.MAX_DOCK_ITEMS} 项）", "Dock is full (max ${AppStore.MAX_DOCK_ITEMS} items)"),
-                                    Toast.LENGTH_SHORT,
-                                ).show()
+                                )
                             }
                         } else {
                             AppStore.unpinDockItem("dock_${proj.id}")
@@ -2688,7 +2323,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                 confirmLabel = L("移除关联", "Remove"),
                             ) {
                                 AppStore.deleteProject(proj.id)
-                                Toast.makeText(context, L("已移除项目「${proj.name}」关联", "Removed project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
+                                MiloToast.show(context, L("已移除项目「${proj.name}」关联", "Removed project \"${proj.name}\""))
                             }
                         }
                     }
@@ -2721,8 +2356,8 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 val brandIconFrame = FrameLayout(context).apply {
                     background = android.graphics.drawable.GradientDrawable(
                         android.graphics.drawable.GradientDrawable.Orientation.TOP_BOTTOM,
-                        if (p.isDark) intArrayOf(0xFF22242E.toInt(), 0xFF111218.toInt())
-                        else intArrayOf(0xFFFBFCFE.toInt(), 0xFFEEF0F6.toInt()),
+                        if (p.isDark) intArrayOf(0xFF242424.toInt(), 0xFF171717.toInt())
+                        else intArrayOf(0xFFFAFAFA.toInt(), 0xFFF0F0F0.toInt()),
                     ).apply {
                         cornerRadius = dpF(11f)
                         setStroke(
@@ -2735,7 +2370,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     addView(
                         ImageView(context).apply {
                             scaleType = ImageView.ScaleType.FIT_CENTER
-                            setImageDrawable(BotAvatarDrawable(BotAvatarStyle.WISE_OWL, 0xFF171922.toInt()))
+                            setImageDrawable(BotAvatarDrawable(BotAvatarStyle.WISE_OWL, 0xFF171717.toInt()))
                         },
                         FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
                     )
@@ -2755,7 +2390,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 )
                 brandCol.addView(
                     TextView(context).apply {
-                        text = L("版本 v2.35.8 (Build 79)", "Version v2.35.8 (Build 79)")
+                        text = L("版本 v2.35.10 (Build 81)", "Version v2.35.10 (Build 81)")
                         textSize = 12.5f
                         typeface = fontRegular
                         setTextColor(p.textSecondary)
@@ -2773,43 +2408,932 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     },
                 )
 
-                addSectionTitle(L("系统与架构", "System & Architecture"))
+                addSectionTitle(L("连接信息", "Connection"))
                 val specCard = makeCard()
                 addInfoRow(
                     specCard,
                     L("连接模式", "Connection Mode"),
-                    if (AppStore.isRemoteConnected) L("宿主机 E2EE 实时通道", "Host E2EE Live Channel") else L("待配对宿主机（支持本地 API Key 直连）", "Host Unpaired (Local API Key Ready)"),
+                    if (AppStore.isRemoteConnected) L("宿主机 E2EE", "Host E2EE") else L("未配对宿主机", "Host Unpaired"),
                 )
                 addInfoRow(specCard, L("当前主机", "Active Host"), activeHost?.name ?: L("未配对", "Unpaired"), showDividerAbove = true)
-                addInfoRow(specCard, L("动效与排版引擎", "Physics & Rendering"), L("C++20 弹簧引擎 · 原生 Markdown", "C++20 Spring Engine · Native Markdown"), showDividerAbove = true)
-                addInfoRow(specCard, L("隐私与数据边界", "Privacy Boundary"), L("零第三方遥测 · 源码不出宿主", "Zero Telemetry · Source Code Stays on Host"), showDividerAbove = true)
                 listCol.addView(specCard)
             }
         }
     }
 
-    private fun buildTogglePill(checked: Boolean): View {
-        val p = AppStore.palette
-        val track = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(42f), dp(24f)).apply { marginStart = dp(10f) }
+    private fun buildSubscriptionsScreen(p: com.nexusai.app.core.ThemePalette) {
+        val subs = AppStore.providerSubscriptions
+        val trackColor = if (p.isDark) {
+            ColorUtils.setAlphaComponent(0xFFFFFFFF.toInt(), 14)
+        } else {
+            0xFFF1F1F1.toInt()
+        }
+        val drawerBg = if (p.isDark) {
+            ColorUtils.setAlphaComponent(0xFFFFFFFF.toInt(), 11)
+        } else {
+            p.bgSurface
+        }
+
+        subs.forEachIndexed { idx, sub ->
+            val isExpanded = expandedSubscriptionProvider == sub.provider
+            val isAccountCli = sub.provider == "Claude" || sub.provider == "ChatGPT" || sub.provider == "Antigravity"
+            val isApiOnly = sub.provider == "DeepSeek" || sub.provider == "Custom"
+            val tierText = when {
+                sub.provider == "DeepSeek" -> "API"
+                sub.provider == "OpenCode" && sub.authenticated -> L("免费", "Free")
+                else -> {
+                    val t = QuotaDisplayFormatter.compactPlanTier(sub.provider, sub.planLabel)
+                    if (!sub.authenticated && (t == "未登录" || t == "未配置" || t == "未安装")) "" else t
+                }
+            }
+
+            val block = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+
+            // Header Row: [Logo] [Name] [Tier] [Chevron]   ...   [Action Icon] [Switch]
+            val headerRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(44f)
+            }
+
+            val expandTrigger = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(44f)
+                contentDescription = L("展开或收起 ${sub.provider} 详情", "Toggle ${sub.provider} details")
+                setOnClickListener {
+                    expandedSubscriptionProvider = if (expandedSubscriptionProvider == sub.provider) null else sub.provider
+                    pendingConfirmUpdateProvider = null
+                    rebuildContent()
+                }
+            }
+            expandTrigger.addView(
+                ImageView(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(20f), dp(20f)).apply { marginEnd = dp(9f) }
+                    setImageDrawable(ProviderLogoDrawable(sub.provider, p.textPrimary))
+                },
+            )
+            expandTrigger.addView(
+                TextView(context).apply {
+                    text = sub.provider
+                    textSize = 16.5f
+                    typeface = fontSemibold
+                    includeFontPadding = false
+                    setTextColor(p.textPrimary)
+                },
+            )
+            if (tierText.isNotEmpty()) {
+                expandTrigger.addView(
+                    TextView(context).apply {
+                        text = tierText
+                        textSize = 14f
+                        typeface = fontRegular
+                        includeFontPadding = false
+                        setTextColor(p.textMuted)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        marginStart = dp(7f)
+                    },
+                )
+            }
+            expandTrigger.addView(
+                ImageView(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(14f), dp(14f)).apply { marginStart = dp(5f) }
+                    setImageDrawable(
+                        AppIconDrawable(
+                            if (isExpanded) AppIcon.CHEVRON_UP else AppIcon.CHEVRON_DOWN,
+                            p.textMuted,
+                            dpF(1.9f),
+                        ),
+                    )
+                },
+            )
+            headerRow.addView(expandTrigger, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+
+            val actionIconKind = when (sub.provider) {
+                "Claude", "ChatGPT", "Antigravity" -> AppIcon.USER
+                "OpenCode", "Ollama" -> AppIcon.SLIDERS
+                else -> AppIcon.KEY
+            }
+            val actionIconBtn = FrameLayout(context).apply {
+                contentDescription = L("管理 ${sub.provider}", "Manage ${sub.provider}")
+                setOnClickListener {
+                    if (isApiOnly && !sub.authenticated) {
+                        MonochromeDialog.showProviderConfigDialog(context, sub.provider)
+                    } else {
+                        expandedSubscriptionProvider = if (expandedSubscriptionProvider == sub.provider) null else sub.provider
+                        pendingConfirmUpdateProvider = null
+                        rebuildContent()
+                    }
+                }
+            }
+            actionIconBtn.addView(
+                ImageView(context).apply {
+                    layoutParams = FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.CENTER)
+                    setImageDrawable(
+                        AppIconDrawable(
+                            actionIconKind,
+                            if (isExpanded) p.textPrimary else p.textMuted,
+                            dpF(1.75f),
+                        ),
+                    )
+                },
+            )
+            headerRow.addView(actionIconBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)))
+
+            val switchView = MiloSwitchView(context).apply {
+                applyPalette(p)
+                setChecked(sub.isEnabled, animate = false)
+                isClickable = false
+                isFocusable = false
+            }
+            val switchWrap = FrameLayout(context).apply {
+                contentDescription = if (sub.isEnabled) {
+                    L("停用 ${sub.provider}", "Disable ${sub.provider}")
+                } else {
+                    L("启用 ${sub.provider}", "Enable ${sub.provider}")
+                }
+                setOnClickListener {
+                    if (!sub.isEnabled && !sub.authenticated) {
+                        MiloToast.show(context, L("请先完成 ${sub.provider} 登录或密钥配置", "Connect or sign in to ${sub.provider} first"))
+                        if (isApiOnly) {
+                            MonochromeDialog.showProviderConfigDialog(context, sub.provider)
+                        } else {
+                            expandedSubscriptionProvider = sub.provider
+                            rebuildContent()
+                        }
+                        return@setOnClickListener
+                    }
+                    val wasEnabled = sub.isEnabled
+                    val next = AppStore.toggleProviderSubscription(sub.provider)
+                    if (wasEnabled && next) {
+                        HapticsEngine.destructiveWarning(it)
+                        MiloToast.show(context, L("至少需保留一个启用中的提供商", "At least one provider must stay enabled"))
+                    } else {
+                        switchView.setChecked(next, animate = true)
+                    }
+                }
+            }
+            switchWrap.addView(switchView, FrameLayout.LayoutParams(dp(44f), dp(26f), Gravity.CENTER))
+            headerRow.addView(switchWrap, LinearLayout.LayoutParams(dp(48f), dp(44f)))
+
+            block.addView(headerRow)
+
+            // Usage / Status Area directly below header, flush left
+            val usageArea = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                alpha = if (sub.isEnabled || !sub.authenticated) 1f else 0.48f
+            }
+            val hasWindowBars = sub.authenticated && sub.hasQuotaWindow && sub.quotaWindows.isNotEmpty()
+            when {
+                hasWindowBars -> {
+                    sub.quotaWindows.forEachIndexed { wIdx, win ->
+                        val bar = QuotaWindowBarView(
+                            context = context,
+                            palette = p,
+                            label = QuotaDisplayFormatter.compactWindowLabel(win.id, win.label),
+                            resetLabel = QuotaDisplayFormatter.compactResetCountdown(win.resetLabel),
+                            remainingPercent = win.remainingPercent,
+                            isEnabled = sub.isEnabled,
+                            heightDp = 40f,
+                        )
+                        usageArea.addView(
+                            bar,
+                            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(40f)).apply {
+                                if (wIdx > 0) topMargin = dp(8f)
+                            },
+                        )
+                    }
+                }
+                sub.authenticated && sub.hasQuotaWindow -> {
+                    val bar = QuotaWindowBarView(
+                        context = context,
+                        palette = p,
+                        label = L("额度", "Quota"),
+                        resetLabel = QuotaDisplayFormatter.compactResetCountdown(sub.windowResetLabel),
+                        remainingPercent = sub.windowRemainingPercent,
+                        isEnabled = sub.isEnabled,
+                        heightDp = 40f,
+                    )
+                    usageArea.addView(bar, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(40f)))
+                }
+                sub.authenticated -> {
+                    val period = usagePeriodByProvider[sub.provider] ?: UsageStatsPeriod.MONTH
+                    val metrics = sub.usageStats?.metrics(period) ?: UsagePeriodMetrics()
+                    val isPaidApi = isApiOnly || (sub.hasApiKey && !sub.hasQuotaWindow) || metrics.costUsd > 0.0
+
+                    val flatRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(42f)
+                        setPadding(dp(14f), 0, dp(14f), 0)
+                        background = roundedBg(trackColor, dpF(10f))
+                    }
+                    val periodTrigger = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(42f)
+                        contentDescription = L("切换统计周期：${period.label}", "Change period: ${period.label}")
+                        setPadding(0, 0, dp(10f), 0)
+                        setOnClickListener { anchor ->
+                            showUsagePeriodPopup(anchor, sub.provider, period)
+                        }
+                    }
+                    periodTrigger.addView(
+                        TextView(context).apply {
+                            text = period.label
+                            textSize = 14f
+                            typeface = fontMedium
+                            includeFontPadding = false
+                            setTextColor(p.textSecondary)
+                        },
+                    )
+                    periodTrigger.addView(
+                        ImageView(context).apply {
+                            layoutParams = LinearLayout.LayoutParams(dp(13f), dp(13f)).apply { marginStart = dp(4f) }
+                            setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_DOWN, p.textMuted, dpF(2.0f)))
+                        },
+                    )
+                    flatRow.addView(periodTrigger)
+                    flatRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
+
+                    flatRow.addView(
+                        TextView(context).apply {
+                            text = QuotaDisplayFormatter.compactTokens(metrics.tokens)
+                            textSize = 15.5f
+                            typeface = fontSemibold
+                            fontFeatureSettings = "tnum"
+                            includeFontPadding = false
+                            setTextColor(p.textPrimary)
+                        },
+                    )
+                    flatRow.addView(
+                        TextView(context).apply {
+                            text = " Tokens"
+                            textSize = 12.5f
+                            typeface = fontRegular
+                            includeFontPadding = false
+                            setTextColor(p.textMuted)
+                        },
+                    )
+                    if (isPaidApi) {
+                        flatRow.addView(
+                            TextView(context).apply {
+                                text = QuotaDisplayFormatter.compactCostUSD(metrics.costUsd)
+                                textSize = 15.5f
+                                typeface = fontSemibold
+                                fontFeatureSettings = "tnum"
+                                includeFontPadding = false
+                                setTextColor(p.textPrimary)
+                            },
+                            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                                marginStart = dp(16f)
+                            },
+                        )
+                    }
+                    usageArea.addView(flatRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(42f)))
+                }
+                else -> {
+                    val statusText = when {
+                        isApiOnly -> L("未连接 API", "API Not Connected")
+                        sub.provider == "OpenCode" -> L("未安装 OpenCode", "OpenCode Not Installed")
+                        else -> L("未登录", "Signed Out")
+                    }
+                    val actionText = when {
+                        isApiOnly -> L("配置密钥", "Configure Key")
+                        sub.provider == "OpenCode" -> L("查看详情", "Details")
+                        else -> L("登录或配置", "Sign In / Key")
+                    }
+                    val emptyRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(42f)
+                        setPadding(dp(14f), 0, dp(12f), 0)
+                        background = roundedBg(trackColor, dpF(10f))
+                        contentDescription = "$statusText，$actionText"
+                        setOnClickListener {
+                            if (isApiOnly) {
+                                MonochromeDialog.showProviderConfigDialog(context, sub.provider)
+                            } else {
+                                expandedSubscriptionProvider = sub.provider
+                                rebuildContent()
+                            }
+                        }
+                    }
+                    emptyRow.addView(
+                        TextView(context).apply {
+                            text = statusText
+                            textSize = 13.5f
+                            typeface = fontRegular
+                            includeFontPadding = false
+                            setTextColor(p.textMuted)
+                        },
+                        LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                    emptyRow.addView(
+                        TextView(context).apply {
+                            text = actionText
+                            textSize = 14f
+                            typeface = fontMedium
+                            includeFontPadding = false
+                            setTextColor(p.textPrimary)
+                        },
+                    )
+                    emptyRow.addView(
+                        ImageView(context).apply {
+                            layoutParams = LinearLayout.LayoutParams(dp(14f), dp(14f)).apply { marginStart = dp(3f) }
+                            setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.textMuted, dpF(1.9f)))
+                        },
+                    )
+                    usageArea.addView(emptyRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(42f)))
+                }
+            }
+            block.addView(
+                usageArea,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(6f)
+                },
+            )
+
+            // Expandable Inline Detail Drawer
+            if (isExpanded) {
+                val drawer = buildProviderDetailDrawer(sub, p, drawerBg, isAccountCli, isApiOnly)
+                block.addView(
+                    drawer,
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(10f)
+                    },
+                )
+            }
+
+            listCol.addView(
+                block,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = if (idx == 0) dp(6f) else dp(22f)
+                },
+            )
+        }
+
+        // Subtle BYOM Custom provider link at the very bottom if not configured yet
+        if (subs.none { it.provider == "Custom" }) {
+            val addCustomRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                minimumHeight = dp(44f)
+                contentDescription = L("添加自定义 OpenAI 兼容通道", "Add Custom OpenAI-Compatible Provider")
+                setOnClickListener {
+                    MonochromeDialog.showProviderConfigDialog(context, "Custom")
+                }
+            }
+            addCustomRow.addView(
+                ImageView(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(14f), dp(14f)).apply { marginEnd = dp(6f) }
+                    setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textMuted, dpF(1.9f)))
+                },
+            )
+            addCustomRow.addView(
+                TextView(context).apply {
+                    text = L("添加自定义 OpenAI 兼容通道", "Add Custom OpenAI-Compatible Provider")
+                    textSize = 13f
+                    typeface = fontMedium
+                    setTextColor(p.textMuted)
+                },
+            )
+            listCol.addView(
+                addCustomRow,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(20f)
+                },
+            )
+        }
+    }
+
+    private fun buildProviderDetailDrawer(
+        sub: ProviderSubscriptionState,
+        p: com.nexusai.app.core.ThemePalette,
+        drawerBg: Int,
+        isAccountCli: Boolean,
+        isApiOnly: Boolean,
+    ): View {
+        val drawer = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14f), dp(6f), dp(14f), dp(10f))
             background = roundedBg(
-                fillColor = if (checked) p.accent else p.segmentedTrackBg,
+                fillColor = drawerBg,
                 radiusPx = dpF(12f),
+                strokeWidthPx = dp(0.5f).coerceAtLeast(1),
+                strokeColor = if (p.isDark) ColorUtils.setAlphaComponent(p.border, 150) else p.border,
             )
         }
-        val thumb = View(context).apply {
-            background = roundedBg(
-                fillColor = if (checked) p.onAccent else p.textMuted,
-                radiusPx = dpF(9f),
+
+        fun addInfoRow(label: String, value: String, statusDotColor: Int? = null) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(38f)
+            }
+            row.addView(
+                TextView(context).apply {
+                    text = label
+                    textSize = 13.5f
+                    typeface = fontRegular
+                    setTextColor(p.textMuted)
+                },
+                LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
             )
-            translationX = if (checked) dpF(18f) else 0f
+            if (statusDotColor != null) {
+                row.addView(
+                    View(context).apply {
+                        background = roundedBg(statusDotColor, dpF(4f))
+                    },
+                    LinearLayout.LayoutParams(dp(7f), dp(7f)).apply { marginEnd = dp(6f) },
+                )
+            }
+            row.addView(
+                TextView(context).apply {
+                    text = value
+                    textSize = 13.5f
+                    typeface = fontMedium
+                    setTextColor(p.textPrimary)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+            )
+            drawer.addView(row)
         }
-        track.addView(
-            thumb,
-            FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.START or Gravity.CENTER_VERTICAL).apply {
-                marginStart = dp(3f)
+
+        fun addActionRow(title: String, icon: AppIcon, enabled: Boolean = true, onClick: () -> Unit) {
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(44f)
+                alpha = if (enabled) 1f else 0.5f
+                isEnabled = enabled
+                contentDescription = title
+                setOnClickListener {
+                    onClick()
+                }
+            }
+            row.addView(
+                TextView(context).apply {
+                    text = title
+                    textSize = 14f
+                    typeface = fontRegular
+                    setTextColor(if (enabled) p.textPrimary else p.textMuted)
+                },
+                LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+            )
+            row.addView(
+                ImageView(context).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(16f), dp(16f))
+                    setImageDrawable(AppIconDrawable(icon, p.textMuted, dpF(1.8f)))
+                },
+            )
+            drawer.addView(row)
+        }
+
+        when {
+            isAccountCli -> {
+                val authModeLabel = when {
+                    sub.authMode.isNotBlank() -> MiloL10n.localize(sub.authMode)
+                    sub.hasApiKey && !sub.hasQuotaWindow -> "API Key"
+                    sub.provider == "Claude" -> L("Claude 账户", "Claude Account")
+                    sub.provider == "ChatGPT" -> L("ChatGPT 账户", "ChatGPT Account")
+                    else -> L("Google 账户", "Google Account")
+                }
+                addInfoRow(L("认证方式", "Auth Method"), authModeLabel)
+                addInfoRow(
+                    L("账户状态", "Account Status"),
+                    if (sub.authenticated) L("已登录", "Signed In") else L("未登录", "Signed Out"),
+                    statusDotColor = if (sub.authenticated) p.success else p.textMuted,
+                )
+                val busy = authBusyProvider == sub.provider
+                addActionRow(
+                    if (busy) L("正在发起账户切换…", "Switching account…") else L("切换账户", "Switch Account"),
+                    AppIcon.SWITCH_HORIZONTAL,
+                    enabled = !busy,
+                ) { triggerProviderAuthAction(sub.provider, "switch") }
+                addActionRow(
+                    if (sub.authenticated) L("重新登录", "Sign In Again") else L("登录账户", "Sign In"),
+                    AppIcon.LOG_IN,
+                    enabled = !busy,
+                ) { triggerProviderAuthAction(sub.provider, "relogin") }
+                addActionRow(
+                    if (sub.hasApiKey) L("API 密钥（已配置）", "API Key (Configured)") else L("配置 API 密钥", "Configure API Key"),
+                    AppIcon.CHEVRON_RIGHT,
+                ) { MonochromeDialog.showProviderConfigDialog(context, sub.provider) }
+                addCliVersionFooter(drawer, sub, p)
+            }
+
+            sub.provider == "OpenCode" -> {
+                addActionRow(L("模型配置", "Model Configuration"), AppIcon.CHEVRON_RIGHT) {
+                    MonochromeDialog.showOpenCodeModelConfigDialog(context)
+                }
+                addCliVersionFooter(drawer, sub, p)
+            }
+
+            sub.provider == "Ollama" -> {
+                addInfoRow(L("认证方式", "Auth Method"), L("本地 Ollama", "Local Ollama"))
+                if (sub.baseUrl.isNotBlank()) {
+                    addInfoRow(L("服务地址", "Endpoint"), sub.baseUrl)
+                }
+                addActionRow(L("编辑端点与模型", "Edit Endpoint & Models"), AppIcon.CHEVRON_RIGHT) {
+                    MonochromeDialog.showProviderConfigDialog(context, "Ollama")
+                }
+            }
+
+            else -> {
+                addInfoRow(L("认证方式", "Auth Method"), "API Key")
+                if (sub.authenticated && sub.balanceLabel.isNotBlank()) {
+                    addInfoRow(L("账户余额", "Balance"), sub.balanceLabel)
+                }
+                if (sub.authenticated) {
+                    addActionRow(L("编辑密钥与端点", "Edit Key & Endpoint"), AppIcon.CHEVRON_RIGHT) {
+                        MonochromeDialog.showProviderConfigDialog(context, sub.provider)
+                    }
+                    val disconnectBtn = TextView(context).apply {
+                        text = L("断开连接", "Disconnect")
+                        textSize = 14f
+                        typeface = fontMedium
+                        gravity = Gravity.CENTER
+                        minimumHeight = dp(40f)
+                        setTextColor(p.textSecondary)
+                        background = roundedBg(p.bgElevated, dpF(10f))
+                        contentDescription = L("断开 ${sub.provider} API 连接", "Disconnect ${sub.provider}")
+                        setOnClickListener {
+                            HapticsEngine.destructiveWarning(it)
+                            AppStore.configureProvider(
+                                provider = sub.provider,
+                                apiKey = "",
+                                baseUrl = "",
+                                defaultModel = "",
+                                customModels = emptyList(),
+                                clearApiKey = true,
+                                enabled = false,
+                            ) { ok ->
+                                MiloToast.show(
+                                    context,
+                                    if (ok) L("已断开 ${sub.provider} 连接", "Disconnected ${sub.provider}") else L("断开失败", "Disconnect failed"),
+                                )
+                                if (ok) {
+                                    expandedSubscriptionProvider = null
+                                    rebuildContent()
+                                }
+                            }
+                        }
+                    }
+                    drawer.addView(
+                        disconnectBtn,
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(40f)).apply {
+                            topMargin = dp(8f)
+                            bottomMargin = dp(2f)
+                        },
+                    )
+                } else {
+                    val connectBtn = TextView(context).apply {
+                        text = L("配置密钥", "Configure API Key")
+                        textSize = 14f
+                        typeface = fontMedium
+                        gravity = Gravity.CENTER
+                        minimumHeight = dp(40f)
+                        setTextColor(p.onAccent)
+                        background = roundedBg(p.accent, dpF(10f))
+                        contentDescription = L("配置 ${sub.provider} API 密钥", "Configure ${sub.provider} API Key")
+                        setOnClickListener {
+                            MonochromeDialog.showProviderConfigDialog(context, sub.provider)
+                        }
+                    }
+                    drawer.addView(
+                        connectBtn,
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(40f)).apply {
+                            topMargin = dp(8f)
+                            bottomMargin = dp(2f)
+                        },
+                    )
+                }
+            }
+        }
+        return drawer
+    }
+
+    private fun addCliVersionFooter(
+        drawer: LinearLayout,
+        sub: ProviderSubscriptionState,
+        p: com.nexusai.app.core.ThemePalette,
+    ) {
+        val cliName = sub.cliDisplayName.ifBlank {
+            when (sub.provider) {
+                "Claude" -> "Claude Code"
+                "ChatGPT" -> "Codex CLI"
+                "Antigravity" -> "agy CLI"
+                "OpenCode" -> "OpenCode"
+                else -> sub.provider
+            }
+        }
+        if (sub.versionLabel.isBlank() && sub.cliDisplayName.isBlank()) return
+
+        drawer.addView(
+            makeDivider(context, p.border, startMarginDp = 0f),
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(0.5f).coerceAtLeast(1)).apply {
+                topMargin = dp(6f)
+                bottomMargin = dp(6f)
             },
         )
-        return track
+
+        val curVer = sub.versionLabel.ifBlank { L("已安装", "Installed") }
+        val isChecking = sub.provider in checkingUpdateProviders
+        val isUpdating = sub.provider in updatingProviders
+        val showConfirm = pendingConfirmUpdateProvider == sub.provider
+
+        val verRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            minimumHeight = dp(38f)
+        }
+        verRow.addView(
+            TextView(context).apply {
+                text = "$cliName · $curVer"
+                textSize = 12.5f
+                typeface = fontRegular
+                fontFeatureSettings = "tnum"
+                setTextColor(p.textMuted)
+            },
+            LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+        )
+
+        when {
+            isUpdating -> {
+                verRow.addView(
+                    TextView(context).apply {
+                        text = L("更新中…", "Updating…")
+                        textSize = 12.5f
+                        typeface = fontMedium
+                        setTextColor(p.textSecondary)
+                    },
+                )
+            }
+            isChecking -> {
+                verRow.addView(
+                    TextView(context).apply {
+                        text = L("检测中…", "Checking…")
+                        textSize = 12.5f
+                        typeface = fontRegular
+                        setTextColor(p.textMuted)
+                    },
+                )
+            }
+            sub.updateStatus == "available" || sub.updateStatus == "manual" -> {
+                verRow.addView(
+                    TextView(context).apply {
+                        text = L("更新", "Update")
+                        textSize = 12.5f
+                        typeface = fontMedium
+                        setTextColor(p.textPrimary)
+                        setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
+                        background = roundedBg(p.bgElevated, dpF(14f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
+                        contentDescription = L("更新 $cliName", "Update $cliName")
+                        setOnClickListener {
+                            pendingConfirmUpdateProvider = if (showConfirm) null else sub.provider
+                            rebuildContent()
+                        }
+                    },
+                )
+            }
+            sub.updateStatus == "latest" -> {
+                val latestBtn = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(36f)
+                    contentDescription = L("$cliName 已是最新，点击重新检测", "$cliName is up to date, tap to recheck")
+                    setOnClickListener {
+                        triggerCheckProviderUpdate(sub.provider)
+                    }
+                }
+                latestBtn.addView(
+                    ImageView(context).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(13f), dp(13f)).apply { marginEnd = dp(4f) }
+                        setImageDrawable(AppIconDrawable(AppIcon.CHECK, p.success, dpF(2.2f)))
+                    },
+                )
+                latestBtn.addView(
+                    TextView(context).apply {
+                        text = L("最新", "Up to date")
+                        textSize = 12.5f
+                        typeface = fontMedium
+                        setTextColor(p.success)
+                    },
+                )
+                verRow.addView(latestBtn)
+            }
+            else -> {
+                verRow.addView(
+                    TextView(context).apply {
+                        text = L("待检测", "Check")
+                        textSize = 12.5f
+                        typeface = fontRegular
+                        setTextColor(p.textMuted)
+                        setPadding(dp(8f), dp(6f), 0, dp(6f))
+                        contentDescription = L("检测 $cliName 更新", "Check $cliName update")
+                        setOnClickListener {
+                            triggerCheckProviderUpdate(sub.provider)
+                        }
+                    },
+                )
+            }
+        }
+        drawer.addView(verRow)
+
+        if (showConfirm && !isUpdating) {
+            val confirmRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(40f)
+            }
+            val diffLabel = if (sub.latestVersion.isNotBlank() && sub.versionLabel.isNotBlank()) {
+                "v${sub.versionLabel} → v${sub.latestVersion}"
+            } else {
+                L("运行官方 CLI 更新命令", "Run official CLI updater")
+            }
+            confirmRow.addView(
+                TextView(context).apply {
+                    text = diffLabel
+                    textSize = 12.5f
+                    typeface = fontRegular
+                    fontFeatureSettings = "tnum"
+                    setTextColor(p.textMuted)
+                },
+                LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+            )
+            confirmRow.addView(
+                TextView(context).apply {
+                    text = L("取消", "Cancel")
+                    textSize = 12.5f
+                    typeface = fontMedium
+                    setTextColor(p.textSecondary)
+                    setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
+                    background = roundedBg(p.bgElevated, dpF(8f))
+                    contentDescription = L("取消更新", "Cancel update")
+                    setOnClickListener {
+                        pendingConfirmUpdateProvider = null
+                        rebuildContent()
+                    }
+                },
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                    marginEnd = dp(8f)
+                },
+            )
+            confirmRow.addView(
+                TextView(context).apply {
+                    text = L("确认更新", "Confirm Update")
+                    textSize = 12.5f
+                    typeface = fontSemibold
+                    setTextColor(p.onAccent)
+                    setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
+                    background = roundedBg(p.accent, dpF(8f))
+                    contentDescription = L("确认更新 $cliName", "Confirm update $cliName")
+                    setOnClickListener {
+                        triggerUpdateProviderCli(sub.provider)
+                    }
+                },
+            )
+            drawer.addView(
+                confirmRow,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = dp(4f)
+                },
+            )
+        }
+    }
+
+    private fun showUsagePeriodPopup(anchor: View, provider: String, current: UsageStatsPeriod) {
+        AnchoredPopover.show(
+            context = context,
+            anchorView = anchor,
+            preferredWidthDp = 156f,
+        ) { dismissPopover ->
+            val p = AppStore.palette
+            val card = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
+                background = roundedBg(
+                    fillColor = p.bgSurface,
+                    radiusPx = dpF(MiloRadius.LG),
+                    strokeWidthPx = dp(0.5f).coerceAtLeast(1),
+                    strokeColor = p.borderStrong,
+                )
+            }
+            applySoftShadow(card, 14f, p.isDark)
+            UsageStatsPeriod.entries.forEach { opt ->
+                val selected = opt == current
+                val item = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(44f)
+                    setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+                    if (selected) {
+                        background = roundedBg(p.bgElevated, dpF(MiloRadius.SM))
+                    }
+                    contentDescription = opt.label
+                    setOnClickListener {
+                        usagePeriodByProvider[provider] = opt
+                        dismissPopover()
+                        rebuildContent()
+                    }
+                }
+                item.addView(
+                    ImageView(context).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(14f), dp(14f)).apply { marginEnd = dp(8f) }
+                        visibility = if (selected) View.VISIBLE else View.INVISIBLE
+                        setImageDrawable(AppIconDrawable(AppIcon.CHECK, p.textPrimary, dpF(2.1f)))
+                    },
+                )
+                item.addView(
+                    TextView(context).apply {
+                        text = opt.label
+                        textSize = 14f
+                        typeface = if (selected) fontSemibold else fontRegular
+                        setTextColor(if (selected) p.textPrimary else p.textSecondary)
+                    },
+                )
+                card.addView(item, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            }
+            card
+        }
+    }
+
+    private fun triggerCheckProviderUpdate(provider: String) {
+        if (provider in checkingUpdateProviders) return
+        checkingUpdateProviders.add(provider)
+        rebuildContent()
+        AppStore.checkProviderUpdateAsync(provider) { res ->
+            post {
+                checkingUpdateProviders.remove(provider)
+                if (!res.ok) {
+                    MiloToast.show(context, res.error ?: L("版本检测失败", "Version check failed"))
+                } else if (res.updateStatus == "available" && res.latestVersion.isNotBlank()) {
+                    MiloToast.show(context, L("发现新版本 v${res.latestVersion}", "Update available: v${res.latestVersion}"))
+                } else if (res.updateStatus == "latest") {
+                    MiloToast.show(context, L("$provider 已是最新版本", "$provider is up to date"))
+                }
+                if (currentRoute == SettingsRoute.SUBSCRIPTIONS) rebuildContent()
+            }
+        }
+    }
+
+    private fun triggerUpdateProviderCli(provider: String) {
+        if (provider in updatingProviders) return
+        updatingProviders.add(provider)
+        pendingConfirmUpdateProvider = null
+        rebuildContent()
+        MiloToast.show(context, L("正在更新 $provider CLI…", "Updating $provider CLI…"))
+        AppStore.updateProviderCliAsync(provider) { ok, curVer, err ->
+            post {
+                updatingProviders.remove(provider)
+                if (ok) {
+                    val vSuffix = if (curVer.isNotBlank()) " (v$curVer)" else ""
+                    MiloToast.show(context, L("$provider 更新完成$vSuffix", "$provider updated$vSuffix"))
+                } else {
+                    MiloToast.show(context, err ?: L("更新失败", "Update failed"))
+                }
+                if (currentRoute == SettingsRoute.SUBSCRIPTIONS) rebuildContent()
+            }
+        }
+    }
+
+    private fun triggerProviderAuthAction(provider: String, action: String) {
+        if (authBusyProvider != null) return
+        authBusyProvider = provider
+        rebuildContent()
+        AppStore.runProviderAuthActionAsync(provider, action) { res ->
+            post {
+                authBusyProvider = null
+                if (currentRoute == SettingsRoute.SUBSCRIPTIONS) rebuildContent()
+                if (!res.ok) {
+                    MiloToast.show(context, res.error ?: L("账户操作失败", "Auth action failed"))
+                    return@post
+                }
+                if (res.authUrl.isNotBlank()) {
+                    MonochromeDialog.showConfirmAction(
+                        context = context,
+                        title = L("$provider 账户登录", "$provider Sign In"),
+                        message = L("宿主机已生成登录链接，可在浏览器打开完成授权，完成后返回点击刷新。", "Host generated a login link. Open in browser to authorize, then refresh."),
+                        confirmLabel = L("打开登录页", "Open Link"),
+                    ) {
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(res.authUrl)))
+                        }.onFailure {
+                            MiloToast.show(context, L("无法打开浏览器", "Unable to open browser"))
+                        }
+                    }
+                } else {
+                    val msg = res.message.ifBlank { L("已在宿主机发起 $provider 账户操作", "Started $provider auth flow on host") }
+                    MiloToast.show(context, msg)
+                }
+            }
+        }
     }
 }

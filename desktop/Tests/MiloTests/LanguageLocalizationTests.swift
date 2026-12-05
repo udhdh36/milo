@@ -30,7 +30,7 @@ final class LanguageLocalizationTests: XCTestCase {
         XCTAssertEqual(store.effectiveLanguage, .zhCN)
         XCTAssertEqual(ThemeColorPreset.OBSIDIAN.label, "曜石黑")
         XCTAssertEqual(MidTurnSendMode.QUEUE.label, "加入队列")
-        XCTAssertEqual(SeedData.permissionShortLabel(.AUTO_EDIT), "自动改写")
+        XCTAssertEqual(SeedData.permissionShortLabel(.AUTO_EDIT), "自动编辑")
 
         store.setAppLanguage(.EN)
         XCTAssertEqual(store.state.appLanguage, .EN)

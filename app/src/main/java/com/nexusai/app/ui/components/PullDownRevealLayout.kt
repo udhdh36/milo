@@ -4,12 +4,12 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.widget.FrameLayout
 import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
@@ -165,7 +165,7 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
     fun applyTheme() {
         val p = AppStore.palette
         setBackgroundColor(p.miniShelfBg)
-        dotsIndicator.dotColor = 0xFFE5E7EB.toInt()
+        dotsIndicator.dotColor = 0xFFE8E8E8.toInt()
         dotsIndicator.hintColor = 0x99FFFFFF.toInt()
         closeHandleBar.background = roundedBg(p.textMuted, dpF(2f))
     }
@@ -326,7 +326,7 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
                     if (isReady != crossedThreshold) {
                         crossedThreshold = isReady
                         if (isReady) {
-                            performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                            HapticsEngine.gestureDetent(this)
                         }
                     }
 

@@ -25,14 +25,15 @@ func TestBotProactiveRPCAndProfileSync(t *testing.T) {
 		t.Fatalf("expected seeded bot_chief SMART limit=2, got %+v", view.Config)
 	}
 
-	// 2. bot.proactive.update changes dailyLimit & scoutModel and mirrors onto BotContact.
+	// 2. bot.proactive.update changes dailyLimit, scoutModel & focus and mirrors onto BotContact.
 	updRaw, _ := json.Marshal(map[string]any{
 		"botId":         "bot_chief",
 		"mode":          "IMPORTANT_ONLY",
-		"dailyLimit":    5,
+		"dailyLimit":    8,
 		"scoutProvider": "Gemini",
 		"scoutModel":    "Gemini 3.1 Flash",
 		"quietHours":    "23:00-08:00",
+		"focus":         "关注代码进展与开源动态",
 	})
 	resUpd := srv.executeSyncRPC(proto.RpcEnvelope{ID: "pr_upd_1", Method: "bot.proactive.update", Params: updRaw})
 	if resUpd.OK == nil || !*resUpd.OK {
@@ -45,15 +46,17 @@ func TestBotProactiveRPCAndProfileSync(t *testing.T) {
 			break
 		}
 	}
-	if chief.ProactiveMode != "IMPORTANT_ONLY" || chief.ProactiveDailyLimit != 5 || chief.ProactiveScoutModel != "Gemini 3.1 Flash" || chief.ProactiveQuietHours != "23:00-08:00" {
+	if chief.ProactiveMode != "IMPORTANT_ONLY" || chief.ProactiveDailyLimit != 8 || chief.ProactiveScoutModel != "Gemini 3.1 Flash" || chief.ProactiveQuietHours != "23:00-08:00" || chief.ProactiveFocus != "关注代码进展与开源动态" {
 		t.Fatalf("expected mirrored BotContact proactive fields, got %+v", chief)
 	}
 
-	// 3. Profile card bot.upsert updates PROACTIVE.md in reverse direction.
+	// 3. Profile card bot.upsert updates PROACTIVE.md in reverse direction while preserving server-owned telemetry.
 	chief.ProactiveMode = "SMART"
 	chief.ProactiveDailyLimit = 4
 	chief.ProactiveScoutProvider = "Claude"
 	chief.ProactiveScoutModel = "Claude Haiku 4.5"
+	chief.ProactiveFocus = "跟进 PR 风险"
+	chief.ProactiveTodaySent = 99 // must be ignored by server
 	upBotRaw, _ := json.Marshal(chief)
 	resBot := srv.executeSyncRPC(proto.RpcEnvelope{ID: "pr_bot_1", Method: "bot.upsert", Params: upBotRaw})
 	if resBot.OK == nil || !*resBot.OK {
@@ -67,8 +70,13 @@ func TestBotProactiveRPCAndProfileSync(t *testing.T) {
 	if err := json.Unmarshal(resGet2.Result, &view2); err != nil {
 		t.Fatalf("unmarshal view2: %v", err)
 	}
-	if view2.Config.Mode != "SMART" || view2.Config.DailyLimit != 4 || view2.Config.ScoutModel != "Claude Haiku 4.5" {
+	if view2.Config.Mode != "SMART" || view2.Config.DailyLimit != 4 || view2.Config.ScoutModel != "Claude Haiku 4.5" || view2.Config.Focus != "跟进 PR 风险" {
 		t.Fatalf("expected PROACTIVE.md synced from bot.upsert, got %+v", view2.Config)
+	}
+	for _, b := range srv.Store.Snapshot().Bots {
+		if b.ID == "bot_chief" && b.ProactiveTodaySent == 99 {
+			t.Fatalf("bot.upsert must not allow client to overwrite server-owned proactiveTodaySent")
+		}
 	}
 
 	// 4. bot.proactive.trigger accepts and starts async run cleanly without racing TempDir teardown.

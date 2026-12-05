@@ -363,7 +363,7 @@ public struct BotAvatarPose: Equatable, Sendable {
     }
 }
 
-/// Pure deterministic kinetic choreography evaluator for all 40 mascot actions (1:1 port of Android).
+/// Pure deterministic kinetic choreography evaluator for all 54 mascot actions (1:1 port of Android).
 public enum BotAvatarMotionEngine {
     private static let tau = 2.0 * Double.pi
 
@@ -427,14 +427,14 @@ public enum BotAvatarMotionEngine {
         if phrase == "已读" || phrase.contains("已读") || phrase == "seen" || phrase.contains("acknowledged") { return .acknowledged }
         if phrase.contains("查资料") || phrase.contains("联网") || phrase.contains("网页") || phrase.contains("web") || phrase.contains("brows") { return .browsing }
         if phrase.contains("测试") || phrase.contains("test") { return .testing }
-        if phrase.contains("构建") || phrase.contains("编译") || phrase.contains("打包") || phrase.contains("build") { return .building }
-        if phrase.contains("修改") || phrase.contains("编辑") || phrase.contains("写入") || phrase.contains("edit") || phrase.contains("write") { return .coding }
+        if phrase.contains("构建") || phrase.contains("编译") || phrase.contains("打包") || phrase.contains("build") || phrase.contains("compil") { return .building }
+        if phrase.contains("修改") || phrase.contains("编辑") || phrase.contains("写入") || phrase.contains("edit") || phrase.contains("write") || phrase.contains("modify") { return .coding }
         if phrase.contains("翻看") || phrase.contains("读取") || phrase.contains("查看") || phrase.contains("read") { return .reading }
-        if phrase.contains("检索") || phrase.contains("搜索") || phrase.contains("查找") || phrase.contains("search") { return .searching }
-        if phrase.contains("执行命令") || phrase.contains("终端") || phrase.contains("shell") || phrase.contains("命令") || phrase.contains("command") { return .command }
-        if phrase.contains("拆解") || phrase.contains("派单") || phrase.contains("工单") || phrase.contains("协调") || phrase.contains("汇总") || phrase.contains("dispatch") { return .dispatching }
-        if phrase.contains("正在输入") || phrase.contains("回复") || phrase.contains("typing") || phrase.contains("reply") { return .typing }
-        if phrase.contains("思考") || phrase.contains("梳理") || phrase.contains("分析") || phrase.contains("规划") || phrase.contains("think") || phrase.contains("analyz") || phrase.contains("plan") { return .thinking }
+        if phrase.contains("检索") || phrase.contains("搜索") || phrase.contains("查找") || phrase.contains("search") || phrase.contains("grep") { return .searching }
+        if phrase.contains("执行命令") || phrase.contains("终端") || phrase.contains("shell") || phrase.contains("命令") || phrase.contains("command") || phrase.contains("terminal") { return .command }
+        if phrase.contains("拆解") || phrase.contains("派单") || phrase.contains("工单") || phrase.contains("协调") || phrase.contains("汇总") || phrase.contains("dispatch") || phrase.contains("ticket") { return .dispatching }
+        if phrase.contains("正在输入") || phrase.contains("回复") || phrase.contains("typing") || phrase.contains("reply") || phrase.contains("replying") { return .typing }
+        if phrase.contains("思考") || phrase.contains("梳理") || phrase.contains("整理") || phrase.contains("分析") || phrase.contains("规划") || phrase.contains("think") || phrase.contains("analyz") || phrase.contains("plan") || phrase.contains("organiz") { return .thinking }
         if hasThinking { return .thinking }
         if hasProcessSteps { return .coding }
         return .typing
@@ -1444,7 +1444,7 @@ final class BotAvatarMotionState {
         if let prev = lastSampleDate {
             dt = min(max(date.timeIntervalSince(prev), 0.001), 0.06)
         } else {
-            dt = 1.0 / 60.0
+            dt = 1.0 / 120.0
         }
         lastSampleDate = date
         let tempoScale: Double

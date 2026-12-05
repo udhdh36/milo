@@ -4,6 +4,7 @@ import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.BotApprovalCard
 import com.nexusai.app.model.BotChatBubble
+import com.nexusai.app.model.BotConvKind
 import com.nexusai.app.model.BotDeliveryStatus
 import com.nexusai.app.model.BotHistoryFilter
 import com.nexusai.app.model.BotQuestionCard
@@ -200,15 +201,46 @@ class BotChatPolishTest {
 
     @Test
     fun botAndGroupComposerModelOverride() {
+        // 1. Direct 1:1 bot conversation still supports per-conversation composer model overrides.
+        val directConv = AppStore.botConversations.first { it.kind != BotConvKind.GROUP }
+        val prevDirectProv = directConv.sessionProviderOverride
+        val prevDirectModel = directConv.sessionModelOverride
+        val prevDirectEffort = directConv.sessionEffortOverride
+        val prevDirectPerm = directConv.sessionPermissionOverride
+        val prevDirectFast = directConv.sessionFastModeOverride
+        val prevDirectMsgsSize = directConv.activeMessages().size
+
+        // 2. Group chat must ignore/clear conversation-level overrides so every member speaks with its own default model.
         val groupConv = AppStore.botConversations.first { it.id == "bconv_group_arch" }
-        val prevProv = groupConv.sessionProviderOverride
-        val prevModel = groupConv.sessionModelOverride
-        val prevEffort = groupConv.sessionEffortOverride
-        val prevPerm = groupConv.sessionPermissionOverride
-        val prevFast = groupConv.sessionFastModeOverride
+        val prevGroupProv = groupConv.sessionProviderOverride
+        val prevGroupModel = groupConv.sessionModelOverride
+        val prevGroupEffort = groupConv.sessionEffortOverride
+        val prevGroupPerm = groupConv.sessionPermissionOverride
+        val prevGroupFast = groupConv.sessionFastModeOverride
         val prevTopicMsgsSize = groupConv.activeMessages().size
         try {
-            val updated = AppStore.setBotConversationModelConfig(
+            val updatedDirect = AppStore.setBotConversationModelConfig(
+                conversationId = directConv.id,
+                providerName = "ChatGPT",
+                modelName = "GPT-5.4 Pro",
+                effort = ReasoningEffort.HIGH,
+                permission = ModelPermission.FULL_ACCESS,
+                fastMode = true,
+            )
+            assertEquals("ChatGPT", updatedDirect.providerName)
+            assertEquals("GPT-5.4 Pro", updatedDirect.modelName)
+            assertEquals(ModelPermission.FULL_ACCESS, updatedDirect.permission)
+            assertTrue(updatedDirect.fastMode)
+
+            AppStore.sendBotConversationMessage(directConv.id, "用新模型评估输入框性能")
+            val latestDirectBubble = directConv.activeMessages().last { !it.isFromUser }
+            assertEquals("GPT-5.4 Pro", latestDirectBubble.engineBadge)
+
+            // Seed a stale override on the group conversation and attempt to set another override;
+            // both must be stripped and every group member must reply with its own default model.
+            groupConv.sessionProviderOverride = "ChatGPT"
+            groupConv.sessionModelOverride = "GPT-5.4 Pro"
+            AppStore.setBotConversationModelConfig(
                 conversationId = groupConv.id,
                 providerName = "ChatGPT",
                 modelName = "GPT-5.4 Pro",
@@ -216,23 +248,42 @@ class BotChatPolishTest {
                 permission = ModelPermission.FULL_ACCESS,
                 fastMode = true,
             )
-            assertEquals("ChatGPT", updated.providerName)
-            assertEquals("GPT-5.4 Pro", updated.modelName)
-            assertEquals(ModelPermission.FULL_ACCESS, updated.permission)
-            assertTrue(updated.fastMode)
+            assertNull(groupConv.sessionProviderOverride)
+            assertNull(groupConv.sessionModelOverride)
+            assertNull(groupConv.sessionEffortOverride)
+            assertNull(groupConv.sessionPermissionOverride)
+            assertNull(groupConv.sessionFastModeOverride)
 
-            AppStore.sendBotConversationMessage(groupConv.id, "用新模型评估输入框性能")
-            val latestBotBubble = groupConv.activeMessages().last { !it.isFromUser }
-            assertEquals("GPT-5.4 Pro", latestBotBubble.engineBadge)
+            AppStore.sendBotConversationMessage(groupConv.id, "请各位按各自默认模型评审群聊方案")
+            val newReplies = groupConv.activeMessages().drop(prevTopicMsgsSize).filter { !it.isFromUser }
+            assertTrue("expected group member replies", newReplies.isNotEmpty())
+            for (reply in newReplies) {
+                val speaker = AppStore.botById(reply.speakerBotId ?: "")
+                assertNotNull("group reply should attribute speakerBotId", speaker)
+                assertEquals(
+                    "group reply for ${speaker!!.name} must use its own default model",
+                    speaker.model,
+                    reply.engineBadge,
+                )
+            }
         } finally {
+            while (directConv.activeMessages().size > prevDirectMsgsSize) {
+                directConv.activeMessages().removeAt(directConv.activeMessages().lastIndex)
+            }
+            directConv.sessionProviderOverride = prevDirectProv
+            directConv.sessionModelOverride = prevDirectModel
+            directConv.sessionEffortOverride = prevDirectEffort
+            directConv.sessionPermissionOverride = prevDirectPerm
+            directConv.sessionFastModeOverride = prevDirectFast
+
             while (groupConv.activeMessages().size > prevTopicMsgsSize) {
                 groupConv.activeMessages().removeAt(groupConv.activeMessages().lastIndex)
             }
-            groupConv.sessionProviderOverride = prevProv
-            groupConv.sessionModelOverride = prevModel
-            groupConv.sessionEffortOverride = prevEffort
-            groupConv.sessionPermissionOverride = prevPerm
-            groupConv.sessionFastModeOverride = prevFast
+            groupConv.sessionProviderOverride = prevGroupProv
+            groupConv.sessionModelOverride = prevGroupModel
+            groupConv.sessionEffortOverride = prevGroupEffort
+            groupConv.sessionPermissionOverride = prevGroupPerm
+            groupConv.sessionFastModeOverride = prevGroupFast
         }
     }
 

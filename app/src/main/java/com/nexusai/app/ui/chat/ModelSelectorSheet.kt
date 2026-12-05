@@ -11,13 +11,13 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.ProviderLogoDrawable
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -32,6 +32,7 @@ import com.nexusai.app.model.ReasoningEffort
 import com.nexusai.app.model.SessionModelConfig
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.components.AnchoredPopover
+import com.nexusai.app.ui.components.MiloToast
 import kotlin.math.roundToInt
 
 /**
@@ -177,7 +178,7 @@ object ModelSelectorSheet {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(
                 p.bgSurface,
-                context.dpF(20f),
+                context.dpF(MiloRadius.LG),
                 context.dp(0.5f).coerceAtLeast(1),
                 p.borderStrong,
             )
@@ -215,9 +216,8 @@ object ModelSelectorSheet {
                     gravity = Gravity.CENTER
                     setTextColor(if (isSelected) p.textPrimary else p.textMuted)
                     setPadding(context.dp(3f), context.dp(7.5f), context.dp(3f), context.dp(7.5f))
-                    background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(9f)) else null
+                    background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(MiloRadius.SM)) else null
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         chosenPermission = perm
                         emitChange()
                         rebuildScoutCard()
@@ -268,7 +268,7 @@ object ModelSelectorSheet {
                         gravity = Gravity.CENTER
                         setTextColor(if (isSelected) p.textPrimary else p.textMuted)
                         setPadding(context.dp(3f), context.dp(7.5f), context.dp(3f), context.dp(7.5f))
-                        background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(9f)) else null
+                        background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(MiloRadius.SM)) else null
                         setOnClickListener {
                             HapticsEngine.thinkingEffortStep(it, effort)
                             chosenEffort = effort
@@ -299,7 +299,7 @@ object ModelSelectorSheet {
                     background = if (chosenFastMode) {
                         roundedBg(
                             fillColor = p.segmentedActiveBg,
-                            radiusPx = context.dpF(9f),
+                            radiusPx = context.dpF(MiloRadius.SM),
                             strokeWidthPx = context.dp(1f),
                             strokeColor = ColorUtils.setAlphaComponent(p.accent, 110),
                         )
@@ -339,11 +339,6 @@ object ModelSelectorSheet {
                 )
                 fastTrack.setOnClickListener {
                     chosenFastMode = !chosenFastMode
-                    if (chosenFastMode) {
-                        HapticsEngine.confirmAction(it)
-                    } else {
-                        HapticsEngine.selectionTick(it)
-                    }
                     emitChange()
                     rebuildScoutCard()
                 }
@@ -387,7 +382,6 @@ object ModelSelectorSheet {
                     roundedBg(p.bgElevated, context.dpF(14f))
                 }
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     isAuto = true
                     chosenProvider = ""
                     chosenModel = ""
@@ -424,7 +418,7 @@ object ModelSelectorSheet {
             )
             autoTextCol.addView(
                 TextView(context).apply {
-                    text = L("自动优选最快轻量模型做侦察，最省 Token", "Automatically picks fastest lightweight model")
+                    text = L("自动优选轻量模型", "Auto-pick fast model")
                     textSize = 11f
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
@@ -481,7 +475,7 @@ object ModelSelectorSheet {
                     gravity = Gravity.CENTER
                     alpha = if (isProviderEnabled || isSelectedTab) 1f else 0.48f
                     setPadding(context.dp(2f), context.dp(6f), context.dp(2f), context.dp(6f))
-                    background = if (isSelectedTab) roundedBg(p.segmentedActiveBg, context.dpF(9f)) else null
+                    background = if (isSelectedTab) roundedBg(p.segmentedActiveBg, context.dpF(MiloRadius.SM)) else null
                     addView(
                         ImageView(context).apply {
                             layoutParams = LinearLayout.LayoutParams(context.dp(15f), context.dp(15f)).apply {
@@ -509,14 +503,12 @@ object ModelSelectorSheet {
                     setOnClickListener {
                         if (!isProviderEnabled) {
                             HapticsEngine.destructiveWarning(it)
-                            Toast.makeText(
+                            MiloToast.show(
                                 context,
                                 L("「$provider」通道已停用，可在设置中重新启用", "\"$provider\" is disabled. Re-enable it in Settings"),
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            )
                             return@setOnClickListener
                         }
-                        HapticsEngine.selectionTick(it)
                         activeTabProvider = provider
                         rebuildScoutCard()
                     }
@@ -618,7 +610,6 @@ object ModelSelectorSheet {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(context.dp(12f), context.dp(11.5f), context.dp(12f), context.dp(11.5f))
                     setOnClickListener {
-                        HapticsEngine.confirmAction(it)
                         val prevProv = chosenProvider
                         val prevMdl = chosenModel
                         isAuto = false
@@ -739,7 +730,7 @@ object ModelSelectorSheet {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(
                 p.bgSurface,
-                context.dpF(if (scrollable) 22f else 20f),
+                context.dpF(MiloRadius.LG),
                 context.dp(0.5f).coerceAtLeast(1),
                 p.borderStrong,
             )
@@ -893,9 +884,8 @@ object ModelSelectorSheet {
                     gravity = Gravity.CENTER
                     setTextColor(if (isSelected) p.textPrimary else p.textMuted)
                     setPadding(context.dp(3f), context.dp(if (scrollable) 6.5f else 7.5f), context.dp(3f), context.dp(if (scrollable) 6.5f else 7.5f))
-                    background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(9f)) else null
+                    background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(MiloRadius.SM)) else null
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         selectedPermission = perm
                         applySelection()
                         rebuildHeaderPermissions()
@@ -938,7 +928,7 @@ object ModelSelectorSheet {
                         gravity = Gravity.CENTER
                         setTextColor(if (isSelected) p.textPrimary else p.textMuted)
                         setPadding(context.dp(3f), context.dp(if (scrollable) 6.5f else 7.5f), context.dp(3f), context.dp(if (scrollable) 6.5f else 7.5f))
-                        background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(9f)) else null
+                        background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(MiloRadius.SM)) else null
                         setOnClickListener {
                             HapticsEngine.thinkingEffortStep(it, effort)
                             selectedEffort = effort
@@ -969,7 +959,7 @@ object ModelSelectorSheet {
                     background = if (selectedFastMode) {
                         roundedBg(
                             fillColor = p.segmentedActiveBg,
-                            radiusPx = context.dpF(9f),
+                            radiusPx = context.dpF(MiloRadius.SM),
                             strokeWidthPx = context.dp(1f),
                             strokeColor = ColorUtils.setAlphaComponent(p.accent, 110),
                         )
@@ -1009,11 +999,6 @@ object ModelSelectorSheet {
                 )
                 fastTrack.setOnClickListener {
                     selectedFastMode = !selectedFastMode
-                    if (selectedFastMode) {
-                        HapticsEngine.confirmAction(it)
-                    } else {
-                        HapticsEngine.selectionTick(it)
-                    }
                     applySelection()
                     rebuildBody()
                 }
@@ -1068,7 +1053,7 @@ object ModelSelectorSheet {
                     gravity = Gravity.CENTER
                     alpha = if (isProviderEnabled || isSelected) 1f else 0.48f
                     setPadding(context.dp(2f), context.dp(6f), context.dp(2f), context.dp(6f))
-                    background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(9f)) else null
+                    background = if (isSelected) roundedBg(p.segmentedActiveBg, context.dpF(MiloRadius.SM)) else null
                     addView(
                         ImageView(context).apply {
                             layoutParams = LinearLayout.LayoutParams(context.dp(15f), context.dp(15f)).apply {
@@ -1096,14 +1081,12 @@ object ModelSelectorSheet {
                     setOnClickListener {
                         if (!isProviderEnabled) {
                             HapticsEngine.destructiveWarning(it)
-                            Toast.makeText(
+                            MiloToast.show(
                                 context,
                                 L("「$provider」通道已停用，可在设置中重新启用", "\"$provider\" is disabled. Re-enable it in Settings"),
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            )
                             return@setOnClickListener
                         }
-                        HapticsEngine.selectionTick(it)
                         val prevProvider = selectedProvider
                         val prevModel = selectedModel
                         selectedProvider = provider
@@ -1218,7 +1201,6 @@ object ModelSelectorSheet {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(context.dp(12f), context.dp(if (scrollable) 9.5f else 11.5f), context.dp(12f), context.dp(if (scrollable) 9.5f else 11.5f))
                     setOnClickListener {
-                        HapticsEngine.confirmAction(it)
                         val prevProvider = selectedProvider
                         val prevModel = selectedModel
                         selectedModel = opt.name

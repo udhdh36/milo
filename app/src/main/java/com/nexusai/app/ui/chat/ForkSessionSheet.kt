@@ -1,12 +1,14 @@
 package com.nexusai.app.ui.chat
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.app.Dialog
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.text.TextUtils
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
 import android.view.Window
@@ -17,13 +19,17 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
+import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.fontMedium
@@ -35,6 +41,7 @@ import com.nexusai.app.core.topRoundedBg
 import com.nexusai.app.model.ChatMessage
 import com.nexusai.app.model.ChatSession
 import com.nexusai.app.state.AppStore
+import com.nexusai.app.ui.components.MiloToast
 import kotlin.math.roundToInt
 
 /**
@@ -71,9 +78,50 @@ object ForkSessionSheet {
             orientation = LinearLayout.VERTICAL
             isClickable = true
             isFocusable = true
-            background = topRoundedBg(p.bgSurface, context.dpF(28f))
+            background = topRoundedBg(p.bgSurface, context.dpF(MiloRadius.SHEET))
             setPadding(context.dp(18f), context.dp(10f), context.dp(18f), context.dp(22f))
         }
+
+        val scrimBg = View(context).apply {
+            setBackgroundColor(if (p.isDark) 0x70000000 else 0x44000000)
+        }
+        var openSpring: ChoreographerSpringAnimator? = null
+        var isDismissing = false
+        val dismissSmooth: () -> Unit = {
+            if (!isDismissing) {
+                isDismissing = true
+                openSpring?.stop()
+                if (!ValueAnimator.areAnimatorsEnabled() || !dialog.isShowing) {
+                    dialog.dismiss()
+                } else {
+                    val startY = rootCard.translationY
+                    val targetY = (rootCard.height.takeIf { it > 0 }?.toFloat()
+                        ?: (context.resources.displayMetrics.heightPixels * 0.55f)).coerceAtLeast(context.dpF(240f))
+                    val startAlpha = scrimBg.alpha
+                    ValueAnimator.ofFloat(0f, 1f).apply {
+                        duration = MiloMotion.SHEET_EXIT_MS
+                        interpolator = MiloMotion.EASE_OUT
+                        addUpdateListener { va ->
+                            val f = va.animatedValue as Float
+                            rootCard.translationY = startY + (targetY - startY) * f
+                            scrimBg.alpha = startAlpha * (1f - f)
+                        }
+                        addListener(
+                            object : AnimatorListenerAdapter() {
+                                override fun onAnimationEnd(animation: Animator) {
+                                    dialog.dismiss()
+                                }
+                                override fun onAnimationCancel(animation: Animator) {
+                                    dialog.dismiss()
+                                }
+                            },
+                        )
+                        start()
+                    }
+                }
+            }
+        }
+        scrimBg.setOnClickListener { dismissSmooth() }
 
         // Top drag handle
         rootCard.addView(
@@ -94,8 +142,8 @@ object ForkSessionSheet {
             orientation = LinearLayout.VERTICAL
             addView(
                 TextView(context).apply {
-                    text = L("分叉会话", "Fork Thread")
-                    textSize = 18f
+                    text = L("分叉对话", "Fork Chat")
+                    textSize = MiloTypography.TITLE
                     typeface = fontSemibold
                     setTextColor(p.textPrimary)
                 },
@@ -103,11 +151,12 @@ object ForkSessionSheet {
             addView(
                 TextView(context).apply {
                     text = L(
-                        "保留至此节点共 $sliceCount 条消息 · 继承 ${sourceSession.modelName}",
-                        "Keep $sliceCount message${if (sliceCount == 1) "" else "s"} up to here · ${sourceSession.modelName}",
+                        "$sliceCount 条消息 · ${sourceSession.modelName}",
+                        "$sliceCount message${if (sliceCount == 1) "" else "s"} · ${sourceSession.modelName}",
                     )
                     textSize = 12f
                     typeface = fontRegular
+                    fontFeatureSettings = "tnum"
                     setTextColor(p.textMuted)
                 },
                 LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -124,7 +173,7 @@ object ForkSessionSheet {
                 setTextColor(p.textSecondary)
                 setPadding(context.dp(13f), context.dp(6f), context.dp(13f), context.dp(6f))
                 background = roundedBg(p.bgElevated, context.dpF(14f))
-                setOnClickListener { dialog.dismiss() }
+                setOnClickListener { dismissSmooth() }
             },
         )
         rootCard.addView(
@@ -162,7 +211,6 @@ object ForkSessionSheet {
                 background = roundedBg(p.bgElevated, context.dpF(18f))
                 setPadding(context.dp(15f), context.dp(14f), context.dp(14f), context.dp(14f))
                 setOnClickListener {
-                    it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                     onClick()
                 }
             }
@@ -214,15 +262,14 @@ object ForkSessionSheet {
                 targetProjectId = sourceSession.projectId,
             )
             val scopeName = currentProject?.name ?: L("独立会话", "Standalone")
-            Toast.makeText(
+            MiloToast.show(
                 context,
                 L(
-                    "已在「$scopeName」新建分叉会话（$sliceCount 条消息）",
+                    "已新建分叉对话（$sliceCount 条）",
                     "Forked $sliceCount message${if (sliceCount == 1) "" else "s"} in \"$scopeName\"",
                 ),
-                Toast.LENGTH_SHORT,
-            ).show()
-            dialog.dismiss()
+            )
+            dismissSmooth()
         }
         contentCol.addView(
             optionCurrentProject,
@@ -271,7 +318,6 @@ object ForkSessionSheet {
 
         var isExpanded = false
         optionOtherOrNewCard.setOnClickListener {
-            it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             isExpanded = !isExpanded
             targetPickerContainer.visibility = if (isExpanded) View.VISIBLE else View.GONE
             chevronIconView.setImageDrawable(
@@ -315,22 +361,20 @@ object ForkSessionSheet {
             background = roundedBg(p.textPrimary, context.dpF(12f))
             setPadding(context.dp(12f), context.dp(8f), context.dp(12f), context.dp(8f))
             setOnClickListener {
-                it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                 val name = newProjInput.text?.toString()?.trim()?.ifEmpty { defaultNewProjName } ?: defaultNewProjName
                 val (proj, _) = AppStore.forkSessionToNewProject(
                     sourceSessionId = sourceSession.id,
                     upToMessageId = upToMessage.id,
                     newProjectName = name,
                 )
-                Toast.makeText(
+                MiloToast.show(
                     context,
                     L(
-                        "已新建项目「${proj.name}」并分叉 $sliceCount 条消息",
-                        "Created project \"${proj.name}\" & forked $sliceCount message${if (sliceCount == 1) "" else "s"}",
+                        "已新建项目「${proj.name}」并分叉",
+                        "Created project \"${proj.name}\" & forked",
                     ),
-                    Toast.LENGTH_SHORT,
-                ).show()
-                dialog.dismiss()
+                )
+                dismissSmooth()
             }
         }
         newProjRow.addView(newProjInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -375,14 +419,13 @@ object ForkSessionSheet {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(context.dp(14f), context.dp(12f), context.dp(14f), context.dp(12f))
                     setOnClickListener {
-                        it.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
                         AppStore.forkSessionFromMessage(
                             sourceSessionId = sourceSession.id,
                             upToMessageId = upToMessage.id,
                             targetProjectId = proj.id,
                         )
-                        Toast.makeText(context, L("已分叉到项目「${proj.name}」", "Forked to project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
-                        dialog.dismiss()
+                        MiloToast.show(context, L("已分叉到项目「${proj.name}」", "Forked to project \"${proj.name}\""))
+                        dismissSmooth()
                     }
                 }
                 projRow.addView(
@@ -436,8 +479,13 @@ object ForkSessionSheet {
         contentCol.addView(targetPickerContainer)
 
         val backdrop = FrameLayout(context).apply {
-            setBackgroundColor(if (p.isDark) 0x70000000 else 0x44000000)
-            setOnClickListener { dialog.dismiss() }
+            addView(
+                scrimBg,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
             addView(
                 rootCard,
                 FrameLayout.LayoutParams(
@@ -467,6 +515,7 @@ object ForkSessionSheet {
             insets
         }
 
+        dialog.setOnCancelListener { dismissSmooth() }
         dialog.setContentView(backdrop)
         dialog.window?.let { win ->
             WindowCompat.setDecorFitsSystemWindows(win, false)
@@ -475,8 +524,28 @@ object ForkSessionSheet {
             win.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
             @Suppress("DEPRECATION")
             win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            DisplayRefreshRateHelper.applyPeakRefreshRate(win, context, backdrop)
         }
         dialog.show()
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            val startY = context.resources.displayMetrics.heightPixels * 0.42f
+            rootCard.translationY = startY
+            scrimBg.alpha = 0f
+            val spring = ChoreographerSpringAnimator(
+                stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
+                dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
+                onUpdate = { pos ->
+                    rootCard.translationY = pos
+                    scrimBg.alpha = (1f - (pos / startY)).coerceIn(0f, 1f)
+                },
+                onSettle = {
+                    rootCard.translationY = 0f
+                    scrimBg.alpha = 1f
+                },
+            )
+            openSpring = spring
+            spring.animateTo(startY, 0f)
+        }
     }
 
     private class CappedScrollView(

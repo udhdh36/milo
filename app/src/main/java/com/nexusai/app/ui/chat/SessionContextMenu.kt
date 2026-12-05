@@ -8,16 +8,16 @@ import android.view.MotionEvent
 import android.view.SoundEffectConstants
 import android.view.View
 import android.view.ViewConfiguration
-import android.view.animation.DecelerateInterpolator
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -32,6 +32,7 @@ import com.nexusai.app.model.PinnableTile
 import com.nexusai.app.model.ProjectItem
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.components.AnchoredPopover
+import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
 import kotlin.math.hypot
 
@@ -80,12 +81,11 @@ object SessionContextMenu {
 
         val anticipationRunnable = Runnable {
             if (!cancelledBeforeTrigger && !isLongPressed && rowView.isAttachedToWindow) {
-                HapticsEngine.pressAnticipation(rowView)
                 rowView.animate()
                     .scaleX(0.974f)
                     .scaleY(0.974f)
-                    .setDuration(150L)
-                    .setInterpolator(DecelerateInterpolator(1.5f))
+                    .setDuration(MiloMotion.PRESS_UP_MS)
+                    .setInterpolator(MiloMotion.EASE_OUT)
                     .start()
             }
         }
@@ -94,7 +94,7 @@ object SessionContextMenu {
             if (!cancelledBeforeTrigger && rowView.isAttachedToWindow) {
                 isLongPressed = true
                 rowView.parent?.requestDisallowInterceptTouchEvent(true)
-                HapticsEngine.contextMenuPop(rowView)
+                HapticsEngine.longPressActivate(rowView)
                 rowView.animate().cancel()
                 activeScrub = onOpenMenu(downRawX, downRawY) {
                     activeScrub = null
@@ -106,8 +106,7 @@ object SessionContextMenu {
         }
 
         rowView.isClickable = true
-        rowView.setOnClickListener { v ->
-            HapticsEngine.selectionTick(v)
+        rowView.setOnClickListener {
             onTap()
         }
         rowView.setOnTouchListener { v, ev ->
@@ -136,7 +135,7 @@ object SessionContextMenu {
                             cancelledBeforeTrigger = true
                             v.removeCallbacks(anticipationRunnable)
                             v.removeCallbacks(longPressRunnable)
-                            v.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                            v.animate().scaleX(1f).scaleY(1f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                             false
                         } else {
                             true
@@ -154,7 +153,7 @@ object SessionContextMenu {
                         activeScrub?.onRelease(ev.rawX, ev.rawY, draggedEnough)
                         true
                     } else if (!cancelledBeforeTrigger) {
-                        v.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                         v.performClick()
                         true
                     } else {
@@ -171,7 +170,7 @@ object SessionContextMenu {
                         activeScrub?.onCancel()
                         activeScrub = null
                     }
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                     false
                 }
 
@@ -196,25 +195,22 @@ object SessionContextMenu {
                 label = if (project.isPinned) L("取消置顶项目", "Unpin Project") else L("置顶项目", "Pin Project"),
             ) {
                 val pinned = AppStore.toggleProjectPinned(project.id)
-                HapticsEngine.confirmAction(anchorView)
-                Toast.makeText(
+                MiloToast.show(
                     context,
                     if (pinned) {
                         L("已置顶项目「${project.name}」", "Pinned project \"${project.name}\"")
                     } else {
                         L("已取消置顶「${project.name}」", "Unpinned \"${project.name}\"")
                     },
-                    Toast.LENGTH_SHORT,
-                ).show()
+                )
             },
             MenuActionItem(
                 icon = AppIcon.PANEL,
                 label = if (isDocked) L("从底栏移出", "Remove from Dock") else L("固定到底栏", "Pin to Dock"),
             ) {
-                HapticsEngine.confirmAction(anchorView)
                 if (isDocked) {
                     AppStore.unpinDockItem("dock_${project.id}")
-                    Toast.makeText(context, L("已从底栏移出「${project.name}」", "Removed \"${project.name}\" from dock"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(context, L("已从底栏移出「${project.name}」", "Removed \"${project.name}\" from dock"))
                 } else {
                     val tile = PinnableTile(
                         id = "tile_${project.id}",
@@ -227,22 +223,20 @@ object SessionContextMenu {
                         targetId = project.id,
                     )
                     val ok = AppStore.pinTileToDock(tile, AppStore.dockItems.size)
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         if (ok) {
                             L("已固定「${project.name}」到底栏", "Pinned \"${project.name}\" to dock")
                         } else {
                             L("底栏已满（最多 ${AppStore.MAX_DOCK_ITEMS} 项）", "Dock is full (max ${AppStore.MAX_DOCK_ITEMS} items)")
                         },
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                 }
             },
             MenuActionItem(
                 icon = AppIcon.EDIT,
                 label = L("编辑项目信息", "Edit Project Info"),
             ) {
-                HapticsEngine.selectionTick(anchorView)
                 MonochromeDialog.showEditProject(context, project)
             },
             MenuActionItem(
@@ -282,41 +276,35 @@ object SessionContextMenu {
                     label = if (session.isPinned) L("取消置顶", "Unpin") else L("置顶", "Pin"),
                 ) {
                     val pinned = AppStore.toggleSessionPinned(session.id)
-                    HapticsEngine.confirmAction(anchorView)
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         if (pinned) L("已置顶会话", "Pinned session") else L("已取消置顶", "Unpinned"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                 },
             )
             add(
                 MenuActionItem(icon = AppIcon.EDIT, label = L("重命名", "Rename")) {
-                    HapticsEngine.selectionTick(anchorView)
                     MonochromeDialog.showRenameSession(context, session)
                 },
             )
             if (session.projectId == null) {
                 add(
                     MenuActionItem(icon = AppIcon.FOLDER_INPUT, label = L("添加到项目", "Add to Project")) {
-                        HapticsEngine.selectionTick(anchorView)
                         showProjectPickerPopover(context, anchorView, rawX, rawY, session, keepInBackground = true)
                     },
                 )
             } else {
                 add(
                     MenuActionItem(icon = AppIcon.FOLDER_OUTPUT, label = L("从项目中移除", "Remove from Project")) {
-                        HapticsEngine.confirmAction(anchorView)
                         AppStore.moveSessionToProject(session.id, null)
-                        Toast.makeText(context, L("已移回「聊天」独立列表", "Moved back to Chats"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("已移回「聊天」", "Moved back to Chats"))
                     },
                 )
             }
             add(
                 MenuActionItem(icon = AppIcon.ARCHIVE, label = L("归档", "Archive")) {
-                    HapticsEngine.confirmAction(anchorView)
                     AppStore.toggleSessionArchived(session.id)
-                    Toast.makeText(context, L("已归档，可在侧栏底部设置中查看", "Archived. View in Settings from sidebar bottom"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(context, L("已归档", "Archived"))
                 },
             )
             add(
@@ -325,12 +313,10 @@ object SessionContextMenu {
                     label = if (session.isLocked) L("解锁聊天", "Unlock Chat") else L("锁定聊天", "Lock Chat"),
                 ) {
                     val locked = AppStore.toggleSessionLocked(session.id)
-                    HapticsEngine.confirmAction(anchorView)
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
-                        if (locked) L("已锁定聊天，防止误删", "Chat locked to prevent accidental deletion") else L("已解除聊天锁定", "Chat unlocked"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                        if (locked) L("已锁定聊天", "Chat locked") else L("已解除锁定", "Chat unlocked"),
+                    )
                 },
             )
             add(
@@ -371,38 +357,31 @@ object SessionContextMenu {
                 label = if (session.isPinned) L("取消置顶", "Unpin") else L("置顶", "Pin"),
             ) {
                 val pinned = AppStore.toggleSessionPinned(session.id)
-                HapticsEngine.confirmAction(anchorView)
-                Toast.makeText(
+                MiloToast.show(
                     context,
                     if (pinned) L("已在项目中置顶", "Pinned in project") else L("已取消置顶", "Unpinned"),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                )
             },
             MenuActionItem(icon = AppIcon.EDIT, label = L("重命名", "Rename")) {
-                HapticsEngine.selectionTick(anchorView)
                 MonochromeDialog.showRenameSession(context, session)
             },
             MenuActionItem(icon = AppIcon.FOLDER_OUTPUT, label = L("从项目中移除", "Remove from Project")) {
-                HapticsEngine.confirmAction(anchorView)
                 AppStore.moveSessionToProject(session.id, null)
-                Toast.makeText(context, L("已从项目移至侧栏「聊天」", "Moved from project to Chats"), Toast.LENGTH_SHORT).show()
+                MiloToast.show(context, L("已移回「聊天」", "Moved back to Chats"))
             },
             MenuActionItem(
                 icon = AppIcon.LOCK,
                 label = if (session.isLocked) L("解锁聊天", "Unlock Chat") else L("锁定聊天", "Lock Chat"),
             ) {
                 val locked = AppStore.toggleSessionLocked(session.id)
-                HapticsEngine.confirmAction(anchorView)
-                Toast.makeText(
+                MiloToast.show(
                     context,
-                    if (locked) L("已锁定聊天，防止误删", "Chat locked to prevent accidental deletion") else L("已解除聊天锁定", "Chat unlocked"),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                    if (locked) L("已锁定聊天", "Chat locked") else L("已解除锁定", "Chat unlocked"),
+                )
             },
             MenuActionItem(icon = AppIcon.ARCHIVE, label = L("归档", "Archive")) {
-                HapticsEngine.confirmAction(anchorView)
                 AppStore.toggleSessionArchived(session.id)
-                Toast.makeText(context, L("已归档会话", "Session archived"), Toast.LENGTH_SHORT).show()
+                MiloToast.show(context, L("已归档", "Archived"))
             },
             MenuActionItem(
                 icon = AppIcon.TRASH,
@@ -435,7 +414,6 @@ object SessionContextMenu {
         val items = buildList {
             add(
                 MenuActionItem(icon = AppIcon.SHARE, label = L("分享", "Share")) {
-                    HapticsEngine.confirmAction(anchorBtn)
                     val summary = if (session.messages.isEmpty()) {
                         "${session.title} (Milo)"
                     } else {
@@ -457,7 +435,7 @@ object SessionContextMenu {
                     try {
                         context.startActivity(Intent.createChooser(shareIntent, L("分享对话", "Share Conversation")))
                     } catch (_: Throwable) {
-                        Toast.makeText(context, L("未找到可用的分享应用", "No available app to share"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("未找到可用的分享应用", "No available app to share"))
                     }
                 },
             )
@@ -466,8 +444,7 @@ object SessionContextMenu {
                     MenuActionItem(icon = AppIcon.UNLINK, label = L("分离为独立对话", "Detach as Standalone Chat")) {
                         val ok = AppStore.detachSubagent(session.id)
                         if (ok) {
-                            HapticsEngine.confirmAction(anchorBtn)
-                            Toast.makeText(context, L("已分离为独立对话", "Detached as standalone chat"), Toast.LENGTH_SHORT).show()
+                            MiloToast.show(context, L("已分离为独立对话", "Detached as standalone chat"))
                         }
                     },
                 )
@@ -478,18 +455,15 @@ object SessionContextMenu {
                         label = if (session.isPinned) L("取消置顶", "Unpin") else L("置顶", "Pin"),
                     ) {
                         val pinned = AppStore.toggleSessionPinned(session.id)
-                        HapticsEngine.confirmAction(anchorBtn)
-                        Toast.makeText(
+                        MiloToast.show(
                             context,
                             if (pinned) L("已置顶当前对话", "Pinned current chat") else L("已取消置顶", "Unpinned"),
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        )
                     },
                 )
             }
             add(
                 MenuActionItem(icon = AppIcon.EDIT, label = L("重命名", "Rename")) {
-                    HapticsEngine.selectionTick(anchorBtn)
                     MonochromeDialog.showRenameSession(context, session)
                 },
             )
@@ -497,15 +471,13 @@ object SessionContextMenu {
                 if (session.projectId != null) {
                     add(
                         MenuActionItem(icon = AppIcon.FOLDER_OUTPUT, label = L("从项目中移除", "Remove from Project")) {
-                            HapticsEngine.confirmAction(anchorBtn)
                             AppStore.moveSessionToProject(session.id, null)
-                            Toast.makeText(context, L("已移回独立对话", "Moved back to standalone chats"), Toast.LENGTH_SHORT).show()
+                            MiloToast.show(context, L("已移回独立对话", "Moved back to standalone chats"))
                         },
                     )
                 } else {
                     add(
                         MenuActionItem(icon = AppIcon.FOLDER_INPUT, label = L("添加到项目", "Add to Project")) {
-                            HapticsEngine.selectionTick(anchorBtn)
                             showProjectPickerPopover(
                                 context = context,
                                 anchorView = anchorBtn,
@@ -519,7 +491,6 @@ object SessionContextMenu {
             }
             add(
                 MenuActionItem(icon = AppIcon.SEARCH, label = L("在聊天中查找", "Find in Chat")) {
-                    HapticsEngine.selectionTick(anchorBtn)
                     onStartInChatSearch()
                 },
             )
@@ -529,23 +500,20 @@ object SessionContextMenu {
                     label = if (session.isLocked) L("解锁聊天", "Unlock Chat") else L("锁定聊天", "Lock Chat"),
                 ) {
                     val locked = AppStore.toggleSessionLocked(session.id)
-                    HapticsEngine.confirmAction(anchorBtn)
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         if (locked) L("已锁定当前聊天", "Locked current chat") else L("已解除锁定", "Unlocked"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                 },
             )
             add(
                 MenuActionItem(icon = AppIcon.ARCHIVE, label = L("归档", "Archive")) {
                     if (isSubagent && session.subagentStatus == com.nexusai.app.model.SubAgentStatus.RUNNING) {
                         HapticsEngine.destructiveWarning(anchorBtn)
-                        Toast.makeText(context, L("子代理正在运行中，请先停止后再归档", "Subagent is running; stop it before archiving"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("子代理正在运行中，请先停止后再归档", "Subagent is running; stop it before archiving"))
                     } else {
-                        HapticsEngine.confirmAction(anchorBtn)
                         AppStore.toggleSessionArchived(session.id)
-                        Toast.makeText(context, L("已归档会话", "Session archived"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("已归档", "Archived"))
                     }
                 },
             )
@@ -589,14 +557,14 @@ object SessionContextMenu {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(
-                    fillColor = if (p.isDark) 0xFF22232B.toInt() else p.bgSurface,
-                    radiusPx = context.dpF(20f),
+                    fillColor = p.bgSurface,
+                    radiusPx = context.dpF(MiloRadius.LG),
                     strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
                     strokeColor = p.borderStrong,
                 )
                 setPadding(context.dp(14f), context.dp(14f), context.dp(14f), context.dp(14f))
             }
-            applySoftShadow(card, 18f)
+            applySoftShadow(card, 18f, p.isDark)
 
             val archivedCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -656,9 +624,8 @@ object SessionContextMenu {
                             setTextColor(p.accent)
                             setPadding(context.dp(8f), context.dp(4f), context.dp(8f), context.dp(4f))
                             setOnClickListener {
-                                HapticsEngine.confirmAction(it)
                                 AppStore.toggleSessionArchived(sess.id)
-                                Toast.makeText(context, L("已恢复「${sess.title}」", "Restored \"${sess.title}\""), Toast.LENGTH_SHORT).show()
+                                MiloToast.show(context, L("已恢复「${sess.title}」", "Restored \"${sess.title}\""))
                                 rebuildArchivedList()
                             }
                         },
@@ -673,7 +640,7 @@ object SessionContextMenu {
                             setOnClickListener {
                                 if (sess.isLocked) {
                                     HapticsEngine.destructiveWarning(it)
-                                    Toast.makeText(context, L("该聊天已锁定，请先解锁", "This chat is locked; unlock it first"), Toast.LENGTH_SHORT).show()
+                                    MiloToast.show(context, L("该聊天已锁定，请先解锁", "This chat is locked; unlock it first"))
                                 } else {
                                     HapticsEngine.destructiveWarning(it)
                                     MonochromeDialog.showConfirmDestructive(
@@ -735,8 +702,8 @@ object SessionContextMenu {
         onDismiss: () -> Unit,
     ): ScrubController? {
         val p = AppStore.palette
-        val menuBgColor = if (p.isDark) 0xFF23242D.toInt() else p.bgSurface
-        val hoverBgColor = if (p.isDark) 0x1AFFFFFF else 0x0F000000
+        val menuBgColor = p.bgSurface
+        val hoverBgColor = p.bgHover
 
         val renderedRows = mutableListOf<RenderedMenuRow>()
         var hoveredIndex = -1
@@ -748,13 +715,13 @@ object SessionContextMenu {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(
                     fillColor = menuBgColor,
-                    radiusPx = context.dpF(20f),
+                    radiusPx = context.dpF(MiloRadius.LG),
                     strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
                     strokeColor = p.borderStrong,
                 )
                 setPadding(context.dp(6f), context.dp(6f), context.dp(6f), context.dp(6f))
             }
-            applySoftShadow(card, 18f)
+            applySoftShadow(card, 18f, p.isDark)
             cardRef = card
 
             if (!headerTitle.isNullOrBlank()) {
@@ -896,7 +863,7 @@ object SessionContextMenu {
                 if (targetRow.item.isDestructive) {
                     HapticsEngine.destructiveWarning(triggerTarget)
                 } else {
-                    HapticsEngine.menuHoverTick(triggerTarget)
+                    HapticsEngine.gestureDetent(triggerTarget)
                 }
             }
         }
@@ -937,14 +904,14 @@ object SessionContextMenu {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(
-                    fillColor = if (p.isDark) 0xFF23242D.toInt() else p.bgSurface,
-                    radiusPx = context.dpF(20f),
+                    fillColor = p.bgSurface,
+                    radiusPx = context.dpF(MiloRadius.LG),
                     strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
                     strokeColor = p.borderStrong,
                 )
                 setPadding(context.dp(14f), context.dp(14f), context.dp(14f), context.dp(14f))
             }
-            applySoftShadow(card, 18f)
+            applySoftShadow(card, 18f, p.isDark)
 
             card.addView(
                 TextView(context).apply {
@@ -969,9 +936,8 @@ object SessionContextMenu {
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(context.dp(8f), context.dp(10f), context.dp(8f), context.dp(10f))
                     setOnClickListener {
-                        HapticsEngine.confirmAction(it)
                         AppStore.moveSessionToProject(session.id, proj.id, keepInBackground = keepInBackground)
-                        Toast.makeText(context, L("已添加到项目「${proj.name}」", "Added to project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("已添加到项目「${proj.name}」", "Added to project \"${proj.name}\""))
                         dismissPopover()
                     }
                 }
@@ -1016,7 +982,6 @@ object SessionContextMenu {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(context.dp(8f), context.dp(11f), context.dp(8f), context.dp(6f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     dismissPopover()
                     showCreateAndMoveProjectDialog(context, session, keepInBackground = keepInBackground)
                 }
@@ -1082,7 +1047,7 @@ object SessionContextMenu {
             if (!keepInBackground) {
                 AppStore.selectSession(session.id)
             }
-            Toast.makeText(context, L("已移入新项目「${proj.name}」", "Moved to new project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
+            MiloToast.show(context, L("已移入新项目「${proj.name}」", "Moved to new project \"${proj.name}\""))
         }
     }
 
@@ -1095,7 +1060,7 @@ object SessionContextMenu {
     ) {
         if (session.isLocked) {
             HapticsEngine.destructiveWarning(anchorView)
-            Toast.makeText(context, L("该聊天已锁定，请先解锁后再删除", "This chat is locked; unlock it before deleting"), Toast.LENGTH_SHORT).show()
+            MiloToast.show(context, L("该聊天已锁定，请先解锁后再删除", "This chat is locked; unlock it before deleting"))
             return
         }
         HapticsEngine.destructiveWarning(anchorView)
@@ -1110,8 +1075,7 @@ object SessionContextMenu {
             confirmLabel = L("删除", "Delete"),
         ) {
             AppStore.deleteSession(session.id)
-            HapticsEngine.confirmAction(anchorView)
-            Toast.makeText(context, L("已删除会话", "Session deleted"), Toast.LENGTH_SHORT).show()
+            MiloToast.show(context, L("已删除", "Deleted"))
         }
     }
 
@@ -1136,8 +1100,7 @@ object SessionContextMenu {
             confirmLabel = L("删除项目", "Delete Project"),
         ) {
             AppStore.deleteProject(project.id)
-            HapticsEngine.confirmAction(anchorView)
-            Toast.makeText(context, L("已删除项目「${project.name}」", "Deleted project \"${project.name}\""), Toast.LENGTH_SHORT).show()
+            MiloToast.show(context, L("已删除项目「${project.name}」", "Deleted project \"${project.name}\""))
         }
     }
 
@@ -1156,14 +1119,14 @@ object SessionContextMenu {
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(
-                    fillColor = if (p.isDark) 0xFF23242D.toInt() else p.bgSurface,
-                    radiusPx = context.dpF(20f),
+                    fillColor = p.bgSurface,
+                    radiusPx = context.dpF(MiloRadius.LG),
                     strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
                     strokeColor = p.borderStrong,
                 )
                 setPadding(context.dp(16f), context.dp(15f), context.dp(16f), context.dp(15f))
             }
-            applySoftShadow(card, 18f)
+            applySoftShadow(card, 18f, p.isDark)
 
             card.addView(
                 TextView(context).apply {

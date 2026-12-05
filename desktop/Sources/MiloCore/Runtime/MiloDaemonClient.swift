@@ -11,8 +11,14 @@ public enum NativeComputeKernel {
 
     public static func estimateTokens(_ text: String) -> Int {
         guard !text.isEmpty else { return 0 }
-        let bytes = Array(text.utf8)
-        return bytes.withUnsafeBufferPointer { ptr in
+        if let fast = text.utf8.withContiguousStorageIfAvailable({ ptr -> Int in
+            guard let base = ptr.baseAddress else { return 0 }
+            return Int(milo_estimate_tokens_utf8(base, ptr.count))
+        }) {
+            return fast
+        }
+        var copy = text
+        return copy.withUTF8 { ptr in
             guard let base = ptr.baseAddress else { return 0 }
             return Int(milo_estimate_tokens_utf8(base, ptr.count))
         }
@@ -26,12 +32,19 @@ public enum NativeComputeKernel {
     }
 
     public static func parseDiffStats(_ diffText: String) -> (files: Int, additions: Int, deletions: Int) {
-        let bytes = Array(diffText.utf8)
+        guard !diffText.isEmpty else { return (0, 0, 0) }
         var f: UInt32 = 0
         var a: UInt32 = 0
         var d: UInt32 = 0
-        bytes.withUnsafeBufferPointer { ptr in
+        let ran = diffText.utf8.withContiguousStorageIfAvailable { ptr -> Bool in
             milo_parse_diff_stats(ptr.baseAddress, ptr.count, &f, &a, &d)
+            return true
+        }
+        if ran == nil {
+            var copy = diffText
+            copy.withUTF8 { ptr in
+                milo_parse_diff_stats(ptr.baseAddress, ptr.count, &f, &a, &d)
+            }
         }
         return (Int(f), Int(a), Int(d))
     }
@@ -138,21 +151,20 @@ public enum NativeComputeKernel {
         serverId: String
     ) -> (c2s: Data, s2c: Data, safetyCode: UInt32)? {
         guard rawShared32.count == 32, clientPub32.count == 32, hostPub32.count == 32 else { return nil }
-        let sidBytes = Array(serverId.utf8)
         var c2s = Data(count: 32)
         var s2c = Data(count: 32)
         var safety: UInt32 = 0
-        rawShared32.withUnsafeBytes { shRaw in
-            clientPub32.withUnsafeBytes { cliRaw in
-                hostPub32.withUnsafeBytes { hostRaw in
-                    sidBytes.withUnsafeBufferPointer { sidPtr in
+        func invoke(sidBase: UnsafePointer<UInt8>?, sidCount: Int) {
+            rawShared32.withUnsafeBytes { shRaw in
+                clientPub32.withUnsafeBytes { cliRaw in
+                    hostPub32.withUnsafeBytes { hostRaw in
                         c2s.withUnsafeMutableBytes { c2sRaw in
                             s2c.withUnsafeMutableBytes { s2cRaw in
                                 milo_derive_directional_session(
                                     shRaw.bindMemory(to: UInt8.self).baseAddress,
                                     cliRaw.bindMemory(to: UInt8.self).baseAddress,
                                     hostRaw.bindMemory(to: UInt8.self).baseAddress,
-                                    sidPtr.baseAddress, sidPtr.count,
+                                    sidBase, sidCount,
                                     c2sRaw.bindMemory(to: UInt8.self).baseAddress,
                                     s2cRaw.bindMemory(to: UInt8.self).baseAddress,
                                     &safety
@@ -161,6 +173,16 @@ public enum NativeComputeKernel {
                         }
                     }
                 }
+            }
+        }
+        let ran = serverId.utf8.withContiguousStorageIfAvailable { sidPtr -> Bool in
+            invoke(sidBase: sidPtr.baseAddress, sidCount: sidPtr.count)
+            return true
+        }
+        if ran == nil {
+            var sidCopy = serverId
+            sidCopy.withUTF8 { sidPtr in
+                invoke(sidBase: sidPtr.baseAddress, sidCount: sidPtr.count)
             }
         }
         return (c2s, s2c, safety)
@@ -223,12 +245,22 @@ public enum NativeComputeKernel {
     }
 
     public static func encodeQRMatrix(_ text: String) -> (size: Int, modules: [UInt8])? {
-        let bytes = Array(text.utf8)
-        guard !bytes.isEmpty, bytes.count <= 858 else { return nil }
+        let byteCount = text.utf8.count
+        guard byteCount > 0, byteCount <= 858 else { return nil }
         var modules = [UInt8](repeating: 0, count: 9409)
-        let sz: Int32 = bytes.withUnsafeBufferPointer { inPtr in
+        let sz: Int32
+        if let fast = text.utf8.withContiguousStorageIfAvailable({ inPtr -> Int32 in
             modules.withUnsafeMutableBufferPointer { outPtr in
                 milo_qr_encode(inPtr.baseAddress, inPtr.count, outPtr.baseAddress, outPtr.count)
+            }
+        }) {
+            sz = fast
+        } else {
+            var copy = text
+            sz = copy.withUTF8 { inPtr in
+                modules.withUnsafeMutableBufferPointer { outPtr in
+                    milo_qr_encode(inPtr.baseAddress, inPtr.count, outPtr.baseAddress, outPtr.count)
+                }
             }
         }
         guard sz > 0 else { return nil }
@@ -933,6 +965,10 @@ public struct WireBotContact: Codable, Sendable {
     public var proactiveScoutPermission: String?
     public var proactiveScoutFastMode: Bool?
     public var proactiveQuietHours: String?
+    public var proactiveFocus: String?
+    public var proactiveTodaySent: Int?
+    public var proactiveLastSentAtMs: Int64?
+    public var proactiveLastStatus: String?
 
     enum CodingKeys: String, CodingKey {
         case id, name, roleTag, category, model, avatarColor, avatarGlyph, isStarred, statusText, handle, hostId
@@ -940,6 +976,7 @@ public struct WireBotContact: Codable, Sendable {
         case cronLabel, authorizedPeerIds, avatarStyle, soulPrompt, fastMode, memoryMarkdown, autoUpdateMemory, memoryUpdatedAt, replyRhythm
         case proactiveMode, proactiveDailyLimit, proactiveScoutProvider, proactiveScoutModel
         case proactiveScoutEffort, proactiveScoutPermission, proactiveScoutFastMode, proactiveQuietHours
+        case proactiveFocus, proactiveTodaySent, proactiveLastSentAtMs, proactiveLastStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -981,6 +1018,10 @@ public struct WireBotContact: Codable, Sendable {
         proactiveScoutPermission = try c.decodeIfPresent(String.self, forKey: .proactiveScoutPermission)
         proactiveScoutFastMode = try c.decodeIfPresent(Bool.self, forKey: .proactiveScoutFastMode)
         proactiveQuietHours = try c.decodeIfPresent(String.self, forKey: .proactiveQuietHours)
+        proactiveFocus = try c.decodeIfPresent(String.self, forKey: .proactiveFocus)
+        proactiveTodaySent = try c.decodeIfPresent(Int.self, forKey: .proactiveTodaySent)
+        proactiveLastSentAtMs = try c.decodeIfPresent(Int64.self, forKey: .proactiveLastSentAtMs)
+        proactiveLastStatus = try c.decodeIfPresent(String.self, forKey: .proactiveLastStatus)
     }
 
     public init(domain b: BotContact) {
@@ -1001,6 +1042,10 @@ public struct WireBotContact: Codable, Sendable {
         proactiveScoutPermission = b.proactiveScoutPermission.rawValue
         proactiveScoutFastMode = b.proactiveScoutFastMode
         proactiveQuietHours = b.proactiveQuietHours
+        proactiveFocus = b.proactiveFocus
+        proactiveTodaySent = b.proactiveTodaySent
+        proactiveLastSentAtMs = b.proactiveLastSentAtMs
+        proactiveLastStatus = b.proactiveLastStatus
     }
 
     public func toDomain() -> BotContact {
@@ -1028,7 +1073,11 @@ public struct WireBotContact: Codable, Sendable {
             proactiveScoutEffort: proactiveScoutEffort.flatMap { ReasoningEffort(rawValue: $0.uppercased()) } ?? .LOW,
             proactiveScoutPermission: proactiveScoutPermission.flatMap { ModelPermission(rawValue: $0.uppercased()) } ?? .READ_ONLY,
             proactiveScoutFastMode: proactiveScoutFastMode ?? false,
-            proactiveQuietHours: (proactiveQuietHours?.isEmpty == false) ? (proactiveQuietHours ?? "22:30-08:30") : "22:30-08:30"
+            proactiveQuietHours: (proactiveQuietHours?.isEmpty == false) ? (proactiveQuietHours ?? "22:30-08:30") : "22:30-08:30",
+            proactiveFocus: proactiveFocus ?? "",
+            proactiveTodaySent: proactiveTodaySent ?? 0,
+            proactiveLastSentAtMs: proactiveLastSentAtMs ?? 0,
+            proactiveLastStatus: proactiveLastStatus ?? ""
         )
     }
 }
@@ -1266,10 +1315,19 @@ public struct WireProviderSubscription: Codable, Sendable {
     public var hasQuotaWindow: Bool
     public var versionLabel: String
     public var authDetail: String
+    public var hasApiKey: Bool
+    public var baseUrl: String
+    public var authMode: String
+    public var cliDisplayName: String
+    public var latestVersion: String
+    public var updateStatus: String
+    public var usageStats: ProviderUsageStats?
+    public var balanceLabel: String
 
     enum CodingKeys: String, CodingKey {
         case provider, cliLabel, planLabel, windowRemainingPercent, windowResetLabel, quotaWindows, isEnabled
-        case installed, authenticated, hasQuotaWindow, versionLabel, authDetail
+        case installed, authenticated, hasQuotaWindow, versionLabel, authDetail, hasApiKey, baseUrl
+        case authMode, cliDisplayName, latestVersion, updateStatus, usageStats, balanceLabel
     }
 
     public init(from decoder: Decoder) throws {
@@ -1286,6 +1344,14 @@ public struct WireProviderSubscription: Codable, Sendable {
         hasQuotaWindow = try c.decodeIfPresent(Bool.self, forKey: .hasQuotaWindow) ?? false
         versionLabel = try c.decodeIfPresent(String.self, forKey: .versionLabel) ?? ""
         authDetail = try c.decodeIfPresent(String.self, forKey: .authDetail) ?? ""
+        hasApiKey = try c.decodeIfPresent(Bool.self, forKey: .hasApiKey) ?? false
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        authMode = try c.decodeIfPresent(String.self, forKey: .authMode) ?? ""
+        cliDisplayName = try c.decodeIfPresent(String.self, forKey: .cliDisplayName) ?? ""
+        latestVersion = try c.decodeIfPresent(String.self, forKey: .latestVersion) ?? ""
+        updateStatus = try c.decodeIfPresent(String.self, forKey: .updateStatus) ?? ""
+        usageStats = try c.decodeIfPresent(ProviderUsageStats.self, forKey: .usageStats)
+        balanceLabel = try c.decodeIfPresent(String.self, forKey: .balanceLabel) ?? ""
     }
 
     public func toDomain() -> ProviderSubscriptionState {
@@ -1300,7 +1366,15 @@ public struct WireProviderSubscription: Codable, Sendable {
             hasQuotaWindow: hasQuotaWindow,
             versionLabel: versionLabel,
             authDetail: authDetail,
-            quotaWindows: quotaWindows
+            quotaWindows: quotaWindows,
+            hasApiKey: hasApiKey,
+            baseUrl: baseUrl,
+            authMode: authMode,
+            cliDisplayName: cliDisplayName,
+            latestVersion: latestVersion,
+            updateStatus: updateStatus,
+            usageStats: usageStats,
+            balanceLabel: balanceLabel
         )
     }
 }
@@ -1593,6 +1667,51 @@ public struct WireNotifyEvent: Codable, Sendable {
     public var title: String
     public var body: String
     public var targetId: String
+    public var targetType: String?
+    public var senderId: String?
+    public var senderName: String?
+    public var senderAvatarStyle: String?
+    public var senderAvatarColor: String?
+    public var conversationName: String?
+    public var topicId: String?
+    public var sideChatId: String?
+    public var bubbleId: String?
+    public var projectId: String?
+    public var isGroup: Bool?
+
+    public init(
+        kind: String,
+        title: String,
+        body: String,
+        targetId: String,
+        targetType: String? = nil,
+        senderId: String? = nil,
+        senderName: String? = nil,
+        senderAvatarStyle: String? = nil,
+        senderAvatarColor: String? = nil,
+        conversationName: String? = nil,
+        topicId: String? = nil,
+        sideChatId: String? = nil,
+        bubbleId: String? = nil,
+        projectId: String? = nil,
+        isGroup: Bool? = nil
+    ) {
+        self.kind = kind
+        self.title = title
+        self.body = body
+        self.targetId = targetId
+        self.targetType = targetType
+        self.senderId = senderId
+        self.senderName = senderName
+        self.senderAvatarStyle = senderAvatarStyle
+        self.senderAvatarColor = senderAvatarColor
+        self.conversationName = conversationName
+        self.topicId = topicId
+        self.sideChatId = sideChatId
+        self.bubbleId = bubbleId
+        self.projectId = projectId
+        self.isGroup = isGroup
+    }
 }
 
 public struct WirePairInfo: Codable, Sendable {
@@ -1724,6 +1843,37 @@ public struct WireBrowserTakeoverState: Codable, Sendable, Equatable {
     }
 }
 
+public struct WireTurnPhaseEvent: Codable, Sendable, Equatable {
+    public var targetType: String
+    public var phase: String
+    public var sessionId: String?
+    public var messageId: String?
+    public var botConvId: String?
+    public var topicId: String?
+    public var sideChatId: String?
+    public var bubbleId: String?
+
+    public init(
+        targetType: String = "",
+        phase: String = "",
+        sessionId: String? = nil,
+        messageId: String? = nil,
+        botConvId: String? = nil,
+        topicId: String? = nil,
+        sideChatId: String? = nil,
+        bubbleId: String? = nil
+    ) {
+        self.targetType = targetType
+        self.phase = phase
+        self.sessionId = sessionId
+        self.messageId = messageId
+        self.botConvId = botConvId
+        self.topicId = topicId
+        self.sideChatId = sideChatId
+        self.bubbleId = bubbleId
+    }
+}
+
 public struct WireRpcEnvelope: Codable, Sendable {
     public var id: String?
     public var type: String?
@@ -1737,11 +1887,12 @@ public struct WireRpcEnvelope: Codable, Sendable {
     public var notify: WireNotifyEvent?
     public var snapshot: WireWorkspaceSnapshot?
     public var browserFrame: WireBrowserFrameEvent?
+    public var turnPhase: WireTurnPhaseEvent?
     public var timestampMs: Int64?
 
     enum CodingKeys: String, CodingKey {
         case id, type, method, params, ok, error, result
-        case delta, deltas, notify, snapshot, browserFrame, timestampMs
+        case delta, deltas, notify, snapshot, browserFrame, turnPhase, timestampMs
     }
 
     public init(
@@ -1757,6 +1908,7 @@ public struct WireRpcEnvelope: Codable, Sendable {
         notify: WireNotifyEvent? = nil,
         snapshot: WireWorkspaceSnapshot? = nil,
         browserFrame: WireBrowserFrameEvent? = nil,
+        turnPhase: WireTurnPhaseEvent? = nil,
         timestampMs: Int64? = nil
     ) {
         self.id = id
@@ -1771,6 +1923,7 @@ public struct WireRpcEnvelope: Codable, Sendable {
         self.notify = notify
         self.snapshot = snapshot
         self.browserFrame = browserFrame
+        self.turnPhase = turnPhase
         self.timestampMs = timestampMs
     }
 
@@ -1787,6 +1940,7 @@ public struct WireRpcEnvelope: Codable, Sendable {
         deltas = try c.decodeIfPresent([WireDeltaPatch].self, forKey: .deltas)
         notify = try c.decodeIfPresent(WireNotifyEvent.self, forKey: .notify)
         snapshot = try c.decodeIfPresent(WireWorkspaceSnapshot.self, forKey: .snapshot)
+        turnPhase = try c.decodeIfPresent(WireTurnPhaseEvent.self, forKey: .turnPhase)
         timestampMs = try c.decodeIfPresent(Int64.self, forKey: .timestampMs)
         if let nested = try c.decodeIfPresent(WireBrowserFrameEvent.self, forKey: .browserFrame) {
             browserFrame = nested
@@ -1847,6 +2001,92 @@ private struct E2EEBox: Codable {
     let e2ee2: String?
 }
 
+private struct OKOnlyEnvelope: Decodable {
+    let ok: Bool?
+    let error: String?
+}
+
+private struct TypedRPCEnvelope<R: Decodable>: Decodable {
+    let ok: Bool?
+    let error: String?
+    let result: R?
+
+    enum CodingKeys: String, CodingKey {
+        case ok, error, result
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        ok = try c.decodeIfPresent(Bool.self, forKey: .ok)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        result = try? c.decodeIfPresent(R.self, forKey: .result)
+    }
+}
+
+/// Lightweight WS frame envelope that skips decoding unused `params`/`result` trees
+/// and only decodes the specific payload matching `type`.
+private struct IncomingFrameEnvelope: Decodable {
+    let id: String?
+    let type: String?
+    let delta: WireDeltaPatch?
+    let deltas: [WireDeltaPatch]?
+    let notify: WireNotifyEvent?
+    let snapshot: WireWorkspaceSnapshot?
+    let browserFrame: WireBrowserFrameEvent?
+
+    enum CodingKeys: String, CodingKey {
+        case id, type, delta, deltas, notify, snapshot, browserFrame
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id)
+        type = try c.decodeIfPresent(String.self, forKey: .type)
+        switch type {
+        case "sync.snapshot":
+            snapshot = try c.decodeIfPresent(WireWorkspaceSnapshot.self, forKey: .snapshot)
+            delta = nil
+            deltas = nil
+            notify = nil
+            browserFrame = nil
+        case "sync.delta":
+            delta = try c.decodeIfPresent(WireDeltaPatch.self, forKey: .delta)
+            deltas = nil
+            notify = nil
+            snapshot = nil
+            browserFrame = nil
+        case "sync.delta_batch":
+            deltas = try c.decodeIfPresent([WireDeltaPatch].self, forKey: .deltas)
+            delta = nil
+            notify = nil
+            snapshot = nil
+            browserFrame = nil
+        case "notify":
+            notify = try c.decodeIfPresent(WireNotifyEvent.self, forKey: .notify)
+            delta = nil
+            deltas = nil
+            snapshot = nil
+            browserFrame = nil
+        case "browser.frame":
+            delta = nil
+            deltas = nil
+            notify = nil
+            snapshot = nil
+            if let nested = try c.decodeIfPresent(WireBrowserFrameEvent.self, forKey: .browserFrame) {
+                browserFrame = nested
+            } else {
+                browserFrame = try? WireBrowserFrameEvent(from: decoder)
+            }
+        default:
+            delta = nil
+            deltas = nil
+            notify = nil
+            snapshot = nil
+            browserFrame = nil
+        }
+    }
+}
+
 // MARK: - Live WebSocket + E2EE Client
 
 public final class MiloDaemonClient: @unchecked Sendable {
@@ -1854,6 +2094,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     private var onSnapshotHandler: (@Sendable (WireWorkspaceSnapshot) -> Void)?
     private var onDeltaHandler: (@Sendable (WireDeltaPatch) -> Void)?
+    private var onDeltaBatchHandler: (@Sendable ([WireDeltaPatch]) -> Void)?
     private var onNotifyHandler: (@Sendable (WireNotifyEvent) -> Void)?
     private var onConnectionChangedHandler: (@Sendable (Bool, WireHostInfo?) -> Void)?
     private var browserFrameListeners: [String: @Sendable (WireBrowserFrameEvent) -> Void] = [:]
@@ -1880,6 +2121,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private var activeHTTPURL: URL?
     private var started = false
     private var connected = false
+    private var reconnectAttempt: Int = 0
     private var lastRev: UInt64 = 0
     private var reqCounter: UInt64 = 0
     private var e2eeKey: Data?
@@ -1891,6 +2133,8 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private var recvBitmap: UInt64 = 0
     private var safetyCode: String?
     private var authToken: String?
+    private var cachedLoopbackAuthToken: String?
+    private var cachedLoopbackAuthDir: URL?
     private var expectedHostPubKey: String?
     private var localDataDir: URL?
     private var hostInfoCache: WireHostInfo?
@@ -1906,6 +2150,8 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private var resyncInFlight = false
     private let uploadProgressDelegate = MiloAttachmentUploadDelegate()
     private let uploadSession: URLSession
+    private let downloadDelegate = MiloAttachmentDownloadDelegate()
+    private let downloadSession: URLSession
     private var activeHTTPUploadTasks: [String: URLSessionUploadTask] = [:]
     private var cancelledUploadIDs: Set<String> = []
 
@@ -1926,6 +2172,15 @@ public final class MiloDaemonClient: @unchecked Sendable {
     public func setLocalDataDir(_ dir: URL?) {
         lock.withLock {
             localDataDir = dir
+            cachedLoopbackAuthToken = nil
+            cachedLoopbackAuthDir = nil
+        }
+    }
+
+    private func invalidateCachedLoopbackAuthToken() {
+        lock.withLock {
+            cachedLoopbackAuthToken = nil
+            cachedLoopbackAuthDir = nil
         }
     }
 
@@ -1939,10 +2194,16 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     private func loadLoopbackAuthTokenLocked() -> String? {
         let dir = localDataDir ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".milo", isDirectory: true)
+        if let cached = cachedLoopbackAuthToken, cachedLoopbackAuthDir == dir {
+            return cached
+        }
         let tokenFile = dir.appendingPathComponent("local_auth_token")
         guard let raw = try? String(contentsOf: tokenFile, encoding: .utf8) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        guard !trimmed.isEmpty else { return nil }
+        cachedLoopbackAuthToken = trimmed
+        cachedLoopbackAuthDir = dir
+        return trimmed
     }
 
     private func effectiveBearerToken(for url: URL) -> String? {
@@ -1980,6 +2241,25 @@ public final class MiloDaemonClient: @unchecked Sendable {
         upCfg.timeoutIntervalForRequest = 120
         upCfg.timeoutIntervalForResource = 600
         self.uploadSession = URLSession(configuration: upCfg, delegate: uploadProgressDelegate, delegateQueue: nil)
+        let dlCfg = URLSessionConfiguration.default
+        dlCfg.waitsForConnectivity = false
+        dlCfg.timeoutIntervalForRequest = 180
+        dlCfg.timeoutIntervalForResource = 600
+        self.downloadSession = URLSession(configuration: dlCfg, delegate: downloadDelegate, delegateQueue: nil)
+    }
+
+    /// Cleanly tears down all timers, pending callbacks, uploads, downloads, and underlying URLSessions.
+    public func invalidate() {
+        stop()
+        let uploads: [URLSessionUploadTask] = lock.withLock {
+            let tasks = Array(activeHTTPUploadTasks.values)
+            activeHTTPUploadTasks.removeAll()
+            return tasks
+        }
+        uploads.forEach { $0.cancel() }
+        session.invalidateAndCancel()
+        uploadSession.invalidateAndCancel()
+        downloadSession.invalidateAndCancel()
     }
 
     public var isConnectedToLoopbackHost: Bool {
@@ -2018,6 +2298,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
     public func configure(
         onSnapshot: @escaping @Sendable (WireWorkspaceSnapshot) -> Void,
         onDelta: @escaping @Sendable (WireDeltaPatch) -> Void,
+        onDeltaBatch: (@Sendable ([WireDeltaPatch]) -> Void)? = nil,
         onNotify: @escaping @Sendable (WireNotifyEvent) -> Void,
         onConnectionChanged: @escaping @Sendable (Bool, WireHostInfo?) -> Void,
         seedProvider: @escaping @Sendable () -> WireWorkspaceSnapshot?
@@ -2025,6 +2306,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
         lock.withLock {
             self.onSnapshotHandler = onSnapshot
             self.onDeltaHandler = onDelta
+            self.onDeltaBatchHandler = onDeltaBatch
             self.onNotifyHandler = onNotify
             self.onConnectionChangedHandler = onConnectionChanged
             self.seedProvider = seedProvider
@@ -2039,6 +2321,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 hostInfoCache = nil
             }
             started = true
+            reconnectAttempt = 0
             activeWSURL = wsURL
             activeHTTPURL = deriveHTTPBase(from: wsURL)
             resyncInFlight = false
@@ -2095,7 +2378,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private func scheduleChunkFlushLocked() {
         guard chunkFlushTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
-        timer.schedule(deadline: .now() + .milliseconds(16), leeway: .milliseconds(2))
+        timer.schedule(deadline: .now() + .milliseconds(24), leeway: .milliseconds(4))
         timer.setEventHandler { [weak self] in
             self?.flushBufferedChunksNow()
         }
@@ -2103,65 +2386,89 @@ public final class MiloDaemonClient: @unchecked Sendable {
         timer.resume()
     }
 
+    private func drainChunkBuffersLocked() -> ([WireDeltaPatch], DispatchSourceTimer?) {
+        let tm = chunkFlushTimer
+        chunkFlushTimer = nil
+        guard !sessionThinkingOrder.isEmpty || !sessionMessageOrder.isEmpty || !botThinkingOrder.isEmpty || !botBubbleOrder.isEmpty else {
+            return ([], tm)
+        }
+        var patches: [WireDeltaPatch] = []
+        patches.reserveCapacity(sessionThinkingOrder.count + sessionMessageOrder.count + botThinkingOrder.count + botBubbleOrder.count)
+        // Causal flush order: thinkingChunk -> messageChunk -> botThinkingChunk -> botBubbleChunk
+        for k in sessionThinkingOrder {
+            if let text = sessionThinkingChunks[k], !text.isEmpty {
+                patches.append(WireDeltaPatch(rev: 0, kind: "thinkingChunk", sessionId: k.sessionId, messageId: k.messageId, textAppend: text))
+            }
+        }
+        for k in sessionMessageOrder {
+            if let text = sessionMessageChunks[k], !text.isEmpty {
+                patches.append(WireDeltaPatch(rev: 0, kind: "messageChunk", sessionId: k.sessionId, messageId: k.messageId, textAppend: text))
+            }
+        }
+        for k in botThinkingOrder {
+            if let text = botThinkingChunks[k], !text.isEmpty {
+                patches.append(WireDeltaPatch(
+                    rev: 0,
+                    kind: "botThinkingChunk",
+                    textAppend: text,
+                    botConvId: k.botConvId,
+                    topicId: k.topicId.isEmpty ? nil : k.topicId,
+                    sideChatId: k.sideChatId.isEmpty ? nil : k.sideChatId,
+                    bubbleId: k.bubbleId
+                ))
+            }
+        }
+        for k in botBubbleOrder {
+            if let text = botBubbleChunks[k], !text.isEmpty {
+                patches.append(WireDeltaPatch(
+                    rev: 0,
+                    kind: "botBubbleChunk",
+                    textAppend: text,
+                    botConvId: k.botConvId,
+                    topicId: k.topicId.isEmpty ? nil : k.topicId,
+                    sideChatId: k.sideChatId.isEmpty ? nil : k.sideChatId,
+                    bubbleId: k.bubbleId
+                ))
+            }
+        }
+        sessionThinkingChunks.removeAll(keepingCapacity: true)
+        sessionThinkingOrder.removeAll(keepingCapacity: true)
+        sessionMessageChunks.removeAll(keepingCapacity: true)
+        sessionMessageOrder.removeAll(keepingCapacity: true)
+        botThinkingChunks.removeAll(keepingCapacity: true)
+        botThinkingOrder.removeAll(keepingCapacity: true)
+        botBubbleChunks.removeAll(keepingCapacity: true)
+        botBubbleOrder.removeAll(keepingCapacity: true)
+        return (patches, tm)
+    }
+
+    private func emitDeltas(
+        _ patches: [WireDeltaPatch],
+        batchCb: (@Sendable ([WireDeltaPatch]) -> Void)?,
+        singleCb: (@Sendable (WireDeltaPatch) -> Void)?
+    ) {
+        guard !patches.isEmpty else { return }
+        if let batchCb {
+            batchCb(patches)
+        } else if let singleCb {
+            for patch in patches {
+                singleCb(patch)
+            }
+        }
+    }
+
     private func flushBufferedChunksNow() {
-        let drained: (
-            [(SessionChunkKey, String)],
-            [(SessionChunkKey, String)],
-            [(BotChunkKey, String)],
-            [(BotChunkKey, String)],
+        let (patches, batchCb, singleCb, timer): (
+            [WireDeltaPatch],
+            (@Sendable ([WireDeltaPatch]) -> Void)?,
             (@Sendable (WireDeltaPatch) -> Void)?,
             DispatchSourceTimer?
         ) = lock.withLock {
-            let tm = chunkFlushTimer
-            chunkFlushTimer = nil
-            guard !sessionThinkingOrder.isEmpty || !sessionMessageOrder.isEmpty || !botThinkingOrder.isEmpty || !botBubbleOrder.isEmpty else {
-                return ([], [], [], [], onDeltaHandler, tm)
-            }
-            let tOut = sessionThinkingOrder.compactMap { k in sessionThinkingChunks[k].map { (k, $0) } }
-            let mOut = sessionMessageOrder.compactMap { k in sessionMessageChunks[k].map { (k, $0) } }
-            let btOut = botThinkingOrder.compactMap { k in botThinkingChunks[k].map { (k, $0) } }
-            let bOut = botBubbleOrder.compactMap { k in botBubbleChunks[k].map { (k, $0) } }
-            sessionThinkingChunks.removeAll()
-            sessionThinkingOrder.removeAll()
-            sessionMessageChunks.removeAll()
-            sessionMessageOrder.removeAll()
-            botThinkingChunks.removeAll()
-            botThinkingOrder.removeAll()
-            botBubbleChunks.removeAll()
-            botBubbleOrder.removeAll()
-            return (tOut, mOut, btOut, bOut, onDeltaHandler, tm)
+            let (drained, tm) = drainChunkBuffersLocked()
+            return (drained, onDeltaBatchHandler, onDeltaHandler, tm)
         }
-        drained.5?.cancel()
-        guard let cb = drained.4 else { return }
-        // Causal flush order: thinkingChunk -> messageChunk -> botThinkingChunk -> botBubbleChunk
-        for (k, text) in drained.0 where !text.isEmpty {
-            cb(WireDeltaPatch(rev: 0, kind: "thinkingChunk", sessionId: k.sessionId, messageId: k.messageId, textAppend: text))
-        }
-        for (k, text) in drained.1 where !text.isEmpty {
-            cb(WireDeltaPatch(rev: 0, kind: "messageChunk", sessionId: k.sessionId, messageId: k.messageId, textAppend: text))
-        }
-        for (k, text) in drained.2 where !text.isEmpty {
-            cb(WireDeltaPatch(
-                rev: 0,
-                kind: "botThinkingChunk",
-                textAppend: text,
-                botConvId: k.botConvId,
-                topicId: k.topicId.isEmpty ? nil : k.topicId,
-                sideChatId: k.sideChatId.isEmpty ? nil : k.sideChatId,
-                bubbleId: k.bubbleId
-            ))
-        }
-        for (k, text) in drained.3 where !text.isEmpty {
-            cb(WireDeltaPatch(
-                rev: 0,
-                kind: "botBubbleChunk",
-                textAppend: text,
-                botConvId: k.botConvId,
-                topicId: k.topicId.isEmpty ? nil : k.topicId,
-                sideChatId: k.sideChatId.isEmpty ? nil : k.sideChatId,
-                bubbleId: k.bubbleId
-            ))
-        }
+        timer?.cancel()
+        emitDeltas(patches, batchCb: batchCb, singleCb: singleCb)
     }
 
     private func deriveHTTPBase(from wsURL: URL) -> URL {
@@ -2248,16 +2555,25 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 case clientNonce
             }
         }
+        struct UpgradeResult: Decodable {
+            let hostPubKey: String?
+            let serverId: String?
+            let protocolName: String?
+            let serverNonce: String?
+            enum CodingKeys: String, CodingKey {
+                case hostPubKey, serverId, serverNonce
+                case protocolName = "protocol"
+            }
+        }
         let pinnedPubKey: String? = lock.withLock { expectedHostPubKey }
         var upgraded = false
         if let raw = try? await callRawRPC(method: "e2ee.upgrade", params: UpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce), timeoutSeconds: 2.5, on: task),
-           let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw),
+           let env = try? JSONDecoder().decode(TypedRPCEnvelope<UpgradeResult>.self, from: raw),
            env.ok == true,
-           case let .object(resObj)? = env.result,
-           case let .string(hostPubB64)? = resObj["hostPubKey"],
-           case let .string(serverId)? = resObj["serverId"],
-           case let .string(protoVer)? = resObj["protocol"],
-           protoVer == "nk-v2",
+           let res = env.result,
+           let hostPubB64 = res.hostPubKey,
+           let serverId = res.serverId,
+           res.protocolName == "nk-v2",
            let hostPubData = Data(base64Encoded: hostPubB64),
            let peerPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: hostPubData),
            let sharedSecret = try? priv.sharedSecretFromKeyAgreement(with: peerPub) {
@@ -2268,12 +2584,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
             } else {
                 pinOK = true
             }
-            let serverNonce: String
-            if case let .string(sn)? = resObj["serverNonce"] {
-                serverNonce = sn.trimmingCharacters(in: .whitespacesAndNewlines)
-            } else {
-                serverNonce = ""
-            }
+            let serverNonce = (res.serverNonce ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             if pinOK && !serverNonce.isEmpty {
                 let ikm = sharedSecret.withUnsafeBytes { Data($0) }
                 let sessionCtx = "\(serverId)|\(clientNonce)|\(serverNonce)"
@@ -2298,6 +2609,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
             }
         }
         guard upgraded else {
+            invalidateCachedLoopbackAuthToken()
             let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
             task.cancel(with: .policyViolation, reason: nil)
             if let wsURLOpt {
@@ -2309,8 +2621,9 @@ public final class MiloDaemonClient: @unchecked Sendable {
         if let deferredAuthToken, !deferredAuthToken.isEmpty {
             struct PairAuthParams: Encodable, Sendable { let deviceToken: String }
             guard let authRaw = try? await callRawRPC(method: "pair.auth", params: PairAuthParams(deviceToken: deferredAuthToken), timeoutSeconds: 3.0, on: task),
-                  let authEnv = try? JSONDecoder().decode(WireRpcEnvelope.self, from: authRaw),
+                  let authEnv = try? JSONDecoder().decode(OKOnlyEnvelope.self, from: authRaw),
                   authEnv.ok == true else {
+                invalidateCachedLoopbackAuthToken()
                 let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
                 task.cancel(with: .policyViolation, reason: nil)
                 if let wsURLOpt {
@@ -2329,8 +2642,8 @@ public final class MiloDaemonClient: @unchecked Sendable {
         do {
             let raw = try await callRawRPC(method: "hello", params: HelloParams(lastRev: curRev, seedImport: nil), timeoutSeconds: 4.0, on: task)
             // receiveLoop already passed this frame through handleDecodedEnvelope (applying snapshot/delta once).
-            // Only validate that hello succeeded; if server returned ok == false, tear down and reconnect.
-            if let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw), env.ok == false {
+            // Decode ONLY the lightweight `ok` flag instead of re-decoding the entire multi-MB snapshot!
+            if let env = try? JSONDecoder().decode(OKOnlyEnvelope.self, from: raw), env.ok == false {
                 let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
                 task.cancel(with: .goingAway, reason: nil)
                 if let wsURLOpt {
@@ -2370,14 +2683,15 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     private func handleDisconnect(wsTask: URLSessionWebSocketTask, url: URL) {
         flushBufferedChunksNow()
-        let (matched, stillStarted, cb, cbs, timer): (
+        let (matched, stillStarted, attempt, cb, cbs, timer): (
             Bool,
             Bool,
+            Int,
             (@Sendable (Bool, WireHostInfo?) -> Void)?,
             [String: @Sendable (Result<Data, Error>) -> Void],
             DispatchSourceTimer?
         ) = lock.withLock {
-            guard self.task === wsTask else { return (false, false, nil, [:], nil) }
+            guard self.task === wsTask else { return (false, false, 0, nil, [:], nil) }
             self.task = nil
             connected = false
             e2eeKey = nil
@@ -2389,10 +2703,14 @@ public final class MiloDaemonClient: @unchecked Sendable {
             recvBitmap = 0
             safetyCode = nil
             resyncInFlight = false
+            cachedLoopbackAuthToken = nil
+            cachedLoopbackAuthDir = nil
+            let curAttempt = reconnectAttempt
+            reconnectAttempt = min(reconnectAttempt + 1, 12)
             let tm = clearChunkBuffersLocked()
             let pending = pendingCallbacks
             pendingCallbacks.removeAll()
-            return (true, started && activeWSURL == url, onConnectionChangedHandler, pending, tm)
+            return (true, started && activeWSURL == url, curAttempt, onConnectionChangedHandler, pending, tm)
         }
         timer?.cancel()
         guard matched else { return }
@@ -2401,7 +2719,8 @@ public final class MiloDaemonClient: @unchecked Sendable {
         cb?(false, nil)
 
         if stillStarted {
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            let backoffSec = min(30.0, 1.0 * pow(1.6, Double(min(attempt, 8))))
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + backoffSec) { [weak self] in
                 guard let self else { return }
                 let go = self.lock.withLock { self.started && self.activeWSURL == url }
                 if go {
@@ -2513,8 +2832,8 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
     }
 
-    private func handleDecodedEnvelope(rawData: Data) {
-        guard let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: rawData) else {
+    internal func handleDecodedEnvelope(rawData: Data) {
+        guard let env = try? JSONDecoder().decode(IncomingFrameEnvelope.self, from: rawData) else {
             return
         }
         let pendingCb: (@Sendable (Result<Data, Error>) -> Void)?
@@ -2537,6 +2856,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 let (wasConnected, snapCb, connCb): (Bool, (@Sendable (WireWorkspaceSnapshot) -> Void)?, (@Sendable (Bool, WireHostInfo?) -> Void)?) = lock.withLock {
                     lastRev = snap.rev
                     hostInfoCache = snap.hostInfo
+                    reconnectAttempt = 0
                     let was = connected
                     connected = true
                     return (was, onSnapshotHandler, onConnectionChangedHandler)
@@ -2651,48 +2971,61 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     return
                 }
 
-                let isStale: Bool = lock.withLock {
-                    delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev
-                }
-                if isStale { return }
-                flushBufferedChunksNow()
-                let (cb, gapDetected): ((@Sendable (WireDeltaPatch) -> Void)?, Bool) = lock.withLock {
+                let (patches, batchCb, singleCb, gapDetected, timer): (
+                    [WireDeltaPatch],
+                    (@Sendable ([WireDeltaPatch]) -> Void)?,
+                    (@Sendable (WireDeltaPatch) -> Void)?,
+                    Bool,
+                    DispatchSourceTimer?
+                ) = lock.withLock {
                     if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
-                        return (nil, false)
+                        return ([], nil, nil, false, nil)
                     }
+                    var (drained, tm) = drainChunkBuffersLocked()
                     let gap = lastRev > 0 && delta.rev > lastRev + 1
                     if delta.rev > lastRev { lastRev = delta.rev }
-                    return (onDeltaHandler, gap)
+                    drained.append(delta)
+                    return (drained, onDeltaBatchHandler, onDeltaHandler, gap, tm)
                 }
-                cb?(delta)
+                timer?.cancel()
+                emitDeltas(patches, batchCb: batchCb, singleCb: singleCb)
                 if gapDetected { triggerSnapshotResync() }
             }
         case "sync.delta_batch":
-            flushBufferedChunksNow()
-            if let deltas = env.deltas {
-                let (wasConnected, cb, connCb, hi): (Bool, (@Sendable (WireDeltaPatch) -> Void)?, (@Sendable (Bool, WireHostInfo?) -> Void)?, WireHostInfo?) = lock.withLock {
-                    let was = connected
-                    connected = true
-                    return (was, onDeltaHandler, onConnectionChangedHandler, hostInfoCache)
-                }
-                var batchGap = false
+            let deltas = env.deltas ?? []
+            let (wasConnected, patches, batchGap, batchCb, singleCb, connCb, hi, timer): (
+                Bool,
+                [WireDeltaPatch],
+                Bool,
+                (@Sendable ([WireDeltaPatch]) -> Void)?,
+                (@Sendable (WireDeltaPatch) -> Void)?,
+                (@Sendable (Bool, WireHostInfo?) -> Void)?,
+                WireHostInfo?,
+                DispatchSourceTimer?
+            ) = lock.withLock {
+                let was = connected
+                connected = true
+                reconnectAttempt = 0
+                var (combined, tm) = drainChunkBuffersLocked()
+                combined.reserveCapacity(combined.count + deltas.count)
+                var gap = false
                 for d in deltas {
-                    let shouldDrop: Bool = lock.withLock {
-                        if d.rev > 0 && lastRev > 0 && d.rev <= lastRev {
-                            return true
-                        }
-                        if lastRev > 0 && d.rev > lastRev + 1 {
-                            batchGap = true
-                        }
-                        if d.rev > lastRev { lastRev = d.rev }
-                        return false
+                    if d.rev > 0 && lastRev > 0 && d.rev <= lastRev {
+                        continue
                     }
-                    if shouldDrop { continue }
-                    cb?(d)
+                    if lastRev > 0 && d.rev > lastRev + 1 {
+                        gap = true
+                        break
+                    }
+                    if d.rev > lastRev { lastRev = d.rev }
+                    combined.append(d)
                 }
-                if !wasConnected { connCb?(true, hi) }
-                if batchGap { triggerSnapshotResync() }
+                return (was, combined, gap, onDeltaBatchHandler, onDeltaHandler, onConnectionChangedHandler, hostInfoCache, tm)
             }
+            timer?.cancel()
+            emitDeltas(patches, batchCb: batchCb, singleCb: singleCb)
+            if !wasConnected { connCb?(true, hi) }
+            if batchGap { triggerSnapshotResync() }
         case "notify":
             flushBufferedChunksNow()
             if let n = env.notify {
@@ -2708,6 +3041,9 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     cb(bf)
                 }
             }
+        case "turn.phase":
+            // Transient lifecycle signal (e.g. model handshake connected); ignored on desktop rev stream.
+            break
         default:
             break
         }
@@ -3039,13 +3375,48 @@ public final class MiloDaemonClient: @unchecked Sendable {
         req.httpMethod = rotate ? "POST" : "GET"
         if let tok, !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
         req.timeoutInterval = 2.5
-        guard let (data, _) = try? await session.data(for: req) else { return nil }
+        guard let (data, resp) = try? await session.data(for: req) else { return nil }
+        if let http = resp as? HTTPURLResponse, http.statusCode == 401 || http.statusCode == 403 {
+            invalidateCachedLoopbackAuthToken()
+            return nil
+        }
         return try? JSONDecoder().decode(WirePairInfo.self, from: data)
+    }
+
+    public func probeHealth(baseHTTP: URL, timeoutSeconds: TimeInterval = 2.0) async -> Bool {
+        var req = URLRequest(url: baseHTTP.appendingPathComponent("v1/health"))
+        req.httpMethod = "GET"
+        req.timeoutInterval = timeoutSeconds
+        guard let (_, resp) = try? await session.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return false
+        }
+        return (200..<400).contains(http.statusCode)
+    }
+
+    public static func isPairingOfferInput(_ input: String) -> Bool {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("milo://") {
+            let rest = String(lower.dropFirst("milo://".count))
+            guard rest.hasPrefix("pair") else { return false }
+            if rest.count == 4 { return true }
+            let boundary = rest[rest.index(rest.startIndex, offsetBy: 4)]
+            return boundary == "#" || boundary == "?" || boundary == "/"
+        }
+        return lower.contains("#offer=") ||
+            lower.contains("?offer=") ||
+            lower.contains("&offer=") ||
+            lower.hasPrefix("offer=")
     }
 
     public static func decodePairingOfferURI(_ input: String, rejectExpired: Bool = true) -> WirePairingOfferPayload? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+        if trimmed.lowercased().hasPrefix("milo://") && !isPairingOfferInput(trimmed) {
+            return nil
+        }
         var encoded = trimmed
         if let range = trimmed.range(of: "#offer=") {
             encoded = String(trimmed[range.upperBound...])
@@ -3149,16 +3520,14 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     public func startQuickTunnel() async -> (ok: Bool, status: String, publicWsUrl: String, error: String) {
         struct EmptyParams: Encodable, Sendable {}
-        guard let raw = try? await callRawRPC(method: "tunnel.start", params: EmptyParams(), timeoutSeconds: 10.0),
-              let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
+        switch await callRPCOutcome(method: "tunnel.start", params: EmptyParams(), as: TunnelStatusPayload.self, timeoutSeconds: 10.0) {
+        case .success(let st):
+            return (true, st.status ?? "error", st.publicWsUrl ?? "", st.error ?? "")
+        case .rpcError(let err, let st):
+            return (false, st?.status ?? "error", st?.publicWsUrl ?? "", err.isEmpty ? (st?.error ?? L("启动失败", "Failed to start")) : err)
+        case .disconnected:
             return (false, "error", "", L("守护进程未连接", "Daemon disconnected"))
         }
-        if let resVal = env.result,
-           let resData = try? JSONEncoder().encode(resVal),
-           let st = try? JSONDecoder().decode(TunnelStatusPayload.self, from: resData) {
-            return (env.ok == true, st.status ?? "error", st.publicWsUrl ?? "", env.error ?? st.error ?? "")
-        }
-        return (false, "error", "", env.error ?? L("启动失败", "Failed to start"))
     }
 
     public func stopTunnel() async -> Bool {
@@ -3168,17 +3537,14 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     public func configureCustomTunnel(tunnelUrl: String) async -> (ok: Bool, publicWsUrl: String, error: String) {
         struct Params: Encodable, Sendable { let tunnelUrl: String }
-        guard let raw = try? await callRawRPC(method: "tunnel.configure", params: Params(tunnelUrl: tunnelUrl), timeoutSeconds: 6.0),
-              let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
+        switch await callRPCOutcome(method: "tunnel.configure", params: Params(tunnelUrl: tunnelUrl), as: TunnelStatusPayload.self, timeoutSeconds: 6.0) {
+        case .success(let st):
+            return (true, st.publicWsUrl ?? "", "")
+        case .rpcError(let err, _):
+            return (false, "", err.isEmpty ? L("隧道地址无效", "Invalid tunnel URL") : err)
+        case .disconnected:
             return (false, "", L("守护进程未连接", "Daemon disconnected"))
         }
-        if env.ok == true,
-           let resVal = env.result,
-           let resData = try? JSONEncoder().encode(resVal),
-           let st = try? JSONDecoder().decode(TunnelStatusPayload.self, from: resData) {
-            return (true, st.publicWsUrl ?? "", "")
-        }
-        return (false, "", env.error ?? L("隧道地址无效", "Invalid tunnel URL"))
     }
 
     public static let maxAttachmentBytes: Int64 = 512 * 1024 * 1024
@@ -3359,8 +3725,12 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     }
                     if let dec = try? JSONDecoder().decode(UploadResp.self, from: data),
                        let errMsg = dec.error, !errMsg.isEmpty {
+                        if httpResp.statusCode == 401 || httpResp.statusCode == 403 {
+                            invalidateCachedLoopbackAuthToken()
+                        }
                         lastError = errMsg
                     } else if httpResp.statusCode == 401 || httpResp.statusCode == 403 {
+                        invalidateCachedLoopbackAuthToken()
                         return .failure(L("鉴权失败，请重新连接宿主机", "Authentication failed. Reconnect to the host."))
                     } else {
                         lastError = "HTTP \(httpResp.statusCode)"
@@ -3515,15 +3885,17 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     req.timeoutInterval = 12
                     if let tok, !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
                     if let (data, resp) = try? await session.data(for: req),
-                       let httpResp = resp as? HTTPURLResponse,
-                       (200..<300).contains(httpResp.statusCode),
-                       !data.isEmpty {
-                        let dur = httpResp.value(forHTTPHeaderField: "X-Milo-Duration-Ms").flatMap { Int64($0) } ?? 0
-                        try? data.write(to: cachedThumb, options: .atomic)
-                        if dur > 0 {
-                            try? String(dur).write(to: durFile, atomically: true, encoding: .utf8)
+                       let httpResp = resp as? HTTPURLResponse {
+                        if httpResp.statusCode == 401 || httpResp.statusCode == 403 {
+                            invalidateCachedLoopbackAuthToken()
+                        } else if (200..<300).contains(httpResp.statusCode), !data.isEmpty {
+                            let dur = httpResp.value(forHTTPHeaderField: "X-Milo-Duration-Ms").flatMap { Int64($0) } ?? 0
+                            try? data.write(to: cachedThumb, options: .atomic)
+                            if dur > 0 {
+                                try? String(dur).write(to: durFile, atomically: true, encoding: .utf8)
+                            }
+                            return (data, dur)
                         }
-                        return (data, dur)
                     }
                 }
             }
@@ -3623,49 +3995,35 @@ public final class MiloDaemonClient: @unchecked Sendable {
             req.httpMethod = "GET"
             if let tok, !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
             req.timeoutInterval = 180.0
-            if let (byteStream, resp) = try? await session.bytes(for: req),
-               let httpResp = resp as? HTTPURLResponse,
-               (200..<300).contains(httpResp.statusCode) {
-                let expected = httpResp.expectedContentLength > 0 ? httpResp.expectedContentLength : 0
-                let partURL = cacheFolder.appendingPathComponent(".dl_\(UUID().uuidString)_\(fileName)")
-                defer { try? fm.removeItem(at: partURL) }
-                fm.createFile(atPath: partURL.path, contents: nil)
-                if let fh = try? FileHandle(forWritingTo: partURL) {
-                    var received: Int64 = 0
-                    var buf = Data()
-                    buf.reserveCapacity(64 * 1024)
-                    var failed = false
-                    do {
-                        for try await byte in byteStream {
-                            if Task.isCancelled { failed = true; break }
-                            buf.append(byte)
-                            if buf.count >= 64 * 1024 {
-                                try fh.write(contentsOf: buf)
-                                received += Int64(buf.count)
-                                buf.removeAll(keepingCapacity: true)
-                                onProgress?(received, expected)
-                            }
-                        }
-                        if !failed && !buf.isEmpty {
-                            try fh.write(contentsOf: buf)
-                            received += Int64(buf.count)
-                            onProgress?(received, max(expected, received))
-                        }
-                    } catch {
-                        failed = true
+            let partURL = cacheFolder.appendingPathComponent(".dl_\(UUID().uuidString)_\(fileName)")
+            defer { try? fm.removeItem(at: partURL) }
+            let dlTask = downloadSession.downloadTask(with: req)
+            let dlOutcome: (statusCode: Int, moved: Bool, bytes: Int64) = await withTaskCancellationHandler {
+                await withCheckedContinuation { cont in
+                    downloadDelegate.register(
+                        taskID: dlTask.taskIdentifier,
+                        destinationURL: partURL,
+                        onProgress: onProgress
+                    ) { statusCode, moved, bytes in
+                        cont.resume(returning: (statusCode, moved, bytes))
                     }
-                    try? fh.close()
-                    if !failed && received > 0 {
-                        if fm.fileExists(atPath: cachedURL.path) {
-                            return cachedURL
-                        }
-                        do {
-                            try fm.moveItem(at: partURL, to: cachedURL)
-                            return cachedURL
-                        } catch {
-                            if fm.fileExists(atPath: cachedURL.path) { return cachedURL }
-                        }
-                    }
+                    dlTask.resume()
+                }
+            } onCancel: {
+                dlTask.cancel()
+            }
+            if dlOutcome.statusCode == 401 || dlOutcome.statusCode == 403 {
+                invalidateCachedLoopbackAuthToken()
+            } else if (200..<300).contains(dlOutcome.statusCode), dlOutcome.moved, dlOutcome.bytes > 0 {
+                onProgress?(dlOutcome.bytes, dlOutcome.bytes)
+                if fm.fileExists(atPath: cachedURL.path) {
+                    return cachedURL
+                }
+                do {
+                    try fm.moveItem(at: partURL, to: cachedURL)
+                    return cachedURL
+                } catch {
+                    if fm.fileExists(atPath: cachedURL.path) { return cachedURL }
                 }
             }
         }
@@ -3727,21 +4085,17 @@ public final class MiloDaemonClient: @unchecked Sendable {
     }
 
     public static func parseRPCEnvelope<R: Decodable>(_ raw: Data, as type: R.Type) -> MiloRPCOutcome<R> {
-        guard let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw) else {
+        guard let env = try? JSONDecoder().decode(TypedRPCEnvelope<R>.self, from: raw) else {
             return .rpcError(L("守护进程返回了无效响应", "Daemon returned an invalid response"), payload: nil)
         }
-        var decoded: R? = nil
-        if let resVal = env.result, let resData = try? JSONEncoder().encode(resVal) {
-            decoded = try? JSONDecoder().decode(R.self, from: resData)
-        }
         if env.ok == true {
-            if let decoded {
+            if let decoded = env.result {
                 return .success(decoded)
             }
             return .rpcError(env.error ?? L("响应数据格式异常", "Malformed response payload"), payload: nil)
         }
         let msg = (env.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return .rpcError(msg.isEmpty ? L("操作失败", "Operation failed") : msg, payload: decoded)
+        return .rpcError(msg.isEmpty ? L("操作失败", "Operation failed") : msg, payload: env.result)
     }
 
     private func callRPCOutcome<P: Encodable & Sendable, R: Decodable>(
@@ -3773,7 +4127,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
         return res.ok
     }
 
-    public func configureProviderDetailed(provider: String, apiKey: String?, baseUrl: String?, defaultModel: String?, customModels: [String], clearApiKey: Bool = false) async -> (ok: Bool, error: String?) {
+    public func configureProviderDetailed(provider: String, apiKey: String?, baseUrl: String?, defaultModel: String?, customModels: [String], clearApiKey: Bool = false, enabled: Bool? = nil) async -> (ok: Bool, error: String?) {
         struct Params: Encodable, Sendable {
             let provider: String
             let apiKey: String?
@@ -3781,6 +4135,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
             let defaultModel: String?
             let customModels: [String]
             let clearApiKey: Bool?
+            let enabled: Bool?
         }
         struct Res: Decodable { let ok: Bool?; let error: String? }
         switch await callRPCOutcome(
@@ -3791,10 +4146,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 baseUrl: baseUrl,
                 defaultModel: defaultModel,
                 customModels: customModels,
-                clearApiKey: clearApiKey ? true : nil
+                clearApiKey: clearApiKey ? true : nil,
+                enabled: enabled
             ),
             as: Res.self,
-            timeoutSeconds: 8.0
+            timeoutSeconds: 12.0
         ) {
         case .success(let r):
             let ok = r.ok ?? true
@@ -3803,6 +4159,137 @@ public final class MiloDaemonClient: @unchecked Sendable {
             return (false, err)
         case .disconnected:
             return (false, L("守护进程未连接", "Daemon disconnected"))
+        }
+    }
+
+    public func checkProviderUpdate(provider: String) async -> ProviderUpdateCheckResult {
+        struct Params: Encodable, Sendable { let provider: String }
+        struct Res: Decodable {
+            let ok: Bool?
+            let currentVersion: String?
+            let latestVersion: String?
+            let updateStatus: String?
+        }
+        switch await callRPCOutcome(method: "provider.checkUpdate", params: Params(provider: provider), as: Res.self, timeoutSeconds: 10.0) {
+        case .success(let r):
+            return ProviderUpdateCheckResult(
+                ok: r.ok ?? true,
+                provider: provider,
+                currentVersion: r.currentVersion ?? "",
+                latestVersion: r.latestVersion ?? "",
+                updateStatus: r.updateStatus ?? "unchecked",
+                error: nil
+            )
+        case .rpcError(let err, let r):
+            return ProviderUpdateCheckResult(
+                ok: false,
+                provider: provider,
+                currentVersion: r?.currentVersion ?? "",
+                latestVersion: r?.latestVersion ?? "",
+                updateStatus: r?.updateStatus ?? "unchecked",
+                error: err
+            )
+        case .disconnected:
+            return ProviderUpdateCheckResult(ok: false, provider: provider, currentVersion: "", latestVersion: "", updateStatus: "unchecked", error: L("守护进程未连接", "Daemon disconnected"))
+        }
+    }
+
+    public func updateProviderCLI(provider: String) async -> (ok: Bool, previousVersion: String, currentVersion: String, error: String?) {
+        struct Params: Encodable, Sendable { let provider: String }
+        struct Res: Decodable {
+            let ok: Bool?
+            let previousVersion: String?
+            let currentVersion: String?
+            let output: String?
+        }
+        switch await callRPCOutcome(method: "provider.updateCli", params: Params(provider: provider), as: Res.self, timeoutSeconds: 125.0) {
+        case .success(let r):
+            return (r.ok ?? true, r.previousVersion ?? "", r.currentVersion ?? "", nil)
+        case .rpcError(let err, let r):
+            return (false, r?.previousVersion ?? "", r?.currentVersion ?? "", err)
+        case .disconnected:
+            return (false, "", "", L("守护进程未连接", "Daemon disconnected"))
+        }
+    }
+
+    public func runProviderAuthAction(provider: String, action: String) async -> ProviderAuthActionResult {
+        struct Params: Encodable, Sendable { let provider: String; let action: String }
+        struct Res: Decodable {
+            let ok: Bool?
+            let started: Bool?
+            let authUrl: String?
+            let command: String?
+            let message: String?
+        }
+        switch await callRPCOutcome(method: "provider.authAction", params: Params(provider: provider, action: action), as: Res.self, timeoutSeconds: 12.0) {
+        case .success(let r):
+            return ProviderAuthActionResult(
+                ok: r.ok ?? true,
+                provider: provider,
+                action: action,
+                started: r.started ?? false,
+                authUrl: r.authUrl ?? "",
+                command: r.command ?? "",
+                message: r.message ?? "",
+                error: nil
+            )
+        case .rpcError(let err, let r):
+            return ProviderAuthActionResult(
+                ok: false,
+                provider: provider,
+                action: action,
+                started: r?.started ?? false,
+                authUrl: r?.authUrl ?? "",
+                command: r?.command ?? "",
+                message: r?.message ?? "",
+                error: err
+            )
+        case .disconnected:
+            return ProviderAuthActionResult(ok: false, provider: provider, action: action, started: false, authUrl: "", command: "", message: "", error: L("守护进程未连接", "Daemon disconnected"))
+        }
+    }
+
+    public func fetchOpenCodeConfig() async -> OpenCodeModelConfig? {
+        struct EmptyParams: Encodable, Sendable {}
+        struct Res: Decodable {
+            let configPath: String?
+            let model: String?
+            let smallModel: String?
+            let availableModels: [String]?
+        }
+        guard let r = await decodeRPCResult(method: "provider.opencodeConfig.get", params: EmptyParams(), as: Res.self, timeoutSeconds: 8.0) else {
+            return nil
+        }
+        return OpenCodeModelConfig(
+            configPath: r.configPath ?? "",
+            model: r.model ?? "",
+            smallModel: r.smallModel ?? "",
+            availableModels: r.availableModels ?? []
+        )
+    }
+
+    public func saveOpenCodeConfig(model: String, smallModel: String) async -> (ok: Bool, config: OpenCodeModelConfig?, error: String?) {
+        struct Params: Encodable, Sendable { let model: String; let smallModel: String }
+        struct Res: Decodable {
+            let ok: Bool?
+            let configPath: String?
+            let model: String?
+            let smallModel: String?
+            let availableModels: [String]?
+        }
+        switch await callRPCOutcome(method: "provider.opencodeConfig.set", params: Params(model: model, smallModel: smallModel), as: Res.self, timeoutSeconds: 12.0) {
+        case .success(let r):
+            let cfg = OpenCodeModelConfig(
+                configPath: r.configPath ?? "",
+                model: r.model ?? model,
+                smallModel: r.smallModel ?? smallModel,
+                availableModels: r.availableModels ?? []
+            )
+            return (r.ok ?? true, cfg, nil)
+        case .rpcError(let err, _):
+            return (false, nil, err)
+        case .disconnected:
+            return (false, nil, L("守护进程未连接", "Daemon disconnected"))
         }
     }
 
@@ -3827,11 +4314,24 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     public func listWorkspaceScripts(projectId: String, workdir: String? = nil) async -> [WorkspaceScript] {
         struct Params: Encodable, Sendable { let projectId: String; let workdir: String? }
-        struct WrapperRes: Decodable { let scripts: [WorkspaceScript]? }
-        if let arr = await decodeRPCResult(method: "workspace.scripts.list", params: Params(projectId: projectId, workdir: workdir), as: [WorkspaceScript].self, timeoutSeconds: 6.0) {
-            return arr
+        struct FlexibleScripts: Decodable {
+            let scripts: [WorkspaceScript]
+            enum CodingKeys: String, CodingKey { case scripts }
+            init(from decoder: Decoder) throws {
+                if let arr = try? decoder.singleValueContainer().decode([WorkspaceScript].self) {
+                    scripts = arr
+                } else {
+                    let c = try decoder.container(keyedBy: CodingKeys.self)
+                    scripts = (try? c.decodeIfPresent([WorkspaceScript].self, forKey: .scripts)) ?? []
+                }
+            }
         }
-        return await decodeRPCResult(method: "workspace.scripts.list", params: Params(projectId: projectId, workdir: workdir), as: WrapperRes.self, timeoutSeconds: 6.0)?.scripts ?? []
+        return await decodeRPCResult(
+            method: "workspace.scripts.list",
+            params: Params(projectId: projectId, workdir: workdir),
+            as: FlexibleScripts.self,
+            timeoutSeconds: 6.0
+        )?.scripts ?? []
     }
 
     public func startWorkspaceScript(projectId: String, scriptId: String, command: String? = nil) async -> (ok: Bool, pid: Int, error: String?) {
@@ -3894,16 +4394,24 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     public func listPullRequests(projectId: String) async -> [PullRequestSummary] {
         struct Params: Encodable, Sendable { let projectId: String }
-        struct WrapperRes: Decodable { let pullRequests: [PullRequestSummary]? }
-        guard let raw = try? await callRawRPC(method: "git.pr.list", params: Params(projectId: projectId), timeoutSeconds: 12.0),
-              let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw),
-              env.ok == true,
-              let resVal = env.result,
-              let resData = try? JSONEncoder().encode(resVal) else { return [] }
-        if let arr = try? JSONDecoder().decode([PullRequestSummary].self, from: resData) {
-            return arr
+        struct FlexiblePRs: Decodable {
+            let pullRequests: [PullRequestSummary]
+            enum CodingKeys: String, CodingKey { case pullRequests }
+            init(from decoder: Decoder) throws {
+                if let arr = try? decoder.singleValueContainer().decode([PullRequestSummary].self) {
+                    pullRequests = arr
+                } else {
+                    let c = try decoder.container(keyedBy: CodingKeys.self)
+                    pullRequests = (try? c.decodeIfPresent([PullRequestSummary].self, forKey: .pullRequests)) ?? []
+                }
+            }
         }
-        return (try? JSONDecoder().decode(WrapperRes.self, from: resData))?.pullRequests ?? []
+        return await decodeRPCResult(
+            method: "git.pr.list",
+            params: Params(projectId: projectId),
+            as: FlexiblePRs.self,
+            timeoutSeconds: 12.0
+        )?.pullRequests ?? []
     }
 
     public func createPullRequest(projectId: String, title: String, body: String, base: String) async -> (ok: Bool, url: String, error: String?) {
@@ -3922,16 +4430,24 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     public func listIssues(projectId: String) async -> [IssueSummary] {
         struct Params: Encodable, Sendable { let projectId: String }
-        struct WrapperRes: Decodable { let issues: [IssueSummary]? }
-        guard let raw = try? await callRawRPC(method: "git.issues.list", params: Params(projectId: projectId), timeoutSeconds: 12.0),
-              let env = try? JSONDecoder().decode(WireRpcEnvelope.self, from: raw),
-              env.ok == true,
-              let resVal = env.result,
-              let resData = try? JSONEncoder().encode(resVal) else { return [] }
-        if let arr = try? JSONDecoder().decode([IssueSummary].self, from: resData) {
-            return arr
+        struct FlexibleIssues: Decodable {
+            let issues: [IssueSummary]
+            enum CodingKeys: String, CodingKey { case issues }
+            init(from decoder: Decoder) throws {
+                if let arr = try? decoder.singleValueContainer().decode([IssueSummary].self) {
+                    issues = arr
+                } else {
+                    let c = try decoder.container(keyedBy: CodingKeys.self)
+                    issues = (try? c.decodeIfPresent([IssueSummary].self, forKey: .issues)) ?? []
+                }
+            }
         }
-        return (try? JSONDecoder().decode(WrapperRes.self, from: resData))?.issues ?? []
+        return await decodeRPCResult(
+            method: "git.issues.list",
+            params: Params(projectId: projectId),
+            as: FlexibleIssues.self,
+            timeoutSeconds: 12.0
+        )?.issues ?? []
     }
 
     public func mergeSubagentWorktree(subagentSessionId: String) async -> (ok: Bool, summary: String, error: String?) {
@@ -4076,5 +4592,87 @@ private final class MiloAttachmentUploadDelegate: NSObject, URLSessionDataDelega
             entries.removeValue(forKey: task.taskIdentifier)
         }
         entry?.onComplete(entry?.buffer ?? Data(), task.response, error)
+    }
+}
+
+private final class MiloAttachmentDownloadDelegate: NSObject, URLSessionDownloadDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct Entry {
+        let destinationURL: URL
+        let onProgress: (@Sendable (Int64, Int64) -> Void)?
+        let onComplete: (Int, Bool, Int64) -> Void
+        var moved: Bool = false
+        var finalBytes: Int64 = 0
+        var statusCode: Int = 0
+    }
+
+    private let lock = NSLock()
+    private var entries: [Int: Entry] = [:]
+
+    func register(
+        taskID: Int,
+        destinationURL: URL,
+        onProgress: (@Sendable (Int64, Int64) -> Void)?,
+        onComplete: @escaping (Int, Bool, Int64) -> Void
+    ) {
+        lock.withLock {
+            entries[taskID] = Entry(destinationURL: destinationURL, onProgress: onProgress, onComplete: onComplete)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let cb: (@Sendable (Int64, Int64) -> Void)? = lock.withLock {
+            entries[downloadTask.taskIdentifier]?.onProgress
+        }
+        let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : 0
+        cb?(totalBytesWritten, expected)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let statusCode = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        let dest: URL? = lock.withLock {
+            guard var entry = entries[downloadTask.taskIdentifier] else { return nil }
+            entry.statusCode = statusCode
+            entries[downloadTask.taskIdentifier] = entry
+            return entry.destinationURL
+        }
+        guard let dest, (200..<300).contains(statusCode) else { return }
+        let fm = FileManager.default
+        try? fm.removeItem(at: dest)
+        do {
+            try fm.moveItem(at: location, to: dest)
+            let sz = ((try? fm.attributesOfItem(atPath: dest.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            lock.withLock {
+                if var entry = entries[downloadTask.taskIdentifier] {
+                    entry.moved = true
+                    entry.finalBytes = sz
+                    entries[downloadTask.taskIdentifier] = entry
+                }
+            }
+        } catch {
+            // Best effort; didCompleteWithError will report moved == false
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        let entry: Entry? = lock.withLock {
+            entries.removeValue(forKey: task.taskIdentifier)
+        }
+        guard let entry else { return }
+        let status = entry.statusCode != 0 ? entry.statusCode : ((task.response as? HTTPURLResponse)?.statusCode ?? 0)
+        if error != nil {
+            entry.onComplete(status, false, 0)
+        } else {
+            entry.onComplete(status, entry.moved, entry.finalBytes)
+        }
     }
 }

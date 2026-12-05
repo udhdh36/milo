@@ -13,8 +13,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"milo.nexusai/daemon/internal/proto"
@@ -78,9 +80,12 @@ type TurnRequest struct {
 }
 
 type StreamCallbacks struct {
-	OnTextDelta     func(delta string)
-	OnThinkingDelta func(delta string)
-	OnProcessStep   func(step proto.BotProcessStep)
+	// OnModelConnected fires at most once per RunTurn as soon as the model/CLI
+	// connection handshake succeeds (HTTP 200 OK or CLI session/init ready).
+	OnModelConnected func()
+	OnTextDelta      func(delta string)
+	OnThinkingDelta  func(delta string)
+	OnProcessStep    func(step proto.BotProcessStep)
 	// OnAttachment reports a model-produced image, video, or file attachment published during this turn.
 	OnAttachment   func(att proto.Attachment)
 	OnSessionBound func(providerSessionID string)
@@ -311,7 +316,7 @@ func resolveExistingWorkdir(preferred string) string {
 			}
 		}
 	}
-	if cwd, err := os.Getwd(); err == nil && cwd != "" {
+	if cwd, err := os.Getwd(); err == nil && cwd != "" && cwd != "/" {
 		if st, err2 := os.Stat(cwd); err2 == nil && st.IsDir() {
 			return cwd
 		}
@@ -325,17 +330,24 @@ func resolveExistingWorkdir(preferred string) string {
 }
 
 var (
-	secretsMu      sync.RWMutex
-	runtimeSecrets = map[string]SecretConfig{}
+	secretsMu       sync.RWMutex
+	runtimeSecrets  = map[string]SecretConfig{}
+	secretsRevision atomic.Uint64
 )
+
+func currentSecretsRevision() uint64 {
+	return secretsRevision.Load()
+}
 
 func SetRuntimeSecrets(m map[string]SecretConfig) {
 	secretsMu.Lock()
-	defer secretsMu.Unlock()
 	runtimeSecrets = make(map[string]SecretConfig, len(m))
 	for k, v := range m {
 		runtimeSecrets[k] = v
 	}
+	secretsMu.Unlock()
+	secretsRevision.Add(1)
+	InvalidateBinaryCache()
 }
 
 func getRuntimeSecret(provider string) SecretConfig {
@@ -405,29 +417,176 @@ func setEnvDedup(env []string, key, val string) []string {
 	return append(env, prefix+val)
 }
 
+func sortedNvmBinDirs(home string) []string {
+	if home == "" {
+		return nil
+	}
+	dirs, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin"))
+	if err != nil || len(dirs) == 0 {
+		return nil
+	}
+	parseVer := func(dir string) [3]int {
+		verDir := filepath.Base(filepath.Dir(dir))
+		verDir = strings.TrimPrefix(strings.TrimPrefix(verDir, "v"), "V")
+		parts := strings.Split(verDir, ".")
+		var out [3]int
+		for i := 0; i < len(parts) && i < 3; i++ {
+			if n, pErr := strconv.Atoi(parts[i]); pErr == nil {
+				out[i] = n
+			}
+		}
+		return out
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		a, b := parseVer(dirs[i]), parseVer(dirs[j])
+		for k := 0; k < 3; k++ {
+			if a[k] != b[k] {
+				return a[k] > b[k]
+			}
+		}
+		return dirs[i] > dirs[j]
+	})
+	return dirs
+}
+
+const (
+	binEnvCacheTTL     = 60 * time.Second
+	versionCacheTTL    = 10 * time.Minute
+)
+
+type cachedBinDirsEntry struct {
+	dirs []string
+	exp  time.Time
+}
+
+type cachedBinaryEntry struct {
+	path string
+	exp  time.Time
+}
+
+type cachedVersionEntry struct {
+	ver   string
+	mtime int64
+	size  int64
+	exp   time.Time
+}
+
+var (
+	binCacheMu       sync.RWMutex
+	binDirsCache     = map[string]cachedBinDirsEntry{}
+	findBinaryCache  = map[string]cachedBinaryEntry{}
+	mergedPathCache  = map[string]cachedBinaryEntry{}
+	versionCacheMu   sync.RWMutex
+	versionCache     = map[string]cachedVersionEntry{}
+)
+
+// InvalidateBinaryCache clears cached PATH/binary/version discovery entries (e.g. after CLI updates or config changes).
+func InvalidateBinaryCache() {
+	binCacheMu.Lock()
+	clear(binDirsCache)
+	clear(findBinaryCache)
+	clear(mergedPathCache)
+	binCacheMu.Unlock()
+
+	versionCacheMu.Lock()
+	clear(versionCache)
+	versionCacheMu.Unlock()
+}
+
+func commonUserBinDirs(home string) []string {
+	now := time.Now()
+	binCacheMu.RLock()
+	if ent, ok := binDirsCache[home]; ok && now.Before(ent.exp) {
+		dirs := ent.dirs
+		binCacheMu.RUnlock()
+		return dirs
+	}
+	binCacheMu.RUnlock()
+
+	dirs := []string{
+		filepath.Join(home, ".local", "bin"),
+		filepath.Join(home, ".opencode", "bin"),
+		"/opt/homebrew/bin",
+		"/opt/homebrew/sbin",
+		"/usr/local/bin",
+		"/usr/local/go/bin",
+		filepath.Join(home, "go", "bin"),
+		filepath.Join(home, ".bun", "bin"),
+		filepath.Join(home, ".cargo", "bin"),
+		filepath.Join(home, ".volta", "bin"),
+		filepath.Join(home, ".npm-global", "bin"),
+		filepath.Join(home, ".local", "share", "pnpm"),
+		filepath.Join(home, ".yarn", "bin"),
+		filepath.Join(home, ".config", "yarn", "global", "node_modules", ".bin"),
+		filepath.Join(home, ".local", "share", "mise", "shims"),
+		filepath.Join(home, ".asdf", "shims"),
+		filepath.Join(home, ".local", "share", "fnm", "aliases", "default", "bin"),
+		filepath.Join(home, ".fnm", "aliases", "default", "bin"),
+		"/home/linuxbrew/.linuxbrew/bin",
+		"/snap/bin",
+		filepath.Join(home, ".nix-profile", "bin"),
+		"/nix/var/nix/profiles/default/bin",
+	}
+	dirs = append(dirs, sortedNvmBinDirs(home)...)
+	dirs = append(dirs, "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+	binCacheMu.Lock()
+	if len(binDirsCache) > 32 {
+		clear(binDirsCache)
+	}
+	binDirsCache[home] = cachedBinDirsEntry{dirs: dirs, exp: now.Add(binEnvCacheTTL)}
+	binCacheMu.Unlock()
+	return dirs
+}
+
+func mergedEnrichedPath(home, curPath string) string {
+	key := home + "\x00" + curPath
+	now := time.Now()
+	binCacheMu.RLock()
+	if ent, ok := mergedPathCache[key]; ok && now.Before(ent.exp) {
+		p := ent.path
+		binCacheMu.RUnlock()
+		return p
+	}
+	binCacheMu.RUnlock()
+
+	extraBins := commonUserBinDirs(home)
+	seen := make(map[string]struct{}, len(extraBins)+16)
+	merged := make([]string, 0, len(extraBins)+16)
+	// Preserve caller's active PATH precedence (e.g. active nvm/venv/conda/custom shims) first,
+	// then append enriched macOS/Linux user/system bin directories for systemd/GUI environments.
+	for _, p := range strings.Split(curPath, string(os.PathListSeparator)) {
+		if p != "" {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				merged = append(merged, p)
+			}
+		}
+	}
+	for _, p := range extraBins {
+		if p != "" {
+			if _, ok := seen[p]; !ok {
+				seen[p] = struct{}{}
+				merged = append(merged, p)
+			}
+		}
+	}
+	res := strings.Join(merged, string(os.PathListSeparator))
+	binCacheMu.Lock()
+	if len(mergedPathCache) > 64 {
+		clear(mergedPathCache)
+	}
+	mergedPathCache[key] = cachedBinaryEntry{path: res, exp: now.Add(binEnvCacheTTL)}
+	binCacheMu.Unlock()
+	return res
+}
+
 // EnrichedEnv returns os.Environ() augmented with common macOS/Linux user bin paths
 // and stripped of nested harness variables so child CLIs spawn cleanly.
 // Deliberately does NOT inject provider API keys so user terminals, scripts, sandboxes,
 // and unrelated subprocesses never receive stored API credentials.
 func EnrichedEnv() []string {
 	home, _ := os.UserHomeDir()
-	extraBins := []string{
-		filepath.Join(home, ".local", "bin"),
-		"/opt/homebrew/bin",
-		"/opt/homebrew/sbin",
-		"/usr/local/bin",
-		filepath.Join(home, ".bun", "bin"),
-		filepath.Join(home, ".cargo", "bin"),
-		filepath.Join(home, ".volta", "bin"),
-		filepath.Join(home, ".npm-global", "bin"),
-		"/usr/bin",
-		"/bin",
-		"/usr/sbin",
-		"/sbin",
-	}
-	if nvmBins, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin")); err == nil {
-		extraBins = append(extraBins, nvmBins...)
-	}
 	raw := os.Environ()
 	out := make([]string, 0, len(raw)+4)
 	curPath := ""
@@ -441,21 +600,7 @@ func EnrichedEnv() []string {
 		}
 		out = append(out, kv)
 	}
-	seen := map[string]bool{}
-	var merged []string
-	for _, p := range extraBins {
-		if p != "" && !seen[p] {
-			seen[p] = true
-			merged = append(merged, p)
-		}
-	}
-	for _, p := range strings.Split(curPath, string(os.PathListSeparator)) {
-		if p != "" && !seen[p] {
-			seen[p] = true
-			merged = append(merged, p)
-		}
-	}
-	out = setEnvDedup(out, "PATH", strings.Join(merged, string(os.PathListSeparator)))
+	out = setEnvDedup(out, "PATH", mergedEnrichedPath(home, curPath))
 	out = setEnvDedup(out, "NO_COLOR", "1")
 	out = setEnvDedup(out, "TERM", "dumb")
 	return out
@@ -490,51 +635,94 @@ func ProviderEnrichedEnv(provider string) []string {
 }
 
 func FindBinary(name string) string {
+	if strings.TrimSpace(name) == "" {
+		return ""
+	}
 	home, _ := os.UserHomeDir()
-	candidates := []string{
-		filepath.Join(home, ".local", "bin", name),
-		filepath.Join("/opt/homebrew/bin", name),
-		filepath.Join("/usr/local/bin", name),
-		filepath.Join(home, ".bun", "bin", name),
-		filepath.Join(home, ".cargo", "bin", name),
-		filepath.Join(home, ".volta", "bin", name),
-		filepath.Join(home, ".npm-global", "bin", name),
-	}
-	if nvmBins, err := filepath.Glob(filepath.Join(home, ".nvm", "versions", "node", "*", "bin", name)); err == nil {
-		candidates = append(candidates, nvmBins...)
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
-			return c
-		}
-	}
-	if p, err := exec.LookPath(name); err == nil {
+	pathEnv := os.Getenv("PATH")
+	cacheKey := home + "\x00" + pathEnv + "\x00" + name
+	now := time.Now()
+	binCacheMu.RLock()
+	if ent, ok := findBinaryCache[cacheKey]; ok && now.Before(ent.exp) {
+		p := ent.path
+		binCacheMu.RUnlock()
 		return p
 	}
-	return ""
+	binCacheMu.RUnlock()
+
+	found := ""
+	for _, dir := range commonUserBinDirs(home) {
+		if dir == "" {
+			continue
+		}
+		c := filepath.Join(dir, name)
+		if st, err := os.Stat(c); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
+			found = c
+			break
+		}
+	}
+	if found == "" {
+		if p, err := exec.LookPath(name); err == nil {
+			found = p
+		}
+	}
+
+	binCacheMu.Lock()
+	if len(findBinaryCache) > 256 {
+		clear(findBinaryCache)
+	}
+	findBinaryCache[cacheKey] = cachedBinaryEntry{path: found, exp: now.Add(binEnvCacheTTL)}
+	binCacheMu.Unlock()
+	return found
 }
 
 func probeVersion(ctx context.Context, bin string, args ...string) string {
 	if bin == "" {
 		return ""
 	}
-	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	var mtime, size int64
+	if st, err := os.Stat(bin); err == nil {
+		mtime = st.ModTime().UnixNano()
+		size = st.Size()
+	}
+	cacheKey := bin + "\x00" + strings.Join(args, "\x00")
+	now := time.Now()
+	versionCacheMu.RLock()
+	if ent, ok := versionCache[cacheKey]; ok && ent.mtime == mtime && ent.size == size && now.Before(ent.exp) {
+		v := ent.ver
+		versionCacheMu.RUnlock()
+		return v
+	}
+	versionCacheMu.RUnlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, bin, args...)
 	cmd.Env = EnrichedEnv()
 	cmd.Stdin = nil
 	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return "installed"
+	res := "installed"
+	if err == nil {
+		line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
+		if len(line) > 36 {
+			line = line[:36]
+		}
+		if line != "" {
+			res = line
+		}
 	}
-	line := strings.TrimSpace(strings.Split(string(out), "\n")[0])
-	if len(line) > 36 {
-		line = line[:36]
+	versionCacheMu.Lock()
+	if len(versionCache) > 64 {
+		clear(versionCache)
 	}
-	if line == "" {
-		return "installed"
+	versionCache[cacheKey] = cachedVersionEntry{
+		ver:   res,
+		mtime: mtime,
+		size:  size,
+		exp:   time.Now().Add(versionCacheTTL),
 	}
-	return line
+	versionCacheMu.Unlock()
+	return res
 }
 
 var (
@@ -1955,10 +2143,7 @@ func probeOllamaModels(ctx context.Context, baseURL string) ([]proto.ModelOption
 	if reqErr != nil {
 		return nil, u, false
 	}
-	ollamaClient := &http.Client{Timeout: 450 * time.Millisecond}
-	if strings.Contains(u, "127.0.0.1") || strings.Contains(u, "localhost") || strings.Contains(u, "[::1]") {
-		ollamaClient.Transport = &http.Transport{Proxy: nil}
-	}
+	ollamaClient := pooledHTTPClient(450*time.Millisecond, u+"/api/tags")
 	resp, err := ollamaClient.Do(req)
 	if err != nil {
 		return nil, u, false
@@ -1988,10 +2173,7 @@ func probeOllamaModels(ctx context.Context, baseURL string) ([]proto.ModelOption
 	out := make([]proto.ModelOption, len(names))
 	showCtx, showCancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer showCancel()
-	showClient := &http.Client{Timeout: 900 * time.Millisecond}
-	if ollamaClient.Transport != nil {
-		showClient.Transport = ollamaClient.Transport
-	}
+	showClient := pooledHTTPClient(900*time.Millisecond, u+"/api/show")
 	sem := make(chan struct{}, 6)
 	var swg sync.WaitGroup
 	for i, name := range names {
@@ -2095,15 +2277,28 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				plan := "未登录"
 				reset := "终端运行 claude auth login 或填入 API Key"
 				detail := ""
+				authMode := "Claude 账户"
+				cliDisplay := "Claude Code"
 				pct := 0
 				hasQuota := false
 				ver := ""
+				if bin != "" {
+					ver = CleanSemverString(probeVersion(ctx, bin, "--version"))
+					if ver == "" {
+						if prevSub, okPrev := prevByProvider["Claude"]; okPrev && prevSub.VersionLabel != "" && prevSub.VersionLabel != "installed" {
+							ver = CleanSemverString(prevSub.VersionLabel)
+						}
+					}
+				}
 				var quotaWindows []proto.QuotaWindow
 				if ok {
 					pct = 100
 					if authSt.LoggedIn && bin != "" {
-						ver = probeVersion(ctx, bin, "--version")
-						label = fmt.Sprintf("claude (%s)", ver)
+						if ver != "" {
+							label = fmt.Sprintf("claude (%s)", ver)
+						} else {
+							label = "claude (installed)"
+						}
 						plan = "CLI"
 						if authSt.SubscriptionType != "" {
 							plan = formatClaudePlanLabel(authSt.SubscriptionType, "")
@@ -2135,6 +2330,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 						if bin == "" || !authSt.LoggedIn {
 							label = "Anthropic API 直连"
 							plan = "API"
+							authMode = "API Key"
 							reset = "Anthropic 按需计量 · 无固定窗口上限"
 							detail = "Anthropic API Key"
 							pct = 100
@@ -2152,6 +2348,10 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 						enabled = prevOn
 					}
 				}
+				latestVer, updStatus := "", ""
+				if bin != "" {
+					latestVer, updStatus = CachedCLIUpdateInfo("Claude", ver)
+				}
 				sub = proto.ProviderSubscription{
 					Provider:               "Claude",
 					CLILabel:               label,
@@ -2168,6 +2368,10 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					AuthDetail:             detail,
 					HasAPIKey:              hasKey,
 					BaseURL:                sec.BaseURL,
+					AuthMode:               authMode,
+					CLIDisplayName:         cliDisplay,
+					LatestVersion:          latestVer,
+					UpdateStatus:           updStatus,
 				}
 				if ok || bin != "" {
 					models = probeClaudeLiveModels(ctx, bin, home, effectiveAPIKey("Claude", "ANTHROPIC_API_KEY"), sec.BaseURL, ok)
@@ -2193,16 +2397,29 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				plan := "未登录"
 				reset := "运行 codex login 或填入 OpenAI API Key"
 				detail := ""
+				authMode := "ChatGPT 账户"
+				cliDisplay := "Codex CLI"
 				pct := 0
 				hasQuota := false
 				ver := ""
+				if bin != "" {
+					ver = CleanSemverString(probeVersion(ctx, bin, "--version"))
+					if ver == "" {
+						if prevSub, okPrev := prevByProvider["ChatGPT"]; okPrev && prevSub.VersionLabel != "" && prevSub.VersionLabel != "installed" {
+							ver = CleanSemverString(prevSub.VersionLabel)
+						}
+					}
+				}
 				var quotaWindows []proto.QuotaWindow
 				var liveCodexModels []proto.ModelOption
 				if ok {
 					pct = 100
 					if bin != "" && hasAuthFile {
-						ver = probeVersion(ctx, bin, "--version")
-						label = fmt.Sprintf("codex (%s)", ver)
+						if ver != "" {
+							label = fmt.Sprintf("codex (%s)", ver)
+						} else {
+							label = "codex (installed)"
+						}
 						plan = "CLI"
 						reset = "本地 Codex 订阅直连"
 						detail = "ChatGPT CLI"
@@ -2229,17 +2446,12 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 								plan = CompactPlanLabel("ChatGPT", prevSub.PlanLabel)
 							}
 						}
-						if ver == "installed" {
-							if prevSub, okPrev := prevByProvider["ChatGPT"]; okPrev && prevSub.VersionLabel != "" && prevSub.VersionLabel != "installed" {
-								ver = prevSub.VersionLabel
-								label = fmt.Sprintf("codex (%s)", ver)
-							}
-						}
 					}
 					if hasKey {
 						if bin == "" || !hasAuthFile {
 							label = "OpenAI API 直连"
 							plan = "API"
+							authMode = "API Key"
 							reset = "OpenAI 按需计量 · 无固定窗口上限"
 							detail = "OpenAI API Key"
 							pct = 100
@@ -2257,6 +2469,10 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 						enabled = prevOn
 					}
 				}
+				latestVer, updStatus := "", ""
+				if bin != "" {
+					latestVer, updStatus = CachedCLIUpdateInfo("ChatGPT", ver)
+				}
 				sub = proto.ProviderSubscription{
 					Provider:               "ChatGPT",
 					CLILabel:               label,
@@ -2273,6 +2489,10 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					AuthDetail:             detail,
 					HasAPIKey:              hasKey,
 					BaseURL:                sec.BaseURL,
+					AuthMode:               authMode,
+					CLIDisplayName:         cliDisplay,
+					LatestVersion:          latestVer,
+					UpdateStatus:           updStatus,
 				}
 				if len(liveCodexModels) > 0 {
 					models = liveCodexModels
@@ -2293,20 +2513,35 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				hasAgyAuth := pathExists(filepath.Join(home, ".gemini", "antigravity")) ||
 					pathExists(filepath.Join(home, ".gemini", "antigravity-cli")) ||
 					pathExists(filepath.Join(home, ".t3", "userdata", "providers", "antigravity")) ||
-					fileSize(filepath.Join(home, ".gemini", "google_accounts.json")) > 5
-				hasGeminiAuth := fileSize(filepath.Join(home, ".gemini", "google_accounts.json")) > 5
+					fileSize(filepath.Join(home, ".gemini", "google_accounts.json")) > 5 ||
+					fileSize(filepath.Join(home, ".gemini", "oauth_creds.json")) > 5
+				hasGeminiAuth := fileSize(filepath.Join(home, ".gemini", "google_accounts.json")) > 5 ||
+					fileSize(filepath.Join(home, ".gemini", "oauth_creds.json")) > 5
 				ok := hasKey || (agyBin != "" && hasAgyAuth) || (geminiBin != "" && hasGeminiAuth)
 				bin := agyBin
+				cliDisplay := "agy CLI"
 				if bin == "" {
 					bin = geminiBin
+					if geminiBin != "" {
+						cliDisplay = "Gemini CLI"
+					}
 				}
 				label := "Antigravity / Gemini (未登录)"
 				plan := "未登录"
 				reset := "登录 Antigravity / Gemini CLI 或填入 Gemini API Key"
 				detail := ""
+				authMode := "Google 账户"
 				pct := 0
 				hasQuota := false
 				ver := ""
+				if bin != "" {
+					ver = CleanSemverString(probeVersion(ctx, bin, "--version"))
+					if ver == "" {
+						if prevSub, okPrev := prevByProvider["Antigravity"]; okPrev && prevSub.VersionLabel != "" && prevSub.VersionLabel != "installed" {
+							ver = CleanSemverString(prevSub.VersionLabel)
+						}
+					}
+				}
 				var quotaWindows []proto.QuotaWindow
 				var acpModels []proto.ModelOption
 				var agyUsage agyUsageResult
@@ -2315,8 +2550,11 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				if ok {
 					pct = 100
 					if agyBin != "" && hasAgyAuth {
-						ver = probeVersion(ctx, agyBin, "--version")
-						label = fmt.Sprintf("agy (%s)", ver)
+						if ver != "" {
+							label = fmt.Sprintf("agy (%s)", ver)
+						} else {
+							label = "agy (installed)"
+						}
 						plan = ""
 						reset = "本地 Antigravity CLI"
 
@@ -2352,12 +2590,6 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 								plan = CompactPlanLabel("Antigravity", prevSub.PlanLabel)
 							}
 						}
-						if ver == "installed" {
-							if prevSub, okPrev := prevByProvider["Antigravity"]; okPrev && prevSub.VersionLabel != "" && prevSub.VersionLabel != "installed" {
-								ver = prevSub.VersionLabel
-								label = fmt.Sprintf("agy (%s)", ver)
-							}
-						}
 						if len(acpInfo.Models) > 0 {
 							acpModels = acpInfo.Models
 							if gotAgyUsage && agyUsage.HasThirdPartyQuota && agyUsage.ThirdPartyWeekPct == 0 {
@@ -2369,12 +2601,14 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 								}
 							}
 						} else if !hasAgyAuth || ok {
-							// Keep unused agyBin check happy
 							_ = agyBin
 						}
 					} else if geminiBin != "" && hasGeminiAuth {
-						ver = probeVersion(ctx, geminiBin, "--version")
-						label = fmt.Sprintf("gemini (%s)", ver)
+						if ver != "" {
+							label = fmt.Sprintf("gemini (%s)", ver)
+						} else {
+							label = "gemini (installed)"
+						}
 						plan = "CLI"
 						reset = "本地 Gemini CLI 已就绪"
 					}
@@ -2382,6 +2616,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 						if ver == "" {
 							label = "Gemini API 直连"
 							plan = "API"
+							authMode = "API Key"
 							reset = "Gemini 按需计量 · 无固定窗口上限"
 							detail = "Gemini API Key"
 							hasQuota = false
@@ -2399,6 +2634,10 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 						enabled = prevOn
 					}
 				}
+				latestVer, updStatus := "", ""
+				if bin != "" {
+					latestVer, updStatus = CachedCLIUpdateInfo("Antigravity", ver)
+				}
 				sub = proto.ProviderSubscription{
 					Provider:               "Antigravity",
 					CLILabel:               label,
@@ -2415,6 +2654,10 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					AuthDetail:             detail,
 					HasAPIKey:              hasKey,
 					BaseURL:                sec.BaseURL,
+					AuthMode:               authMode,
+					CLIDisplayName:         cliDisplay,
+					LatestVersion:          latestVer,
+					UpdateStatus:           updStatus,
 				}
 				if len(acpModels) > 0 {
 					models = acpModels
@@ -2432,18 +2675,29 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 				var ok bool
 				models, ok = discoverOpenCodeModels(ctx, bin)
 				label := "opencode (未安装)"
-				plan := "未安装"
+				plan := "免费"
 				reset := "安装 opencode CLI 后自动可用"
 				detail := ""
 				pct := 0
 				hasQuota := false
 				ver := ""
+				var ocUsage *proto.ProviderUsageStats
+				if bin != "" {
+					ver = CleanSemverString(probeVersion(ctx, bin, "--version"))
+				}
 				if ok && bin != "" {
 					pct = 100
-					ver = probeVersion(ctx, bin, "--version")
-					label = fmt.Sprintf("opencode (%s)", ver)
+					if ver != "" {
+						label = fmt.Sprintf("opencode (%s)", ver)
+					} else {
+						label = "opencode (installed)"
+					}
 					plan = "免费"
-					if stLabel := probeOpenCodeStats(ctx, bin); stLabel != "" {
+					if stats, hasStats := ProbeOpenCodeUsageStats(ctx, bin, time.Now()); hasStats {
+						cp := stats
+						ocUsage = &cp
+						reset = fmt.Sprintf("本月 %s Tokens", formatTokenCompact(stats.Month.Tokens))
+					} else if stLabel := probeOpenCodeStats(ctx, bin); stLabel != "" {
 						reset = stLabel
 					} else {
 						reset = "OpenCode 免费模型 · 按需可用"
@@ -2456,6 +2710,10 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					if prevOn, had := prevInstalledEnabled["OpenCode"]; had {
 						enabled = prevOn
 					}
+				}
+				latestVer, updStatus := "", ""
+				if bin != "" {
+					latestVer, updStatus = CachedCLIUpdateInfo("OpenCode", ver)
 				}
 				sub = proto.ProviderSubscription{
 					Provider:               "OpenCode",
@@ -2470,6 +2728,11 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					BinaryPath:             bin,
 					VersionLabel:           ver,
 					AuthDetail:             detail,
+					AuthMode:               "本地 CLI",
+					CLIDisplayName:         "OpenCode",
+					LatestVersion:          latestVer,
+					UpdateStatus:           updStatus,
+					UsageStats:             ocUsage,
 				}
 
 			case "DeepSeek":
@@ -2486,9 +2749,10 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					models, ok = discoverDeepSeekModels(apiKey)
 				}
 				label := "DeepSeek API (未配置)"
-				plan := "未配置"
-				reset := "填入 DEEPSEEK_API_KEY 后可用"
+				plan := "API"
+				reset := "未连接 API"
 				detail := ""
+				balanceLabel := ""
 				pct := 0
 				hasQuota := false
 				if ok && apiKey != "" {
@@ -2498,6 +2762,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					avail, balLabel := probeDeepSeekBalance(ctx, apiKey)
 					if balLabel != "" {
 						reset = balLabel
+						balanceLabel = strings.TrimSpace(strings.TrimPrefix(balLabel, "账户余额"))
 						if !avail {
 							pct = 0
 						}
@@ -2526,6 +2791,8 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 					AuthDetail:             detail,
 					HasAPIKey:              apiKey != "",
 					BaseURL:                sec.BaseURL,
+					AuthMode:               "API Key",
+					BalanceLabel:           balanceLabel,
 				}
 			}
 
@@ -2569,6 +2836,8 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 			Authenticated:          true,
 			HasQuotaWindow:         false,
 			BaseURL:                ollamaURL,
+			AuthMode:               "本地 Ollama",
+			CLIDisplayName:         "Ollama",
 		})
 		catalog = append(catalog, ollamaModels...)
 	}
@@ -2616,6 +2885,7 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 			HasQuotaWindow:         false,
 			HasAPIKey:              strings.TrimSpace(customSec.APIKey) != "",
 			BaseURL:                customSec.BaseURL,
+			AuthMode:               "API Key",
 		})
 	}
 
@@ -2635,6 +2905,122 @@ func ProbeSubscriptionsAndCatalogWithOptions(ctx context.Context, prev []proto.P
 	catalogMu.Unlock()
 
 	return subsOut, catalog
+}
+
+// ProbeSingleProviderUsage refreshes real-time quota/balance/usage ONLY for the single
+// provider that was actually used on a turn, avoiding spawning 15+ unrelated CLI/Keychain/ACP
+// subprocesses across all providers after every turn.
+func ProbeSingleProviderUsage(ctx context.Context, provider string, prev proto.ProviderSubscription) (proto.ProviderSubscription, bool) {
+	p := strings.TrimSpace(provider)
+	if p == "" {
+		return prev, false
+	}
+	home, _ := os.UserHomeDir()
+	updated := prev
+	switch p {
+	case "Claude":
+		if !prev.Authenticated || prev.AuthMode == "API Key" {
+			return prev, false
+		}
+		cRes := probeClaudeUsage(ctx, home, prev.VersionLabel)
+		if cRes.PlanLabel != "" {
+			updated.PlanLabel = CompactPlanLabel("Claude", cRes.PlanLabel)
+		}
+		if cRes.HasQuota {
+			updated.HasQuotaWindow = true
+			updated.WindowRemainingPercent = cRes.RemainingPct
+			updated.WindowResetLabel = cRes.ResetLabel
+			updated.AuthDetail = cRes.Detail
+			if prev.HasAPIKey {
+				updated.AuthDetail = "已配 API Key · " + cRes.Detail
+			}
+			updated.QuotaWindows = cRes.Windows
+			return updated, true
+		}
+		return updated, cRes.PlanLabel != "" && updated.PlanLabel != prev.PlanLabel
+
+	case "ChatGPT":
+		bin := prev.BinaryPath
+		if bin == "" {
+			bin = FindBinary("codex")
+		}
+		if bin == "" || prev.AuthMode == "API Key" {
+			return prev, false
+		}
+		uRes := probeCodexUsage(ctx, bin)
+		if uRes.PlanLabel != "" {
+			updated.PlanLabel = CompactPlanLabel("ChatGPT", uRes.PlanLabel)
+		}
+		if uRes.HasQuota {
+			updated.HasQuotaWindow = true
+			updated.WindowRemainingPercent = uRes.RemainingPct
+			updated.WindowResetLabel = uRes.ResetLabel
+			updated.AuthDetail = uRes.Detail
+			if prev.HasAPIKey {
+				updated.AuthDetail = "已配 API Key · " + uRes.Detail
+			}
+			updated.QuotaWindows = uRes.Windows
+			return updated, true
+		}
+		return updated, uRes.PlanLabel != "" && updated.PlanLabel != prev.PlanLabel
+
+	case "Antigravity":
+		agyBin := FindBinary("agy")
+		if agyBin == "" || prev.AuthMode == "API Key" {
+			return prev, false
+		}
+		if agyUsage, ok := probeAgyUsage(ctx, agyBin); ok && agyUsage.HasQuota {
+			updated.HasQuotaWindow = true
+			updated.WindowRemainingPercent = agyUsage.RemainingPct
+			updated.WindowResetLabel = agyUsage.ResetLabel
+			updated.QuotaWindows = agyUsage.Windows
+			updated.AuthDetail = "Antigravity 实时用量"
+			return updated, true
+		}
+		return prev, false
+
+	case "DeepSeek":
+		apiKey := effectiveAPIKey("DeepSeek", "DEEPSEEK_API_KEY")
+		if apiKey == "" {
+			return prev, false
+		}
+		avail, balLabel := probeDeepSeekBalance(ctx, apiKey)
+		if balLabel == "" {
+			return prev, false
+		}
+		updated.WindowResetLabel = balLabel
+		updated.BalanceLabel = strings.TrimSpace(strings.TrimPrefix(balLabel, "账户余额"))
+		if avail {
+			updated.WindowRemainingPercent = 100
+		} else {
+			updated.WindowRemainingPercent = 0
+		}
+		return updated, true
+
+	case "OpenCode":
+		bin := prev.BinaryPath
+		if bin == "" {
+			bin = FindBinary("opencode")
+		}
+		if bin == "" {
+			return prev, false
+		}
+		if stats, hasStats := ProbeOpenCodeUsageStats(ctx, bin, time.Now()); hasStats {
+			cp := stats
+			updated.UsageStats = &cp
+			updated.WindowResetLabel = fmt.Sprintf("本月 %s Tokens", formatTokenCompact(stats.Month.Tokens))
+			return updated, true
+		}
+		if stLabel := probeOpenCodeStats(ctx, bin); stLabel != "" {
+			updated.WindowResetLabel = stLabel
+			return updated, true
+		}
+		return prev, false
+
+	default:
+		// Ollama / Custom / local endpoints have no remote quota windows to re-probe.
+		return prev, false
+	}
 }
 
 func startProcessGroupCmd(ctx context.Context, provider, bin string, args []string, workdir string, extraEnv ...string) (*exec.Cmd, io.ReadCloser, io.ReadCloser, func(), error) {
@@ -2744,8 +3130,56 @@ func resolveDeepSeekAPIModel(model string) string {
 	return trimmed
 }
 
+// wrapCallbacksForModelConnected guarantees OnModelConnected fires at most once per
+// RunTurn as soon as the provider confirms connection (explicitly on HTTP 200 / handshake,
+// or right before the first valid session bind / thinking / step / text signal).
+func wrapCallbacksForModelConnected(cb StreamCallbacks) StreamCallbacks {
+	if cb.OnModelConnected == nil {
+		return cb
+	}
+	orig := cb
+	var once sync.Once
+	fire := func() {
+		once.Do(orig.OnModelConnected)
+	}
+	wrapped := orig
+	wrapped.OnModelConnected = fire
+	wrapped.OnSessionBound = func(psid string) {
+		fire()
+		if orig.OnSessionBound != nil {
+			orig.OnSessionBound(psid)
+		}
+	}
+	wrapped.OnThinkingDelta = func(delta string) {
+		if delta != "" {
+			fire()
+		}
+		if orig.OnThinkingDelta != nil {
+			orig.OnThinkingDelta(delta)
+		}
+	}
+	wrapped.OnTextDelta = func(delta string) {
+		if delta != "" {
+			fire()
+		}
+		if orig.OnTextDelta != nil {
+			orig.OnTextDelta(delta)
+		}
+	}
+	wrapped.OnProcessStep = func(step proto.BotProcessStep) {
+		if !step.IsWarning {
+			fire()
+		}
+		if orig.OnProcessStep != nil {
+			orig.OnProcessStep(step)
+		}
+	}
+	return wrapped
+}
+
 // RunTurn executes a prompt using the selected real provider CLI/API and streams tokens & tool steps.
 func RunTurn(ctx context.Context, req TurnRequest, cb StreamCallbacks) TurnResult {
+	cb = wrapCallbacksForModelConnected(cb)
 	start := time.Now()
 	if strings.TrimSpace(req.Prompt) == "" && len(req.Attachments) > 0 {
 		var names []string
@@ -2784,7 +3218,7 @@ func RunTurn(ctx context.Context, req TurnRequest, cb StreamCallbacks) TurnResul
 			} else if k := effectiveAPIKey("Claude", "ANTHROPIC_API_KEY"); k != "" {
 				res = runOpenAICompatSSE(ctx, clBase+"/v1/messages", k, clAPIModel, attemptReq, cb, true)
 			} else {
-				lastErr = errors.New("Claude 未配置：请在 设置 -> CLI 订阅 登录 claude CLI 或填入 Anthropic API Key")
+				lastErr = errors.New("Claude 未配置：请在 设置 -> 提供商与用量 登录 claude CLI 或填入 Anthropic API Key")
 				continue
 			}
 
@@ -2801,7 +3235,7 @@ func RunTurn(ctx context.Context, req TurnRequest, cb StreamCallbacks) TurnResul
 			} else if k := effectiveAPIKey("ChatGPT", "OPENAI_API_KEY"); k != "" {
 				res = runOpenAICompatSSE(ctx, oaBase+"/chat/completions", k, oaAPIModel, attemptReq, cb, false)
 			} else {
-				lastErr = errors.New("ChatGPT/Codex 未配置：请在 设置 -> CLI 订阅 登录 codex CLI 或填入 OpenAI API Key")
+				lastErr = errors.New("ChatGPT/Codex 未配置：请在 设置 -> 提供商与用量 登录 codex CLI 或填入 OpenAI API Key")
 				continue
 			}
 
@@ -2838,7 +3272,7 @@ func RunTurn(ctx context.Context, req TurnRequest, cb StreamCallbacks) TurnResul
 				model := resolveDeepSeekAPIModel(attemptReq.Model)
 				res = runOpenAICompatSSE(ctx, dsBase+"/chat/completions", key, model, attemptReq, cb, false)
 			} else {
-				lastErr = errors.New("DeepSeek API 未配置：请在 设置 -> 订阅与额度 填入 DEEPSEEK_API_KEY")
+				lastErr = errors.New("DeepSeek API 未配置：请在 设置 -> 提供商与用量 填入 DEEPSEEK_API_KEY")
 				continue
 			}
 
@@ -2887,7 +3321,7 @@ func RunTurn(ctx context.Context, req TurnRequest, cb StreamCallbacks) TurnResul
 	}
 
 	if lastErr == nil {
-		lastErr = errors.New("未找到可用的本地 CLI 或 API 通道，请在 设置 -> CLI 订阅 中配置")
+		lastErr = errors.New("未找到可用的本地 CLI 或 API 通道，请在 设置 -> 提供商与用量 中配置")
 	}
 	return TurnResult{
 		DurationMs: time.Since(start).Milliseconds(),
@@ -3227,22 +3661,23 @@ func runClaudeOnce(ctx context.Context, bin string, req TurnRequest, useModel bo
 		if line == "" {
 			continue
 		}
-		if streamedViaPartial && isClaudeTextBlockStart(line) && full.Len() > 0 && !strings.HasSuffix(full.String(), "\n") {
+		d, thinkD, lineSteps, foundSID, isPartial, isTextStart, isResult, subEvents := parseClaudeStreamLineUnified(
+			line, req.Model, activeClaudeSubagents, cb.OnSubagentEvent != nil,
+		)
+		if streamedViaPartial && isTextStart && full.Len() > 0 && !strings.HasSuffix(full.String(), "\n") {
 			full.WriteString("\n\n")
 			if cb.OnTextDelta != nil {
 				cb.OnTextDelta("\n\n")
 			}
 		}
-		d, thinkD, lineSteps, foundSID, isPartial := ParseClaudeStreamLineAllSteps(line)
-		isResult := !isPartial && isClaudeResultLine(line)
 		if foundSID != "" && foundSID != sid {
 			sid = foundSID
 			if cb.OnSessionBound != nil {
 				cb.OnSessionBound(sid)
 			}
 		}
-		if cb.OnSubagentEvent != nil {
-			for _, subEv := range ParseClaudeSubagentEvents(line, req.Model, activeClaudeSubagents) {
+		if cb.OnSubagentEvent != nil && len(subEvents) > 0 {
+			for _, subEv := range subEvents {
 				cb.OnSubagentEvent(subEv)
 			}
 		}
@@ -3369,8 +3804,14 @@ func ParseClaudeStreamLineDetailed(line string) (text string, thinking string, s
 	return txt, think, step, sid, partial
 }
 
-// ParseClaudeStreamLineAllSteps extracts text delta, thinking delta, ALL parallel tool_use/tool_result steps, and session_id from Claude stream-json.
-func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, steps []proto.BotProcessStep, sessionID string, isPartial bool) {
+// parseClaudeStreamLineUnified parses a Claude stream-json line in a SINGLE json.Unmarshal pass,
+// replacing 4 separate unmarshals per streaming token (text-block-start, step/delta, result, subagent).
+func parseClaudeStreamLineUnified(
+	line string,
+	model string,
+	activeSubagents map[string]bool,
+	wantSubagents bool,
+) (text string, thinking string, steps []proto.BotProcessStep, sessionID string, isPartial bool, isTextBlockStart bool, isResult bool, subEvents []SubagentEvent) {
 	var root struct {
 		Type      string `json:"type"`
 		Subtype   string `json:"subtype"`
@@ -3404,34 +3845,44 @@ func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, s
 		} `json:"message"`
 	}
 	if json.Unmarshal([]byte(line), &root) != nil {
-		return "", "", nil, "", false
+		return
 	}
 	sessionID = root.SessionID
 	if root.Type == "stream_event" && root.Event != nil {
-		if root.Event.Type == "content_block_start" && root.Event.ContentBlock != nil && root.Event.ContentBlock.Type == "tool_use" {
-			cb := root.Event.ContentBlock
-			st := EnrichToolStep(proto.BotProcessStep{
-				UID:           cb.ID,
-				Title:         "调用工具 · " + cb.Name,
-				Command:       cb.Name,
-				DurationLabel: "运行中",
-				Status:        "running",
-				ToolName:      cb.Name,
-			}, cb.Name, nil, nil)
-			return "", "", []proto.BotProcessStep{st}, sessionID, true
-		}
 		if root.Event.Delta != nil {
 			switch root.Event.Delta.Type {
 			case "text_delta":
-				return root.Event.Delta.Text, "", nil, sessionID, true
+				return root.Event.Delta.Text, "", nil, sessionID, true, false, false, nil
 			case "thinking_delta":
-				return "", root.Event.Delta.Thinking, nil, sessionID, true
+				return "", root.Event.Delta.Thinking, nil, sessionID, true, false, false, nil
 			}
 		}
+		if root.Event.Type == "content_block_start" && root.Event.ContentBlock != nil {
+			cb := root.Event.ContentBlock
+			if cb.Type == "text" {
+				return "", "", nil, sessionID, false, true, false, nil
+			}
+			if cb.Type == "tool_use" {
+				st := EnrichToolStep(proto.BotProcessStep{
+					UID:           cb.ID,
+					Title:         "调用工具 · " + cb.Name,
+					Command:       cb.Name,
+					DurationLabel: "运行中",
+					Status:        "running",
+					ToolName:      cb.Name,
+				}, cb.Name, nil, nil)
+				if wantSubagents && (strings.EqualFold(cb.Name, "Agent") || strings.EqualFold(cb.Name, "Task")) {
+					subEvents = ParseClaudeSubagentEvents(line, model, activeSubagents)
+				}
+				return "", "", []proto.BotProcessStep{st}, sessionID, true, false, false, subEvents
+			}
+		}
+		return "", "", nil, sessionID, false, false, false, nil
 	}
 	if root.Type == "assistant" && root.Message != nil {
 		var txt strings.Builder
 		var think strings.Builder
+		hasSubagentTool := false
 		for _, c := range root.Message.Content {
 			switch c.Type {
 			case "text":
@@ -3439,6 +3890,9 @@ func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, s
 			case "thinking":
 				think.WriteString(c.Thinking)
 			case "tool_use":
+				if wantSubagents && (strings.EqualFold(c.Name, "Agent") || strings.EqualFold(c.Name, "Task")) {
+					hasSubagentTool = true
+				}
 				cmdPreview := extractToolArgsPreview(c.Input, nil)
 				st := EnrichToolStep(proto.BotProcessStep{
 					UID:           c.ID,
@@ -3451,11 +3905,18 @@ func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, s
 				steps = append(steps, st)
 			}
 		}
-		return txt.String(), think.String(), steps, sessionID, false
+		if hasSubagentTool {
+			subEvents = ParseClaudeSubagentEvents(line, model, activeSubagents)
+		}
+		return txt.String(), think.String(), steps, sessionID, false, false, false, subEvents
 	}
 	if root.Type == "user" && root.Message != nil {
+		hasActiveSubResult := false
 		for _, c := range root.Message.Content {
 			if c.Type == "tool_result" {
+				if wantSubagents && len(activeSubagents) > 0 && activeSubagents[c.ToolUseID] {
+					hasActiveSubResult = true
+				}
 				dur := "已完成"
 				status := "completed"
 				if c.IsError {
@@ -3471,12 +3932,21 @@ func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, s
 				})
 			}
 		}
-		return "", "", steps, sessionID, false
+		if hasActiveSubResult {
+			subEvents = ParseClaudeSubagentEvents(line, model, activeSubagents)
+		}
+		return "", "", steps, sessionID, false, false, false, subEvents
 	}
-	if root.Type == "result" && root.Result != "" {
-		return root.Result, "", nil, sessionID, false
+	if root.Type == "result" {
+		return root.Result, "", nil, sessionID, false, false, true, nil
 	}
-	return "", "", nil, sessionID, false
+	return "", "", nil, sessionID, false, false, false, nil
+}
+
+// ParseClaudeStreamLineAllSteps extracts text delta, thinking delta, ALL parallel tool_use/tool_result steps, and session_id from Claude stream-json.
+func ParseClaudeStreamLineAllSteps(line string) (text string, thinking string, steps []proto.BotProcessStep, sessionID string, isPartial bool) {
+	text, thinking, steps, sessionID, isPartial, _, _, _ = parseClaudeStreamLineUnified(line, "", nil, false)
+	return
 }
 
 func isClaudeTextBlockStart(line string) bool {
@@ -4489,10 +4959,11 @@ func isReadOnlyToolName(name string) bool {
 	}
 }
 
-// ParseAgyACPUpdate parses a single ACP session/update payload for thought/text deltas and tool steps.
-func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step *proto.BotProcessStep) {
+// parseAgyACPUpdateFast decodes an ACP session/update payload once and reports whether secondary
+// media or subagent parsers even need to run (skipping 4-5 redundant json.Unmarshals on plain text tokens).
+func parseAgyACPUpdateFast(raw json.RawMessage) (text string, thinking string, step *proto.BotProcessStep, maybeMedia bool, maybeSubagent bool) {
 	var u struct {
-		SessionUpdate string `json:"sessionUpdate"`
+		SessionUpdate string          `json:"sessionUpdate"`
 		Content       json.RawMessage `json:"content"`
 		ToolCallID    string          `json:"toolCallId"`
 		Name          string          `json:"name"`
@@ -4509,7 +4980,7 @@ func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step 
 		} `json:"entries"`
 	}
 	if json.Unmarshal(raw, &u) != nil {
-		return "", "", nil
+		return "", "", nil, false, false
 	}
 	switch u.SessionUpdate {
 	case "agent_thought_chunk":
@@ -4517,16 +4988,27 @@ func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step 
 			Text string `json:"text"`
 		}
 		if json.Unmarshal(u.Content, &block) == nil {
-			return "", block.Text, nil
+			return "", block.Text, nil, false, false
 		}
 	case "agent_message_chunk":
-		var block struct {
-			Text string `json:"text"`
+		trimmed := bytes.TrimSpace(u.Content)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			var block struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			}
+			if json.Unmarshal(trimmed, &block) == nil {
+				isPlainText := block.Type == "" || block.Type == "text"
+				return block.Text, "", nil, !isPlainText, false
+			}
 		}
-		if json.Unmarshal(u.Content, &block) == nil {
-			return block.Text, "", nil
-		}
+		return "", "", nil, len(trimmed) > 0, false
 	case "tool_call", "tool_call_update":
+		isSub := strings.EqualFold(strings.TrimSpace(u.Name), "invoke_subagent") ||
+			strings.Contains(strings.ToLower(u.Title), "invoke_subagent") ||
+			bytes.Contains(raw, []byte("invoke_subagent"))
+		hasMedia := u.SessionUpdate == "tool_call_update" && len(u.Content) > 2 &&
+			(bytes.Contains(u.Content, []byte(`"image"`)) || bytes.Contains(u.Content, []byte(`"audio"`)) || bytes.Contains(u.Content, []byte(`"resource"`)))
 		argRaw := u.Args
 		if len(argRaw) == 0 {
 			argRaw = u.RawInput
@@ -4598,8 +5080,7 @@ func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step 
 			Status:        status,
 			ToolName:      u.Name,
 		}, u.Name, argRaw, nil)
-		step = &enriched
-		return "", "", step
+		return "", "", &enriched, hasMedia, isSub
 	case "plan":
 		if len(u.Entries) > 0 {
 			var sb strings.Builder
@@ -4624,79 +5105,99 @@ func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step 
 					Status:        "completed",
 					ToolKind:      "plan",
 					ToolName:      "plan",
-				}
+				}, false, false
 			}
 		}
 	}
-	return "", "", nil
+	return "", "", nil, false, false
+}
+
+// ParseAgyACPUpdate parses a single ACP session/update payload for thought/text deltas and tool steps.
+func ParseAgyACPUpdate(raw json.RawMessage) (text string, thinking string, step *proto.BotProcessStep) {
+	text, thinking, step, _, _ = parseAgyACPUpdateFast(raw)
+	return
 }
 
 func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallbacks) TurnResult {
+	res, retryCold := runAgyACPOnce(ctx, bin, req, cb, true)
+	if retryCold && ctx.Err() == nil {
+		res, _ = runAgyACPOnce(ctx, bin, req, cb, false)
+	}
+	return res
+}
+
+func runAgyACPOnce(ctx context.Context, bin string, req TurnRequest, cb StreamCallbacks, allowWarm bool) (TurnResult, bool) {
 	workdir := resolveExistingWorkdir(req.Workdir)
-	cmd, stdin, stdout, stderr, finishWatch, err := startProcessGroupCmdWithIO(ctx, "Antigravity", bin, []string{"acp"}, workdir, true)
+	w, warm, err := warmAgyACPPool.acquire(bin, workdir, allowWarm)
 	if err != nil {
-		return TurnResult{Error: err}
+		return TurnResult{Error: err}, false
 	}
-	defer finishWatch()
+	stopCancelWatch := w.watchTurnCancel(ctx)
+	defer stopCancelWatch()
 
-	errBuf := newCappedSafeBuffer(16 * 1024)
-	errDone := make(chan struct{})
-	go func() {
-		defer close(errDone)
-		_, _ = io.Copy(errBuf, stderr)
-	}()
-
-	writeRPC := func(id any, method string, params any) error {
-		msg := map[string]any{"jsonrpc": "2.0", "method": method, "params": params}
-		if id != nil {
-			msg["id"] = id
-		}
-		b, err := json.Marshal(msg)
-		if err != nil {
-			return err
-		}
-		_, err = stdin.Write(append(b, '\n'))
-		return err
-	}
-	writeResp := func(id json.RawMessage, result any) error {
-		msg := map[string]any{"jsonrpc": "2.0", "id": id, "result": result}
-		b, err := json.Marshal(msg)
-		if err != nil {
-			return err
-		}
-		_, err = stdin.Write(append(b, '\n'))
-		return err
-	}
-
-	if err := writeRPC(1, "initialize", map[string]any{
-		"protocolVersion":    1,
-		"clientCapabilities": map[string]any{},
-	}); err != nil {
-		_ = stdin.Close()
-		_ = cmd.Wait()
-		<-errDone
-		return TurnResult{Error: err}
-	}
-
-	const (
-		initID   = 1
-		loadID   = 2
-		newID    = 3
-		resumeID = 4
-		promptID = 10
+	var (
+		initID   int
+		loadID   int
+		newID    int
+		resumeID int
+		promptID int
 	)
 	var sessionID string
 	usedLoad := false
-	nextID := 20
 	promptSent := false
 	promptCompleted := false
 	acceptingTurnUpdates := false
-	supportsResume := false
 	pendingPromptSessionID := ""
 	pendingPromptWithHistory := false
 	pendingConfigAckIDs := make(map[int]bool)
 	pendingModelConfigID := 0
 	promptWithHistory := len(req.Messages) > 0 && len(req.ProviderSessionID) < 16
+	mcpServers := buildAgyMCPServersWithExternal(req.MiloMCP, req.ExternalMCPServers)
+
+	dispatchSessionOpen := func() error {
+		if len(req.ProviderSessionID) >= 16 && !strings.Contains(req.ProviderSessionID, " ") {
+			usedLoad = true
+			acceptingTurnUpdates = false
+			if w.supportsResume {
+				resumeID = w.allocID()
+				return w.writeRPC(resumeID, "session/resume", map[string]any{
+					"sessionId":  req.ProviderSessionID,
+					"cwd":        workdir,
+					"mcpServers": mcpServers,
+				})
+			}
+			loadID = w.allocID()
+			return w.writeRPC(loadID, "session/load", map[string]any{
+				"sessionId":  req.ProviderSessionID,
+				"cwd":        workdir,
+				"mcpServers": mcpServers,
+			})
+		}
+		acceptingTurnUpdates = false
+		newID = w.allocID()
+		return w.writeRPC(newID, "session/new", map[string]any{
+			"cwd":        workdir,
+			"mcpServers": mcpServers,
+		})
+	}
+
+	if warm && w.initialized {
+		if err := dispatchSessionOpen(); err != nil {
+			stopCancelWatch()
+			warmAgyACPPool.release(w, false)
+			return TurnResult{}, true
+		}
+	} else {
+		initID = w.allocID()
+		if err := w.writeRPC(initID, "initialize", map[string]any{
+			"protocolVersion":    1,
+			"clientCapabilities": map[string]any{},
+		}); err != nil {
+			stopCancelWatch()
+			warmAgyACPPool.release(w, false)
+			return TurnResult{Error: err}, false
+		}
+	}
 
 	sendPrompt := func(sid string, includeHistory bool) error {
 		promptText := req.Prompt
@@ -4712,7 +5213,8 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		}
 		acceptingTurnUpdates = true
 		promptSent = true
-		return writeRPC(promptID, "session/prompt", map[string]any{
+		promptID = w.allocID()
+		return w.writeRPC(promptID, "session/prompt", map[string]any{
 			"sessionId": sid,
 			"prompt": []map[string]any{
 				{"type": "text", "text": promptText},
@@ -4720,38 +5222,48 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		})
 	}
 
-	queueThoughtLevel := func(sid string, opt *proto.ModelOption) {
-		if eff := mapAgyEffort(CoerceEffortForOption(opt, req.ReasoningEffort)); eff != "" {
-			cfgID := nextID
-			nextID++
-			pendingConfigAckIDs[cfgID] = true
-			if err := writeRPC(cfgID, "session/set_config_option", map[string]any{
-				"sessionId": sid, "configId": "thought_level", "value": eff,
-			}); err != nil {
-				delete(pendingConfigAckIDs, cfgID)
-			}
+	queueThoughtLevelIfNeeded := func(sid string, opt *proto.ModelOption, currentThought string) {
+		eff := mapAgyEffort(CoerceEffortForOption(opt, req.ReasoningEffort))
+		if eff == "" || strings.EqualFold(strings.TrimSpace(currentThought), eff) {
+			return
+		}
+		cfgID := w.allocID()
+		pendingConfigAckIDs[cfgID] = true
+		if err := w.writeRPC(cfgID, "session/set_config_option", map[string]any{
+			"sessionId": sid, "configId": "thought_level", "value": eff,
+		}); err != nil {
+			delete(pendingConfigAckIDs, cfgID)
 		}
 	}
 
-	sendConfigureAndPrompt := func(sid string, includeHistory bool) error {
+	sendConfigureAndPrompt := func(sid string, includeHistory bool, sessionResRaw json.RawMessage) error {
 		agyOpt := ResolveModelOption("Antigravity", req.Model)
 		slug, _ := ResolveModelSlug("Antigravity", req.Model)
+		cfgOpts, curModel, curThought := extractACPConfigCurrentValues(sessionResRaw)
 		pendingPromptSessionID = sid
 		pendingPromptWithHistory = includeHistory
 		pendingModelConfigID = 0
-		if slug != "" {
-			cfgID := nextID
-			nextID++
+		if slug != "" && !strings.EqualFold(curModel, slug) {
+			cfgID := w.allocID()
 			pendingConfigAckIDs[cfgID] = true
 			pendingModelConfigID = cfgID
-			if err := writeRPC(cfgID, "session/set_config_option", map[string]any{
+			if err := w.writeRPC(cfgID, "session/set_config_option", map[string]any{
 				"sessionId": sid, "configId": "model", "value": slug,
 			}); err != nil {
 				delete(pendingConfigAckIDs, cfgID)
 				pendingModelConfigID = 0
 			}
 		} else {
-			queueThoughtLevel(sid, agyOpt)
+			effOpt := agyOpt
+			if spec := extractThoughtLevelSpec(cfgOpts); spec.Found && len(spec.Options) > 0 {
+				effs, defEff := normalizeAgyEfforts(spec)
+				effOpt = &proto.ModelOption{
+					Provider:         "Antigravity",
+					SupportedEfforts: effs,
+					DefaultEffort:    defEff,
+				}
+			}
+			queueThoughtLevelIfNeeded(sid, effOpt, curThought)
 		}
 		if len(pendingConfigAckIDs) == 0 {
 			return sendPrompt(sid, includeHistory)
@@ -4771,10 +5283,8 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 	if cb.OnSubagentEvent != nil {
 		agySubWatcher = newAgySubagentWatcher(req.Model, cb.OnSubagentEvent)
 	}
-	mcpServers := buildAgyMCPServersWithExternal(req.MiloMCP, req.ExternalMCPServers)
 
-	scanner := bufio.NewScanner(stdout)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	scanner := w.scanner
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -4803,15 +5313,17 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 				Update json.RawMessage `json:"update"`
 			}
 			if json.Unmarshal(env.Params, &p) == nil {
-				if agySubWatcher != nil {
+				txt, thinkTxt, step, maybeMedia, maybeSubagent := parseAgyACPUpdateFast(p.Update)
+				if agySubWatcher != nil && maybeSubagent {
 					agySubWatcher.HandleACPUpdate(ctx, p.Update)
 				}
-				txt, thinkTxt, step := ParseAgyACPUpdate(p.Update)
-				if mediaAtts := ParseAgyACPUpdateMedia(p.Update, workdir, req.UploadsDir); len(mediaAtts) > 0 {
-					for _, att := range mediaAtts {
-						emittedAttachments = DeduplicateAttachments(emittedAttachments, att)
-						if cb.OnAttachment != nil {
-							cb.OnAttachment(att)
+				if maybeMedia {
+					if mediaAtts := ParseAgyACPUpdateMedia(p.Update, workdir, req.UploadsDir); len(mediaAtts) > 0 {
+						for _, att := range mediaAtts {
+							emittedAttachments = DeduplicateAttachments(emittedAttachments, att)
+							if cb.OnAttachment != nil {
+								cb.OnAttachment(att)
+							}
 						}
 					}
 				}
@@ -4975,11 +5487,11 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 				}
 			}
 			if chosenID != "" {
-				_ = writeResp(env.ID, map[string]any{
+				_ = w.writeResp(env.ID, map[string]any{
 					"outcome": map[string]any{"outcome": "selected", "optionId": chosenID},
 				})
 			} else {
-				_ = writeResp(env.ID, map[string]any{
+				_ = w.writeResp(env.ID, map[string]any{
 					"outcome": map[string]any{"outcome": "cancelled"},
 				})
 			}
@@ -4990,7 +5502,7 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		if len(env.ID) > 0 {
 			_ = json.Unmarshal(env.ID, &msgID)
 		}
-		if msgID == initID {
+		if initID != 0 && msgID == initID {
 			if env.Error != nil {
 				rpcErr = errors.New(env.Error.Message)
 				break
@@ -5004,41 +5516,27 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			}
 			if json.Unmarshal(env.Result, &ir) == nil {
 				resRaw := strings.TrimSpace(string(ir.AgentCapabilities.SessionCapabilities.Resume))
-				supportsResume = resRaw != "" && resRaw != "null"
+				w.supportsResume = resRaw != "" && resRaw != "null"
 			}
-			if len(req.ProviderSessionID) >= 16 && !strings.Contains(req.ProviderSessionID, " ") {
-				usedLoad = true
-				acceptingTurnUpdates = false
-				if supportsResume {
-					_ = writeRPC(resumeID, "session/resume", map[string]any{
-						"sessionId":  req.ProviderSessionID,
-						"cwd":        workdir,
-						"mcpServers": mcpServers,
-					})
-				} else {
-					_ = writeRPC(loadID, "session/load", map[string]any{
-						"sessionId":  req.ProviderSessionID,
-						"cwd":        workdir,
-						"mcpServers": mcpServers,
-					})
-				}
-			} else {
-				acceptingTurnUpdates = false
-				_ = writeRPC(newID, "session/new", map[string]any{
-					"cwd":        workdir,
-					"mcpServers": mcpServers,
-				})
+			w.initialized = true
+			if err := dispatchSessionOpen(); err != nil {
+				rpcErr = err
+				break
 			}
 			continue
 		}
-		if msgID == resumeID {
+		if resumeID != 0 && msgID == resumeID {
 			if env.Error != nil {
 				acceptingTurnUpdates = false
-				_ = writeRPC(loadID, "session/load", map[string]any{
+				loadID = w.allocID()
+				if err := w.writeRPC(loadID, "session/load", map[string]any{
 					"sessionId":  req.ProviderSessionID,
 					"cwd":        workdir,
 					"mcpServers": mcpServers,
-				})
+				}); err != nil {
+					rpcErr = err
+					break
+				}
 				continue
 			}
 			sessionID = req.ProviderSessionID
@@ -5048,21 +5546,25 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			if cb.OnSessionBound != nil {
 				cb.OnSessionBound(sessionID)
 			}
-			if err := sendConfigureAndPrompt(sessionID, false); err != nil {
+			if err := sendConfigureAndPrompt(sessionID, false, env.Result); err != nil {
 				rpcErr = err
 				break
 			}
 			continue
 		}
-		if msgID == loadID {
+		if loadID != 0 && msgID == loadID {
 			if env.Error != nil {
 				usedLoad = false
 				promptWithHistory = true
 				acceptingTurnUpdates = false
-				_ = writeRPC(newID, "session/new", map[string]any{
+				newID = w.allocID()
+				if err := w.writeRPC(newID, "session/new", map[string]any{
 					"cwd":        workdir,
 					"mcpServers": mcpServers,
-				})
+				}); err != nil {
+					rpcErr = err
+					break
+				}
 				continue
 			}
 			sessionID = req.ProviderSessionID
@@ -5072,13 +5574,13 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			if cb.OnSessionBound != nil {
 				cb.OnSessionBound(sessionID)
 			}
-			if err := sendConfigureAndPrompt(sessionID, false); err != nil {
+			if err := sendConfigureAndPrompt(sessionID, false, env.Result); err != nil {
 				rpcErr = err
 				break
 			}
 			continue
 		}
-		if msgID == newID {
+		if newID != 0 && msgID == newID {
 			if env.Error != nil {
 				rpcErr = errors.New(env.Error.Message)
 				break
@@ -5097,7 +5599,7 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			if cb.OnSessionBound != nil {
 				cb.OnSessionBound(sessionID)
 			}
-			if err := sendConfigureAndPrompt(sessionID, promptWithHistory || !usedLoad); err != nil {
+			if err := sendConfigureAndPrompt(sessionID, promptWithHistory || !usedLoad, env.Result); err != nil {
 				rpcErr = err
 				break
 			}
@@ -5107,11 +5609,9 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			delete(pendingConfigAckIDs, msgID)
 			if pendingModelConfigID != 0 && msgID == pendingModelConfigID {
 				pendingModelConfigID = 0
-				var cfgRes struct {
-					ConfigOptions []acpConfigOption `json:"configOptions"`
-				}
-				if json.Unmarshal(env.Result, &cfgRes) == nil && len(cfgRes.ConfigOptions) > 0 {
-					spec := extractThoughtLevelSpec(cfgRes.ConfigOptions)
+				cfgOpts, _, curThought := extractACPConfigCurrentValues(env.Result)
+				if len(cfgOpts) > 0 {
+					spec := extractThoughtLevelSpec(cfgOpts)
 					if spec.Found && len(spec.Options) > 0 {
 						effs, defEff := normalizeAgyEfforts(spec)
 						liveOpt := &proto.ModelOption{
@@ -5119,10 +5619,10 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 							SupportedEfforts: effs,
 							DefaultEffort:    defEff,
 						}
-						queueThoughtLevel(pendingPromptSessionID, liveOpt)
+						queueThoughtLevelIfNeeded(pendingPromptSessionID, liveOpt, curThought)
 					}
 				} else {
-					queueThoughtLevel(pendingPromptSessionID, ResolveModelOption("Antigravity", req.Model))
+					queueThoughtLevelIfNeeded(pendingPromptSessionID, ResolveModelOption("Antigravity", req.Model), curThought)
 				}
 			}
 			if len(pendingConfigAckIDs) == 0 && !promptSent && pendingPromptSessionID != "" {
@@ -5133,7 +5633,7 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			}
 			continue
 		}
-		if promptSent && msgID == promptID {
+		if promptSent && promptID != 0 && msgID == promptID {
 			promptCompleted = true
 			if env.Error != nil {
 				rpcErr = errors.New(env.Error.Message)
@@ -5155,13 +5655,19 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		}
 	}
 	scanErr := scanner.Err()
+	stopCancelWatch()
 
-	_ = stdin.Close()
-	if cmd.Process != nil {
-		terminateProcessGroup(cmd.Process)
+	// Transparently fall back to a fresh cold worker if a cached warm worker exited before prompt dispatch.
+	if warm && !promptSent && ctx.Err() == nil && full.Len() == 0 && thinking.Len() == 0 && len(steps) == 0 {
+		warmAgyACPPool.release(w, false)
+		if agySubWatcher != nil {
+			agySubWatcher.Finish(false)
+		}
+		return TurnResult{}, true
 	}
-	<-errDone
-	_ = cmd.Wait()
+
+	healthy := promptCompleted && rpcErr == nil && scanErr == nil && ctx.Err() == nil && !w.closed.Load()
+	warmAgyACPPool.release(w, healthy)
 	if agySubWatcher != nil {
 		agySubWatcher.Finish(ctx.Err() != nil)
 	}
@@ -5170,9 +5676,9 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		rpcErr = fmt.Errorf("agy acp stream error: %w", scanErr)
 	}
 	if rpcErr == nil && !promptSent {
-		rpcErr = fmt.Errorf("agy acp closed before prompt: %s", strings.TrimSpace(errBuf.String()))
+		rpcErr = fmt.Errorf("agy acp closed before prompt: %s", strings.TrimSpace(w.errBuf.String()))
 	} else if rpcErr == nil && promptSent && !promptCompleted && ctx.Err() == nil {
-		rpcErr = fmt.Errorf("agy acp exited unexpectedly before completing prompt: %s", strings.TrimSpace(errBuf.String()))
+		rpcErr = fmt.Errorf("agy acp exited unexpectedly before completing prompt: %s", strings.TrimSpace(w.errBuf.String()))
 	}
 
 	if ctx.Err() != nil {
@@ -5185,7 +5691,7 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			OutputTokens:      outTok,
 			ThoughtTokens:     thoughtTok,
 			Error:             ctx.Err(),
-		}
+		}, false
 	}
 	if strings.TrimSpace(full.String()) == "" && len(deniedOps) > 0 {
 		// The agent often ends the turn without text after a refusal; say what happened instead of
@@ -5218,7 +5724,7 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			OutputTokens:      outTok,
 			ThoughtTokens:     thoughtTok,
 			Error:             rpcErr,
-		}
+		}, false
 	}
 	return TurnResult{
 		FullText:          strings.TrimSpace(full.String()),
@@ -5229,7 +5735,7 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 		InputTokens:       inTok,
 		OutputTokens:      outTok,
 		ThoughtTokens:     thoughtTok,
-	}
+	}, false
 }
 
 func runAgyOnce(ctx context.Context, bin string, req TurnRequest, useModelAndResume bool, cb StreamCallbacks) TurnResult {
@@ -5560,6 +6066,8 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 	if strings.TrimSpace(req.SystemPrompt) != "" {
 		promptText = "[System Context]\n" + req.SystemPrompt + "\n\n" + promptText
 	}
+	// Linux enforces MAX_ARG_STRLEN = 128 KiB (including NUL) per argv element; stay well below to avoid E2BIG.
+	promptText = truncateUTF8TailBytes(promptText, 96*1024)
 	args := []string{"-p", promptText, "-o", "stream-json", "--approval-mode", approval}
 	if slug, _ := ResolveModelSlug("Antigravity", req.Model); slug != "" && !strings.HasPrefix(slug, "gemini-4") {
 		args = append(args, "-m", slug)
@@ -5790,7 +6298,8 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 	if req.PlanMode || req.Permission == "READ_ONLY" {
 		promptText = "[Execution Mode: READ_ONLY Plan Mode — do not modify files or run mutating commands]\n" + promptText
 	}
-	promptText = truncateUTF8TailBytes(promptText, 128*1024)
+	// Linux enforces MAX_ARG_STRLEN = 128 KiB (including NUL) per argv element; stay well below to avoid E2BIG.
+	promptText = truncateUTF8TailBytes(promptText, 96*1024)
 	args = append(args, "--", promptText)
 
 	var ocExtraEnv []string

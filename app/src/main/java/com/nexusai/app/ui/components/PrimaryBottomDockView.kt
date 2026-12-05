@@ -7,7 +7,6 @@ import android.graphics.RectF
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -20,6 +19,8 @@ import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.applyPressScaleFeedback
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.roundedBg
@@ -140,10 +141,28 @@ class PrimaryBottomDockView(
 ) : FrameLayout(context) {
 
     private var hoverSlotIndex: Int = -1
+    private var lastRenderedHoverSlot: Int = -2
     private var lastRenderedItemIds: List<String> = emptyList()
+    private var lastRenderedIsDark: Boolean? = null
     private var lastActiveIndex: Int = 0
     private var pillProgress: Float = 0f
     private var hasInitializedPill: Boolean = false
+    private val tabHolders = ArrayList<DockTabViewHolder>(6)
+
+    private class DockTabViewHolder(
+        val root: FrameLayout,
+        val iconHolder: FrameLayout,
+        val iconView: ImageView,
+        val unreadDot: View,
+        val activityBadge: ActivityStatusView,
+        var item: DockBarItem,
+    ) {
+        var chiefAvatarDrawable: BotAvatarDrawable? = null
+        var lastIconSig: Long = Long.MIN_VALUE
+        var lastBadgeSig: Long = Long.MIN_VALUE
+        var lastContentDesc: String = ""
+        var lastIsCore: Boolean = item.isCore
+    }
 
     var surfaceBackdropColor: Int = AppStore.palette.bgChat
         set(value) {
@@ -157,13 +176,12 @@ class PrimaryBottomDockView(
         style = Paint.Style.FILL
     }
     private val pillRect = RectF()
-    private val pressReleaseInterpolator = DecelerateInterpolator(1.6f)
 
     private val pillSpring = ChoreographerSpringAnimator(
-        stiffness = 540f,
-        dampingRatio = 0.87f,
+        stiffness = MiloMotion.SPRING_SNAPPY_STIFFNESS,
+        dampingRatio = MiloMotion.SPRING_SNAPPY_DAMPING,
         onUpdate = { pos ->
-            pillProgress = pos / 1000f
+            pillProgress = pos / MiloMotion.SPRING_NORM_SCALE
             dockContainer.invalidate()
         },
         onSettle = {
@@ -228,7 +246,7 @@ class PrimaryBottomDockView(
     fun setHoverSlot(slotIndex: Int) {
         if (hoverSlotIndex != slotIndex) {
             if (slotIndex >= 0) {
-                HapticsEngine.menuHoverTick(this)
+                HapticsEngine.gestureDetent(this)
             }
             hoverSlotIndex = slotIndex
             render()
@@ -250,13 +268,15 @@ class PrimaryBottomDockView(
         pillPaint.color = pillTint
 
         // Completely borderless at rest; subtle borderless drop guide only during Tibo drag hover
-        dockContainer.background = if (hoverSlotIndex >= 0) {
-            roundedBg(
-                fillColor = ColorUtils.setAlphaComponent(p.textPrimary, if (p.isDark) 16 else 10),
-                radiusPx = dpF(BorderlessDockMath.DOCK_CONTAINER_HEIGHT_DP * 0.5f),
-            )
-        } else {
-            null
+        if (hoverSlotIndex != lastRenderedHoverSlot || lastRenderedIsDark != p.isDark) {
+            dockContainer.background = if (hoverSlotIndex >= 0) {
+                roundedBg(
+                    fillColor = ColorUtils.setAlphaComponent(p.textPrimary, if (p.isDark) 16 else 10),
+                    radiusPx = dpF(BorderlessDockMath.DOCK_CONTAINER_HEIGHT_DP * 0.5f),
+                )
+            } else {
+                null
+            }
         }
 
         val items = AppStore.dockItems
@@ -270,20 +290,41 @@ class PrimaryBottomDockView(
             pillProgress = activeIdx.toFloat()
             hasInitializedPill = true
         } else if (activeIdx != lastActiveIndex) {
-            pillSpring.animateTo(pillProgress * 1000f, activeIdx * 1000f)
+            pillSpring.animateTo(
+                pillProgress * MiloMotion.SPRING_NORM_SCALE,
+                activeIdx * MiloMotion.SPRING_NORM_SCALE,
+            )
         }
+        val canUpdateInPlace = sameTopology &&
+            hoverSlotIndex < 0 &&
+            lastRenderedHoverSlot < 0 &&
+            tabHolders.size == items.size &&
+            dockContainer.childCount == items.size
+
         lastRenderedItemIds = itemIds
         lastActiveIndex = activeIdx
+        lastRenderedHoverSlot = hoverSlotIndex
+        lastRenderedIsDark = p.isDark
 
-        dockContainer.removeAllViews()
-        items.forEachIndexed { index, item ->
-            if (hoverSlotIndex == index) {
+        if (canUpdateInPlace) {
+            items.forEachIndexed { index, item ->
+                bindTabHolder(tabHolders[index], item, item.id == activeId)
+            }
+        } else {
+            dockContainer.removeAllViews()
+            tabHolders.clear()
+            items.forEachIndexed { index, item ->
+                if (hoverSlotIndex == index) {
+                    dockContainer.addView(buildDropPlaceholder())
+                }
+                val holder = createTabHolder(item)
+                bindTabHolder(holder, item, item.id == activeId)
+                tabHolders.add(holder)
+                dockContainer.addView(holder.root)
+            }
+            if (hoverSlotIndex >= items.size) {
                 dockContainer.addView(buildDropPlaceholder())
             }
-            dockContainer.addView(buildTabView(item, item.id == activeId))
-        }
-        if (hoverSlotIndex >= items.size) {
-            dockContainer.addView(buildDropPlaceholder())
         }
         dockContainer.invalidate()
     }
@@ -308,11 +349,80 @@ class PrimaryBottomDockView(
         }
     }
 
-    private fun buildTabView(item: DockBarItem, isActive: Boolean): View {
+    private fun createTabHolder(item: DockBarItem): DockTabViewHolder {
+        val iconHolder = FrameLayout(context).apply {
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+            layoutParams = LayoutParams(dp(30f), dp(26f), Gravity.CENTER)
+        }
+        val iconView = ImageView(context).apply {
+            layoutParams = LayoutParams(dp(20.5f), dp(20.5f), Gravity.CENTER)
+        }
+        val unreadDot = View(context).apply {
+            visibility = View.GONE
+        }
+        val activityBadge = ActivityStatusView(context).apply {
+            visibility = View.GONE
+        }
+        iconHolder.addView(iconView)
+        iconHolder.addView(unreadDot, LayoutParams(dp(9f), dp(9f), Gravity.TOP or Gravity.END))
+        iconHolder.addView(activityBadge, LayoutParams(dp(10.5f), dp(10.5f), Gravity.TOP or Gravity.END))
+
+        val itemRoot = object : FrameLayout(context) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                when (ev.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> iconHolder.applyPressScaleFeedback(true, 0.90f)
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> iconHolder.applyPressScaleFeedback(false)
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+            isFocusable = true
+            background = null
+        }
+        itemRoot.addView(iconHolder)
+
+        val holder = DockTabViewHolder(
+            root = itemRoot,
+            iconHolder = iconHolder,
+            iconView = iconView,
+            unreadDot = unreadDot,
+            activityBadge = activityBadge,
+            item = item,
+        )
+        itemRoot.setOnClickListener {
+            onItemClick(holder.item)
+        }
+        if (!item.isCore) {
+            itemRoot.setOnLongClickListener {
+                HapticsEngine.longPressActivate(it)
+                onPinnedItemLongPress(holder.item)
+                true
+            }
+        }
+        return holder
+    }
+
+    private fun bindTabHolder(holder: DockTabViewHolder, item: DockBarItem, isActive: Boolean) {
         val p = AppStore.palette
+        holder.item = item
+        if (holder.lastIsCore != item.isCore) {
+            holder.lastIsCore = item.isCore
+            if (!item.isCore) {
+                holder.root.setOnLongClickListener {
+                    HapticsEngine.longPressActivate(it)
+                    onPinnedItemLongPress(holder.item)
+                    true
+                }
+            } else {
+                holder.root.setOnLongClickListener(null)
+                holder.root.isLongClickable = false
+            }
+        }
+
         val isChiefFeature = item.kind == DockItemKind.PINNED_FEATURE && item.targetId == "feat_chief"
         val readableAccent = ensureReadableAccentArgb(item.accentColor, p.isDark)
-        val inactiveIconTint = if (p.isDark) 0xFF8F94A3.toInt() else 0xFF555966.toInt()
+        val inactiveIconTint = if (p.isDark) p.textMuted else p.textSecondary
         val tintColor = if (isActive) {
             if (item.isCore || isChiefFeature) p.textPrimary else readableAccent
         } else {
@@ -322,116 +432,104 @@ class PrimaryBottomDockView(
         val title = MiloL10n.localize(item.title)
         val haloColor = resolveOpaqueHaloColor(isActive && hoverSlotIndex < 0, p.isDark)
 
-        val iconHolder = FrameLayout(context).apply {
-            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-            layoutParams = LayoutParams(dp(30f), dp(26f), Gravity.CENTER)
+        if (holder.root.isSelected != isActive) {
+            holder.root.isSelected = isActive
         }
-
-        val itemRoot = object : FrameLayout(context) {
-            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        iconHolder.animate().cancel()
-                        iconHolder.animate()
-                            .scaleX(0.88f)
-                            .scaleY(0.88f)
-                            .setDuration(75L)
-                            .start()
-                    }
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        iconHolder.animate().cancel()
-                        iconHolder.animate()
-                            .scaleX(1f)
-                            .scaleY(1f)
-                            .setDuration(150L)
-                            .setInterpolator(pressReleaseInterpolator)
-                            .start()
-                    }
-                }
-                return super.dispatchTouchEvent(ev)
-            }
-        }.apply {
-            layoutParams = LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
-            isFocusable = true
-            isSelected = isActive
-            contentDescription = if (effectiveBadgeCount > 0) {
-                L("$title，$effectiveBadgeCount 条未读", "$title, $effectiveBadgeCount unread")
-            } else {
-                title
-            }
-            background = null
-            setOnClickListener {
-                HapticsEngine.selectionTick(it)
-                onItemClick(item)
-            }
-            if (!item.isCore) {
-                setOnLongClickListener {
-                    HapticsEngine.destructiveWarning(it)
-                    onPinnedItemLongPress(item)
-                    true
-                }
-            }
+        val desc = if (effectiveBadgeCount > 0) {
+            L("$title，$effectiveBadgeCount 条未读", "$title, $effectiveBadgeCount unread")
+        } else {
+            title
+        }
+        if (holder.lastContentDesc != desc) {
+            holder.lastContentDesc = desc
+            holder.root.contentDescription = desc
         }
 
         val iconSize = if (isActive) dp(21.5f) else dp(20.5f)
-        val iconView = if (isChiefFeature) {
+        val iconLp = holder.iconView.layoutParams
+        if (iconLp.width != iconSize || iconLp.height != iconSize) {
+            iconLp.width = iconSize
+            iconLp.height = iconSize
+            holder.iconView.layoutParams = iconLp
+        }
+
+        if (isChiefFeature) {
             val (chiefStyle, chiefColor) = AppStore.chiefAvatarStyleAndColor()
-            ImageView(context).apply {
-                layoutParams = LayoutParams(iconSize, iconSize, Gravity.CENTER)
-                scaleType = ImageView.ScaleType.FIT_XY
-                alpha = if (isActive) 1f else 0.78f
-                setImageDrawable(
-                    BotAvatarDrawable(chiefStyle, chiefColor).apply {
+            val iconSig = (1L shl 62) xor
+                (chiefStyle.ordinal.toLong() shl 33) xor
+                (chiefColor.toLong() and 0xFFFFFFFFL) xor
+                (if (isActive) (1L shl 61) else 0L)
+            if (holder.lastIconSig != iconSig || holder.chiefAvatarDrawable == null) {
+                holder.lastIconSig = iconSig
+                holder.iconView.scaleType = ImageView.ScaleType.FIT_XY
+                holder.iconView.alpha = if (isActive) 1f else 0.78f
+                val existing = holder.chiefAvatarDrawable
+                if (existing != null) {
+                    existing.style = chiefStyle
+                    existing.accentColor = chiefColor
+                    if (holder.iconView.drawable !== existing) {
+                        holder.iconView.setImageDrawable(existing)
+                    }
+                } else {
+                    val created = BotAvatarDrawable(chiefStyle, chiefColor).apply {
                         compactReadabilityBoost = true
-                    },
-                )
+                    }
+                    holder.chiefAvatarDrawable = created
+                    holder.iconView.setImageDrawable(created)
+                }
             }
         } else {
-            ImageView(context).apply {
-                layoutParams = LayoutParams(iconSize, iconSize, Gravity.CENTER)
-                setImageDrawable(AppIconDrawable(item.icon, tintColor, dpF(if (isActive) 2.15f else 1.75f)))
+            holder.chiefAvatarDrawable = null
+            val iconSig = (item.icon.ordinal.toLong() shl 33) xor
+                (tintColor.toLong() and 0xFFFFFFFFL) xor
+                (if (isActive) (1L shl 61) else 0L)
+            if (holder.lastIconSig != iconSig) {
+                holder.lastIconSig = iconSig
+                holder.iconView.scaleType = ImageView.ScaleType.FIT_CENTER
+                holder.iconView.alpha = 1f
+                holder.iconView.setImageDrawable(AppIconDrawable(item.icon, tintColor, dpF(if (isActive) 2.15f else 1.75f)))
             }
         }
-        iconHolder.addView(iconView)
 
-        if (effectiveBadgeCount > 0) {
-            iconHolder.addView(
-                View(context).apply {
-                    background = roundedBg(p.danger, dpF(4.5f), dp(1f), haloColor)
-                },
-                LayoutParams(dp(9f), dp(9f), Gravity.TOP or Gravity.END),
-            )
-        } else if (isChiefFeature) {
-            val chiefState = AppStore.chiefRunState()
-            val act = when (chiefState) {
+        val actState = when {
+            effectiveBadgeCount > 0 -> ActivityIndicatorState.NONE
+            isChiefFeature -> when (AppStore.chiefRunState()) {
                 BotRunState.RUNNING -> ActivityIndicatorState.RUNNING
                 BotRunState.APPROVAL_PAUSED, BotRunState.QUESTION_PENDING, BotRunState.TAKEOVER_REQUIRED -> ActivityIndicatorState.COMPLETED_DOT
                 else -> ActivityIndicatorState.NONE
             }
-            if (act != ActivityIndicatorState.NONE) {
-                val badgeSize = if (act == ActivityIndicatorState.RUNNING) dp(10.5f) else dp(8.5f)
-                iconHolder.addView(
-                    ActivityStatusView(context).apply {
-                        bind(act, p, showHaloBorder = true, haloColor = haloColor)
-                    },
-                    LayoutParams(badgeSize, badgeSize, Gravity.TOP or Gravity.END),
-                )
-            }
-        } else if (item.kind == DockItemKind.PINNED_PROJECT) {
-            val projState = AppStore.projectActivityState(item.targetId)
-            if (projState != ActivityIndicatorState.NONE) {
-                val badgeSize = if (projState == ActivityIndicatorState.RUNNING) dp(10.5f) else dp(8.5f)
-                iconHolder.addView(
-                    ActivityStatusView(context).apply {
-                        bind(projState, p, showHaloBorder = true, haloColor = haloColor)
-                    },
-                    LayoutParams(badgeSize, badgeSize, Gravity.TOP or Gravity.END),
-                )
+            item.kind == DockItemKind.PINNED_PROJECT -> AppStore.projectActivityState(item.targetId)
+            else -> ActivityIndicatorState.NONE
+        }
+        val showUnread = effectiveBadgeCount > 0
+        val badgeSig = ((if (showUnread) 1L else 0L) shl 62) xor
+            (actState.ordinal.toLong() shl 56) xor
+            ((haloColor.toLong() and 0xFFFFFFFFL) shl 16) xor
+            (p.danger.toLong() and 0xFFFFL) xor
+            (p.accent.toLong() and 0xFFFFL)
+        if (holder.lastBadgeSig != badgeSig) {
+            holder.lastBadgeSig = badgeSig
+            if (showUnread) {
+                holder.unreadDot.background = roundedBg(p.danger, dpF(4.5f), dp(1f), haloColor)
+                holder.unreadDot.visibility = View.VISIBLE
+                holder.activityBadge.bind(ActivityIndicatorState.NONE, p)
+                holder.activityBadge.visibility = View.GONE
+            } else if (actState != ActivityIndicatorState.NONE) {
+                holder.unreadDot.visibility = View.GONE
+                val badgeSize = if (actState == ActivityIndicatorState.RUNNING) dp(10.5f) else dp(8.5f)
+                val blp = holder.activityBadge.layoutParams
+                if (blp.width != badgeSize || blp.height != badgeSize) {
+                    blp.width = badgeSize
+                    blp.height = badgeSize
+                    holder.activityBadge.layoutParams = blp
+                }
+                holder.activityBadge.bind(actState, p, showHaloBorder = true, haloColor = haloColor)
+            } else {
+                holder.unreadDot.visibility = View.GONE
+                holder.activityBadge.bind(ActivityIndicatorState.NONE, p)
+                holder.activityBadge.visibility = View.GONE
             }
         }
-
-        itemRoot.addView(iconHolder)
-        return itemRoot
     }
 
     override fun onDetachedFromWindow() {

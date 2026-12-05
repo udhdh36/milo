@@ -554,7 +554,7 @@ public struct SidebarView: View {
                             showAppMenuPopover = false
                             store.openOrReuseBlankStandaloneSession()
                         }
-                        MiloPopoverMenuRow(title: L("新建研发项目…", "New Project…"), leading: {
+                        MiloPopoverMenuRow(title: L("新建项目…", "New Project…"), leading: {
                             MiloIconView(.FOLDER, size: 15).foregroundStyle(palette.textSecondary)
                         }) {
                             showAppMenuPopover = false
@@ -576,6 +576,8 @@ public struct SidebarView: View {
                     }
                     .padding(6)
                     .frame(width: 210)
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
                     .miloPopoverChrome()
                 }
 
@@ -604,9 +606,11 @@ public struct SidebarView: View {
                             icon: .LIST_FILTER,
                             size: 14,
                             isActive: activityFilterOnly,
-                            helpText: L("活动视图：查看未读、进行中或待回复的聊天", "Activity filter: unread, running, or pending chats")
+                            helpText: L("筛选活跃对话", "Filter active chats")
                         ) {
-                            activityFilterOnly.toggle()
+                            withAnimation(MiloMotion.quick) {
+                                activityFilterOnly.toggle()
+                            }
                         }
                     } else if state.activeDockId == SeedData.coreBotId {
                         MiloIconButton(
@@ -653,6 +657,8 @@ public struct SidebarView: View {
                             .padding(6)
                             .frame(width: 184)
                             .foregroundStyle(palette.textPrimary)
+                            .environment(\.miloPalette, palette)
+                            .environment(\.miloLanguage, store.effectiveLanguage)
                             .miloPopoverChrome()
                         }
                     }
@@ -663,7 +669,8 @@ public struct SidebarView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .frame(height: 52)
+            .frame(height: 50)
+            .background(MiloWindowDragArea())
 
             // Primary action & pinned headers
             if state.activeDockId == SeedData.coreBotId {
@@ -701,8 +708,8 @@ public struct SidebarView: View {
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 32)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
                     .padding(.horizontal, 10)
                     .padding(.bottom, 8)
                 }
@@ -716,7 +723,7 @@ public struct SidebarView: View {
                     }
                 }
                 .padding(3)
-                .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                 .padding(.horizontal, 10)
                 .padding(.bottom, state.activeBotSubTab == .MESSAGES ? 8 : 6)
 
@@ -740,10 +747,10 @@ public struct SidebarView: View {
                                 .frame(height: 26)
                                 .background(
                                     active ? palette.segmentedActive : Color.clear,
-                                    in: Capsule()
+                                    in: Capsule(style: .circular)
                                 )
                                 .overlay(
-                                    Capsule()
+                                    Capsule(style: .circular)
                                         .stroke(active ? palette.borderStrong : Color.clear, lineWidth: 1)
                                 )
                             }
@@ -764,37 +771,37 @@ public struct SidebarView: View {
             }
 
             if activityFilterOnly && isChatSidebarMode {
-                HStack(alignment: .top, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L("活动视图", "Activity View"))
-                            .font(.system(size: MiloTypography.sm, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-                        Text(L("查看未读、进行中或待回复的聊天", "Showing unread, running, or pending chats"))
-                            .font(.system(size: MiloTypography.xs))
-                            .foregroundStyle(palette.textSecondary)
-                    }
+                HStack(spacing: 6) {
+                    Text(L("仅活跃对话", "Active chats"))
+                        .font(.system(size: MiloTypography.xs, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                        .lineLimit(1)
                     Spacer(minLength: 4)
                     Button {
-                        activityFilterOnly = false
+                        withAnimation(MiloMotion.quick) {
+                            activityFilterOnly = false
+                        }
                     } label: {
                         MiloIconView(.CLOSE, size: MiloTypography.xs)
                             .foregroundStyle(palette.textMuted)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 22, height: 22)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.miloPlain)
                 }
-                .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
                 .padding(.horizontal, 10)
-                .padding(.bottom, 8)
+                .frame(height: 30)
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
+                .transition(.opacity)
             }
 
             // Mode body
             ScrollViewReader { scrollProxy in
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 2) {
                         if state.activeDockId == SeedData.coreBotId {
                             botSidebarContent(scrollProxy: scrollProxy)
                         } else if state.activeDockId == SeedData.corePanelId
@@ -816,14 +823,14 @@ public struct SidebarView: View {
         .background {
             ZStack {
                 Rectangle().fill(.ultraThinMaterial)
-                palette.bgSidebar.opacity(palette.isDark ? 0.84 : 0.86)
+                palette.bgSidebar.opacity(palette.isDark ? 0.90 : 0.92)
             }
             .ignoresSafeArea(.container, edges: .top)
         }
         .overlay(alignment: .trailing) {
             Rectangle()
-                .fill(palette.border.opacity(0.55))
-                .frame(width: 0.5)
+                .fill(palette.border.opacity(0.65))
+                .frame(width: 1)
                 .ignoresSafeArea(.container, edges: .top)
         }
         .task {
@@ -1180,7 +1187,7 @@ public struct SidebarView: View {
                     .padding(.leading, 34)
                     .frame(height: 30, alignment: .leading)
             } else {
-                VStack(alignment: .leading, spacing: 1) {
+                LazyVStack(alignment: .leading, spacing: 1) {
                     ForEach(visibleSessions) { sess in
                         threadRow(sess, indentedUnderProject: true)
                     }
@@ -1330,8 +1337,8 @@ public struct SidebarView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 30)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
                 .buttonStyle(.miloPlain)
 
@@ -1347,8 +1354,8 @@ public struct SidebarView: View {
                     }
                     .frame(maxWidth: .infinity)
                     .frame(height: 30)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
                 .buttonStyle(.miloPlain)
             }
@@ -1362,7 +1369,7 @@ public struct SidebarView: View {
                         ForEach(grouped.map(\.0), id: \.self) { key in
                             let label = key == "★ 星标" ? "★" : key
                             Button(label) {
-                                withAnimation(.easeOut(duration: 0.16)) {
+                                withAnimation(MiloMotion.quick) {
                                     scrollProxy.scrollTo("contactsec_\(key)", anchor: .top)
                                 }
                             }
@@ -1371,7 +1378,7 @@ public struct SidebarView: View {
                             .foregroundStyle(palette.textSecondary)
                             .padding(.horizontal, 6)
                             .frame(height: 22)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 6, style: .circular))
                         }
                     }
                     .padding(.horizontal, 6)
@@ -1733,12 +1740,12 @@ public struct SidebarView: View {
                         .foregroundStyle(.white)
                         .padding(.horizontal, 6)
                         .frame(height: 18)
-                        .background(palette.danger, in: Capsule())
+                        .background(palette.danger, in: Capsule(style: .circular))
                 }
             }
             .frame(maxWidth: .infinity)
             .frame(height: 30)
-            .background(active ? palette.segmentedActive : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .background(active ? palette.segmentedActive : Color.clear, in: RoundedRectangle(cornerRadius: 8, style: .circular))
         }
         .buttonStyle(.miloPlain)
     }
@@ -1772,8 +1779,8 @@ private struct ProjectSectionCreateSheet: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                 .onSubmit {
                     submit()
                 }
@@ -1785,17 +1792,17 @@ private struct ProjectSectionCreateSheet: View {
                     .font(.system(size: MiloTypography.base))
                     .padding(.horizontal, 14)
                     .frame(height: 34)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
 
                 Button(L("创建并移入", "Create & Move")) {
                     submit()
                 }
                 .buttonStyle(.miloPlain)
                 .font(.system(size: MiloTypography.base, weight: .semibold))
-                .foregroundStyle(palette.bgSurface)
+                .foregroundStyle(palette.onAccent)
                 .padding(.horizontal, 15)
                 .frame(height: 34)
-                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 .disabled(sectionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -1837,8 +1844,8 @@ struct SessionSectionCreateSheet: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                 .onSubmit {
                     submit()
                 }
@@ -1850,17 +1857,17 @@ struct SessionSectionCreateSheet: View {
                     .font(.system(size: MiloTypography.base))
                     .padding(.horizontal, 14)
                     .frame(height: 34)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
 
                 Button(L("创建并移入", "Create & Move")) {
                     submit()
                 }
                 .buttonStyle(.miloPlain)
                 .font(.system(size: MiloTypography.base, weight: .semibold))
-                .foregroundStyle(palette.bgSurface)
+                .foregroundStyle(palette.onAccent)
                 .padding(.horizontal, 15)
                 .frame(height: 34)
-                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 .disabled(sectionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -1868,6 +1875,9 @@ struct SessionSectionCreateSheet: View {
         .frame(width: 380)
         .background(palette.bgSurface)
         .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
             onClose()
             return .handled
         }
@@ -1950,7 +1960,7 @@ private struct SidebarPrimaryActionButton: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 36)
-            .background(isHovered ? palette.bgHover : Color.clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .background(isHovered ? palette.bgHover : Color.clear, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         }
         .buttonStyle(.miloRow)
         .onHover { hovering in
@@ -2021,9 +2031,9 @@ private struct SidebarProjectHeaderRow: View {
         .frame(height: 35)
         .background(
             isHovered ? palette.bgHover : Color.clear,
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2063,9 +2073,9 @@ private struct SidebarThreadRow: View {
                     .font(.system(size: MiloTypography.base))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .circular))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        RoundedRectangle(cornerRadius: 6, style: .circular)
                             .stroke(palette.accent, lineWidth: 1.2)
                     )
                     .focused($renameFocused)
@@ -2120,9 +2130,9 @@ private struct SidebarThreadRow: View {
         .frame(height: 35)
         .background(
             isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2214,59 +2224,72 @@ private struct SidebarBotConversationRow: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 5)
                                     .frame(minWidth: 18, minHeight: 18)
-                                    .background(palette.danger, in: Capsule())
-                                    .overlay(Capsule().stroke(palette.bgSidebar, lineWidth: 1.5))
+                                    .background(palette.danger, in: Capsule(style: .circular))
+                                    .overlay(Capsule(style: .circular).stroke(palette.bgSidebar, lineWidth: 1.5))
                                     .offset(x: 5, y: -4)
                             }
                         }
                     }
 
                     VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             Text(displayName)
                                 .font(.system(size: MiloTypography.base, weight: (isActive || conv.unreadCount > 0) ? .semibold : .medium))
                                 .foregroundStyle(palette.textPrimary)
                                 .lineLimit(1)
-
-                            if let roleBadge {
-                                Text(roleBadge)
-                                    .font(.system(size: MiloTypography.xs, weight: .medium))
-                                    .foregroundStyle(palette.textMuted)
-                                    .padding(.horizontal, 5)
-                                    .frame(height: 18)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-                            }
+                                .truncationMode(.tail)
+                                .layoutPriority(2)
 
                             if conv.isMuted {
                                 MiloIconView(.BELL_OFF, size: 13)
                                     .foregroundStyle(palette.textMuted)
                             }
 
-                            Spacer(minLength: 6)
+                            Spacer(minLength: 4)
 
                             if !isHovered {
-                                HStack(spacing: 6) {
+                                HStack(spacing: 4) {
                                     if conv.runState == .RUNNING {
                                         ActivityDotView(activity: .RUNNING, size: 7)
-                                            .frame(width: 13, height: 13)
+                                            .frame(width: 12, height: 12)
                                     } else if needsAttention {
                                         ActivityDotView(activity: .NEEDS_INPUT, size: 7)
-                                            .frame(width: 11, height: 11)
+                                            .frame(width: 10, height: 10)
                                     }
                                     if conv.isPinned {
-                                        MiloIconView(.PIN, size: 13)
+                                        MiloIconView(.PIN, size: 12)
                                             .foregroundStyle(palette.textMuted)
                                     }
-                                    Text(remoteHostName != nil ? "\(remoteHostName!) · \(displayTime)" : displayTime)
+                                    Text(displayTime)
                                         .font(.system(size: MiloTypography.xs))
                                         .foregroundStyle(palette.textMuted)
                                         .lineLimit(1)
                                 }
                                 .fixedSize(horizontal: true, vertical: false)
+                                .layoutPriority(1)
                             }
                         }
 
-                        HStack(spacing: 0) {
+                        HStack(spacing: 4) {
+                            if let roleBadge {
+                                Text(roleBadge)
+                                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                                    .foregroundStyle(palette.textMuted)
+                                    .padding(.horizontal, 5)
+                                    .frame(height: 18)
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 4, style: .circular))
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            if let remoteHostName {
+                                Text(remoteHostName)
+                                    .font(.system(size: MiloTypography.xs))
+                                    .foregroundStyle(palette.textMuted)
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                Text("·")
+                                    .font(.system(size: MiloTypography.xs))
+                                    .foregroundStyle(palette.textMuted)
+                            }
                             if let statusPrefix {
                                 Text(statusPrefix)
                                     .font(.system(size: MiloTypography.xs, weight: .semibold))
@@ -2277,6 +2300,7 @@ private struct SidebarBotConversationRow: View {
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(palette.textSecondary)
                                 .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
                 }
@@ -2290,8 +2314,8 @@ private struct SidebarBotConversationRow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 58)
-        .background(isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .circular))
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2334,7 +2358,7 @@ private struct SidebarBotContactRow: View {
                                     .foregroundStyle(palette.accent)
                                     .padding(.horizontal, 5)
                                     .frame(height: 18)
-                                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                                    .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 4, style: .circular))
                             }
                         }
                         Text("\(MiloL10n.localize(bot.roleTag)) · \(hostName)")
@@ -2368,8 +2392,8 @@ private struct SidebarBotContactRow: View {
         }
         .padding(.horizontal, 8)
         .frame(height: 50)
-        .background(isViewing ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(isViewing ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .circular))
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2407,8 +2431,8 @@ private struct BotSidebarRenameSheet: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                 .onSubmit {
                     submit()
                 }
@@ -2421,17 +2445,17 @@ private struct BotSidebarRenameSheet: View {
                     .foregroundStyle(palette.textPrimary)
                     .padding(.horizontal, 14)
                     .frame(height: 34)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
 
                 Button(L("保存", "Save")) {
                     submit()
                 }
                 .buttonStyle(.miloPlain)
                 .font(.system(size: MiloTypography.base, weight: .semibold))
-                .foregroundStyle(palette.bgSurface)
+                .foregroundStyle(palette.onAccent)
                 .padding(.horizontal, 16)
                 .frame(height: 34)
-                .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
         }
@@ -2505,9 +2529,9 @@ private struct SidebarPanelNavRow: View {
         .frame(height: 36)
         .background(
             isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2524,9 +2548,9 @@ private struct SidebarPanelNavRow: View {
             }
             .padding(.horizontal, 12)
             .frame(height: 34)
-            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 10, style: .circular))
             .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                RoundedRectangle(cornerRadius: 10, style: .circular)
                     .stroke(palette.borderStrong, lineWidth: 1)
             )
             .environment(\.miloPalette, palette)
@@ -2593,9 +2617,9 @@ private struct SidebarPinnedStudioRow: View {
         .frame(height: 36)
         .background(
             isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
-            in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
         )
-        .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }

@@ -58,7 +58,11 @@ func isLiveMilodOnPort(port int) bool {
 	if port <= 0 {
 		return false
 	}
-	cl := &http.Client{Timeout: 350 * time.Millisecond}
+	// Never route loopback health checks through HTTP_PROXY/ALL_PROXY on Linux/desktop hosts.
+	cl := &http.Client{
+		Timeout:   350 * time.Millisecond,
+		Transport: &http.Transport{Proxy: nil},
+	}
 	resp, err := cl.Get(fmt.Sprintf("http://127.0.0.1:%d/v1/health", port))
 	if err != nil {
 		return false
@@ -108,7 +112,7 @@ func newRelayOnlyHandler() http.Handler {
 	mux.HandleFunc("/v1/relay/client", hub.HandleClientWS)
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"mode":"relay-only","version":"2.35.8"}`))
+		_, _ = w.Write([]byte(`{"ok":true,"mode":"relay-only","version":"2.35.10"}`))
 	})
 	return mux
 }
@@ -129,7 +133,7 @@ func runRelayOnly(addr string) int {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("milod relay-only hub v2.35.8 listening on %s", ln.Addr().String())
+	log.Printf("milod relay-only hub v2.35.10 listening on %s", ln.Addr().String())
 
 	shutdownDone := make(chan struct{})
 	go func() {

@@ -14,15 +14,19 @@ import {
   VelocityBlur,
   springWithVel,
   uiAsset,
+  usePromoLang,
 } from "./Silky60PhoneStage";
 
 const easeInOutSine = (t: number): number => 0.5 - 0.5 * Math.cos(Math.PI * clamp01(t));
 
 /** ★ #4a Bot Pull-Down Dark Mini-Programs Shelf + Prompt Studio (ProMotion 2-Layer Parallax + 180° Vertical Shutter Blur!) */
 export const SilkyPullDownMiniProgramsScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
+  const shelfH = isEn ? 758 : 767;
   const pullObj = springWithVel(frame, 10, PROMOTION_PULLDOWN);
   const pullS = pullObj.val;
-  const pullVy = pullObj.vel * 767;
+  const pullVy = pullObj.vel * shelfH;
 
   const sheetObj = springWithVel(frame, 90, PROMOTION_SHEET);
   const sheetS = sheetObj.val;
@@ -36,13 +40,13 @@ export const SilkyPullDownMiniProgramsScreen: React.FC<{ frame: number }> = ({ f
           left: 0,
           top: 0,
           width: 1080,
-          height: 767,
+          height: shelfH,
           transformOrigin: "50% 42%",
           transform: `scale(${lerp(0.88, 1.0, pullS).toFixed(4)}) translate3d(0, ${lerp(-36, 0, pullS).toFixed(3)}px, 0)`,
           opacity: clamp01(pullS * 1.45),
         }}
       >
-        <Img src={uiAsset("14_mini_shelf")} style={{ width: 1080, height: 767, display: "block" }} />
+        <Img src={uiAsset("14_mini_shelf", lang)} style={{ width: 1080, height: shelfH, display: "block" }} />
       </div>
 
       <VelocityBlur
@@ -51,15 +55,18 @@ export const SilkyPullDownMiniProgramsScreen: React.FC<{ frame: number }> = ({ f
         shutter={0.24}
         style={{
           position: "absolute",
-          inset: 0,
+          left: 0,
+          top: 0,
+          width: 1080,
+          height: Math.ceil(2400 - lerp(0, shelfH, pullS) + 20),
           borderRadius: pullS > 0.02 ? "48px 48px 0 0" : "0px",
           overflow: "hidden",
           backgroundColor: "#FAFAFA",
-          transform: `translate3d(0, ${lerp(0, 767, pullS).toFixed(3)}px, 0)`,
-          boxShadow: pullS > 0.02 ? "0 -16px 48px rgba(0,0,0,0.32)" : "none",
+          transform: `translate3d(0, ${lerp(0, shelfH, pullS).toFixed(3)}px, 0)`,
+          boxShadow: pullS > 0.02 ? `0 -16px 48px rgba(0,0,0,${(clamp01(pullS * 2) * 0.32).toFixed(4)})` : "none",
         }}
       >
-        <FullScreenImg name="14_mini_bots_base" style={{ transform: `translate3d(0, ${lerp(0, -108, pullS).toFixed(3)}px, 0)` }} />
+        <FullScreenImg name="14_mini_bots_base" style={{ top: -lerp(0, 108, pullS) }} />
         {pullS > 0.05 && (
           <div
             style={{
@@ -104,7 +111,7 @@ export const SilkyPullDownMiniProgramsScreen: React.FC<{ frame: number }> = ({ f
             boxShadow: "0 -24px 68px rgba(0,0,0,0.28)",
           }}
         >
-          <Img src={uiAsset("14_prompt_sheet")} style={{ width: 1080, height: 1887, display: "block" }} />
+          <Img src={uiAsset("14_prompt_sheet", lang)} style={{ width: 1080, height: 1887, display: "block" }} />
         </VelocityBlur>
       )}
 
@@ -115,9 +122,14 @@ export const SilkyPullDownMiniProgramsScreen: React.FC<{ frame: number }> = ({ f
 
 /** ★ #4b Panel Pull-Down Dark Plugin Vault + Live 60fps Switches + 180° Vertical Shutter Blur! */
 export const SilkyPullDownPluginsScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
+  const shelfH = isEn ? 1511 : 1513;
+  const sw3Top = isEn ? 606 : 625;
+  const sw5Top = isEn ? 912 : 945;
   const pullObj = springWithVel(frame, 8, PROMOTION_PULLDOWN);
   const pullS = pullObj.val;
-  const pullVy = pullObj.vel * 1513;
+  const pullVy = pullObj.vel * shelfH;
 
   const notionOn = appleSpring(frame, 76, { damping: 20, stiffness: 260 });
   const webBounce = appleSpring(frame, 108, { damping: 18, stiffness: 250 });
@@ -131,19 +143,19 @@ export const SilkyPullDownPluginsScreen: React.FC<{ frame: number }> = ({ frame 
           left: 0,
           top: 0,
           width: 1080,
-          height: 1513,
+          height: shelfH,
           transformOrigin: "50% 45%",
           transform: `scale(${lerp(0.90, 1.0, pullS).toFixed(4)}) translate3d(0, ${lerp(-40, 0, pullS).toFixed(3)}px, 0)`,
           opacity: clamp01(pullS * 1.45),
         }}
       >
-        <Img src={uiAsset("15_plugins_shelf")} style={{ width: 1080, height: 1513, display: "block" }} />
+        <Img src={uiAsset("15_plugins_shelf", lang)} style={{ width: 1080, height: shelfH, display: "block" }} />
 
         <div
           style={{
             position: "absolute",
             left: 882,
-            top: 625,
+            top: sw3Top,
             width: 120,
             height: 64,
             borderRadius: 999,
@@ -169,7 +181,7 @@ export const SilkyPullDownPluginsScreen: React.FC<{ frame: number }> = ({ frame 
             style={{
               position: "absolute",
               left: 882,
-              top: 945,
+              top: sw5Top,
               width: 120,
               height: 64,
               borderRadius: 999,
@@ -197,15 +209,18 @@ export const SilkyPullDownPluginsScreen: React.FC<{ frame: number }> = ({ frame 
         shutter={0.22}
         style={{
           position: "absolute",
-          inset: 0,
+          left: 0,
+          top: 0,
+          width: 1080,
+          height: Math.ceil(2400 - lerp(0, shelfH, pullS) + 20),
           borderRadius: pullS > 0.02 ? "48px 48px 0 0" : "0px",
           overflow: "hidden",
           backgroundColor: "#FAFAFA",
-          transform: `translate3d(0, ${lerp(0, 1513, pullS).toFixed(3)}px, 0)`,
-          boxShadow: pullS > 0.02 ? "0 -18px 52px rgba(0,0,0,0.38)" : "none",
+          transform: `translate3d(0, ${lerp(0, shelfH, pullS).toFixed(3)}px, 0)`,
+          boxShadow: pullS > 0.02 ? `0 -18px 52px rgba(0,0,0,${(clamp01(pullS * 2) * 0.38).toFixed(4)})` : "none",
         }}
       >
-        <FullScreenImg name="15_plugins_panel_base" style={{ transform: `translate3d(0, ${lerp(0, -108, pullS).toFixed(3)}px, 0)` }} />
+        <FullScreenImg name="15_plugins_panel_base" style={{ top: -lerp(0, 108, pullS) }} />
         {pullS > 0.05 && (
           <div
             style={{
@@ -222,14 +237,19 @@ export const SilkyPullDownPluginsScreen: React.FC<{ frame: number }> = ({ frame 
         )}
       </VelocityBlur>
 
-      <TouchRipple frame={frame} at={74} x={944} y={657} dark={true} />
-      <TouchRipple frame={frame} at={106} x={944} y={977} dark={true} />
+      <TouchRipple frame={frame} at={74} x={944} y={sw3Top + 32} dark={true} />
+      <TouchRipple frame={frame} at={106} x={944} y={sw5Top + 32} dark={true} />
     </div>
   );
 };
 
-/** ★ #5 Tibo Curved Bezier Magnetic Drag of '幕僚长' -> Dock Slot 4 (100% Subpixel GPU translate3d + 2D Shutter Blur!) */
+/** ★ #5 Tibo Curved Bezier Magnetic Drag of '幕僚长' / 'Chief of Staff' -> Dock Slot 4! */
 export const SilkyTiboChiefDockScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
+  const toastLeft = isEn ? 212 : 229;
+  const toastW = isEn ? 656 : 632;
+  const toastH = isEn ? 100 : 104;
   const liftS = appleSpring(frame, 26, PROMOTION_POPOVER);
   const landed = frame >= 100;
   const snapS = appleSpring(frame, 100, { damping: 18, stiffness: 230 });
@@ -309,16 +329,16 @@ export const SilkyTiboChiefDockScreen: React.FC<{ frame: number }> = ({ frame })
                     position: "absolute",
                     left: 0,
                     top: 0,
-                    width: 632,
-                    height: 104,
+                    width: toastW,
+                    height: toastH,
                     borderRadius: 52,
                     overflow: "hidden",
-                    transform: `translate3d(229px, ${(159 + (1 - toastS) * -130).toFixed(3)}px, 0) scale(${lerp(0.88, 1.0, toastS).toFixed(4)})`,
+                    transform: `translate3d(${toastLeft}px, ${(159 + (1 - toastS) * -130).toFixed(3)}px, 0) scale(${lerp(0.88, 1.0, toastS).toFixed(4)})`,
                     opacity: clamp01(toastS * 1.5),
                     boxShadow: "0 16px 40px rgba(0,0,0,0.22)",
                   }}
                 >
-                  <Img src={uiAsset("16_chief_toast")} style={{ width: 632, height: 104, display: "block" }} />
+                  <Img src={uiAsset("16_chief_toast", lang)} style={{ width: toastW, height: toastH, display: "block" }} />
                 </VelocityBlur>
               </>
             )}
@@ -360,7 +380,7 @@ export const SilkyTiboChiefDockScreen: React.FC<{ frame: number }> = ({ frame })
                   zIndex: 35,
                 }}
               >
-                <Img src={uiAsset("16_chief_card")} style={{ width: 483, height: 297, display: "block" }} />
+                <Img src={uiAsset("16_chief_card", lang)} style={{ width: 483, height: 297, display: "block" }} />
               </VelocityBlur>
             )}
           </div>
@@ -428,6 +448,8 @@ export const SilkyGlobalSearchScreen: React.FC<{ frame: number }> = ({ frame }) 
 
 /** ★ #22 Multi-Host Direct Connect + Top Floating Sync Progress Bar (TRUE 60FPS Subpixel Sweep!) */
 export const SilkyMultiHostSyncScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const popOpen = springWithVel(frame, 8, PROMOTION_POPOVER);
   const popClose = springWithVel(frame, 52, PROMOTION_POPOVER);
   const popAmt = clamp01(popOpen.val - popClose.val);
@@ -437,6 +459,8 @@ export const SilkyMultiHostSyncScreen: React.FC<{ frame: number }> = ({ frame })
   const progT = easeInOutSine((frame - 62) / 52);
   const pct = lerp(18, 100, progT);
   const pctText = Math.round(pct);
+  const hostsTop = isEn ? 1505 : 1489;
+  const hostsH = isEn ? 655 : 671;
 
   return (
     <div style={{ position: "absolute", inset: 0, backgroundColor: "#F9F9F9", fontFamily: FONT_SANS }}>
@@ -462,16 +486,16 @@ export const SilkyMultiHostSyncScreen: React.FC<{ frame: number }> = ({ frame })
             left: 0,
             top: 0,
             width: 733,
-            height: 671,
+            height: hostsH,
             borderRadius: 52,
             overflow: "hidden",
             transformOrigin: "55% 100%",
-            transform: `translate3d(314px, ${(1489 + (1 - popAmt) * 56).toFixed(3)}px, 0) scale(${lerp(0.80, 1.0, popAmt).toFixed(4)})`,
+            transform: `translate3d(314px, ${(hostsTop + (1 - popAmt) * 56).toFixed(3)}px, 0) scale(${lerp(0.80, 1.0, popAmt).toFixed(4)})`,
             opacity: clamp01(popAmt * 1.45),
             boxShadow: `0 ${(28 * popAmt).toFixed(1)}px ${(76 * popAmt).toFixed(1)}px rgba(15,18,28,${(0.20 * popAmt).toFixed(3)}), 0 0 0 1.5px rgba(0,0,0,0.05)`,
           }}
         >
-          <Img src={uiAsset("18_hosts_card")} style={{ width: 733, height: 671, display: "block" }} />
+          <Img src={uiAsset("18_hosts_card", lang)} style={{ width: 733, height: hostsH, display: "block" }} />
         </VelocityBlur>
       )}
 
@@ -501,7 +525,13 @@ export const SilkyMultiHostSyncScreen: React.FC<{ frame: number }> = ({ frame })
             <div style={{ display: "flex", alignItems: "center", gap: 16 }}>
               <div style={{ width: 20, height: 20, borderRadius: 99, backgroundColor: pctText >= 99 ? "#16A34A" : "#111114" }} />
               <span style={{ fontSize: 31, fontWeight: 600, color: "#141416" }}>
-                {pctText >= 99 ? "已同步 MacBook-Pro 工作区" : "正在同步 MacBook-Pro 工作区…"}
+                {isEn
+                  ? pctText >= 99
+                    ? "Synced MacBook-Pro workspace"
+                    : "Syncing MacBook-Pro workspace…"
+                  : pctText >= 99
+                  ? "已同步 MacBook-Pro 工作区"
+                  : "正在同步 MacBook-Pro 工作区…"}
               </span>
             </div>
             <span style={{ fontSize: 28, fontWeight: 600, color: pctText >= 99 ? "#16A34A" : "#71717A" }}>{pctText}%</span>
@@ -571,6 +601,8 @@ export const SilkyVoiceMediaPreviewScreen: React.FC<{ frame: number; globalFrame
   frame,
   globalFrame,
 }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
   const zoomObj = springWithVel(frame, 42, PROMOTION_SHEET);
   const zoomS = zoomObj.val;
   const breathe = zoomS > 0.8 ? 1 + easeInOutSine((frame - 70) / 100) * 0.032 : 1;
@@ -580,9 +612,9 @@ export const SilkyVoiceMediaPreviewScreen: React.FC<{ frame: number; globalFrame
 
   // Floating-point subpixel clipPath zoom (ZERO Math.round!)
   const cTop = lerp(325, 0, zoomS);
-  const cLeft = lerp(400, 0, zoomS);
-  const cRight = lerp(1080 - (400 + 634), 0, zoomS);
-  const cBot = lerp(2400 - (325 + 395), 0, zoomS);
+  const cLeft = lerp(isEn ? 360 : 400, 0, zoomS);
+  const cRight = lerp(isEn ? 1080 - (360 + 673) : 1080 - (400 + 634), 0, zoomS);
+  const cBot = lerp(isEn ? 2400 - (325 + 435) : 2400 - (325 + 395), 0, zoomS);
   const cRad = lerp(36, 0, zoomS);
 
   const bars = 21;
@@ -746,6 +778,10 @@ export const SilkyGrokbotZooScreen: React.FC<{ frame: number }> = ({ frame }) =>
 
 /** ★ #7a Porcelain->Obsidian Subpixel Circular Flip (local=60) + #2b ProMotion Dark Drawer + ★ NEW Dark Usage! */
 export const SilkyThemeFlipDarkUsageScreen: React.FC<{ frame: number }> = ({ frame }) => {
+  const lang = usePromoLang();
+  const isEn = lang === "en";
+  const usageTop = isEn ? 968 : 964;
+  const usageH = isEn ? 1192 : 1196;
   const flipS = appleSpring(frame, 60, PROMOTION_SHEET);
   const circleR = lerp(0, 2750, flipS);
 
@@ -790,7 +826,10 @@ export const SilkyThemeFlipDarkUsageScreen: React.FC<{ frame: number }> = ({ fra
             position: "absolute",
             inset: 0,
             transform: `translate3d(${lerp(-1080, 0, drawerS).toFixed(3)}px, 0, 0)`,
-            boxShadow: drawerS < 0.992 ? "28px 0 72px rgba(0,0,0,0.68)" : "none",
+            boxShadow:
+              drawerS < 0.998
+                ? `28px 0 72px rgba(0,0,0,${(clamp01((1 - drawerS) * 10) * 0.68).toFixed(4)})`
+                : "none",
           }}
         >
           <FullScreenImg name="23_drawer_dark" />
@@ -817,16 +856,16 @@ export const SilkyThemeFlipDarkUsageScreen: React.FC<{ frame: number }> = ({ fra
             left: 0,
             top: 0,
             width: 796,
-            height: 1196,
+            height: usageH,
             borderRadius: 56,
             overflow: "hidden",
             transformOrigin: "78% 100%",
-            transform: `translate3d(251px, ${(964 + (1 - usageS) * 64).toFixed(3)}px, 0) scale(${lerp(0.80, 1.0, usageS).toFixed(4)})`,
+            transform: `translate3d(251px, ${(usageTop + (1 - usageS) * 64).toFixed(3)}px, 0) scale(${lerp(0.80, 1.0, usageS).toFixed(4)})`,
             opacity: clamp01(usageS * 1.45),
             boxShadow: `0 ${(36 * usageS).toFixed(1)}px ${(96 * usageS).toFixed(1)}px rgba(0, 0, 0, ${(0.72 * usageS).toFixed(3)}), 0 0 0 2px rgba(255,255,255,0.10)`,
           }}
         >
-          <Img src={uiAsset("23_usage_dark_card")} style={{ width: 796, height: 1196, display: "block" }} />
+          <Img src={uiAsset("23_usage_dark_card", lang)} style={{ width: 796, height: usageH, display: "block" }} />
           {sheenT > 0 && sheenT < 1 && (
             <div
               style={{

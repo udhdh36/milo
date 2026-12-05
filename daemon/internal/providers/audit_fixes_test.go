@@ -202,3 +202,30 @@ func TestEnrichedEnvDoesNotLeakProviderAPIKeys(t *testing.T) {
 		t.Fatalf("ProviderEnrichedEnv(DeepSeek) missing DEEPSEEK_API_KEY")
 	}
 }
+
+func TestEnrichedEnvPreservesCallerPathAndSortsNvmDescending(t *testing.T) {
+	fakeHome := t.TempDir()
+	for _, ver := range []string{"v18.20.0", "v22.11.0", "v20.18.1"} {
+		dir := filepath.Join(fakeHome, ".nvm", "versions", "node", ver, "bin")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	dirs := sortedNvmBinDirs(fakeHome)
+	if len(dirs) != 3 || !strings.Contains(dirs[0], "v22.11.0") || !strings.Contains(dirs[1], "v20.18.1") || !strings.Contains(dirs[2], "v18.20.0") {
+		t.Fatalf("expected descending nvm semver order, got %v", dirs)
+	}
+	t.Setenv("PATH", "/custom/active/bin:/usr/bin")
+	env := EnrichedEnv()
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "PATH=") {
+			p := strings.TrimPrefix(kv, "PATH=")
+			if !strings.HasPrefix(p, "/custom/active/bin"+string(os.PathListSeparator)) {
+				t.Fatalf("expected caller active PATH to stay first, got %s", p)
+			}
+			if !strings.Contains(p, "/snap/bin") {
+				t.Fatalf("expected Linux /snap/bin in enriched PATH, got %s", p)
+			}
+		}
+	}
+}

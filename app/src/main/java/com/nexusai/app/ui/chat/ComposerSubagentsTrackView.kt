@@ -9,7 +9,6 @@ import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
@@ -20,9 +19,9 @@ import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.ActivityStatusView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.ProviderLogoDrawable
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -154,7 +153,6 @@ class ComposerSubagentsTrackView(
         )
         archiveFinishedBtn.addView(archiveFinishedLabel)
         archiveFinishedBtn.setOnClickListener { btn ->
-            HapticsEngine.selectionTick(btn)
             onArchiveFinished()
         }
 
@@ -163,7 +161,6 @@ class ComposerSubagentsTrackView(
             FrameLayout.LayoutParams(dp(14f), dp(14f), Gravity.CENTER),
         )
         collapsePanelBtn.setOnClickListener { btn ->
-            HapticsEngine.selectionTick(btn)
             collapse(animate = true)
         }
 
@@ -181,7 +178,7 @@ class ComposerSubagentsTrackView(
         expandedPanelHeader.addView(archiveFinishedBtn)
         expandedPanelHeader.addView(
             collapsePanelBtn,
-            LayoutParams(dp(28f), dp(28f)).apply { marginStart = dp(4f) },
+            LayoutParams(dp(44f), dp(44f)).apply { marginStart = dp(2f) },
         )
 
         expandedPanelCard.addView(
@@ -281,8 +278,8 @@ class ComposerSubagentsTrackView(
             .translationY(0f)
             .scaleX(1f)
             .scaleY(1f)
-            .setDuration(170L)
-            .setInterpolator(DecelerateInterpolator(1.6f))
+            .setDuration(MiloMotion.STANDARD_MS)
+            .setInterpolator(MiloMotion.EASE_OUT)
             .withEndAction(null)
             .start()
     }
@@ -308,8 +305,8 @@ class ComposerSubagentsTrackView(
             .translationY(dpF(6f))
             .scaleX(0.96f)
             .scaleY(0.96f)
-            .setDuration(130L)
-            .setInterpolator(DecelerateInterpolator(1.5f))
+            .setDuration(MiloMotion.QUICK_MS)
+            .setInterpolator(MiloMotion.EASE_OUT)
             .withEndAction {
                 if (!isExpanded) {
                     expandedPanelCard.visibility = View.GONE
@@ -362,7 +359,6 @@ class ComposerSubagentsTrackView(
                 setPadding(dp(8f), dp(5f), dp(11f), dp(5f))
                 background = roundedBg(p.bgSurface, dpF(16f), stroke, p.borderStrong)
                 setOnClickListener { btn ->
-                    HapticsEngine.selectionTick(btn)
                     collapse(animate = false)
                     onSelectSession(parent.id)
                 }
@@ -415,7 +411,6 @@ class ComposerSubagentsTrackView(
                 setPadding(dp(11f), dp(5f), dp(9f), dp(5f))
                 background = roundedBg(pillFill, dpF(16f), stroke, pillStroke)
                 setOnClickListener { btn ->
-                    HapticsEngine.selectionTick(btn)
                     toggleExpanded()
                 }
             }
@@ -484,7 +479,6 @@ class ComposerSubagentsTrackView(
                 background = roundedBg(p.bgSurface, dpF(16f), stroke, p.borderStrong)
                 if (boundSubagents.isNotEmpty()) {
                     setOnClickListener { btn ->
-                        HapticsEngine.selectionTick(btn)
                         toggleExpanded()
                     }
                 }
@@ -556,7 +550,6 @@ class ComposerSubagentsTrackView(
                 setPadding(dp(10f), dp(9f), dp(6f), dp(9f))
                 background = roundedBg(0x00000000, dpF(12f))
                 setOnClickListener { btn ->
-                    HapticsEngine.selectionTick(btn)
                     collapse(animate = false)
                     onSelectSession(sub.id)
                 }
@@ -668,7 +661,6 @@ class ComposerSubagentsTrackView(
                     contentDescription = L("合并回主工作区", "Merge into main workspace")
                     background = roundedBg(p.bgElevated, dpF(10f))
                     setOnClickListener { btn ->
-                        HapticsEngine.confirmAction(btn)
                         AppStore.mergeSubagentWorktree(sub.id) { ok, msg ->
                             com.nexusai.app.ui.components.MiloToast.show(
                                 context,
@@ -689,7 +681,6 @@ class ComposerSubagentsTrackView(
                 contentDescription = L("分离 subagent", "Detach subagent")
                 background = roundedBg(p.bgElevated, dpF(10f))
                 setOnClickListener { btn ->
-                    HapticsEngine.selectionTick(btn)
                     onDetachSubagent(sub)
                 }
                 addView(
@@ -703,7 +694,6 @@ class ComposerSubagentsTrackView(
                 contentDescription = L("归档 subagent", "Archive subagent")
                 background = roundedBg(p.bgElevated, dpF(10f))
                 setOnClickListener { btn ->
-                    HapticsEngine.selectionTick(btn)
                     onArchiveSubagent(sub)
                 }
                 addView(

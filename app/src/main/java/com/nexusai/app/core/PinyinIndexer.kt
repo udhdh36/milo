@@ -3,6 +3,7 @@ package com.nexusai.app.core
 import java.text.Collator
 import java.text.Normalizer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * WeChat-compatible A-Z / # alphabetical indexer & sort-key helper for mixed CJK + ASCII contact names.
@@ -11,6 +12,19 @@ import java.util.Locale
 object PinyinIndexer {
 
     val INDEX_LETTERS: List<String> = ('A'..'Z').map { it.toString() } + "#"
+
+    /** Skip expensive Pinyin initial extraction on multi-KB message bodies (use fast substring matching instead). */
+    const val MAX_PINYIN_INDEX_CHARS: Int = 512
+
+    private const val CJK_MAIN_START = 0x4E00
+    private const val CJK_MAIN_END = 0x9FFF
+    private val COMBINING_MARKS_REGEX = Regex("""\p{InCombiningDiacriticalMarks}+""")
+    private val WHITESPACE_REGEX = Regex("""\s+""")
+
+    // Direct O(1) lookup table for CJK Unified Ideographs (0x4E00..0x9FFF).
+    // Entry 0 means uncached; '#' means non-letter; 'A'..'Z' is the resolved Pinyin initial.
+    private val cjkInitialCache = CharArray(CJK_MAIN_END - CJK_MAIN_START + 1)
+    private val cjkExtInitialCache = ConcurrentHashMap<Char, Char>()
 
     private val chinaCollator: Collator = Collator.getInstance(Locale.CHINA).apply {
         strength = Collator.PRIMARY
@@ -98,6 +112,36 @@ object PinyinIndexer {
     }
 
     /**
+     * Resolves and caches the uppercase Pinyin initial ('A'..'Z' or '#') for a single CJK character.
+     */
+    internal fun cachedCjkInitial(ch: Char): Char {
+        val code = ch.code
+        if (code in CJK_MAIN_START..CJK_MAIN_END) {
+            val cached = cjkInitialCache[code - CJK_MAIN_START]
+            if (cached != '\u0000') return cached
+        } else {
+            cjkExtInitialCache[ch]?.let { return it }
+        }
+        val resolved = resolveCjkInitialUncached(ch)
+        if (code in CJK_MAIN_START..CJK_MAIN_END) {
+            cjkInitialCache[code - CJK_MAIN_START] = resolved
+        } else {
+            cjkExtInitialCache[ch] = resolved
+        }
+        return resolved
+    }
+
+    private fun resolveCjkInitialUncached(ch: Char): Char {
+        commonInitialMap[ch]?.firstOrNull()?.let { return it }
+        icuTransliterateFn?.invoke(ch.toString())?.trim()?.firstOrNull()?.let { latin ->
+            if (latin in 'a'..'z' || latin in 'A'..'Z') {
+                return latin.uppercaseChar()
+            }
+        }
+        return cjkBoundaryBucket(ch.toString()).firstOrNull() ?: '#'
+    }
+
+    /**
      * Returns WeChat-style uppercase section header "A".."Z" or "#" for symbols/digits/empty strings.
      */
     fun initialBucket(name: String): String {
@@ -107,19 +151,13 @@ object PinyinIndexer {
         if (first in 'a'..'z' || first in 'A'..'Z') {
             return first.uppercaseChar().toString()
         }
+        if (isCjk(first)) {
+            return cachedCjkInitial(first).toString()
+        }
         val normalized = Normalizer.normalize(first.toString(), Normalizer.Form.NFD)
-            .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
+            .replace(COMBINING_MARKS_REGEX, "")
         if (normalized.isNotEmpty() && (normalized[0] in 'a'..'z' || normalized[0] in 'A'..'Z')) {
             return normalized[0].uppercaseChar().toString()
-        }
-        if (isCjk(first)) {
-            commonInitialMap[first]?.let { return it }
-            icuTransliterateFn?.invoke(first.toString())?.trim()?.firstOrNull()?.let { ch ->
-                if (ch in 'a'..'z' || ch in 'A'..'Z') {
-                    return ch.uppercaseChar().toString()
-                }
-            }
-            return cjkBoundaryBucket(first.toString())
         }
         return "#"
     }
@@ -137,8 +175,8 @@ object PinyinIndexer {
         val latin = icuTransliterateFn?.invoke(trimmed)
         if (!latin.isNullOrBlank()) {
             val clean = Normalizer.normalize(latin, Normalizer.Form.NFD)
-                .replace(Regex("""\p{InCombiningDiacriticalMarks}+"""), "")
-                .replace(Regex("""\s+"""), " ")
+                .replace(COMBINING_MARKS_REGEX, "")
+                .replace(WHITESPACE_REGEX, " ")
                 .trim()
                 .uppercase(Locale.ROOT)
             sb.append(clean).append('_').append(trimmed.uppercase(Locale.ROOT))
@@ -148,7 +186,7 @@ object PinyinIndexer {
             if (ch in 'a'..'z' || ch in 'A'..'Z') {
                 sb.append(ch.uppercaseChar())
             } else if (isCjk(ch)) {
-                val init = commonInitialMap[ch] ?: cjkBoundaryBucket(ch.toString())
+                val init = cachedCjkInitial(ch)
                 sb.append(init).append(ch)
             } else if (ch != ' ' && ch != '·' && ch != '-' && ch != '_') {
                 sb.append(ch)
@@ -160,20 +198,19 @@ object PinyinIndexer {
     /**
      * Returns compact uppercase ASCII + CJK pinyin initials for fast fuzzy search matching
      * (e.g. "幕僚长" -> "MLZ", "代码沙盒" -> "DMSH").
+     * Skips multi-KB message bodies above [maxChars] to avoid ANRs during global search.
      */
-    fun initialsKey(text: String): String {
+    fun initialsKey(text: String, maxChars: Int = MAX_PINYIN_INDEX_CHARS): String {
         val trimmed = text.trim()
-        if (trimmed.isEmpty()) return ""
+        if (trimmed.isEmpty() || trimmed.length > maxChars) return ""
         val sb = StringBuilder(trimmed.length)
         for (ch in trimmed) {
             when {
                 ch in 'a'..'z' || ch in 'A'..'Z' || ch in '0'..'9' -> sb.append(ch.uppercaseChar())
                 isCjk(ch) -> {
-                    val init = commonInitialMap[ch]
-                        ?: icuTransliterateFn?.invoke(ch.toString())?.trim()?.firstOrNull()?.uppercaseChar()?.toString()
-                        ?: cjkBoundaryBucket(ch.toString())
-                    if (init.isNotEmpty() && init[0] in 'A'..'Z') {
-                        sb.append(init[0])
+                    val init = cachedCjkInitial(ch)
+                    if (init in 'A'..'Z') {
+                        sb.append(init)
                     }
                 }
             }

@@ -1,10 +1,15 @@
 package com.nexusai.app.ui.components
 
+import android.widget.FrameLayout
+import android.widget.LinearLayout
 import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.ResolvedLanguage
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class QuotaDisplayFormatterTest {
 
@@ -68,5 +73,31 @@ class QuotaDisplayFormatterTest {
         assertEquals("5d", QuotaDisplayFormatter.compactResetCountdown("5 天后重置"))
         assertEquals("4d 14h", QuotaDisplayFormatter.compactResetCountdown("Resets in 4d 14h"))
         assertEquals("2h 19m", QuotaDisplayFormatter.compactResetCountdown("2h 19m"))
+    }
+
+    @Test
+    fun quotaWindowBarEmbedsPercentageInsideSinglePillAndOmitsEmptyResetDash() {
+        assertTrue(
+            "QuotaWindowBarView must extend FrameLayout directly so label, reset, and % live inside one full-width pill",
+            FrameLayout::class.java.isAssignableFrom(QuotaWindowBarView::class.java),
+        )
+        assertFalse(
+            "QuotaWindowBarView must not split into an outer LinearLayout with an external percentage column",
+            LinearLayout::class.java.isAssignableFrom(QuotaWindowBarView::class.java),
+        )
+
+        val candidates = listOf(
+            File("src/main/java/com/nexusai/app/ui/components/QuotaWindowViews.kt"),
+            File("app/src/main/java/com/nexusai/app/ui/components/QuotaWindowViews.kt"),
+        )
+        val sourceFile = candidates.firstOrNull { it.isFile }
+        assertTrue("Expected QuotaWindowViews.kt to exist", sourceFile != null)
+        val source = sourceFile!!.readText()
+        assertFalse("External TrackPillView wrapper must not exist", source.contains("class TrackPillView"))
+        assertFalse("Empty reset countdown must be omitted rather than showing an em-dash", source.contains("else \"—\""))
+        assertTrue("Reset countdown must be conditionally added inside innerRow", source.contains("if (resetLabel.isNotEmpty())"))
+        val pctIndex = source.indexOf("text = \"\${clampedPct}%\"")
+        val addRowIndex = source.indexOf("addView(innerRow")
+        assertTrue("Percentage TextView must be added inside innerRow before attaching innerRow to pill", pctIndex in 1 until addRowIndex)
     }
 }

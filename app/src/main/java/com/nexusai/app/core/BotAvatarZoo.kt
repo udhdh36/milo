@@ -4,6 +4,7 @@ import android.graphics.Matrix
 import android.graphics.Path
 import com.nexusai.app.model.BotAvatarStyle
 import com.nexusai.app.model.BotAvatarStyle.*
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -11,8 +12,42 @@ import kotlin.math.pow
 import kotlin.math.sign
 import kotlin.math.sin
 
+internal class BotAvatarGeometry(
+    val bodyPath: Path,
+    val eyesPath: Path,
+    val leftEyePath: Path,
+    val rightEyePath: Path,
+    val leftEyeCx: Float,
+    val rightEyeCx: Float,
+    val eyeCy: Float,
+    val eyeWidth: Float,
+    val eyeHeight: Float,
+)
+
 /** Draws each animal as an outer contour and two upright capsule eyes in 100 × 100 artwork space. */
 internal class BotAvatarZoo {
+    companion object {
+        private val geometryCache = ConcurrentHashMap<BotAvatarStyle, BotAvatarGeometry>(50)
+
+        /** Returns cached immutable 100×100 artwork-space geometry (eliminating repeat CSG Path.op rebuilds). */
+        fun geometryFor(style: BotAvatarStyle): BotAvatarGeometry =
+            geometryCache.computeIfAbsent(style) { s ->
+                val builder = BotAvatarZoo()
+                builder.rebuildGeometry(s)
+                BotAvatarGeometry(
+                    bodyPath = builder.bodyPath,
+                    eyesPath = builder.eyesPath,
+                    leftEyePath = builder.leftEyePath,
+                    rightEyePath = builder.rightEyePath,
+                    leftEyeCx = builder.leftEyeCx,
+                    rightEyeCx = builder.rightEyeCx,
+                    eyeCy = builder.eyeCy,
+                    eyeWidth = builder.eyeWidth,
+                    eyeHeight = builder.eyeHeight,
+                )
+            }
+    }
+
     val bodyPath = Path()
     val eyesPath = Path()
     val leftEyePath = Path()

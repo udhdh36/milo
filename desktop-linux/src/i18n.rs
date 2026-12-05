@@ -78,7 +78,13 @@ pub fn t<'a>(zh: &'a str, en: &'a str) -> &'a str {
 /// Leaves user-authored text untouched while keeping status badges, countdowns, dock titles,
 /// provider metadata, process step labels, and seed items seamlessly localized.
 pub fn localize_dynamic(raw: &str) -> String {
-    if !is_english() || raw.is_empty() {
+    if raw.is_empty() {
+        return String::new();
+    }
+    if !is_english() {
+        if let Some(zh) = lookup_reverse_zh(raw.trim()) {
+            return zh.to_string();
+        }
         return raw.to_string();
     }
     if let Some(exact) = lookup_exact(raw) {
@@ -91,6 +97,30 @@ pub fn localize_dynamic(raw: &str) -> String {
         }
     }
     localize_patterns(raw)
+}
+
+fn lookup_reverse_zh(s: &str) -> Option<&'static str> {
+    let translated = match s.to_ascii_uppercase().as_str() {
+        "DAILY" => "每天",
+        "WEEKDAYS" | "WEEKDAY" => "工作日",
+        "WEEKLY" => "每周",
+        "HOURLY" => "每小时",
+        "FOUR_HOURS" => "每 4 小时",
+        "ONCE" => "单次",
+        "APPROVED" => "已批准",
+        "PENDING" => "待审批",
+        "REVOKED" => "已撤销",
+        "RUNNING" => "运行中",
+        "STARTING" => "启动中",
+        "STOPPED" => "已停止",
+        "FAILED" => "已失败",
+        "ERROR" => "异常",
+        "IDLE" => "空闲",
+        "CONNECTED" => "已连接",
+        "DISCONNECTED" => "未连接",
+        _ => return None,
+    };
+    Some(translated)
 }
 
 fn lookup_exact(s: &str) -> Option<&'static str> {
@@ -137,8 +167,6 @@ fn lookup_exact(s: &str) -> Option<&'static str> {
         "定时执行与自动提醒" => "Scheduled runs & reminders",
         "轻工具集合 · 即用即走" => "Lightweight instant utilities",
         "AI 绘图与画板导出" => "AI image studio & canvas export",
-        "长按拖入底栏 · 即时创作" => "Long-press to pin · Instant studio",
-        "可拖入" => "Draggable",
         "低延迟双工对话" => "Low-latency duplex voice",
         "片段运行与预览" => "Run & preview code snippets",
         "多源检索报告" => "Multi-source research briefs",
@@ -342,9 +370,9 @@ fn lookup_exact(s: &str) -> Option<&'static str> {
         "只读查看" => "Read-only access",
         "需审批" => "Ask Approval",
         "执行前询问" => "Ask before edits or commands",
-        "自动编辑" | "自动改写" => "Auto Edit",
+        "自动编辑" => "Auto Edit",
         "仅读改文件，不执行命令" => "Edit files automatically; no shell commands",
-        "完全访问" | "完全放权" => "Full Access",
+        "完全访问" => "Full Access",
         "自动执行命令" => "Full file & shell access",
         "计划模式" => "Plan Mode",
         "多 Agent 协同" => "Multi-Agent",
@@ -367,8 +395,8 @@ fn lookup_exact(s: &str) -> Option<&'static str> {
         "低风险" => "Low Risk",
         "用户拒绝了此操作（或审批超时）" => "Operation rejected by user (or approval timed out)",
         "请登录网页后交还 Bot" => "Sign in on the webpage and hand back to Bot",
-        "已在竖屏浏览器打开目标页面，请在聊天卡片内完成登录或验证后点击「登好了，交给 Bot 继续」。" => {
-            "Target page opened in the mobile browser. Complete sign-in or verification in the card, then click \"Done, hand back to Bot\"."
+        "已在应用内浏览器打开目标页面，请完成登录或验证后点击「继续」。" => {
+            "Target page opened in the in-app browser. Complete sign-in or verification, then click \"Continue\"."
         }
 
         // Bot Presence & Categories
@@ -398,6 +426,8 @@ fn lookup_exact(s: &str) -> Option<&'static str> {
         "正在生成配图…" => "Generating image…",
         "正在调用扩展工具…" => "Running extension tool…",
         "正在读取本机信息…" => "Reading local info…",
+        "正在汇集全员团队情报…" => "Gathering team intelligence…",
+        "正在调整主动脉搏…" => "Adjusting proactive pulse…",
         "已拒绝该操作，正在继续…" => "Operation rejected, continuing…",
         "等待你确认" => "Awaiting approval",
         "等待你选择" => "Awaiting your choice",
@@ -430,7 +460,21 @@ fn lookup_exact(s: &str) -> Option<&'static str> {
         "每周" => "Weekly",
         "工作日" => "Weekdays",
         "每小时" => "Hourly",
+        "每 4 小时" | "每4小时" => "Every 4h",
         "单次" | "一次性" => "Once",
+        "DAILY" => "Daily",
+        "WEEKLY" => "Weekly",
+        "WEEKDAYS" => "Weekdays",
+        "HOURLY" => "Hourly",
+        "FOUR_HOURS" => "Every 4h",
+        "ONCE" => "Once",
+        "APPROVED" => "Approved",
+        "PENDING" => "Pending",
+        "REVOKED" => "Revoked",
+        "running" | "RUNNING" => "Running",
+        "starting" | "STARTING" => "Starting",
+        "stopped" | "STOPPED" => "Stopped",
+        "error" | "ERROR" => "Error",
         "中继节点" => "Relay Node",
         "压缩上下文" => "Compact Context",
         "分叉对话" => "Fork Conversation",
@@ -535,6 +579,12 @@ fn localize_patterns(raw: &str) -> String {
     }
     if let Some(rest) = trimmed.strip_prefix("调用工具 · ") {
         return format!("Tool · {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("内置工具 · ") {
+        return format!("Built-in Tool · {rest}");
+    }
+    if let Some(rest) = trimmed.strip_prefix("已阻止重复调用 · ") {
+        return format!("Blocked duplicate call · {rest}");
     }
     if let Some(rest) = trimmed.strip_prefix("多阶段编排 · ") {
         return format!("Workflow · {rest}");
@@ -794,9 +844,23 @@ mod tests {
             "5h 99% (Resets in 3h 3m) · Weekly 98%"
         );
         assert_eq!(
-            localize_dynamic("长按拖入底栏 · 即时创作"),
-            "Long-press to pin · Instant studio"
+            localize_dynamic("正在汇集全员团队情报…"),
+            "Gathering team intelligence…"
         );
+        assert_eq!(
+            localize_dynamic("正在调整主动脉搏…"),
+            "Adjusting proactive pulse…"
+        );
+        assert_eq!(
+            localize_dynamic("内置工具 · read_file"),
+            "Built-in Tool · read_file"
+        );
+        assert_eq!(
+            localize_dynamic("已阻止重复调用 · run_shell"),
+            "Blocked duplicate call · run_shell"
+        );
+        assert_eq!(localize_dynamic("自动编辑"), "Auto Edit");
+        assert_eq!(localize_dynamic("完全访问"), "Full Access");
         assert_eq!(localize_dynamic("GitHub 连接器"), "GitHub Connector");
         assert_eq!(
             localize_dynamic("关联仓库 PR、Issues 与 CI 状态"),

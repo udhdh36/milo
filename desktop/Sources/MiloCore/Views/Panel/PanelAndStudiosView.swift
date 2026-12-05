@@ -163,7 +163,7 @@ func localizedPluginName(_ pl: PluginExtension) -> String {
     guard MiloL10n.isEnglish else { return pl.name }
     switch pl.id {
     case "pl_mcp_gh": return "GitHub Connector"
-    case "pl_figma": return "Figma Inspector"
+    case "pl_figma": return "Figma Parser"
     case "pl_notion": return "Notion Sync"
     case "pl_rag": return "Local Knowledge Base"
     case "pl_browser": return "Web Browser"
@@ -232,8 +232,8 @@ private func localizedSubscriptionText(_ raw: String) -> String {
     case "正在读取本机 CLI 实时额度": return "Reading live local CLI quota"
     case "5 小时窗口", "5小时窗口": return "5h Window"
     case "5小时", "5 小时": return "5h"
-    case "7 天窗口", "7天窗口", "每周窗口", "周窗口": return "7d Window"
-    case "7天", "7 天", "每周": return "7d"
+    case "7 天窗口", "7天窗口", "每周窗口", "周窗口": return "Weekly"
+    case "7天", "7 天", "每周": return "Weekly"
     case "月窗口", "每月窗口": return "Monthly"
     case "日窗口", "每日窗口": return "Daily"
     default: break
@@ -311,11 +311,11 @@ public struct PanelDashboardView: View {
                     }
                     .miloSmoothScroll()
                     .onChange(of: store.panelNavResetSeq) { _, _ in
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                        withAnimation(MiloMotion.panelSpring) {
                             previewingFeatureTile = nil
                         }
                         showHeaderSchemePopover = false
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        withAnimation(MiloMotion.quick) {
                             proxy.scrollTo("panel_top", anchor: .top)
                         }
                     }
@@ -326,7 +326,7 @@ public struct PanelDashboardView: View {
             .accessibilityHidden(previewingFeatureTile != nil)
             .offset(x: previewingFeatureTile == nil ? 0 : -24)
             .opacity(previewingFeatureTile == nil ? 1 : 0.92)
-            .animation(.easeOut(duration: 0.18), value: state.activePanelSection)
+            .animation(MiloMotion.standard, value: state.activePanelSection)
             .zIndex(0)
 
             if let previewTile = previewingFeatureTile {
@@ -343,7 +343,7 @@ public struct PanelDashboardView: View {
                     dockItem: previewDockItem,
                     isPreviewMode: true,
                     onBackToPanel: {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+                        withAnimation(MiloMotion.panelSpring) {
                             previewingFeatureTile = nil
                         }
                     },
@@ -366,7 +366,7 @@ public struct PanelDashboardView: View {
             }
         }
         .clipped()
-        .animation(.spring(response: 0.28, dampingFraction: 0.90), value: previewingFeatureTile?.id)
+        .animation(MiloMotion.panelSpring, value: previewingFeatureTile?.id)
         .onAppear {
             consumePendingFeaturePreview()
         }
@@ -374,7 +374,7 @@ public struct PanelDashboardView: View {
             consumePendingFeaturePreview()
         }
         .onChange(of: state.activePanelSection) { _, _ in
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.92)) {
+            withAnimation(MiloMotion.panelSpring) {
                 previewingFeatureTile = nil
             }
             showHeaderSchemePopover = false
@@ -386,7 +386,7 @@ public struct PanelDashboardView: View {
         store.pendingPanelPreviewTileId = nil
         if let tile = state.pinnableTiles.first(where: { $0.kind == .FEATURE && $0.targetId == targetId })
             ?? SeedData.defaultFeatureTiles.first(where: { $0.targetId == targetId }) {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+            withAnimation(MiloMotion.panelSpring) {
                 previewingFeatureTile = tile
             }
         }
@@ -413,14 +413,14 @@ public struct PanelDashboardView: View {
                     .foregroundStyle(palette.textSecondary)
                     .padding(.horizontal, 10)
                     .frame(height: 26)
-                    .background(palette.bgElevated, in: Capsule())
+                    .background(palette.bgElevated, in: Capsule(style: .circular))
             } else if activeSection == .plugins {
                 Text(L("已启用 \(enabledPluginCount) / \(state.plugins.count)", "Enabled \(enabledPluginCount) / \(state.plugins.count)"))
                     .font(.system(size: MiloTypography.xs, weight: .medium).monospacedDigit())
                     .foregroundStyle(palette.textSecondary)
                     .padding(.horizontal, 10)
                     .frame(height: 26)
-                    .background(palette.bgElevated, in: Capsule())
+                    .background(palette.bgElevated, in: Capsule(style: .circular))
             }
 
             Spacer()
@@ -440,8 +440,8 @@ public struct PanelDashboardView: View {
                     .padding(.horizontal, 14)
                     .frame(minWidth: 112)
                     .frame(height: 32)
-                    .background(palette.bgElevated, in: Capsule())
-                    .overlay(Capsule().stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: Capsule(style: .circular))
+                    .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
                 }
                 .buttonStyle(.miloPlain)
                 .help(L("搜索 (⌘K)", "Search (⌘K)"))
@@ -460,9 +460,7 @@ public struct PanelDashboardView: View {
                 }
 
             case .workspaces:
-                Text(L("拖拽卡片到左侧导航栏即可固定", "Drag any card to the left dock to pin"))
-                    .font(.system(size: MiloTypography.xs))
-                    .foregroundStyle(palette.textMuted)
+                EmptyView()
 
             case .miniPrograms:
                 SchemeTriggerPill(scheme: state.miniProgramScheme, isActive: showHeaderSchemePopover) {
@@ -498,13 +496,18 @@ public struct PanelDashboardView: View {
                 }
                 .padding(.horizontal, 10)
                 .frame(width: 240, height: 32)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
             }
         }
         .padding(.horizontal, 20)
-        .frame(height: 52)
-        .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+        .frame(height: 50)
+        .background {
+            ZStack {
+                palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                MiloWindowDragArea()
+            }
+        }
         .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
     }
 
@@ -557,7 +560,7 @@ public struct PanelDashboardView: View {
             PanelSectionHeader(
                 title: L("固定到导航栏", "Pin to Dock"),
                 badge: L("已固定 \(pinnedFeatureCount) / \(featureTiles.count)", "\(pinnedFeatureCount) / \(featureTiles.count) pinned"),
-                actionTitle: L("全部工作台与项目", "All Workspaces & Projects")
+                actionTitle: L("全部", "All")
             ) {
                 store.setActivePanelSection(PanelSection.workspaces.rawValue)
             }
@@ -611,10 +614,10 @@ public struct PanelDashboardView: View {
                 MiloSurfaceCard(padding: 20, radius: 16) {
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(L("暂无已登录或已配置的订阅通道", "No signed-in or configured subscription channels"))
+                            Text(L("暂无已登录通道", "No signed-in channels"))
                                 .font(.system(size: MiloTypography.base, weight: .semibold))
                                 .foregroundStyle(palette.textPrimary)
-                            Text(L("在终端登录 CLI 或前往设置填入 API Key 后会自动显示在这里", "Sign in via CLI in terminal or add an API Key in Settings to show channels here"))
+                            Text(L("登录提供商查看用量", "Sign in to providers to view usage"))
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(palette.textMuted)
                         }
@@ -650,7 +653,7 @@ public struct PanelDashboardView: View {
                 VStack(spacing: 0) {
                     ForEach(Array(state.connectedDevices.enumerated()), id: \.element.id) { idx, dev in
                         HStack(spacing: 12) {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 10, style: .circular)
                                 .fill(palette.bgElevated)
                                 .frame(width: 36, height: 36)
                                 .overlay {
@@ -706,10 +709,6 @@ public struct PanelDashboardView: View {
                         .font(.system(size: MiloTypography.sm, weight: .semibold).monospacedDigit())
                         .foregroundStyle(palette.accent)
                     Spacer()
-                    Text(L("固定后可从最左侧导航栏一键切换；最多支持 \(max(0, SeedData.maxDockItems - 3)) 个自定义入口", "Pin for quick switching from the left dock; up to \(max(0, SeedData.maxDockItems - 3)) custom shortcuts"))
-                        .font(.system(size: MiloTypography.xs))
-                        .foregroundStyle(palette.textMuted)
-                        .lineLimit(1)
                 }
 
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 190), spacing: 10)], spacing: 10) {
@@ -728,7 +727,7 @@ public struct PanelDashboardView: View {
 
                     let emptyCount = max(0, SeedData.maxDockItems - state.dockItems.count)
                     ForEach(0..<emptyCount, id: \.self) { _ in
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .circular)
                             .stroke(palette.borderStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
                             .frame(height: 44)
                             .overlay {
@@ -791,7 +790,7 @@ public struct PanelDashboardView: View {
         if state.miniProgramScheme == .SCHEME_1_BOT_PULL {
             MiloSurfaceCard(padding: 16, radius: 16) {
                 HStack(spacing: 12) {
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
                         .fill(palette.accentSoft)
                         .frame(width: 40, height: 40)
                         .overlay {
@@ -870,7 +869,7 @@ public struct PanelDashboardView: View {
         if store.state.dockItems.contains(where: { $0.id == dockId }) {
             store.selectDockItem(dockId)
         } else {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.90)) {
+            withAnimation(MiloMotion.panelSpring) {
                 previewingFeatureTile = tile
             }
         }
@@ -908,13 +907,13 @@ struct MiloProgressBar: View {
 
     var body: some View {
         let clamped = min(1.0, max(0.0, fraction))
-        Capsule()
+        Capsule(style: .circular)
             .fill(trackColor)
             .frame(height: height)
             .overlay(alignment: .leading) {
                 GeometryReader { geo in
                     if clamped > 0 {
-                        Capsule()
+                        Capsule(style: .circular)
                             .fill(fillStyle)
                             .frame(width: max(height * 1.5, geo.size.width * clamped), height: height)
                     }
@@ -942,7 +941,7 @@ private struct PanelSectionHeader: View {
                     .foregroundStyle(palette.textMuted)
                     .padding(.horizontal, 9)
                     .frame(height: 24)
-                    .background(palette.bgElevated, in: Capsule())
+                    .background(palette.bgElevated, in: Capsule(style: .circular))
             }
 
             Spacer()
@@ -1045,13 +1044,13 @@ private struct ObsidianQuotaHeroCard: View {
     private var heroGradient: LinearGradient {
         if palette.isDark {
             return LinearGradient(
-                colors: [Color(hex: "#2B2B2B"), Color(hex: "#1A1A1A")],
+                colors: [palette.bgElevated, palette.heroBg],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
         }
         return LinearGradient(
-            colors: [Color(hex: "#171717"), Color(hex: "#262626")],
+            colors: [palette.heroBg, palette.heroBg.opacity(0.92)],
             startPoint: .topLeading,
             endPoint: .bottomTrailing
         )
@@ -1064,19 +1063,29 @@ private struct ObsidianQuotaHeroCard: View {
     }
 
     private func pctTextColor(for pct: Int) -> Color {
-        if pct <= 20 { return Color(hex: "#FF6961") }
-        if pct <= 45 { return Color(hex: "#FBBF24") }
+        if pct <= 20 { return palette.danger }
+        if pct <= 45 { return palette.warning }
         return Color.white.opacity(0.96)
     }
 
+    private var onDemandSummaryRows: [ProviderSubscriptionState] {
+        let enabled = subscriptions.filter { $0.isEnabled }
+        let ordered = enabled.sorted { lhs, rhs in
+            if lhs.authenticated != rhs.authenticated { return lhs.authenticated && !rhs.authenticated }
+            return lhs.provider < rhs.provider
+        }
+        return Array(ordered.prefix(4))
+    }
+
     var body: some View {
+        let readyCount = subscriptions.filter { $0.isEnabled && $0.authenticated }.count
         VStack(alignment: .leading, spacing: 12) {
             if !weeklyRows.isEmpty {
                 ForEach(weeklyRows) { row in
                     let pct = max(0, min(100, row.remainingPercent))
                     let visualFraction = pct <= 0 ? 0.0 : max(0.08, Double(pct) / 100.0)
                     HStack(spacing: 10) {
-                        ProviderLogoView(provider: row.provider, size: 16)
+                        ProviderLogoView(provider: row.provider, size: 16, onDarkSurface: true)
                         Text(row.provider)
                             .font(.system(size: MiloTypography.sm, weight: .medium))
                             .foregroundStyle(Color.white.opacity(0.96))
@@ -1101,9 +1110,50 @@ private struct ObsidianQuotaHeroCard: View {
                     }
                 }
             } else {
-                Text(emptyStateLabel)
-                    .font(.system(size: MiloTypography.sm, weight: .medium))
-                    .foregroundStyle(Color.white.opacity(0.84))
+                HStack(spacing: 8) {
+                    Text(emptyStateLabel)
+                        .font(.system(size: MiloTypography.sm, weight: .semibold))
+                        .foregroundStyle(Color.white.opacity(0.94))
+                    Spacer(minLength: 6)
+                    Text(
+                        readyCount > 0
+                            ? L("就绪 · \(readyCount)", "Ready · \(readyCount)")
+                            : L("未登录", "Signed out")
+                    )
+                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                    .foregroundStyle(Color.white.opacity(0.76))
+                    .padding(.horizontal, 9)
+                    .frame(height: 22)
+                    .background(Color.white.opacity(0.10), in: Capsule(style: .circular))
+                }
+
+                if !onDemandSummaryRows.isEmpty {
+                    VStack(alignment: .leading, spacing: 9) {
+                        ForEach(onDemandSummaryRows) { sub in
+                            HStack(spacing: 10) {
+                                ProviderLogoView(provider: sub.provider, size: 15, onDarkSurface: true)
+                                Text(sub.provider)
+                                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.92))
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                Text(
+                                    sub.authenticated
+                                        ? (sub.planLabel.isEmpty ? L("按需计费", "On-Demand") : sub.planLabel)
+                                        : L("未登录", "Sign in")
+                                )
+                                .font(.system(size: MiloTypography.xs, weight: .medium))
+                                .foregroundStyle(sub.authenticated ? Color.white.opacity(0.76) : Color.white.opacity(0.46))
+                                .lineLimit(1)
+                            }
+                        }
+                    }
+                } else {
+                    Text(L("登录提供商查看用量", "Sign in to providers to view usage"))
+                        .font(.system(size: MiloTypography.xs))
+                        .foregroundStyle(Color.white.opacity(0.66))
+                        .lineSpacing(3)
+                }
             }
 
             if stretchVertically {
@@ -1113,12 +1163,12 @@ private struct ObsidianQuotaHeroCard: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 16)
         .frame(maxWidth: .infinity, maxHeight: stretchVertically ? .infinity : nil, alignment: .topLeading)
-        .background(heroGradient, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(heroGradient, in: RoundedRectangle(cornerRadius: MiloRadius.xl, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
+            RoundedRectangle(cornerRadius: MiloRadius.xl, style: .circular)
                 .stroke(palette.isDark ? Color.white.opacity(0.16) : Color.white.opacity(0.10), lineWidth: 1)
         )
-        .shadow(color: Color.black.opacity(palette.isDark ? 0.34 : 0.12), radius: 14, y: 4)
+        .miloShadow(.floating, isDark: palette.isDark)
     }
 }
 
@@ -1313,18 +1363,29 @@ private struct ProviderSubscriptionDetailCard: View {
                     HStack {
                         Text(
                             !subscription.authenticated
-                                ? L("未登录 / 未配置", "Not signed in / Not configured")
+                                ? L("未连接", "Disconnected")
                                 : (!subscription.isEnabled
                                     ? L("已停用", "Disabled")
-                                    : L("按需", "On-Demand"))
+                                    : L("本月用量", "This Month"))
                         )
                             .font(.system(size: MiloTypography.xs, weight: .medium))
                             .foregroundStyle(palette.textSecondary)
                         Spacer()
-                        Text(localizedSubscriptionText(subscription.windowResetLabel))
-                            .font(.system(size: MiloTypography.xs))
-                            .foregroundStyle(palette.textMuted)
-                            .lineLimit(1)
+                        if subscription.authenticated, let stats = subscription.usageStats {
+                            let tokStr = "\(MiloQuotaFormatter.compactTokens(stats.month.tokens)) Tokens"
+                            let costStr = (stats.month.costUsd > 0 || subscription.provider == "DeepSeek")
+                                ? " · \(MiloQuotaFormatter.compactCostUSD(stats.month.costUsd))"
+                                : ""
+                            Text("\(tokStr)\(costStr)")
+                                .font(.system(size: MiloTypography.xs, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(palette.textPrimary)
+                                .lineLimit(1)
+                        } else {
+                            Text(localizedSubscriptionText(subscription.windowResetLabel))
+                                .font(.system(size: MiloTypography.xs))
+                                .foregroundStyle(palette.textMuted)
+                                .lineLimit(1)
+                        }
                     }
                 }
             }
@@ -1359,7 +1420,7 @@ private struct PanelFeatureTileCard: View {
                         )
                         .frame(width: 38, height: 38)
                     } else {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
                             .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
                             .frame(width: 38, height: 38)
                             .overlay {
@@ -1378,14 +1439,14 @@ private struct PanelFeatureTileCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isHovered ? palette.bgElevated : palette.bgSurface,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
                     .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
             )
-            .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.04), radius: 8, y: 2)
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .miloShadow(.card, isDark: palette.isDark)
+            .contentShape(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
         }
         .buttonStyle(.miloPlain)
         .overlay(alignment: .topTrailing) {
@@ -1410,72 +1471,75 @@ private struct PanelWorkspaceTileCard: View {
 
     var body: some View {
         let tint = Color(hex: tile.accentColor)
-        Button(action: onOpen) {
-            HStack(alignment: .center, spacing: 14) {
-                if let chiefAvatar {
-                    BotAvatarView(
-                        style: chiefAvatar.style,
-                        color: chiefAvatar.color,
-                        size: 42,
-                        compactReadabilityBoost: true
-                    )
-                    .frame(width: 44, height: 44)
-                } else {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                        .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
+        HStack(alignment: .center, spacing: 12) {
+            Button(action: onOpen) {
+                HStack(alignment: .center, spacing: 14) {
+                    if let chiefAvatar {
+                        BotAvatarView(
+                            style: chiefAvatar.style,
+                            color: chiefAvatar.color,
+                            size: 42,
+                            compactReadabilityBoost: true
+                        )
                         .frame(width: 44, height: 44)
-                        .overlay {
-                            AppIconView(name: tile.icon, size: 20, color: tint)
-                        }
-                }
-
-                HStack(spacing: 6) {
-                    Text(localizedPanelTileTitle(tile))
-                        .font(.system(size: MiloTypography.base, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                    if let branchLabel {
-                        HStack(spacing: 3) {
-                            MiloIconView(.FORK, size: 13)
-                            Text(branchLabel)
-                                .font(.system(size: MiloTypography.xs))
-                                .lineLimit(1)
-                        }
-                        .foregroundStyle(palette.textSecondary)
-                        .padding(.horizontal, 7)
-                        .frame(height: 22)
-                        .background(palette.bgElevated, in: Capsule())
-                        .fixedSize(horizontal: true, vertical: false)
+                    } else {
+                        RoundedRectangle(cornerRadius: 12, style: .circular)
+                            .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
+                            .frame(width: 44, height: 44)
+                            .overlay {
+                                AppIconView(name: tile.icon, size: 20, color: tint)
+                            }
                     }
-                }
-                .padding(.trailing, 96)
 
-                Spacer(minLength: 0)
+                    HStack(spacing: 6) {
+                        Text(localizedPanelTileTitle(tile))
+                            .font(.system(size: MiloTypography.base, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .layoutPriority(1)
+                        if let branchLabel {
+                            HStack(spacing: 3) {
+                                MiloIconView(.FORK, size: 13)
+                                Text(branchLabel)
+                                    .font(.system(size: MiloTypography.xs))
+                                    .lineLimit(1)
+                            }
+                            .foregroundStyle(palette.textSecondary)
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                            .background(palette.bgElevated, in: Capsule(style: .circular))
+                            .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
             }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                isHovered ? palette.bgElevated : palette.bgSurface,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
-            )
-            .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.04), radius: 8, y: 2)
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-        .buttonStyle(.miloPlain)
-        .overlay(alignment: .trailing) {
+            .buttonStyle(.miloPlain)
+
             MiloPillButton(
                 title: isPinned ? L("取消固定", "Unpin") : L("固定", "Pin"),
                 icon: isPinned ? .UNPIN : .PIN,
                 isActive: isPinned,
                 action: onTogglePin
             )
-            .padding(.trailing, 16)
+            .fixedSize(horizontal: true, vertical: false)
         }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            isHovered ? palette.bgElevated : palette.bgSurface,
+            in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
+                .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
+        )
+        .miloShadow(.card, isDark: palette.isDark)
+        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
         .onHover { isHovered = $0 }
         .onDrag {
             let prefix = tile.kind == .PROJECT ? "project:\(tile.targetId)" : "tile:\(tile.id)"
@@ -1496,11 +1560,11 @@ private struct TilePinBadgeButton: View {
             if isPinned {
                 Text(L("已固定", "Pinned"))
                     .font(.system(size: MiloTypography.xs, weight: .semibold))
-                    .foregroundStyle(palette.bgSurface)
+                    .foregroundStyle(palette.onAccent)
                     .padding(.horizontal, 10)
                     .frame(height: 26)
-                    .background(palette.textPrimary, in: Capsule())
-                    .contentShape(Capsule())
+                    .background(palette.accent, in: Capsule(style: .circular))
+                    .contentShape(Capsule(style: .circular))
             } else {
                 MiloIconView(.PIN, size: 14)
                     .foregroundStyle(isHovered ? palette.textPrimary : palette.textMuted)
@@ -1559,9 +1623,9 @@ private struct DockCapacitySlotView: View {
         }
         .padding(.horizontal, 11)
         .frame(height: 44)
-        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .circular)
                 .stroke(palette.border, lineWidth: 1)
         )
     }
@@ -1580,7 +1644,7 @@ private struct MiniProgramCatalogCard: View {
         let tint = Color(hex: item.accentColor)
         Button(action: action) {
             HStack(spacing: 14) {
-                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .circular)
                     .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
                     .frame(width: 42, height: 42)
                     .overlay {
@@ -1598,7 +1662,7 @@ private struct MiniProgramCatalogCard: View {
                             .foregroundStyle(palette.textMuted)
                             .padding(.horizontal, 7)
                             .frame(height: 20)
-                            .background(palette.bgElevated, in: Capsule())
+                            .background(palette.bgElevated, in: Capsule(style: .circular))
                     }
                     Text(localizedMiniProgramSummary(item))
                         .font(.system(size: MiloTypography.xs))
@@ -1615,14 +1679,14 @@ private struct MiniProgramCatalogCard: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 isHovered ? palette.bgElevated : palette.bgSurface,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
                     .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
             )
-            .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.04), radius: 8, y: 2)
-            .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .miloShadow(.card, isDark: palette.isDark)
+            .contentShape(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -1649,13 +1713,13 @@ private struct SchemeTriggerPill: View {
             .frame(height: 26)
             .background(
                 isActive ? palette.accentSoft : (isHovered ? palette.bgHover : palette.bgElevated),
-                in: Capsule()
+                in: Capsule(style: .circular)
             )
             .overlay(
-                Capsule()
+                Capsule(style: .circular)
                     .stroke(isActive ? palette.accent.opacity(0.4) : palette.border, lineWidth: 1)
             )
-            .contentShape(Capsule())
+            .contentShape(Capsule(style: .circular))
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -1707,9 +1771,9 @@ private struct MiniProgramSchemePopover: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
                         selected ? palette.bgActive.opacity(0.65) : Color.clear,
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        in: RoundedRectangle(cornerRadius: 8, style: .circular)
                     )
-                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .contentShape(RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloRow)
             }
@@ -1843,7 +1907,7 @@ private struct PanelPluginPreviewCard: View {
                     Spacer()
                     Button(action: onManageAll) {
                         HStack(spacing: 3) {
-                            Text(L("管理全部", "Manage All"))
+                            Text(L("全部", "All"))
                                 .font(.system(size: MiloTypography.xs, weight: .medium))
                             MiloIconView(.CHEVRON_RIGHT, size: 13)
                         }
@@ -1857,7 +1921,7 @@ private struct PanelPluginPreviewCard: View {
                     ForEach(Array(previewPlugins.enumerated()), id: \.element.id) { idx, pl in
                         let tint = Color(hex: pl.accentColor)
                         HStack(spacing: 10) {
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            RoundedRectangle(cornerRadius: 8, style: .circular)
                                 .fill(tint.opacity(palette.isDark ? 0.18 : 0.12))
                                 .frame(width: 28, height: 28)
                                 .overlay {
@@ -1895,7 +1959,7 @@ private struct PanelPluginRow: View {
     var body: some View {
         let tint = Color(hex: plugin.accentColor)
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 10, style: .circular)
                 .fill(tint.opacity(palette.isDark ? 0.18 : 0.12))
                 .frame(width: 36, height: 36)
                 .overlay {
@@ -1914,7 +1978,7 @@ private struct PanelPluginRow: View {
                         .foregroundStyle(palette.textMuted)
                         .padding(.horizontal, 7)
                         .frame(height: 20)
-                        .background(palette.bgElevated, in: Capsule())
+                        .background(palette.bgElevated, in: Capsule(style: .circular))
                 }
                 Text(localizedPluginDescription(plugin))
                     .font(.system(size: MiloTypography.sm))
@@ -2047,8 +2111,13 @@ public struct PinnedFeatureStudioView: View {
                 }
             }
             .padding(.horizontal, 20)
-            .frame(height: 52)
-            .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+            .frame(height: 50)
+            .background {
+                ZStack {
+                    palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                    MiloWindowDragArea()
+                }
+            }
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             ScrollView {
@@ -2109,8 +2178,8 @@ public struct PinnedFeatureStudioView: View {
                 .font(.system(size: MiloTypography.base))
                 .lineLimit(2...4)
                 .padding(12)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 11, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .circular).stroke(palette.border, lineWidth: 1))
 
             HStack(spacing: 8) {
                 ForEach(artStyles, id: \.self) { st in
@@ -2138,7 +2207,7 @@ public struct PinnedFeatureStudioView: View {
                     .foregroundStyle(palette.bgSurface)
                     .padding(.horizontal, 18)
                     .frame(height: 36)
-                    .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
                 .disabled(isGeneratingArt)
@@ -2230,7 +2299,7 @@ public struct PinnedFeatureStudioView: View {
                     .fill(Color.white.opacity(0.16))
                     .frame(width: 110, height: 110)
                     .offset(x: 130, y: -35)
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                RoundedRectangle(cornerRadius: 20, style: .circular)
                     .stroke(Color.white.opacity(0.22), lineWidth: 1.5)
                     .frame(width: 120, height: 76)
                     .rotationEffect(.degrees(-8))
@@ -2359,9 +2428,9 @@ public struct PinnedFeatureStudioView: View {
                 )
             }
         }
-        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
+            RoundedRectangle(cornerRadius: 14, style: .circular)
                 .stroke(palette.border, lineWidth: 1)
         )
     }
@@ -2483,28 +2552,27 @@ public struct PinnedFeatureStudioView: View {
 
         MiloSurfaceCard(padding: 28, radius: 18) {
             VStack(spacing: 18) {
-                Text(speechController.isListening ? L("麦克风实时聆听中 · SFSpeechRecognizer", "Listening via Mic · SFSpeechRecognizer") : (speechController.isSpeaking ? L("正在语音播报回复…", "Speaking response…") : MiloL10n.localize(speechController.statusText)))
+                Text(speechController.isListening ? L("麦克风实时聆听中", "Listening via Mic") : (speechController.isSpeaking ? L("正在语音播报回复…", "Speaking response…") : MiloL10n.localize(speechController.statusText)))
                     .font(.system(size: MiloTypography.xs, weight: .semibold))
                     .foregroundStyle(active ? palette.accent : palette.textPrimary)
                     .padding(.horizontal, 12)
                     .frame(height: 26)
-                    .background(active ? palette.accentSoft : palette.bgElevated, in: Capsule())
+                    .background(active ? palette.accentSoft : palette.bgElevated, in: Capsule(style: .circular))
 
                 Text(L("实时双工语音工作台", "Real-Time Duplex Voice Studio"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                     .foregroundStyle(palette.textPrimary)
 
-                TimelineView(.periodic(from: .now, by: active ? 0.14 : 2.0)) { context in
+                TimelineView(.animation(minimumInterval: nil, paused: !active)) { context in
                     let t = context.date.timeIntervalSinceReferenceDate
                     HStack(spacing: 9) {
                         ForEach(0..<16, id: \.self) { idx in
                             let wave = active
                                 ? CGFloat(22.0 + 46.0 * abs(sin(t * 4.2 + Double(idx) * 0.55)))
                                 : CGFloat(16 + (idx % 3) * 4)
-                            Capsule()
+                            Capsule(style: .circular)
                                 .fill(active ? palette.accent : palette.textMuted.opacity(0.45))
                                 .frame(width: 7, height: wave)
-                                .animation(.easeInOut(duration: 0.14), value: wave)
                         }
                     }
                     .frame(height: 84)
@@ -2517,8 +2585,8 @@ public struct PinnedFeatureStudioView: View {
                     .lineLimit(2...4)
                     .padding(12)
                     .frame(maxWidth: 520)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
 
                 if !voiceReplyText.isEmpty {
                     Text(voiceReplyText)
@@ -2526,7 +2594,7 @@ public struct PinnedFeatureStudioView: View {
                         .foregroundStyle(palette.textPrimary)
                         .padding(12)
                         .frame(maxWidth: 520, alignment: .leading)
-                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                 }
 
                 HStack(spacing: 10) {
@@ -2542,10 +2610,10 @@ public struct PinnedFeatureStudioView: View {
                     }
                     .buttonStyle(.miloPlain)
                     .font(.system(size: MiloTypography.base, weight: .semibold))
-                    .foregroundStyle(speechController.isListening ? Color.white : palette.onAccent)
+                    .foregroundStyle(speechController.isListening ? palette.onDanger : palette.onAccent)
                     .padding(.horizontal, 20)
                     .frame(height: 40)
-                    .background(speechController.isListening ? palette.danger : palette.accent, in: Capsule())
+                    .background(speechController.isListening ? palette.danger : palette.accent, in: Capsule(style: .circular))
 
                     MiloPillButton(title: isRunningVoiceReply ? L("思考回复中…", "Thinking…") : L("AI 语音应答", "AI Voice Reply"), icon: .SPARKLE, isActive: !isRunningVoiceReply) {
                         let q = transcriptBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2648,7 +2716,7 @@ public struct PinnedFeatureStudioView: View {
                     .scrollContentBackground(.hidden)
                     .frame(height: 220)
                     .padding(12)
-                    .background(Color(hex: "#171717"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(Color(hex: "#171717"), in: RoundedRectangle(cornerRadius: 12, style: .circular))
                     .foregroundStyle(Color(hex: "#ECECEC"))
                     .colorScheme(.dark)
 
@@ -2664,7 +2732,7 @@ public struct PinnedFeatureStudioView: View {
                     }
                 }
                 .padding(12)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
             }
         }
     }
@@ -2775,8 +2843,8 @@ public struct PinnedFeatureStudioView: View {
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .padding(12)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
 
                 HStack(spacing: 8) {
                     Text(L("派发目标：", "Send to:"))
@@ -2811,7 +2879,7 @@ public struct PinnedFeatureStudioView: View {
                     .foregroundStyle(palette.bgSurface)
                     .padding(.horizontal, 18)
                     .frame(height: 38)
-                    .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10, style: .circular))
 
                     MiloPillButton(title: isRunningResearch ? L("正在调研…", "Researching…") : L("本机生成研究简报", "Generate Local Brief"), icon: .GLOBE) {
                         let q = topicBinding.wrappedValue.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2850,7 +2918,7 @@ public struct PinnedFeatureStudioView: View {
                     }
                     .padding(12)
                     .frame(maxHeight: 200)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                 }
             }
         }
@@ -2908,7 +2976,7 @@ public struct MiniProgramModalView: View {
         let tint = Color(hex: item.accentColor)
         VStack(alignment: .leading, spacing: 16) {
             HStack(spacing: 12) {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                RoundedRectangle(cornerRadius: 11, style: .circular)
                     .fill(tint.opacity(palette.isDark ? 0.18 : 0.12))
                     .frame(width: 38, height: 38)
                     .overlay {
@@ -2974,6 +3042,9 @@ public struct MiniProgramModalView: View {
         .foregroundStyle(palette.textPrimary)
         .miloSheetChrome()
         .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
             store.closeMiniProgram()
             return .handled
         }
@@ -3075,15 +3146,15 @@ public struct MiniProgramModalView: View {
             .foregroundStyle(palette.textPrimary)
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
-            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 11, style: .circular))
 
             TextEditor(text: $inputText)
                 .font(.system(size: MiloTypography.mono, design: .monospaced))
                 .scrollContentBackground(.hidden)
                 .frame(height: 160)
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .circular).stroke(palette.border, lineWidth: 1))
         }
     }
 
@@ -3106,8 +3177,8 @@ public struct MiniProgramModalView: View {
                     }
                     .padding(12)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
                 .buttonStyle(.miloRow)
             }
@@ -3117,8 +3188,8 @@ public struct MiniProgramModalView: View {
                 .scrollContentBackground(.hidden)
                 .frame(height: 86)
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .circular).stroke(palette.border, lineWidth: 1))
 
             if !outputText.isEmpty {
                 outputResultCard(height: 120)
@@ -3148,7 +3219,7 @@ public struct MiniProgramModalView: View {
                     .foregroundStyle(Color(hex: "#B4B4B4"))
                     .padding(.horizontal, 8)
                     .frame(height: 22)
-                    .background(Color.white.opacity(0.08), in: Capsule())
+                    .background(Color.white.opacity(0.08), in: Capsule(style: .circular))
                 }
                 .buttonStyle(.miloPlain)
             }
@@ -3162,7 +3233,7 @@ public struct MiniProgramModalView: View {
             .frame(height: height)
         }
         .padding(12)
-        .background(Color(hex: "#171717"), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Color(hex: "#171717"), in: RoundedRectangle(cornerRadius: 12, style: .circular))
         .foregroundStyle(Color(hex: "#ECECEC"))
         .colorScheme(.dark)
     }
@@ -3177,8 +3248,8 @@ public struct MiniProgramModalView: View {
                         .font(.system(size: MiloTypography.mono, design: .monospaced))
                         .padding(.horizontal, 10)
                         .frame(height: 32)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                     MiloPillButton(title: L("忽略大小写", "Case Insensitive"), isActive: regexCaseInsensitive) {
                         regexCaseInsensitive.toggle()
                     }
@@ -3211,7 +3282,7 @@ public struct MiniProgramModalView: View {
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.mono, design: .monospaced))
                             .padding(8)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                     }
                 }
             }
@@ -3221,8 +3292,8 @@ public struct MiniProgramModalView: View {
                 .scrollContentBackground(.hidden)
                 .frame(height: 120)
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .circular).stroke(palette.border, lineWidth: 1))
 
             if !outputText.isEmpty {
                 outputResultCard(height: 124)
@@ -3285,11 +3356,11 @@ public struct MiniProgramModalView: View {
             }
         case "mp_translate":
             let clean = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-            return L("[\(translateTarget) 本地预处理]\n\(clean)\n\n提示：点击下方「发送到对话」将交由当前主模型完成高质量母语译文。", "[\(localizedTranslateTarget(translateTarget)) Local Preview]\n\(clean)\n\nTip: Click \"Send to Chat\" below to translate with the active model.")
+            return "[\(L(translateTarget, localizedTranslateTarget(translateTarget)))]\n\(clean)"
         case "mp_token":
             let chars = inputText.count
             let est = NativeComputeKernel.estimateTokens(inputText)
-            return L("字符数：\(chars)\n实测 Tokens（C++ NEON）：\(est) tokens", "Characters: \(chars)\nEstimated Tokens (C++ NEON): \(est) tokens")
+            return L("字符数：\(chars)\n估算 Tokens：\(est) tokens", "Characters: \(chars)\nEstimated Tokens: \(est) tokens")
         case "mp_prompt":
             return inputText
         default:
@@ -3383,8 +3454,8 @@ private struct StudioArtworkCardView<Poster: View>: View {
 
         VStack(alignment: .leading, spacing: 10) {
             posterBuilder(displayImg)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .circular).stroke(palette.border, lineWidth: 1))
 
             HStack(spacing: 6) {
                 Text(art.providerUsed ?? localizedArtStyle(art.styleLabel))
@@ -3409,8 +3480,8 @@ private struct StudioArtworkCardView<Poster: View>: View {
             }
         }
         .padding(12)
-        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
+        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .circular))
+        .overlay(RoundedRectangle(cornerRadius: 14, style: .circular).stroke(palette.border, lineWidth: 1))
         .task(id: art.localImagePath) {
             guard let path = localPath, !path.isEmpty else {
                 loadedImage = nil

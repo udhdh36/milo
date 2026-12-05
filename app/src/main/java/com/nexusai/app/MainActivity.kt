@@ -40,11 +40,13 @@ import com.nexusai.app.core.dpF
 import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.BotOverlayForm
 import com.nexusai.app.model.BotSubTab
+import com.nexusai.app.model.ChatSubPage
 import com.nexusai.app.model.ComposerAttachment
 import com.nexusai.app.model.ComposerMediaAction
 import com.nexusai.app.model.DockItemKind
 import com.nexusai.app.model.PinnableKind
 import com.nexusai.app.runtime.MiloOfferCodec
+import com.nexusai.app.runtime.MiloStreamService
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.bot.BotChatDetailView
 import com.nexusai.app.ui.bot.BotProfileView
@@ -539,7 +541,6 @@ class MainActivity : AppCompatActivity() {
             onItemClick = { item ->
                 AnchoredPopover.dismissAll()
                 if (AppStore.activeMiniProgram != null) {
-                    miniProgramModal.resetClosedState()
                     AppStore.closeMiniProgram()
                 }
                 if (pushDrawerLayout.isOpen) {
@@ -809,7 +810,11 @@ class MainActivity : AppCompatActivity() {
             drawerDirtyWhileClosed = false
             sessionDrawerView.refresh()
         }
-        pushDrawerLayout.onOpenStateChanged = { _ ->
+        pushDrawerLayout.onOpenStateChanged = { opened ->
+            if (opened && drawerDirtyWhileClosed) {
+                drawerDirtyWhileClosed = false
+                sessionDrawerView.refresh()
+            }
             syncPrimaryDockFrame()
         }
         pushDrawerLayout.onMorphProgress = { morphState ->
@@ -1088,6 +1093,7 @@ class MainActivity : AppCompatActivity() {
                         if (AppStore.willBotPopExitPushedStack()) {
                             predictiveMode = PredictiveMode.BOT_OUTER_EXIT
                             botOuterSpring.stop()
+                            ensureUnderLayerVisibleAndFreshForExit()
                             enableBotOuterLayers()
                             botChatDetailView.isFrozenForExit = true
                         } else if (AppStore.canPopInnerBotStack()) {
@@ -1119,6 +1125,7 @@ class MainActivity : AppCompatActivity() {
                             if (AppStore.willPopExitPushedStack()) {
                                 predictiveMode = PredictiveMode.OUTER_EXIT
                                 outerStackSpring.stop()
+                                ensureUnderLayerVisibleAndFreshForExit()
                                 enableOuterStackLayers()
                                 pushedWorkspaceView.isFrozenForExit = true
                             } else if (AppStore.canPopWithinChatTab()) {
@@ -1134,6 +1141,7 @@ class MainActivity : AppCompatActivity() {
                         panelPreviewSpring.stop()
                         panelPreviewWorkspaceView.prepareForExit()
                         panelPreviewWorkspaceView.isFrozenForExit = true
+                        ensureUnderLayerVisibleAndFreshForExit()
                         enablePanelPreviewLayers()
                     } else if (pushDrawerLayout.isOpen) {
                         predictiveMode = PredictiveMode.DRAWER_CLOSE
@@ -1208,7 +1216,6 @@ class MainActivity : AppCompatActivity() {
                     when {
                         AnchoredPopover.dismissTop() -> Unit
                         AppStore.activeMiniProgram != null -> {
-                            miniProgramModal.resetClosedState()
                             AppStore.closeMiniProgram()
                         }
                         globalSearchOverlayView.isOpen -> {
@@ -1249,17 +1256,22 @@ class MainActivity : AppCompatActivity() {
 
         unsubscribeStore = AppStore.subscribe { renderAll() }
         renderAll()
+        handleNotificationIntent(intent)
         handlePairingDeepLinkIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleNotificationIntent(intent)
         handlePairingDeepLinkIntent(intent)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            syncSystemDarkFromConfiguration(resources.configuration)
+        }
         if (hasFocus && ::overlayRoot.isInitialized) {
             DisplayRefreshRateHelper.applyPeakRefreshRate(this, overlayRoot)
             if (!isImeAnimating && !inImePrepare && activeImeAnimations.isEmpty()) {
@@ -1270,10 +1282,16 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun handlePairingDeepLinkIntent(intent: Intent?) {
-        val raw = intent?.dataString?.trim().orEmpty()
+        if (intent == null) return
+        if (intent.action == MiloStreamService.ACTION_OPEN_NOTIFICATION) return
+        val data = intent.data
+        if (data?.scheme.equals("milo", ignoreCase = true) && !data?.host.equals("pair", ignoreCase = true)) {
+            return
+        }
+        val raw = intent.dataString?.trim().orEmpty()
         if (raw.isEmpty() || !MiloOfferCodec.isOfferInput(raw)) return
         // Consume once so config changes or Recents restoration never re-trigger stale pairing offers.
-        intent?.data = null
+        intent.data = null
         this.intent?.data = null
         val offer = MiloOfferCodec.parsePairingOffer(raw, rejectExpired = false)
         if (offer == null) {
@@ -1306,6 +1324,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun dismissTransientOverlaysForNavigation() {
+        if (::pushDrawerLayout.isInitialized && pushDrawerLayout.isOpen) {
+            pushDrawerLayout.closeDrawer(false)
+        }
+        if (::globalSearchOverlayView.isInitialized && globalSearchOverlayView.isOpen) {
+            globalSearchOverlayView.close(animate = false)
+        }
+        AnchoredPopover.dismissAllImmediate()
+        MonochromeDialog.dismissAllImmediate()
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val target = MiloStreamService.parseNotificationTarget(intent) ?: return
+        MiloStreamService.clearNotificationExtras(intent)
+        MiloStreamService.clearNotificationExtras(this.intent)
+        dismissTransientOverlaysForNavigation()
+        AppStore.openNotificationTarget(target)
+    }
+
     private fun isPanelPreviewActiveOrAnimating(): Boolean =
         (AppStore.activeDockId == AppStore.CORE_PANEL_ID && AppStore.previewFeatureTile != null) ||
             predictiveMode == PredictiveMode.PANEL_PREVIEW_EXIT ||
@@ -1324,7 +1361,69 @@ class MainActivity : AppCompatActivity() {
             botOuterSpring.isRunning ||
             botOuterProgress > 0.001f
 
+    private var rootChatDirtyWhileCovered = false
+    private var botTabDirtyWhileCovered = false
+    private var panelTabDirtyWhileCovered = false
+
+    private fun ensureUnderLayerVisibleAndFreshForExit() {
+        if (pushDrawerLayout.visibility != View.VISIBLE) {
+            pushDrawerLayout.visibility = View.VISIBLE
+        }
+        if (isPanelPreviewActiveOrAnimating() && panelPreviewWorkspaceView.visibility != View.VISIBLE) {
+            panelPreviewWorkspaceView.visibility = View.VISIBLE
+        }
+        if (rootChatDirtyWhileCovered && AppStore.activeDockId == AppStore.CORE_CHAT_ID) {
+            rootChatDirtyWhileCovered = false
+            rootChatTabView.render()
+        }
+        if (botTabDirtyWhileCovered && AppStore.activeDockId == AppStore.CORE_BOT_ID) {
+            botTabDirtyWhileCovered = false
+            botTabView.render()
+        }
+        if (panelTabDirtyWhileCovered && AppStore.activeDockId == AppStore.CORE_PANEL_ID) {
+            panelTabDirtyWhileCovered = false
+            panelTabView.render()
+        }
+    }
+
+    private fun syncOccludedBaseVisibility() {
+        val anyLayerOrTransition = panelPreviewLayersActive ||
+            outerLayersActive ||
+            botOuterLayersActive ||
+            panelPreviewSpring.isRunning ||
+            outerStackSpring.isRunning ||
+            botOuterSpring.isRunning ||
+            predictiveMode == PredictiveMode.PANEL_PREVIEW_EXIT ||
+            predictiveMode == PredictiveMode.OUTER_EXIT ||
+            predictiveMode == PredictiveMode.BOT_OUTER_EXIT
+        val panelPreviewSettledFull = !anyLayerOrTransition &&
+            AppStore.activeDockId == AppStore.CORE_PANEL_ID &&
+            AppStore.previewFeatureTile != null &&
+            panelPreviewProgress >= 0.995f
+        val outerSettledFull = !anyLayerOrTransition &&
+            AppStore.isPushedWorkspaceDockActive() &&
+            outerStackProgress >= 0.995f
+        val botOuterSettledFull = !anyLayerOrTransition &&
+            AppStore.isBotPushedActive &&
+            botOuterProgress >= 0.995f
+        val baseOccluded = panelPreviewSettledFull || outerSettledFull || botOuterSettledFull
+        val targetBaseVis = if (baseOccluded) View.INVISIBLE else View.VISIBLE
+        if (pushDrawerLayout.visibility != targetBaseVis) {
+            pushDrawerLayout.visibility = targetBaseVis
+        }
+        if (panelPreviewSettledFull && outerSettledFull) {
+            if (panelPreviewWorkspaceView.visibility != View.INVISIBLE) {
+                panelPreviewWorkspaceView.visibility = View.INVISIBLE
+            }
+        } else if (isPanelPreviewActiveOrAnimating() && panelPreviewWorkspaceView.visibility != View.VISIBLE) {
+            panelPreviewWorkspaceView.visibility = View.VISIBLE
+        }
+    }
+
     private fun enablePanelPreviewLayers() {
+        if (pushDrawerLayout.visibility != View.VISIBLE) {
+            pushDrawerLayout.visibility = View.VISIBLE
+        }
         if (!panelPreviewLayersActive) {
             panelPreviewLayersActive = true
             pushDrawerLayout.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -1338,6 +1437,7 @@ class MainActivity : AppCompatActivity() {
             pushDrawerLayout.setLayerType(View.LAYER_TYPE_NONE, null)
             panelPreviewWorkspaceView.setLayerType(View.LAYER_TYPE_NONE, null)
         }
+        syncOccludedBaseVisibility()
     }
 
     private fun applyPanelPreviewProgress(progress: Float) {
@@ -1386,10 +1486,14 @@ class MainActivity : AppCompatActivity() {
             panelPreviewWorkspaceView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             panelPreviewWorkspaceView.translationX = w
         }
+        syncOccludedBaseVisibility()
     }
 
     private fun enableOuterStackLayers() {
         val targetUnder: View = if (isPanelPreviewActiveOrAnimating()) panelPreviewWorkspaceView else pushDrawerLayout
+        if (targetUnder.visibility != View.VISIBLE) {
+            targetUnder.visibility = View.VISIBLE
+        }
         if (outerLayersActive && outerUnderLayerView !== targetUnder) {
             outerUnderLayerView?.setLayerType(View.LAYER_TYPE_NONE, null)
             targetUnder.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -1411,6 +1515,7 @@ class MainActivity : AppCompatActivity() {
             outerUnderLayerView = null
             pushedWorkspaceView.setLayerType(View.LAYER_TYPE_NONE, null)
         }
+        syncOccludedBaseVisibility()
     }
 
     private fun applyOuterStackProgress(progress: Float) {
@@ -1467,9 +1572,13 @@ class MainActivity : AppCompatActivity() {
             pushedWorkspaceView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
             pushedWorkspaceView.translationX = w
         }
+        syncOccludedBaseVisibility()
     }
 
     private fun enableBotOuterLayers() {
+        if (pushDrawerLayout.visibility != View.VISIBLE) {
+            pushDrawerLayout.visibility = View.VISIBLE
+        }
         if (!botOuterLayersActive) {
             botOuterLayersActive = true
             pushDrawerLayout.setLayerType(View.LAYER_TYPE_HARDWARE, null)
@@ -1483,6 +1592,7 @@ class MainActivity : AppCompatActivity() {
             pushDrawerLayout.setLayerType(View.LAYER_TYPE_NONE, null)
             botPushedStage.setLayerType(View.LAYER_TYPE_NONE, null)
         }
+        syncOccludedBaseVisibility()
     }
 
     private fun applyBotOuterProgress(progress: Float) {
@@ -1538,6 +1648,7 @@ class MainActivity : AppCompatActivity() {
             botChatDetailView.visibility = View.INVISIBLE
             botChatDetailView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
+        syncOccludedBaseVisibility()
     }
 
     private fun enableBotInnerLayers() {
@@ -1869,6 +1980,23 @@ class MainActivity : AppCompatActivity() {
                 MiloToast.show(this, msg)
             }
         }
+        AppStore.consumePendingNotificationBanner()?.let { banner ->
+            if (!isDestroyed && !isFinishing) {
+                MiloToast.showNotificationBanner(
+                    context = this,
+                    title = banner.title,
+                    body = banner.body,
+                    avatarStyle = banner.avatarStyle,
+                    avatarColor = banner.avatarColor,
+                    fallbackGlyph = banner.fallbackGlyph,
+                ) {
+                    if (!isDestroyed && !isFinishing) {
+                        dismissTransientOverlaysForNavigation()
+                        AppStore.openNotificationTarget(banner.target)
+                    }
+                }
+            }
+        }
         val p = AppStore.palette
         val curLang = AppStore.effectiveLanguage
         val themeChanged = lastRenderedIsDark != p.isDark || lastRenderedLanguage != curLang
@@ -1972,19 +2100,48 @@ class MainActivity : AppCompatActivity() {
             nowPushedActive &&
             !outerStackSpring.isRunning &&
             predictiveMode != PredictiveMode.OUTER_EXIT
+        val skipCoveredBotTab = !themeChanged &&
+            wasBotPushedActive &&
+            nowBotPushedActive &&
+            !botOuterSpring.isRunning &&
+            predictiveMode != PredictiveMode.BOT_OUTER_EXIT
         val skipCoveredPanel = !themeChanged &&
             wasPanelPreviewActive &&
             nowPanelPreviewActive &&
             !panelPreviewSpring.isRunning &&
             predictiveMode != PredictiveMode.PANEL_PREVIEW_EXIT
         when {
-            activeDock == AppStore.CORE_CHAT_ID -> if (!skipCoveredRootChat) rootChatTabView.render()
-            activeDock == AppStore.CORE_BOT_ID -> botTabView.render()
-            activeDock == AppStore.CORE_PANEL_ID -> if (!skipCoveredPanel) panelTabView.render()
+            activeDock == AppStore.CORE_CHAT_ID -> {
+                if (skipCoveredRootChat) {
+                    rootChatDirtyWhileCovered = true
+                } else {
+                    rootChatDirtyWhileCovered = false
+                    rootChatTabView.render()
+                }
+            }
+            activeDock == AppStore.CORE_BOT_ID -> {
+                if (skipCoveredBotTab) {
+                    botTabDirtyWhileCovered = true
+                } else {
+                    botTabDirtyWhileCovered = false
+                    botTabView.render()
+                }
+            }
+            activeDock == AppStore.CORE_PANEL_ID -> {
+                if (skipCoveredPanel) {
+                    panelTabDirtyWhileCovered = true
+                } else {
+                    panelTabDirtyWhileCovered = false
+                    panelTabView.render()
+                }
+            }
             nowDockedChiefActive -> {
                 val chiefConvId = AppStore.currentChiefConversationId() ?: AppStore.resolveChiefConversation()?.id
                 if (chiefConvId != null) {
                     dockedChiefChatView.isFrozenForExit = false
+                    if (!wasDockedChiefActive && !dockedChiefChatView.isUserDetachedFromBottom) {
+                        dockedChiefChatView.prepareForFreshEntry()
+                    }
                     if (!nowBotPushedActive && !pushDrawerLayout.isOpen) {
                         dockedChiefChatView.onImeFrame(lastImeBottom, lastNavBottom, animUpperImeBottom, lastImeFraction, isImeAnimating)
                     } else {
@@ -2032,10 +2189,17 @@ class MainActivity : AppCompatActivity() {
         lastRenderedDockId = activeDock
         lastRenderedDockIndex = curDockIndex
 
-        drawerDirtyWhileClosed = false
-        sessionDrawerView.refresh()
-        lastDockRenderSig = computeDockRenderSig(activeDock, p.isDark)
-        primaryDockView.render()
+        if (pushDrawerLayout.isOpen) {
+            drawerDirtyWhileClosed = false
+            sessionDrawerView.refresh()
+        } else {
+            drawerDirtyWhileClosed = true
+        }
+        val dockSig = computeDockRenderSig(activeDock, p.isDark)
+        if (!hasRenderedMainOnce || themeChanged || dockSig != lastDockRenderSig) {
+            lastDockRenderSig = dockSig
+            primaryDockView.render()
+        }
         syncPrimaryDockFrame()
 
         when {
@@ -2091,6 +2255,9 @@ class MainActivity : AppCompatActivity() {
             !wasPushedActive && nowPushedActive -> {
                 val startP = if (outerStackSpring.isRunning) outerStackProgress else 0f
                 pushedWorkspaceView.isFrozenForExit = false
+                if (AppStore.chatSubPage == ChatSubPage.CHAT) {
+                    pushedWorkspaceView.prepareForFreshEntry()
+                }
                 pushedWorkspaceView.render()
                 enableOuterStackLayers()
                 outerStackSpring.animateTo(startP * 1000f, 1000f)
@@ -2144,6 +2311,13 @@ class MainActivity : AppCompatActivity() {
                     is AppStore.BotNavEntry.BotProfile, is AppStore.BotNavEntry.Form -> botProfileView.resetToOverview()
                     else -> Unit
                 }
+            }
+            val enteringBotChatFresh = curTopEntry is AppStore.BotNavEntry.Chat && (
+                !wasBotPushedActive ||
+                    (curTopEntry != prevTopBotNavEntry && !AppStore.lastBotExitWasBack)
+                )
+            if (enteringBotChatFresh) {
+                botChatDetailView.prepareForFreshEntry()
             }
             bindViewForBotNavEntry(curTopEntry)
         }
@@ -2259,8 +2433,7 @@ class MainActivity : AppCompatActivity() {
             miniProgramModal.visibility = View.VISIBLE
             miniProgramModal.show(activeMP)
         } else {
-            miniProgramModal.resetClosedState()
-            miniProgramModal.visibility = View.GONE
+            miniProgramModal.dismissAnimated()
         }
 
         if (::globalSearchOverlayView.isInitialized && globalSearchOverlayView.isOpen) {
@@ -2410,6 +2583,10 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         syncSystemDarkFromConfiguration(resources.configuration)
+        if (::overlayRoot.isInitialized) {
+            DisplayRefreshRateHelper.applyPeakRefreshRate(this, overlayRoot)
+        }
+        HostSwitchProgressOverlay.update(this, AppStore.hostSwitchProgress)
         if (::overlayRoot.isInitialized && !isImeAnimating && !inImePrepare && activeImeAnimations.isEmpty()) {
             overlayRoot.removeCallbacks(imePostSettleReconcile)
             overlayRoot.post(imePostSettleReconcile)
@@ -2419,6 +2596,8 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         wasStoppedInBackground = true
         com.nexusai.app.state.AppStore.setAppForeground(false)
+        com.nexusai.app.state.ChatPersistence.flushNow()
+        com.nexusai.app.state.BotPersistence.flushNow()
         super.onStop()
     }
 
@@ -2446,6 +2625,7 @@ class MainActivity : AppCompatActivity() {
         AnchoredPopover.dismissAllImmediate()
         MonochromeDialog.dismissAllImmediate()
         HostSwitchProgressOverlay.dismissImmediately()
+        MiloToast.dismissImmediately()
         unsubscribeStore?.invoke()
         mediaCopyExecutor.shutdownNow()
         if (!com.nexusai.app.state.AppStore.keepBackgroundStreamAlive) {

@@ -310,21 +310,45 @@ func (e *Engine) fireParentWakeup(b *wakeupBarrier) {
 
 	// Emit one aggregated mobile/desktop notification.
 	lang := e.store.AppLanguage()
+	parentTitle := ""
+	parentProjectID := ""
+	e.store.Read(func(d *store.DiskState) {
+		for _, s := range d.Sessions {
+			if s.ID == b.ParentSessionID {
+				parentTitle = strings.TrimSpace(s.Title)
+				if s.ProjectID != nil {
+					parentProjectID = strings.TrimSpace(*s.ProjectID)
+				}
+				break
+			}
+		}
+	})
 	notifyTitle := i18n.T(lang, "🔔 后台子代理已完成", "🔔 Background subagents completed")
 	if b.Label != "" {
 		notifyTitle = "🔔 " + b.Label + i18n.T(lang, " 已完成", " completed")
+	} else if parentTitle != "" {
+		notifyTitle = "🔔 " + parentTitle + i18n.T(lang, " · 子代理已完成", " · Subagents completed")
 	}
 	notifyBody := strings.Join(names, " · ")
 	if notifyBody == "" {
 		notifyBody = i18n.T(lang, "所有后台子代理已完成，主会话正在汇总", "All background subagents finished; main session is summarizing")
 	}
+	convName := parentTitle
+	if convName == "" {
+		convName = notifyTitle
+	}
 	e.store.BroadcastEnvelope(proto.RpcEnvelope{
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
-			Kind:     "subagent_complete",
-			Title:    proto.StripMarkdownForNotification(notifyTitle),
-			Body:     proto.FormatNotificationText(notifyBody, 90),
-			TargetID: b.ParentSessionID,
+			Kind:             "subagent_complete",
+			Title:            proto.StripMarkdownForNotification(notifyTitle),
+			Body:             proto.FormatNotificationText(notifyBody, 90),
+			TargetID:         b.ParentSessionID,
+			TargetType:       "session",
+			SenderID:         b.ParentSessionID,
+			SenderName:       proto.StripMarkdownForNotification(convName),
+			ConversationName: proto.StripMarkdownForNotification(convName),
+			ProjectID:        parentProjectID,
 		},
 		TimestampMs: time.Now().UnixMilli(),
 	})

@@ -164,24 +164,46 @@ public enum MiloQuotaFormatter {
         }
         return MiloL10n.localize(trimmed)
     }
+
+    public static func compactTokens(_ tokens: Int64) -> String {
+        let t = max(0, tokens)
+        if t >= 1_000_000_000 {
+            return String(format: "%.2fB", Double(t) / 1_000_000_000.0)
+        }
+        if t >= 1_000_000 {
+            return String(format: "%.2fM", Double(t) / 1_000_000.0)
+        }
+        if t >= 1_000 {
+            return String(format: "%.1fK", Double(t) / 1_000.0)
+        }
+        return "\(t)"
+    }
+
+    public static func compactCostUSD(_ cost: Double) -> String {
+        if cost <= 0 { return "$0.00" }
+        if cost < 0.01 { return String(format: "$%.3f", cost) }
+        return String(format: "$%.2f", cost)
+    }
 }
 
-/// Embedded-text quota pill bar with soft-tinted proportional fill behind left label,
-/// compact reset countdown, and right-aligned tabular percentage.
+/// Embedded-text quota pill bar matching Milo's minimal floating-label style:
+/// rounded proportional fill bar containing left label, optional compact reset countdown,
+/// and right-aligned tabular percentage inside the bar for clean full-width alignment.
 public struct MiloQuotaWindowBar: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let label: String
     public let resetLabel: String
     public let remainingPercent: Int
     public var isEnabled: Bool = true
-    public var height: CGFloat = 34
+    public var height: CGFloat = 38
 
     public init(
         label: String,
         resetLabel: String = "",
         remainingPercent: Int,
         isEnabled: Bool = true,
-        height: CGFloat = 34
+        height: CGFloat = 38
     ) {
         self.label = label
         self.resetLabel = resetLabel
@@ -199,27 +221,27 @@ public struct MiloQuotaWindowBar: View {
     }
 
     private var trackColor: Color {
-        palette.isDark ? Color.white.opacity(0.06) : Color(hex: "#F4F4F5")
+        palette.isDark ? Color.white.opacity(0.055) : Color.black.opacity(0.045)
     }
 
     private var fillColor: Color {
         if !isEnabled {
-            return palette.textMuted.opacity(palette.isDark ? 0.14 : 0.10)
+            return palette.textMuted.opacity(palette.isDark ? 0.12 : 0.09)
         }
         if clampedPct <= 20 {
-            return palette.danger.opacity(palette.isDark ? 0.22 : 0.15)
+            return palette.danger.opacity(palette.isDark ? 0.24 : 0.16)
         }
         if clampedPct <= 45 {
-            return palette.warning.opacity(palette.isDark ? 0.22 : 0.16)
+            return palette.warning.opacity(palette.isDark ? 0.24 : 0.17)
         }
-        return palette.accent.opacity(palette.isDark ? 0.17 : 0.13)
+        return palette.isDark ? Color.white.opacity(0.105) : Color.black.opacity(0.085)
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
         HStack(spacing: 8) {
             Text(label)
-                .font(.system(size: MiloTypography.xs, weight: .medium))
+                .font(.system(size: MiloTypography.sm, weight: .medium))
                 .foregroundStyle(isEnabled ? palette.textPrimary : palette.textMuted)
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -229,12 +251,12 @@ public struct MiloQuotaWindowBar: View {
             if !resetLabel.isEmpty {
                 Text(resetLabel)
                     .font(.system(size: MiloTypography.xs, weight: .regular).monospacedDigit())
-                    .foregroundStyle(isEnabled ? palette.textSecondary.opacity(0.85) : palette.textMuted)
+                    .foregroundStyle(isEnabled ? palette.textSecondary.opacity(0.85) : palette.textMuted.opacity(0.7))
                     .lineLimit(1)
             }
 
             Text("\(clampedPct)%")
-                .font(.system(size: MiloTypography.xs, weight: .semibold).monospacedDigit())
+                .font(.system(size: MiloTypography.sm, weight: .semibold).monospacedDigit())
                 .foregroundStyle(
                     !isEnabled
                         ? palette.textMuted
@@ -251,9 +273,10 @@ public struct MiloQuotaWindowBar: View {
                     trackColor
                     if fillFraction > 0 {
                         let fillW = min(geo.size.width, max(10, geo.size.width * fillFraction))
-                        RoundedRectangle(cornerRadius: fillFraction >= 0.995 ? 9 : 7, style: .continuous)
+                        RoundedRectangle(cornerRadius: fillFraction >= 0.995 ? MiloRadius.md : MiloRadius.sm, style: .circular)
                             .fill(fillColor)
                             .frame(width: fillW, height: geo.size.height)
+                            .animation(reduceMotion ? nil : MiloMotion.standard, value: clampedPct)
                     }
                 }
             }

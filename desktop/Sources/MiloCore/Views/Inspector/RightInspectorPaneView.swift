@@ -136,23 +136,26 @@ public struct RightInspectorPaneView: View {
             // Inspector Header + Tabs
             HStack(spacing: 6) {
                 ForEach([
-                    (RightInspectorTab.DIFF, L("变更审查", "Changes")),
+                    (RightInspectorTab.DIFF, L("变更", "Changes")),
                     (.AGENTS, L("子代理 (\(subagents.count))", "Agents (\(subagents.count))")),
                     (.INFO, L("上下文", "Context"))
                 ], id: \.0) { tab, title in
                     let active = state.rightInspectorTab == tab
                     Button {
-                        store.setRightInspectorTab(tab)
+                        withAnimation(MiloMotion.quick) {
+                            store.setRightInspectorTab(tab)
+                        }
                     } label: {
                         Text(title)
-                            .font(.system(size: MiloTypography.sm, weight: active ? .semibold : .medium))
+                            .font(.system(size: MiloTypography.sm, weight: active ? .semibold : .medium).monospacedDigit())
                             .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
                             .lineLimit(1)
                             .padding(.horizontal, 10)
                             .frame(height: 30)
-                            .background(active ? palette.bgSurface : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+                            .background(active ? palette.bgSurface : Color.clear, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                     }
                     .buttonStyle(.miloPlain)
+                    .animation(MiloMotion.quick, value: active)
                 }
 
                 Spacer()
@@ -162,8 +165,13 @@ public struct RightInspectorPaneView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .frame(height: 52)
-            .background(palette.bgSidebar.ignoresSafeArea(.container, edges: .top))
+            .frame(height: 50)
+            .background {
+                ZStack {
+                    palette.bgSidebar.ignoresSafeArea(.container, edges: .top)
+                    MiloWindowDragArea()
+                }
+            }
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             ScrollView {
@@ -182,9 +190,12 @@ public struct RightInspectorPaneView: View {
             .miloSmoothScroll()
         }
         .frame(width: paneWidth)
-        .background(palette.bgSurface)
+        .background(palette.bgPrimary)
         .overlay(alignment: .leading) {
-            Rectangle().fill(palette.border).frame(width: 1)
+            Rectangle()
+                .fill(palette.border)
+                .frame(width: 1)
+                .ignoresSafeArea(.container, edges: .top)
         }
         .onChange(of: session?.id) { _, _ in
             resetInspectorInputState()
@@ -224,20 +235,20 @@ public struct RightInspectorPaneView: View {
             let git = store.gitStatuses[project.id]
             let prs = store.pullRequestsByProject[project.id] ?? []
             let issues = store.issuesByProject[project.id] ?? []
-            MiloSurfaceCard(padding: 14, radius: 14) {
+            MiloSurfaceCard(padding: 14, radius: MiloRadius.lg) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text(L("分支 · \(git?.branch ?? project.branch)", "Branch · \(git?.branch ?? project.branch)"))
                             .font(.system(size: MiloTypography.base, weight: .semibold, design: .monospaced))
                             .lineLimit(1)
                         if let git {
-                            Text(git.dirtyCount > 0 ? L("· \(git.dirtyCount) 处未提交", "· \(git.dirtyCount) uncommitted") : L("· 工作区干净", "· Clean"))
-                                .font(.system(size: MiloTypography.xs))
-                                .foregroundStyle(git.dirtyCount > 0 ? palette.warning : palette.accent)
+                            Text(git.dirtyCount > 0 ? L("· \(git.dirtyCount) 未提交", "· \(git.dirtyCount) dirty") : L("· 干净", "· Clean"))
+                                .font(.system(size: MiloTypography.xs).monospacedDigit())
+                                .foregroundStyle(git.dirtyCount > 0 ? palette.warning : palette.success)
                                 .lineLimit(1)
                         }
                         Spacer()
-                        MiloPillButton(title: isRunningGitOp ? L("执行中…", "Running…") : L("刷新状态", "Refresh"), icon: .REFRESH) {
+                        MiloPillButton(title: isRunningGitOp ? L("执行中…", "Running…") : L("刷新", "Refresh"), icon: .REFRESH) {
                             guard !isRunningGitOp else { return }
                             isRunningGitOp = true
                             Task { @MainActor in
@@ -251,11 +262,11 @@ public struct RightInspectorPaneView: View {
                     }
 
                     HStack(spacing: 6) {
-                        TextField(L("新建或切换分支名", "New or existing branch"), text: $newBranchName)
+                        TextField(L("分支名…", "Branch name…"), text: $newBranchName)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.sm, design: .monospaced))
                             .padding(8)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                             .onSubmit { runCheckout(project: project, git: git) }
                         MiloPillButton(title: L("切分支", "Checkout")) {
                             runCheckout(project: project, git: git)
@@ -264,11 +275,11 @@ public struct RightInspectorPaneView: View {
                     }
 
                     HStack(spacing: 6) {
-                        TextField(L("Commit 提交说明…", "Commit message…"), text: $gitCommitMsg)
+                        TextField(L("提交说明…", "Commit message…"), text: $gitCommitMsg)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.sm))
                             .padding(8)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                             .onSubmit { runCommit(project: project, push: false) }
                         MiloPillButton(title: L("提交", "Commit"), isActive: !gitCommitMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                             runCommit(project: project, push: false)
@@ -281,14 +292,16 @@ public struct RightInspectorPaneView: View {
                     }
 
                     if git?.hasGhCli == true || !prs.isEmpty || !issues.isEmpty {
-                        Divider()
+                        MiloDivider()
                         HStack {
                             Text("Pull Requests (\(prs.count))")
-                                .font(.system(size: MiloTypography.xs, weight: .semibold))
+                                .font(.system(size: MiloTypography.xs, weight: .semibold).monospacedDigit())
                                 .foregroundStyle(palette.textSecondary)
                             Spacer()
                             MiloPillButton(title: showCreatePR ? L("收起", "Hide") : L("创建 PR", "New PR"), icon: .PLUS) {
-                                showCreatePR.toggle()
+                                withAnimation(MiloMotion.quick) {
+                                    showCreatePR.toggle()
+                                }
                             }
                             .disabled(isRunningGitOp)
                         }
@@ -298,13 +311,14 @@ public struct RightInspectorPaneView: View {
                                     .textFieldStyle(.plain)
                                     .font(.system(size: MiloTypography.sm))
                                     .padding(8)
-                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                                     .onSubmit { runCreatePR(project: project) }
                                 MiloPillButton(title: L("提交 PR", "Create PR"), isActive: true) {
                                     runCreatePR(project: project)
                                 }
                                 .disabled(isRunningGitOp || prTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
+                            .transition(.opacity)
                         }
                         ForEach(prs.prefix(5)) { pr in
                             Button {
@@ -336,7 +350,7 @@ public struct RightInspectorPaneView: View {
                         }
 
                         if !issues.isEmpty {
-                            Divider()
+                            MiloDivider()
                             Text("Issues (\(issues.count))")
                                 .font(.system(size: MiloTypography.xs, weight: .semibold))
                                 .foregroundStyle(palette.textSecondary)
@@ -380,48 +394,53 @@ public struct RightInspectorPaneView: View {
         }
 
         HStack(spacing: 4) {
-            Button(L("本轮变更", "Last Turn")) { diffScope = .last_turn }
-                .buttonStyle(.miloPlain)
-                .font(.system(size: MiloTypography.sm, weight: diffScope == .last_turn ? .semibold : .medium))
-                .foregroundStyle(diffScope == .last_turn ? palette.textPrimary : palette.textMuted)
-                .frame(maxWidth: .infinity)
-                .frame(height: 30)
-                .background(diffScope == .last_turn ? palette.segmentedActive : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            Button(L("本轮", "Last Turn")) {
+                withAnimation(MiloMotion.quick) { diffScope = .last_turn }
+            }
+            .buttonStyle(.miloPlain)
+            .font(.system(size: MiloTypography.sm, weight: diffScope == .last_turn ? .semibold : .medium))
+            .foregroundStyle(diffScope == .last_turn ? palette.textPrimary : palette.textMuted)
+            .frame(maxWidth: .infinity)
+            .frame(height: 30)
+            .background(diffScope == .last_turn ? palette.segmentedActive : Color.clear, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
 
-            Button(L("分支全部变更", "All Branch")) { diffScope = .branch }
-                .buttonStyle(.miloPlain)
-                .font(.system(size: MiloTypography.sm, weight: diffScope == .branch ? .semibold : .medium))
-                .foregroundStyle(diffScope == .branch ? palette.textPrimary : palette.textMuted)
-                .frame(maxWidth: .infinity)
-                .frame(height: 30)
-                .background(diffScope == .branch ? palette.segmentedActive : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            Button(L("全部分支", "All Branch")) {
+                withAnimation(MiloMotion.quick) { diffScope = .branch }
+            }
+            .buttonStyle(.miloPlain)
+            .font(.system(size: MiloTypography.sm, weight: diffScope == .branch ? .semibold : .medium))
+            .foregroundStyle(diffScope == .branch ? palette.textPrimary : palette.textMuted)
+            .frame(maxWidth: .infinity)
+            .frame(height: 30)
+            .background(diffScope == .branch ? palette.segmentedActive : Color.clear, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
         }
         .padding(3)
-        .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10))
+        .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+        .animation(MiloMotion.quick, value: diffScope)
 
         if shown.isEmpty {
             if project == nil, let session, (session.diffAdded + session.diffRemoved) > 0 {
-                MiloSurfaceCard(padding: 16, radius: 14) {
+                MiloSurfaceCard(padding: 16, radius: MiloRadius.lg) {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(L("会话工作区改动统计", "Session Workspace Changes"))
+                        Text(L("变更统计", "Changes"))
                             .font(.system(size: MiloTypography.base, weight: .semibold))
                         HStack(spacing: 12) {
                             Text("+\(session.diffAdded)")
-                                .font(.system(size: MiloTypography.base, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(palette.accent)
+                                .font(.system(size: MiloTypography.base, weight: .semibold, design: .monospaced).monospacedDigit())
+                                .foregroundStyle(palette.success)
                             Text("-\(session.diffRemoved)")
-                                .font(.system(size: MiloTypography.base, weight: .semibold, design: .monospaced))
+                                .font(.system(size: MiloTypography.base, weight: .semibold, design: .monospaced).monospacedDigit())
                                 .foregroundStyle(palette.danger)
                         }
-                        Text(L("该独立会话暂未绑定到具体项目目录，绑定项目后可查看逐文件 Diff 细节。", "This standalone thread is not bound to a project directory. Bind a project to view file-by-file diffs."))
+                        Text(L("绑定项目后查看变更", "Bind a project to inspect diffs"))
                             .font(.system(size: MiloTypography.sm))
                             .foregroundStyle(palette.textSecondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             } else {
-                MiloSurfaceCard(padding: 18) {
-                    Text(L("当前范围暂无待审查的文件改动。", "No pending file changes in this scope."))
+                MiloSurfaceCard(padding: 18, radius: MiloRadius.lg) {
+                    Text(L("暂无变更", "No changes"))
                         .font(.system(size: MiloTypography.base))
                         .foregroundStyle(palette.textSecondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -429,15 +448,15 @@ public struct RightInspectorPaneView: View {
             }
         } else {
             ForEach(shown) { file in
-                MiloSurfaceCard(padding: 14, radius: 14) {
+                MiloSurfaceCard(padding: 14, radius: MiloRadius.lg) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             Text(file.path)
                                 .font(.system(size: MiloTypography.sm, weight: .semibold, design: .monospaced))
                                 .lineLimit(1)
                             Spacer()
-                            Text("+\(file.additions)").font(.system(size: MiloTypography.sm)).foregroundStyle(palette.accent)
-                            Text("-\(file.deletions)").font(.system(size: MiloTypography.sm)).foregroundStyle(palette.danger)
+                            Text("+\(file.additions)").font(.system(size: MiloTypography.sm).monospacedDigit()).foregroundStyle(palette.success)
+                            Text("-\(file.deletions)").font(.system(size: MiloTypography.sm).monospacedDigit()).foregroundStyle(palette.danger)
                         }
 
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -446,7 +465,7 @@ public struct RightInspectorPaneView: View {
                                 .textSelection(.enabled)
                                 .padding(10)
                         }
-                        .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 10))
+                        .background(palette.codeBg, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
 
                         HStack(spacing: 8) {
                             Spacer()
@@ -464,51 +483,79 @@ public struct RightInspectorPaneView: View {
         }
     }
 
-    private func styledDiffHunkText(_ hunk: String, palette: MiloPalette) -> AttributedString {
-        let lines = hunk.split(separator: "\n", omittingEmptySubsequences: false)
-        var combined = AttributedString()
-        let addedColor = Color(hex: "#34D399")
-        let removedColor = Color(hex: "#F87171")
-        let headerColor = Color(hex: "#93C5FD")
-        let monoFont = Font.system(size: MiloTypography.xs, design: .monospaced)
-
-        for (idx, line) in lines.enumerated() {
-            var part = AttributedString(String(line))
-            part.font = monoFont
-            if line.hasPrefix("+") {
-                part.foregroundColor = addedColor
-            } else if line.hasPrefix("-") {
-                part.foregroundColor = removedColor
-            } else if line.hasPrefix("@@") {
-                part.foregroundColor = headerColor
-            } else {
-                part.foregroundColor = palette.codeText
-            }
-            combined.append(part)
-            if idx < lines.count - 1 {
-                var nl = AttributedString("\n")
-                nl.font = monoFont
-                combined.append(nl)
-            }
+    @MainActor
+    private final class DiffHunkStyleCache {
+        static let shared = DiffHunkStyleCache()
+        private struct Key: Hashable {
+            let hunk: String
+            let isDark: Bool
+            let bgHex: String
         }
-        return combined
+        private var entries: [Key: AttributedString] = [:]
+        private var insertionOrder: [Key] = []
+        private let maxEntries = 64
+
+        func styled(hunk: String, palette: MiloPalette) -> AttributedString {
+            let key = Key(hunk: hunk, isDark: palette.isDark, bgHex: palette.bgChatHex)
+            if let cached = entries[key] {
+                return cached
+            }
+            let lines = hunk.split(separator: "\n", omittingEmptySubsequences: false)
+            var combined = AttributedString()
+            let addedColor = palette.diffAdded
+            let removedColor = palette.diffRemoved
+            let headerColor = palette.diffHunk
+            let monoFont = Font.system(size: MiloTypography.xs, design: .monospaced)
+
+            for (idx, line) in lines.enumerated() {
+                var part = AttributedString(String(line))
+                part.font = monoFont
+                if line.hasPrefix("+") {
+                    part.foregroundColor = addedColor
+                } else if line.hasPrefix("-") {
+                    part.foregroundColor = removedColor
+                } else if line.hasPrefix("@@") {
+                    part.foregroundColor = headerColor
+                } else {
+                    part.foregroundColor = palette.codeText
+                }
+                combined.append(part)
+                if idx < lines.count - 1 {
+                    var nl = AttributedString("\n")
+                    nl.font = monoFont
+                    combined.append(nl)
+                }
+            }
+            if entries.count >= maxEntries, let oldest = insertionOrder.first {
+                insertionOrder.removeFirst()
+                entries.removeValue(forKey: oldest)
+            }
+            entries[key] = combined
+            insertionOrder.append(key)
+            return combined
+        }
+    }
+
+    private func styledDiffHunkText(_ hunk: String, palette: MiloPalette) -> AttributedString {
+        DiffHunkStyleCache.shared.styled(hunk: hunk, palette: palette)
     }
 
     @ViewBuilder
     private func subagentsContent(session: ChatSession?, subagents: [ChatSession]) -> some View {
         if subagents.isEmpty {
-            MiloSurfaceCard(padding: 18) {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(L("当前会话尚未启动子代理", "No subagents started yet"))
+            MiloSurfaceCard(padding: 18, radius: MiloRadius.lg) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(L("暂无子代理", "No Subagents"))
                         .font(.system(size: MiloTypography.base, weight: .semibold))
-                    Text(L("在输入框点亮 Agents 胶囊或发送 `/agents`，即可并行派生多个独立工作流子代理。", "Toggle the Agents pill or send `/agents` to spawn parallel workflow subagents."))
+                    Text(L("输入 /agents 启动子代理", "Type /agents to spawn subagents"))
                         .font(.system(size: MiloTypography.sm))
                         .foregroundStyle(palette.textSecondary)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         } else {
             ForEach(subagents) { sa in
-                MiloSurfaceCard(padding: 14, radius: 14) {
+                MiloSurfaceCard(padding: 14, radius: MiloRadius.lg) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
                             ActivityDotView(activity: sa.subagentStatus.toActivityState())
@@ -550,7 +597,7 @@ public struct RightInspectorPaneView: View {
             }
 
             if let sid = session?.id, store.countFinishedSubagents(subagents) > 0 {
-                MiloPillButton(title: L("一键收纳已完成子代理", "Archive Finished Subagents"), icon: .ARCHIVE, isActive: true) {
+                MiloPillButton(title: L("收纳已完成", "Archive Finished"), icon: .ARCHIVE, isActive: true) {
                     let cnt = store.archiveFinishedSubagents(parentSessionId: sid)
                     if cnt > 0 { store.showToast(L("已收纳 \(cnt) 个已完成子代理", "Archived \(cnt) finished subagent(s)")) }
                 }
@@ -568,38 +615,38 @@ public struct RightInspectorPaneView: View {
             )
             let pct = breakdown.usagePercent
 
-            MiloSurfaceCard(padding: 16) {
+            MiloSurfaceCard(padding: 16, radius: MiloRadius.lg) {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         ContextRingGaugeView(fraction: breakdown.usageFraction)
-                        Text(L("上下文占用 · \(pct)%", "Context Usage · \(pct)%"))
-                            .font(.system(size: MiloTypography.base, weight: .semibold))
+                        Text(L("上下文 · \(pct)%", "Context · \(pct)%"))
+                            .font(.system(size: MiloTypography.base, weight: .semibold).monospacedDigit())
                     }
                     Text(L(
                         "\(store.formatTokenCount(breakdown.usedTokens)) / \(store.formatTokenCount(breakdown.maxTokens)) tokens（剩余 \(store.formatTokenCount(breakdown.remainingTokens))）",
                         "\(store.formatTokenCount(breakdown.usedTokens)) / \(store.formatTokenCount(breakdown.maxTokens)) tokens (\(store.formatTokenCount(breakdown.remainingTokens)) left)"
                     ))
-                        .font(.system(size: MiloTypography.sm))
+                        .font(.system(size: MiloTypography.sm).monospacedDigit())
                         .foregroundStyle(palette.textSecondary)
-                    MiloPillButton(title: L("压缩当前上下文", "Compact Context"), icon: .SPARKLE, isActive: true) {
+                    MiloPillButton(title: L("压缩上下文", "Compact Context"), icon: .SPARKLE, isActive: true) {
                         let saved = store.compactActiveSessionContext(sessionId: session.id)
                         store.showToast(saved > 0 ? L("节省 \(store.formatTokenCount(saved)) tokens", "Saved \(store.formatTokenCount(saved)) tokens") : L("上下文已足够精简", "Context is already compact"))
                     }
                 }
             }
 
-            MiloSurfaceCard(padding: 16) {
+            MiloSurfaceCard(padding: 16, radius: MiloRadius.lg) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(L("工作区绑定信息", "Workspace Binding")).font(.system(size: MiloTypography.base, weight: .semibold))
-                    Text(L("提供商：\(session.providerName) · \(session.modelName)", "Provider: \(session.providerName) · \(session.modelName)"))
+                    Text(L("工作区", "Workspace")).font(.system(size: MiloTypography.base, weight: .semibold))
+                    Text("\(session.providerName) · \(session.modelName)")
                         .font(.system(size: MiloTypography.sm)).foregroundStyle(palette.textSecondary)
                     Text(L(
-                        "隔离策略：\(store.getSessionIsolationMode(session.id) == .WORKTREE ? "Git Worktree" : "本地工作目录")",
+                        "隔离：\(store.getSessionIsolationMode(session.id) == .WORKTREE ? "Git Worktree" : "本地目录")",
                         "Isolation: \(store.getSessionIsolationMode(session.id) == .WORKTREE ? "Git Worktree" : "Local Directory")"
                     ))
                         .font(.system(size: MiloTypography.sm)).foregroundStyle(palette.textSecondary)
                     if let project {
-                        Text(L("目录：\(project.workspacePath)", "Path: \(project.workspacePath)"))
+                        Text(project.workspacePath)
                             .font(.system(size: MiloTypography.sm, design: .monospaced))
                             .foregroundStyle(palette.textMuted)
                     }
@@ -608,17 +655,17 @@ public struct RightInspectorPaneView: View {
 
             if let project {
                 let scripts = store.workspaceScripts[project.id] ?? []
-                MiloSurfaceCard(padding: 16) {
+                MiloSurfaceCard(padding: 16, radius: MiloRadius.lg) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text(L("工作区脚本 (\(scripts.count))", "Workspace Scripts (\(scripts.count))")).font(.system(size: MiloTypography.base, weight: .semibold))
+                            Text(L("脚本 (\(scripts.count))", "Scripts (\(scripts.count))")).font(.system(size: MiloTypography.base, weight: .semibold).monospacedDigit())
                             Spacer()
                             MiloPillButton(title: L("探测", "Scan"), icon: .REFRESH) {
                                 Task { @MainActor in await store.refreshWorkspaceScripts(projectId: project.id) }
                             }
                         }
                         if scripts.isEmpty {
-                            Text(L("未检测到 package.json / Makefile / go.mod / Cargo.toml 脚本", "No scripts detected in package.json / Makefile / go.mod / Cargo.toml"))
+                            Text(L("未检测到脚本", "No scripts detected"))
                                 .font(.system(size: MiloTypography.xs))
                                 .foregroundStyle(palette.textMuted)
                         } else {
@@ -656,15 +703,15 @@ public struct RightInspectorPaneView: View {
                 }
             }
 
-            MiloSurfaceCard(padding: 16) {
+            MiloSurfaceCard(padding: 16, radius: MiloRadius.lg) {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text(L("宿主机终端速执行", "Quick Host Terminal")).font(.system(size: MiloTypography.base, weight: .semibold))
+                    Text(L("终端", "Terminal")).font(.system(size: MiloTypography.base, weight: .semibold))
                     HStack(spacing: 6) {
-                        TextField(L("输入 Shell 命令（在工作区运行）…", "Run shell command in workspace…"), text: $termCommand)
+                        TextField(L("输入命令…", "Run command…"), text: $termCommand)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.sm, design: .monospaced))
                             .padding(8)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                             .onSubmit { runTerminal(project: project, session: session) }
                         MiloPillButton(title: isRunningTerminal ? L("运行中…", "Running…") : L("执行", "Run"), icon: .PLAY, isActive: !termCommand.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                             runTerminal(project: project, session: session)
@@ -681,7 +728,7 @@ public struct RightInspectorPaneView: View {
                         }
                         .padding(10)
                         .frame(maxHeight: 130)
-                        .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 8))
+                        .background(palette.codeBg, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                     }
                 }
             }

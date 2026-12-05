@@ -1341,6 +1341,31 @@ final class MiloTests: XCTestCase {
         XCTAssertTrue(store.clearBotConversationModelOverride(newConv.id))
         XCTAssertNil(store.state.botConversations.first { $0.id == newConv.id }?.sessionModelOverride)
 
+        // Group chat must never persist composer model overrides; each member responds with its own default model.
+        _ = store.setBotConversationModelConfig(
+            conversationId: group.id,
+            providerName: "ChatGPT",
+            modelName: "GPT-5.4 Pro",
+            effort: .HIGH,
+            permission: .FULL_ACCESS,
+            fastMode: true
+        )
+        let groupAfterOverride = try XCTUnwrap(store.state.botConversations.first { $0.id == group.id })
+        XCTAssertNil(groupAfterOverride.sessionProviderOverride)
+        XCTAssertNil(groupAfterOverride.sessionModelOverride)
+        XCTAssertNil(groupAfterOverride.sessionEffortOverride)
+        XCTAssertNil(groupAfterOverride.sessionPermissionOverride)
+        XCTAssertNil(groupAfterOverride.sessionFastModeOverride)
+        let beforeGroupCount = store.activeBotMessages(groupAfterOverride).count
+        store.sendBotConversationMessage(group.id, text: "@全体 请按各自默认模型核对方案")
+        let updatedGroup = try XCTUnwrap(store.state.botConversations.first { $0.id == group.id })
+        let newGroupReplies = store.activeBotMessages(updatedGroup).dropFirst(beforeGroupCount).filter { !$0.isFromUser }
+        XCTAssertFalse(newGroupReplies.isEmpty)
+        for reply in newGroupReplies {
+            let speaker = try XCTUnwrap(reply.speakerBotId.flatMap { store.botById($0) })
+            XCTAssertEqual(reply.engineBadge, speaker.model)
+        }
+
         let sc1 = try XCTUnwrap(store.createBotSideChat(newConv.id, title: "旁聊甲"))
         let sc2 = try XCTUnwrap(store.createBotSideChat(newConv.id, title: "旁聊乙"))
         XCTAssertTrue(store.moveBotSideChat(newConv.id, sideChatId: sc2.id, delta: -1))
@@ -1457,17 +1482,79 @@ final class MiloTests: XCTestCase {
             thinkingRaw: "",
             steps: []
         )
-        XCTAssertEqual(waitHeader.title, "正在分析上下文与规划…")
+        XCTAssertEqual(waitHeader.title, "思考中")
         XCTAssertEqual(waitHeader.rightMeta, "")
 
         let thinkHeader = MiloProcessTraceHelper.processHeaderPresentation(
             isStreaming: true,
             msgText: "",
             thinkingRaw: "先统计 Homebrew 与 uv 缓存占用",
-            steps: []
+            steps: [],
+            isExpanded: false
         )
         XCTAssertEqual(thinkHeader.title, "思考 · 先统计 Homebrew 与 uv 缓存占用")
         XCTAssertEqual(thinkHeader.rightMeta, "")
+
+        let thinkExpandedHeader = MiloProcessTraceHelper.processHeaderPresentation(
+            isStreaming: true,
+            msgText: "",
+            thinkingRaw: "先统计 Homebrew 与 uv 缓存占用",
+            steps: [],
+            isExpanded: true
+        )
+        XCTAssertEqual(thinkExpandedHeader.title, "思考中")
+
+        XCTAssertFalse(
+            MiloProcessTraceHelper.resolveEffectiveProcessExpanded(
+                isStreaming: true, displayedText: "", thinkingRaw: "", steps: [],
+                manuallyExpanded: false, manuallyCollapsedLive: false
+            )
+        )
+        XCTAssertFalse(
+            MiloProcessTraceHelper.resolveEffectiveProcessExpanded(
+                isStreaming: true, displayedText: "", thinkingRaw: "先分析", steps: [],
+                manuallyExpanded: false, manuallyCollapsedLive: false
+            )
+        )
+        XCTAssertFalse(
+            MiloProcessTraceHelper.resolveEffectiveProcessExpanded(
+                isStreaming: true, displayedText: "", thinkingRaw: "先分析", steps: [step1, step2],
+                manuallyExpanded: false, manuallyCollapsedLive: false
+            )
+        )
+        XCTAssertFalse(
+            MiloProcessTraceHelper.resolveEffectiveProcessExpanded(
+                isStreaming: true, displayedText: "正文已开始", thinkingRaw: "先分析", steps: [],
+                manuallyExpanded: false, manuallyCollapsedLive: false
+            )
+        )
+        XCTAssertTrue(
+            MiloProcessTraceHelper.resolveEffectiveProcessExpanded(
+                isStreaming: true, displayedText: "", thinkingRaw: "先分析", steps: [step1, step2],
+                manuallyExpanded: true, manuallyCollapsedLive: false
+            )
+        )
+        XCTAssertTrue(
+            MiloProcessTraceHelper.resolveEffectiveProcessExpanded(
+                isStreaming: false, displayedText: "正文已开始", thinkingRaw: "先分析", steps: [],
+                manuallyExpanded: true, manuallyCollapsedLive: false
+            )
+        )
+        XCTAssertNil(
+            MiloProcessTraceHelper.resolveBottomStreamingHint(
+                isStreaming: true, displayedText: "", thinkingRaw: "", steps: [], hasInlineTools: false
+            )
+        )
+        XCTAssertNil(
+            MiloProcessTraceHelper.resolveBottomStreamingHint(
+                isStreaming: true, displayedText: "正文流式输出中", thinkingRaw: "思路", steps: [], hasInlineTools: false
+            )
+        )
+
+        // Pairing offer URI filter must reject internal milo://notify deep links
+        XCTAssertFalse(MiloDaemonClient.isPairingOfferInput("milo://notify/bot/x_agent?kind=bot_reply"))
+        XCTAssertNil(MiloDaemonClient.decodePairingOfferURI("milo://notify/bot/x_agent?kind=bot_reply", rejectExpired: false))
+        XCTAssertTrue(MiloDaemonClient.isPairingOfferInput("milo://pair#offer=abc"))
 
         let stepHeader = MiloProcessTraceHelper.processHeaderPresentation(
             isStreaming: true,
@@ -2204,5 +2291,263 @@ final class MiloTests: XCTestCase {
         )
         XCTAssertEqual(BotTimeFormat.formatSessionSidebarTime(sess, isRunning: false, nowMs: nowMs, calendar: cal), "12月1日")
         XCTAssertEqual(BotTimeFormat.formatSessionSidebarTime(sess, isRunning: true, nowMs: nowMs, calendar: cal), "进行中")
+    }
+
+    func testTahoeStrokeSafetyAndUiQualityRegressionGates() throws {
+        let pkgRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sourcesDir = pkgRoot.appendingPathComponent("Sources/MiloCore")
+        let fm = FileManager.default
+        let enumerator = fm.enumerator(at: sourcesDir, includingPropertiesForKeys: nil)
+
+        var bareCapsuleViolations: [String] = []
+        var continuousStyleViolations: [String] = []
+        var aquaProminentViolations: [String] = []
+
+        while let url = enumerator?.nextObject() as? URL {
+            guard url.pathExtension == "swift" else { continue }
+            let src = try String(contentsOf: url, encoding: .utf8)
+            let rel = url.path.replacingOccurrences(of: sourcesDir.path + "/", with: "")
+            if src.contains("Capsule()") {
+                bareCapsuleViolations.append(rel)
+            }
+            if src.contains("style: .continuous") {
+                continuousStyleViolations.append(rel)
+            }
+            if src.contains(".buttonStyle(.borderedProminent)") {
+                aquaProminentViolations.append(rel)
+            }
+        }
+
+        XCTAssertTrue(
+            bareCapsuleViolations.isEmpty,
+            "macOS Tahoe stroke safety: use Capsule(style: .circular) instead of bare Capsule() in: \(bareCapsuleViolations)"
+        )
+        XCTAssertTrue(
+            continuousStyleViolations.isEmpty,
+            "macOS Tahoe stroke safety: use style: .circular instead of style: .continuous in: \(continuousStyleViolations)"
+        )
+        XCTAssertTrue(
+            aquaProminentViolations.isEmpty,
+            "Quiet Luxury UI gate: avoid native Aqua .buttonStyle(.borderedProminent) in: \(aquaProminentViolations)"
+        )
+
+        // Streaming summary must deduplicate overlapping ` · ` command prefix
+        let dupStep = BotProcessStep(
+            title: "运行单元测试 · go test -race",
+            command: "go test -race ./internal/server ./internal/orchestrator",
+            durationLabel: "运行中",
+            outputLog: "",
+            isWarning: false,
+            uid: "st_dup"
+        )
+        let summary = MiloProcessTraceHelper.formatStreamingStepSummary(dupStep)
+        XCTAssertTrue(summary.hasPrefix("运行单元测试 · go test -race"))
+        XCTAssertFalse(summary.contains("go test -race · go test -race"), "Must not duplicate command prefix: \(summary)")
+    }
+
+    @MainActor
+    func testProviderUsageStatsWireRoundTripFormattingAndUnauthenticatedToggleGuard() throws {
+        // 1. WireProviderSubscription decodes all new usageStats / version / authMode fields cleanly
+        let json = """
+        {
+          "provider": "DeepSeek",
+          "cliLabel": "DeepSeek API 直连",
+          "planLabel": "API",
+          "windowRemainingPercent": 100,
+          "windowResetLabel": "按需计量",
+          "isEnabled": true,
+          "installed": true,
+          "authenticated": true,
+          "hasQuotaWindow": false,
+          "hasApiKey": true,
+          "authMode": "API Key",
+          "balanceLabel": "¥18.50",
+          "usageStats": {
+            "today": {"tokens": 42000, "costUsd": 0.03},
+            "week": {"tokens": 850000, "costUsd": 0.48},
+            "month": {"tokens": 12840000, "costUsd": 3.26},
+            "total": {"tokens": 25000000, "costUsd": 7.12}
+          }
+        }
+        """.data(using: .utf8)!
+        let wire = try JSONDecoder().decode(WireProviderSubscription.self, from: json)
+        let domain = wire.toDomain()
+        XCTAssertEqual(domain.authMode, "API Key")
+        XCTAssertEqual(domain.balanceLabel, "¥18.50")
+        XCTAssertEqual(domain.usageStats?.month.tokens, 12_840_000)
+        XCTAssertEqual(domain.usageStats?.month.costUsd ?? 0, 3.26, accuracy: 0.001)
+
+        // 2. Compact token & cost formatters match reference layout
+        XCTAssertEqual(MiloQuotaFormatter.compactTokens(0), "0")
+        XCTAssertEqual(MiloQuotaFormatter.compactTokens(2_360_000), "2.36M")
+        XCTAssertEqual(MiloQuotaFormatter.compactTokens(12_840_000), "12.84M")
+        XCTAssertEqual(MiloQuotaFormatter.compactCostUSD(3.26), "$3.26")
+        XCTAssertEqual(MiloQuotaFormatter.compactCostUSD(0), "$0.00")
+
+        // 3. New Lucide icons all resolve valid SVG paths
+        for ic: MiloIcon in [.USER, .SLIDERS, .KEY, .SWITCH_HORIZONTAL, .LOG_IN] {
+            XCTAssertFalse(ic.svgPathData.isEmpty, "Missing SVG path for \(ic)")
+            XCTAssertGreaterThan(ic.path.boundingRect.width + ic.path.boundingRect.height, 0)
+        }
+
+        // 4. Unauthenticated provider cannot be toggled ON
+        let store = AppStore(inMemory: true)
+        store.state.providerSubscriptions.append(
+            ProviderSubscriptionState(
+                provider: "DeepSeekTest",
+                cliLabel: "DeepSeek API",
+                planLabel: "API",
+                windowRemainingPercent: 0,
+                windowResetLabel: "未连接 API",
+                isEnabled: false,
+                authenticated: false,
+                hasQuotaWindow: false
+            )
+        )
+        XCTAssertFalse(store.toggleProviderSubscription("DeepSeekTest"))
+        XCTAssertFalse(store.state.providerSubscriptions.first(where: { $0.provider == "DeepSeekTest" })?.isEnabled ?? true)
+    }
+
+    @MainActor
+    func testTurnPhaseEnvelopeDecodeAndDesktopHapticsGuard() throws {
+        let json = """
+        {
+          "type": "turn.phase",
+          "turnPhase": {
+            "targetType": "session",
+            "phase": "connected",
+            "sessionId": "sess_1",
+            "messageId": "a_1"
+          },
+          "timestampMs": 1733350000000
+        }
+        """
+        let env = try JSONDecoder().decode(WireRpcEnvelope.self, from: Data(json.utf8))
+        XCTAssertEqual(env.type, "turn.phase")
+        XCTAssertEqual(env.turnPhase?.targetType, "session")
+        XCTAssertEqual(env.turnPhase?.phase, "connected")
+        XCTAssertEqual(env.turnPhase?.sessionId, "sess_1")
+        XCTAssertEqual(env.turnPhase?.messageId, "a_1")
+
+        let store = AppStore(inMemory: true)
+        store.setHapticsEnabled(false)
+        XCTAssertFalse(MiloDesktopHaptics.isEnabled)
+        store.setHapticsEnabled(true)
+        XCTAssertTrue(MiloDesktopHaptics.isEnabled)
+    }
+
+    func testQuotaWindowBarEmbedsPercentageInsidePillAndOmitsEmptyResetDash() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let desktopRoot = testFileURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let barFile = desktopRoot
+            .appendingPathComponent("Sources")
+            .appendingPathComponent("MiloCore")
+            .appendingPathComponent("Views")
+            .appendingPathComponent("Components")
+            .appendingPathComponent("MiloQuotaWindowBar.swift")
+        let source = try String(contentsOf: barFile, encoding: .utf8)
+
+        guard let pctRange = source.range(of: #"Text("\(clampedPct)%")"#),
+              let clipRange = source.range(of: ".clipShape(shape)") else {
+            XCTFail("Expected percentage text and clipShape in MiloQuotaWindowBar.swift")
+            return
+        }
+        XCTAssertLessThan(
+            pctRange.lowerBound,
+            clipRange.lowerBound,
+            "Percentage text must stay inside the clipped quota pill bar rather than outside"
+        )
+        XCTAssertTrue(source.contains("if !resetLabel.isEmpty"), "Reset countdown must be omitted when empty")
+        XCTAssertFalse(source.contains(#"resetLabel.isEmpty ? "—""#), "Empty reset countdown must not display an em-dash")
+        XCTAssertTrue(source.contains("clampedPct <= 20"), "Danger threshold must match 20% across quota surfaces")
+        XCTAssertTrue(source.contains("clampedPct <= 45"), "Warning threshold must match 45% across quota surfaces")
+    }
+
+    func testUnifiedDesignSystemTokensAndMotionGate() throws {
+        // 1. Semantic palette tokens & exact Design System v2.0 hexes
+        let light = MiloPalette.resolve(isDark: false)
+        let dark = MiloPalette.resolve(isDark: true)
+
+        XCTAssertEqual(light.successHex, "#0F8A68")
+        XCTAssertEqual(dark.successHex, "#19C396")
+        XCTAssertEqual(light.dangerHex, "#E53935")
+        XCTAssertEqual(dark.dangerHex, "#FF5147")
+        XCTAssertEqual(light.cautionHex, "#EA580C")
+        XCTAssertEqual(dark.cautionHex, "#FB923C")
+        _ = (
+            light.success, light.successSoft, light.caution, light.onDanger,
+            light.diffAdded, light.diffRemoved, light.diffHunk,
+            dark.success, dark.successSoft, dark.caution, dark.onDanger,
+            dark.diffAdded, dark.diffRemoved, dark.diffHunk
+        )
+
+        // 2. Unified 5-step MiloRadius scale & Typography floor
+        XCTAssertEqual(MiloRadius.xs, 6)
+        XCTAssertEqual(MiloRadius.sm, 8)
+        XCTAssertEqual(MiloRadius.md, 10)
+        XCTAssertEqual(MiloRadius.lg, 14)
+        XCTAssertEqual(MiloRadius.xl, 18)
+        XCTAssertGreaterThanOrEqual(MiloTypography.xs, 13.0)
+        XCTAssertEqual(MiloTypography.hero, 26.0)
+
+        // 3. Unified MiloMotion tokens compile and resolve cleanly
+        let motionTokens: [Animation] = [
+            MiloMotion.press,
+            MiloMotion.hover,
+            MiloMotion.quick,
+            MiloMotion.standard,
+            MiloMotion.greeting,
+            MiloMotion.snappySpring,
+            MiloMotion.panelSpring,
+            MiloMotion.reactionPop,
+            MiloMotion.ambientBreath,
+        ]
+        XCTAssertEqual(motionTokens.count, 9)
+
+        // 4. Static audit across Sources/MiloCore/Views/ — zero scattered greens, Tailwind grays/indigo, or continuous corners
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let viewsDir = testFileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore/Views")
+
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: viewsDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            XCTFail("Failed to enumerate \(viewsDir.path)")
+            return
+        }
+
+        let forbiddenLiterals = [
+            "#10B981", "#22C55E", "#16A34A", "#4ADE80", "#34D399",
+            "#D4D4D8", "#6366F1", "#FB923C", "#EA580C",
+            "style: .continuous",
+        ]
+        var violations: [String] = []
+        var scannedCount = 0
+
+        for case let fileURL as URL in enumerator where fileURL.pathExtension == "swift" {
+            scannedCount += 1
+            let content = try String(contentsOf: fileURL, encoding: .utf8)
+            let relPath = fileURL.path.replacingOccurrences(of: viewsDir.path + "/", with: "")
+            for needle in forbiddenLiterals {
+                if content.localizedCaseInsensitiveContains(needle) {
+                    violations.append("\(relPath) contains forbidden literal '\(needle)'")
+                }
+            }
+        }
+
+        XCTAssertGreaterThan(scannedCount, 10, "Expected to scan all SwiftUI view files")
+        XCTAssertTrue(
+            violations.isEmpty,
+            "Design System v2.0 violations found in Sources/MiloCore/Views/:\n\(violations.joined(separator: "\n"))"
+        )
     }
 }

@@ -11,6 +11,7 @@ const (
 	EventPong         = "pong"
 	EventRpcResult    = "rpc.result"
 	EventBrowserFrame = "browser.frame"
+	EventTurnPhase    = "turn.phase"
 )
 
 type PairedDevice struct {
@@ -67,22 +68,66 @@ type QuotaWindow struct {
 	ResetLabel       string `json:"resetLabel"`
 }
 
+type UsagePeriodMetrics struct {
+	Tokens  int64   `json:"tokens"`
+	CostUSD float64 `json:"costUsd,omitempty"`
+}
+
+type ProviderUsageStats struct {
+	Today UsagePeriodMetrics `json:"today"`
+	Week  UsagePeriodMetrics `json:"week"`
+	Month UsagePeriodMetrics `json:"month"`
+	Total UsagePeriodMetrics `json:"total"`
+}
+
+type ProviderUsageBucket struct {
+	Date         string  `json:"date"` // YYYY-MM-DD (local time) or "archive"
+	Provider     string  `json:"provider"`
+	InputTokens  int64   `json:"inputTokens"`
+	OutputTokens int64   `json:"outputTokens"`
+	TotalTokens  int64   `json:"totalTokens"`
+	CostUSD      float64 `json:"costUsd,omitempty"`
+}
+
+type OpenCodeModelConfig struct {
+	ConfigPath      string   `json:"configPath,omitempty"`
+	Model           string   `json:"model"`
+	SmallModel      string   `json:"smallModel"`
+	AvailableModels []string `json:"availableModels,omitempty"`
+}
+
+type ProviderAuthActionResult struct {
+	OK       bool   `json:"ok"`
+	Provider string `json:"provider"`
+	Action   string `json:"action"`
+	Started  bool   `json:"started"`
+	AuthURL  string `json:"authUrl,omitempty"`
+	Command  string `json:"command,omitempty"`
+	Message  string `json:"message,omitempty"`
+}
+
 type ProviderSubscription struct {
-	Provider               string        `json:"provider"`
-	CLILabel               string        `json:"cliLabel"`
-	PlanLabel              string        `json:"planLabel"`
-	WindowRemainingPercent int           `json:"windowRemainingPercent"`
-	WindowResetLabel       string        `json:"windowResetLabel"`
-	QuotaWindows           []QuotaWindow `json:"quotaWindows,omitempty"`
-	IsEnabled              bool          `json:"isEnabled"`
-	Installed              bool          `json:"installed"`
-	Authenticated          bool          `json:"authenticated"`
-	HasQuotaWindow         bool          `json:"hasQuotaWindow"`
-	BinaryPath             string        `json:"binaryPath,omitempty"`
-	VersionLabel           string        `json:"versionLabel,omitempty"`
-	AuthDetail             string        `json:"authDetail,omitempty"`
-	HasAPIKey              bool          `json:"hasApiKey,omitempty"`
-	BaseURL                string        `json:"baseUrl,omitempty"`
+	Provider               string              `json:"provider"`
+	CLILabel               string              `json:"cliLabel"`
+	PlanLabel              string              `json:"planLabel"`
+	WindowRemainingPercent int                 `json:"windowRemainingPercent"`
+	WindowResetLabel       string              `json:"windowResetLabel"`
+	QuotaWindows           []QuotaWindow       `json:"quotaWindows,omitempty"`
+	IsEnabled              bool                `json:"isEnabled"`
+	Installed              bool                `json:"installed"`
+	Authenticated          bool                `json:"authenticated"`
+	HasQuotaWindow         bool                `json:"hasQuotaWindow"`
+	BinaryPath             string              `json:"binaryPath,omitempty"`
+	VersionLabel           string              `json:"versionLabel,omitempty"`
+	AuthDetail             string              `json:"authDetail,omitempty"`
+	HasAPIKey              bool                `json:"hasApiKey,omitempty"`
+	BaseURL                string              `json:"baseUrl,omitempty"`
+	AuthMode               string              `json:"authMode,omitempty"`
+	CLIDisplayName         string              `json:"cliDisplayName,omitempty"`
+	LatestVersion          string              `json:"latestVersion,omitempty"`
+	UpdateStatus           string              `json:"updateStatus,omitempty"` // unchecked | latest | available | manual
+	UsageStats             *ProviderUsageStats `json:"usageStats,omitempty"`
+	BalanceLabel           string              `json:"balanceLabel,omitempty"`
 }
 
 type ProviderUserConfig struct {
@@ -468,6 +513,10 @@ type BotContact struct {
 	ProactiveScoutPermission string   `json:"proactiveScoutPermission,omitempty"` // "" = default (READ_ONLY), READ_ONLY|APPROVAL|AUTO_EDIT|FULL_ACCESS
 	ProactiveScoutFastMode   bool     `json:"proactiveScoutFastMode,omitempty"`
 	ProactiveQuietHours      string   `json:"proactiveQuietHours,omitempty"`      // "" = 22:30-08:30 | OFF
+	ProactiveFocus           string   `json:"proactiveFocus,omitempty"`           // User-authored topics/focus for proactive messages
+	ProactiveTodaySent       int      `json:"proactiveTodaySent,omitempty"`       // Server-owned live count sent today
+	ProactiveLastSentAtMs    int64    `json:"proactiveLastSentAtMs,omitempty"`    // Server-owned timestamp of last proactive message
+	ProactiveLastStatus      string   `json:"proactiveLastStatus,omitempty"`      // Server-owned last pulse status/reason
 }
 
 type BotConversation struct {
@@ -605,10 +654,21 @@ type DeltaPatch struct {
 }
 
 type NotifyEvent struct {
-	Kind     string `json:"kind"`
-	Title    string `json:"title"`
-	Body     string `json:"body"`
-	TargetID string `json:"targetId"`
+	Kind              string `json:"kind"`
+	Title             string `json:"title"`
+	Body              string `json:"body"`
+	TargetID          string `json:"targetId"`
+	TargetType        string `json:"targetType,omitempty"`        // "bot" | "session" | "device"
+	SenderID          string `json:"senderId,omitempty"`          // Bot ID (for bot/group) or Session/Device ID
+	SenderName        string `json:"senderName,omitempty"`        // Display name of actual sender
+	SenderAvatarStyle string `json:"senderAvatarStyle,omitempty"` // Bot avatarStyle enum key
+	SenderAvatarColor string `json:"senderAvatarColor,omitempty"` // Bot avatarColor hex
+	ConversationName  string `json:"conversationName,omitempty"`  // Group title / Bot name / Chat session title
+	TopicID           string `json:"topicId,omitempty"`           // Scoped group topic ID
+	SideChatID        string `json:"sideChatId,omitempty"`        // Scoped bot side-chat ID
+	BubbleID          string `json:"bubbleId,omitempty"`          // Message/bubble ID for jump/highlight
+	ProjectID         string `json:"projectId,omitempty"`         // Project ID if chat session belongs to a project
+	IsGroup           bool   `json:"isGroup,omitempty"`           // True when notification comes from a Bot group chat
 }
 
 type BrowserFrameEvent struct {
@@ -632,6 +692,20 @@ type BrowserFrameEvent struct {
 	TimestampMs       int64  `json:"timestampMs"`
 }
 
+// TurnPhaseEvent is a transient, zero-persistence lifecycle signal pushed over WS
+// (e.g. phase="connected" once a provider stream/session handshake succeeds) without
+// bumping store rev or touching messageSeq.
+type TurnPhaseEvent struct {
+	TargetType string `json:"targetType"` // "session" | "bot"
+	Phase      string `json:"phase"`      // "connected"
+	SessionID  string `json:"sessionId,omitempty"`
+	MessageID  string `json:"messageId,omitempty"`
+	BotConvID  string `json:"botConvId,omitempty"`
+	TopicID    string `json:"topicId,omitempty"`
+	SideChatID string `json:"sideChatId,omitempty"`
+	BubbleID   string `json:"bubbleId,omitempty"`
+}
+
 type RpcEnvelope struct {
 	ID           string                 `json:"id,omitempty"`
 	Type         string                 `json:"type,omitempty"`
@@ -644,6 +718,25 @@ type RpcEnvelope struct {
 	Deltas       []DeltaPatch           `json:"deltas,omitempty"`
 	Notify       *NotifyEvent           `json:"notify,omitempty"`
 	BrowserFrame *BrowserFrameEvent     `json:"browserFrame,omitempty"`
+	TurnPhase    *TurnPhaseEvent        `json:"turnPhase,omitempty"`
 	Snapshot     *WorkspaceSyncSnapshot `json:"snapshot,omitempty"`
 	TimestampMs  int64                  `json:"timestampMs,omitempty"`
+}
+
+// MarshalJSON guarantees sync.delta_batch always emits an explicit "deltas":[]
+// array even when the client is already caught up (len(Deltas) == 0), so clients
+// never misinterpret an omitted field as a malformed/ignored catch-up response.
+func (e RpcEnvelope) MarshalJSON() ([]byte, error) {
+	type alias RpcEnvelope
+	if e.Type == EventSyncBatch && len(e.Deltas) == 0 {
+		type emptyBatchEnvelope struct {
+			alias
+			Deltas []DeltaPatch `json:"deltas"`
+		}
+		return json.Marshal(emptyBatchEnvelope{
+			alias:  alias(e),
+			Deltas: []DeltaPatch{},
+		})
+	}
+	return json.Marshal(alias(e))
 }

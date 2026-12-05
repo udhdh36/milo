@@ -12,12 +12,12 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.PopupWindow
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.state.AppStore
@@ -301,10 +301,10 @@ object AnchoredPopover {
         slot.pivotY = if (openUpward) initialHeight.toFloat() else 0f
 
         val spring = ChoreographerSpringAnimator(
-            stiffness = 560f,
-            dampingRatio = 0.86f,
+            stiffness = MiloMotion.SPRING_SNAPPY_STIFFNESS,
+            dampingRatio = MiloMotion.SPRING_SNAPPY_DAMPING,
             onUpdate = { pos ->
-                entryRef?.let { applyFrame(it, (pos / 1000f).coerceIn(0f, 1.15f)) }
+                entryRef?.let { applyFrame(it, (pos / MiloMotion.SPRING_NORM_SCALE).coerceIn(0f, 1.05f)) }
             },
             onSettle = {
                 entryRef?.let {
@@ -350,8 +350,12 @@ object AnchoredPopover {
             FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT),
         )
 
-        applyFrame(entry, 0f)
-        spring.animateTo(0f, 1000f)
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            applyFrame(entry, 0f)
+            spring.animateTo(0f, MiloMotion.SPRING_NORM_SCALE)
+        } else {
+            applyFrame(entry, 1f)
+        }
 
         return object : Handle {
             override fun dismiss() = dismissEntry(entry)
@@ -480,7 +484,7 @@ object AnchoredPopover {
         val maxScrimAlpha = if (entry.isDark) 0.34f else 0.10f
         if (entry.dismissing) {
             val norm = t.coerceIn(0f, 1f)
-            val scale = 0.74f + 0.26f * norm
+            val scale = 0.90f + 0.10f * norm
             val shift = entry.overlay.dpF(6f) * (1f - norm)
 
             entry.slot.scaleX = scale
@@ -491,11 +495,11 @@ object AnchoredPopover {
             entry.scrimView.alpha = maxScrimAlpha * norm
             entry.onProgress?.invoke(norm)
         } else {
-            val clamped = t.coerceIn(0f, 1.08f)
+            val clamped = t.coerceIn(0f, 1.04f)
             val norm = t.coerceIn(0f, 1f)
-            val scale = 0.38f + 0.62f * clamped
+            val scale = 0.88f + 0.12f * clamped
             val alpha = (t * 1.3f).coerceIn(0f, 1f)
-            val shift = entry.overlay.dpF(8f) * (1f - norm)
+            val shift = entry.overlay.dpF(6f) * (1f - norm)
 
             entry.slot.scaleX = scale
             entry.slot.scaleY = scale
@@ -513,13 +517,13 @@ object AnchoredPopover {
         entry.scrimView.isClickable = false
         entry.spring.stop()
         val startT = entry.progress.coerceIn(0f, 1f)
-        if (startT <= 0.001f) {
+        if (startT <= 0.001f || !ValueAnimator.areAnimatorsEnabled()) {
             finalizeRemoval(entry)
             return
         }
         val anim = ValueAnimator.ofFloat(startT, 0f).apply {
-            duration = 145L
-            interpolator = DecelerateInterpolator(1.65f)
+            duration = MiloMotion.QUICK_MS
+            interpolator = MiloMotion.EASE_OUT
             addUpdateListener { va ->
                 applyFrame(entry, va.animatedValue as Float)
             }

@@ -109,3 +109,48 @@ func TestBotUpsertClearsProviderSessionIDForNonOverriddenConversations(t *testin
 		t.Fatalf("expected explicitly overridden conversation ProviderSessionID to stay intact, got %q", byID["bconv_pinned_ovr"].ProviderSessionID)
 	}
 }
+
+func TestBotConvUpsertStripsSessionOverridesForGroupConversations(t *testing.T) {
+	srv, _ := setupTestServer(t)
+
+	ovrProv := "Antigravity"
+	ovrModel := "Gemini 4 Hydrogen"
+	ovrEff := "HIGH"
+	ovrPerm := "FULL_ACCESS"
+	ovrFast := true
+
+	groupConv := proto.BotConversation{
+		ID:                        "bconv_grp_strip",
+		BotID:                     "bot_a",
+		Title:                     "研发群",
+		Kind:                      "GROUP",
+		MemberBotIDs:              []string{"bot_a", "bot_b"},
+		DiscussionMode:            "PARALLEL",
+		SessionProviderOverride:   &ovrProv,
+		SessionModelOverride:      &ovrModel,
+		SessionEffortOverride:     &ovrEff,
+		SessionPermissionOverride: &ovrPerm,
+		SessionFastModeOverride:   &ovrFast,
+	}
+	raw, _ := json.Marshal(groupConv)
+	if res := srv.executeSyncRPC(proto.RpcEnvelope{ID: "g1", Method: "botConv.upsert", Params: raw}); res.Error != "" {
+		t.Fatalf("botConv.upsert group: %s", res.Error)
+	}
+
+	var got *proto.BotConversation
+	for _, c := range srv.Store.Snapshot().BotConversations {
+		if c.ID == groupConv.ID {
+			cp := c
+			got = &cp
+			break
+		}
+	}
+	if got == nil {
+		t.Fatalf("expected group conversation to be stored")
+	}
+	if got.SessionProviderOverride != nil || got.SessionModelOverride != nil ||
+		got.SessionEffortOverride != nil || got.SessionPermissionOverride != nil ||
+		got.SessionFastModeOverride != nil {
+		t.Fatalf("expected botConv.upsert to strip all session overrides on GROUP conversation, got %+v", got)
+	}
+}

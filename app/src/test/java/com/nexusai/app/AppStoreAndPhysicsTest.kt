@@ -74,6 +74,8 @@ import com.nexusai.app.ui.chat.computeProviderSlotWidthPx
 import com.nexusai.app.ui.chat.computeTraceHeaderPresentation
 import com.nexusai.app.ui.chat.extractLatestThinkingSnippet
 import com.nexusai.app.ui.chat.formatStreamingStepSummary
+import com.nexusai.app.ui.chat.resolveBottomStreamingHint
+import com.nexusai.app.ui.chat.resolveEffectiveProcessExpanded
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -2822,6 +2824,17 @@ class AppStoreAndPhysicsTest {
         )
         assertEquals("终端命令 · uv cache clean", formatStreamingStepSummary(step1))
 
+        val dupStep = BotProcessStep(
+            title = "运行单元测试 · go test -race",
+            command = "go test -race ./internal/server ./internal/orchestrator",
+            durationLabel = "运行中",
+            outputLog = "",
+            uid = "u_dup",
+        )
+        val dupSummary = formatStreamingStepSummary(dupStep)
+        assertTrue(dupSummary.startsWith("运行单元测试 · go test -race"))
+        assertFalse("Should not duplicate command prefix: $dupSummary", dupSummary.contains("go test -race · go test -race"))
+
         // 4. Streaming header evolves across wait -> thinking -> steps -> completed without exit 0 noise
         val initialWait = computeTraceHeaderPresentation(
             isStreaming = true,
@@ -2829,17 +2842,65 @@ class AppStoreAndPhysicsTest {
             thinkingRaw = "",
             steps = emptyList(),
         )
-        assertEquals("正在分析上下文与规划…", initialWait.title)
+        assertEquals("思考中", initialWait.title)
         assertEquals("", initialWait.rightMeta)
 
-        val thinkingOnly = computeTraceHeaderPresentation(
+        val thinkingCollapsed = computeTraceHeaderPresentation(
             isStreaming = true,
             msgText = "",
             thinkingRaw = "检查空间\n先统计 Homebrew 与 uv 缓存占用",
             steps = emptyList(),
+            isExpanded = false,
         )
-        assertEquals("思考 · 先统计 Homebrew 与 uv 缓存占用", thinkingOnly.title)
-        assertEquals("", thinkingOnly.rightMeta)
+        assertEquals("思考 · 先统计 Homebrew 与 uv 缓存占用", thinkingCollapsed.title)
+        assertEquals("", thinkingCollapsed.rightMeta)
+
+        val thinkingExpanded = computeTraceHeaderPresentation(
+            isStreaming = true,
+            msgText = "",
+            thinkingRaw = "检查空间\n先统计 Homebrew 与 uv 缓存占用",
+            steps = emptyList(),
+            isExpanded = true,
+        )
+        assertEquals("思考中", thinkingExpanded.title)
+
+        // 5. Traces (thinking + tool calls) are always collapsed by default; expand only on explicit user tap
+        assertFalse(
+            "Pre-content wait must stay borderless collapsed",
+            resolveEffectiveProcessExpanded(true, "", "", emptyList(), manuallyExpanded = false, manuallyCollapsedLive = false),
+        )
+        assertFalse(
+            "Live thinking before prose must remain collapsed by default until tapped",
+            resolveEffectiveProcessExpanded(true, "", "先分析上下文", emptyList(), manuallyExpanded = false, manuallyCollapsedLive = false),
+        )
+        assertFalse(
+            "Running tool steps must remain collapsed by default until tapped",
+            resolveEffectiveProcessExpanded(true, "", "先分析上下文", listOf(step1, step2), manuallyExpanded = false, manuallyCollapsedLive = false),
+        )
+        assertFalse(
+            "Live thinking with prose must remain collapsed by default",
+            resolveEffectiveProcessExpanded(true, "这是正文", "先分析上下文", emptyList(), manuallyExpanded = false, manuallyCollapsedLive = false),
+        )
+        assertFalse(
+            "Manual live collapse must be respected",
+            resolveEffectiveProcessExpanded(true, "", "先分析上下文", emptyList(), manuallyExpanded = false, manuallyCollapsedLive = true),
+        )
+        assertTrue(
+            "Manual user tap while streaming must expand",
+            resolveEffectiveProcessExpanded(true, "", "先分析上下文", listOf(step1, step2), manuallyExpanded = true, manuallyCollapsedLive = false),
+        )
+        assertTrue(
+            "Manual expand after prose starts must be respected",
+            resolveEffectiveProcessExpanded(true, "这是正文", "先分析上下文", emptyList(), manuallyExpanded = true, manuallyCollapsedLive = false),
+        )
+        assertNull(
+            "Pre-content wait should not stack duplicate bottom status row",
+            resolveBottomStreamingHint(true, "", "", emptyList(), hasInlineTools = false),
+        )
+        assertNull(
+            "Actively flowing prose should not bounce a duplicate footer",
+            resolveBottomStreamingHint(true, "正在流式输出的回答", "思路", emptyList(), hasInlineTools = false),
+        )
 
         val runningSteps = computeTraceHeaderPresentation(
             isStreaming = true,

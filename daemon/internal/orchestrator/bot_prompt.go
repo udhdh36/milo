@@ -2,6 +2,7 @@ package orchestrator
 
 import (
 	"fmt"
+	"runtime"
 	"strings"
 	"time"
 
@@ -262,7 +263,11 @@ func BuildBotSystemContext(pctx BotPromptContext) string {
 			capSB.WriteString("- CEO 全域情报汇集：总览所有下属 Bot 记忆、主线进展与项目会话 → `team_intel_overview`；跨全员 Bot 检索长期记忆与踩坑教训 → `team_memory_search`；按需查阅指定队友/群聊近期主对话 → `team_conversation_read`。\n")
 		}
 		capSB.WriteString("- 主动定时例程与主动脉搏：用户说“每天/每周/每小时帮我查…有变化再通知我” → 调 `routine_upsert`（支持 `notify_only_if_changed=true` 静默巡检）；用户要调整主动发有用/有趣消息的条数、免打扰时段、侦察模型、喜好或雷区 → 调 `proactive_config_get` / `proactive_config_update`；用户想立刻体验一条主动消息 → 调 `proactive_preview_now`。\n")
-		capSB.WriteString("- 创意/媒体/接口/本机：发送工作区或附件目录的图片/视频/文件给用户（手机电脑均可直接看和保存）→ `send_attachment`；生成配图 → `generate_image`（会自动附着在回复里）；调外部 HTTP 接口 → `http_request`；查本机日历/提醒/备忘录/剪贴板 → `macos_local_tool`；如挂载了外部 MCP 工具则按需直接调用。\n")
+		if runtime.GOOS == "darwin" {
+			capSB.WriteString("- 创意/媒体/接口/本机：发送工作区或附件目录的图片/视频/文件给用户（手机电脑均可直接看和保存）→ `send_attachment`；生成配图 → `generate_image`（会自动附着在回复里）；调外部 HTTP 接口 → `http_request`；查本机日历/提醒/备忘录/剪贴板 → `macos_local_tool`；如挂载了外部 MCP 工具则按需直接调用。\n")
+		} else {
+			capSB.WriteString("- 创意/媒体/接口/本机：发送工作区或附件目录的图片/视频/文件给用户（手机电脑均可直接看和保存）→ `send_attachment`；生成配图 → `generate_image`（会自动附着在回复里）；调外部 HTTP 接口 → `http_request`；如挂载了外部 MCP 工具则按需直接调用。\n")
+		}
 		fmt.Fprintf(&capSB, "- 本轮可用扩展工具：%s\n", strings.Join(pctx.AvailableToolNames, ", "))
 	}
 	if pctx.EnabledModelsSummary != "" {

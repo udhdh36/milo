@@ -38,8 +38,10 @@ import com.nexusai.app.model.ModelOption
 import com.nexusai.app.model.ModelPermission
 import com.nexusai.app.model.ProjectItem
 import com.nexusai.app.model.ProviderSubscriptionState
+import com.nexusai.app.model.ProviderUsageStats
 import com.nexusai.app.model.QuotaSnapshot
 import com.nexusai.app.model.QuotaWindowItem
+import com.nexusai.app.model.UsagePeriodMetrics
 import com.nexusai.app.model.ReasoningEffort
 import com.nexusai.app.model.ScheduledTaskItem
 import com.nexusai.app.model.StudioArtwork
@@ -1054,6 +1056,10 @@ object MiloWireCodec {
             }.getOrDefault(ModelPermission.READ_ONLY),
             proactiveScoutFastMode = o.optBoolean("proactiveScoutFastMode", false),
             proactiveQuietHours = parsedQuiet,
+            proactiveFocus = o.optString("proactiveFocus", "").trim(),
+            proactiveTodaySent = o.optInt("proactiveTodaySent", 0).coerceAtLeast(0),
+            proactiveLastSentAtMs = o.optLong("proactiveLastSentAtMs", 0L).coerceAtLeast(0L),
+            proactiveLastStatus = o.optString("proactiveLastStatus", "").trim(),
         )
     }
 
@@ -1095,6 +1101,10 @@ object MiloWireCodec {
         put("proactiveScoutPermission", b.proactiveScoutPermission.name)
         put("proactiveScoutFastMode", b.proactiveScoutFastMode)
         put("proactiveQuietHours", b.proactiveQuietHours)
+        put("proactiveFocus", b.proactiveFocus)
+        put("proactiveTodaySent", b.proactiveTodaySent)
+        put("proactiveLastSentAtMs", b.proactiveLastSentAtMs)
+        put("proactiveLastStatus", b.proactiveLastStatus)
     }
 
     fun decodeBotConversation(o: JSONObject): BotConversation {
@@ -1354,6 +1364,14 @@ object MiloWireCodec {
         ).sanitized(preserveExplicitEmpty = explicitEmpty)
     }
 
+    private fun decodeUsagePeriod(o: JSONObject?): UsagePeriodMetrics {
+        if (o == null) return UsagePeriodMetrics()
+        return UsagePeriodMetrics(
+            tokens = o.optLong("tokens", 0L).coerceAtLeast(0L),
+            costUsd = o.optDouble("costUsd", 0.0).takeIf { !it.isNaN() && it >= 0.0 } ?: 0.0,
+        )
+    }
+
     fun decodeSubscription(o: JSONObject): ProviderSubscriptionState {
         val installed = o.optBoolean("installed", true)
         val windows = mutableListOf<QuotaWindowItem>()
@@ -1371,6 +1389,14 @@ object MiloWireCodec {
                 )
             }
         }
+        val usageStats = o.optJSONObject("usageStats")?.let { u ->
+            ProviderUsageStats(
+                today = decodeUsagePeriod(u.optJSONObject("today")),
+                week = decodeUsagePeriod(u.optJSONObject("week")),
+                month = decodeUsagePeriod(u.optJSONObject("month")),
+                total = decodeUsagePeriod(u.optJSONObject("total")),
+            )
+        }
         return ProviderSubscriptionState(
             provider = o.optString("provider"),
             cliLabel = o.optString("cliLabel"),
@@ -1383,6 +1409,14 @@ object MiloWireCodec {
             versionLabel = o.optString("versionLabel", ""),
             authDetail = o.optString("authDetail", ""),
             quotaWindows = windows,
+            hasApiKey = o.optBoolean("hasApiKey", false),
+            baseUrl = o.optString("baseUrl", ""),
+            authMode = o.optString("authMode", ""),
+            cliDisplayName = o.optString("cliDisplayName", ""),
+            latestVersion = o.optString("latestVersion", ""),
+            updateStatus = o.optString("updateStatus", ""),
+            usageStats = usageStats,
+            balanceLabel = o.optString("balanceLabel", ""),
         )
     }
 

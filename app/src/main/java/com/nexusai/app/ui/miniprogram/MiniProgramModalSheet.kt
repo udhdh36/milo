@@ -1,5 +1,8 @@
 package com.nexusai.app.ui.miniprogram
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -20,9 +23,11 @@ import android.widget.TextView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -105,14 +110,16 @@ class MiniProgramModalSheet(
 ) : FrameLayout(context) {
 
     private val slideSpring = ChoreographerSpringAnimator(
-        stiffness = 460f,
-        dampingRatio = 0.94f,
+        stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
+        dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
         onUpdate = { pos ->
             sheetCard.translationY = pos
             val maxShift = (context.resources.displayMetrics.heightPixels * 0.76f).coerceAtLeast(1f)
             scrim.alpha = (1f - (pos / maxShift)).coerceIn(0f, 1f)
         },
     )
+    private var exitAnimator: ValueAnimator? = null
+    private var isDismissing: Boolean = false
     private var lastShownId: String? = null
     private var lastShownThemeDark: Boolean? = null
     private var lastShownEnglish: Boolean? = null
@@ -140,23 +147,27 @@ class MiniProgramModalSheet(
     private val badgeContainer = FrameLayout(context)
     private val badgeIcon = ImageView(context)
     private val titleView = TextView(context).apply {
-        textSize = 16.5f
+        textSize = MiloTypography.TITLE
         typeface = fontSemibold
     }
 
     private val capsuleBar = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(6f), dp(4f), dp(6f), dp(4f))
+        setPadding(dp(2f), 0, dp(2f), 0)
     }
     private val moreDotsBtn = FrameLayout(context).apply {
-        setPadding(dp(5f), dp(3f), dp(5f), dp(3f))
+        minimumWidth = dp(44f)
+        minimumHeight = dp(44f)
+        setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
         contentDescription = L("更多选项", "More options")
     }
     private val moreDotsIcon = ImageView(context)
     private val capsuleSplit = View(context)
     private val closeCircleBtn = FrameLayout(context).apply {
-        setPadding(dp(5f), dp(3f), dp(4f), dp(3f))
+        minimumWidth = dp(44f)
+        minimumHeight = dp(44f)
+        setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
         contentDescription = L("关闭小程序", "Close mini app")
     }
     private val closeCircleIcon = ImageView(context)
@@ -176,7 +187,6 @@ class MiniProgramModalSheet(
         moreDotsBtn.addView(moreDotsIcon, LayoutParams(dp(17f), dp(17f), Gravity.CENTER))
         moreDotsBtn.setOnClickListener { anchor ->
             val item = currentItem ?: return@setOnClickListener
-            HapticsEngine.selectionTick(anchor)
             showMoreMenuPopover(anchor, item)
         }
 
@@ -220,7 +230,6 @@ class MiniProgramModalSheet(
                             setTextColor(if (isDanger) p.danger else p.textPrimary)
                             setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 dismiss()
                                 onTap()
                             }
@@ -286,9 +295,12 @@ class MiniProgramModalSheet(
 
     fun show(item: MiniProgramItem) {
         val p = AppStore.palette
+        exitAnimator?.cancel()
+        exitAnimator = null
+        isDismissing = false
         isSheetOpen = true
         currentItem = item
-        sheetCard.background = topRoundedBg(p.bgSurface, dpF(26f))
+        sheetCard.background = topRoundedBg(p.bgSurface, dpF(MiloRadius.SHEET))
         headerDivider.setBackgroundColor(p.border)
 
         val readableAccent = ensureReadableAccentArgb(item.accentColor, p.isDark)
@@ -315,13 +327,70 @@ class MiniProgramModalSheet(
             rebuildBody(item)
         }
         if (isNewModal) {
-            val startY = context.resources.displayMetrics.heightPixels * 0.48f
-            sheetCard.translationY = startY
-            slideSpring.animateTo(startY, 0f)
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                val startY = context.resources.displayMetrics.heightPixels * 0.48f
+                sheetCard.translationY = startY
+                scrim.alpha = 0f
+                slideSpring.animateTo(startY, 0f)
+            } else {
+                sheetCard.translationY = 0f
+                scrim.alpha = 1f
+            }
+        }
+    }
+
+    fun dismissAnimated(onHidden: (() -> Unit)? = null) {
+        if (visibility != View.VISIBLE) {
+            resetClosedState()
+            onHidden?.invoke()
+            return
+        }
+        if (isDismissing) return
+        isDismissing = true
+        slideSpring.stop()
+        exitAnimator?.cancel()
+        val maxShift = (sheetCard.height.takeIf { it > 0 }?.toFloat()
+            ?: (context.resources.displayMetrics.heightPixels * 0.76f)).coerceAtLeast(dpF(240f))
+        if (!ValueAnimator.areAnimatorsEnabled() || !isAttachedToWindow) {
+            resetClosedState()
+            visibility = View.GONE
+            onHidden?.invoke()
+            return
+        }
+        val startY = sheetCard.translationY
+        val startAlpha = scrim.alpha
+        exitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
+            duration = MiloMotion.SHEET_EXIT_MS
+            interpolator = MiloMotion.EASE_OUT
+            addUpdateListener { va ->
+                val f = va.animatedValue as Float
+                sheetCard.translationY = startY + (maxShift - startY) * f
+                scrim.alpha = startAlpha * (1f - f)
+            }
+            addListener(
+                object : AnimatorListenerAdapter() {
+                    private var canceled = false
+                    override fun onAnimationCancel(animation: Animator) {
+                        canceled = true
+                    }
+                    override fun onAnimationEnd(animation: Animator) {
+                        exitAnimator = null
+                        if (!canceled && isDismissing) {
+                            resetClosedState()
+                            visibility = View.GONE
+                            onHidden?.invoke()
+                        }
+                    }
+                },
+            )
+            start()
         }
     }
 
     fun resetClosedState() {
+        exitAnimator?.cancel()
+        exitAnimator = null
+        isDismissing = false
         isSheetOpen = false
         currentItem = null
         lastShownId = null
@@ -346,42 +415,43 @@ class MiniProgramModalSheet(
         val p = AppStore.palette
         bodyCol.removeAllViews()
 
-        when (item.id) {
-            "mp_token" -> buildTokenCalculator(item)
-            "mp_prompt" -> buildPromptWorkshop(item)
-            "mp_translate" -> buildTranslateTool(item)
-            "mp_json" -> buildJsonFormatter(item)
-            "mp_regex" -> buildRegexHelper(item)
-            "mp_api" -> buildApiTester(item)
-            "mp_sketch" -> buildSketchBoard(item)
-            "mp_todo" -> buildTodoCard(item)
-            else -> buildGenericMiniApp(item)
+        val isSpecialized = when (item.id) {
+            "mp_token" -> { buildTokenCalculator(item); true }
+            "mp_prompt" -> { buildPromptWorkshop(item); true }
+            "mp_translate" -> { buildTranslateTool(item); true }
+            "mp_json" -> { buildJsonFormatter(item); true }
+            "mp_regex" -> { buildRegexHelper(item); true }
+            "mp_api" -> { buildApiTester(item); true }
+            "mp_sketch" -> { buildSketchBoard(item); true }
+            "mp_todo" -> { buildTodoCard(item); true }
+            else -> { buildGenericMiniApp(item); false }
         }
 
-        val fromBot = isBotContextActive()
-        val footerBtn = TextView(context).apply {
-            text = if (fromBot) L("将结果发回当前 Bot 对话", "Send Result to Current Bot") else L("将结果发送到主会话", "Send Result to Main Chat")
-            textSize = 14f
-            typeface = fontMedium
-            setTextColor(p.bgSurface)
-            gravity = Gravity.CENTER
-            setPadding(dp(16f), dp(13f), dp(16f), dp(13f))
-            background = roundedBg(p.textPrimary, dpF(16f))
-            setOnClickListener {
-                HapticsEngine.confirmAction(it)
-                val mpName = item.localizedName()
-                val mpSummary = item.localizedSummary()
-                dispatchMiniProgramOutput(
-                    L("我使用了「$mpName」($mpSummary)，请继续处理。", "I used \"$mpName\" ($mpSummary). Please continue."),
-                    mpName,
-                )
-                onDismiss()
+        if (!isSpecialized) {
+            val fromBot = isBotContextActive()
+            val footerBtn = TextView(context).apply {
+                text = if (fromBot) L("将结果发回当前 Bot 对话", "Send Result to Current Bot") else L("将结果发送到主会话", "Send Result to Main Chat")
+                textSize = 14f
+                typeface = fontMedium
+                setTextColor(p.bgSurface)
+                gravity = Gravity.CENTER
+                setPadding(dp(16f), dp(13f), dp(16f), dp(13f))
+                background = roundedBg(p.textPrimary, dpF(16f))
+                setOnClickListener {
+                    val mpName = item.localizedName()
+                    val mpSummary = item.localizedSummary()
+                    dispatchMiniProgramOutput(
+                        L("我使用了「$mpName」($mpSummary)，请继续处理。", "I used \"$mpName\" ($mpSummary). Please continue."),
+                        mpName,
+                    )
+                    onDismiss()
+                }
             }
+            bodyCol.addView(
+                footerBtn,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(18f) },
+            )
         }
-        bodyCol.addView(
-            footerBtn,
-            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { topMargin = dp(18f) },
-        )
     }
 
     private fun buildTokenCalculator(item: MiniProgramItem) {
@@ -390,6 +460,7 @@ class MiniProgramModalSheet(
             text = L("字符 0  ·  Token 0  ·  约 \$0.0000", "0 chars  ·  0 tokens  ·  ~\$0.0000")
             textSize = 13f
             typeface = fontMedium
+            fontFeatureSettings = "tnum"
             setTextColor(p.textPrimary)
             setPadding(dp(14f), dp(11f), dp(14f), dp(11f))
             background = roundedBg(p.bgElevated, dpF(14f))
@@ -432,7 +503,6 @@ class MiniProgramModalSheet(
                     MiloToast.show(context, L("请先输入文本", "Please enter some text first"))
                     return@setOnClickListener
                 }
-                HapticsEngine.confirmAction(it)
                 dispatchMiniProgramOutput("${statsText.text}\n\n$txt", item.localizedName())
                 onDismiss()
             }
@@ -464,7 +534,6 @@ class MiniProgramModalSheet(
                 setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
                 background = roundedBg(p.bgElevated, dpF(16f))
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     dispatchMiniProgramOutput(promptBody, item.localizedName())
                     onDismiss()
                 }
@@ -518,7 +587,6 @@ class MiniProgramModalSheet(
                 }
                 isOptimizing = true
                 btn.isEnabled = false
-                HapticsEngine.confirmAction(btn)
                 (btn as TextView).text = L("润色中…", "Polishing…")
                 AppStore.runQuickLLMAsync("prompt", raw) { (ok, out, _) ->
                     isOptimizing = false
@@ -564,7 +632,6 @@ class MiniProgramModalSheet(
                 typeface = fontMedium
                 setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     targetLang = langKey
                     refreshLangs()
                 }
@@ -613,7 +680,6 @@ class MiniProgramModalSheet(
                 }
                 isTranslating = true
                 btn.isEnabled = false
-                HapticsEngine.confirmAction(btn)
                 (btn as TextView).text = L("翻译中…", "Translating…")
                 AppStore.runQuickLLMAsync("translate", raw, targetLang) { (ok, out, _) ->
                     isTranslating = false
@@ -867,7 +933,6 @@ class MiniProgramModalSheet(
                 typeface = fontSemibold
                 setPadding(dp(11f), dp(6f), dp(11f), dp(6f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     method = m
                     refreshMethods()
                 }
@@ -923,7 +988,6 @@ class MiniProgramModalSheet(
                 }
                 isApiInFlight = true
                 btn.isEnabled = false
-                HapticsEngine.confirmAction(btn)
                 (btn as TextView).text = L("请求中…", "Sending…")
                 AppStore.executeHTTPProxyAsync(method, url, bodyInput.text?.toString().orEmpty()) { (code, body, ms) ->
                     isApiInFlight = false

@@ -3,6 +3,7 @@ import SwiftUI
 
 public struct SettingsModalView: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable public var store: AppStore
 
     @State private var branchPrefixDraft = ""
@@ -13,11 +14,6 @@ public struct SettingsModalView: View {
     @State private var editProjPath = ""
     @State private var showInternalPairHostSheet = false
     @State private var confirmResetDemo = false
-    @State private var expandedConfigProvider: String? = nil
-    @State private var providerApiKeyDraft = ""
-    @State private var providerBaseUrlDraft = ""
-    @State private var providerDefaultModelDraft = ""
-    @State private var providerModelsDraft = ""
     @State private var relayUrlDraft = ""
     @State private var customTunnelDraft = ""
     @State private var tunnelBusy = false
@@ -35,15 +31,15 @@ public struct SettingsModalView: View {
     // Same icons as the Android settings root list (SettingsView.kt).
     private var navItems: [(SettingsCategory, String, MiloIcon)] {
         [
-            (.APPEARANCE, L("外观与语言", "Appearance & Language"), .THEME_TOGGLE),
-            (.EXECUTION, L("默认模型与权限", "Models & Permissions"), .SPARKLE),
-            (.HOSTS, L("设备连接", "Devices & Pairing"), .DEVICES),
+            (.APPEARANCE, L("外观与语言", "Appearance"), .THEME_TOGGLE),
+            (.EXECUTION, L("模型与权限", "Models"), .SPARKLE),
+            (.HOSTS, L("设备连接", "Devices"), .DEVICES),
             (.SUBSCRIPTIONS, L("提供商与用量", "Providers & Usage"), .USAGE),
             (.PROJECT_MANAGEMENT, L("项目与 Worktree", "Projects & Worktree"), .FOLDER),
-            (.NOTIFICATIONS, L("通知与后台保活", "Notifications & Stream"), .ZAP),
-            (.INTERACTION, L("交互与展示偏好", "Interaction & Layout"), .PANEL),
-            (.DATA_STORAGE, L("数据与缓存管理", "Data & Cache"), .ARCHIVE),
-            (.ABOUT, L("关于 Milo", "About Milo"), .CODE)
+            (.NOTIFICATIONS, L("通知", "Notifications"), .ZAP),
+            (.INTERACTION, L("交互", "Interaction"), .PANEL),
+            (.DATA_STORAGE, L("数据与缓存", "Data & Cache"), .ARCHIVE),
+            (.ABOUT, L("关于", "About"), .CODE)
         ]
     }
 
@@ -56,7 +52,7 @@ public struct SettingsModalView: View {
                 MiloIconButton(icon: .CLOSE, size: 14) { store.closeSettings() }
             }
             .padding(.horizontal, 20)
-            .frame(height: 54)
+            .frame(height: 50)
             .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
 
             HStack(spacing: 0) {
@@ -80,14 +76,14 @@ public struct SettingsModalView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .frame(height: 38)
-                                .background(active ? palette.bgActive : Color.clear, in: RoundedRectangle(cornerRadius: 9))
+                                .background(active ? palette.bgActive : Color.clear, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                             }
                             .buttonStyle(.miloPlain)
                         }
                     }
                     .padding(12)
                 }
-                .frame(width: 218)
+                .frame(width: 200)
                 .background(palette.bgSidebar)
                 .overlay(alignment: .trailing) { Rectangle().fill(palette.border).frame(width: 1) }
 
@@ -101,21 +97,16 @@ public struct SettingsModalView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     .frame(maxWidth: .infinity)
-                    .onChange(of: expandedConfigProvider) { _, newVal in
-                        if newVal == "Custom" {
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    scrollProxy.scrollTo("custom_provider_form", anchor: .bottom)
-                                }
-                            }
-                        }
-                    }
+                    .background(palette.bgPrimary)
                 }
             }
         }
-        .frame(minWidth: 740, idealWidth: 856, maxWidth: 900, minHeight: 520, idealHeight: 600, maxHeight: 680)
+        .frame(minWidth: 720, idealWidth: 840, maxWidth: 880, minHeight: 520, idealHeight: 600, maxHeight: 680)
         .miloSheetChrome()
         .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
             if !showInternalPairHostSheet && !confirmResetDemo && confirmDeleteProject == nil {
                 store.closeSettings()
                 return .handled
@@ -137,6 +128,7 @@ public struct SettingsModalView: View {
                     .zIndex(99)
             }
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, store.effectiveLanguage)
             .miloSheetChrome()
         }
         .alert(
@@ -182,7 +174,7 @@ public struct SettingsModalView: View {
                         }
                     }
                 }
-                Divider()
+                MiloDivider()
                 settingsRow(L("外观模式", "Appearance")) {
                     HStack(spacing: 6) {
                         ForEach([
@@ -196,13 +188,13 @@ public struct SettingsModalView: View {
                         }
                     }
                 }
-                Divider()
+                MiloDivider()
                 settingsRow(L("对话字号", "Chat Font Size")) {
                     HStack(spacing: 6) {
                         ForEach([
-                            (ChatFontScale.COMPACT, L("紧凑 14.5pt", "Compact 14.5pt")),
-                            (.STANDARD, L("标准 15.5pt", "Standard 15.5pt")),
-                            (.LARGE, L("大号 17.5pt", "Large 17.5pt"))
+                            (ChatFontScale.COMPACT, L("紧凑", "Compact")),
+                            (.STANDARD, L("标准", "Standard")),
+                            (.LARGE, L("大号", "Large"))
                         ], id: \.0) { sc, title in
                             MiloPillButton(title: title, isActive: state.chatFontScale == sc) {
                                 store.setChatFontScale(sc)
@@ -210,7 +202,7 @@ public struct SettingsModalView: View {
                         }
                     }
                 }
-                Divider()
+                MiloDivider()
                 settingsRow(L("代码块自动换行", "Wrap Code Blocks")) {
                     MiloSwitch(isOn: state.codeWordWrap) {
                         store.setCodeWordWrap(!state.codeWordWrap)
@@ -232,8 +224,8 @@ public struct SettingsModalView: View {
                             }
                             .padding(.horizontal, 10)
                             .frame(height: 26)
-                            .background(palette.bgElevated, in: Capsule())
-                            .overlay(Capsule().stroke(palette.accent.opacity(0.32), lineWidth: 1))
+                            .background(palette.bgElevated, in: Capsule(style: .circular))
+                            .overlay(Capsule(style: .circular).stroke(palette.accent.opacity(0.32), lineWidth: 1))
 
                             Text(L("引用链接.swift", "ReferenceLink.swift"))
                                 .font(.system(size: MiloTypography.xs, weight: .medium))
@@ -254,16 +246,16 @@ public struct SettingsModalView: View {
                                 .foregroundStyle(palette.userBubbleText)
                                 .padding(.horizontal, 13)
                                 .padding(.vertical, 7)
-                                .background(palette.userBubble, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .background(palette.userBubble, in: RoundedRectangle(cornerRadius: 14, style: .circular))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 14, style: .circular)
                                         .stroke(needBorder ? palette.borderStrong : Color.clear, lineWidth: 1)
                                 )
                         }
                     }
                     .padding(12)
-                    .background(palette.bgChat, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+                    .background(palette.bgChat, in: RoundedRectangle(cornerRadius: 12, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
 
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 96), spacing: 8)], spacing: 8) {
                         ForEach(ThemeColorPreset.allCases, id: \.self) { preset in
@@ -299,18 +291,18 @@ public struct SettingsModalView: View {
                                 }
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 8)
-                                .background(isSelected ? palette.bgElevated : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .background(isSelected ? palette.bgElevated : Color.clear, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 10, style: .circular)
                                         .stroke(isSelected ? palette.borderStrong : Color.clear, lineWidth: 1)
                                 )
-                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
                             }
                             .buttonStyle(.miloPlain)
                         }
                     }
 
-                    Divider()
+                    MiloDivider()
 
                     HStack(spacing: 10) {
                         Circle()
@@ -347,8 +339,8 @@ public struct SettingsModalView: View {
                             .frame(width: 96)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
-                            .overlay(RoundedRectangle(cornerRadius: 8).stroke(palette.border, lineWidth: 1))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                            .overlay(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular).stroke(palette.border, lineWidth: 1))
                             .onSubmit {
                                 if let norm = MiloColorMath.normalizeHex(customThemeHexDraft) {
                                     customThemeHexDraft = norm
@@ -377,8 +369,8 @@ public struct SettingsModalView: View {
             let supportedEfforts = selectedModel?.supportedEfforts ?? [.LOW, .MEDIUM, .HIGH]
             let providers = store.availableProviders
 
-            settingsSection(L("新对话默认模型与策略", "Default Model & Execution Policy")) {
-                settingsRow(L("默认供应商", "Default Provider")) {
+            settingsSection(L("默认配置", "Defaults")) {
+                settingsRow(L("供应商", "Provider")) {
                     let chips = HStack(spacing: 6) {
                         ForEach(providers, id: \.self) { prov in
                             MiloPillButton(title: prov, isActive: state.defaultProviderName == prov) {
@@ -394,9 +386,9 @@ public struct SettingsModalView: View {
                         chips
                     }
                 }
-                Divider()
+                MiloDivider()
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(L("默认模型（\(state.defaultProviderName)）", "Default Model (\(state.defaultProviderName))"))
+                    Text(L("模型（\(state.defaultProviderName)）", "Model (\(state.defaultProviderName))"))
                         .font(.system(size: MiloTypography.base))
                         .foregroundStyle(palette.textPrimary)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 170), spacing: 6)], alignment: .leading, spacing: 6) {
@@ -412,9 +404,9 @@ public struct SettingsModalView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 13)
                 if !supportedEfforts.isEmpty {
-                    Divider()
+                    MiloDivider()
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(L("默认推理强度", "Default Reasoning Effort"))
+                        Text(L("推理强度", "Reasoning Effort"))
                             .font(.system(size: MiloTypography.base))
                             .foregroundStyle(palette.textPrimary)
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 84), spacing: 6)], alignment: .leading, spacing: 6) {
@@ -437,8 +429,8 @@ public struct SettingsModalView: View {
                     .padding(.vertical, 13)
                 }
                 if selectedModel?.supportsFastMode == true {
-                    Divider()
-                    settingsRow(L("极速输出通道", "Fast Mode")) {
+                    MiloDivider()
+                    settingsRow(L("极速模式", "Fast Mode")) {
                         MiloSwitch(isOn: state.defaultFastMode) {
                             store.setDefaultModelSelection(
                                 providerName: state.defaultProviderName,
@@ -448,8 +440,8 @@ public struct SettingsModalView: View {
                         }
                     }
                 }
-                Divider()
-                settingsRow(L("默认执行权限", "Default Permission")) {
+                MiloDivider()
+                settingsRow(L("执行权限", "Permissions")) {
                     HStack(spacing: 6) {
                         ForEach(ModelPermission.allCases, id: \.self) { perm in
                             MiloPillButton(title: SeedData.permissionMeta(perm).label, isActive: state.defaultModelPermission == perm) {
@@ -458,8 +450,8 @@ public struct SettingsModalView: View {
                         }
                     }
                 }
-                Divider()
-                settingsRow(L("运行中发送方式", "Mid-Turn Send Mode")) {
+                MiloDivider()
+                settingsRow(L("运行中发送", "Mid-Turn Send")) {
                     VStack(alignment: .trailing, spacing: 4) {
                         HStack(spacing: 6) {
                             ForEach(MidTurnSendMode.allCases, id: \.self) { mode in
@@ -491,7 +483,7 @@ public struct SettingsModalView: View {
                     }
                 }
                 ForEach(state.connectedDevices) { dev in
-                    Divider()
+                    MiloDivider()
                     settingsRow(dev.name) {
                         if dev.isCurrent && store.isDaemonConnected {
                             Text(L("当前电脑", "Current Host"))
@@ -505,7 +497,7 @@ public struct SettingsModalView: View {
                     }
                 }
                 if state.connectedDevices.count > 1 {
-                    Divider()
+                    MiloDivider()
                     settingsRow(L("已保存的电脑", "Saved Hosts")) {
                         MiloPillButton(title: L("移除其他", "Remove Others")) {
                             let removed = store.signOutOtherDevices()
@@ -539,14 +531,14 @@ public struct SettingsModalView: View {
                         HStack(spacing: 8) {
                             connectionStatusBadge(
                                 "Wi-Fi",
-                                dotColor: hasWifi ? Color(hex: "#10B981") : palette.textMuted.opacity(0.45)
+                                dotColor: hasWifi ? palette.success : palette.textMuted.opacity(0.45)
                             )
                             if tunnelStarting {
                                 connectionStatusBadge(L("远程开启中…", "Starting Remote…"), dotColor: palette.warning)
                             } else {
                                 connectionStatusBadge(
                                     hasRemoteReady ? L("远程", "Remote") : L("远程未开", "Remote Off"),
-                                    dotColor: hasRemoteReady ? Color(hex: "#10B981") : palette.textMuted.opacity(0.45)
+                                    dotColor: hasRemoteReady ? palette.success : palette.textMuted.opacity(0.45)
                                 )
                             }
                         }
@@ -618,9 +610,9 @@ public struct SettingsModalView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 12)
-                        .background(palette.warningSoft, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        .background(palette.warningSoft, in: RoundedRectangle(cornerRadius: 14, style: .circular))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                            RoundedRectangle(cornerRadius: 14, style: .circular)
                                 .stroke(palette.warning.opacity(0.45), lineWidth: 1)
                         )
                     }
@@ -640,7 +632,7 @@ public struct SettingsModalView: View {
                     .padding(.vertical, 14)
                 } else {
                     ForEach(Array(approvedDevices.enumerated()), id: \.element.id) { idx, dev in
-                        if idx > 0 { Divider() }
+                        if idx > 0 { MiloDivider() }
                         HStack(spacing: 12) {
                             MiloIconView(.DEVICES, size: 17)
                                 .foregroundStyle(palette.textSecondary)
@@ -650,7 +642,7 @@ public struct SettingsModalView: View {
                                     .foregroundStyle(palette.textPrimary)
                                 HStack(spacing: 6) {
                                     Circle()
-                                        .fill(Color(hex: "#10B981"))
+                                        .fill(palette.success)
                                         .frame(width: 7, height: 7)
                                     Text(friendlyDeviceTransport(dev.transport))
                                         .font(.system(size: MiloTypography.sm))
@@ -668,8 +660,8 @@ public struct SettingsModalView: View {
                                     .font(.system(size: MiloTypography.sm, weight: .medium))
                                     .foregroundStyle(palette.danger)
                                     .padding(.horizontal, 12)
-                                    .frame(height: 30)
-                                    .background(palette.dangerSoft, in: Capsule())
+                                    .frame(height: 32)
+                                    .background(palette.dangerSoft, in: Capsule(style: .circular))
                             }
                             .buttonStyle(.miloPlain)
                         }
@@ -691,11 +683,11 @@ public struct SettingsModalView: View {
                             } else if tunnelRunning {
                                 Text(L("已开启", "Active"))
                                     .font(.system(size: MiloTypography.sm))
-                                    .foregroundStyle(Color(hex: "#10B981"))
+                                    .foregroundStyle(palette.success)
                             } else if !store.liveTailscaleEndpoints.isEmpty {
                                 Text(L("已就绪", "Ready"))
                                     .font(.system(size: MiloTypography.sm))
-                                    .foregroundStyle(Color(hex: "#10B981"))
+                                    .foregroundStyle(palette.success)
                             }
                             MiloSwitch(isOn: remoteSwitchOn) {
                                 if remoteSwitchOn {
@@ -720,10 +712,10 @@ public struct SettingsModalView: View {
                         }
                     }
 
-                    Divider()
+                    MiloDivider()
 
                     Button {
-                        withAnimation(.easeOut(duration: 0.16)) {
+                        withAnimation(reduceMotion ? nil : MiloMotion.quick) {
                             showAdvancedConnection.toggle()
                         }
                     } label: {
@@ -732,8 +724,10 @@ public struct SettingsModalView: View {
                                 .font(.system(size: MiloTypography.base))
                                 .foregroundStyle(palette.textPrimary)
                             Spacer()
-                            MiloIconView(showAdvancedConnection ? .CHEVRON_DOWN : .CHEVRON_RIGHT, size: 14)
+                            MiloIconView(.CHEVRON_RIGHT, size: 14)
                                 .foregroundStyle(palette.textMuted)
+                                .rotationEffect(.degrees(showAdvancedConnection ? 90 : 0))
+                                .animation(reduceMotion ? nil : MiloMotion.quick, value: showAdvancedConnection)
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 13)
@@ -741,7 +735,7 @@ public struct SettingsModalView: View {
                     .buttonStyle(.miloRow)
 
                     if showAdvancedConnection {
-                        Divider()
+                        MiloDivider()
                         VStack(spacing: 0) {
                             settingsRow(L("新设备需本机确认", "Require Approval for New Devices")) {
                                 MiloSwitch(isOn: store.requireDeviceApproval) {
@@ -753,7 +747,7 @@ public struct SettingsModalView: View {
                             }
 
                             if let sc = store.liveSafetyCode, !sc.isEmpty {
-                                Divider()
+                                MiloDivider()
                                 settingsRow(L("安全码", "Safety Code")) {
                                     Text(sc)
                                         .font(.system(size: MiloTypography.sm, design: .monospaced))
@@ -762,7 +756,7 @@ public struct SettingsModalView: View {
                                 }
                             }
 
-                            Divider()
+                            MiloDivider()
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
                                     Text(L("自定义远程地址", "Custom Remote URL"))
@@ -780,7 +774,7 @@ public struct SettingsModalView: View {
                                         .textFieldStyle(.plain)
                                         .font(.system(size: MiloTypography.sm, design: .monospaced))
                                         .padding(8)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                                     MiloPillButton(title: L("保存", "Save")) {
                                         let u = customTunnelDraft
                                         Task { @MainActor in
@@ -796,7 +790,7 @@ public struct SettingsModalView: View {
                                 if customTunnelDraft.isEmpty { customTunnelDraft = store.liveTunnelURL }
                             }
 
-                            Divider()
+                            MiloDivider()
                             VStack(alignment: .leading, spacing: 8) {
                                 Text(L("中继服务器", "Relay Server"))
                                     .font(.system(size: MiloTypography.sm, weight: .medium))
@@ -806,7 +800,7 @@ public struct SettingsModalView: View {
                                         .textFieldStyle(.plain)
                                         .font(.system(size: MiloTypography.sm, design: .monospaced))
                                         .padding(8)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                                     MiloPillButton(title: L("保存", "Save")) {
                                         let draft = relayUrlDraft
                                         Task { @MainActor in
@@ -828,214 +822,7 @@ public struct SettingsModalView: View {
             }
 
         case .SUBSCRIPTIONS:
-            HStack {
-                Text(L("提供商与用量（\(store.modelCatalog.count) 个可用模型）", "Providers & Usage (\(store.modelCatalog.count) Models)")).font(.system(size: MiloTypography.base, weight: .semibold))
-                Spacer()
-                MiloPillButton(title: L("自定义 OpenAI 兼容", "Custom OpenAI-Compatible")) {
-                    expandedConfigProvider = (expandedConfigProvider == "Custom") ? nil : "Custom"
-                    let cfg = store.providerConfigs["Custom"]
-                    providerApiKeyDraft = ""
-                    providerBaseUrlDraft = cfg?.baseUrl ?? "https://api.openai.com/v1"
-                    providerDefaultModelDraft = cfg?.defaultModel ?? ""
-                    providerModelsDraft = cfg?.customModels.joined(separator: ", ") ?? ""
-                }
-                MiloPillButton(title: L("刷新模型与用量", "Refresh Models & Usage"), icon: .REFRESH) {
-                    let cnt = store.refreshHostSubscriptions()
-                    store.showToast(L("正在重新探测模型列表与用量（当前 \(cnt) 个通道已启用）", "Refreshing models & usage (\(cnt) enabled)"))
-                }
-            }
-            MiloSurfaceCard(padding: 0, radius: 14) {
-                VStack(spacing: 0) {
-                    ForEach(Array(state.providerSubscriptions.enumerated()), id: \.element.id) { idx, sub in
-                        let isExpanded = expandedConfigProvider == sub.provider
-                        let cfg = store.providerConfigs[sub.provider]
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                ProviderLogoView(provider: sub.provider, size: 18)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    HStack(spacing: 6) {
-                                        Text("\(sub.provider) · \(MiloL10n.localize(sub.cliLabel))")
-                                            .font(.system(size: MiloTypography.base, weight: .semibold))
-                                        if !sub.versionLabel.isEmpty {
-                                            Text(sub.versionLabel)
-                                                .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                                .foregroundStyle(palette.textMuted)
-                                        }
-                                        if cfg?.hasApiKey == true {
-                                            Text(L("已配 Key", "Key Set"))
-                                                .font(.system(size: MiloTypography.xs, weight: .semibold))
-                                                .foregroundStyle(palette.accent)
-                                        }
-                                    }
-                                    let subLine: String = {
-                                        let plan = MiloQuotaFormatter.compactPlanTier(provider: sub.provider, rawPlan: sub.planLabel)
-                                        let detail = MiloL10n.localize(sub.authDetail)
-                                        let reset = MiloL10n.localize(sub.windowResetLabel)
-                                        if sub.authenticated && !sub.quotaWindows.isEmpty {
-                                            if plan.isEmpty { return detail }
-                                            return detail.isEmpty ? plan : "\(plan) · \(detail)"
-                                        }
-                                        let extraDetail = (detail.isEmpty || detail == reset) ? "" : " · \(detail)"
-                                        if plan.isEmpty { return "\(reset)\(extraDetail)" }
-                                        return "\(plan) · \(reset)\(extraDetail)"
-                                    }()
-                                    Text(subLine)
-                                        .font(.system(size: MiloTypography.sm))
-                                        .foregroundStyle(sub.authenticated ? palette.textSecondary : palette.warning)
-                                }
-                                Spacer()
-                                if !(sub.authenticated && sub.hasQuotaWindow && !sub.quotaWindows.isEmpty) {
-                                    Text(
-                                        !sub.authenticated
-                                            ? L("未登录", "Signed Out")
-                                            : (!sub.isEnabled
-                                                ? L("已停用", "Disabled")
-                                                : (sub.hasQuotaWindow ? "\(sub.windowRemainingPercent)%" : L("按需", "On-Demand")))
-                                    )
-                                        .font(.system(size: MiloTypography.sm, weight: .semibold).monospacedDigit())
-                                        .foregroundStyle(
-                                            !sub.authenticated || !sub.isEnabled
-                                                ? palette.textMuted
-                                                : (sub.hasQuotaWindow && sub.windowRemainingPercent <= 20 ? palette.danger : palette.textSecondary)
-                                        )
-                                }
-                                MiloPillButton(title: isExpanded ? L("收起配置", "Hide") : L("配置密钥", "Configure"), isActive: isExpanded) {
-                                    if isExpanded {
-                                        expandedConfigProvider = nil
-                                    } else {
-                                        expandedConfigProvider = sub.provider
-                                        providerApiKeyDraft = ""
-                                        providerBaseUrlDraft = cfg?.baseUrl ?? (sub.provider == "Ollama" ? "http://127.0.0.1:11434" : "")
-                                        providerDefaultModelDraft = cfg?.defaultModel ?? ""
-                                        providerModelsDraft = cfg?.customModels.joined(separator: ", ") ?? ""
-                                    }
-                                }
-                                MiloSwitch(isOn: sub.isEnabled) {
-                                    store.toggleProviderSubscription(sub.provider)
-                                }
-                            }
-                            if sub.authenticated && sub.hasQuotaWindow {
-                                if !sub.quotaWindows.isEmpty {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        ForEach(sub.quotaWindows) { win in
-                                            MiloQuotaWindowBar(
-                                                label: MiloQuotaFormatter.compactWindowLabel(windowId: win.id, rawLabel: win.label),
-                                                resetLabel: MiloQuotaFormatter.compactResetCountdown(win.resetLabel),
-                                                remainingPercent: win.remainingPercent,
-                                                isEnabled: sub.isEnabled,
-                                                height: 32
-                                            )
-                                        }
-                                    }
-                                    .padding(.leading, 26)
-                                } else {
-                                    MiloQuotaWindowBar(
-                                        label: L("额度", "Quota"),
-                                        resetLabel: MiloQuotaFormatter.compactResetCountdown(sub.windowResetLabel),
-                                        remainingPercent: sub.windowRemainingPercent,
-                                        isEnabled: sub.isEnabled,
-                                        height: 32
-                                    )
-                                    .padding(.leading, 26)
-                                }
-                            }
-                            if isExpanded {
-                                VStack(alignment: .leading, spacing: 8) {
-                                    SecureField(cfg?.hasApiKey == true ? L("已配置 API Key（留空保持不变）", "API Key configured (leave blank to keep)") : L("输入 API Key", "Enter API Key"), text: $providerApiKeyDraft)
-                                        .textFieldStyle(.plain)
-                                        .font(.system(size: MiloTypography.sm, design: .monospaced))
-                                        .padding(8)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
-                                    TextField(L("Base URL（如 Ollama http://127.0.0.1:11434 或中转端点）", "Base URL (e.g. Ollama http://127.0.0.1:11434 or proxy)"), text: $providerBaseUrlDraft)
-                                        .textFieldStyle(.plain)
-                                        .font(.system(size: MiloTypography.sm, design: .monospaced))
-                                        .padding(8)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
-                                    TextField(L("默认模型（可选，如 gpt-5.4 / qwen2.5-coder:14b）", "Default Model (optional, e.g. gpt-5.4 / qwen2.5-coder:14b)"), text: $providerDefaultModelDraft)
-                                        .textFieldStyle(.plain)
-                                        .font(.system(size: MiloTypography.sm, design: .monospaced))
-                                        .padding(8)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
-                                    HStack {
-                                        if cfg?.hasApiKey == true {
-                                            MiloPillButton(title: L("清除密钥", "Clear Key")) {
-                                                let prov = sub.provider
-                                                let base = providerBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                                let defMod = providerDefaultModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                                let mods = providerModelsDraft.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                                                Task { @MainActor in
-                                                    let res = await store.configureProviderDetailed(
-                                                        provider: prov,
-                                                        apiKey: nil,
-                                                        baseUrl: base,
-                                                        defaultModel: defMod,
-                                                        customModels: mods,
-                                                        clearApiKey: true
-                                                    )
-                                                    store.showToast(res.ok ? L("已清除 \(prov) API Key", "Cleared \(prov) API Key") : (res.error ?? L("清除失败", "Failed to clear")))
-                                                    if res.ok { providerApiKeyDraft = "" }
-                                                }
-                                            }
-                                        }
-                                        Spacer()
-                                        MiloPillButton(title: L("保存到宿主机", "Save to Host"), icon: .CHECK, isActive: true) {
-                                            let prov = sub.provider
-                                            let key = providerApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            let base = providerBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            let defMod = providerDefaultModelDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            let mods = providerModelsDraft.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                                            Task { @MainActor in
-                                                let res = await store.configureProviderDetailed(provider: prov, apiKey: key.isEmpty ? nil : key, baseUrl: base, defaultModel: defMod, customModels: mods)
-                                                store.showToast(res.ok ? L("已保存 \(prov) 配置", "Saved \(prov) configuration") : (res.error ?? L("配置保存失败", "Failed to save configuration")))
-                                                if res.ok { expandedConfigProvider = nil }
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(.top, 6)
-                            }
-                        }
-                        .padding(14)
-                        if idx < state.providerSubscriptions.count - 1 { Divider() }
-                    }
-                    if expandedConfigProvider == "Custom" && !state.providerSubscriptions.contains(where: { $0.provider == "Custom" }) {
-                        Divider()
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(L("自定义 OpenAI 兼容通道（Custom）", "Custom OpenAI-Compatible Provider")).font(.system(size: MiloTypography.base, weight: .semibold))
-                            SecureField("API Key", text: $providerApiKeyDraft)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: MiloTypography.sm, design: .monospaced))
-                                .padding(8)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
-                            TextField(L("Base URL (如 https://api.openai.com/v1)", "Base URL (e.g. https://api.openai.com/v1)"), text: $providerBaseUrlDraft)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: MiloTypography.sm, design: .monospaced))
-                                .padding(8)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
-                            TextField(L("模型列表（逗号分隔，如 my-model-1, my-model-2）", "Models (comma-separated, e.g. my-model-1, my-model-2)"), text: $providerModelsDraft)
-                                .textFieldStyle(.plain)
-                                .font(.system(size: MiloTypography.sm, design: .monospaced))
-                                .padding(8)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
-                            HStack {
-                                Spacer()
-                                MiloPillButton(title: L("启用并保存 Custom", "Enable & Save Custom"), icon: .CHECK, isActive: true) {
-                                    let key = providerApiKeyDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    let base = providerBaseUrlDraft.trimmingCharacters(in: .whitespacesAndNewlines)
-                                    let mods = providerModelsDraft.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-                                    Task { @MainActor in
-                                        let res = await store.configureProviderDetailed(provider: "Custom", apiKey: key, baseUrl: base, defaultModel: mods.first, customModels: mods)
-                                        store.showToast(res.ok ? L("已保存 Custom 通道", "Saved Custom provider") : (res.error ?? L("配置保存失败", "Failed to save configuration")))
-                                        if res.ok { expandedConfigProvider = nil }
-                                    }
-                                }
-                            }
-                        }
-                        .padding(14)
-                        .id("custom_provider_form")
-                    }
-                }
-            }
+            ProvidersUsageSettingsView(store: store)
 
         case .PROJECT_MANAGEMENT:
             if let editId = state.settingsEditingProjectId,
@@ -1050,22 +837,22 @@ public struct SettingsModalView: View {
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.base))
                             .padding(10)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                         TextField(L("描述", "Description"), text: $editProjSub)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.base))
                             .padding(10)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                         TextField(L("分支", "Branch"), text: $editProjBranch)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.base))
                             .padding(10)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                         TextField(L("目录路径", "Directory Path"), text: $editProjPath)
                             .textFieldStyle(.plain)
                             .font(.system(size: MiloTypography.sm, design: .monospaced))
                             .padding(10)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                         let canSaveProject = !editProjName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         HStack {
                             Button(L("保存更改", "Save Changes")) {
@@ -1085,10 +872,10 @@ public struct SettingsModalView: View {
                             }
                             .buttonStyle(.miloPlain)
                             .font(.system(size: MiloTypography.base, weight: .semibold))
-                            .foregroundStyle(palette.bgSurface)
+                            .foregroundStyle(palette.onAccent)
                             .padding(.horizontal, 16)
                             .frame(height: 36)
-                            .background(palette.textPrimary.opacity(canSaveProject ? 1 : 0.35), in: RoundedRectangle(cornerRadius: 10))
+                            .background(palette.accent.opacity(canSaveProject ? 1 : 0.35), in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                             .disabled(!canSaveProject)
                             Spacer()
                             Button(L("删除项目", "Delete Project")) {
@@ -1112,7 +899,7 @@ public struct SettingsModalView: View {
                     editProjPath = proj.workspacePath
                 }
             } else {
-                settingsSection(L("默认 Worktree 与仓库规范", "Default Worktree & Git Rules")) {
+                settingsSection(L("Worktree 与仓库", "Worktree & Git")) {
                     settingsRow(L("隔离策略", "Isolation Strategy")) {
                         HStack(spacing: 6) {
                             MiloPillButton(title: "Git Worktree", isActive: state.defaultWorkspaceIsolation == .WORKTREE) {
@@ -1123,7 +910,7 @@ public struct SettingsModalView: View {
                             }
                         }
                     }
-                    Divider()
+                    MiloDivider()
                     settingsRow(L("Worktree 存放位置", "Worktree Location")) {
                         HStack(spacing: 6) {
                             ForEach(WorktreeLocationMode.allCases, id: \.self) { m in
@@ -1133,15 +920,15 @@ public struct SettingsModalView: View {
                             }
                         }
                     }
-                    Divider()
-                    settingsRow(L("默认项目根目录", "Default Projects Root")) {
+                    MiloDivider()
+                    settingsRow(L("项目根目录", "Projects Root")) {
                         HStack(spacing: 6) {
                             TextField("~/Workspace", text: $projectsRootDraft)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: MiloTypography.sm, design: .monospaced))
                                 .padding(8)
                                 .frame(width: 220)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                             MiloPillButton(title: L("应用", "Apply")) {
                                 store.setDefaultProjectsRootPath(projectsRootDraft)
                                 projectsRootDraft = state.defaultProjectsRootPath
@@ -1149,43 +936,45 @@ public struct SettingsModalView: View {
                             }
                         }
                     }
-                    Divider()
-                    settingsRow(L("默认分支前缀", "Default Branch Prefix")) {
+                    MiloDivider()
+                    settingsRow(L("分支前缀", "Branch Prefix")) {
                         HStack(spacing: 6) {
                             TextField("feat/", text: $branchPrefixDraft)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: MiloTypography.base))
                                 .padding(8)
                                 .frame(width: 120)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                             MiloPillButton(title: L("应用", "Apply")) {
                                 store.setDefaultBranchPrefix(branchPrefixDraft)
                                 store.showToast(L("已更新前缀", "Branch prefix updated"))
                             }
                         }
                     }
-                    Divider()
-                    settingsRow(L("新建项目自动初始化 Git", "Auto-Init Git on New Project")) {
+                    MiloDivider()
+                    settingsRow(L("自动初始化 Git", "Auto-Init Git")) {
                         MiloSwitch(isOn: state.autoInitGitOnCreate) {
                             store.setAutoInitGitOnCreate(!state.autoInitGitOnCreate)
                         }
                     }
-                    Divider()
-                    settingsRow(L("派生 Worktree 前自动拉取基线", "Auto-Pull Before Creating Worktree")) {
+                    MiloDivider()
+                    settingsRow(L("创建前自动拉取", "Auto-Pull Before Worktree")) {
                         MiloSwitch(isOn: state.autoPullBeforeWorktree) {
                             store.setAutoPullBeforeWorktree(!state.autoPullBeforeWorktree)
                         }
                     }
                 }
 
-                Text(L("已纳管项目 (\(state.projects.count))", "Managed Projects (\(state.projects.count))")).font(.system(size: MiloTypography.base, weight: .semibold))
+                Text(L("项目 (\(state.projects.count))", "Projects (\(state.projects.count))"))
+                    .font(.system(size: MiloTypography.base, weight: .semibold))
+                    .monospacedDigit()
                 ForEach(state.projects) { p in
-                    MiloSurfaceCard(padding: 14, radius: 12) {
+                    MiloSurfaceCard(padding: 14, radius: MiloRadius.lg) {
                         HStack {
                             Text(p.name).font(.system(size: MiloTypography.base, weight: .semibold))
                             Text(p.branch).font(.system(size: MiloTypography.sm)).foregroundStyle(palette.textSecondary)
                             Spacer()
-                            MiloPillButton(title: L("详情配置", "Configure")) {
+                            MiloPillButton(title: L("配置", "Configure")) {
                                 store.openSettingsProjectDetail(p.id)
                             }
                         }
@@ -1194,20 +983,20 @@ public struct SettingsModalView: View {
             }
 
         case .NOTIFICATIONS:
-            settingsSection(L("审批与后台流保活", "Approvals & Background Stream")) {
-                settingsRow(L("需要审批或接管时提醒", "Notify on Approval or Takeover")) {
+            settingsSection(L("通知", "Notifications")) {
+                settingsRow(L("需要审批时提醒", "Approval Alerts")) {
                     MiloSwitch(isOn: state.notifyOnApprovalRequired) {
                         store.setNotifyOnApprovalRequired(!state.notifyOnApprovalRequired)
                     }
                 }
-                Divider()
-                settingsRow(L("任务执行完成后推送提醒", "Notify When Tasks Complete")) {
+                MiloDivider()
+                settingsRow(L("任务完成提醒", "Task Completion Alerts")) {
                     MiloSwitch(isOn: state.notifyOnTaskComplete) {
                         store.setNotifyOnTaskComplete(!state.notifyOnTaskComplete)
                     }
                 }
-                Divider()
-                settingsRow(L("后台保活 SSE 流连接", "Keep Background Stream Alive")) {
+                MiloDivider()
+                settingsRow(L("后台保持连接", "Keep Background Stream")) {
                     MiloSwitch(isOn: state.keepBackgroundStreamAlive) {
                         store.setKeepBackgroundStreamAlive(!state.keepBackgroundStreamAlive)
                     }
@@ -1215,21 +1004,21 @@ public struct SettingsModalView: View {
             }
 
         case .INTERACTION:
-            settingsSection(L("设备列表与交互反馈", "Device Visibility & Feedback")) {
-                settingsRow(L("Bot 列表同时展示其他宿主机", "Show Bots from Other Hosts")) {
+            settingsSection(L("交互", "Interaction")) {
+                settingsRow(L("显示其他主机 Bot", "Show Other Host Bots")) {
                     MiloSwitch(isOn: state.showOtherDevices) {
                         store.setShowOtherDevices(!state.showOtherDevices)
                     }
                 }
-                Divider()
-                settingsRow(L("启用微触感与操作反馈", "Enable Micro-Haptics & Feedback")) {
+                MiloDivider()
+                settingsRow(L("触感反馈", "Haptic Feedback")) {
                     MiloSwitch(isOn: state.hapticsEnabled) {
                         store.setHapticsEnabled(!state.hapticsEnabled)
                     }
                 }
-                Divider()
+                MiloDivider()
                 VStack(alignment: .leading, spacing: 10) {
-                    Text(L("小程序入口布局方案", "Mini-App Entry Layout"))
+                    Text(L("小程序入口", "Mini-App Entry"))
                         .font(.system(size: MiloTypography.base))
                         .foregroundStyle(palette.textPrimary)
                     HStack(spacing: 6) {
@@ -1248,8 +1037,8 @@ public struct SettingsModalView: View {
             }
 
         case .DATA_STORAGE:
-            settingsSection(L("本地缓存与演示数据", "Local Cache & Demo Data")) {
-                settingsRow(L("当前本地缓存占用：\(store.localCacheSizeLabel())", "Local Cache Size: \(store.localCacheSizeLabel())")) {
+            settingsSection(L("数据与缓存", "Data & Cache")) {
+                settingsRow(L("本地缓存 · \(store.localCacheSizeLabel())", "Local Cache · \(store.localCacheSizeLabel())")) {
                     MiloPillButton(title: L("清理缓存", "Clear Cache")) {
                         if store.clearMobileLocalCache() {
                             store.showToast(L("已释放本地缓存", "Local cache cleared"))
@@ -1258,8 +1047,8 @@ public struct SettingsModalView: View {
                         }
                     }
                 }
-                Divider()
-                settingsRow(L("恢复初始完整演示数据（包含所有 Bot 与会话）", "Restore Initial Demo Data (All Bots & Threads)")) {
+                MiloDivider()
+                settingsRow(L("重置演示数据", "Reset Demo Data")) {
                     Button(L("重置演示数据", "Reset Demo Data")) {
                         confirmResetDemo = true
                     }
@@ -1268,52 +1057,42 @@ public struct SettingsModalView: View {
                     .foregroundStyle(palette.danger)
                     .padding(.horizontal, 12)
                     .frame(height: 32)
-                    .background(palette.dangerSoft, in: Capsule())
+                    .background(palette.dangerSoft, in: Capsule(style: .circular))
                 }
             }
 
         case .ABOUT:
-            MiloSurfaceCard(padding: 20, radius: 14) {
-                VStack(alignment: .leading, spacing: 10) {
+            MiloSurfaceCard(padding: 20, radius: MiloRadius.lg) {
+                VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
                         MiloBrandEmblemView(size: 46, framed: true)
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(L("Milo Desktop · 原生 Swift 6 + SwiftUI", "Milo Desktop · Native Swift 6 + SwiftUI"))
+                            let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.35"
+                            let appBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+                            Text("Milo")
                                 .font(.system(size: MiloTypography.lg, weight: .semibold))
                                 .foregroundStyle(palette.textPrimary)
                             Text(L(
-                                "版本 v2.35.8 (Build 79)\(store.isDaemonConnected ? " · milod 在线" : " · 等待守护进程")",
-                                "Version v2.35.8 (Build 79)\(store.isDaemonConnected ? " · milod online" : " · waiting for daemon")"
+                                "v\(appVersion) (\(appBuild))\(store.isDaemonConnected ? " · 在线" : " · 等待服务")",
+                                "v\(appVersion) (\(appBuild))\(store.isDaemonConnected ? " · Online" : " · Waiting for daemon")"
                             ))
                                 .font(.system(size: MiloTypography.sm))
+                                .monospacedDigit()
                                 .foregroundStyle(palette.textSecondary)
                         }
                     }
-                    Text(L(
-                        "采用最新版三栏设计规范与手机端功能同源数据模型，零 WebView 开销，专为高信噪比、大字号易读性与高性能本地协同打造。",
-                        "Built on a native three-column architecture sharing the same state model as mobile, with zero WebView overhead for high readability and fast local collaboration."
-                    ))
+                    Text(L("本地优先 · 源码不出本机", "Local-first · Code stays on host"))
                         .font(.system(size: MiloTypography.base))
                         .foregroundStyle(palette.textSecondary)
                 }
             }
-            settingsSection(L("系统与隐私架构", "System & Privacy Architecture")) {
-                settingsRow(L("连接模式", "Connection Mode")) {
-                    Text(L("个人宿主机 CLI 订阅透传", "Personal Host CLI Subscription Passthrough"))
-                        .font(.system(size: MiloTypography.sm))
-                        .foregroundStyle(palette.textSecondary)
-                }
-                Divider()
-                settingsRow(L("当前活跃主机", "Active Host")) {
-                    Text(store.hostById(store.currentHostId())?.name ?? L("未添加", "None"))
-                        .font(.system(size: MiloTypography.sm))
-                        .foregroundStyle(palette.textSecondary)
-                }
-                Divider()
-                settingsRow(L("隐私与数据边界", "Privacy & Data Boundary")) {
-                    Text(L("零第三方遥测 · 源码不出宿主", "Zero Telemetry · Source Code Stays on Host"))
-                        .font(.system(size: MiloTypography.sm))
-                        .foregroundStyle(palette.textSecondary)
+            if let hostName = store.hostById(store.currentHostId())?.name {
+                settingsSection(L("当前主机", "Active Host")) {
+                    settingsRow(hostName) {
+                        Text(store.isDaemonConnected ? L("已连接", "Connected") : L("离线", "Offline"))
+                            .font(.system(size: MiloTypography.sm, weight: .medium))
+                            .foregroundStyle(store.isDaemonConnected ? palette.success : palette.textMuted)
+                    }
                 }
             }
         }
@@ -1334,11 +1113,22 @@ public struct SettingsModalView: View {
     }
 
     @ViewBuilder
-    private func settingsRow<Trailing: View>(_ title: String, @ViewBuilder trailing: () -> Trailing) -> some View {
+    private func settingsRow<Trailing: View>(
+        _ title: String,
+        subtitle: String? = nil,
+        @ViewBuilder trailing: () -> Trailing
+    ) -> some View {
         HStack(spacing: 12) {
-            Text(title)
-                .font(.system(size: MiloTypography.base))
-                .foregroundStyle(palette.textPrimary)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: MiloTypography.base))
+                    .foregroundStyle(palette.textPrimary)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: MiloTypography.xs))
+                        .foregroundStyle(palette.textMuted)
+                }
+            }
             Spacer()
             trailing()
         }
@@ -1358,7 +1148,7 @@ public struct SettingsModalView: View {
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 4)
-        .background(palette.bgElevated, in: Capsule())
+        .background(palette.bgElevated, in: Capsule(style: .circular))
     }
 
     private func friendlyDeviceTransport(_ raw: String?) -> String {
@@ -1411,7 +1201,7 @@ private struct SearchThumbnailPreviewView: View {
                     .padding(.vertical, 2)
                     .background(
                         isImage && loadedImage != nil ? Color.black.opacity(0.56) : palette.bgSurface.opacity(0.90),
-                        in: Capsule()
+                        in: Capsule(style: .circular)
                     )
                     .padding(6)
             }
@@ -1677,8 +1467,8 @@ public struct WorkspaceSearchModalView: View {
                                 MiloIconView(.LIST_FILTER, size: 15)
                                     .foregroundStyle(hasActive ? palette.accent : palette.textSecondary)
                                     .frame(width: 30, height: 28)
-                                    .background(hasActive ? palette.accentSoft : palette.bgElevated, in: Capsule())
-                                    .overlay(Capsule().stroke(hasActive ? palette.accent.opacity(0.45) : palette.border, lineWidth: 1))
+                                    .background(hasActive ? palette.accentSoft : palette.bgElevated, in: Capsule(style: .circular))
+                                    .overlay(Capsule(style: .circular).stroke(hasActive ? palette.accent.opacity(0.45) : palette.border, lineWidth: 1))
                                 if hasActive {
                                     Circle()
                                         .fill(palette.accent)
@@ -1752,6 +1542,9 @@ public struct WorkspaceSearchModalView: View {
             return .handled
         }
         .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
             if showFilterPopover {
                 showFilterPopover = false
             } else {
@@ -1790,7 +1583,7 @@ public struct WorkspaceSearchModalView: View {
                     }
                     .padding(.horizontal, 10)
                     .frame(height: 32)
-                    .background(filters.includeArchivedChats ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                    .background(filters.includeArchivedChats ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
 
@@ -1851,7 +1644,7 @@ public struct WorkspaceSearchModalView: View {
             }
             .padding(.horizontal, 10)
             .frame(height: 32)
-            .background(selected ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: 8))
+            .background(selected ? palette.accentSoft : Color.clear, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
         }
         .buttonStyle(.miloPlain)
     }
@@ -1904,7 +1697,7 @@ public struct WorkspaceSearchModalView: View {
                             }
                         }
                         .padding(.horizontal, 10)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                     }
                 }
             }
@@ -1935,9 +1728,9 @@ public struct WorkspaceSearchModalView: View {
                                         badgeText: item.badge
                                     )
                                     .frame(width: 148, height: 96)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        RoundedRectangle(cornerRadius: 10, style: .circular)
                                             .stroke(palette.border, lineWidth: 1)
                                     )
 
@@ -2036,12 +1829,12 @@ public struct WorkspaceSearchModalView: View {
                                     .foregroundStyle(palette.textSecondary)
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 3)
-                                    .background(palette.bgSurface, in: Capsule())
+                                    .background(palette.bgSurface, in: Capsule(style: .circular))
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(activeKey == key ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(activeKey == key ? palette.accent : Color.clear, lineWidth: 1))
+                            .background(activeKey == key ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                            .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(activeKey == key ? palette.accent : Color.clear, lineWidth: 1))
                         }
                         .buttonStyle(.miloPlain)
                         .id(key)
@@ -2097,8 +1890,8 @@ public struct WorkspaceSearchModalView: View {
                             }
                             .padding(.horizontal, 12)
                             .padding(.vertical, 8)
-                            .background(activeKey == key ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-                            .overlay(RoundedRectangle(cornerRadius: 10).stroke(activeKey == key ? palette.accent : Color.clear, lineWidth: 1))
+                            .background(activeKey == key ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                            .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(activeKey == key ? palette.accent : Color.clear, lineWidth: 1))
                         }
                         .buttonStyle(.miloPlain)
                         .id(key)
@@ -2136,7 +1929,7 @@ public struct WorkspaceSearchModalView: View {
                                     badgeText: img.source.label
                                 )
                                 .frame(height: 118)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
 
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(img.title)
@@ -2152,9 +1945,9 @@ public struct WorkspaceSearchModalView: View {
                                 .padding(.bottom, 4)
                             }
                             .padding(5)
-                            .background(isHighlighted ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .background(isHighlighted ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                RoundedRectangle(cornerRadius: 12, style: .circular)
                                     .stroke(isHighlighted ? palette.accent : palette.border, lineWidth: 1)
                             )
                         }
@@ -2395,7 +2188,7 @@ public struct WorkspaceSearchModalView: View {
         Button(action: action) {
             HStack(spacing: 10) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .circular)
                         .fill(accentHex.map { Color(hex: $0).opacity(0.16) } ?? palette.bgSurface)
                         .frame(width: 28, height: 28)
                     MiloIconView(icon, size: 14)
@@ -2420,20 +2213,21 @@ public struct WorkspaceSearchModalView: View {
                         .foregroundStyle(palette.textSecondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(palette.bgSurface, in: Capsule())
+                        .background(palette.bgSurface, in: Capsule(style: .circular))
                         .lineLimit(1)
                 }
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
-            .background(isHighlighted ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-            .overlay(RoundedRectangle(cornerRadius: 10).stroke(isHighlighted ? palette.accent : Color.clear, lineWidth: 1))
+            .background(isHighlighted ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(isHighlighted ? palette.accent : Color.clear, lineWidth: 1))
         }
         .buttonStyle(.miloPlain)
     }
 }
 
 public struct MiloQRCodeCanvasView: View {
+    @Environment(\.miloPalette) private var palette
     public let text: String
     public var size: CGFloat = 176
 
@@ -2476,7 +2270,7 @@ public struct MiloQRCodeCanvasView: View {
     public var body: some View {
         let qrImage = Self.makeCrispQRImage(text: text)
         ZStack {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
+            RoundedRectangle(cornerRadius: 12, style: .circular)
                 .fill(Color.white)
             if let qrImage {
                 Image(decorative: qrImage, scale: 1.0)
@@ -2487,11 +2281,11 @@ public struct MiloQRCodeCanvasView: View {
             } else {
                 Text(L("加载中…", "Loading…"))
                     .font(.system(size: MiloTypography.xs))
-                    .foregroundStyle(Color.gray)
+                    .foregroundStyle(palette.textMuted)
             }
         }
         .frame(width: size, height: size)
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(Color.black.opacity(0.08), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .circular).stroke(Color.black.opacity(0.08), lineWidth: 1))
     }
 }
 
@@ -2548,24 +2342,20 @@ public struct PairHostModalView: View {
                 HStack(alignment: .center, spacing: 18) {
                     MiloQRCodeCanvasView(text: effectiveOffer, size: 176)
                     VStack(alignment: .leading, spacing: 12) {
-                        Text(L("扫码连接手机", "Scan with Phone"))
-                            .font(.system(size: MiloTypography.lg, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-
                         HStack(spacing: 8) {
                             HStack(spacing: 5) {
-                                Circle().fill(hasWifi ? Color(hex: "#10B981") : palette.textMuted.opacity(0.45)).frame(width: 7, height: 7)
+                                Circle().fill(hasWifi ? palette.success : palette.textMuted.opacity(0.45)).frame(width: 7, height: 7)
                                 Text("Wi-Fi").font(.system(size: MiloTypography.xs, weight: .medium))
                             }
                             .padding(.horizontal, 9).padding(.vertical, 4)
-                            .background(palette.bgSurface, in: Capsule())
+                            .background(palette.bgSurface, in: Capsule(style: .circular))
 
                             HStack(spacing: 5) {
-                                Circle().fill(hasRemote ? Color(hex: "#10B981") : palette.textMuted.opacity(0.45)).frame(width: 7, height: 7)
+                                Circle().fill(hasRemote ? palette.success : palette.textMuted.opacity(0.45)).frame(width: 7, height: 7)
                                 Text(hasRemote ? L("远程", "Remote") : L("远程未开", "Remote Off")).font(.system(size: MiloTypography.xs, weight: .medium))
                             }
                             .padding(.horizontal, 9).padding(.vertical, 4)
-                            .background(palette.bgSurface, in: Capsule())
+                            .background(palette.bgSurface, in: Capsule(style: .circular))
                         }
 
                         HStack(spacing: 8) {
@@ -2590,22 +2380,22 @@ public struct PairHostModalView: View {
                 }
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 14, style: .circular))
             } else {
                 VStack(alignment: .leading, spacing: 10) {
                     TextField(L("粘贴连接链接或输入电脑地址（IP / Tailscale）", "Paste pairing link or host address (IP / Tailscale)"), text: $endpoint)
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.base, design: .monospaced))
                         .padding(10)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
 
                     TextField(L("名称（可选）", "Name (optional)"), text: $name)
                         .textFieldStyle(.plain)
                         .font(.system(size: MiloTypography.base))
                         .padding(10)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
-                        .overlay(RoundedRectangle(cornerRadius: 10).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
 
                 HStack {
@@ -2614,7 +2404,7 @@ public struct PairHostModalView: View {
                         .buttonStyle(.miloPlain)
                         .padding(.horizontal, 14)
                         .frame(height: 36)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                     Button(isPairing ? L("连接中…", "Connecting…") : L("连接", "Connect")) {
                         guard canPair else { return }
                         isPairing = true
@@ -2628,18 +2418,21 @@ public struct PairHostModalView: View {
                     }
                     .buttonStyle(.miloPlain)
                     .font(.system(size: MiloTypography.base, weight: .semibold))
-                    .foregroundStyle(palette.bgSurface)
+                    .foregroundStyle(palette.onAccent)
                     .padding(.horizontal, 16)
                     .frame(height: 36)
-                    .background(palette.textPrimary.opacity(canPair ? 1 : 0.35), in: RoundedRectangle(cornerRadius: 10))
+                    .background(palette.accent.opacity(canPair ? 1 : 0.35), in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                     .disabled(!canPair)
                 }
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 540)
         .miloSheetChrome()
         .onKeyPress(.escape) {
+            if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
+                return .ignored
+            }
             closeModal()
             return .handled
         }
@@ -2655,81 +2448,143 @@ public struct PairHostModalView: View {
 
 public struct PendingDeviceApprovalOverlay: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable public var store: AppStore
+    public var embedsPadding: Bool = true
 
-    public init(store: AppStore) {
+    public init(store: AppStore, embedsPadding: Bool = true) {
         self.store = store
+        self.embedsPadding = embedsPadding
     }
 
     public var body: some View {
         let pending = store.livePairedDevices.filter { $0.status == "PENDING" }
-        if !pending.isEmpty {
-            VStack(alignment: .trailing, spacing: 8) {
-                ForEach(pending) { dev in
-                    HStack(spacing: 12) {
-                        MiloIconView(.DEVICES, size: 17)
-                            .foregroundStyle(palette.warning)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(L("\(dev.deviceName) 请求连接", "\(dev.deviceName) wants to connect"))
-                                .font(.system(size: MiloTypography.base, weight: .semibold))
-                                .foregroundStyle(palette.textPrimary)
-                            if let fp = dev.safetyFingerprint, !fp.isEmpty {
-                                Text(L("安全码 \(fp)", "Safety Code \(fp)"))
-                                    .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                    .foregroundStyle(palette.textSecondary)
-                            }
-                        }
-                        MiloPillButton(title: L("拒绝", "Deny")) {
-                            Task { @MainActor in
-                                let ok = await store.revokePairedDevice(deviceId: dev.deviceId)
-                                store.showToast(ok ? L("已拒绝「\(dev.deviceName)」", "Denied \"\(dev.deviceName)\"") : L("操作失败", "Action failed"))
-                            }
-                        }
-                        MiloPillButton(title: L("允许", "Allow"), icon: .CHECK, isActive: true) {
-                            Task { @MainActor in
-                                let ok = await store.approvePairedDevice(idOrCode: dev.deviceId)
-                                store.showToast(ok ? L("已允许「\(dev.deviceName)」连接", "Allowed \"\(dev.deviceName)\"") : L("操作失败", "Action failed"))
-                            }
+        VStack(alignment: .trailing, spacing: 8) {
+            ForEach(pending) { dev in
+                HStack(spacing: 12) {
+                    MiloIconView(.DEVICES, size: 17)
+                        .foregroundStyle(palette.warning)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L("\(dev.deviceName) 请求连接", "\(dev.deviceName) wants to connect"))
+                            .font(.system(size: MiloTypography.base, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+                        if let fp = dev.safetyFingerprint, !fp.isEmpty {
+                            Text(L("安全码 \(fp)", "Safety Code \(fp)"))
+                                .font(.system(size: MiloTypography.xs, design: .monospaced))
+                                .foregroundStyle(palette.textSecondary)
                         }
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 11)
-                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .stroke(palette.warning.opacity(0.55), lineWidth: 1)
-                    )
-                    .shadow(color: Color.black.opacity(0.22), radius: 14, y: 5)
+                    MiloPillButton(title: L("拒绝", "Deny")) {
+                        Task { @MainActor in
+                            let ok = await store.revokePairedDevice(deviceId: dev.deviceId)
+                            store.showToast(ok ? L("已拒绝「\(dev.deviceName)」", "Denied \"\(dev.deviceName)\"") : L("操作失败", "Action failed"))
+                        }
+                    }
+                    MiloPillButton(title: L("允许", "Allow"), icon: .CHECK, isActive: true) {
+                        Task { @MainActor in
+                            let ok = await store.approvePairedDevice(idOrCode: dev.deviceId)
+                            store.showToast(ok ? L("已允许「\(dev.deviceName)」连接", "Allowed \"\(dev.deviceName)\"") : L("操作失败", "Action failed"))
+                        }
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 11)
+                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
+                .overlay(
+                    RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
+                        .stroke(palette.warning.opacity(0.55), lineWidth: 1)
+                )
+                .miloShadow(.popover, isDark: palette.isDark)
+                .transition(.move(edge: .top).combined(with: .opacity))
             }
-            .padding(.top, 58)
-            .padding(.trailing, 20)
         }
+        .padding(.top, embedsPadding ? 58 : 0)
+        .padding(.trailing, embedsPadding ? 20 : 0)
+        .allowsHitTesting(!pending.isEmpty)
+        .animation(reduceMotion ? nil : MiloMotion.standard, value: pending.map(\.deviceId))
     }
 }
 
 public struct ToastOverlayView: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable public var store: AppStore
+    public var embedsPadding: Bool = true
 
-    public init(store: AppStore) {
+    public init(store: AppStore, embedsPadding: Bool = true) {
         self.store = store
+        self.embedsPadding = embedsPadding
     }
 
     public var body: some View {
         VStack(alignment: .trailing, spacing: 8) {
             ForEach(store.toasts) { toast in
-                Text(toast.message)
-                    .font(.system(size: MiloTypography.sm, weight: .medium))
-                    .foregroundStyle(palette.bgSurface)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                    .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shadow(color: Color.black.opacity(0.25), radius: 12, y: 4)
+                if let target = toast.navigationTarget, let senderTitle = toast.senderTitle, !senderTitle.isEmpty {
+                    Button {
+                        _ = store.openNotificationTarget(target)
+                        store.dismissToast(toast.id)
+                    } label: {
+                        HStack(spacing: 10) {
+                            if let style = toast.avatarStyle {
+                                BotAvatarView(
+                                    style: style,
+                                    color: toast.avatarColor ?? "#5B8DEF",
+                                    size: 32,
+                                    compactReadabilityBoost: true
+                                )
+                            } else {
+                                ZStack {
+                                    Circle()
+                                        .fill(palette.accent.opacity(0.18))
+                                        .frame(width: 32, height: 32)
+                                    Text(toast.fallbackGlyph ?? "M")
+                                        .font(.system(size: MiloTypography.sm, weight: .semibold))
+                                        .foregroundStyle(palette.accent)
+                                }
+                            }
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(senderTitle)
+                                    .font(.system(size: MiloTypography.sm, weight: .semibold))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .lineLimit(1)
+                                if let detail = toast.detailBody, !detail.isEmpty {
+                                    Text(detail)
+                                        .font(.system(size: MiloTypography.xs))
+                                        .foregroundStyle(palette.textSecondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            .frame(maxWidth: 260, alignment: .leading)
+                            MiloIconView(.CHEVRON_RIGHT, size: 14)
+                                .foregroundStyle(palette.textMuted)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
+                                .stroke(palette.borderStrong, lineWidth: 1)
+                        )
+                        .miloShadow(.popover, isDark: palette.isDark)
+                    }
+                    .buttonStyle(.miloPlain)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                } else {
+                    Text(toast.message)
+                        .font(.system(size: MiloTypography.sm, weight: .medium))
+                        .foregroundStyle(palette.bgSurface)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 10)
+                        .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
+                        .miloShadow(.popover, isDark: palette.isDark)
+                        .allowsHitTesting(false)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                }
             }
         }
-        .padding(.top, 58)
-        .padding(.trailing, 20)
-        .allowsHitTesting(false)
+        .padding(.top, embedsPadding ? 58 : 0)
+        .padding(.trailing, embedsPadding ? 20 : 0)
+        .allowsHitTesting(!store.toasts.isEmpty)
+        .animation(reduceMotion ? nil : MiloMotion.standard, value: store.toasts.map(\.id))
     }
 }

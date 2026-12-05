@@ -715,6 +715,17 @@ func resolveEffectiveChromeProfileDirForOS(goos, home, chromeBin, configuredDir 
 			isSnap = true
 		}
 	}
+	if !isSnap && strings.HasPrefix(chromeBin, "/") {
+		// Ubuntu's /usr/bin/chromium-browser is a small #!/bin/sh wrapper script that execs /snap/bin/chromium.
+		if st, err := os.Stat(chromeBin); err == nil && !st.IsDir() && st.Size() > 0 && st.Size() <= 8192 {
+			if raw, rErr := os.ReadFile(chromeBin); rErr == nil {
+				head := strings.ToLower(string(raw))
+				if strings.HasPrefix(head, "#!") && strings.Contains(head, "snap") {
+					isSnap = true
+				}
+			}
+		}
+	}
 	if !isSnap || home == "" {
 		return dir
 	}
@@ -833,11 +844,21 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 	}
 
 	wsCh := make(chan string, 1)
+	var stderrMu sync.Mutex
+	var stderrTail []string
 	go func() {
 		sc := bufio.NewScanner(stderrPipe)
 		sc.Buffer(make([]byte, 0, 16*1024), 256*1024)
 		for sc.Scan() {
 			line := sc.Text()
+			if trimmed := strings.TrimSpace(line); trimmed != "" {
+				stderrMu.Lock()
+				if len(stderrTail) >= 12 {
+					stderrTail = stderrTail[1:]
+				}
+				stderrTail = append(stderrTail, trimmed)
+				stderrMu.Unlock()
+			}
 			if idx := strings.Index(line, "DevTools listening on ws://"); idx >= 0 {
 				wsURL := strings.TrimSpace(line[idx+len("DevTools listening on "):])
 				select {
@@ -847,6 +868,18 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 			}
 		}
 	}()
+	formatBootErr := func(base string) error {
+		stderrMu.Lock()
+		tail := strings.Join(stderrTail, " | ")
+		stderrMu.Unlock()
+		if len(tail) > 360 {
+			tail = tail[len(tail)-360:]
+		}
+		if tail == "" {
+			return errors.New(base)
+		}
+		return fmt.Errorf("%s (%s)", base, tail)
+	}
 	// Reap child process in background so it never zombies and mark exited atomically.
 	exited := &atomic.Bool{}
 	exitCh := make(chan struct{})
@@ -875,7 +908,7 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 				detectedWS = wsURL
 			default:
 				procCancel()
-				return errors.New("本地持久化 Chrome 进程提前退出")
+				return formatBootErr("本地持久化 Chrome 进程提前退出")
 			}
 		case <-poll.C:
 			if raw, rErr := os.ReadFile(activePortFile); rErr == nil {
@@ -891,7 +924,7 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 		case <-deadline.C:
 			terminateExecProcessGroup(cmd.Process)
 			procCancel()
-			return errors.New("启动本地持久化 Chrome 超时")
+			return formatBootErr("启动本地持久化 Chrome 超时")
 		}
 	}
 

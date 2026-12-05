@@ -1,7 +1,6 @@
 package com.nexusai.app.ui.components
 
 import android.view.Gravity
-import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
@@ -12,8 +11,11 @@ import android.widget.TextView
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.BotAvatarDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -61,7 +63,7 @@ class TiboDragController(
         cancelImmediately()
         onDragStateChanged?.invoke(true)
         sourceView.parent?.requestDisallowInterceptTouchEvent(true)
-        sourceView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        HapticsEngine.longPressActivate(sourceView)
 
         overlayRoot.getLocationOnScreen(rootLoc)
         val srcLoc = IntArray(2)
@@ -81,9 +83,9 @@ class TiboDragController(
         val p = AppStore.palette
         val badgeView = TextView(overlayRoot.context).apply {
             text = L("拖到底栏松手固定", "Drag to dock & release to pin")
-            textSize = 10.5f
+            textSize = MiloTypography.BADGE
             typeface = fontMedium
-            setTextColor(if (p.isDark) 0xFF0F0F12.toInt() else 0xFFFFFFFF.toInt())
+            setTextColor(if (p.isDark) 0xFF0D0D0D.toInt() else 0xFFFFFFFF.toInt())
             setPadding(overlayRoot.dp(8f), overlayRoot.dp(3f), overlayRoot.dp(8f), overlayRoot.dp(3f))
             background = roundedBg(p.textPrimary, overlayRoot.dpF(10f))
         }
@@ -227,7 +229,7 @@ class TiboDragController(
             else -> {
                 dockView.setHoverSlot(-1)
                 statusBadge?.text = L("拖到底栏松手固定", "Drag to dock & release to pin")
-                statusBadge?.setTextColor(if (p.isDark) 0xFF0F0F12.toInt() else 0xFFFFFFFF.toInt())
+                statusBadge?.setTextColor(if (p.isDark) 0xFF0D0D0D.toInt() else 0xFFFFFFFF.toInt())
                 statusBadge?.background = roundedBg(p.textPrimary, overlayRoot.dpF(10f))
             }
         }
@@ -245,7 +247,8 @@ class TiboDragController(
                 .scaleX(0.4f)
                 .scaleY(0.4f)
                 .alpha(0f)
-                .setDuration(150L)
+                .setDuration(MiloMotion.QUICK_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .withEndAction {
                     overlayRoot.removeView(card)
                 }
@@ -253,7 +256,7 @@ class TiboDragController(
             floatingCard = null
             statusBadge = null
             if (pinned) {
-                overlayRoot.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
+                HapticsEngine.gestureDetent(overlayRoot)
                 onPinnedSuccess(tile, dropSlot)
             } else {
                 onDockFull()

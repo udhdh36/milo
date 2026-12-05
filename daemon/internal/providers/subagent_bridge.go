@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -319,12 +320,28 @@ type agyToolCallJS struct {
 	Args map[string]json.RawMessage `json:"args"`
 }
 
-func readAgyTranscriptEntries(path string) ([]agyTranscriptEntry, error) {
+func readAgyTranscriptEntriesFromOffset(path string, offset int64) ([]agyTranscriptEntry, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
 	defer f.Close()
+
+	if offset > 0 {
+		if st, sErr := f.Stat(); sErr == nil {
+			if st.Size() == offset {
+				return nil, nil
+			}
+			if st.Size() < offset {
+				offset = 0
+			}
+		}
+		if offset > 0 {
+			if _, sErr := f.Seek(offset, io.SeekStart); sErr != nil {
+				return nil, sErr
+			}
+		}
+	}
 
 	var entries []agyTranscriptEntry
 	sc := bufio.NewScanner(f)
@@ -340,6 +357,10 @@ func readAgyTranscriptEntries(path string) ([]agyTranscriptEntry, error) {
 		}
 	}
 	return entries, sc.Err()
+}
+
+func readAgyTranscriptEntries(path string) ([]agyTranscriptEntry, error) {
+	return readAgyTranscriptEntriesFromOffset(path, 0)
 }
 
 func decodeRawJSONString(raw json.RawMessage) string {
@@ -363,6 +384,37 @@ type agyParentTranscriptScan struct {
 	Created           []agyParentDiscoveredSubagent
 	MessagesBySender  map[string]string
 	TotalEntriesCount int
+}
+
+func scanAgyParentTranscriptFromOffset(path string, startOffset int64) agyParentTranscriptScan {
+	res := agyParentTranscriptScan{
+		MessagesBySender: make(map[string]string),
+	}
+	entries, err := readAgyTranscriptEntriesFromOffset(path, startOffset)
+	if err != nil {
+		return res
+	}
+	res.TotalEntriesCount = len(entries)
+	for _, e := range entries {
+		switch e.Type {
+		case "GENERIC":
+			if cid, lp := parseAgyCreatedSubagentText(e.Content); cid != "" {
+				res.Created = append(res.Created, agyParentDiscoveredSubagent{
+					ConversationID: cid,
+					LogPath:        lp,
+				})
+			}
+		case "SYSTEM_MESSAGE":
+			if sender, msg := parseAgySystemMessageFromSubagent(e.Content); sender != "" && msg != "" {
+				if prev := res.MessagesBySender[sender]; prev != "" {
+					res.MessagesBySender[sender] = prev + "\n\n" + msg
+				} else {
+					res.MessagesBySender[sender] = msg
+				}
+			}
+		}
+	}
+	return res
 }
 
 // scanAgyParentTranscript scans entries from startIndex onward in the parent's Antigravity
@@ -570,6 +622,7 @@ type agySubagentWatcher struct {
 	parentSessionID   string
 	parentTranscript  string
 	parentStartIdx    int
+	parentStartOffset int64
 	seenConvIDs       map[string]bool
 	order             []string
 	byCallID          map[string]*agyTrackedSubagent
@@ -605,8 +658,8 @@ func newAgySubagentWatcher(parentModel string, onEvent func(SubagentEvent)) *agy
 	}
 }
 
-// OnParentSessionBound records the bound ACP session ID and snapshots its pre-turn transcript offset
-// so subagents from previous turns in the same conversation are never re-created.
+// OnParentSessionBound records the bound ACP session ID and its pre-turn transcript byte offset
+// via O(1) os.Stat so normal turns without invoke_subagent avoid reading/parsing multi-MB JSONL files.
 func (w *agySubagentWatcher) OnParentSessionBound(sessionID string) {
 	if w == nil || w.onEvent == nil {
 		return
@@ -615,11 +668,10 @@ func (w *agySubagentWatcher) OnParentSessionBound(sessionID string) {
 	defer w.mu.Unlock()
 	w.parentSessionID = strings.TrimSpace(sessionID)
 	if path := findAgyTranscriptPath(w.parentSessionID); path != "" {
-		w.parentTranscript = path
-		scan := scanAgyParentTranscript(path, 0)
-		w.parentStartIdx = scan.TotalEntriesCount
-		for _, c := range scan.Created {
-			w.seenConvIDs[c.ConversationID] = true
+		fullPath := preferFullTranscriptPath(path)
+		w.parentTranscript = fullPath
+		if st, err := os.Stat(fullPath); err == nil && !st.IsDir() {
+			w.parentStartOffset = st.Size()
 		}
 	}
 }
@@ -824,12 +876,12 @@ func (w *agySubagentWatcher) pollOnce(isFinal bool) {
 		w.parentTranscript = findAgyTranscriptPath(w.parentSessionID)
 	}
 	parentPath := preferFullTranscriptPath(w.parentTranscript)
-	startIdx := w.parentStartIdx
+	startOffset := w.parentStartOffset
 	w.mu.Unlock()
 
 	var parentScan agyParentTranscriptScan
 	if parentPath != "" {
-		parentScan = scanAgyParentTranscript(parentPath, startIdx)
+		parentScan = scanAgyParentTranscriptFromOffset(parentPath, startOffset)
 	}
 
 	var events []SubagentEvent

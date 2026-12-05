@@ -7,6 +7,10 @@ import SwiftUI
 
 // MARK: - Native AppKit 120Hz ProMotion Virtualized Chat Scroll Engine (Zero-Copy IOSurface CALayer Tiling)
 
+public extension Notification.Name {
+    static let miloVirtualRowContentResized = Notification.Name("com.milo.virtualRowContentResized")
+}
+
 public struct MiloVirtualScrollJump: Equatable, Sendable {
     public enum Anchor: Sendable, Equatable {
         case top
@@ -96,11 +100,19 @@ public final class MiloVirtualRowHeightCache {
         )
         entries[key] = height
     }
+
+    public func invalidate(scope: String, rowIds: Set<String>) {
+        guard !rowIds.isEmpty else { return }
+        entries = entries.filter { key, _ in
+            !(key.scope == scope && rowIds.contains(key.rowId))
+        }
+    }
 }
 
 @MainActor
 public struct MiloVirtualizedScrollView<Header: View, Footer: View, EmptyState: View>: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.miloLanguage) private var language
     @Environment(\.openURL) private var openURLAction
 
     public let scopeKey: String
@@ -174,6 +186,7 @@ public struct MiloVirtualizedScrollView<Header: View, Footer: View, EmptyState: 
     public var body: some View {
         MiloVirtualScrollRepresentable(
             palette: palette,
+            language: language,
             openURLAction: openURLAction,
             scopeKey: scopeKey,
             items: items,
@@ -252,6 +265,7 @@ public extension MiloVirtualizedScrollView where Header == EmptyView, Footer == 
 @MainActor
 private struct MiloVirtualScrollRepresentable: NSViewRepresentable {
     let palette: MiloPalette
+    let language: ResolvedLanguage
     let openURLAction: OpenURLAction
     let scopeKey: String
     let items: [MiloVirtualRowItem]
@@ -292,6 +306,7 @@ private struct MiloVirtualScrollRepresentable: NSViewRepresentable {
     private func applyConfiguration(to view: MiloVirtualScrollContainerNSView) {
         view.apply(
             palette: palette,
+            language: language,
             openURLAction: openURLAction,
             scopeKey: scopeKey,
             items: items,
@@ -530,6 +545,14 @@ public final class MiloVirtualDocumentNSView: NSView {
         container?.visibleOverlappingTileRowCountForDebug ?? 0
     }
 
+    public var debugIsPrewarmTimerActive: Bool {
+        container?.isPrewarmTimerActiveForDebug ?? false
+    }
+
+    public func debugTriggerPrewarmCheck() {
+        container?.triggerPrewarmCheckForDebug()
+    }
+
     public override func prepareContent(in rect: NSRect) {
         super.prepareContent(in: rect)
         container?.prepareVisibleAndPrefetchRect(rect)
@@ -557,6 +580,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
     public let documentView = MiloVirtualDocumentNSView()
     private let tileBackdropView = MiloTileBackdropNSView()
     private let scrollToBottomButton = MiloScrollToBottomNSButton(frame: NSRect(x: 0, y: 0, width: 34, height: 34))
+    private var scrollToBottomTargetHidden: Bool = true
 
     private static let disabledLayerActions: [String: CAAction] = [
         "position": NSNull(),
@@ -632,7 +656,8 @@ public final class MiloVirtualScrollContainerNSView: NSView {
     private var cachedTilesById: [String: RowTileSet] = [:]
     private var mountedTileLayersById: [String: [CALayer]] = [:]
     private var totalTileMemoryBytes: Int = 0
-    private let maxTileMemoryBytes: Int = 400 * 1024 * 1024
+    private let maxTileMemoryBytes: Int = 128 * 1024 * 1024
+    private let tilePrewarmHeadroomBytes: Int = 16 * 1024 * 1024
     private let tileSliceHeight: CGFloat = 512
     private var stagingAttachedHostId: String? = nil
     private weak var stagingAttachedHost: NSHostingView<AnyView>? = nil
@@ -662,8 +687,11 @@ public final class MiloVirtualScrollContainerNSView: NSView {
     private var lastEmptyHeight: CGFloat = 0
     private var lastEmptyPaletteKey: Int = 0
     private var needsInitialScrollToBottom = true
+    private var isUserScrolledAwayFromBottom = false
+    private var initialScrollVerifyGeneration: Int = 0
 
     private var palette = MiloPalette.forDark(false)
+    private var language: ResolvedLanguage = .zhCN
     private var openURLAction: OpenURLAction = OpenURLAction { url in MiloSafeURLRouter.handle(url, store: nil) }
     private var paletteKey: Int = 0
     private var scopeKey: String = ""
@@ -712,6 +740,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
     private var lastClipScrollUptime: TimeInterval = 0
 
     nonisolated(unsafe) private var boundsObserver: NSObjectProtocol?
+    nonisolated(unsafe) private var contentResizeObserver: NSObjectProtocol?
     nonisolated(unsafe) private var prewarmTimer: DispatchSourceTimer?
     nonisolated(unsafe) private var scrollSettleTimer: DispatchSourceTimer?
     nonisolated(unsafe) private var promotionTimer: DispatchSourceTimer?
@@ -735,15 +764,31 @@ public final class MiloVirtualScrollContainerNSView: NSView {
     fileprivate var rowCountForDebug: Int { items.count }
 
     fileprivate var warmedRowCountForDebug: Int {
-        let limit = min(items.count, maxCachedHostCount)
-        guard limit > 0, lastColumnWidth > 1 else { return cachedTilesById.count }
+        guard !items.isEmpty, lastColumnWidth > 1 else { return cachedTilesById.count }
+        let centerIdx = prewarmCenterIndex()
+        var visited = 0
         var count = 0
-        for item in items.prefix(limit) {
-            if isItemWarmed(item) {
-                count += 1
+        let maxRadius = items.count
+        outer: for offset in 0..<maxRadius where visited < maxCachedHostCount {
+            let candidates = offset == 0 ? [centerIdx] : [centerIdx - offset, centerIdx + offset]
+            for idx in candidates {
+                guard idx >= 0, idx < items.count else { continue }
+                visited += 1
+                if visited > maxCachedHostCount { break outer }
+                if isItemWarmed(items[idx]) {
+                    count += 1
+                }
             }
         }
         return count
+    }
+
+    fileprivate var isPrewarmTimerActiveForDebug: Bool {
+        prewarmTimer != nil
+    }
+
+    fileprivate func triggerPrewarmCheckForDebug() {
+        schedulePrewarmIfNeeded()
     }
 
     fileprivate var visibleOverlappingTileRowCountForDebug: Int {
@@ -764,6 +809,9 @@ public final class MiloVirtualScrollContainerNSView: NSView {
         promotionTimer?.cancel()
         if let boundsObserver {
             NotificationCenter.default.removeObserver(boundsObserver)
+        }
+        if let contentResizeObserver {
+            NotificationCenter.default.removeObserver(contentResizeObserver)
         }
     }
 
@@ -820,8 +868,12 @@ public final class MiloVirtualScrollContainerNSView: NSView {
         addSubview(scrollView)
 
         scrollToBottomButton.isHidden = true
+        scrollToBottomButton.alphaValue = 0
+        scrollToBottomTargetHidden = true
         scrollToBottomButton.onTap = { [weak self] in
-            self?.scrollToBottom(animated: self?.window?.isVisible ?? false)
+            guard let self else { return }
+            self.isUserScrolledAwayFromBottom = false
+            self.scrollToBottom(animated: self.window?.isVisible ?? false)
         }
         addSubview(scrollToBottomButton)
 
@@ -837,6 +889,46 @@ public final class MiloVirtualScrollContainerNSView: NSView {
                 self?.clipBoundsDidChange()
             }
         }
+
+        contentResizeObserver = NotificationCenter.default.addObserver(
+            forName: .miloVirtualRowContentResized,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.remeasureMountedLiveRows()
+            }
+        }
+    }
+
+    private func remeasureMountedLiveRows() {
+        guard !mountedRows.isEmpty, lastColumnWidth > 1 else { return }
+        var changed = false
+        for (rowId, entry) in mountedRows {
+            guard let idx = itemIndexById[rowId], idx < metrics.count else { continue }
+            let item = items[idx]
+            guard !item.canRasterizeWhileScrolling else { continue }
+            let measured = measureViewHeight(item.makeView(), width: lastColumnWidth)
+            if abs(measured - metrics[idx].height) > 1.5 {
+                MiloVirtualRowHeightCache.shared.setHeight(
+                    measured,
+                    scope: scopeKey,
+                    rowId: item.id,
+                    revisionKey: item.revisionKey,
+                    width: lastColumnWidth
+                )
+                lastHeightsById[item.id] = measured
+                _ = entry
+                changed = true
+            }
+        }
+        guard changed else { return }
+        let wasNearBottom = !isUserScrolledAwayFromBottom && (lastReportedNearBottom ?? computeNearBottom())
+        rebuildLayoutMetrics(allowSyncBudget: true)
+        if wasNearBottom && !MiloScrollActivityTracker.shared.isUserLiveScrolling {
+            scrollToBottom(animated: false)
+        }
+        updateVisibleRows()
     }
 
     private func applyOpaqueBackgroundColors() {
@@ -862,6 +954,44 @@ public final class MiloVirtualScrollContainerNSView: NSView {
         }
     }
 
+    private func ensureScrollViewSizedToBounds() {
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        if scrollView.frame != bounds {
+            scrollView.frame = bounds
+        }
+        if abs(clipView.bounds.width - bounds.width) > 0.5 || abs(clipView.bounds.height - bounds.height) > 0.5 {
+            let prevAdjusting = isAdjustingBoundsInternally
+            isAdjustingBoundsInternally = true
+            scrollView.layoutSubtreeIfNeeded()
+            isAdjustingBoundsInternally = prevAdjusting
+        }
+    }
+
+    private func scheduleInitialBottomVerify() {
+        initialScrollVerifyGeneration &+= 1
+        let gen = initialScrollVerifyGeneration
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.initialScrollVerifyGeneration == gen,
+                      !self.isUserScrolledAwayFromBottom,
+                      !MiloScrollActivityTracker.shared.isUserLiveScrolling,
+                      self.pendingJumpAfterLayout == nil,
+                      !self.items.isEmpty,
+                      self.bounds.width > 10,
+                      self.bounds.height > 10 else {
+                    return
+                }
+                self.ensureScrollViewSizedToBounds()
+                let clipH = self.clipView.bounds.height > 1 ? self.clipView.bounds.height : self.bounds.height
+                let maxY = max(0, self.totalDocHeight - clipH)
+                if abs(self.clipView.bounds.origin.y - maxY) > 1.5 {
+                    self.scrollToBottom(animated: false)
+                }
+            }
+        }
+    }
+
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
@@ -870,6 +1000,18 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             stopPromotionTimer()
         } else {
             applyOpaqueBackgroundColors()
+            if needsInitialScrollToBottom && !items.isEmpty && bounds.width > 10 && bounds.height > 10 {
+                ensureScrollViewSizedToBounds()
+                needsInitialScrollToBottom = false
+                isUserScrolledAwayFromBottom = false
+                if let jump = pendingJumpAfterLayout, jump.seq != lastHandledJumpSeq {
+                    performJump(jump)
+                } else {
+                    scrollToBottom(animated: false)
+                    scheduleInitialBottomVerify()
+                }
+                updateVisibleRows()
+            }
             schedulePrewarmIfNeeded()
         }
     }
@@ -886,23 +1028,28 @@ public final class MiloVirtualScrollContainerNSView: NSView {
 
     public override func layout() {
         super.layout()
-        if scrollView.frame != bounds {
-            scrollView.frame = bounds
-        }
+        ensureScrollViewSizedToBounds()
         positionScrollToBottomButton()
         let size = bounds.size
         if size.width > 1, size.height > 1,
            abs(size.width - lastViewportSize.width) > 0.5 || abs(size.height - lastViewportSize.height) > 0.5 {
+            let wasPinnedToBottom = needsInitialScrollToBottom
+                || (!isUserScrolledAwayFromBottom && (lastReportedNearBottom ?? computeNearBottom()))
             lastViewportSize = size
             lastPreparedRect = .zero
             rebuildLayoutMetrics(allowSyncBudget: true)
-            if needsInitialScrollToBottom && size.width > 10 && size.height > 10 {
+            if let jump = pendingJumpAfterLayout, jump.seq != lastHandledJumpSeq, size.width > 10, size.height > 10 {
                 needsInitialScrollToBottom = false
-                if let jump = pendingJumpAfterLayout, jump.seq != lastHandledJumpSeq {
-                    performJump(jump)
-                } else {
+                performJump(jump)
+            } else if needsInitialScrollToBottom && size.width > 10 && size.height > 10 {
+                if !items.isEmpty {
+                    needsInitialScrollToBottom = false
+                    isUserScrolledAwayFromBottom = false
                     scrollToBottom(animated: false)
+                    scheduleInitialBottomVerify()
                 }
+            } else if wasPinnedToBottom && !items.isEmpty && !MiloScrollActivityTracker.shared.isUserLiveScrolling {
+                scrollToBottom(animated: false)
             } else {
                 applyPendingScopeOrJumpIfReady()
             }
@@ -936,6 +1083,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
 
     fileprivate func apply(
         palette: MiloPalette,
+        language: ResolvedLanguage,
         openURLAction: OpenURLAction,
         scopeKey: String,
         items: [MiloVirtualRowItem],
@@ -961,14 +1109,139 @@ public final class MiloVirtualScrollContainerNSView: NSView {
     ) {
         let scopeChanged = (lastScopeKey != nil && lastScopeKey != scopeKey)
         let isInitialApply = (lastScopeKey == nil)
+        let hadEmptyItems = self.items.isEmpty
+        let wasPinnedBeforeRebuild = !isUserScrolledAwayFromBottom && (lastReportedNearBottom ?? computeNearBottom())
         let newMessageArrived = (lastNewMessageToken != nil && newMessageScrollToken > lastNewMessageToken!)
         let streamTicked = (lastStreamPinToken != nil && lastStreamPinToken != streamPinToken)
         let explicitScrollBottom = (lastScrollToBottomTrigger != nil && lastScrollToBottomTrigger != scrollToBottomTrigger)
 
-        let nextPaletteKey = computePaletteKey(palette)
+        let nextPaletteKey = computePaletteKey(palette, language: language)
         let paletteChanged = (nextPaletteKey != self.paletteKey) || isInitialApply
 
+        let hasValidBounds = bounds.width > 10 && bounds.height > 10
+        let viewportW = max(200, bounds.width > 1 ? bounds.width : scrollView.bounds.width)
+        let viewportH = max(200, bounds.height > 1 ? bounds.height : scrollView.bounds.height)
+        let colW = floor(min(maxContentWidth, max(120, viewportW - horizontalPadding * 2)))
+
+        // STREAMING TAIL FAST-PATH:
+        // When only the mounted tail row's content/revision changed (same row count/IDs, geometry unchanged),
+        // update the mounted tail hosting view ONCE and measure via fittingSize directly — eliminating
+        // sizingController double-layout, height-cache churn, and duplicate full-list rebuilds every chunk!
+        let canUseTailFastPath: Bool = {
+            guard !scopeChanged, !isInitialApply, !paletteChanged,
+                  !hadEmptyItems, !items.isEmpty,
+                  items.count == self.items.count,
+                  metrics.count == items.count,
+                  !needsInitialScrollToBottom, !explicitScrollBottom,
+                  pendingJumpAfterLayout == nil,
+                  (jumpRequest == nil || jumpRequest?.seq == lastHandledJumpSeq),
+                  headerRevisionKey == self.headerRevisionKey,
+                  footerRevisionKey == self.footerRevisionKey,
+                  emptyRevisionKey == self.emptyRevisionKey,
+                  keepMountedRowId == self.keepMountedRowId,
+                  abs(colW - lastMetricsColumnWidth) <= 0.5,
+                  abs(viewportH - lastMetricsViewportHeight) <= 0.5,
+                  abs(maxContentWidth - self.maxContentWidth) <= 0.5,
+                  abs(horizontalPadding - self.horizontalPadding) <= 0.5,
+                  abs(topPadding - self.topPadding) <= 0.5,
+                  abs(bottomPadding - self.bottomPadding) <= 0.5,
+                  abs(rowSpacing - self.rowSpacing) <= 0.5 else {
+                return false
+            }
+            let lastIdx = items.count - 1
+            let newTail = items[lastIdx]
+            let oldTail = self.items[lastIdx]
+            guard newTail.id == oldTail.id,
+                  newTail.spacingAfter == oldTail.spacingAfter,
+                  newTail.revisionKey != oldTail.revisionKey,
+                  mountedRows[newTail.id] != nil else {
+                return false
+            }
+            for i in 0..<lastIdx {
+                if items[i].id != self.items[i].id
+                    || items[i].revisionKey != self.items[i].revisionKey
+                    || items[i].spacingAfter != self.items[i].spacingAfter {
+                    return false
+                }
+            }
+            return true
+        }()
+
+        if canUseTailFastPath, let tailEntry = mountedRows[items[items.count - 1].id] {
+            let lastIdx = items.count - 1
+            let tailItem = items[lastIdx]
+            self.palette = palette
+            self.language = language
+            self.openURLAction = openURLAction
+            self.items = items
+            self.showsScrollToBottomButton = showsScrollToBottomButton
+            self.onNearBottomChange = onNearBottomChange
+            self.makeHeader = makeHeader
+            self.makeFooter = makeFooter
+            self.makeEmpty = makeEmpty
+            self.lastNewMessageToken = newMessageScrollToken
+            self.lastStreamPinToken = streamPinToken
+            self.lastScrollToBottomTrigger = scrollToBottomTrigger
+
+            if cachedTilesById[tailItem.id] != nil {
+                removeTiles(for: tailItem.id)
+            }
+            tailEntry.host.appearance = NSAppearance(named: palette.isDark ? .darkAqua : .aqua)
+            tailEntry.host.rootView = wrapView(tailItem.makeView(), width: colW, pinToTop: false)
+            let measuredH = max(16, ceil(tailEntry.host.fittingSize.height))
+            tailEntry.revisionKey = tailItem.revisionKey
+            tailEntry.paletteKey = nextPaletteKey
+            tailEntry.width = colW
+            tailEntry.height = measuredH
+
+            let oldH = metrics[lastIdx].height
+            metrics[lastIdx].height = measuredH
+            metrics[lastIdx].isExact = true
+            lastHeightsById[tailItem.id] = measuredH
+
+            let targetFrame = NSRect(x: lastColumnX, y: metrics[lastIdx].minY, width: colW, height: measuredH)
+            if tailEntry.host.frame != targetFrame {
+                tailEntry.host.frame = targetFrame
+            }
+
+            let delta = measuredH - oldH
+            if abs(delta) > 0.5 {
+                if footerFrameRect != .zero {
+                    footerFrameRect.origin.y += delta
+                    footerHost?.frame = footerFrameRect
+                }
+                let contentBottom = (footerFrameRect != .zero ? footerFrameRect.maxY : metrics[lastIdx].maxY) + bottomPadding
+                let finalDocHeight = max(viewportH, contentBottom)
+                totalDocHeight = finalDocHeight
+                syncDocumentAndBackdropFrame(width: viewportW, height: finalDocHeight)
+                layoutGeneration &+= 1
+                lastMountedGeneration = layoutGeneration
+            }
+            lastContentDigest = computeContentDigest()
+
+            if streamTicked && isStreamingPinEnabled && hasValidBounds
+                && wasPinnedBeforeRebuild && !MiloScrollActivityTracker.shared.isUserLiveScrolling {
+                let clipH = clipView.bounds.height > 1 ? clipView.bounds.height : bounds.height
+                let maxY = max(0, totalDocHeight - clipH)
+                if abs(clipView.bounds.origin.y - maxY) > 0.5 {
+                    isAdjustingBoundsInternally = true
+                    clipView.scroll(to: NSPoint(x: 0, y: maxY))
+                    scrollView.reflectScrolledClipView(clipView)
+                    isAdjustingBoundsInternally = false
+                    let newRange = visibleRowRange(in: clipView.bounds.insetBy(dx: 0, dy: -mountOverdrawMargin))
+                    if newRange != lastMountedRange {
+                        updateVisibleRows()
+                    }
+                }
+            }
+            if hasValidBounds {
+                evaluateNearBottom()
+            }
+            return
+        }
+
         self.palette = palette
+        self.language = language
         self.openURLAction = openURLAction
         self.paletteKey = nextPaletteKey
         self.scopeKey = scopeKey
@@ -1005,6 +1278,8 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             lastPreparedRect = .zero
             lastClipScrollUptime = 0
             isScrollSettled = true
+            isUserScrolledAwayFromBottom = false
+            pendingJumpAfterLayout = nil
             lastReportedNearBottom = true
             onNearBottomChange?(true)
             updateScrollToBottomButtonVisibility(isNear: true)
@@ -1012,15 +1287,20 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             recycleAllRows(clearKeyedCache: true)
             lastHeightsById.removeAll()
             lastContentDigest = nil
+        } else if hadEmptyItems && !items.isEmpty {
+            // Cold-start / snapshot arrival transitioning 0 -> N items in the same scope must land at the bottom.
+            isUserScrolledAwayFromBottom = false
+            needsInitialScrollToBottom = true
         }
 
         if let jumpRequest, jumpRequest.seq != lastHandledJumpSeq {
             pendingJumpAfterLayout = jumpRequest
         }
 
-        let viewportW = max(200, bounds.width > 1 ? bounds.width : scrollView.bounds.width)
-        let viewportH = max(200, bounds.height > 1 ? bounds.height : scrollView.bounds.height)
-        let colW = floor(min(maxContentWidth, max(120, viewportW - horizontalPadding * 2)))
+        if hasValidBounds {
+            ensureScrollViewSizedToBounds()
+        }
+
         let digest = computeContentDigest()
 
         let metricsNeedRebuild = scopeChanged
@@ -1034,34 +1314,49 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             rebuildLayoutMetrics(allowSyncBudget: true)
         }
 
-        let hasValidBounds = bounds.width > 10 && bounds.height > 10
-        if isInitialApply || scopeChanged {
+        var didScrollAction = false
+        if isInitialApply || scopeChanged || (needsInitialScrollToBottom && !items.isEmpty) {
             if hasValidBounds {
-                needsInitialScrollToBottom = false
                 if let jump = pendingJumpAfterLayout, jump.seq != lastHandledJumpSeq {
+                    needsInitialScrollToBottom = false
                     performJump(jump)
-                } else {
+                    didScrollAction = true
+                } else if !items.isEmpty {
+                    needsInitialScrollToBottom = false
+                    isUserScrolledAwayFromBottom = false
                     scrollToBottom(animated: false)
+                    scheduleInitialBottomVerify()
+                    didScrollAction = true
                 }
             }
         } else if let jump = pendingJumpAfterLayout, jump.seq != lastHandledJumpSeq, hasValidBounds {
             needsInitialScrollToBottom = false
             performJump(jump)
+            didScrollAction = true
         } else if explicitScrollBottom && hasValidBounds {
-            scrollToBottom(animated: window?.isVisible ?? false)
-        } else if newMessageArrived && hasValidBounds {
-            let currentlyNearBottom = lastReportedNearBottom ?? computeNearBottom()
-            if currentlyNearBottom && !MiloScrollActivityTracker.shared.isUserLiveScrolling {
+            isUserScrolledAwayFromBottom = false
+            if !items.isEmpty {
                 scrollToBottom(animated: window?.isVisible ?? false)
+                didScrollAction = true
+            }
+        } else if newMessageArrived && hasValidBounds {
+            if wasPinnedBeforeRebuild && !MiloScrollActivityTracker.shared.isUserLiveScrolling {
+                scrollToBottom(animated: window?.isVisible ?? false)
+                didScrollAction = true
             }
         } else if streamTicked && isStreamingPinEnabled && hasValidBounds {
-            let currentlyNearBottom = lastReportedNearBottom ?? computeNearBottom()
-            if currentlyNearBottom && !MiloScrollActivityTracker.shared.isUserLiveScrolling {
+            if wasPinnedBeforeRebuild && !MiloScrollActivityTracker.shared.isUserLiveScrolling {
                 scrollToBottom(animated: false)
+                didScrollAction = true
             }
         }
 
-        updateVisibleRows()
+        if metricsNeedRebuild || didScrollAction
+            || lastMountedGeneration != layoutGeneration
+            || lastMountedKeepId != keepMountedRowId
+            || lastMountedSettled != isScrollSettled {
+            updateVisibleRows()
+        }
         if hasValidBounds {
             evaluateNearBottom()
         }
@@ -1070,11 +1365,12 @@ public final class MiloVirtualScrollContainerNSView: NSView {
         }
     }
 
-    private func computePaletteKey(_ p: MiloPalette) -> Int {
+    private func computePaletteKey(_ p: MiloPalette, language: ResolvedLanguage) -> Int {
         var h = Hasher()
         h.combine(p.isDark)
         h.combine(p.accentHex)
         h.combine(p.userBubbleHex)
+        h.combine(language.rawValue)
         return h.finalize()
     }
 
@@ -1083,6 +1379,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             .frame(width: width, alignment: .topLeading)
             .fixedSize(horizontal: false, vertical: true)
             .environment(\.miloPalette, palette)
+            .environment(\.miloLanguage, language)
             .environment(\.openURL, OpenURLAction { [weak self] url in
                 if let action = self?.openURLAction {
                     action.callAsFunction(url)
@@ -1160,6 +1457,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
                         .frame(width: viewportW, alignment: .top)
                         .fixedSize(horizontal: false, vertical: true)
                         .environment(\.miloPalette, palette)
+                        .environment(\.miloLanguage, language)
                         .preferredColorScheme(palette.isDark ? .dark : .light)
                 )
                 sizingController.rootView = wrappedEmpty
@@ -1232,7 +1530,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
                 h = max(44, item.estimatedHeight)
             }
 
-            if !isExact && syncMeasurementsLeft > 0 && cursorY + h >= clipVisibleMinY && cursorY <= clipVisibleMaxY {
+            if !isExact && !needsInitialScrollToBottom && syncMeasurementsLeft > 0 && cursorY + h >= clipVisibleMinY && cursorY <= clipVisibleMaxY {
                 h = measureViewHeight(item.makeView(), width: colW)
                 MiloVirtualRowHeightCache.shared.setHeight(
                     h,
@@ -1349,6 +1647,17 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             clipView.scroll(to: NSPoint(x: 0, y: targetY))
             scrollView.reflectScrolledClipView(clipView)
             isAdjustingBoundsInternally = false
+        } else if !isUserScrolledAwayFromBottom
+            && !MiloScrollActivityTracker.shared.isUserLiveScrolling
+            && pendingJumpAfterLayout == nil
+            && (lastReportedNearBottom ?? false) {
+            let maxY = max(0, totalDocHeight - viewportH)
+            if abs(clipView.bounds.origin.y - maxY) > 0.5 {
+                isAdjustingBoundsInternally = true
+                clipView.scroll(to: NSPoint(x: 0, y: maxY))
+                scrollView.reflectScrolledClipView(clipView)
+                isAdjustingBoundsInternally = false
+            }
         }
 
         layoutGeneration &+= 1
@@ -1364,6 +1673,12 @@ public final class MiloVirtualScrollContainerNSView: NSView {
         guard !isAdjustingBoundsInternally else { return }
         isScrollSettled = false
         lastClipScrollUptime = ProcessInfo.processInfo.systemUptime
+        if !computeNearBottom() {
+            isUserScrolledAwayFromBottom = true
+            initialScrollVerifyGeneration &+= 1
+        } else {
+            isUserScrolledAwayFromBottom = false
+        }
         stopPromotionTimer()
         startScrollSettleTimerIfNeeded()
 
@@ -1508,10 +1823,36 @@ public final class MiloVirtualScrollContainerNSView: NSView {
 
     private func updateScrollToBottomButtonVisibility(isNear: Bool) {
         let shouldHide = !showsScrollToBottomButton || isNear || items.isEmpty
-        if scrollToBottomButton.isHidden != shouldHide {
-            scrollToBottomButton.isHidden = shouldHide
-            if !shouldHide {
-                positionScrollToBottomButton()
+        guard scrollToBottomTargetHidden != shouldHide else { return }
+        scrollToBottomTargetHidden = shouldHide
+        let animate = (window?.isVisible ?? false) && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        if !shouldHide {
+            positionScrollToBottomButton()
+            scrollToBottomButton.isHidden = false
+            if animate {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    scrollToBottomButton.animator().alphaValue = 1.0
+                }
+            } else {
+                scrollToBottomButton.alphaValue = 1.0
+            }
+        } else {
+            if animate {
+                NSAnimationContext.runAnimationGroup({ ctx in
+                    ctx.duration = 0.16
+                    ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
+                    self.scrollToBottomButton.animator().alphaValue = 0.0
+                }, completionHandler: { [weak self] in
+                    Task { @MainActor in
+                        guard let self, self.scrollToBottomTargetHidden else { return }
+                        self.scrollToBottomButton.isHidden = true
+                    }
+                })
+            } else {
+                scrollToBottomButton.alphaValue = 0.0
+                scrollToBottomButton.isHidden = true
             }
         }
     }
@@ -2177,14 +2518,45 @@ public final class MiloVirtualScrollContainerNSView: NSView {
 
     // MARK: - Strict Time-Budgeted Offscreen Tile Prewarmer (Zero Main-Thread Stalls)
 
+    private func prewarmCenterIndex() -> Int {
+        if !lastMountedRange.isEmpty {
+            return min(max(0, (lastMountedRange.lowerBound + lastMountedRange.upperBound) / 2), max(0, items.count - 1))
+        }
+        return max(0, items.count - 1)
+    }
+
+    /// Walks outward from `centerIdx` up to `maxCachedHostCount` rows, returning the nearest unwarmed row.
+    /// Shared by BOTH `schedulePrewarmIfNeeded()` and `prewarmStep()` so conversations with >128 rows never
+    /// enter an infinite 8ms prewarm timer spin.
+    private func nextUnwarmedRowIndex(centerIdx: Int) -> Int? {
+        guard !items.isEmpty, metrics.count == items.count, lastColumnWidth >= 16 else { return nil }
+        var visited = 0
+        let maxRadius = items.count
+        for offset in 0..<maxRadius where visited < maxCachedHostCount {
+            let candidates = offset == 0 ? [centerIdx] : [centerIdx - offset, centerIdx + offset]
+            for idx in candidates {
+                guard idx >= 0, idx < items.count else { continue }
+                visited += 1
+                if visited > maxCachedHostCount { return nil }
+                guard metrics[idx].height >= 8 else { continue }
+                if !isItemWarmed(items[idx]) {
+                    return idx
+                }
+            }
+        }
+        return nil
+    }
+
     private func schedulePrewarmIfNeeded() {
-        guard window != nil, !items.isEmpty, lastColumnWidth > 1 else {
+        guard window != nil, !items.isEmpty, lastColumnWidth >= 16, metrics.count == items.count else {
             stopPrewarmTimer()
             return
         }
-        let limit = min(items.count, maxCachedHostCount)
-        let alreadyWarmed = items.prefix(limit).allSatisfy { isItemWarmed($0) }
-        if alreadyWarmed {
+        if totalTileMemoryBytes >= maxTileMemoryBytes - tilePrewarmHeadroomBytes {
+            stopPrewarmTimer()
+            return
+        }
+        guard nextUnwarmedRowIndex(centerIdx: prewarmCenterIndex()) != nil else {
             stopPrewarmTimer()
             return
         }
@@ -2215,7 +2587,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
     }
 
     private func prewarmStep() {
-        guard window != nil, !items.isEmpty, lastColumnWidth > 1, metrics.count == items.count else {
+        guard window != nil, !items.isEmpty, lastColumnWidth >= 16, metrics.count == items.count else {
             stopPrewarmTimer()
             return
         }
@@ -2229,36 +2601,13 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             return
         }
         // Never trigger infinite evict->rewarm loops once resident tile memory approaches cap
-        if totalTileMemoryBytes >= maxTileMemoryBytes - 24 * 1024 * 1024 {
+        if totalTileMemoryBytes >= maxTileMemoryBytes - tilePrewarmHeadroomBytes {
             stopPrewarmTimer()
             return
         }
 
-        let centerIdx: Int
-        if !lastMountedRange.isEmpty {
-            centerIdx = (lastMountedRange.lowerBound + lastMountedRange.upperBound) / 2
-        } else {
-            centerIdx = max(0, items.count - 1)
-        }
-
-        // Find the single nearest unwarmed row expanding outward from the current viewport
-        var targetIdx: Int? = nil
-        var visited = 0
-        let maxRadius = items.count
-        outer: for offset in 0..<maxRadius where visited < maxCachedHostCount {
-            let candidates = offset == 0 ? [centerIdx] : [centerIdx - offset, centerIdx + offset]
-            for idx in candidates {
-                guard idx >= 0, idx < items.count else { continue }
-                visited += 1
-                if visited > maxCachedHostCount { break outer }
-                if !isItemWarmed(items[idx]) {
-                    targetIdx = idx
-                    break outer
-                }
-            }
-        }
-
-        guard let startIdx = targetIdx else {
+        let centerIdx = prewarmCenterIndex()
+        guard let startIdx = nextUnwarmedRowIndex(centerIdx: centerIdx) else {
             stopPrewarmTimer()
             return
         }
@@ -2290,7 +2639,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
 
         var idxToWork: Int? = startIdx
         while let idx = idxToWork {
-            if totalTileMemoryBytes >= maxTileMemoryBytes - 24 * 1024 * 1024 {
+            if totalTileMemoryBytes >= maxTileMemoryBytes - tilePrewarmHeadroomBytes {
                 stopPrewarmTimer()
                 return
             }
@@ -2336,20 +2685,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
                 if CFAbsoluteTimeGetCurrent() - tickStart >= tickBudgetSec {
                     break
                 }
-                idxToWork = nil
-                var nextVisited = 0
-                searchNextFast: for offset in 0..<maxRadius where nextVisited < maxCachedHostCount {
-                    let candidates = offset == 0 ? [centerIdx] : [centerIdx - offset, centerIdx + offset]
-                    for cIdx in candidates {
-                        guard cIdx >= 0, cIdx < items.count else { continue }
-                        nextVisited += 1
-                        if nextVisited > maxCachedHostCount { break searchNextFast }
-                        if !isItemWarmed(items[cIdx]) {
-                            idxToWork = cIdx
-                            break searchNextFast
-                        }
-                    }
-                }
+                idxToWork = nextUnwarmedRowIndex(centerIdx: centerIdx)
                 continue
             }
 
@@ -2420,6 +2756,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             }
 
             // Render 1+ 512pt slices within our 3.5ms tick budget
+            var sliceFailed = false
             while tileSet.nextYOffset < m.height {
                 let remaining = m.height - tileSet.nextYOffset
                 let sliceH = min(tileSliceHeight, remaining)
@@ -2431,6 +2768,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
                     scale: scale
                 ) else {
                     // Never advance nextYOffset or mark complete on IOSurface failure; fall back to live view.
+                    sliceFailed = true
                     break
                 }
                 tileSet.slices.append(slice)
@@ -2440,6 +2778,10 @@ public final class MiloVirtualScrollContainerNSView: NSView {
                 if CFAbsoluteTimeGetCurrent() - tickStart >= tickBudgetSec {
                     break
                 }
+            }
+            if sliceFailed {
+                stopPrewarmTimer()
+                return
             }
 
             if tileSet.nextYOffset >= m.height {
@@ -2472,20 +2814,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
             }
 
             // If we still have spare budget (< 3.5ms, e.g., tiny user bubble took 0.7ms), pick next unwarmed row
-            idxToWork = nil
-            var nextVisited = 0
-            searchNext: for offset in 0..<maxRadius where nextVisited < maxCachedHostCount {
-                let candidates = offset == 0 ? [centerIdx] : [centerIdx - offset, centerIdx + offset]
-                for cIdx in candidates {
-                    guard cIdx >= 0, cIdx < items.count else { continue }
-                    nextVisited += 1
-                    if nextVisited > maxCachedHostCount { break searchNext }
-                    if !isItemWarmed(items[cIdx]) {
-                        idxToWork = cIdx
-                        break searchNext
-                    }
-                }
-            }
+            idxToWork = nextUnwarmedRowIndex(centerIdx: centerIdx)
         }
     }
 
@@ -2563,8 +2892,11 @@ public final class MiloVirtualScrollContainerNSView: NSView {
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, topPadding)
                 .frame(width: viewportW, alignment: .top)
-                .frame(minHeight: viewportH, alignment: .top)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(width: viewportW)
+                .frame(minHeight: viewportH, alignment: .center)
                 .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, language)
                 .preferredColorScheme(palette.isDark ? .dark : .light)
         )
 
@@ -2648,6 +2980,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
     private func performJump(_ jump: MiloVirtualScrollJump) {
         lastHandledJumpSeq = jump.seq
         pendingJumpAfterLayout = nil
+        initialScrollVerifyGeneration &+= 1
 
         guard let idx = itemIndexById[jump.rowId] else { return }
         ensureExactHeightForIndex(idx, compensateAboveViewport: false)
@@ -2666,6 +2999,7 @@ public final class MiloVirtualScrollContainerNSView: NSView {
         }
         let maxY = max(0, totalDocHeight - clipH)
         let clampedY = max(0, min(maxY, rawY))
+        isUserScrolledAwayFromBottom = (maxY - clampedY) > 64.0
         performScroll(toY: clampedY, animated: jump.animated && (window?.isVisible ?? false))
     }
 

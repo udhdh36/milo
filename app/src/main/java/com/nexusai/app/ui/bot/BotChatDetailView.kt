@@ -14,6 +14,7 @@ import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
@@ -25,7 +26,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
 import android.view.ViewTreeObserver
-import android.view.animation.DecelerateInterpolator
 import android.view.animation.OvershootInterpolator
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -36,7 +36,6 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import com.nexusai.app.model.AttachmentUploadStatus
 import com.nexusai.app.model.localizedProactiveKindBadge
 import androidx.core.graphics.ColorUtils
@@ -57,9 +56,14 @@ import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.LiquidGlassLinearLayout
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ModelTriggerCapsuleLayout
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.ProviderLogoDrawable
+import com.nexusai.app.core.TurnHapticOrchestrator
+import com.nexusai.app.core.TurnHapticSnapshot
 import com.nexusai.app.core.applyLiquidGlass
 import com.nexusai.app.core.applyReadableBodyStyle
 import com.nexusai.app.core.applySoftShadow
@@ -74,6 +78,10 @@ import com.nexusai.app.core.roundedBg
 import com.nexusai.app.core.smootherStep01
 import com.nexusai.app.ui.chat.BottomFadeScrimView
 import com.nexusai.app.ui.chat.CappedThinkingScrollView
+import com.nexusai.app.ui.chat.filterDisplayProcessSteps
+import com.nexusai.app.ui.chat.isAssistantErrorText
+import com.nexusai.app.ui.chat.isAssistantInterruptedText
+import com.nexusai.app.ui.chat.stableStepHapticKey
 import com.nexusai.app.model.ApprovalDecision
 import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.BotAvatarStyle
@@ -113,6 +121,44 @@ import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
 
+internal fun buildBotTurnHapticSnapshot(bubble: BotChatBubble): TurnHapticSnapshot {
+    val thinkingRaw = bubble.thinkingText?.trim().orEmpty()
+    val steps = filterDisplayProcessSteps(bubble.processSteps)
+    val textTrimmed = bubble.text.trim()
+    val isFailedStatus = bubble.deliveryStatus == BotDeliveryStatus.FAILED
+    val isInterruptedStatus = bubble.deliveryStatus == BotDeliveryStatus.INTERRUPTED
+    val isErr = isFailedStatus || isAssistantErrorText(textTrimmed)
+    val isInterrupted = isInterruptedStatus || isAssistantInterruptedText(textTrimmed)
+    val hasFatalStepError = isFailedStatus ||
+        (textTrimmed.isEmpty() && thinkingRaw.isEmpty() && steps.isNotEmpty() && steps.all { it.isWarning })
+    val nonWarningStepKeys = steps.filterNot { it.isWarning }.map { stableStepHapticKey(it) }
+    val pendingInterventions = buildList {
+        val ap = bubble.approvalCard
+        if (ap != null && ap.decision == ApprovalDecision.PENDING) {
+            add("ap:${ap.id}")
+        }
+        val qc = bubble.questionCard
+        if (qc != null && qc.selectedOption.isNullOrBlank()) {
+            add("q:${qc.id}")
+        }
+        val tk = bubble.takeoverCard
+        if (tk != null && !tk.isResolved) {
+            add("tk:${tk.id}")
+        }
+    }
+    return TurnHapticSnapshot(
+        turnId = bubble.id,
+        isRunning = bubble.deliveryStatus == BotDeliveryStatus.REPLYING,
+        thinkingText = thinkingRaw,
+        nonWarningStepKeys = nonWarningStepKeys,
+        hasFatalStepError = hasFatalStepError,
+        answerText = textTrimmed,
+        isErrorText = isErr,
+        isInterruptedText = isInterrupted,
+        pendingInterventionKeys = pendingInterventions,
+    )
+}
+
 /**
  * Quiet Luxury Agentic Conversation View aligned with Tab 1:
  * - Symmetric Liquid Glass header over TopFadeScrimView
@@ -142,6 +188,7 @@ class BotChatDetailView(
     private val stagedAttachments = mutableListOf<ComposerAttachment>()
     private val stagedAttachmentsByScope = HashMap<String, List<ComposerAttachment>>()
     private var unsubscribeUploadState: (() -> Unit)? = null
+    private var unsubscribeTurnPhase: (() -> Unit)? = null
 
     // WeChat-style 多选 mode: row check marks, selection header and bottom action bar replace the composer.
     private var isMultiSelectMode: Boolean = false
@@ -156,6 +203,7 @@ class BotChatDetailView(
     private var isOpeningFlight = false
     private var manualExpanded = false
     private var isModelSheetOpen = false
+    private var isCurrentConvGroup = false
     private var isPlusPopoverOpen = false
     private var fallbackAnimator: ValueAnimator? = null
     private val hardwareImeFallbackRunnable = Runnable {
@@ -201,6 +249,31 @@ class BotChatDetailView(
     private var pendingPinBottomOnPreDraw = false
     private var pendingPinAnchoredToTurn = false
     private var isPinPreDrawListenerAttached = false
+    private var forceBottomOnNextBind = false
+    private var lastConsumedBotEntryScrollSeq = -1
+    private var entryBottomLatchDeadlineMs = 0L
+    private var pinPreDrawSkipCount = 0
+
+    val isUserDetachedFromBottom: Boolean
+        get() = userDetachedFromBottomDuringStream
+
+    fun prepareForFreshEntry() {
+        forceBottomOnNextBind = true
+        userDetachedFromBottomDuringStream = false
+        entryBottomLatchDeadlineMs = SystemClock.uptimeMillis() + 550L
+    }
+
+    private fun isEntryBottomLatchActive(): Boolean =
+        entryBottomLatchDeadlineMs > 0L &&
+            SystemClock.uptimeMillis() <= entryBottomLatchDeadlineMs &&
+            !userDetachedFromBottomDuringStream &&
+            adapter.flashBubbleId == null
+
+    private fun cancelBottomPinLatch() {
+        entryBottomLatchDeadlineMs = 0L
+        pinPreDrawSkipCount = 0
+        detachPinPreDrawListener()
+    }
 
     private fun computeTurnAnchorDecoratedTopPx(): Int? {
         val conv = AppStore.botConversations.firstOrNull { it.id == currentConvId } ?: return null
@@ -222,13 +295,47 @@ class BotChatDetailView(
     }
 
     private val pinBottomPreDrawListener = ViewTreeObserver.OnPreDrawListener {
-        if (pendingPinBottomOnPreDraw) {
-            val anchored = pendingPinAnchoredToTurn
+        if (!pendingPinBottomOnPreDraw) {
+            pinPreDrawSkipCount = 0
+            detachPinPreDrawListener()
+            return@OnPreDrawListener true
+        }
+        if (userDetachedFromBottomDuringStream || adapter.itemCount <= 0) {
+            cancelBottomPinLatch()
+            return@OnPreDrawListener true
+        }
+        if (recyclerView.visibility != View.VISIBLE || !recyclerView.isShown || recyclerView.width <= 0 || recyclerView.height <= 0) {
+            // Stay armed until pushed or docked bot chat becomes visible and measured.
+            return@OnPreDrawListener true
+        }
+        if (pendingPinAnchoredToTurn) {
             pendingPinBottomOnPreDraw = false
             pendingPinAnchoredToTurn = false
-            pinListToBottomImmediate(anchoredToTurn = anchored)
+            pinPreDrawSkipCount = 0
+            detachPinPreDrawListener()
+            pinListToBottomImmediate(anchoredToTurn = true)
+            return@OnPreDrawListener true
         }
-        true
+        when (ChatScrollMath.snapToBottomImmediate(recyclerView, adapter.itemCount, dp(72f))) {
+            ChatScrollMath.BottomSnapResult.NOT_READY -> true
+            ChatScrollMath.BottomSnapResult.REQUESTED_LAYOUT -> {
+                if (pinPreDrawSkipCount < 2) {
+                    pinPreDrawSkipCount += 1
+                    false
+                } else {
+                    true
+                }
+            }
+            ChatScrollMath.BottomSnapResult.SETTLED_AT_BOTTOM -> {
+                pendingPinBottomOnPreDraw = false
+                pendingPinAnchoredToTurn = false
+                pinPreDrawSkipCount = 0
+                detachPinPreDrawListener()
+                updateScrollToBottomVisibility()
+                syncScrollToBottomButtonPosition()
+                true
+            }
+        }
     }
     private var streamingPacerBubbleId: String? = null
     private var streamingDisplayedLen: Int = 0
@@ -282,7 +389,6 @@ class BotChatDetailView(
     private fun pinListToBottomImmediate(anchoredToTurn: Boolean = false) {
         val count = adapter.itemCount
         if (count <= 0) return
-        val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
         if (anchoredToTurn) {
             if (!userDetachedFromBottomDuringStream) {
                 val rem = ChatScrollMath.computeDistanceFromBottomPx(recyclerView, count, dp(72f))
@@ -296,13 +402,7 @@ class BotChatDetailView(
                 }
             }
         } else {
-            if (lm.findLastVisibleItemPosition() < count - 1) {
-                lm.scrollToPositionWithOffset(count - 1, -1_000_000)
-            }
-            val rem = ChatScrollMath.computeDistanceFromBottomPx(recyclerView, count, dp(72f))
-            if (rem > 0) {
-                recyclerView.scrollBy(0, rem)
-            }
+            ChatScrollMath.snapToBottomImmediate(recyclerView, count, dp(72f))
         }
         updateScrollToBottomVisibility()
         syncScrollToBottomButtonPosition()
@@ -328,6 +428,7 @@ class BotChatDetailView(
     }
 
     private fun requestSameFramePinToBottom(anchoredToTurn: Boolean = false) {
+        if (userDetachedFromBottomDuringStream || adapter.itemCount <= 0) return
         ensurePinPreDrawListenerAttached()
         pendingPinAnchoredToTurn = if (pendingPinBottomOnPreDraw) {
             pendingPinAnchoredToTurn && anchoredToTurn
@@ -335,6 +436,7 @@ class BotChatDetailView(
             anchoredToTurn
         }
         pendingPinBottomOnPreDraw = true
+        pinPreDrawSkipCount = 0
         recyclerView.invalidate()
     }
 
@@ -391,7 +493,7 @@ class BotChatDetailView(
         clipToPadding = false
     }
     private val topBar = FrameLayout(context).apply {
-        setPadding(dp(14f), dp(if (isDockedTab) 6f else 10f), dp(14f), dp(6f))
+        setPadding(dp(14f), dp(8f), dp(14f), dp(6f))
         clipChildren = false
         clipToPadding = false
     }
@@ -401,7 +503,7 @@ class BotChatDetailView(
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(6f), dp(4f), dp(14f), dp(4f))
-        minimumHeight = dp(44f)
+        minimumHeight = dp(40f)
         clipChildren = false
         clipToPadding = false
     }
@@ -414,22 +516,37 @@ class BotChatDetailView(
     private var headerPresenceLastNanos = 0L
     private var lastHeaderRunState: BotRunState? = null
     private var dismissedMentionHintBubbleId: String? = null
-    private var lastHapticFirstTokenBubbleId: String? = null
+    private var hasSeededTurnHaptics: Boolean = false
+    private val knownSeededBotBubbleIds = HashSet<String>()
+    private var currentConvMuted: Boolean = false
+    private val turnHapticOrchestrator = TurnHapticOrchestrator(
+        clockMs = { SystemClock.uptimeMillis() },
+        scheduleDelayed = { delayMs, block ->
+            val r = Runnable { block() }
+            postDelayed(r, delayMs)
+            val cancel: () -> Unit = { removeCallbacks(r) }
+            cancel
+        },
+        canEmit = { isAttachedToWindow && isShown && !currentConvMuted },
+        onEmit = { cue -> HapticsEngine.playTurnCue(recyclerView, cue) },
+    )
     private val headerPresenceFrameCb = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
-            if (!headerPresenceAnimRunning || !isAttachedToWindow) {
+            if (!headerPresenceAnimRunning || !isAttachedToWindow || !isShown || isReduceMotionEnabled(context)) {
                 headerPresenceAnimRunning = false
+                headerPresenceLastNanos = 0L
                 return
             }
             val dtSec = if (headerPresenceLastNanos == 0L) {
-                1f / 60f
+                1f / 120f
             } else {
-                ((frameTimeNanos - headerPresenceLastNanos) / 1_000_000_000.0).toFloat().coerceIn(0.004f, 0.06f)
+                ((frameTimeNanos - headerPresenceLastNanos) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.06f)
             }
             headerPresenceLastNanos = frameTimeNanos
             val dr = activeHeaderAvatarDrawable
             if (dr == null || !dr.stepFrame(dtSec)) {
                 headerPresenceAnimRunning = false
+                headerPresenceLastNanos = 0L
                 return
             }
             Choreographer.getInstance().postFrameCallback(this)
@@ -437,7 +554,9 @@ class BotChatDetailView(
     }
 
     private fun startHeaderPresenceAnim() {
-        if (headerPresenceAnimRunning || !isAttachedToWindow || isReduceMotionEnabled(context)) return
+        if (headerPresenceAnimRunning || !isAttachedToWindow || !isShown || isReduceMotionEnabled(context)) return
+        val dr = activeHeaderAvatarDrawable
+        if (dr == null || !dr.isAnimating) return
         headerPresenceAnimRunning = true
         headerPresenceLastNanos = 0L
         Choreographer.getInstance().postFrameCallback(headerPresenceFrameCb)
@@ -709,7 +828,6 @@ class BotChatDetailView(
 
         backBtn.addView(backIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
         backBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             collapseIme()
             if (isDockedTab) {
                 onOpenDrawer()
@@ -748,7 +866,6 @@ class BotChatDetailView(
         )
         headerIdentityCapsule.setOnClickListener {
             val conv = AppStore.botConversations.firstOrNull { it.id == currentConvId } ?: return@setOnClickListener
-            HapticsEngine.selectionTick(it)
             collapseIme()
             if (conv.kind == BotConvKind.GROUP) {
                 AppStore.openBotGroupProfile(conv.id, fromChat = true)
@@ -759,25 +876,23 @@ class BotChatDetailView(
 
         moreBtn.addView(moreIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
         moreBtn.setOnClickListener { btn ->
-            HapticsEngine.selectionTick(btn)
             showTopMorePopover(btn)
         }
 
         backBtn.visibility = View.VISIBLE
-        val leadingBtnSize = if (isDockedTab) dp(40f) else dp(44f)
-        topBar.addView(backBtn, LayoutParams(leadingBtnSize, leadingBtnSize, Gravity.START or Gravity.CENTER_VERTICAL))
+        val topBtnSize = dp(MiloRadius.TOP_BAR_BTN_SIZE)
+        topBar.addView(backBtn, LayoutParams(topBtnSize, topBtnSize, Gravity.START or Gravity.CENTER_VERTICAL))
         topBar.addView(
             headerIdentityCapsule,
-            LayoutParams(LayoutParams.WRAP_CONTENT, dp(44f), Gravity.CENTER),
+            LayoutParams(LayoutParams.WRAP_CONTENT, topBtnSize, Gravity.CENTER),
         )
-        topBar.addView(moreBtn, LayoutParams(dp(44f), dp(44f), Gravity.END or Gravity.CENTER_VERTICAL))
+        topBar.addView(moreBtn, LayoutParams(topBtnSize, topBtnSize, Gravity.END or Gravity.CENTER_VERTICAL))
 
         multiSelectCancelBtn.addView(
             multiSelectCancelLabel,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT, Gravity.CENTER),
         )
         multiSelectCancelBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             exitMultiSelectMode()
         }
         multiSelectTitleCapsule.addView(multiSelectTitle)
@@ -800,7 +915,6 @@ class BotChatDetailView(
         plusBtn.addView(plusIcon, LayoutParams(dp(18.5f), dp(18.5f), Gravity.CENTER))
         plusBtn.setOnClickListener { btn ->
             val conv = AppStore.botConversations.firstOrNull { it.id == currentConvId } ?: return@setOnClickListener
-            HapticsEngine.selectionTick(btn)
             if (!lastImeAnimating && morphFraction < 0.5f) {
                 manualExpanded = true
                 animateFallbackMorph(1f)
@@ -810,7 +924,7 @@ class BotChatDetailView(
 
         inlineModelTrigger.setOnClickListener { trigger ->
             val conv = AppStore.botConversations.firstOrNull { it.id == currentConvId } ?: return@setOnClickListener
-            HapticsEngine.selectionTick(trigger)
+            if (conv.kind == BotConvKind.GROUP) return@setOnClickListener
             isModelSheetOpen = true
             ModelSelectorSheet.showForConfig(
                 context = context,
@@ -841,13 +955,17 @@ class BotChatDetailView(
             applyMorphProgress(morphFraction)
             syncScrollToBottomButtonPosition()
             if (isListPaddedForOpenIme && !lastImeAnimating) {
-                val atBottom = !recyclerView.canScrollVertically(1)
+                val atBottom = !recyclerView.canScrollVertically(1) || isEntryBottomLatchActive()
                 updateListPadding()
                 if (atBottom && !userDetachedFromBottomDuringStream && adapter.itemCount > 0) {
-                    recyclerView.scrollToPosition(adapter.itemCount - 1)
+                    requestSameFramePinToBottom(anchoredToTurn = false)
                 }
             } else if (!lastImeAnimating && lastImeFraction == 0f && isListPaddedForExpandedRest) {
+                val atBottom = !recyclerView.canScrollVertically(1) || isEntryBottomLatchActive()
                 updateListPadding()
+                if (atBottom && !userDetachedFromBottomDuringStream && adapter.itemCount > 0) {
+                    requestSameFramePinToBottom(anchoredToTurn = false)
+                }
             }
         }
         inputField.setOnFocusChangeListener { _, hasFocus ->
@@ -865,7 +983,6 @@ class BotChatDetailView(
 
         voiceBtn.addView(voiceIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
         voiceBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             isVoiceHoldMode = !isVoiceHoldMode
             if (isVoiceHoldMode) {
                 collapseIme()
@@ -904,28 +1021,26 @@ class BotChatDetailView(
             val attachmentsToSend = AppStore.resolveStagedAttachments(stagedAttachments)
             if ((text.isNotBlank() || attachmentsToSend.isNotEmpty()) && currentConvId.isNotEmpty()) {
                 if (AppStore.hasFailedAttachments(attachmentsToSend)) {
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         L("有附件上传失败，请点击重试或移除后再发送", "Attachment upload failed. Tap to retry or remove before sending."),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                     return@setOnClickListener
                 }
                 if (AppStore.hasUploadingAttachments(attachmentsToSend)) {
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         L("附件正在上传中，请等待上传完成后再发送", "Attachments are uploading. Please wait until finished."),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                     return@setOnClickListener
                 }
-                HapticsEngine.confirmAction(it)
                 val quote = buildActiveReplyQuote(conv)
                 inputField.setText("")
                 stagedAttachments.clear()
                 replyingToBubble = null
                 rebuildReplyBanner()
                 rebuildAttachmentStrip()
+                HapticsEngine.messageSendPulse(it)
                 AppStore.sendBotConversationMessage(
                     conversationId = currentConvId,
                     text = text,
@@ -944,28 +1059,26 @@ class BotChatDetailView(
             val attachmentsToSend = AppStore.resolveStagedAttachments(stagedAttachments)
             if ((text.isNotBlank() || attachmentsToSend.isNotEmpty()) && currentConvId.isNotEmpty()) {
                 if (AppStore.hasFailedAttachments(attachmentsToSend)) {
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         L("有附件上传失败，请点击重试或移除后再发送", "Attachment upload failed. Tap to retry or remove before sending."),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                     return@setOnClickListener
                 }
                 if (AppStore.hasUploadingAttachments(attachmentsToSend)) {
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         L("附件正在上传中，请等待上传完成后再发送", "Attachments are uploading. Please wait until finished."),
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                     return@setOnClickListener
                 }
-                HapticsEngine.confirmAction(it)
                 val quote = buildActiveReplyQuote(conv)
                 inputField.setText("")
                 stagedAttachments.clear()
                 replyingToBubble = null
                 rebuildReplyBanner()
                 rebuildAttachmentStrip()
+                HapticsEngine.messageSendPulse(it)
                 AppStore.sendBotConversationMessage(
                     conversationId = currentConvId,
                     text = text,
@@ -977,7 +1090,6 @@ class BotChatDetailView(
             } else if (conv != null && conv.runState == BotRunState.RUNNING) {
                 stopCurrentRun(it)
             } else {
-                HapticsEngine.selectionTick(it)
                 isVoiceHoldMode = true
                 collapseIme()
                 syncVoiceModeUi()
@@ -1053,7 +1165,6 @@ class BotChatDetailView(
 
         scrollToBottomBtn.addView(scrollToBottomIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
         scrollToBottomBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             userDetachedFromBottomDuringStream = false
             scrollToLatestSmoothly()
         }
@@ -1063,8 +1174,7 @@ class BotChatDetailView(
                     if (dy < -1 && rv.scrollState == RecyclerView.SCROLL_STATE_DRAGGING) {
                         if (!isNearBottomPx(dp(8f))) {
                             userDetachedFromBottomDuringStream = true
-                            pendingPinBottomOnPreDraw = false
-                            pendingPinAnchoredToTurn = false
+                            cancelBottomPinLatch()
                         }
                     } else if (dy > 0 && isNearBottomPx(dp(16f))) {
                         userDetachedFromBottomDuringStream = false
@@ -1074,6 +1184,9 @@ class BotChatDetailView(
                 }
 
                 override fun onScrollStateChanged(rv: RecyclerView, newState: Int) {
+                    if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                        cancelBottomPinLatch()
+                    }
                     if (newState == RecyclerView.SCROLL_STATE_DRAGGING && !isMultiSelectMode) {
                         if (lastImeFraction > 0.05f ||
                             (!isVoiceHoldMode && manualExpanded && inputField.text.isNullOrEmpty() && !hasComposerExtras())
@@ -1085,6 +1198,9 @@ class BotChatDetailView(
             },
         )
         recyclerView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            if (isEntryBottomLatchActive() && adapter.itemCount > 0 && recyclerView.canScrollVertically(1)) {
+                requestSameFramePinToBottom(anchoredToTurn = false)
+            }
             syncTopScrimScrollAlpha()
             updateScrollToBottomVisibility()
             syncBottomScrim()
@@ -1094,10 +1210,20 @@ class BotChatDetailView(
             val oldH = oldBottom - oldTop
             if (newH != oldH && newH > 0) {
                 val wasAtVeryTop = !recyclerView.canScrollVertically(-1)
+                val hasActiveBottomPin = pendingPinBottomOnPreDraw || isEntryBottomLatchActive()
                 syncTopScrimHeight()
                 updateListPadding()
-                if (wasAtVeryTop && adapter.itemCount > 0 && !recyclerView.canScrollVertically(1)) {
+                if (ChatScrollMath.shouldResetTopChromeScroll(
+                        hasActiveBottomPin = hasActiveBottomPin,
+                        laidOutChildCount = recyclerView.childCount,
+                        itemCount = adapter.itemCount,
+                        canScrollUp = !wasAtVeryTop,
+                        canScrollDown = recyclerView.canScrollVertically(1),
+                    )
+                ) {
                     (recyclerView.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(0, 0)
+                } else if (hasActiveBottomPin && adapter.itemCount > 0 && !userDetachedFromBottomDuringStream) {
+                    requestSameFramePinToBottom(anchoredToTurn = false)
                 }
             }
         }
@@ -1192,14 +1318,15 @@ class BotChatDetailView(
         attachmentStripScroll.alpha = labelAlpha
         attachmentStripScroll.translationY = -dpF(4f) * (1f - clamped)
 
-        inlineModelTrigger.alpha = labelAlpha
+        val showModelTrigger = !isVoiceHoldMode && !isCurrentConvGroup
+        inlineModelTrigger.alpha = if (showModelTrigger) labelAlpha else 0f
         inlineModelTrigger.translationY = revealOffset
         inlineModelTrigger.visibility = when {
-            isVoiceHoldMode -> View.GONE
+            !showModelTrigger -> View.GONE
             labelAlpha <= 0.02f -> View.INVISIBLE
             else -> View.VISIBLE
         }
-        inlineModelTrigger.isClickable = interactive
+        inlineModelTrigger.isClickable = showModelTrigger && interactive
 
         syncComposerOverlayTranslations()
     }
@@ -1270,8 +1397,8 @@ class BotChatDetailView(
         }
         var cancelled = false
         fallbackAnimator = ValueAnimator.ofFloat(morphFraction, resolvedTarget).apply {
-            duration = 175L
-            interpolator = DecelerateInterpolator(1.6f)
+            duration = MiloMotion.STANDARD_MS
+            interpolator = MiloMotion.EASE_OUT
             addUpdateListener { anim ->
                 val v = anim.animatedValue as Float
                 applyMorphProgress(v)
@@ -1634,15 +1761,17 @@ class BotChatDetailView(
                 .alpha(1f)
                 .scaleX(1f)
                 .scaleY(1f)
-                .setDuration(140L)
+                .setDuration(MiloMotion.QUICK_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .withEndAction(null)
                 .start()
         } else {
             scrollToBottomBtn.animate()
                 .alpha(0f)
-                .scaleX(0.85f)
-                .scaleY(0.85f)
-                .setDuration(120L)
+                .scaleX(0.88f)
+                .scaleY(0.88f)
+                .setDuration(MiloMotion.PRESS_UP_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .withEndAction {
                     if (!scrollButtonVisible) {
                         scrollToBottomBtn.visibility = View.GONE
@@ -1658,7 +1787,6 @@ class BotChatDetailView(
 
     private fun stopCurrentRun(view: View) {
         if (currentConvId.isNotEmpty() && AppStore.stopBotConversationRun(currentConvId)) {
-            HapticsEngine.confirmAction(view)
             MiloToast.show(context, L("已停止生成", "Stopped generating"))
         }
     }
@@ -1775,7 +1903,6 @@ class BotChatDetailView(
                 applySoftShadow(this, 3f)
                 contentDescription = L("提及全体成员", "Mention everyone")
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     insertRawMention("全体成员")
                 }
             }
@@ -1812,7 +1939,6 @@ class BotChatDetailView(
                 applySoftShadow(this, 3f)
                 contentDescription = L("提及 ${m.name}", "Mention ${m.name}")
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     insertRawMention(m.name)
                 }
             }
@@ -1896,7 +2022,6 @@ class BotChatDetailView(
                 setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
                 setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textMuted, dpF(1.85f)))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     replyingToBubble = null
                     rebuildReplyBanner()
                     updateListPadding()
@@ -1923,8 +2048,12 @@ class BotChatDetailView(
         currentConvId = conversationId
         currentActiveSideChatId = activeSide
         currentActiveTopicId = activeTopic
+        isCurrentConvGroup = conv.kind == BotConvKind.GROUP
+        if (isCurrentConvGroup) {
+            isModelSheetOpen = false
+        }
         val p = AppStore.palette
-        val modelCfg = AppStore.currentBotConversationModelConfig(conv.id)
+        val modelCfg = if (isCurrentConvGroup) null else AppStore.currentBotConversationModelConfig(conv.id)
         val curSide = conv.activeSideChat()
         val displayTitle = AppStore.conversationDisplayName(conv)
         var chromeHash = p.bgChat
@@ -1979,9 +2108,9 @@ class BotChatDetailView(
         chromeHash = chromeHash * 31 + (curSide?.title?.hashCode() ?: 0)
         chromeHash = chromeHash * 31 + (activeTopic?.hashCode() ?: 0)
         chromeHash = chromeHash * 31 + conv.memberBotIds.hashCode()
-        chromeHash = chromeHash * 31 + modelCfg.providerName.hashCode()
-        chromeHash = chromeHash * 31 + modelCfg.modelName.hashCode()
-        chromeHash = chromeHash * 31 + modelCfg.reasoningEffort.ordinal
+        chromeHash = chromeHash * 31 + (modelCfg?.providerName?.hashCode() ?: 0)
+        chromeHash = chromeHash * 31 + (modelCfg?.modelName?.hashCode() ?: 0)
+        chromeHash = chromeHash * 31 + (modelCfg?.reasoningEffort?.ordinal ?: -1)
         chromeHash = chromeHash * 31 + stagedAttachments.size
         chromeHash = chromeHash * 31 + (replyingToBubble?.id?.hashCode() ?: 0)
         val chromeSig = chromeHash.toLong()
@@ -2045,16 +2174,16 @@ class BotChatDetailView(
             }
 
             if (isDockedTab) {
-                backBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
+                backBtn.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
                 backIcon.setImageDrawable(AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary, dpF(1.9f)))
             } else {
-                backBtn.applyLiquidGlass(p.isDark, dpF(22f), elevationDp = 6f)
+                backBtn.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
                 backIcon.setImageDrawable(AppIconDrawable(AppIcon.BACK, p.textPrimary, dpF(2.0f)))
             }
-            moreBtn.applyLiquidGlass(p.isDark, dpF(22f), elevationDp = 6f)
+            moreBtn.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
             moreIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_DOTS, p.textPrimary, dpF(1.85f)))
 
-            headerIdentityCapsule.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 6f)
+            headerIdentityCapsule.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION)
             val liveStatus = resolveHeaderLiveStatus(conv)
             val targetMood = resolveHeaderAvatarMood(conv)
             if (conv.kind == BotConvKind.GROUP) {
@@ -2081,9 +2210,8 @@ class BotChatDetailView(
                             scaleType = ImageView.ScaleType.FIT_XY
                             setImageDrawable(fresh)
                             contentDescription = L("点按戳一戳 ${bot.name}", "Tap to poke ${bot.name}")
-                            setOnClickListener { v ->
+                            setOnClickListener { _ ->
                                 if (!isReduceMotionEnabled(context)) {
-                                    HapticsEngine.reactionPopPulse(v)
                                     fresh.playRandomFunAction()
                                     startHeaderPresenceAnim()
                                 }
@@ -2144,8 +2272,8 @@ class BotChatDetailView(
                         .scaleX(1f)
                         .scaleY(1f)
                         .alpha(1f)
-                        .setDuration(180L)
-                        .setInterpolator(DecelerateInterpolator(1.6f))
+                        .setDuration(MiloMotion.STANDARD_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
                         .start()
                 }
             } else {
@@ -2174,11 +2302,13 @@ class BotChatDetailView(
             composerCard.setColors(p.composerBg, p.border)
             plusIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.9f)))
 
-            inlineModelTrigger.background = roundedBg(p.bgElevated, dpF(14f))
-            inlineModelTrigger.logoView.setImageDrawable(ProviderLogoDrawable(modelCfg.providerName, p.textPrimary))
-            inlineModelTrigger.labelView.text = AppStore.composerModelTriggerText(modelCfg)
-            inlineModelTrigger.labelView.setTextColor(p.textPrimary)
-            inlineModelTrigger.chevronView.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_DOWN, p.textMuted, dpF(1.8f)))
+            if (modelCfg != null) {
+                inlineModelTrigger.background = roundedBg(p.bgElevated, dpF(14f))
+                inlineModelTrigger.logoView.setImageDrawable(ProviderLogoDrawable(modelCfg.providerName, p.textPrimary))
+                inlineModelTrigger.labelView.text = AppStore.composerModelTriggerText(modelCfg)
+                inlineModelTrigger.labelView.setTextColor(p.textPrimary)
+                inlineModelTrigger.chevronView.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_DOWN, p.textMuted, dpF(1.8f)))
+            }
 
             inputField.setTextColor(p.textPrimary)
             inputField.setHintTextColor(p.textMuted)
@@ -2203,6 +2333,7 @@ class BotChatDetailView(
 
         val jumpBubbleId = AppStore.consumePendingBotJumpBubbleId(conversationId)
         val msgs = conv.activeMessages().toList()
+        currentConvMuted = conv.isMuted
         // Muse-style tactile pop when a Bot reaction (e.g. 👀, 📌) newly appears on any bubble.
         val currentBotReactionKeys = HashSet<String>()
         for (m in msgs) {
@@ -2220,8 +2351,35 @@ class BotChatDetailView(
             val hasNewBotReaction = currentBotReactionKeys.any { it !in knownBotReactionKeys }
             knownBotReactionKeys.clear()
             knownBotReactionKeys.addAll(currentBotReactionKeys)
-            if (hasNewBotReaction && !conv.isMuted && isAttachedToWindow) {
+            if (hasNewBotReaction && !conv.isMuted && isAttachedToWindow && isShown) {
                 HapticsEngine.reactionPopPulse(recyclerView)
+            }
+        }
+        if (contextChanged || !hasSeededTurnHaptics) {
+            turnHapticOrchestrator.reset()
+            knownSeededBotBubbleIds.clear()
+            for (m in msgs) {
+                if (!m.isFromUser) {
+                    knownSeededBotBubbleIds.add(m.id)
+                    turnHapticOrchestrator.seedExistingTurn(buildBotTurnHapticSnapshot(m))
+                }
+            }
+            hasSeededTurnHaptics = true
+        } else {
+            for (m in msgs) {
+                if (m.isFromUser) continue
+                if (!turnHapticOrchestrator.isTracking(m.id)) {
+                    if (m.deliveryStatus == BotDeliveryStatus.REPLYING || m.id !in knownSeededBotBubbleIds) {
+                        knownSeededBotBubbleIds.add(m.id)
+                        turnHapticOrchestrator.trackTurn(
+                            turnId = m.id,
+                            preConnected = AppStore.hasRecentModelConnected(m.id),
+                        )
+                    }
+                }
+                if (turnHapticOrchestrator.isTracking(m.id)) {
+                    turnHapticOrchestrator.onTurnSnapshot(buildBotTurnHapticSnapshot(m))
+                }
             }
         }
         val jumpIdx = if (jumpBubbleId != null) msgs.indexOfFirst { it.id == jumpBubbleId } else -1
@@ -2236,10 +2394,6 @@ class BotChatDetailView(
             streamingDisplayedLen = when {
                 contextChanged -> streamingTail.text.length
                 streamingTail.text.isNotEmpty() -> {
-                    if (!conv.isMuted && lastHapticFirstTokenBubbleId != streamingTail.id) {
-                        lastHapticFirstTokenBubbleId = streamingTail.id
-                        HapticsEngine.messageAcceptedPulse(recyclerView)
-                    }
                     ChatScrollMath.computeNextStreamCursor(0, streamingTail.text, 8.33f)
                 }
                 else -> 0
@@ -2249,10 +2403,6 @@ class BotChatDetailView(
             if (streamingDisplayedLen > streamingTail.text.length) {
                 streamingDisplayedLen = streamingTail.text.length
             } else if (streamingDisplayedLen == 0 && streamingTail.text.isNotEmpty()) {
-                if (!conv.isMuted && lastHapticFirstTokenBubbleId != streamingTail.id) {
-                    lastHapticFirstTokenBubbleId = streamingTail.id
-                    HapticsEngine.messageAcceptedPulse(recyclerView)
-                }
                 streamingDisplayedLen = ChatScrollMath.computeNextStreamCursor(0, streamingTail.text, 8.33f)
             }
         }
@@ -2272,10 +2422,15 @@ class BotChatDetailView(
         updateListPadding()
 
         val prevCount = adapter.itemCount
+        val seqTriggeredEntry = lastConsumedBotEntryScrollSeq != AppStore.botEntryScrollSeq
+        lastConsumedBotEntryScrollSeq = AppStore.botEntryScrollSeq
+        val entryPin = forceBottomOnNextBind || seqTriggeredEntry
+        forceBottomOnNextBind = false
         val wasNearBottomBefore = !recyclerView.canScrollVertically(1)
         adapter.flashBubbleId = if (jumpIdx >= 0) jumpBubbleId else null
         adapter.submit(conv, msgs, forceImmediate = contextChanged || jumpIdx >= 0)
         if (jumpIdx >= 0) {
+            cancelBottomPinLatch()
             recyclerView.post {
                 (recyclerView.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(jumpIdx, dp(20f))
                 recyclerView.post {
@@ -2303,14 +2458,21 @@ class BotChatDetailView(
                 lastBubble.text.isEmpty() &&
                 lastBubble.thinkingText.isNullOrEmpty() &&
                 lastBubble.processSteps.isEmpty()
-            if (contextChanged || isUserSend || isFreshEmptyBotPlaceholder) {
+            val isColdOrEntryLoad = contextChanged || entryPin || prevCount <= 0
+            val needsFullBottomPin = ChatScrollMath.shouldFullPinToBottomOnBind(
+                itemCount = msgs.size,
+                hasTargetJump = false,
+                contextChanged = contextChanged,
+                forceEntryPin = entryPin,
+                previousItemCount = prevCount,
+                countGrew = countGrew,
+                lastItemIsFromUser = lastBubble?.isFromUser == true,
+                isFreshEmptyPlaceholder = isFreshEmptyBotPlaceholder,
+                userDetachedFromBottom = userDetachedFromBottomDuringStream,
+            )
+            if (needsFullBottomPin) {
                 userDetachedFromBottomDuringStream = false
             }
-            val needsFullBottomPin = msgs.isNotEmpty() && (
-                contextChanged ||
-                    isUserSend ||
-                    (!userDetachedFromBottomDuringStream && isFreshEmptyBotPlaceholder)
-                )
             val wasPinnedOrStreamingClose = wasNearBottomBefore || (isStreamingTail && isNearBottomPx(dp(72f)))
             val needsAnchoredFollow = msgs.isNotEmpty() &&
                 !needsFullBottomPin &&
@@ -2319,8 +2481,11 @@ class BotChatDetailView(
             if (needsFullBottomPin) {
                 val lm = recyclerView.layoutManager as? LinearLayoutManager
                 val lastVis = lm?.findLastVisibleItemPosition() ?: RecyclerView.NO_POSITION
-                if (contextChanged || isUserSend || (countGrew && lastVis < msgs.lastIndex - 1)) {
-                    recyclerView.scrollToPosition(msgs.lastIndex)
+                if (isColdOrEntryLoad) {
+                    entryBottomLatchDeadlineMs = SystemClock.uptimeMillis() + 550L
+                }
+                if (isColdOrEntryLoad || isUserSend || lastVis < msgs.lastIndex) {
+                    lm?.scrollToPositionWithOffset(msgs.lastIndex, ChatScrollMath.BOTTOM_PIN_OFFSET_PX)
                 }
                 requestSameFramePinToBottom(anchoredToTurn = false)
             } else if (needsAnchoredFollow) {
@@ -2464,7 +2629,6 @@ class BotChatDetailView(
                         }
                     }
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         if (isFailed) {
                             AppStore.retryAttachmentPreUpload(att)
                         } else {
@@ -2523,20 +2687,19 @@ class BotChatDetailView(
                         background = roundedBg(0xB3000000.toInt(), dpF(12f))
                         contentDescription = L("上传失败，点按重试", "Upload failed, tap to retry")
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             AppStore.retryAttachmentPreUpload(att)
                         }
                     }
                     retryOverlay.addView(
                         ImageView(context).apply {
                             layoutParams = LinearLayout.LayoutParams(dp(16f), dp(16f))
-                            setImageDrawable(AppIconDrawable(AppIcon.REFRESH, 0xFFFF6B6B.toInt(), dpF(2.1f)))
+                            setImageDrawable(AppIconDrawable(AppIcon.REFRESH, p.danger, dpF(2.1f)))
                         },
                     )
                     retryOverlay.addView(
                         TextView(context).apply {
                             text = L("重试", "Retry")
-                            textSize = 10f
+                            textSize = MiloTypography.BADGE
                             typeface = fontMedium
                             setTextColor(0xFFFFFFFF.toInt())
                         },
@@ -2544,7 +2707,7 @@ class BotChatDetailView(
                     card.addView(retryOverlay, FrameLayout.LayoutParams(thumbSize, thumbSize))
                 } else if (isUploaded) {
                     val okBadge = FrameLayout(context).apply {
-                        background = roundedBg(0xFF16A34A.toInt(), dpF(8f))
+                        background = roundedBg(p.success, dpF(8f))
                         contentDescription = L("已上传", "Uploaded")
                         addView(
                             ImageView(context).apply {
@@ -2575,7 +2738,6 @@ class BotChatDetailView(
                         },
                     )
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         AppStore.cancelAttachmentPreUpload(att.id)
                         stagedAttachments.removeAll { s -> s.id == att.id }
                         rebuildAttachmentStrip()
@@ -2607,7 +2769,6 @@ class BotChatDetailView(
                         strokeColor = if (isFailed) p.danger else p.borderStrong,
                     )
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         if (isFailed) {
                             AppStore.retryAttachmentPreUpload(att)
                         } else {
@@ -2651,7 +2812,7 @@ class BotChatDetailView(
                     textCol.addView(
                         TextView(context).apply {
                             text = sub
-                            textSize = 10.5f
+                            textSize = MiloTypography.BADGE
                             typeface = fontRegular
                             setTextColor(if (isFailed) p.danger else p.textMuted)
                             maxLines = 1
@@ -2666,7 +2827,7 @@ class BotChatDetailView(
                         ImageView(context).apply {
                             layoutParams = LinearLayout.LayoutParams(dp(12f), dp(12f)).apply { marginStart = dp(4f) }
                             contentDescription = L("已上传", "Uploaded")
-                            setImageDrawable(AppIconDrawable(AppIcon.CHECK, if (p.isDark) 0xFF34D399.toInt() else 0xFF16A34A.toInt(), dpF(2.1f)))
+                            setImageDrawable(AppIconDrawable(AppIcon.CHECK, p.success, dpF(2.1f)))
                         },
                     )
                 } else if (isFailed) {
@@ -2689,7 +2850,6 @@ class BotChatDetailView(
                         }
                         setImageDrawable(AppIconDrawable(AppIcon.CLOSE, if (isFailed) p.danger else p.textMuted, dpF(1.85f)))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             AppStore.cancelAttachmentPreUpload(att.id)
                             stagedAttachments.removeAll { s -> s.id == att.id }
                             rebuildAttachmentStrip()
@@ -2736,7 +2896,6 @@ class BotChatDetailView(
             setPadding(dp(11f), dp(6f), dp(12f), dp(6f))
             applyLiquidGlass(p.isDark, dpF(15f), elevationDp = if (active) 5.5f else 2.5f)
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 onTap()
             }
         }
@@ -2880,7 +3039,7 @@ class BotChatDetailView(
         if (sideIdx < 0) return
         cancelSideChatDragImmediate()
         pillView.parent?.requestDisallowInterceptTouchEvent(true)
-        HapticsEngine.contextMenuPop(pillView)
+        HapticsEngine.longPressActivate(pillView)
 
         val selfLoc = IntArray(2)
         getLocationOnScreen(selfLoc)
@@ -2945,8 +3104,8 @@ class BotChatDetailView(
             .alpha(1f)
             .scaleX(1f)
             .scaleY(1f)
-            .setDuration(165L)
-            .setInterpolator(DecelerateInterpolator(1.6f))
+            .setDuration(MiloMotion.QUICK_MS)
+            .setInterpolator(MiloMotion.EASE_OUT)
             .start()
     }
 
@@ -2997,16 +3156,16 @@ class BotChatDetailView(
                         trashIcon.setImageDrawable(AppIconDrawable(AppIcon.TRASH, Color.WHITE, dpF(2.2f)))
                         trashLabel.text = L("松手删除", "Release to delete")
                         trashLabel.setTextColor(p.danger)
-                        trashCircle.animate().scaleX(1.18f).scaleY(1.18f).setDuration(130L).start()
-                        floating.animate().scaleX(0.88f).scaleY(0.88f).alpha(0.82f).setDuration(130L).start()
+                        trashCircle.animate().scaleX(1.18f).scaleY(1.18f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
+                        floating.animate().scaleX(0.88f).scaleY(0.88f).alpha(0.82f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                     } else {
-                        HapticsEngine.selectionTick(this)
+                        HapticsEngine.gestureDetent(this)
                         trashCircle.background = roundedBg(p.bgSurface, dpF(36f), dp(1.5f).coerceAtLeast(1), p.danger)
                         trashIcon.setImageDrawable(AppIconDrawable(AppIcon.TRASH, p.danger, dpF(2.15f)))
                         trashLabel.text = L("拖入删除", "Drag here to delete")
                         trashLabel.setTextColor(p.textSecondary)
-                        trashCircle.animate().scaleX(1f).scaleY(1f).setDuration(130L).start()
-                        floating.animate().scaleX(1.08f).scaleY(1.08f).alpha(1f).setDuration(130L).start()
+                        trashCircle.animate().scaleX(1f).scaleY(1f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
+                        floating.animate().scaleX(1.08f).scaleY(1.08f).alpha(1f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                     }
                 }
 
@@ -3051,7 +3210,7 @@ class BotChatDetailView(
                             }
                             dragCurrentIdx = targetIdx
                             dragOrderDirty = true
-                            HapticsEngine.selectionTick(this)
+                            HapticsEngine.gestureDetent(this)
                             row.post {
                                 for (idx in oldChildViews.indices) {
                                     val v = oldChildViews[idx]
@@ -3059,7 +3218,7 @@ class BotChatDetailView(
                                     val dx = (oldLefts.getOrElse(idx + 1) { v.left } - v.left).toFloat()
                                     if (kotlin.math.abs(dx) > 1f) {
                                         v.translationX += dx
-                                        v.animate().translationX(0f).setDuration(150L).setInterpolator(DecelerateInterpolator(1.6f)).start()
+                                        v.animate().translationX(0f).setDuration(MiloMotion.QUICK_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                                     }
                                 }
                             }
@@ -3107,7 +3266,8 @@ class BotChatDetailView(
             .alpha(0f)
             .scaleX(0.65f)
             .scaleY(0.65f)
-            .setDuration(140L)
+            .setDuration(MiloMotion.PRESS_UP_MS)
+            .setInterpolator(MiloMotion.EASE_OUT)
             .withEndAction {
                 if (dragSideChat == null) {
                     trashDropWrap.visibility = View.GONE
@@ -3119,7 +3279,7 @@ class BotChatDetailView(
         if (delete && !hasUserHistory && floating != null) {
             dragFloatingPill = null
             dragSourcePillView = null
-            HapticsEngine.confirmAction(this)
+            HapticsEngine.gestureDetent(this)
             val selfLoc = IntArray(2)
             getLocationOnScreen(selfLoc)
             val trashLoc = IntArray(2)
@@ -3132,7 +3292,8 @@ class BotChatDetailView(
                 .scaleX(0.25f)
                 .scaleY(0.25f)
                 .alpha(0f)
-                .setDuration(160L)
+                .setDuration(MiloMotion.QUICK_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .withEndAction { removeView(floating) }
                 .start()
             AppStore.deleteBotSideChat(convId, side.id)
@@ -3164,7 +3325,7 @@ class BotChatDetailView(
             val targetY = (srcLoc[1] - selfLoc[1]).toFloat()
             val startX = floating.translationX
             val startY = floating.translationY
-            floating.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(150L).start()
+            floating.animate().scaleX(1f).scaleY(1f).alpha(1f).setDuration(MiloMotion.QUICK_MS).setInterpolator(MiloMotion.EASE_OUT).start()
             dragReturnSpringX?.stop()
             dragReturnSpringY?.stop()
             dragReturnSpringX = ChoreographerSpringAnimator(
@@ -3235,15 +3396,34 @@ class BotChatDetailView(
                 refreshComposerActionVisuals()
             }
         }
+        unsubscribeTurnPhase?.invoke()
+        unsubscribeTurnPhase = AppStore.subscribeTurnPhase { ev ->
+            if (ev.targetType != "bot" || ev.phase != "connected" || ev.bubbleId.isBlank()) return@subscribeTurnPhase
+            if (!isAttachedToWindow || !isShown || currentConvId.isEmpty()) return@subscribeTurnPhase
+            val conv = AppStore.botConversations.firstOrNull { it.id == currentConvId } ?: return@subscribeTurnPhase
+            if (conv.isMuted || ev.botConvId != conv.id) return@subscribeTurnPhase
+            val curTopic = conv.activeTopicId.orEmpty()
+            val curSide = conv.activeSideChatId.orEmpty()
+            if (ev.topicId != curTopic || ev.sideChatId != curSide) return@subscribeTurnPhase
+            knownSeededBotBubbleIds.add(ev.bubbleId)
+            turnHapticOrchestrator.trackTurn(ev.bubbleId, preConnected = true)
+        }
     }
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        if (changedView === this && visibility != View.VISIBLE) {
+        if (!isShown) {
             removeCallbacks(hardwareImeFallbackRunnable)
             cancelSideChatDragImmediate()
             stopStreamPacer()
             stopHeaderPresenceAnim()
+        } else {
+            if (activeHeaderAvatarDrawable?.isAnimating == true) {
+                startHeaderPresenceAnim()
+            }
+            if (pendingPinBottomOnPreDraw) {
+                recyclerView.invalidate()
+            }
         }
     }
 
@@ -3251,10 +3431,15 @@ class BotChatDetailView(
         super.onDetachedFromWindow()
         unsubscribeUploadState?.invoke()
         unsubscribeUploadState = null
+        unsubscribeTurnPhase?.invoke()
+        unsubscribeTurnPhase = null
+        turnHapticOrchestrator.reset()
+        hasSeededTurnHaptics = false
+        knownSeededBotBubbleIds.clear()
         removeCallbacks(hardwareImeFallbackRunnable)
         cancelSideChatDragImmediate()
         fallbackAnimator?.cancel()
-        detachPinPreDrawListener()
+        cancelBottomPinLatch()
         stopStreamPacer()
         stopHeaderPresenceAnim()
         headerEmojiView.animate().cancel()
@@ -3369,7 +3554,6 @@ class BotChatDetailView(
                             applySoftShadow(this, 2f)
                             contentDescription = L("让 ${m.name} 回复上一条消息", "Ask ${m.name} to reply to the last message")
                             setOnClickListener {
-                                HapticsEngine.confirmAction(it)
                                 dismissedMentionHintBubbleId = last.id
                                 AppStore.sendBotConversationMessage(conv.id, "@${m.name} ${last.text}")
                             }
@@ -3408,7 +3592,6 @@ class BotChatDetailView(
                             background = roundedBg(p.accentSoft, dpF(16f))
                             contentDescription = L("让全体成员回复上一条消息", "Ask all members to reply to the last message")
                             setOnClickListener {
-                                HapticsEngine.confirmAction(it)
                                 dismissedMentionHintBubbleId = last.id
                                 AppStore.sendBotConversationMessage(conv.id, "@全体 ${last.text}")
                             }
@@ -3421,7 +3604,6 @@ class BotChatDetailView(
                         FrameLayout(context).apply {
                             contentDescription = L("关闭点名提示", "Dismiss mention hint")
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 dismissedMentionHintBubbleId = last.id
                                 rebuildPromptBand(conv)
                                 updateListPadding()
@@ -3463,7 +3645,6 @@ class BotChatDetailView(
                     background = roundedBg(p.bgSurface, dpF(13f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                     applySoftShadow(this, 3f)
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         BotSheets.showPromptQueueSheet(context, conv.id)
                     }
                 },
@@ -3500,8 +3681,8 @@ class BotChatDetailView(
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(6f), dp(6f), dp(6f), dp(6f))
-                background = roundedBg(p.bgSurface, dpF(20f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
-                applySoftShadow(this, 16f)
+                background = roundedBg(p.bgSurface, dpF(MiloRadius.LG), dp(0.5f).coerceAtLeast(1), p.borderStrong)
+                applySoftShadow(this, 16f, p.isDark)
             }
             fun addMediaRow(icon: AppIcon, label: String, action: ComposerMediaAction) {
                 val row = LinearLayout(context).apply {
@@ -3509,7 +3690,6 @@ class BotChatDetailView(
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(12f), dp(11f), dp(12f), dp(11f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         val requester = onRequestComposerMedia
                         awaitingMedia = requester != null
                         dismiss()
@@ -3615,7 +3795,6 @@ class BotChatDetailView(
                     setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
                     background = roundedBg(if (active) p.accentSoft else Color.TRANSPARENT, dpF(12f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         AppStore.setGroupDiscussionMode(conv.id, mode)
                         dismiss()
                     }
@@ -3661,7 +3840,6 @@ class BotChatDetailView(
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10f), dp(9.5f), dp(10f), dp(9.5f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dismiss()
                         onTap()
                     }
@@ -3836,10 +4014,7 @@ class BotChatDetailView(
                             background = if (active) roundedBg(p.accentSoft, dpF(18f)) else null
                             contentDescription = L("表情表态 $emoji", "React with $emoji")
                             setOnClickListener {
-                                if (active) {
-                                    HapticsEngine.selectionTick(it)
-                                } else {
-                                    HapticsEngine.reactionPopPulse(it)
+                                if (!active) {
                                     if (!item.isFromUser && emoji in setOf("👍", "❤️", "🔥")) {
                                         val reactAct = if (emoji == "❤️") BotAvatarAction.LOVE_SWOON else BotAvatarAction.GIGGLE_SHIVER
                                         triggerHeaderAvatarBurst(reactAct, 1.85f)
@@ -3875,7 +4050,6 @@ class BotChatDetailView(
                     gravity = Gravity.CENTER
                     setPadding(dp(4f), dp(8f), dp(4f), dp(8f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dismiss()
                         onTap()
                     }
@@ -3942,7 +4116,7 @@ class BotChatDetailView(
             if (conv.isInSideChat && rawPayload.isNotBlank()) {
                 addAction(AppIcon.FILE, L("记入记忆", "Save Memory")) {
                     if (AppStore.distillSideChatBubbleToMemory(conv.botId, rawPayload)) {
-                        MiloToast.show(context, L("已提炼写入长期记忆 MEMORY.md", "Saved to long-term MEMORY.md"))
+                        MiloToast.show(context, L("已记入长期记忆", "Saved to long-term memory"))
                     } else {
                         MiloToast.show(context, L("该要点已在长期记忆中", "Already in long-term memory"))
                     }
@@ -3972,14 +4146,14 @@ class BotChatDetailView(
         multiSelectCancelBtn.visibility = View.VISIBLE
         multiSelectTitleCapsule.visibility = View.VISIBLE
         bottomComposerWrap.animate().cancel()
-        bottomComposerWrap.animate().alpha(0f).setDuration(140L).withEndAction {
+        bottomComposerWrap.animate().alpha(0f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).withEndAction {
             if (isMultiSelectMode) bottomComposerWrap.visibility = View.INVISIBLE
         }.start()
         multiSelectBar.translationY = -restDockBasePx().toFloat()
         multiSelectBar.visibility = View.VISIBLE
         multiSelectBar.alpha = 0f
         multiSelectBar.animate().cancel()
-        multiSelectBar.animate().alpha(1f).setDuration(160L).withEndAction(null).start()
+        multiSelectBar.animate().alpha(1f).setDuration(MiloMotion.QUICK_MS).setInterpolator(MiloMotion.EASE_OUT).withEndAction(null).start()
         refreshMultiSelectChrome()
         updateListPadding()
         updateScrollToBottomVisibility()
@@ -4001,7 +4175,7 @@ class BotChatDetailView(
         multiSelectBar.visibility = View.GONE
         bottomComposerWrap.animate().cancel()
         bottomComposerWrap.visibility = View.VISIBLE
-        bottomComposerWrap.animate().alpha(1f).setDuration(160L).withEndAction(null).start()
+        bottomComposerWrap.animate().alpha(1f).setDuration(MiloMotion.QUICK_MS).setInterpolator(MiloMotion.EASE_OUT).withEndAction(null).start()
         updateListPadding()
         updateScrollToBottomVisibility()
         syncBottomScrim()
@@ -4084,8 +4258,7 @@ class BotChatDetailView(
             multiSelectBar.addView(cell, LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f))
         }
 
-        addCell(AppIcon.FORWARD, L("转发", "Forward"), p.textPrimary) { v ->
-            HapticsEngine.selectionTick(v)
+        addCell(AppIcon.FORWARD, L("转发", "Forward"), p.textPrimary) { _ ->
             val ids = selectedBubblesInOrder().map { it.id }
             if (ids.isEmpty()) return@addCell
             BotSheets.showForwardSheet(context, currentConvId, ids) {
@@ -4112,7 +4285,6 @@ class BotChatDetailView(
             }
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("Milo", payload))
-            HapticsEngine.confirmAction(v)
             MiloToast.show(context, if (picked.size > 1) L("已复制 ${picked.size} 条消息", "Copied ${picked.size} messages") else L("已复制", "Copied"))
             exitMultiSelectMode()
         }
@@ -4139,10 +4311,50 @@ class BotChatDetailView(
     private inner class BubbleAdapter : RecyclerView.Adapter<BubbleAdapter.Holder>() {
         private var conv: BotConversation? = null
         private var bubbles: List<BotChatBubble> = emptyList()
-        private var sigs: List<BotBubbleRenderSig> = emptyList()
+        private var sigs: MutableList<BotBubbleRenderSig> = ArrayList()
         var flashBubbleId: String? = null
 
-        private fun buildSigs(targetConv: BotConversation, list: List<BotChatBubble>): List<BotBubbleRenderSig> {
+        private fun buildSingleSig(
+            targetConv: BotConversation,
+            list: List<BotChatBubble>,
+            index: Int,
+            dark: Boolean,
+            bubbleColor: Int,
+            accentColor: Int,
+            scale: Float,
+            isGroup: Boolean,
+            lastUserBubbleId: String?,
+            latestBrowserBubbleId: String?,
+            lastNonMarkerIdx: Int,
+        ): BotBubbleRenderSig {
+            val item = list[index]
+            val sep = timeSeparatorForList(list, index)
+            val spk = if (item.isFromUser) {
+                null
+            } else {
+                item.speakerBotId?.let { AppStore.botById(it) } ?: AppStore.botById(targetConv.botId)
+            }
+            return BotBubbleRenderSig.fromBubble(
+                item = item,
+                isLatestUserBubble = item.isFromUser && item.id == lastUserBubbleId,
+                takeoverSuperseded = item.takeoverCard?.isBrowserTakeover == true &&
+                    (item.id != latestBrowserBubbleId || index < lastNonMarkerIdx),
+                timeSeparator = sep,
+                multiSelect = isMultiSelectMode,
+                checked = item.id in selectedBubbleIds,
+                isDark = dark,
+                isEnglish = MiloL10n.isEnglish,
+                fontScale = scale,
+                userBubbleColor = bubbleColor,
+                accentColor = accentColor,
+                isGroup = isGroup,
+                speakerName = spk?.name,
+                speakerStyle = spk?.avatarStyle?.name,
+                speakerColor = spk?.avatarColor,
+            )
+        }
+
+        private fun buildSigs(targetConv: BotConversation, list: List<BotChatBubble>): MutableList<BotBubbleRenderSig> {
             val pal = AppStore.palette
             val dark = pal.isDark
             val bubbleColor = pal.wechatBubbleOut
@@ -4152,31 +4364,24 @@ class BotChatDetailView(
             val lastUserBubbleId = list.lastOrNull { it.isFromUser && !it.isContextResetMarker }?.id
             val latestBrowserBubbleId = list.lastOrNull { it.takeoverCard?.isBrowserTakeover == true && it.takeoverCard?.isResolved == false }?.id
             val lastNonMarkerIdx = list.indexOfLast { !it.isContextResetMarker }
-            return list.mapIndexed { index, item ->
-                val sep = timeSeparatorForList(list, index)
-                val spk = if (item.isFromUser) {
-                    null
-                } else {
-                    item.speakerBotId?.let { AppStore.botById(it) } ?: AppStore.botById(targetConv.botId)
+            return ArrayList<BotBubbleRenderSig>(list.size).apply {
+                for (index in list.indices) {
+                    add(
+                        buildSingleSig(
+                            targetConv = targetConv,
+                            list = list,
+                            index = index,
+                            dark = dark,
+                            bubbleColor = bubbleColor,
+                            accentColor = accentColor,
+                            scale = scale,
+                            isGroup = isGroup,
+                            lastUserBubbleId = lastUserBubbleId,
+                            latestBrowserBubbleId = latestBrowserBubbleId,
+                            lastNonMarkerIdx = lastNonMarkerIdx,
+                        ),
+                    )
                 }
-                BotBubbleRenderSig.fromBubble(
-                    item = item,
-                    isLatestUserBubble = item.isFromUser && item.id == lastUserBubbleId,
-                    takeoverSuperseded = item.takeoverCard?.isBrowserTakeover == true &&
-                        (item.id != latestBrowserBubbleId || index < lastNonMarkerIdx),
-                    timeSeparator = sep,
-                    multiSelect = isMultiSelectMode,
-                    checked = item.id in selectedBubbleIds,
-                    isDark = dark,
-                    isEnglish = MiloL10n.isEnglish,
-                    fontScale = scale,
-                    userBubbleColor = bubbleColor,
-                    accentColor = accentColor,
-                    isGroup = isGroup,
-                    speakerName = spk?.name,
-                    speakerStyle = spk?.avatarStyle?.name,
-                    speakerColor = spk?.avatarColor,
-                )
             }
         }
 
@@ -4186,23 +4391,107 @@ class BotChatDetailView(
         private var lastStreamMetaSig: Int = Int.MIN_VALUE
 
         fun patchStreamingBubble(bubbleId: String, displayedText: String): Boolean {
-            val idx = bubbles.indexOfLast { it.id == bubbleId }
+            val idx = if (bubbles.isNotEmpty() && bubbles[bubbles.lastIndex].id == bubbleId) {
+                bubbles.lastIndex
+            } else {
+                bubbles.indexOfLast { it.id == bubbleId }
+            }
             if (idx < 0 || idx >= displayedTexts.size) return false
             if (displayedTexts[idx] == displayedText) return false
             displayedTexts[idx] = displayedText
-            notifyItemChanged(idx, payloadBotStream)
+            val holder = recyclerView.findViewHolderForAdapterPosition(idx) as? Holder
+            if (holder != null) {
+                holder.bindStreamPayload(bubbles[idx], conv, displayedText)
+            } else {
+                notifyItemChanged(idx, payloadBotStream)
+            }
             return true
         }
 
         fun submit(conv: BotConversation, items: List<BotChatBubble>, forceImmediate: Boolean = false) {
+            val p = AppStore.palette
+            val nextMetaSig = (((if (p.isDark) 1 else 0) * 31 + AppStore.chatFontScale.ordinal) * 31 +
+                (if (isMultiSelectMode) 1 else 0)) * 31 + (if (MiloL10n.isEnglish) 1 else 0)
+
+            // In-place streaming tail fast-path: during active streaming ticks when the conversation,
+            // item count, theme/font/multiselect meta, and bubble IDs are unchanged, update ONLY the
+            // streaming bubble in-place — completely skipping O(N) buildSigs + DiffUtil.calculateDiff!
+            if (!forceImmediate &&
+                AppStore.isDispatchingStreamingTick &&
+                this.conv?.id == conv.id &&
+                bubbles.isNotEmpty() &&
+                bubbles.size == items.size &&
+                sigs.size == items.size &&
+                displayedTexts.size == items.size &&
+                lastStreamMetaSig == nextMetaSig &&
+                !isMultiSelectMode &&
+                flashBubbleId == null
+            ) {
+                val targetBubbleId = AppStore.lastStreamingBotBubbleId
+                val targetIdx = when {
+                    targetBubbleId != null && bubbles[bubbles.lastIndex].id == targetBubbleId -> bubbles.lastIndex
+                    targetBubbleId != null -> bubbles.indexOfLast { it.id == targetBubbleId }
+                    else -> bubbles.lastIndex
+                }
+                if (targetIdx >= 0 &&
+                    bubbles[targetIdx].id == items[targetIdx].id &&
+                    bubbles[0].id == items[0].id &&
+                    !items[targetIdx].isFromUser
+                ) {
+                    val newSig = buildSingleSig(
+                        targetConv = conv,
+                        list = items,
+                        index = targetIdx,
+                        dark = p.isDark,
+                        bubbleColor = p.wechatBubbleOut,
+                        accentColor = p.accent,
+                        scale = AppStore.chatFontScale.scaleFactor,
+                        isGroup = conv.kind == BotConvKind.GROUP,
+                        lastUserBubbleId = null,
+                        latestBrowserBubbleId = null,
+                        lastNonMarkerIdx = items.lastIndex,
+                    )
+                    val newDisp = displayedTextForBubble(items[targetIdx])
+                    val changeMode = BotBubbleDiffHelper.classifyChange(
+                        oldSig = sigs[targetIdx],
+                        newSig = newSig,
+                        oldDisplayedText = displayedTexts[targetIdx],
+                        newDisplayedText = newDisp,
+                        metaUnchanged = true,
+                        isFlashing = false,
+                    )
+                    this.conv = conv
+                    this.bubbles = items
+                    sigs[targetIdx] = newSig
+                    displayedTexts[targetIdx] = newDisp
+                    when (changeMode) {
+                        BotBubbleChangeMode.SAME -> return
+                        BotBubbleChangeMode.STREAM_IN_PLACE -> {
+                            val holder = recyclerView.findViewHolderForAdapterPosition(targetIdx) as? Holder
+                            if (holder != null) {
+                                holder.bindStreamPayload(items[targetIdx], conv, newDisp)
+                            } else {
+                                notifyItemChanged(targetIdx, payloadBotStream)
+                            }
+                            return
+                        }
+                        BotBubbleChangeMode.META_IN_PLACE -> {
+                            notifyItemChanged(targetIdx, payloadBubbleMeta)
+                            return
+                        }
+                        BotBubbleChangeMode.FULL_REBIND -> {
+                            notifyItemChanged(targetIdx)
+                            return
+                        }
+                    }
+                }
+            }
+
             val nextSigs = buildSigs(conv, items)
             val nextDisplayed = ArrayList<String>(items.size)
             for (item in items) {
                 nextDisplayed.add(displayedTextForBubble(item))
             }
-            val p = AppStore.palette
-            val nextMetaSig = (((if (p.isDark) 1 else 0) * 31 + AppStore.chatFontScale.ordinal) * 31 +
-                (if (isMultiSelectMode) 1 else 0)) * 31 + (if (MiloL10n.isEnglish) 1 else 0)
             if (forceImmediate || bubbles.isEmpty()) {
                 this.conv = conv
                 this.bubbles = items
@@ -4400,13 +4689,33 @@ class BotChatDetailView(
                 }
             }
 
+            private var lastDisabledMdTags: Array<Any?> = emptyArray()
+
             private fun disableChildTextLongClick(view: View) {
-                view.isLongClickable = false
+                if (view.isLongClickable) {
+                    view.isLongClickable = false
+                }
                 if (view is ViewGroup) {
                     for (i in 0 until view.childCount) {
                         disableChildTextLongClick(view.getChildAt(i))
                     }
                 }
+            }
+
+            /** Disables long-click only on Markdown child views whose unit tag changed since last tick. */
+            private fun disableChangedMdChildrenLongClick(mdCol: LinearLayout) {
+                val count = mdCol.childCount
+                val prev = lastDisabledMdTags
+                val next = if (prev.size == count) prev else arrayOfNulls(count)
+                for (i in 0 until count) {
+                    val child = mdCol.getChildAt(i)
+                    val curTag = child.tag
+                    if (i >= prev.size || prev[i] !== curTag) {
+                        disableChildTextLongClick(child)
+                        next[i] = curTag
+                    }
+                }
+                lastDisabledMdTags = next
             }
 
             private fun attachBubbleLongPress(target: View, item: BotChatBubble, conv: BotConversation?) {
@@ -4420,7 +4729,7 @@ class BotChatDetailView(
                 }
                 target.isLongClickable = true
                 target.setOnLongClickListener { v ->
-                    HapticsEngine.contextMenuPop(v)
+                    HapticsEngine.longPressActivate(v)
                     val sx = if (lastDownRawX > 0f) lastDownRawX else {
                         val loc = IntArray(2)
                         v.getLocationOnScreen(loc)
@@ -4453,7 +4762,6 @@ class BotChatDetailView(
                     setPadding(dp(9f), dp(6f), dp(10f), dp(6f))
                     background = roundedBg(bgColor, dpF(10f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         val idx = bubbles.indexOfFirst { b -> b.id == quote.bubbleId }
                         if (idx >= 0) {
                             flashBubbleId = quote.bubbleId
@@ -4513,7 +4821,6 @@ class BotChatDetailView(
                             background = roundedBg(p.bgElevated, dpF(14f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                             applySoftShadow(this, 1.5f)
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 AttachmentMediaPreview.showFullScreenViewer(context, visualAtts, idx)
                             }
                             attachBubbleLongPress(this, item, conv)
@@ -4542,8 +4849,9 @@ class BotChatDetailView(
                             }
                             card.addView(playCircle, FrameLayout.LayoutParams(dp(34f), dp(34f), Gravity.CENTER))
                             val durPill = TextView(context).apply {
-                                textSize = 10.5f
+                                textSize = MiloTypography.BADGE
                                 typeface = android.graphics.Typeface.MONOSPACE
+                                fontFeatureSettings = "tnum"
                                 setTextColor(0xFFFFFFFF.toInt())
                                 setPadding(dp(6f), dp(2f), dp(6f), dp(2f))
                                 background = roundedBg(0xAE000000.toInt(), dpF(8f))
@@ -4612,7 +4920,6 @@ class BotChatDetailView(
                             )
                             setPadding(dp(10f), dp(6f), dp(11f), dp(6f))
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 AttachmentMediaPreview.openOrPreviewAttachment(context, att, visualAtts)
                             }
                             attachBubbleLongPress(this, item, conv)
@@ -4643,7 +4950,7 @@ class BotChatDetailView(
                             fileCol.addView(
                                 TextView(context).apply {
                                     text = meta
-                                    textSize = 10.5f
+                                    textSize = MiloTypography.BADGE
                                     typeface = fontRegular
                                     setTextColor(p.textMuted)
                                     maxLines = 1
@@ -4764,7 +5071,7 @@ class BotChatDetailView(
                             textColor = p.textPrimary,
                             scaleFactor = fontScale,
                         )
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.2f * fontScale)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, MiloTypography.CHAT_BODY * fontScale)
                         setTextColor(p.textPrimary)
                         ChatMarkdownRenderer.attachLinkTapSupport(this)
                     }
@@ -4777,13 +5084,15 @@ class BotChatDetailView(
                         container = existingMdCol,
                         text = displayText,
                         selectableText = false,
+                        streamingTailFade = true,
+                        pretokenizedBlocks = blocks,
                         onCopyCode = { code ->
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("code", code))
                             MiloToast.show(context, L("已复制代码", "Code copied"))
                         },
                     )
-                    disableChildTextLongClick(existingMdCol)
+                    disableChangedMdChildrenLongClick(existingMdCol)
                     return
                 }
 
@@ -4797,13 +5106,16 @@ class BotChatDetailView(
                     container = mdContainer,
                     text = displayText,
                     selectableText = false,
+                    streamingTailFade = true,
+                    pretokenizedBlocks = blocks,
                     onCopyCode = { code ->
                         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("code", code))
                         MiloToast.show(context, L("已复制代码", "Code copied"))
                     },
                 )
-                disableChildTextLongClick(mdContainer)
+                lastDisabledMdTags = emptyArray()
+                disableChangedMdChildrenLongClick(mdContainer)
                 if (insertIdx >= 0) {
                     col.removeViewAt(insertIdx)
                     col.addView(
@@ -4861,7 +5173,6 @@ class BotChatDetailView(
                 }
                 root.contentDescription = if (checked) L("已选中，点按取消", "Selected, tap to deselect") else L("未选中，点按选择", "Not selected, tap to select")
                 root.setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     toggleBubbleSelection(item.id)
                 }
                 root.isFocusable = false
@@ -4879,7 +5190,6 @@ class BotChatDetailView(
                     applySoftShadow(this, 1.5f)
                     layoutParams = LinearLayout.LayoutParams(minOf(maxWidthPx, dp(256f)), LayoutParams.WRAP_CONTENT)
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         BotSheets.showForwardRecordSheet(context, record)
                     }
                 }
@@ -5291,7 +5601,6 @@ class BotChatDetailView(
                                 setPadding(0, 0, 0, dp(6f))
                                 contentDescription = L("$traceTitle，点按展开", "$traceTitle, tap to expand")
                                 setOnClickListener {
-                                    HapticsEngine.selectionTick(it)
                                     AppStore.toggleProcessExpanded(conv.id, item.id)
                                 }
                             },
@@ -5326,11 +5635,11 @@ class BotChatDetailView(
                             textColor = p.textPrimary,
                             scaleFactor = fontScale,
                         )
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15.2f * fontScale)
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, MiloTypography.CHAT_BODY * fontScale)
                         typeface = fontRegular
                         applyReadableBodyStyle()
                         setTextColor(p.textPrimary)
-                        setLineSpacing(dpF(5f), 1f)
+                        setLineSpacing(dpF(6.2f), 1f)
                         maxWidth = maxBotContentW
                         ChatMarkdownRenderer.attachLinkTapSupport(this)
                     }
@@ -5349,12 +5658,15 @@ class BotChatDetailView(
                         container = mdContainer,
                         text = displayText,
                         selectableText = false,
+                        streamingTailFade = item.deliveryStatus == BotDeliveryStatus.REPLYING,
+                        pretokenizedBlocks = blocks,
                         onCopyCode = { code ->
                             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                             cm?.setPrimaryClip(ClipData.newPlainText("code", code))
                             MiloToast.show(context, L("已复制代码", "Code copied"))
                         },
                     )
+                    lastDisabledMdTags = emptyArray()
                     bubbleCol.addView(
                         mdContainer,
                         LinearLayout.LayoutParams(maxBotContentW, LinearLayout.LayoutParams.WRAP_CONTENT),
@@ -5373,7 +5685,6 @@ class BotChatDetailView(
                         setPadding(dp(10f), dp(8f), dp(10f), dp(8f))
                         background = roundedBg(p.bgElevated, dpF(11f), dp(0.5f).coerceAtLeast(1), p.border)
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             BotSheets.showRunDiffSheet(context, diff) { quote ->
                                 isVoiceHoldMode = false
                                 syncVoiceModeUi()
@@ -5457,7 +5768,6 @@ class BotChatDetailView(
                                 setPadding(dp(12f), dp(7.5f), dp(12f), dp(7.5f))
                                 background = roundedBg(p.textPrimary, dpF(10f))
                                 setOnClickListener {
-                                    HapticsEngine.confirmAction(it)
                                     AppStore.resolveBotApproval(conv.id, item.id, approve = true)
                                 }
                             },
@@ -5473,7 +5783,6 @@ class BotChatDetailView(
                                 setPadding(dp(12f), dp(7.5f), dp(12f), dp(7.5f))
                                 background = roundedBg(p.bgSurface, dpF(10f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                                 setOnClickListener {
-                                    HapticsEngine.destructiveWarning(it)
                                     AppStore.resolveBotApproval(conv.id, item.id, approve = false)
                                 }
                             },
@@ -5541,7 +5850,6 @@ class BotChatDetailView(
                                 )
                                 setOnClickListener {
                                     if (qc.selectedOption == null) {
-                                        HapticsEngine.confirmAction(it)
                                         AppStore.answerBotQuestion(conv.id, item.id, opt)
                                     }
                                 }
@@ -5620,7 +5928,6 @@ class BotChatDetailView(
                                     setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
                                     background = roundedBg(p.textPrimary, dpF(10f))
                                     setOnClickListener {
-                                        HapticsEngine.confirmAction(it)
                                         AppStore.resolveBotTakeover(conv.id, item.id)
                                     }
                                 },
@@ -5737,7 +6044,6 @@ class BotChatDetailView(
                         setPadding(dp(2f), 0, dp(4f), 0)
                         if (speaker != null) {
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 collapseIme()
                                 onOpenProfile(speaker.id)
                             }
@@ -5861,8 +6167,8 @@ class BotChatDetailView(
                         .scaleX(1f)
                         .scaleY(1f)
                         .alpha(1f)
-                        .setDuration(220L)
-                        .setInterpolator(OvershootInterpolator(2.1f))
+                        .setDuration(200L)
+                        .setInterpolator(OvershootInterpolator(1.4f))
                         .start()
                 } else {
                     slot.scaleX = 1f
@@ -5916,10 +6222,7 @@ class BotChatDetailView(
                         applySoftShadow(this, 3f)
                         contentDescription = L("表情回应 $emoji，点按切换", "Reaction $emoji, tap to toggle")
                         setOnClickListener {
-                            if (hasUser) {
-                                HapticsEngine.selectionTick(it)
-                            } else {
-                                HapticsEngine.reactionPopPulse(it)
+                            if (!hasUser) {
                                 if (emoji in setOf("👍", "❤️", "🔥")) {
                                     val reactAct = if (emoji == "❤️") BotAvatarAction.LOVE_SWOON else BotAvatarAction.GIGGLE_SHIVER
                                     triggerHeaderAvatarBurst(reactAct, 1.85f)
@@ -5951,7 +6254,6 @@ class BotChatDetailView(
                     background = roundedBg(p.danger, dpF(11f))
                     contentDescription = L("发送失败，点按重发", "Send failed, tap to resend")
                     setOnClickListener {
-                        HapticsEngine.confirmAction(it)
                         AppStore.resendFailedBotBubble(convId, bubbleId)
                     }
                 }
@@ -5984,7 +6286,6 @@ class BotChatDetailView(
                         setPadding(dp(10f), dp(4f), dp(4f), dp(4f))
                         contentDescription = L("重新生成这条回复", "Regenerate this reply")
                         setOnClickListener {
-                            HapticsEngine.confirmAction(it)
                             AppStore.retryBotReply(convId, item.id)
                         }
                     },
@@ -6001,7 +6302,6 @@ class BotChatDetailView(
                     setPadding(dp(10f), dp(7f), dp(10f), dp(7f))
                     background = roundedBg(if (onDarkBubble) 0x24FFFFFF else p.bgElevated, dpF(10f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         onLaunchMiniProgram(mpObj)
                     }
                 }
@@ -6077,7 +6377,6 @@ private class VoiceHoldCapsuleView(
             )
             return
         }
-        HapticsEngine.confirmAction(this)
         if (action == 2) onVoiceToTextEdit(clean) else onVoiceSent(clean)
     }
 
@@ -6110,7 +6409,7 @@ private class VoiceHoldCapsuleView(
                 completedFinalText = null
                 phaseRad = 0f
                 lastFrameNanos = 0L
-                HapticsEngine.confirmAction(this)
+                HapticsEngine.longPressActivate(this)
                 parent?.requestDisallowInterceptTouchEvent(true)
                 speechController.startListening(
                     onPartial = { partial ->
@@ -6156,7 +6455,7 @@ private class VoiceHoldCapsuleView(
                 val nextSlideEdit = (downY - event.y) > dpF(42f)
                 if (nextSlideEdit != isSlideToEdit) {
                     isSlideToEdit = nextSlideEdit
-                    HapticsEngine.selectionTick(this)
+                    HapticsEngine.gestureDetent(this)
                     invalidate()
                 }
                 return true
@@ -6636,7 +6935,6 @@ private class ExpandedBotTraceBoxView(context: Context) : LinearLayout(context) 
         setPadding(0, dp(2f), 0, dp(4f))
         setOnClickListener {
             if (boundConvId.isNotEmpty() && boundBubbleId.isNotEmpty()) {
-                HapticsEngine.selectionTick(it)
                 AppStore.toggleProcessExpanded(boundConvId, boundBubbleId)
             }
         }
@@ -6679,7 +6977,6 @@ private class ExpandedBotTraceBoxView(context: Context) : LinearLayout(context) 
         setPadding(0, dp(5f), dp(8f), 0)
         contentDescription = L("查看完整思考与执行日志", "View full thinking and execution log")
         setOnClickListener {
-            HapticsEngine.selectionTick(it)
             BotSheets.showProcessLogSheet(context, boundSteps, boundThinking.ifEmpty { null })
         }
     }

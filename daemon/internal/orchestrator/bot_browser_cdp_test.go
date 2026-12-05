@@ -9,6 +9,8 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -974,6 +976,13 @@ func TestUbuntuHeadlessChromeEnvSnapProfileAndSameSiteRedirect(t *testing.T) {
 	debDir := resolveEffectiveChromeProfileDirForOS("linux", "/home/ubuntu", "/usr/bin/google-chrome-stable", "/home/ubuntu/.milo/browser_profile")
 	if debDir != "/home/ubuntu/.milo/browser_profile" {
 		t.Fatalf("expected non-Snap Chrome to preserve ~/.milo/browser_profile, got %q", debDir)
+	}
+	// Ubuntu /usr/bin/chromium-browser shell wrapper invoking /snap/bin/chromium must also redirect.
+	wrapper := filepath.Join(t.TempDir(), "chromium-browser")
+	_ = os.WriteFile(wrapper, []byte("#!/bin/sh\nexec /snap/bin/chromium \"$@\"\n"), 0o755)
+	wrapDir := resolveEffectiveChromeProfileDirForOS("linux", "/home/ubuntu", wrapper, "/home/ubuntu/.milo/browser_profile")
+	if wrapDir != "/home/ubuntu/snap/chromium/common/milo_browser_profile" {
+		t.Fatalf("expected Snap wrapper script to redirect profile dir, got %q", wrapDir)
 	}
 
 	// Same-site SSO redirect preservation (e.g. mail.qq.com -> xui.ptlogin2.qq.com).

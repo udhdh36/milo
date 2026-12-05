@@ -22,7 +22,7 @@
 <p>
   <a href="https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-Promo-ZH-60fps.mp4"><b>🎬 点击播放 / 下载 92 秒中文终版 60 帧有声宣传片（MP4）</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/udhdh36/milo/releases/tag/v2.35.8"><b>📦 下载各系统安装包（v2.35.8）</b></a>
+  <a href="https://github.com/udhdh36/milo/releases/tag/v2.35.10"><b>📦 下载各系统安装包（v2.35.10）</b></a>
 </p>
 
 </div>
@@ -40,17 +40,17 @@
 
 ---
 
-## 📥 一键下载安装（v2.35.8）
+## 📥 一键下载安装（v2.35.10）
 
 不需要敲复杂命令，按你的设备直接点对应链接下载安装就能用：
 
 | 你的设备 | 直接下载 | 一句话说明 |
 | :--- | :--- | :--- |
-| **Android 手机** | [**Milo-v2.35.8.apk**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-v2.35.8.apk) | 安卓手机直接安装，扫一下电脑上的二维码就能连上 |
-| **macOS 电脑** | [**Milo-v2.35.8-macos-universal.dmg**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-v2.35.8-macos-universal.dmg) | 苹果 M 系列芯片与 Intel 电脑通用，拖进「应用程序」打开即用（已自带后台服务） |
-| **Linux 桌面电脑** | [**Milo-v2.35.8-linux-amd64.deb**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-v2.35.8-linux-amd64.deb) · [**免安装版 .tar.gz**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-v2.35.8-linux-amd64.tar.gz) | Ubuntu / Debian 双击安装即可打开原生桌面客户端与后台服务 |
-| **Windows 电脑** | [**64 位版 (.zip)**](https://github.com/udhdh36/milo/releases/download/v2.35.8/milo-daemon-v2.35.8-windows-amd64.zip) · [**ARM 版 (.zip)**](https://github.com/udhdh36/milo/releases/download/v2.35.8/milo-daemon-v2.35.8-windows-arm64.zip) | 解压运行里面的 `milod.exe`，就能用手机远程连接你的 Windows 电脑 |
-| **Linux 云服务器** | [**amd64 (.tar.gz)**](https://github.com/udhdh36/milo/releases/download/v2.35.8/milo-daemon-v2.35.8-linux-amd64.tar.gz) · [**arm64 (.tar.gz)**](https://github.com/udhdh36/milo/releases/download/v2.35.8/milo-daemon-v2.35.8-linux-arm64.tar.gz) | 适合远程服务器、开发机或用来搭建你自己的私密中继 |
+| **Android 手机** | [**Milo-v2.35.10.apk**](https://github.com/udhdh36/milo/releases/download/v2.35.10/Milo-v2.35.10.apk) | 安卓手机直接安装，扫一下电脑上的二维码就能连上 |
+| **macOS 电脑** | [**Milo-v2.35.10-macos-universal.dmg**](https://github.com/udhdh36/milo/releases/download/v2.35.10/Milo-v2.35.10-macos-universal.dmg) | 苹果 M 系列芯片与 Intel 电脑通用，拖进「应用程序」打开即用（已自带后台服务） |
+| **Linux 桌面电脑** | [**Milo-v2.35.10-linux-amd64.deb**](https://github.com/udhdh36/milo/releases/download/v2.35.10/Milo-v2.35.10-linux-amd64.deb) · [**免安装版 .tar.gz**](https://github.com/udhdh36/milo/releases/download/v2.35.10/Milo-v2.35.10-linux-amd64.tar.gz) | Ubuntu / Debian 双击安装即可打开原生桌面客户端与后台服务 |
+| **Windows 电脑** | [**64 位版 (.zip)**](https://github.com/udhdh36/milo/releases/download/v2.35.10/milo-daemon-v2.35.10-windows-amd64.zip) · [**ARM 版 (.zip)**](https://github.com/udhdh36/milo/releases/download/v2.35.10/milo-daemon-v2.35.10-windows-arm64.zip) | 解压运行里面的 `milod.exe`，就能用手机远程连接你的 Windows 电脑 |
+| **Linux 云服务器** | [**amd64 (.tar.gz)**](https://github.com/udhdh36/milo/releases/download/v2.35.10/milo-daemon-v2.35.10-linux-amd64.tar.gz) · [**arm64 (.tar.gz)**](https://github.com/udhdh36/milo/releases/download/v2.35.10/milo-daemon-v2.35.10-linux-arm64.tar.gz) | 适合远程服务器、开发机或用来搭建你自己的私密中继 |
 | **60 帧完整有声宣传片** | [**中文终版 MP4**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-Promo-ZH-60fps.mp4) · [**英文终版 MP4**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-Promo-EN-60fps.mp4) | 92 秒完整配乐视频，一口气演示全部 25 项核心功能 |
 
 ---
@@ -135,7 +135,7 @@
 ## 🚀 新手三步上手
 
 1. **在电脑上打开 Milo**：下载上面对应你电脑系统的安装包（Mac 打开 `.dmg` 拖进应用程序运行；Ubuntu 安装 `.deb`；Windows 解压运行 `milod.exe`）。
-2. **在手机上装好 App**：安卓手机下载安装 `Milo-v2.35.8.apk`。
+2. **在手机上装好 App**：安卓手机下载安装 `Milo-v2.35.10.apk`。
 3. **扫一下二维码就能聊**：在电脑端设置里点「配对手机设备」亮出二维码，拿手机扫一下就自动完成加密连接，马上开始使用。
 
 ---

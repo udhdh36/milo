@@ -14,19 +14,19 @@ private var standaloneStarterCards: [StarterCardItem] {
         StarterCardItem(
             id: "c1",
             icon: .CODE,
-            title: L("重构与审查当前分支代码改动", "Review & refactor current branch changes"),
+            title: L("审查当前改动", "Review current changes"),
             prompt: L("请帮我审查当前工作区改动，检查潜在并发问题并给出精简重构方案。", "Please review the current workspace changes, check for concurrency issues, and propose a clean refactor.")
         ),
         StarterCardItem(
             id: "c2",
             icon: .PLAN,
-            title: L("先制定分步实现计划再动手修改", "Draft a step-by-step plan before editing"),
+            title: L("先制定计划", "Draft a plan first"),
             prompt: L("/plan 为桌面端 Diff 审查面板设计状态模型并拆解实施步骤", "/plan Design the state model for the desktop diff review pane and break down implementation steps")
         ),
         StarterCardItem(
             id: "c3",
             icon: .USERS,
-            title: L("启动多 Agent 并行排查与验证", "Launch multi-agent parallel audit & verification"),
+            title: L("多 Agent 排查", "Multi-agent audit"),
             prompt: L("/agents 拆分子代理并行检查大字号排版、单测覆盖率与状态一致性", "/agents Spawn subagents in parallel to check typography, test coverage, and state consistency")
         )
     ]
@@ -40,15 +40,6 @@ public struct ChatWorkspaceView: View {
     public let isDetachedWindow: Bool
     public let onOpenScheduleCreate: (String?) -> Void
 
-    @State private var draftText = ""
-    @State private var draftSessionId: String? = nil
-    @State private var draftFlushTask: Task<Void, Never>? = nil
-
-    @State private var showModelPopover = false
-    @State private var showContextPopover = false
-    @State private var showPlusPopover = false
-    @State private var showHostPopover = false
-    @State private var showProjectPopover = false
     @State private var forkRequest: (session: ChatSession, msgId: String?)? = nil
     @State private var creatingSectionForSession: ChatSession? = nil
     @State private var detachedCreateProjectMoveSessionId: String? = nil
@@ -65,10 +56,9 @@ public struct ChatWorkspaceView: View {
     @State private var activeMatchIndex = 0
     @State private var isFileDropTargeted = false
 
-    @State private var composerFocusTrigger: Int = 0
     @State private var userSendScrollTrigger: Int = 0
-    @State private var selectedSlashIndex: Int = 0
-    @State private var dismissedSlashDraft: String? = nil
+    @State private var starterPromptInjectSeq: Int = 0
+    @State private var starterPromptInjectText: String = ""
     @FocusState private var searchFocused: Bool
 
     public init(
@@ -84,35 +74,6 @@ public struct ChatWorkspaceView: View {
     }
 
     private var state: AppState { store.state }
-
-    private func syncDraft(for session: ChatSession?) {
-        if let prevId = draftSessionId, prevId != session?.id {
-            draftFlushTask?.cancel()
-            draftFlushTask = nil
-            store.updateComposerDraftText(sessionId: prevId, viewingProjId: nil, text: draftText)
-        }
-        if draftSessionId != session?.id {
-            draftSessionId = session?.id
-            draftText = session?.draftText ?? ""
-            editingMsgId = nil
-        }
-    }
-
-    private func setDraft(_ newValue: String, sessionId: String) {
-        draftText = newValue
-        draftFlushTask?.cancel()
-        draftFlushTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled else { return }
-            store.updateComposerDraftText(sessionId: sessionId, viewingProjId: nil, text: newValue)
-        }
-    }
-
-    private func flushDraftNow(sessionId: String) {
-        draftFlushTask?.cancel()
-        draftFlushTask = nil
-        store.updateComposerDraftText(sessionId: sessionId, viewingProjId: nil, text: draftText)
-    }
 
     private func searchMatchedIds(in session: ChatSession) -> [String] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -135,7 +96,6 @@ public struct ChatWorkspaceView: View {
                 let isolationMode = store.getSessionIsolationMode(session.id)
                 let subagents = store.subagentsForParent(session.id)
                 let parentSession = store.parentSessionFor(session)
-                let finishedSubs = store.countFinishedSubagents(subagents)
                 let diffCount = project.map { Set($0.diffFiles.map(\.path)).count } ?? ((session.diffAdded + session.diffRemoved) > 0 ? 1 : 0)
                 let isReadOnly = session.isLocked || session.isArchived
 
@@ -151,7 +111,7 @@ public struct ChatWorkspaceView: View {
                     HStack(spacing: 10) {
                         MiloIconView(.ARCHIVE, size: 14)
                             .foregroundStyle(palette.warning)
-                        Text(L("此会话已归档，当前处于只读查看模式", "This chat is archived and currently read-only"))
+                        Text(L("已归档 · 只读", "Archived · Read-only"))
                             .font(.system(size: MiloTypography.sm))
                             .foregroundStyle(palette.textSecondary)
                         Spacer()
@@ -168,7 +128,7 @@ public struct ChatWorkspaceView: View {
                     HStack(spacing: 10) {
                         MiloIconView(.LOCK, size: 14)
                             .foregroundStyle(palette.accent)
-                        Text(L("此会话已锁定保护，禁止发送或修改记录", "This chat is locked; sending and editing are disabled"))
+                        Text(L("已锁定 · 只读", "Locked · Read-only"))
                             .font(.system(size: MiloTypography.sm))
                             .foregroundStyle(palette.textSecondary)
                         Spacer()
@@ -185,10 +145,13 @@ public struct ChatWorkspaceView: View {
 
                 if searchOpen {
                     chatSearchBar(session: session)
+                        .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
+                let currentSessionId = session.id
                 ChatMessageStreamView(
-                    sessionId: session.id,
+                    palette: palette,
+                    sessionId: currentSessionId,
                     messages: session.messages,
                     forkedFromLabel: session.forkedFromLabel,
                     isRunning: session.isRunning,
@@ -207,22 +170,20 @@ public struct ChatWorkspaceView: View {
                     emptyGreetingRefreshSeq: store.emptyGreetingRefreshSeq,
                     editingMsgId: editingMsgId,
                     editDraft: $editDraft,
-                    scrollToBottomTrigger: userSendScrollTrigger,
+                    scrollToBottomTrigger: userSendScrollTrigger &+ store.chatEntryScrollSeq,
                     onPickStarterPrompt: { prompt in
-                        draftFlushTask?.cancel()
-                        draftFlushTask = nil
-                        draftText = prompt
-                        store.updateComposerDraftText(sessionId: session.id, viewingProjId: nil, text: prompt)
-                        composerFocusTrigger += 1
+                        starterPromptInjectText = prompt
+                        starterPromptInjectSeq &+= 1
                     },
                     onStartEdit: { msg in
-                        guard !isReadOnly else { return }
+                        let liveSess = store.state.sessions.first(where: { $0.id == currentSessionId })
+                        guard !(liveSess?.isLocked ?? isReadOnly), !(liveSess?.isArchived ?? false) else { return }
                         editingMsgId = msg.id
                         editDraft = msg.text
                     },
                     onCancelEdit: { editingMsgId = nil },
                     onCommitEdit: { msgId in
-                        store.editAndResendUserMessage(session.id, userMessageId: msgId, newText: editDraft)
+                        store.editAndResendUserMessage(currentSessionId, userMessageId: msgId, newText: editDraft)
                         editingMsgId = nil
                     },
                     onCopy: { text, toast in
@@ -231,63 +192,71 @@ public struct ChatWorkspaceView: View {
                         store.showToast(toast)
                     },
                     onOpenAttachment: { att in
-                        let siblings = session.messages.first(where: { $0.attachments.contains(where: { $0.id == att.id }) })?.attachments ?? [att]
+                        let liveMsgs = store.state.sessions.first(where: { $0.id == currentSessionId })?.messages ?? session.messages
+                        let siblings = liveMsgs.first(where: { $0.attachments.contains(where: { $0.id == att.id }) })?.attachments ?? [att]
                         let idx = siblings.firstIndex(where: { $0.id == att.id }) ?? 0
                         lightboxRequest = AttachmentLightboxRequest(attachments: siblings, initialIndex: idx)
                     },
                     onFork: { msgId in
-                        forkRequest = (session, msgId)
+                        let liveSess = store.state.sessions.first(where: { $0.id == currentSessionId }) ?? session
+                        forkRequest = (liveSess, msgId)
                     },
                     onRegenerate: { msgId in
-                        guard !isReadOnly else { return }
-                        store.regenerateAssistantMessage(session.id, assistantMessageId: msgId)
+                        let liveSess = store.state.sessions.first(where: { $0.id == currentSessionId })
+                        guard !(liveSess?.isLocked ?? isReadOnly), !(liveSess?.isArchived ?? false) else { return }
+                        store.regenerateAssistantMessage(currentSessionId, assistantMessageId: msgId)
                     },
                     onDelete: { msgId in
-                        guard !isReadOnly else { return }
-                        store.deleteChatMessage(session.id, messageId: msgId)
+                        let liveSess = store.state.sessions.first(where: { $0.id == currentSessionId })
+                        guard !(liveSess?.isLocked ?? isReadOnly), !(liveSess?.isArchived ?? false) else { return }
+                        store.deleteChatMessage(currentSessionId, messageId: msgId)
                     }
                 )
+                .equatable()
 
-                chatComposerDock(
+                ChatComposerDockView(
+                    store: store,
                     session: session,
                     project: project,
                     modelConfig: modelConfig,
                     isolationMode: isolationMode,
-                    subagents: subagents,
-                    finishedSubs: finishedSubs,
-                    diffCount: diffCount,
-                    isReadOnly: isReadOnly
+                    isReadOnly: isReadOnly,
+                    isDetachedWindow: isDetachedWindow,
+                    isFileDropTargeted: isFileDropTargeted,
+                    starterPromptInjectSeq: starterPromptInjectSeq,
+                    starterPromptInjectText: starterPromptInjectText,
+                    onOpenScheduleCreate: onOpenScheduleCreate,
+                    onOpenLightbox: { req in lightboxRequest = req },
+                    onOpenForkSheet: { sess, msgId in forkRequest = (sess, msgId) },
+                    onUserSentMessage: { userSendScrollTrigger += 1 }
                 )
             } else {
                 VStack(spacing: 14) {
                     Spacer()
                     MiloBrandEmblemView(size: 48, framed: true)
-                    Text(L("当前没有活跃对话", "No Active Conversation"))
+                    Text(L("暂无对话", "No Conversation"))
                         .font(.system(size: MiloTypography.lg, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
-                    Button(L("新建对话线程", "New Thread")) { store.openOrReuseBlankStandaloneSession() }
+                    Button(L("新对话", "New Chat")) { store.openOrReuseBlankStandaloneSession() }
                         .buttonStyle(.miloPlain)
                         .font(.system(size: MiloTypography.base, weight: .semibold))
-                        .foregroundStyle(palette.bgSurface)
+                        .foregroundStyle(palette.onAccent)
                         .padding(.horizontal, 18)
                         .frame(height: 40)
-                        .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                     Spacer()
                 }
             }
         }
         .background(palette.bgChat)
         .onAppear {
-            syncDraft(for: session)
             if let q = store.consumePendingInChatSearchQuery() {
                 searchQuery = q
                 searchOpen = true
             }
         }
         .onChange(of: session?.id) { _, _ in
-            syncDraft(for: session)
-            selectedSlashIndex = 0
-            dismissedSlashDraft = nil
+            editingMsgId = nil
             if let q = store.consumePendingInChatSearchQuery() {
                 searchQuery = q
                 searchOpen = true
@@ -299,26 +268,28 @@ public struct ChatWorkspaceView: View {
                 searchOpen = true
             }
         }
-        .onChange(of: draftText) { _, newValue in
-            selectedSlashIndex = 0
-            if dismissedSlashDraft != newValue {
-                dismissedSlashDraft = nil
-            }
-        }
         .onChange(of: store.chatSearchFocusRequestSeq) { _, _ in
             if session != nil && controlActiveState == .key {
                 searchOpen = true
                 searchFocused = true
             }
         }
-        .onDisappear {
-            if let sid = draftSessionId {
-                flushDraftNow(sessionId: sid)
-            }
-        }
         .onDrop(of: [.fileURL], isTargeted: $isFileDropTargeted) { providers in
             guard let session, !(session.isLocked || session.isArchived) else { return false }
             return handleDroppedFiles(providers, session: session)
+        }
+        .sheet(isPresented: Binding(get: { forkRequest != nil }, set: { if !$0 { forkRequest = nil } })) {
+            if let req = forkRequest {
+                ZStack {
+                    ForkSessionSheetView(store: store, session: req.session, upToMessageId: req.msgId) {
+                        forkRequest = nil
+                    }
+                    ToastOverlayView(store: store)
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
         }
         .sheet(item: $lightboxRequest) { req in
             AttachmentLightboxSheet(attachments: req.attachments, initialIndex: req.initialIndex) {
@@ -445,7 +416,7 @@ public struct ChatWorkspaceView: View {
                     .foregroundStyle(palette.textSecondary)
                     .padding(.horizontal, 10)
                     .frame(height: 26)
-                    .background(palette.bgElevated, in: Capsule())
+                    .background(palette.bgElevated, in: Capsule(style: .circular))
                 } else {
                     MiloPillButton(title: MiloL10n.localize(parentSession.title), icon: .BACK) {
                         store.selectSession(parentSession.id)
@@ -465,7 +436,7 @@ public struct ChatWorkspaceView: View {
                     .foregroundStyle(palette.textSecondary)
                     .padding(.horizontal, 10)
                     .frame(height: 26)
-                    .background(palette.bgElevated, in: Capsule())
+                    .background(palette.bgElevated, in: Capsule(style: .circular))
                 } else {
                     MiloPillButton(title: project.name, icon: .FOLDER) {
                         store.openProjectOverview(project.id, fromProjectsHub: false)
@@ -489,14 +460,16 @@ public struct ChatWorkspaceView: View {
                 .foregroundStyle(palette.textSecondary)
                 .padding(.horizontal, 10)
                 .frame(height: 26)
-                .background(palette.bgElevated, in: Capsule())
+                .background(palette.bgElevated, in: Capsule(style: .circular))
             }
 
             Spacer()
 
             if !session.messages.isEmpty || searchOpen {
                 MiloIconButton(icon: .SEARCH, isActive: searchOpen, helpText: L("在对话内搜索 (⌘F)", "Find in Chat (⌘F)")) {
-                    searchOpen.toggle()
+                    withAnimation(MiloMotion.quick) {
+                        searchOpen.toggle()
+                    }
                     if searchOpen {
                         searchFocused = true
                     } else {
@@ -575,10 +548,15 @@ public struct ChatWorkspaceView: View {
                 }
             }
         }
-        .padding(.leading, isDetachedWindow ? 72 : 18)
+        .padding(.leading, 18)
         .padding(.trailing, 18)
-        .frame(height: 52)
-        .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+        .frame(height: 50)
+        .background {
+            ZStack {
+                palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                MiloWindowDragArea()
+            }
+        }
         .overlay(alignment: .bottom) {
             Rectangle()
                 .fill(session.messages.isEmpty ? Color.clear : palette.border)
@@ -600,7 +578,7 @@ public struct ChatWorkspaceView: View {
                 .frame(maxWidth: 360)
                 .padding(.horizontal, 12)
                 .padding(.vertical, 7)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 .onChange(of: searchQuery) { _, _ in
                     activeMatchIndex = 0
                 }
@@ -613,7 +591,9 @@ public struct ChatWorkspaceView: View {
                     if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
                         return .ignored
                     }
-                    searchOpen = false
+                    withAnimation(MiloMotion.quick) {
+                        searchOpen = false
+                    }
                     searchQuery = ""
                     activeMatchIndex = 0
                     return .handled
@@ -643,7 +623,9 @@ public struct ChatWorkspaceView: View {
             Spacer()
 
             MiloIconButton(icon: .CLOSE, size: 14, helpText: L("关闭搜索 (Esc)", "Close Search (Esc)")) {
-                searchOpen = false
+                withAnimation(MiloMotion.quick) {
+                    searchOpen = false
+                }
                 searchQuery = ""
                 activeMatchIndex = 0
             }
@@ -654,19 +636,70 @@ public struct ChatWorkspaceView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
     }
 
-    // MARK: - Composer & Actions
+}
 
-    @ViewBuilder
-    private func chatComposerDock(
-        session: ChatSession,
-        project: ProjectItem?,
-        modelConfig: SessionModelConfig,
-        isolationMode: WorkspaceIsolationMode,
-        subagents: [ChatSession],
-        finishedSubs: Int,
-        diffCount: Int,
-        isReadOnly: Bool
-    ) -> some View {
+// MARK: - Isolated Chat Composer Dock (Keystrokes never invalidate ChatWorkspaceView or ChatMessageStreamView)
+
+private struct ChatComposerDockView: View {
+    @Environment(\.miloPalette) private var palette
+    @Bindable var store: AppStore
+    let session: ChatSession
+    let project: ProjectItem?
+    let modelConfig: SessionModelConfig
+    let isolationMode: WorkspaceIsolationMode
+    let isReadOnly: Bool
+    let isDetachedWindow: Bool
+    let isFileDropTargeted: Bool
+    let starterPromptInjectSeq: Int
+    let starterPromptInjectText: String
+    let onOpenScheduleCreate: (String?) -> Void
+    let onOpenLightbox: (AttachmentLightboxRequest) -> Void
+    let onOpenForkSheet: (ChatSession, String?) -> Void
+    let onUserSentMessage: () -> Void
+
+    @State private var draftText = ""
+    @State private var draftSessionId: String? = nil
+    @State private var draftFlushTask: Task<Void, Never>? = nil
+    @State private var showModelPopover = false
+    @State private var showContextPopover = false
+    @State private var showPlusPopover = false
+    @State private var showHostPopover = false
+    @State private var showProjectPopover = false
+    @State private var composerFocusTrigger: Int = 0
+    @State private var selectedSlashIndex: Int = 0
+    @State private var dismissedSlashDraft: String? = nil
+
+    private var state: AppState { store.state }
+
+    private func syncDraft(for targetSession: ChatSession) {
+        if let prevId = draftSessionId, prevId != targetSession.id {
+            draftFlushTask?.cancel()
+            draftFlushTask = nil
+            store.updateComposerDraftText(sessionId: prevId, viewingProjId: nil, text: draftText)
+        }
+        if draftSessionId != targetSession.id {
+            draftSessionId = targetSession.id
+            draftText = targetSession.draftText
+        }
+    }
+
+    private func setDraft(_ newValue: String, sessionId: String) {
+        draftText = newValue
+        draftFlushTask?.cancel()
+        draftFlushTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            store.updateComposerDraftText(sessionId: sessionId, viewingProjId: nil, text: newValue)
+        }
+    }
+
+    private func flushDraftNow(sessionId: String) {
+        draftFlushTask?.cancel()
+        draftFlushTask = nil
+        store.updateComposerDraftText(sessionId: sessionId, viewingProjId: nil, text: draftText)
+    }
+
+    var body: some View {
         let activeHost = store.hostById(store.currentHostId())
         let isAnyRunning = store.isSessionOrChildRunning(session)
         let matchedSlash: [SlashCommandMeta] = (!isReadOnly && draftText.hasPrefix("/") && dismissedSlashDraft != draftText)
@@ -675,18 +708,9 @@ public struct ChatWorkspaceView: View {
         let safeSlashIdx = matchedSlash.isEmpty ? 0 : min(max(0, selectedSlashIndex), matchedSlash.count - 1)
 
         VStack(spacing: 8) {
-            if !isDetachedWindow && (!subagents.isEmpty || diffCount > 0) {
-                composerTrackPills(
-                    session: session,
-                    project: project,
-                    subagents: subagents,
-                    finishedSubs: finishedSubs,
-                    diffCount: diffCount
-                )
-            }
-
             if !matchedSlash.isEmpty {
                 slashCommandMenu(matchedSlash: matchedSlash, selectedIndex: safeSlashIdx, session: session)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
             VStack(spacing: 0) {
@@ -708,7 +732,7 @@ public struct ChatWorkspaceView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.miloPlain)
-                    .popover(isPresented: $showHostPopover, arrowEdge: .bottom) {
+                    .popover(isPresented: $showHostPopover, arrowEdge: .top) {
                         VStack(spacing: 2) {
                             ForEach(state.connectedDevices) { dev in
                                 MiloPopoverMenuRow(
@@ -736,6 +760,8 @@ public struct ChatWorkspaceView: View {
                         }
                         .padding(6)
                         .frame(width: 240)
+                        .environment(\.miloPalette, palette)
+                        .environment(\.miloLanguage, store.effectiveLanguage)
                         .miloPopoverChrome()
                     }
 
@@ -757,10 +783,10 @@ public struct ChatWorkspaceView: View {
                     }
                     .buttonStyle(.miloPlain)
                     .disabled(isReadOnly)
-                    .popover(isPresented: $showProjectPopover, arrowEdge: .bottom) {
+                    .popover(isPresented: $showProjectPopover, arrowEdge: .top) {
                         VStack(spacing: 2) {
                             MiloPopoverMenuRow(
-                                title: L("独立对话（不绑定项目）", "Standalone Chat (No Project)"),
+                                title: L("独立对话", "Standalone"),
                                 isSelected: project == nil,
                                 leading: {
                                     MiloIconView(.CHAT, size: 14).foregroundStyle(palette.textSecondary)
@@ -796,6 +822,8 @@ public struct ChatWorkspaceView: View {
                         }
                         .padding(6)
                         .frame(width: 248)
+                        .environment(\.miloPalette, palette)
+                        .environment(\.miloLanguage, store.effectiveLanguage)
                         .miloPopoverChrome()
                     }
 
@@ -823,7 +851,9 @@ public struct ChatWorkspaceView: View {
                     }
                 }
                 .padding(.horizontal, 10)
-                .frame(height: 35)
+                .frame(height: 34)
+
+                MiloDivider()
 
                 // Lower Main Composer Card
                 VStack(alignment: .leading, spacing: 10) {
@@ -861,7 +891,7 @@ public struct ChatWorkspaceView: View {
                                 }
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                             }
                         }
                     }
@@ -875,7 +905,7 @@ public struct ChatWorkspaceView: View {
                                         canRemove: !isReadOnly,
                                         onPreview: {
                                             let idx = session.stagedAttachments.firstIndex(where: { $0.id == att.id }) ?? 0
-                                            lightboxRequest = AttachmentLightboxRequest(attachments: session.stagedAttachments, initialIndex: idx)
+                                            onOpenLightbox(AttachmentLightboxRequest(attachments: session.stagedAttachments, initialIndex: idx))
                                         },
                                         onRetry: {
                                             store.retryStagedAttachmentUpload(
@@ -897,14 +927,14 @@ public struct ChatWorkspaceView: View {
 
                     ComposerPromptInputField(
                         placeholder: isReadOnly
-                            ? (session.isArchived ? L("当前会话已归档，恢复后可继续输入…", "This chat is archived; restore to continue…") : L("当前会话已锁定保护…", "This chat is locked…"))
+                            ? (session.isArchived ? L("已归档 · 只读", "Archived · Read-only") : L("已锁定 · 只读", "Locked · Read-only"))
                             : (isAnyRunning
                                 ? (state.midTurnSendMode == .STEER
-                                    ? L("正在执行中，输入补充指令按 Enter 实时引导…", "Running — type to steer live (Enter)…")
-                                    : L("正在执行中，输入后续任务按 Enter 加入队列…", "Running — type to queue next task (Enter)…"))
+                                    ? L("输入指令以引导…", "Steer run…")
+                                    : L("输入下一条消息…", "Queue next…"))
                                 : (modelConfig.planMode
-                                    ? L("描述需要制定的实施计划，按 Enter 提交…", "Describe the plan to draft (Enter)…")
-                                    : L("向 Milo 提问、下达研发任务，或输入 / 查看命令…", "Ask Milo, assign a task, or type / for commands…"))),
+                                    ? L("描述计划…", "Describe plan…")
+                                    : L("输入消息，或 / 命令…", "Message Milo, or /…"))),
                         text: Binding(
                             get: { draftText },
                             set: { newVal in
@@ -955,7 +985,7 @@ public struct ChatWorkspaceView: View {
                         .buttonStyle(.miloPlain)
                         .disabled(isReadOnly)
                         .help(L("添加附件或切换协作模式", "Add attachments or toggle modes"))
-                        .popover(isPresented: $showPlusPopover, arrowEdge: .bottom) {
+                        .popover(isPresented: $showPlusPopover, arrowEdge: .top) {
                             VStack(spacing: 2) {
                                 MiloPopoverMenuRow(title: L("添加文件或图片…", "Add Files or Images…"), leading: {
                                     MiloIconView(.IMAGE, size: 15).foregroundStyle(palette.textSecondary)
@@ -1001,6 +1031,8 @@ public struct ChatWorkspaceView: View {
                             }
                             .padding(6)
                             .frame(width: 224)
+                            .environment(\.miloPalette, palette)
+                            .environment(\.miloLanguage, store.effectiveLanguage)
                             .miloPopoverChrome()
                         }
 
@@ -1024,7 +1056,7 @@ public struct ChatWorkspaceView: View {
                             showModelPopover.toggle()
                         }
                         .disabled(isReadOnly)
-                        .popover(isPresented: $showModelPopover, arrowEdge: .bottom) {
+                        .popover(isPresented: $showModelPopover, arrowEdge: .top) {
                             ModelSelectorPopoverView(config: modelConfig, store: store) { prov, mod, eff, perm, fast in
                                 store.setActiveSessionModelConfig(
                                     providerName: prov,
@@ -1037,6 +1069,8 @@ public struct ChatWorkspaceView: View {
                             } onClose: {
                                 showModelPopover = false
                             }
+                            .environment(\.miloPalette, palette)
+                            .environment(\.miloLanguage, store.effectiveLanguage)
                         }
 
                         let breakdown = store.computeActiveContextBreakdown(
@@ -1052,7 +1086,7 @@ public struct ChatWorkspaceView: View {
                         }
                         .buttonStyle(.miloPlain)
                         .help(L("上下文占用 \(breakdown.usagePercent)%", "Context usage \(breakdown.usagePercent)%"))
-                        .popover(isPresented: $showContextPopover, arrowEdge: .bottom) {
+                        .popover(isPresented: $showContextPopover, arrowEdge: .top) {
                             ContextWindowPopoverView(
                                 store: store,
                                 draftText: draftText,
@@ -1068,6 +1102,8 @@ public struct ChatWorkspaceView: View {
                             } onClose: {
                                 showContextPopover = false
                             }
+                            .environment(\.miloPalette, palette)
+                            .environment(\.miloLanguage, store.effectiveLanguage)
                         }
 
                         MiloIconButton(icon: .MIC, size: 15, isDisabled: isReadOnly, helpText: L("语音输入（系统听写）", "Voice Input (Dictation)")) {
@@ -1101,7 +1137,7 @@ public struct ChatWorkspaceView: View {
                                 store.stopSessionGeneration(session.id)
                             } label: {
                                 MiloIconView(.STOP, size: 13)
-                                    .foregroundStyle(.white)
+                                    .foregroundStyle(palette.onDanger)
                                     .frame(width: 32, height: 32)
                                     .background(palette.danger, in: Circle())
                             }
@@ -1120,121 +1156,67 @@ public struct ChatWorkspaceView: View {
                             .disabled(!canSend)
                         }
                     }
+                    .animation(MiloMotion.quick, value: modelConfig.planMode)
+                    .animation(MiloMotion.quick, value: modelConfig.multiAgentMode)
+                    .animation(MiloMotion.quick, value: isAnyRunning)
                 }
                 .padding(.horizontal, 14)
                 .padding(.top, 12)
                 .padding(.bottom, 10)
-                .background(palette.composerBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
-                        .stroke(isFileDropTargeted ? palette.accent : palette.borderStrong, lineWidth: isFileDropTargeted ? 1.8 : 1)
-                )
+                .background(palette.composerBg)
             }
-            .background(
-                RoundedRectangle(cornerRadius: 19, style: .continuous)
-                    .fill(palette.isDark ? Color.white.opacity(0.035) : palette.bgPrimary)
-                    .shadow(color: Color.black.opacity(palette.isDark ? 0.26 : 0.05), radius: 10, y: 4)
-            )
+            .background(palette.isDark ? Color.white.opacity(0.035) : palette.bgPrimary)
+            .clipShape(RoundedRectangle(cornerRadius: MiloRadius.xl, style: .circular))
             .overlay(
-                RoundedRectangle(cornerRadius: 19, style: .continuous)
-                    .stroke(palette.border, lineWidth: 1)
+                RoundedRectangle(cornerRadius: MiloRadius.xl, style: .circular)
+                    .stroke(isFileDropTargeted ? palette.accent : palette.borderStrong, lineWidth: isFileDropTargeted ? 1.8 : 1)
             )
+            .miloShadow(.floating, isDark: palette.isDark)
             .compositingGroup()
         }
+        .animation(MiloMotion.quick, value: !matchedSlash.isEmpty)
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 28)
         .padding(.top, 6)
         .padding(.bottom, 18)
+        .onAppear {
+            syncDraft(for: session)
+        }
+        .onChange(of: session.id) { _, _ in
+            syncDraft(for: session)
+            selectedSlashIndex = 0
+            dismissedSlashDraft = nil
+        }
+        .onChange(of: draftText) { _, newValue in
+            selectedSlashIndex = 0
+            if dismissedSlashDraft != newValue {
+                dismissedSlashDraft = nil
+            }
+        }
+        .onChange(of: starterPromptInjectSeq) { _, _ in
+            guard !starterPromptInjectText.isEmpty else { return }
+            draftFlushTask?.cancel()
+            draftFlushTask = nil
+            draftText = starterPromptInjectText
+            store.updateComposerDraftText(sessionId: session.id, viewingProjId: nil, text: starterPromptInjectText)
+            composerFocusTrigger += 1
+        }
         .onChange(of: store.pendingComposerInject?.seq) { _, _ in
             guard !isDetachedWindow else { return }
             if let inj = store.pendingComposerInject, inj.target == .CHAT {
                 let merged = draftText.isEmpty ? inj.text : "\(draftText)\n\n\(inj.text)"
+                draftFlushTask?.cancel()
+                draftFlushTask = nil
                 draftText = merged
                 store.updateComposerDraftText(sessionId: session.id, viewingProjId: nil, text: merged)
                 store.clearComposerInject(inj.seq)
                 composerFocusTrigger += 1
             }
         }
-        .sheet(isPresented: Binding(get: { forkRequest != nil }, set: { if !$0 { forkRequest = nil } })) {
-            if let req = forkRequest {
-                ZStack {
-                    ForkSessionSheetView(store: store, session: req.session, upToMessageId: req.msgId) {
-                        forkRequest = nil
-                    }
-                    ToastOverlayView(store: store)
-                }
-                .environment(\.miloPalette, palette)
-                .environment(\.miloLanguage, store.effectiveLanguage)
-                .miloSheetChrome()
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func composerTrackPills(
-        session: ChatSession,
-        project: ProjectItem?,
-        subagents: [ChatSession],
-        finishedSubs: Int,
-        diffCount: Int
-    ) -> some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                if diffCount > 0 {
-                    let adds = project?.diffFiles.reduce(0) { $0 + $1.additions } ?? session.diffAdded
-                    let dels = project?.diffFiles.reduce(0) { $0 + $1.deletions } ?? session.diffRemoved
-                    Button {
-                        store.toggleRightPane(.DIFF)
-                    } label: {
-                        HStack(spacing: 6) {
-                            MiloIconView(.CODE, size: 15)
-                                .foregroundStyle(palette.accent)
-                            Text("+\(adds)")
-                                .foregroundStyle(palette.accent)
-                            Text("-\(dels)")
-                                .foregroundStyle(palette.danger)
-                        }
-                        .font(.system(size: MiloTypography.sm, weight: .medium))
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .background(palette.bgSurface, in: Capsule())
-                        .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 1))
-                    }
-                    .buttonStyle(.miloPlain)
-                }
-
-                ForEach(subagents) { sa in
-                    Button {
-                        store.selectSession(sa.id)
-                    } label: {
-                        HStack(spacing: 7) {
-                            ActivityDotView(activity: sa.subagentStatus.toActivityState())
-                            Text(MiloL10n.localize(sa.subagentRoleBadge ?? sa.title))
-                                .font(.system(size: MiloTypography.sm, weight: .medium))
-                                .foregroundStyle(sa.subagentStatus == .RUNNING ? palette.accent : palette.textPrimary)
-                        }
-                        .padding(.horizontal, 12)
-                        .frame(height: 30)
-                        .background(sa.subagentStatus == .RUNNING ? palette.accentSoft : palette.bgSurface, in: Capsule())
-                        .overlay(Capsule().stroke(sa.subagentStatus == .RUNNING ? palette.accent : palette.borderStrong, lineWidth: 1))
-                    }
-                    .buttonStyle(.miloPlain)
-                    .contextMenu {
-                        Button(L("分离为主会话", "Detach as Main Chat")) {
-                            _ = store.detachSubagent(sa.id)
-                            store.showToast(L("已分离为独立会话", "Detached as standalone chat"))
-                        }
-                        Button(L("归档隐藏", "Archive & Hide")) { store.archiveSubagent(sa.id) }
-                    }
-                }
-
-                if finishedSubs > 0 {
-                    MiloPillButton(title: L("收纳已完成 (\(finishedSubs))", "Archive Done (\(finishedSubs))")) {
-                        let cnt = store.archiveFinishedSubagents(parentSessionId: session.id)
-                        if cnt > 0 { store.showToast(L("已收纳 \(cnt) 个已完成子代理", "Archived \(cnt) finished subagent(s)")) }
-                    }
-                }
+        .onDisappear {
+            if let sid = draftSessionId {
+                flushDraftNow(sessionId: sid)
             }
         }
     }
@@ -1257,9 +1239,9 @@ public struct ChatWorkspaceView: View {
         }
         .padding(6)
         .frame(maxWidth: 340, alignment: .leading)
-        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
-        .shadow(color: Color.black.opacity(palette.isDark ? 0.25 : 0.08), radius: 10, y: 4)
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
+        .overlay(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
+        .miloShadow(.floating, isDark: palette.isDark)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
@@ -1277,7 +1259,7 @@ public struct ChatWorkspaceView: View {
             .foregroundStyle(active ? palette.accent : palette.textSecondary)
             .padding(.horizontal, 10)
             .frame(height: 28)
-            .background(active ? palette.accentSoft : palette.bgElevated, in: Capsule())
+            .background(active ? palette.accentSoft : palette.bgElevated, in: Capsule(style: .circular))
         }
         .buttonStyle(.miloPlain)
     }
@@ -1321,7 +1303,7 @@ public struct ChatWorkspaceView: View {
         draftFlushTask?.cancel()
         draftFlushTask = nil
         draftText = ""
-        userSendScrollTrigger += 1
+        onUserSentMessage()
         store.sendChatMessage(
             currentDraft,
             attachments: session.stagedAttachments,
@@ -1343,7 +1325,7 @@ public struct ChatWorkspaceView: View {
             onOpenScheduleCreate(session.id)
         case .FORK:
             store.updateComposerDraftText(sessionId: session.id, viewingProjId: nil, text: "")
-            forkRequest = (session, session.messages.last?.id)
+            onOpenForkSheet(session, session.messages.last?.id)
         case .COMPACT, .CLEAR, .NEW, .PLAN, .AGENTS, .FAST:
             if let res = store.executeSlashCommand(cmd.command, targetSessionId: session.id, viewingProjectOverride: nil, attachments: session.stagedAttachments),
                let fb = res.feedback {
@@ -1361,31 +1343,47 @@ private func contextualStarterCards(for project: ProjectItem?) -> [StarterCardIt
         StarterCardItem(
             id: "p1",
             icon: .CODE,
-            title: L("梳理「\(project.name)」架构与分支改动", "Review \"\(project.name)\" architecture & branch diffs"),
+            title: L("审查「\(project.name)」改动", "Review \"\(project.name)\" changes"),
             prompt: L("请梳理项目 \(project.name)（分支 \(project.branch)）的近期 Diff 与关键边界。", "Please summarize recent diffs and key boundaries in \(project.name) (branch \(project.branch)).")
         ),
         StarterCardItem(
             id: "p2",
             icon: .PLAN,
-            title: L("为「\(project.name)」制定迭代计划", "Draft an iteration plan for \"\(project.name)\""),
+            title: L("为「\(project.name)」制定计划", "Plan \"\(project.name)\""),
             prompt: L("/plan 针对 \(project.name) 制定下一阶段研发计划与测试验证清单", "/plan Draft the next engineering milestone and verification checklist for \(project.name)")
         ),
         StarterCardItem(
             id: "p3",
             icon: .USERS,
-            title: L("并行排查「\(project.name)」潜在缺陷", "Audit \"\(project.name)\" in parallel with agents"),
+            title: L("多 Agent 排查「\(project.name)」", "Audit \"\(project.name)\""),
             prompt: L("/agents 针对 \(project.name) 开启只读调研与交叉审查子代理", "/agents Launch read-only research and cross-review subagents for \(project.name)")
         )
     ]
 }
 
-private func hasWideMarkdownTable(_ text: String) -> Bool {
-    guard text.utf8.contains(UInt8(ascii: "|")) else { return false }
-    for line in text.split(separator: "\n") {
-        var pipes = 0
-        for byte in line.utf8 where byte == UInt8(ascii: "|") {
-            pipes += 1
-            if pipes >= 7 { return true }
+private func fastLineCount(_ text: String) -> Int {
+    guard !text.isEmpty else { return 1 }
+    var lines = 1
+    for byte in text.utf8 where byte == 0x0A {
+        lines &+= 1
+    }
+    return lines
+}
+
+private func hasAnyMarkdownTable(_ text: String) -> Bool {
+    let utf8 = text.utf8
+    guard !utf8.isEmpty else { return false }
+    var pipeLines = 0
+    var pipesInLine = 0
+    for byte in utf8 {
+        if byte == 0x0A { // '\n'
+            pipesInLine = 0
+        } else if byte == UInt8(ascii: "|") {
+            pipesInLine &+= 1
+            if pipesInLine == 2 {
+                pipeLines &+= 1
+                if pipeLines >= 2 { return true }
+            }
         }
     }
     return false
@@ -1440,8 +1438,57 @@ private func combineChatMessage(_ msg: ChatMessage, into hasher: inout Hasher) {
     }
 }
 
-private struct ChatMessageStreamView: View {
-    @Environment(\.miloPalette) private var palette
+@MainActor
+private final class ChatRowItemMemoCache {
+    struct ContextKey: Equatable {
+        let defaultProvider: String
+        let defaultModel: String
+        let isReadOnly: Bool
+        let isLastAsst: Bool
+        let isMsgStreaming: Bool
+        let isMatch: Bool
+        let isFocusedMatch: Bool
+        let query: String
+        let codeWordWrap: Bool
+        let fontScale: ChatFontScale
+        let isDark: Bool
+        let accentHex: String
+        let userBubbleHex: String
+        let isEditing: Bool
+        let effectiveEditDraft: String
+        let isProcExpanded: Bool
+        let msgExpandedToolGroups: Set<String>
+        let msgCollapsedLiveToolGroups: Set<String>
+        let isFullThinking: Bool
+        let isAllSteps: Bool
+        let languageRaw: String
+    }
+
+    struct Entry {
+        let msg: ChatMessage
+        let ctx: ContextKey
+        let items: [MiloVirtualRowItem]
+    }
+
+    var cachedSessionId: String = ""
+    var entries: [String: Entry] = [:]
+
+    func resetIfSessionChanged(_ sessionId: String) {
+        if cachedSessionId != sessionId {
+            cachedSessionId = sessionId
+            entries.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func pruneIfNeeded(liveIds: Set<String>) {
+        if entries.count > liveIds.count + 32 {
+            entries = entries.filter { liveIds.contains($0.key) }
+        }
+    }
+}
+
+private struct ChatMessageStreamView: View, Equatable {
+    let palette: MiloPalette
     let sessionId: String
     let messages: [ChatMessage]
     let forkedFromLabel: String?
@@ -1482,6 +1529,30 @@ private struct ChatMessageStreamView: View {
     @State private var searchJumpSeq = 0
     @State private var searchJump: MiloVirtualScrollJump? = nil
     @State private var emptyGreeting: EmptyChatGreeting = MiloEmptyGreetingCatalog.pickForNow()
+    @State private var rowMemoCache = ChatRowItemMemoCache()
+
+    nonisolated static func == (lhs: ChatMessageStreamView, rhs: ChatMessageStreamView) -> Bool {
+        if lhs.editingMsgId != nil || rhs.editingMsgId != nil { return false }
+        return lhs.palette == rhs.palette
+            && lhs.sessionId == rhs.sessionId
+            && lhs.messages == rhs.messages
+            && lhs.forkedFromLabel == rhs.forkedFromLabel
+            && lhs.isRunning == rhs.isRunning
+            && lhs.activeMessageId == rhs.activeMessageId
+            && lhs.defaultProvider == rhs.defaultProvider
+            && lhs.defaultModel == rhs.defaultModel
+            && lhs.modelConfig == rhs.modelConfig
+            && lhs.project == rhs.project
+            && lhs.isReadOnly == rhs.isReadOnly
+            && lhs.searchOpen == rhs.searchOpen
+            && lhs.searchQuery == rhs.searchQuery
+            && lhs.activeMatchIndex == rhs.activeMatchIndex
+            && lhs.codeWordWrap == rhs.codeWordWrap
+            && lhs.fontScale == rhs.fontScale
+            && lhs.effectiveLanguage == rhs.effectiveLanguage
+            && lhs.emptyGreetingRefreshSeq == rhs.emptyGreetingRefreshSeq
+            && lhs.scrollToBottomTrigger == rhs.scrollToBottomTrigger
+    }
 
     private var matchedIds: [String] {
         let q = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -1501,9 +1572,9 @@ private struct ChatMessageStreamView: View {
     }
 
     private func estimateHeight(for msg: ChatMessage) -> CGFloat {
-        let lineCount = max(1, msg.text.split(separator: "\n", omittingEmptySubsequences: false).count)
-        let extraLines = msg.codeSnippet?.split(separator: "\n", omittingEmptySubsequences: false).count ?? 0
-        let proseLines = max(lineCount, (msg.text.count / 68) + 1)
+        let lineCount = fastLineCount(msg.text)
+        let extraLines = msg.codeSnippet.map { fastLineCount($0) } ?? 0
+        let proseLines = max(lineCount, (msg.text.utf8.count / 68) + 1)
         let hasVisibleSteps = !MiloProcessTraceHelper.visibleSteps(msg.processSteps).isEmpty
         let traceHeight: CGFloat = (!msg.isUser && (hasVisibleSteps || !(msg.thinkingText?.isEmpty ?? true))) ? 42 : 0
         let attHeight: CGFloat = msg.attachments.isEmpty ? 0 : 140
@@ -1512,9 +1583,9 @@ private struct ChatMessageStreamView: View {
     }
 
     private func estimateChunkHeight(_ chunkText: String, isFirst: Bool, isLast: Bool, msg: ChatMessage) -> CGFloat {
-        let lineCount = max(1, chunkText.split(separator: "\n", omittingEmptySubsequences: false).count)
-        let proseLines = max(lineCount, (chunkText.count / 68) + 1)
-        let extraLines = isLast ? (msg.codeSnippet?.split(separator: "\n", omittingEmptySubsequences: false).count ?? 0) : 0
+        let lineCount = fastLineCount(chunkText)
+        let proseLines = max(lineCount, (chunkText.utf8.count / 68) + 1)
+        let extraLines = isLast ? (msg.codeSnippet.map { fastLineCount($0) } ?? 0) : 0
         let hasVisibleSteps = !MiloProcessTraceHelper.visibleSteps(msg.processSteps).isEmpty
         let headH: CGFloat = isFirst ? (52 + ((hasVisibleSteps || !(msg.thinkingText?.isEmpty ?? true)) ? 42 : 0) + (msg.attachments.isEmpty ? 0 : 140)) : 8
         let tailH: CGFloat = isLast ? 36 : 4
@@ -1528,6 +1599,11 @@ private struct ChatMessageStreamView: View {
         activeMatchId: String?,
         query: String
     ) -> [MiloVirtualRowItem] {
+        rowMemoCache.resetIfSessionChanged(sessionId)
+        let langRaw = MiloL10n.current.rawValue
+        let hasAnyExpandedToolGroups = !expandedToolGroupKeys.isEmpty
+        let hasAnyCollapsedLiveToolGroups = !collapsedLiveToolGroupKeys.isEmpty
+
         var result: [MiloVirtualRowItem] = []
         result.reserveCapacity(messages.count + 16)
 
@@ -1538,14 +1614,60 @@ private struct ChatMessageStreamView: View {
             let isMsgStreaming = msgId == streamingAssistantId
             let isLastAsst = msgId == lastAssistantId && !isMsgStreaming
             let isEditing = editingMsgId == msgId
-            let isProcExpanded = isMsgStreaming
-                ? !manuallyCollapsedProcessIds.contains(msgId)
-                : expandedProcessIds.contains(msgId)
-            let msgExpandedToolGroups = Set(expandedToolGroupKeys.filter { $0.hasPrefix("\(msgId)#") })
-            let msgCollapsedLiveToolGroups = Set(collapsedLiveToolGroupKeys.filter { $0.hasPrefix("\(msgId)#") })
+            let visibleTopSteps = msg.processSteps.isEmpty ? [] : MiloProcessTraceHelper.visibleSteps(msg.processSteps).filter {
+                $0.afterTextOffset == nil || ($0.afterTextOffset ?? 0) <= 0
+            }
+            let isProcExpanded = MiloProcessTraceHelper.resolveEffectiveProcessExpanded(
+                isStreaming: isMsgStreaming,
+                displayedText: msg.text,
+                thinkingRaw: msg.thinkingText ?? "",
+                steps: visibleTopSteps,
+                manuallyExpanded: expandedProcessIds.contains(msgId),
+                manuallyCollapsedLive: manuallyCollapsedProcessIds.contains(msgId)
+            )
+            let msgExpandedToolGroups: Set<String> = hasAnyExpandedToolGroups
+                ? Set(expandedToolGroupKeys.filter { $0.hasPrefix("\(msgId)#") })
+                : []
+            let msgCollapsedLiveToolGroups: Set<String> = hasAnyCollapsedLiveToolGroups
+                ? Set(collapsedLiveToolGroupKeys.filter { $0.hasPrefix("\(msgId)#") })
+                : []
             let isFullThinking = fullThinkingIds.contains(msgId)
             let isAllSteps = allStepsIds.contains(msgId)
             let effectiveEditDraft = isEditing ? editDraft : ""
+
+            let ctxKey = ChatRowItemMemoCache.ContextKey(
+                defaultProvider: defaultProvider,
+                defaultModel: defaultModel,
+                isReadOnly: isReadOnly,
+                isLastAsst: isLastAsst,
+                isMsgStreaming: isMsgStreaming,
+                isMatch: isMatch,
+                isFocusedMatch: isFocusedMatch,
+                query: query,
+                codeWordWrap: codeWordWrap,
+                fontScale: fontScale,
+                isDark: palette.isDark,
+                accentHex: palette.accentHex,
+                userBubbleHex: palette.userBubbleHex,
+                isEditing: isEditing,
+                effectiveEditDraft: effectiveEditDraft,
+                isProcExpanded: isProcExpanded,
+                msgExpandedToolGroups: msgExpandedToolGroups,
+                msgCollapsedLiveToolGroups: msgCollapsedLiveToolGroups,
+                isFullThinking: isFullThinking,
+                isAllSteps: isAllSteps,
+                languageRaw: langRaw
+            )
+
+            // O(1) CoW fast-path: skip full message hashing, timeline segmentation, chunk splitting,
+            // height estimation, link/media inspection, and AnyView allocation for unchanged rows.
+            if !isEditing,
+               let cached = rowMemoCache.entries[msgId],
+               cached.ctx == ctxKey,
+               cached.msg == msg {
+                result.append(contentsOf: cached.items)
+                continue
+            }
 
             var hasher = Hasher()
             combineChatMessage(msg, into: &hasher)
@@ -1569,19 +1691,24 @@ private struct ChatMessageStreamView: View {
             hasher.combine(msgCollapsedLiveToolGroups)
             hasher.combine(isFullThinking)
             hasher.combine(isAllSteps)
-            hasher.combine(MiloL10n.current.rawValue)
+            hasher.combine(langRaw)
             let baseRevKey = hasher.finalize()
 
-            let hasInlineTools = MiloProcessTraceHelper.buildTimelineSegments(
-                msgId: msgId,
-                text: msg.text,
-                steps: msg.processSteps
-            ).hasInlineTools
+            let hasInlineTools = msg.processSteps.isEmpty
+                ? false
+                : MiloProcessTraceHelper.buildTimelineSegments(
+                    msgId: msgId,
+                    text: msg.text,
+                    steps: msg.processSteps
+                ).hasInlineTools
             let canChunkAssistant = !msg.isUser && !isMsgStreaming && !isEditing && !isMatch
                 && msg.approvalCard == nil && msg.runDiffCard == nil && !hasInlineTools
             let chunks = canChunkAssistant
                 ? MiloMarkdownInspector.splitLongMarkdownForVirtualization(msg.text)
                 : [msg.text]
+
+            var builtItems: [MiloVirtualRowItem] = []
+            builtItems.reserveCapacity(chunks.count)
 
             if chunks.count <= 1 {
                 let rowBinding = $editDraft
@@ -1609,44 +1736,41 @@ private struct ChatMessageStreamView: View {
                     showBottomActions: true,
                     editDraft: rowBinding,
                     onToggleProcess: {
-                        if isMsgStreaming {
-                            if manuallyCollapsedProcessIds.contains(msgId) {
-                                manuallyCollapsedProcessIds.remove(msgId)
-                            } else {
-                                manuallyCollapsedProcessIds.insert(msgId)
-                            }
-                        } else {
-                            if expandedProcessIds.contains(msgId) {
+                        withAnimation(MiloMotion.quick) {
+                            if isProcExpanded {
                                 expandedProcessIds.remove(msgId)
+                                if isMsgStreaming {
+                                    manuallyCollapsedProcessIds.insert(msgId)
+                                }
                             } else {
                                 expandedProcessIds.insert(msgId)
+                                manuallyCollapsedProcessIds.remove(msgId)
                             }
                         }
                     },
-                    onToggleToolGroup: { groupKey, isLiveGroup in
-                        if isLiveGroup {
-                            if collapsedLiveToolGroupKeys.contains(groupKey) {
-                                collapsedLiveToolGroupKeys.remove(groupKey)
-                            } else {
-                                collapsedLiveToolGroupKeys.insert(groupKey)
-                            }
-                        } else {
+                    onToggleToolGroup: { groupKey, _ in
+                        withAnimation(MiloMotion.quick) {
                             if expandedToolGroupKeys.contains(groupKey) {
                                 expandedToolGroupKeys.remove(groupKey)
                             } else {
                                 expandedToolGroupKeys.insert(groupKey)
                             }
+                            collapsedLiveToolGroupKeys.remove(groupKey)
                         }
                     },
                     onToggleFullThinking: {
-                        if fullThinkingIds.contains(msgId) {
-                            fullThinkingIds.remove(msgId)
-                        } else {
-                            fullThinkingIds.insert(msgId)
+                        withAnimation(MiloMotion.quick) {
+                            if fullThinkingIds.contains(msgId) {
+                                fullThinkingIds.remove(msgId)
+                            } else {
+                                fullThinkingIds.insert(msgId)
+                            }
                         }
                     },
                     onShowAllSteps: {
-                        allStepsIds.insert(msgId)
+                        _ = withAnimation(MiloMotion.quick) {
+                            allStepsIds.insert(msgId)
+                        }
                     },
                     onStartEdit: { onStartEdit(msg) },
                     onCancelEdit: onCancelEdit,
@@ -1659,7 +1783,7 @@ private struct ChatMessageStreamView: View {
                 )
                 .equatable()
 
-                result.append(
+                builtItems.append(
                     MiloVirtualRowItem(
                         id: msgId,
                         revisionKey: baseRevKey,
@@ -1672,8 +1796,10 @@ private struct ChatMessageStreamView: View {
                         prefersImageRenderer: !isMsgStreaming
                             && !isEditing
                             && msg.attachments.isEmpty
+                            && msg.approvalCard == nil
+                            && !(isProcExpanded && !msg.processSteps.isEmpty)
                             && codeWordWrap
-                            && !hasWideMarkdownTable(msg.text)
+                            && !hasAnyMarkdownTable(msg.text)
                             && !MiloMarkdownInspector.containsInlineMedia(msg.text)
                             && !MiloMarkdownInspector.containsLinks(msg.text)
                     ) {
@@ -1725,22 +1851,28 @@ private struct ChatMessageStreamView: View {
                             showBottomActions: false,
                             editDraft: rowBinding,
                             onToggleProcess: {
-                                if expandedProcessIds.contains(msgId) {
-                                    expandedProcessIds.remove(msgId)
-                                } else {
-                                    expandedProcessIds.insert(msgId)
+                                withAnimation(MiloMotion.quick) {
+                                    if expandedProcessIds.contains(msgId) {
+                                        expandedProcessIds.remove(msgId)
+                                    } else {
+                                        expandedProcessIds.insert(msgId)
+                                    }
                                 }
                             },
                             onToggleToolGroup: { _, _ in },
                             onToggleFullThinking: {
-                                if fullThinkingIds.contains(msgId) {
-                                    fullThinkingIds.remove(msgId)
-                                } else {
-                                    fullThinkingIds.insert(msgId)
+                                withAnimation(MiloMotion.quick) {
+                                    if fullThinkingIds.contains(msgId) {
+                                        fullThinkingIds.remove(msgId)
+                                    } else {
+                                        fullThinkingIds.insert(msgId)
+                                    }
                                 }
                             },
                             onShowAllSteps: {
-                                allStepsIds.insert(msgId)
+                                _ = withAnimation(MiloMotion.quick) {
+                                    allStepsIds.insert(msgId)
+                                }
                             },
                             onStartEdit: { onStartEdit(msg) },
                             onCancelEdit: onCancelEdit,
@@ -1753,7 +1885,7 @@ private struct ChatMessageStreamView: View {
                         )
                         .equatable()
 
-                        result.append(
+                        builtItems.append(
                             MiloVirtualRowItem(
                                 id: rowId,
                                 revisionKey: chunkRevKey,
@@ -1761,8 +1893,10 @@ private struct ChatMessageStreamView: View {
                                 canRasterizeWhileScrolling: msg.attachments.isEmpty
                                     && !MiloMarkdownInspector.containsInlineMedia(chunkText),
                                 prefersImageRenderer: msg.attachments.isEmpty
+                                    && msg.approvalCard == nil
+                                    && !(isProcExpanded && !msg.processSteps.isEmpty)
                                     && codeWordWrap
-                                    && !hasWideMarkdownTable(chunkText)
+                                    && !hasAnyMarkdownTable(chunkText)
                                     && !MiloMarkdownInspector.containsInlineMedia(chunkText)
                                     && !MiloMarkdownInspector.containsLinks(chunkText),
                                 spacingAfter: 10
@@ -1790,14 +1924,14 @@ private struct ChatMessageStreamView: View {
                         )
                         .equatable()
 
-                        result.append(
+                        builtItems.append(
                             MiloVirtualRowItem(
                                 id: rowId,
                                 revisionKey: chunkRevKey,
                                 estimatedHeight: estimateChunkHeight(chunkText, isFirst: false, isLast: isLast, msg: msg),
                                 canRasterizeWhileScrolling: !MiloMarkdownInspector.containsInlineMedia(chunkText),
                                 prefersImageRenderer: codeWordWrap
-                                    && !hasWideMarkdownTable(chunkText)
+                                    && !hasAnyMarkdownTable(chunkText)
                                     && !MiloMarkdownInspector.containsInlineMedia(chunkText)
                                     && !MiloMarkdownInspector.containsLinks(chunkText),
                                 spacingAfter: isLast ? nil : 10
@@ -1808,6 +1942,14 @@ private struct ChatMessageStreamView: View {
                     }
                 }
             }
+
+            if !isEditing {
+                rowMemoCache.entries[msgId] = ChatRowItemMemoCache.Entry(msg: msg, ctx: ctxKey, items: builtItems)
+            }
+            result.append(contentsOf: builtItems)
+        }
+        if rowMemoCache.entries.count > messages.count + 32 {
+            rowMemoCache.pruneIfNeeded(liveIds: Set(messages.map(\.id)))
         }
         return result
     }
@@ -1888,7 +2030,7 @@ private struct ChatMessageStreamView: View {
                         .foregroundStyle(palette.textSecondary)
                         .padding(.horizontal, 12)
                         .frame(height: 26)
-                        .background(palette.bgElevated, in: Capsule())
+                        .background(palette.bgElevated, in: Capsule(style: .circular))
                         .frame(maxWidth: .infinity, alignment: .center)
                 )
             }
@@ -1988,22 +2130,18 @@ private struct ChatMessageStreamView: View {
     @ViewBuilder
     private func emptyStarterHero(greeting: EmptyChatGreeting) -> some View {
         let cards = contextualStarterCards(for: project)
-        VStack(spacing: 28) {
-            VStack(spacing: 14) {
-                MiloBrandEmblemView(size: 52, framed: true)
+        let cardFill = palette.isDark ? palette.bgSurface : palette.bgPrimary
+        VStack(spacing: 24) {
+            VStack(spacing: 12) {
+                MiloBrandEmblemView(size: 50, framed: true)
                     .padding(.bottom, 2)
                 if let project {
                     Text(project.name)
                         .font(.system(size: MiloTypography.xs, weight: .medium))
                         .foregroundStyle(palette.textMuted)
                 }
-                Text(greeting.text)
-                    .font(.system(size: greeting.isLatinText ? 25 : 27, weight: .medium))
-                    .tracking(greeting.isLatinText ? -0.2 : 1.4)
-                    .foregroundStyle(palette.textPrimary)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(6)
-                    .frame(maxWidth: 620)
+                ChatPoeticGreetingTextView(greeting: greeting)
+                    .id(greeting.text)
                 if let project {
                     Text(L("\(project.workspacePath) · 分支 \(project.branch)", "\(project.workspacePath) · Branch \(project.branch)"))
                         .font(.system(size: MiloTypography.sm, design: .monospaced))
@@ -2012,30 +2150,74 @@ private struct ChatMessageStreamView: View {
                 }
             }
 
-            HStack(spacing: 12) {
-                ForEach(cards) { card in
-                    Button {
-                        onPickStarterPrompt(card.prompt)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 10) {
-                            AppIconView(name: card.icon, size: 18, color: palette.accent)
-                            Text(card.title)
-                                .font(.system(size: MiloTypography.base, weight: .medium))
-                                .foregroundStyle(palette.textPrimary)
-                                .multilineTextAlignment(.leading)
-                            Spacer(minLength: 0)
-                        }
-                        .padding(16)
-                        .frame(maxWidth: .infinity, minHeight: 96, alignment: .topLeading)
-                        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
+            ViewThatFits(in: .horizontal) {
+                HStack(alignment: .top, spacing: 12) {
+                    ForEach(cards) { card in
+                        starterCardButton(card: card, fill: cardFill)
+                            .frame(minWidth: 168, maxWidth: .infinity)
                     }
-                    .buttonStyle(.miloPlain)
+                }
+                VStack(spacing: 10) {
+                    ForEach(cards) { card in
+                        starterCardButton(card: card, fill: cardFill)
+                    }
                 }
             }
+            .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: 740)
-        .padding(.top, 52)
+        .padding(.vertical, 20)
+    }
+
+    private func starterCardButton(card: StarterCardItem, fill: Color) -> some View {
+        Button {
+            onPickStarterPrompt(card.prompt)
+        } label: {
+            VStack(alignment: .leading, spacing: 10) {
+                AppIconView(name: card.icon, size: 17, color: palette.accent)
+                Text(card.title)
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .multilineTextAlignment(.leading)
+                    .lineSpacing(3)
+                    .lineLimit(3)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, minHeight: 92, alignment: .topLeading)
+            .background(fill, in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular).stroke(palette.border, lineWidth: 1))
+            .miloShadow(.card, isDark: palette.isDark)
+        }
+        .buttonStyle(.miloPlain)
+    }
+}
+
+private struct ChatPoeticGreetingTextView: View {
+    @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let greeting: EmptyChatGreeting
+    @State private var appeared = false
+
+    var body: some View {
+        Text(greeting.text)
+            .font(.system(size: greeting.isLatinText ? 24 : MiloTypography.hero, weight: .medium))
+            .tracking(greeting.isLatinText ? -0.2 : 1.1)
+            .foregroundStyle(palette.textPrimary)
+            .multilineTextAlignment(.center)
+            .lineSpacing(5)
+            .frame(maxWidth: 620)
+            .opacity(reduceMotion || appeared ? 1.0 : 0.0)
+            .offset(y: reduceMotion || appeared ? 0 : 6)
+            .onAppear {
+                guard !reduceMotion else {
+                    appeared = true
+                    return
+                }
+                appeared = false
+                withAnimation(MiloMotion.greeting) {
+                    appeared = true
+                }
+            }
     }
 }
 
@@ -2074,7 +2256,7 @@ private struct ChatMessageHoverShell<Content: View, Actions: View>: View {
             actions(isHovered)
         }
         .padding(paddingAmount)
-        .background(highlightBackground, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(highlightBackground, in: RoundedRectangle(cornerRadius: 16, style: .circular))
         .frame(maxWidth: .infinity, alignment: maxWidthAlignment)
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -2417,9 +2599,9 @@ private struct ChatMessageDisplayView: View, Equatable {
                     .equatable()
                     .padding(.horizontal, 16)
                     .padding(.vertical, 11)
-                    .background(palette.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .background(palette.userBubble, in: RoundedRectangle(cornerRadius: 18, style: .circular))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        RoundedRectangle(cornerRadius: 18, style: .circular)
                             .stroke(
                                 isFocusedMatch ? palette.warning : (highlighted ? palette.accent : ((needsOutline || palette.isDark) ? palette.border : Color.clear)),
                                 lineWidth: (highlighted || isFocusedMatch) ? 1.8 : 1
@@ -2447,14 +2629,17 @@ private struct ChatMessageDisplayView: View, Equatable {
             let topTraceSteps = timelinePlan.legacyTopSteps
             let showProcessTrace = timelinePlan.hasInlineTools
                 ? (hasThinking || !topTraceSteps.isEmpty)
-                : (isStreaming || hasThinking || !topTraceSteps.isEmpty)
+                : ((isStreaming && trimmedText.isEmpty) || hasThinking || !topTraceSteps.isEmpty)
             let midTextStepsRunning = timelinePlan.hasInlineTools && timelinePlan.segments.contains { seg in
                 if case .toolGroup(_, let groupSteps) = seg {
                     return groupSteps.contains { MiloProcessTraceHelper.effectiveStepStatus($0, parentIsStreaming: true) == "running" }
                 }
                 return false
             }
-            let topTraceStreaming = isStreaming && !midTextStepsRunning
+            let topHasRunningStep = topTraceSteps.contains {
+                MiloProcessTraceHelper.effectiveStepStatus($0, parentIsStreaming: true) == "running"
+            }
+            let topTraceStreaming = isStreaming && !midTextStepsRunning && (trimmedText.isEmpty || topHasRunningStep)
             let bottomHint = MiloProcessTraceHelper.resolveBottomStreamingHint(
                 isStreaming: isStreaming,
                 displayedText: msg.text,
@@ -2475,7 +2660,7 @@ private struct ChatMessageDisplayView: View, Equatable {
                             .foregroundStyle(palette.textMuted)
                             .padding(.horizontal, 7)
                             .frame(height: 20)
-                            .background(palette.bgElevated, in: Capsule())
+                            .background(palette.bgElevated, in: Capsule(style: .circular))
                     }
                 }
 
@@ -2522,20 +2707,18 @@ private struct ChatMessageDisplayView: View, Equatable {
                                 fontScale: fontScale,
                                 accentHex: palette.accentHex,
                                 isDark: palette.isDark,
-                                selectionEnabled: selectionEnabled
+                                selectionEnabled: selectionEnabled,
+                                isStreaming: isStreaming && attachSnippet
                             ) { copiedCode in
                                 onCopy(copiedCode, L("已复制代码", "Code copied"))
                             }
                             .equatable()
-                            .transition(.opacity)
 
                         case .toolGroup(let groupKey, let groupSteps):
                             let isLiveGroup = isStreaming && groupSteps.contains {
                                 MiloProcessTraceHelper.effectiveStepStatus($0, parentIsStreaming: true) == "running"
                             }
-                            let isGroupExpanded = isLiveGroup
-                                ? !collapsedLiveToolGroupKeys.contains(groupKey)
-                                : expandedToolGroupKeys.contains(groupKey)
+                            let isGroupExpanded = expandedToolGroupKeys.contains(groupKey)
                             MiloInlineToolGroupCardView(
                                 groupKey: groupKey,
                                 steps: groupSteps,
@@ -2590,12 +2773,12 @@ private struct ChatMessageDisplayView: View, Equatable {
                         fontScale: fontScale,
                         accentHex: palette.accentHex,
                         isDark: palette.isDark,
-                        selectionEnabled: selectionEnabled
+                        selectionEnabled: selectionEnabled,
+                        isStreaming: isStreaming
                     ) { copiedCode in
                         onCopy(copiedCode, L("已复制代码", "Code copied"))
                     }
                     .equatable()
-                    .transition(.opacity)
 
                     if let hint = bottomHint {
                         MiloLiveStreamingStatusView(
@@ -2618,7 +2801,7 @@ private struct ChatMessageDisplayView: View, Equatable {
                             Spacer()
                             Text(app.decision == .APPROVED ? L("已批准", "Approved") : (app.decision == .REJECTED ? L("已拒绝", "Rejected") : L("待确认", "Pending")))
                                 .font(.system(size: MiloTypography.xs, weight: .medium))
-                                .foregroundStyle(app.decision == .APPROVED ? Color(hex: palette.isDark ? "#22C55E" : "#16A34A") : (app.decision == .REJECTED ? palette.danger : palette.warning))
+                                .foregroundStyle(app.decision == .APPROVED ? palette.success : (app.decision == .REJECTED ? palette.danger : palette.warning))
                         }
                         Text(MiloL10n.localize(app.title))
                             .font(.system(size: MiloTypography.sm, weight: .semibold))
@@ -2636,8 +2819,8 @@ private struct ChatMessageDisplayView: View, Equatable {
                         }
                     }
                     .padding(12)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
 
                 if let diff = msg.runDiffCard {
@@ -2648,7 +2831,7 @@ private struct ChatMessageDisplayView: View, Equatable {
                                 .foregroundStyle(palette.accent)
                             Spacer()
                             Text(L("\(diff.files.count) 个文件", diff.files.count == 1 ? "1 file" : "\(diff.files.count) files"))
-                                .font(.system(size: MiloTypography.xs))
+                                .font(.system(size: MiloTypography.xs).monospacedDigit())
                                 .foregroundStyle(palette.textMuted)
                         }
                         if !diff.summary.isEmpty {
@@ -2664,17 +2847,17 @@ private struct ChatMessageDisplayView: View, Equatable {
                                     .lineLimit(1)
                                 Spacer()
                                 Text("+\(file.additions)")
-                                    .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                    .foregroundStyle(Color(hex: palette.isDark ? "#22C55E" : "#16A34A"))
+                                    .font(.system(size: MiloTypography.xs, design: .monospaced).monospacedDigit())
+                                    .foregroundStyle(palette.success)
                                 Text("-\(file.deletions)")
-                                    .font(.system(size: MiloTypography.xs, design: .monospaced))
+                                    .font(.system(size: MiloTypography.xs, design: .monospaced).monospacedDigit())
                                     .foregroundStyle(palette.danger)
                             }
                         }
                     }
                     .padding(12)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
             }
         }
@@ -2713,8 +2896,8 @@ private struct ChatInlineMessageEditorView: View {
                     .focused($isFocused)
                     .font(.system(size: MiloTypography.chat(fontScale)))
                     .padding(12)
-                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 12, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 12, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
                     .onKeyPress(.escape) {
                         if (NSApp.keyWindow?.firstResponder as? NSTextView)?.hasMarkedText() == true {
                             return .ignored
@@ -2727,7 +2910,7 @@ private struct ChatInlineMessageEditorView: View {
                         .buttonStyle(.miloPlain)
                         .padding(.horizontal, 12)
                         .frame(height: 30)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                     Button(L("保存并重发", "Save & Resend")) {
                         guard canCommit else { return }
                         onCommitEdit()
@@ -2737,7 +2920,7 @@ private struct ChatInlineMessageEditorView: View {
                     .foregroundStyle(palette.bgSurface)
                     .padding(.horizontal, 14)
                     .frame(height: 30)
-                    .background(palette.textPrimary.opacity(canCommit ? 1 : 0.35), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(palette.textPrimary.opacity(canCommit ? 1 : 0.35), in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
             }
             .frame(maxWidth: 620, alignment: .trailing)
@@ -2781,63 +2964,69 @@ private struct ChatProcessTraceCardView: View {
     var body: some View {
         let hasThinking = !trimmedThinking.isEmpty
         let hasSteps = !steps.isEmpty
+        let hasContent = hasThinking || hasSteps
+        let effectiveExpanded = isProcessExpanded && hasContent
         let isThinkingLong = trimmedThinking.count > 360 || trimmedThinking.split(separator: "\n", omittingEmptySubsequences: false).count > 8
         let traceHeader = MiloProcessTraceHelper.processHeaderPresentation(
             isStreaming: isStreaming,
             msgText: msgText,
             thinkingRaw: trimmedThinking,
-            steps: steps
+            steps: steps,
+            isExpanded: effectiveExpanded
         )
 
         TimelineView(.periodic(from: .now, by: isLiveSteps ? 1.0 : 3600.0)) { context in
             let nowMs = Int64(context.date.timeIntervalSince1970 * 1000)
             let displayMeta = liveMetaText(baseMeta: traceHeader.rightMeta, nowMs: nowMs)
-            let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
 
             VStack(alignment: .leading, spacing: 0) {
                 Button {
-                    onToggleProcess()
+                    if hasContent {
+                        onToggleProcess()
+                    }
                 } label: {
                     HStack(spacing: 8) {
                         if traceHeader.isFatalError {
-                            ActivityDotView(activity: .FAILED)
+                            ActivityDotView(activity: .FAILED, size: 7)
                         } else if isStreaming {
-                            ActivityDotView(activity: .RUNNING)
+                            ActivityDotView(activity: .RUNNING, size: 7)
                         } else {
-                            ActivityDotView(activity: .COMPLETED_DOT)
+                            MiloIconView(.CHECK, size: 11)
+                                .foregroundStyle(palette.textMuted)
+                                .frame(width: 12, height: 12)
                         }
                         Text(traceHeader.title)
-                            .font(.system(size: MiloTypography.xs, weight: .medium))
+                            .font(.system(size: MiloTypography.sm, weight: .medium))
                             .foregroundStyle(
                                 traceHeader.isFatalError
                                     ? palette.danger
-                                    : ((isStreaming || isProcessExpanded) ? palette.textPrimary : palette.textSecondary)
+                                    : (effectiveExpanded ? palette.textPrimary : palette.textSecondary)
                             )
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 8)
-                        if !displayMeta.isEmpty {
+                        if hasContent && !displayMeta.isEmpty && (!effectiveExpanded || isLiveSteps) {
                             Text(displayMeta)
-                                .font(.system(size: MiloTypography.xs, weight: isLiveSteps ? .medium : .regular))
+                                .font(.system(size: MiloTypography.xs, weight: .regular))
                                 .monospacedDigit()
-                                .foregroundStyle(
-                                    traceHeader.isFatalError
-                                        ? palette.danger
-                                        : (isLiveSteps ? palette.textPrimary : palette.textMuted)
-                                )
+                                .foregroundStyle(traceHeader.isFatalError ? palette.danger : palette.textMuted)
                                 .fixedSize(horizontal: true, vertical: false)
                         }
-                        MiloIconView(.CHEVRON_DOWN, size: 12)
-                            .foregroundStyle(palette.textMuted)
-                            .rotationEffect(.degrees(isProcessExpanded ? 180 : 0))
+                        if hasContent {
+                            MiloIconView(.CHEVRON_DOWN, size: 11)
+                                .foregroundStyle(palette.textMuted.opacity(0.75))
+                                .rotationEffect(.degrees(effectiveExpanded ? 180 : 0))
+                        }
                     }
-                    .padding(.horizontal, 12)
+                    .padding(.vertical, 4)
+                    .padding(.trailing, 4)
                     .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.miloPlain)
+                .disabled(!hasContent)
 
-                if isProcessExpanded && (hasThinking || hasSteps) {
+                if effectiveExpanded {
                     let hiddenEarlyLiveCount = (isLiveSteps && steps.count > 3) ? (steps.count - 3) : 0
                     let collapsedMidCount = (!isLiveSteps && !showAllSteps && steps.count > 8) ? (steps.count - 7) : 0
                     let visibleSteps: [BotProcessStep] = {
@@ -2850,55 +3039,48 @@ private struct ChatProcessTraceCardView: View {
                         return steps
                     }()
 
-                    Rectangle()
-                        .fill(palette.border)
-                        .frame(height: 1)
-                        .padding(.horizontal, 12)
-
                     VStack(alignment: .leading, spacing: 10) {
                         if hasThinking {
                             VStack(alignment: .leading, spacing: 6) {
                                 if hasSteps {
                                     Text(L("思考过程", "Thinking Process"))
-                                        .font(.system(size: MiloTypography.xs, weight: .semibold))
+                                        .font(.system(size: MiloTypography.xs, weight: .medium))
                                         .foregroundStyle(palette.textMuted)
+                                        .padding(.leading, 18)
                                 }
-                                HStack(alignment: .top, spacing: 9) {
-                                    RoundedRectangle(cornerRadius: 1, style: .continuous)
-                                        .fill(palette.textMuted.opacity(palette.isDark ? 0.36 : 0.30))
-                                        .frame(width: 2)
+                                HStack(alignment: .top, spacing: 11) {
+                                    RoundedRectangle(cornerRadius: 1, style: .circular)
+                                        .fill(palette.borderStrong.opacity(palette.isDark ? 0.55 : 0.65))
+                                        .frame(width: 1.5)
+                                        .padding(.leading, 5)
                                         .padding(.vertical, 2)
                                     VStack(alignment: .leading, spacing: 6) {
                                         if selectionEnabled {
                                             Text(trimmedThinking)
                                                 .font(.system(size: MiloTypography.sm))
                                                 .foregroundStyle(palette.textSecondary)
-                                                .lineLimit(showFullThinking ? nil : 10)
+                                                .lineSpacing(3)
+                                                .lineLimit(showFullThinking ? nil : (isStreaming ? 7 : 10))
                                                 .textSelection(.enabled)
                                         } else {
                                             Text(trimmedThinking)
                                                 .font(.system(size: MiloTypography.sm))
                                                 .foregroundStyle(palette.textSecondary)
-                                                .lineLimit(showFullThinking ? nil : 10)
+                                                .lineSpacing(3)
+                                                .lineLimit(showFullThinking ? nil : (isStreaming ? 7 : 10))
                                         }
-                                        if isThinkingLong {
+                                        if isThinkingLong && !isStreaming {
                                             Button(showFullThinking ? L("收起思考", "Collapse") : L("展开全部", "Show All")) {
                                                 onToggleFullThinking()
                                             }
                                             .buttonStyle(.miloPlain)
                                             .font(.system(size: MiloTypography.xs, weight: .medium))
-                                            .foregroundStyle(palette.accent)
+                                            .foregroundStyle(palette.textMuted)
                                         }
                                     }
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
-                        }
-
-                        if hasThinking && hasSteps {
-                            Rectangle()
-                                .fill(palette.border)
-                                .frame(height: 1)
                         }
 
                         if hasSteps {
@@ -2907,7 +3089,7 @@ private struct ChatProcessTraceCardView: View {
                                     Text(L("已完成前 \(hiddenEarlyLiveCount) 步", "Completed earlier \(hiddenEarlyLiveCount) steps"))
                                         .font(.system(size: MiloTypography.xs))
                                         .foregroundStyle(palette.textMuted)
-                                        .padding(.leading, 22)
+                                        .padding(.leading, 20)
                                 }
                                 ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, st in
                                     if collapsedMidCount > 0 && idx == 2 {
@@ -2916,8 +3098,8 @@ private struct ChatProcessTraceCardView: View {
                                         } label: {
                                             Text(L("… 已折叠中间 \(collapsedMidCount) 步（点击展开全部）…", "… \(collapsedMidCount) hidden steps (click to expand) …"))
                                                 .font(.system(size: MiloTypography.xs, weight: .medium))
-                                                .foregroundStyle(palette.accent)
-                                                .padding(.leading, 22)
+                                                .foregroundStyle(palette.textMuted)
+                                                .padding(.leading, 20)
                                                 .padding(.vertical, 2)
                                         }
                                         .buttonStyle(.miloPlain)
@@ -2935,21 +3117,12 @@ private struct ChatProcessTraceCardView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.bgElevated.opacity(isProcessExpanded ? 0.86 : 0.72), in: cardShape)
-            .overlay(
-                cardShape.stroke(
-                    traceHeader.isFatalError
-                        ? palette.danger.opacity(0.42)
-                        : (isStreaming ? palette.accent.opacity(0.32) : palette.border),
-                    lineWidth: 1
-                )
-            )
         }
     }
 }
@@ -2967,8 +3140,8 @@ private struct GhostMsgIconButton: View {
             MiloIconView(icon, size: 14)
                 .foregroundStyle(hovering ? palette.textPrimary : palette.textMuted)
                 .frame(width: 28, height: 28)
-                .background(hovering ? palette.bgHover : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .background(hovering ? palette.bgHover : Color.clear, in: RoundedRectangle(cornerRadius: 7, style: .circular))
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .circular))
         }
         .buttonStyle(.miloPlain)
         .onHover { newHover in
@@ -3015,6 +3188,7 @@ private struct ChatAttachmentsGalleryStrip: View {
 }
 
 private struct ComposerPromptInputField: View {
+    @Environment(\.miloPalette) private var palette
     @Environment(\.controlActiveState) private var controlActiveState
     let placeholder: String
     @Binding var text: String
@@ -3041,6 +3215,7 @@ private struct ComposerPromptInputField: View {
     var body: some View {
         TextField(placeholder, text: $text, axis: .vertical)
             .textFieldStyle(.plain)
+            .foregroundStyle(palette.textPrimary)
             .focused($focused)
             .disabled(isReadOnly)
             .font(.system(size: fontSize))
@@ -3111,18 +3286,30 @@ private struct ChatApprovalButtons: View {
             Button {
                 send(approve: true)
             } label: {
-                Text(L("允许", "Allow")).font(.system(size: MiloTypography.sm, weight: .semibold))
+                HStack(spacing: 5) {
+                    MiloIconView(.CHECK, size: 13)
+                    Text(L("允许执行", "Allow"))
+                        .font(.system(size: MiloTypography.sm, weight: .semibold))
+                }
+                .foregroundStyle(palette.onAccent)
+                .padding(.horizontal, 14)
+                .frame(height: 30)
+                .background(palette.accent, in: Capsule(style: .circular))
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
+            .buttonStyle(.miloPlain)
 
             Button {
                 send(approve: false)
             } label: {
-                Text(L("拒绝", "Reject")).font(.system(size: MiloTypography.sm, weight: .medium))
+                Text(L("拒绝", "Reject"))
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                    .padding(.horizontal, 14)
+                    .frame(height: 30)
+                    .background(palette.bgElevated, in: Capsule(style: .circular))
+                    .overlay(Capsule(style: .circular).stroke(palette.borderStrong, lineWidth: 1))
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.miloPlain)
 
             if submitted {
                 Text(L("已提交…", "Submitted…"))
@@ -3132,6 +3319,7 @@ private struct ChatApprovalButtons: View {
             Spacer()
         }
         .disabled(submitted)
+        .opacity(submitted ? 0.65 : 1)
         .padding(.top, 4)
     }
 

@@ -11,7 +11,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.LinearLayoutManager
@@ -22,6 +21,7 @@ import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -36,6 +36,7 @@ import com.nexusai.app.model.PinnableTile
 import com.nexusai.app.model.ProjectItem
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.components.AnchoredPopover
+import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
 import kotlin.math.roundToInt
 
@@ -400,8 +401,8 @@ class ProjectOverviewView(
                 )
                 rowContainer.addView(
                     moreBtn,
-                    LinearLayout.LayoutParams(dp(34f), dp(34f)).apply {
-                        marginStart = dp(4f)
+                    LinearLayout.LayoutParams(dp(44f), dp(44f)).apply {
+                        marginStart = dp(2f)
                     },
                 )
 
@@ -525,7 +526,6 @@ class ProjectOverviewView(
 
                 moreBtn.setOnClickListener { btn ->
                     onCollapseComposer()
-                    HapticsEngine.selectionTick(btn)
                     openMenu(anchor = btn, rawX = null, rawY = null, isLongPress = false)
                 }
 
@@ -566,8 +566,8 @@ object ProjectOptionsSheet {
             val rootCard = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(
-                    fillColor = if (p.isDark) 0xFF23242D.toInt() else p.bgSurface,
-                    radiusPx = context.dpF(20f),
+                    fillColor = p.bgSurface,
+                    radiusPx = context.dpF(MiloRadius.LG),
                     strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
                     strokeColor = p.borderStrong,
                 )
@@ -634,8 +634,6 @@ object ProjectOptionsSheet {
                     setOnClickListener {
                         if (isDestructive) {
                             HapticsEngine.destructiveWarning(it)
-                        } else {
-                            HapticsEngine.confirmAction(it)
                         }
                         dismissPopover()
                         onClick()
@@ -666,11 +664,10 @@ object ProjectOptionsSheet {
                 title = if (project.isPinned) L("取消置顶项目", "Unpin Project") else L("置顶项目", "Pin Project"),
             ) {
                 val pinned = AppStore.toggleProjectPinned(project.id)
-                Toast.makeText(
+                MiloToast.show(
                     context,
                     if (pinned) L("已置顶项目「${project.name}」", "Pinned project \"${project.name}\"") else L("已取消置顶", "Unpinned"),
-                    Toast.LENGTH_SHORT,
-                ).show()
+                )
             }
 
             val isDocked = AppStore.dockItems.any { it.targetId == project.id }
@@ -680,7 +677,7 @@ object ProjectOptionsSheet {
             ) {
                 if (isDocked) {
                     AppStore.unpinDockItem("dock_${project.id}")
-                    Toast.makeText(context, L("已从底栏移除「${project.name}」", "Removed \"${project.name}\" from dock"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(context, L("已从底栏移除「${project.name}」", "Removed \"${project.name}\" from dock"))
                 } else {
                     val tile = PinnableTile(
                         id = "tile_${project.id}",
@@ -693,15 +690,14 @@ object ProjectOptionsSheet {
                         targetId = project.id,
                     )
                     val ok = AppStore.pinTileToDock(tile, AppStore.dockItems.size)
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         if (ok) {
                             L("已固定「${project.name}」到底栏", "Pinned \"${project.name}\" to dock")
                         } else {
                             L("底栏已满（最多 ${AppStore.MAX_DOCK_ITEMS} 项）", "Dock is full (max ${AppStore.MAX_DOCK_ITEMS} items)")
                         },
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                 }
             }
 
@@ -759,7 +755,7 @@ object ProjectOptionsSheet {
                     confirmLabel = L("删除项目", "Delete Project"),
                 ) {
                     AppStore.deleteProject(project.id)
-                    Toast.makeText(context, L("已删除项目「${project.name}」", "Deleted project \"${project.name}\""), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(context, L("已删除项目「${project.name}」", "Deleted project \"${project.name}\""))
                 }
             }
 

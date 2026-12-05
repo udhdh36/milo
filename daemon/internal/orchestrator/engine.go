@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -73,6 +74,14 @@ type Engine struct {
 	bgWG                    sync.WaitGroup
 	lastSchedMinute         string
 	lastSchedTick           time.Time
+	// Post-turn usage refresh debounce & singleflight (per provider)
+	usageRefreshMu       sync.Mutex
+	usageRefreshInFlight map[string]bool
+	usageRefreshLastAt   map[string]time.Time
+	// Bot pre-turn disk/BM25 mtime caches (guarded by memoryMu)
+	routingStatsCache map[string]cachedRoutingStats
+	skillsCache       cachedSkillsSnapshot
+	archiveCache      map[string]*cachedArchiveBM25
 }
 
 func New(st *store.Store) *Engine {
@@ -93,6 +102,10 @@ func New(st *store.Store) *Engine {
 		pendingBrowserTakeovers: make(map[string]*proto.BotTakeoverCard),
 		lastBotCheckpoints:      make(map[string]botTurnCheckpoint),
 		proactiveInFlight:       make(map[string]bool),
+		usageRefreshInFlight:    make(map[string]bool),
+		usageRefreshLastAt:      make(map[string]time.Time),
+		routingStatsCache:       make(map[string]cachedRoutingStats),
+		archiveCache:            make(map[string]*cachedArchiveBM25),
 		schedulerStop:           bgCancel,
 		engineCtx:               bgCtx,
 	}
@@ -100,9 +113,12 @@ func New(st *store.Store) *Engine {
 
 func (e *Engine) Start(ctx context.Context) {
 	e.SyncRuntimeSecrets()
-	snapInit := e.store.Snapshot()
-	if len(snapInit.ModelCatalog) > 0 {
-		healed, changed := providers.SanitizeModelCatalogChanged(snapInit.ModelCatalog)
+	var initCatalog []proto.ModelOption
+	e.store.Read(func(d *store.DiskState) {
+		initCatalog = store.CloneModelCatalog(d.ModelCatalog)
+	})
+	if len(initCatalog) > 0 {
+		healed, changed := providers.SanitizeModelCatalogChanged(initCatalog)
 		if changed {
 			e.store.MutateAndEmit("catalogHeal", func(d *store.DiskState) proto.DeltaPatch {
 				d.ModelCatalog = healed
@@ -113,6 +129,7 @@ func (e *Engine) Start(ctx context.Context) {
 	}
 	e.recoverOrchStateOnStart()
 	e.NormalizeLegacyCronLabels()
+	e.HydrateProactiveTelemetry()
 	sctx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
 	if e.schedulerStop != nil {
@@ -135,7 +152,11 @@ func (e *Engine) Start(ctx context.Context) {
 				return
 			case <-t.C:
 			}
-			if e.isPluginEnabled(e.store.Snapshot().Plugins, "pl_browser") {
+			browserEnabled := false
+			e.store.Read(func(d *store.DiskState) {
+				browserEnabled = e.isPluginEnabled(d.Plugins, "pl_browser")
+			})
+			if browserEnabled {
 				e.WarmBrowser(sctx)
 			}
 		}()
@@ -201,6 +222,7 @@ func (e *Engine) Stop() {
 	if bm != nil {
 		bm.Stop()
 	}
+	providers.CloseWarmAgyACPPool()
 	e.bgWG.Wait()
 	if e.store != nil {
 		e.store.FlushNow()
@@ -473,8 +495,26 @@ func (e *Engine) RefreshSubscriptionsForce(ctx context.Context) []proto.Provider
 }
 
 func (e *Engine) refreshSubscriptions(ctx context.Context, force bool) []proto.ProviderSubscription {
-	snap := e.store.Snapshot()
-	fresh, catalog := providers.ProbeSubscriptionsAndCatalogWithOptions(ctx, snap.ProviderSubscriptions, force)
+	var prevSubs []proto.ProviderSubscription
+	e.store.Read(func(d *store.DiskState) {
+		prevSubs = store.CloneProviderSubs(d.ProviderSubscriptions)
+	})
+	fresh, catalog := providers.ProbeSubscriptionsAndCatalogWithOptions(ctx, prevSubs, force)
+	usageByProv := e.store.ProviderUsageStatsMap(time.Now())
+	for i := range fresh {
+		if st, ok := usageByProv[fresh[i].Provider]; ok {
+			if fresh[i].UsageStats != nil {
+				merged := providers.MergeUsageStats(*fresh[i].UsageStats, st)
+				fresh[i].UsageStats = &merged
+			} else {
+				cp := st
+				fresh[i].UsageStats = &cp
+			}
+		} else if fresh[i].UsageStats == nil && fresh[i].Authenticated && !fresh[i].HasQuotaWindow {
+			zero := proto.ProviderUsageStats{}
+			fresh[i].UsageStats = &zero
+		}
+	}
 
 	var changedBots []proto.BotContact
 	e.store.MutateAndEmit("subscriptionsUpdate", func(d *store.DiskState) proto.DeltaPatch {
@@ -520,6 +560,10 @@ func (e *Engine) ToggleProviderSubscription(provider string, enabled *bool) ([]p
 			if enabled != nil {
 				next = *enabled
 			}
+			if next && !d.ProviderSubscriptions[targetIdx].Authenticated {
+				// Cannot enable an unauthenticated / unconnected provider.
+				next = false
+			}
 			if d.ProviderSubscriptions[targetIdx].IsEnabled && !next && enabledCount <= 1 {
 				next = true
 			}
@@ -537,24 +581,219 @@ func (e *Engine) ToggleProviderSubscription(provider string, enabled *bool) ([]p
 	return outSubs, outQuota
 }
 
-func (e *Engine) schedulePostTurnUsageRefresh() {
+func (e *Engine) CheckProviderCLIUpdate(ctx context.Context, provider string) (currentVer, latestVer, status string, subs []proto.ProviderSubscription, err error) {
+	var prevSubs []proto.ProviderSubscription
+	e.store.Read(func(d *store.DiskState) {
+		prevSubs = store.CloneProviderSubs(d.ProviderSubscriptions)
+	})
+	var target *proto.ProviderSubscription
+	for i := range prevSubs {
+		if strings.EqualFold(prevSubs[i].Provider, provider) {
+			cp := prevSubs[i]
+			target = &cp
+			break
+		}
+	}
+	if target == nil {
+		return "", "", "unchecked", prevSubs, fmt.Errorf("未找到提供商 %s", provider)
+	}
+	currentVer = providers.CleanSemverString(target.VersionLabel)
+	latestVer, status, err = providers.CheckProviderCLIUpdate(ctx, target.Provider, currentVer, target.BinaryPath)
+	if err != nil {
+		return currentVer, latestVer, status, prevSubs, err
+	}
+	e.store.MutateAndEmit("subscriptionsUpdate", func(d *store.DiskState) proto.DeltaPatch {
+		for i := range d.ProviderSubscriptions {
+			if strings.EqualFold(d.ProviderSubscriptions[i].Provider, target.Provider) {
+				d.ProviderSubscriptions[i].LatestVersion = latestVer
+				d.ProviderSubscriptions[i].UpdateStatus = status
+				break
+			}
+		}
+		subs = append([]proto.ProviderSubscription(nil), d.ProviderSubscriptions...)
+		return proto.DeltaPatch{ProviderSubscriptions: subs}
+	})
+	return currentVer, latestVer, status, subs, nil
+}
+
+func (e *Engine) UpdateProviderCLI(ctx context.Context, provider string) (prevVer, newVer, output string, subs []proto.ProviderSubscription, err error) {
+	var prevSubs []proto.ProviderSubscription
+	e.store.Read(func(d *store.DiskState) {
+		prevSubs = store.CloneProviderSubs(d.ProviderSubscriptions)
+	})
+	binPath := ""
+	canonProv := provider
+	for _, s := range prevSubs {
+		if strings.EqualFold(s.Provider, provider) {
+			binPath = s.BinaryPath
+			canonProv = s.Provider
+			break
+		}
+	}
+	prevVer, newVer, output, err = providers.UpdateProviderCLI(ctx, canonProv, binPath)
+	if err != nil {
+		return prevVer, newVer, output, prevSubs, err
+	}
+	subs = e.RefreshSubscriptionsForce(ctx)
+	return prevVer, newVer, output, subs, nil
+}
+
+func (e *Engine) RunProviderAuthAction(ctx context.Context, provider, action string) (proto.ProviderAuthActionResult, error) {
+	return providers.RunProviderAuthAction(ctx, provider, action, func() {
+		e.mu.Lock()
+		baseCtx := e.engineCtx
+		e.mu.Unlock()
+		if baseCtx == nil || baseCtx.Err() != nil {
+			baseCtx = context.Background()
+		}
+		pctx, cancel := context.WithTimeout(baseCtx, 20*time.Second)
+		defer cancel()
+		e.RefreshSubscriptionsForce(pctx)
+	})
+}
+
+func (e *Engine) GetOpenCodeConfig() (proto.OpenCodeModelConfig, error) {
+	var catalog []proto.ModelOption
+	e.store.Read(func(d *store.DiskState) {
+		catalog = store.CloneModelCatalog(d.ModelCatalog)
+	})
+	home, _ := os.UserHomeDir()
+	return providers.ReadOpenCodeModelConfig(home, catalog)
+}
+
+func (e *Engine) SetOpenCodeConfig(ctx context.Context, model, smallModel string) (proto.OpenCodeModelConfig, []proto.ProviderSubscription, error) {
+	home, _ := os.UserHomeDir()
+	cfg, err := providers.WriteOpenCodeModelConfig(home, model, smallModel)
+	if err != nil {
+		return proto.OpenCodeModelConfig{}, nil, err
+	}
+	subs := e.RefreshSubscriptionsForce(ctx)
+	var catalog []proto.ModelOption
+	e.store.Read(func(d *store.DiskState) {
+		catalog = store.CloneModelCatalog(d.ModelCatalog)
+	})
+	freshCfg, _ := providers.ReadOpenCodeModelConfig(home, catalog)
+	if freshCfg.ConfigPath != "" {
+		cfg = freshCfg
+	}
+	return cfg, subs, nil
+}
+
+func recordRunTokenUsage(st *store.Store, res providers.TurnResult, fallbackProvider, fallbackModel, prompt, finalText string, isFast bool) {
+	inTok := res.InputTokens
+	outTok := res.OutputTokens
+	if inTok+outTok <= 0 && len(finalText) > 0 {
+		inTok = len(prompt) / 4
+		outTok = len(finalText) / 4
+		if inTok+outTok <= 0 {
+			outTok = 1
+		}
+	}
+	prov := strings.TrimSpace(res.ProviderUsed)
+	if prov == "" {
+		prov = strings.TrimSpace(fallbackProvider)
+	}
+	mdl := strings.TrimSpace(res.ModelUsed)
+	if mdl == "" {
+		mdl = strings.TrimSpace(fallbackModel)
+	}
+	st.RecordProviderUsage(prov, mdl, inTok, outTok, isFast, false)
+}
+
+const postTurnUsageCooldown = 45 * time.Second
+
+// schedulePostTurnUsageRefresh debounces and scopes post-turn quota refresh strictly to the
+// single provider that actually executed, with singleflight + 45s cooldown per provider.
+func (e *Engine) schedulePostTurnUsageRefresh(provider string) {
+	prov := strings.TrimSpace(provider)
+	if prov == "" {
+		return
+	}
 	e.mu.Lock()
 	ctx := e.engineCtx
 	e.mu.Unlock()
 	if ctx == nil || ctx.Err() != nil {
 		return
 	}
+	now := time.Now()
+	e.usageRefreshMu.Lock()
+	if e.usageRefreshInFlight == nil {
+		e.usageRefreshInFlight = make(map[string]bool)
+	}
+	if e.usageRefreshLastAt == nil {
+		e.usageRefreshLastAt = make(map[string]time.Time)
+	}
+	if e.usageRefreshInFlight[prov] || now.Sub(e.usageRefreshLastAt[prov]) < postTurnUsageCooldown {
+		e.usageRefreshMu.Unlock()
+		return
+	}
+	e.usageRefreshInFlight[prov] = true
+	e.usageRefreshLastAt[prov] = now
+	e.usageRefreshMu.Unlock()
+
 	go func() {
+		defer func() {
+			e.usageRefreshMu.Lock()
+			delete(e.usageRefreshInFlight, prov)
+			e.usageRefreshMu.Unlock()
+		}()
 		t := time.NewTimer(3 * time.Second)
 		defer t.Stop()
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			pctx, cancel := context.WithTimeout(ctx, 16*time.Second)
-			defer cancel()
-			e.RefreshSubscriptionsForce(pctx)
 		}
+		var prevSub proto.ProviderSubscription
+		found := false
+		e.store.Read(func(d *store.DiskState) {
+			for _, sub := range d.ProviderSubscriptions {
+				if strings.EqualFold(sub.Provider, prov) {
+					prevSub = sub
+					found = true
+					break
+				}
+			}
+		})
+		if !found {
+			return
+		}
+		pctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+		defer cancel()
+		updated, changed := providers.ProbeSingleProviderUsage(pctx, prevSub.Provider, prevSub)
+		if !changed {
+			return
+		}
+		usageByProv := e.store.ProviderUsageStatsMap(time.Now())
+		if st, ok := usageByProv[updated.Provider]; ok {
+			if updated.UsageStats != nil {
+				merged := providers.MergeUsageStats(*updated.UsageStats, st)
+				updated.UsageStats = &merged
+			} else {
+				cp := st
+				updated.UsageStats = &cp
+			}
+		}
+		e.store.MutateAndEmit("subscriptionsUpdate", func(d *store.DiskState) proto.DeltaPatch {
+			matched := false
+			for i := range d.ProviderSubscriptions {
+				if strings.EqualFold(d.ProviderSubscriptions[i].Provider, updated.Provider) {
+					d.ProviderSubscriptions[i] = updated
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return proto.DeltaPatch{}
+			}
+			d.Quota = providers.ComputeAggregateQuota(d.ProviderSubscriptions, d.Quota)
+			cpQuota := d.Quota
+			outSubs := append([]proto.ProviderSubscription(nil), d.ProviderSubscriptions...)
+			return proto.DeltaPatch{
+				ProviderSubscriptions: outSubs,
+				Quota:                 &cpQuota,
+			}
+		})
 	}()
 }
 
@@ -1177,16 +1416,17 @@ func (e *Engine) DrainNextChatQueuedPrompt(sid string) bool {
 }
 
 func (e *Engine) CompactChat(ctx context.Context, sid string) (int, string) {
-	snap := e.store.Snapshot()
 	var target proto.ChatSession
 	found := false
-	for _, s := range snap.Sessions {
-		if s.ID == sid {
-			target = s
-			found = true
-			break
+	e.store.Read(func(d *store.DiskState) {
+		for _, s := range d.Sessions {
+			if s.ID == sid {
+				target = store.CloneSession(s)
+				found = true
+				break
+			}
 		}
-	}
+	})
 	if !found || len(target.Messages) <= 2 || target.IsLocked || target.IsRunning {
 		return 0, ""
 	}
@@ -1400,11 +1640,29 @@ func (e *Engine) resolveSessionWorkdir(ctx context.Context, sess proto.ChatSessi
 	if projPath == "" {
 		return e.standaloneSessionWorkdir(sess, settings.DefaultProjectsRootPath), ""
 	}
-	resolvedRepo, _, _ := gitops.EnsureProjectRepo(ctx, projPath, settings.AutoInitGitOnCreate)
 	iso := isoOverride
 	if iso == "" {
 		iso = settings.DefaultWorkspaceIsolation
 	}
+	// Fast path: reuse existing session worktree via pure-Go os.Stat + IsGitRepo BEFORE EnsureProjectRepo or remote git fetch.
+	if iso == "WORKTREE" && strings.TrimSpace(sess.WorktreePath) != "" {
+		wt := gitops.ExpandHome(sess.WorktreePath)
+		if st, err := os.Stat(wt); err == nil && st.IsDir() && gitops.IsGitRepo(wt) {
+			br := strings.TrimSpace(sess.WorktreeBranch)
+			if br == "" {
+				br = gitops.CurrentBranch(wt)
+			}
+			return wt, br
+		}
+	}
+	// Fast path: existing project repo in shared-root mode avoids EnsureProjectRepo subprocesses.
+	expandedProj := gitops.ExpandHome(projPath)
+	if iso != "WORKTREE" && expandedProj != "" {
+		if st, err := os.Stat(expandedProj); err == nil && st.IsDir() && gitops.IsGitRepo(expandedProj) {
+			return expandedProj, ""
+		}
+	}
+	resolvedRepo, _, _ := gitops.EnsureProjectRepo(ctx, projPath, settings.AutoInitGitOnCreate)
 	if iso == "WORKTREE" && gitops.IsGitRepo(resolvedRepo) {
 		wt, br, err := gitops.EnsureSessionWorktreeWithStrategy(
 			ctx,
@@ -1493,16 +1751,19 @@ func (e *Engine) executeSingleChat(
 	preTree, _ := gitops.CaptureTurnCheckpointWithMode(ctx, workdir, sid, readOnly)
 	coal := newSessionDeltaCoalescer(e.store, sid, aID)
 	thinkCoal := newSessionThinkingCoalescer(e.store, sid, aID)
-	snapNow := e.store.Snapshot()
-	miloMCP := e.miloMCPConfigForSessionWithTurn(sess, aID, workdir)
-	sysCtx := e.buildChatSystemPrompt(sess, workdir, snapNow.Plugins, miloMCP)
+	var activePlugins []proto.PluginItem
 	var chatHistory []proto.TurnMessage
-	for _, s := range snapNow.Sessions {
-		if s.ID == sid {
-			chatHistory = buildTurnHistoryMessages(s.Messages)
-			break
+	e.store.Read(func(d *store.DiskState) {
+		activePlugins = append([]proto.PluginItem(nil), d.Plugins...)
+		for _, s := range d.Sessions {
+			if s.ID == sid {
+				chatHistory = buildTurnHistoryMessages(s.Messages)
+				break
+			}
 		}
-	}
+	})
+	miloMCP := e.miloMCPConfigForSessionWithTurn(sess, aID, workdir)
+	sysCtx := e.buildChatSystemPrompt(sess, workdir, activePlugins, miloMCP)
 
 	var stepsMu sync.Mutex
 	var steps []proto.BotProcessStep
@@ -1588,6 +1849,11 @@ func (e *Engine) executeSingleChat(
 			return string(b), st, true
 		},
 	}, providers.StreamCallbacks{
+		OnModelConnected: func() {
+			if e.isActiveChatRun(sid, runID) {
+				emitSessionModelConnected(e.store, sid, aID)
+			}
+		},
 		OnTextDelta: func(delta string) {
 			coal.Append(delta)
 		},
@@ -1643,15 +1909,19 @@ func (e *Engine) executeSingleChat(
 	finalAttachments = providers.DeduplicateAttachments(finalAttachments, mdAtts...)
 	attsMu.Unlock()
 
-	tokUsed := res.InputTokens + res.OutputTokens
-	if tokUsed == 0 && len(finalText) > 0 {
-		tokUsed = (len(prompt) + len(finalText)) / 4
+	recordRunTokenUsage(e.store, res, sess.ProviderName, sess.ModelName, prompt, finalText, sess.FastMode)
+	usedProv := res.ProviderUsed
+	if usedProv == "" {
+		usedProv = sess.ProviderName
 	}
-	e.store.RecordUsage(tokUsed, sess.FastMode, false)
-	e.schedulePostTurnUsageRefresh()
+	e.schedulePostTurnUsageRefresh(usedProv)
 
 	isRepo := gitops.IsGitRepo(workdir)
-	diffFiles, addN, delN := gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+	var diffFiles []proto.ProjectDiffFile
+	var addN, delN int
+	if !readOnly && isRepo {
+		diffFiles, addN, delN = gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+	}
 
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		var outSess *proto.ChatSession
@@ -1681,10 +1951,12 @@ func (e *Engine) executeSingleChat(
 				d.Sessions[i].HasUnreadCompletion = true
 				d.Sessions[i].UpdatedAt = "刚刚"
 				d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
-				d.Sessions[i].DiffAdded = addN
-				d.Sessions[i].DiffRemoved = delN
-				if isRepo {
-					d.Sessions[i].DiffFiles = diffFiles
+				if !readOnly {
+					d.Sessions[i].DiffAdded = addN
+					d.Sessions[i].DiffRemoved = delN
+					if isRepo {
+						d.Sessions[i].DiffFiles = diffFiles
+					}
 				}
 				if res.ProviderSessionID != "" && (res.ProviderUsed == "" || res.ProviderUsed == sess.ProviderName) {
 					d.Sessions[i].ProviderSessionID = res.ProviderSessionID
@@ -1743,7 +2015,7 @@ func (e *Engine) executeSingleChat(
 			}
 		}
 		var outProj *proto.Project
-		if sess.ProjectID != nil && isRepo {
+		if !readOnly && sess.ProjectID != nil && isRepo {
 			for pi := range d.Projects {
 				if d.Projects[pi].ID == *sess.ProjectID {
 					d.Projects[pi].DiffFiles = diffFiles
@@ -1756,13 +2028,42 @@ func (e *Engine) executeSingleChat(
 		return proto.DeltaPatch{Session: outSess, Project: outProj}
 	})
 
+	notifySess := sess
+	var notifyProjectID string
+	if sess.ProjectID != nil {
+		notifyProjectID = *sess.ProjectID
+	}
+	notifyTitle := strings.TrimSpace(notifySess.Title)
+	e.store.Read(func(d *store.DiskState) {
+		for _, latest := range d.Sessions {
+			if latest.ID == sid {
+				if strings.TrimSpace(latest.Title) != "" {
+					notifyTitle = strings.TrimSpace(latest.Title)
+				}
+				if latest.ProjectID != nil {
+					notifyProjectID = *latest.ProjectID
+				}
+				break
+			}
+		}
+	})
+	notifyBody := proto.FormatNotificationText(finalText, 90)
+	if notifyBody == "" && len(finalAttachments) > 0 {
+		notifyBody = i18n.T(e.store.AppLanguage(), "[附件]", "[Attachment]")
+	}
 	e.store.BroadcastEnvelope(proto.RpcEnvelope{
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
-			Kind:     "task_complete",
-			Title:    proto.StripMarkdownForNotification(sess.Title),
-			Body:     proto.FormatNotificationText(finalText, 90),
-			TargetID: sid,
+			Kind:             "task_complete",
+			Title:            proto.StripMarkdownForNotification(notifyTitle),
+			Body:             notifyBody,
+			TargetID:         sid,
+			TargetType:       "session",
+			SenderID:         sid,
+			SenderName:       proto.StripMarkdownForNotification(notifyTitle),
+			ConversationName: proto.StripMarkdownForNotification(notifyTitle),
+			BubbleID:         aID,
+			ProjectID:        notifyProjectID,
 		},
 		TimestampMs: time.Now().UnixMilli(),
 	})
@@ -1919,18 +2220,22 @@ func (e *Engine) executeMultiAgentChat(
 		e.mu.Unlock()
 	}()
 
-	snapNow := e.store.Snapshot()
-	p1, m1 := pickWorkerEngineFromState("Claude", snapNow.ProviderSubscriptions, snapNow.ModelCatalog, 0)
-	p2, m2 := pickWorkerEngineFromState("ChatGPT", snapNow.ProviderSubscriptions, snapNow.ModelCatalog, 1)
-	p3, m3 := pickWorkerEngineFromState("Antigravity", snapNow.ProviderSubscriptions, snapNow.ModelCatalog, 2)
-
+	var maSubs []proto.ProviderSubscription
+	var maCatalog []proto.ModelOption
 	var priorMsgs []proto.TurnMessage
-	for _, s := range snapNow.Sessions {
-		if s.ID == parentID {
-			priorMsgs = buildMultiAgentPriorHistory(s.Messages, parentAsstID, goal)
-			break
+	e.store.Read(func(d *store.DiskState) {
+		maSubs = store.CloneProviderSubs(d.ProviderSubscriptions)
+		maCatalog = store.CloneModelCatalog(d.ModelCatalog)
+		for _, s := range d.Sessions {
+			if s.ID == parentID {
+				priorMsgs = buildMultiAgentPriorHistory(s.Messages, parentAsstID, goal)
+				break
+			}
 		}
-	}
+	})
+	p1, m1 := pickWorkerEngineFromState("Claude", maSubs, maCatalog, 0)
+	p2, m2 := pickWorkerEngineFromState("ChatGPT", maSubs, maCatalog, 1)
+	p3, m3 := pickWorkerEngineFromState("Antigravity", maSubs, maCatalog, 2)
 
 	specs := buildMultiAgentSpecs(parentSess, projPath, goal, p1, m1, p2, m2, p3, m3)
 
@@ -1989,6 +2294,7 @@ func (e *Engine) executeMultiAgentChat(
 	parentWorkdir, _ := e.resolveSessionWorkdir(ctx, parentSess, projPath, "LOCAL", "", settings)
 
 	results := make([]providers.TurnResult, len(specs))
+	var parentConnectedOnce sync.Once
 	var wg sync.WaitGroup
 	for i, sp := range specs {
 		wg.Add(1)
@@ -2038,6 +2344,14 @@ func (e *Engine) executeMultiAgentChat(
 				UploadsDir:      e.store.UploadsDir(),
 				Attachments:     attachments,
 			}, providers.StreamCallbacks{
+				OnModelConnected: func() {
+					if e.isActiveChatRun(parentID, runID) {
+						emitSessionModelConnected(e.store, cid, mid)
+						parentConnectedOnce.Do(func() {
+							emitSessionModelConnected(e.store, parentID, parentAsstID)
+						})
+					}
+				},
 				OnTextDelta:     func(delta string) { coal.Append(delta) },
 				OnThinkingDelta: func(delta string) { thinkCoal.Append(delta) },
 				OnProcessStep: func(st proto.BotProcessStep) {
@@ -2056,7 +2370,11 @@ func (e *Engine) executeMultiAgentChat(
 				return
 			}
 
-			diffFiles, addN, delN := gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+			var diffFiles []proto.ProjectDiffFile
+			var addN, delN int
+			if s.perm != "READ_ONLY" {
+				diffFiles, addN, delN = gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+			}
 			dur := fmt.Sprintf("%.1fs", float64(res.DurationMs)/1000.0)
 			finalText := res.FullText
 			stepWarn := false
@@ -2154,6 +2472,13 @@ func (e *Engine) executeMultiAgentChat(
 		UploadsDir:   e.store.UploadsDir(),
 		QuickDirect:  true,
 	}, providers.StreamCallbacks{
+		OnModelConnected: func() {
+			if e.isActiveChatRun(parentID, runID) {
+				parentConnectedOnce.Do(func() {
+					emitSessionModelConnected(e.store, parentID, parentAsstID)
+				})
+			}
+		},
 		OnTextDelta:     func(d string) { coal.Append(d) },
 		OnThinkingDelta: func(d string) { thinkCoal.Append(d) },
 		OnProcessStep: func(st proto.BotProcessStep) {
@@ -2259,7 +2584,35 @@ func inferProviderFromCatalogForModel(catalog []proto.ModelOption, currentProv, 
 	return cur
 }
 
+func resolveBotDefaultEngine(
+	bot proto.BotContact,
+	subs []proto.ProviderSubscription,
+	catalog []proto.ModelOption,
+) (prov, model, eff, perm string, fast bool) {
+	prov = strings.TrimSpace(bot.ProviderName)
+	model = strings.TrimSpace(bot.Model)
+	if model != "" {
+		prov = inferProviderFromCatalogForModel(catalog, prov, model)
+	}
+	eff = strings.TrimSpace(bot.Effort)
+	perm = strings.TrimSpace(bot.Permission)
+	fast = bot.FastMode
+	if prov == "" || model == "" {
+		defP, defM := pickDefaultEngine(subs, catalog)
+		if prov == "" {
+			prov = defP
+		}
+		if model == "" {
+			model = defM
+		}
+	}
+	return prov, model, eff, perm, fast
+}
+
 func EffectiveBotConvProvider(bot proto.BotContact, conv proto.BotConversation, catalog []proto.ModelOption) string {
+	if strings.EqualFold(strings.TrimSpace(conv.Kind), "GROUP") {
+		return inferProviderFromCatalogForModel(catalog, bot.ProviderName, bot.Model)
+	}
 	if conv.SessionProviderOverride != nil && strings.TrimSpace(*conv.SessionProviderOverride) != "" {
 		return strings.TrimSpace(*conv.SessionProviderOverride)
 	}
@@ -2276,6 +2629,9 @@ func resolveBotConvEngine(
 	subs []proto.ProviderSubscription,
 	catalog []proto.ModelOption,
 ) (prov, model, eff, perm string, fast bool) {
+	if strings.EqualFold(strings.TrimSpace(conv.Kind), "GROUP") {
+		return resolveBotDefaultEngine(bot, subs, catalog)
+	}
 	prov = strings.TrimSpace(bot.ProviderName)
 	hasExplicitProv := conv.SessionProviderOverride != nil && strings.TrimSpace(*conv.SessionProviderOverride) != ""
 	if hasExplicitProv {
@@ -2358,17 +2714,26 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 		}
 
 		c := d.BotConversations[idx]
+		botByID := make(map[string]proto.BotContact, len(d.Bots))
 		for _, b := range d.Bots {
+			botByID[b.ID] = b
 			if b.ID == c.BotID {
 				leadBot = b
 			}
-			for _, mid := range c.MemberBotIDs {
-				if b.ID == mid {
-					members = append(members, b)
-				}
+		}
+		seenMember := make(map[string]bool, len(c.MemberBotIDs))
+		for _, mid := range c.MemberBotIDs {
+			if seenMember[mid] {
+				continue
+			}
+			if b, ok := botByID[mid]; ok {
+				seenMember[mid] = true
+				members = append(members, b)
 			}
 		}
-		if p.Conversation != nil {
+		if strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") {
+			store.ClearGroupConvSessionOverrides(&c)
+		} else if p.Conversation != nil {
 			prevProv := EffectiveBotConvProvider(leadBot, c, d.ModelCatalog)
 			if p.Conversation.SessionProviderOverride != nil && strings.TrimSpace(*p.Conversation.SessionProviderOverride) != "" {
 				c.SessionProviderOverride = cloneStrPtrLocal(p.Conversation.SessionProviderOverride)
@@ -2910,8 +3275,13 @@ func (e *Engine) AcceptTicket(convID, ticketID string) bool {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		defer cancel()
-		snap := e.store.Snapshot()
-		prov, model, _, _, _ := resolveBotConvEngine(leadBot, convSnap, snap.ProviderSubscriptions, snap.ModelCatalog)
+		var subs []proto.ProviderSubscription
+		var catalog []proto.ModelOption
+		e.store.Read(func(d *store.DiskState) {
+			subs = store.CloneProviderSubs(d.ProviderSubscriptions)
+			catalog = store.CloneModelCatalog(d.ModelCatalog)
+		})
+		prov, model, _, _, _ := resolveBotConvEngine(leadBot, convSnap, subs, catalog)
 		res := providers.RunTurn(ctx, providers.TurnRequest{
 			Provider:     prov,
 			Model:        model,
@@ -3081,19 +3451,65 @@ func (e *Engine) requestBotApproval(
 		Decision:       "PENDING",
 	}
 
+	var (
+		notifySenderID    string
+		notifySenderName  = strings.TrimSpace(botName)
+		notifyAvatarStyle string
+		notifyAvatarColor string
+		notifyConvName    string
+		notifyIsGroup     bool
+	)
 	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				c := d.BotConversations[i]
+				notifyIsGroup = c.Kind == "GROUP"
+				notifyConvName = strings.TrimSpace(c.Title)
+				var speakerID string
 				c.RunState = "APPROVAL_PAUSED"
 				setBotLiveExpression(&c, "等待你确认", BotExpression{Emoji: "✋", Action: "head_tilt_curious", Eye: "wide_surprise"})
 				c = mapScopedBotBubbles(c, topicID, sideID, func(b proto.BotChatBubble) proto.BotChatBubble {
 					if b.ID == bubbleID {
 						cp := card
 						b.ApprovalCard = &cp
+						if b.SpeakerBotID != nil && strings.TrimSpace(*b.SpeakerBotID) != "" {
+							speakerID = strings.TrimSpace(*b.SpeakerBotID)
+						}
 					}
 					return b
 				})
+				if speakerID == "" {
+					speakerID = strings.TrimSpace(c.BotID)
+				}
+				var matchedBot *proto.BotContact
+				for bi := range d.Bots {
+					if speakerID != "" && d.Bots[bi].ID == speakerID {
+						matchedBot = &d.Bots[bi]
+						break
+					}
+				}
+				if matchedBot == nil && notifySenderName != "" {
+					for bi := range d.Bots {
+						if strings.EqualFold(strings.TrimSpace(d.Bots[bi].Name), notifySenderName) {
+							matchedBot = &d.Bots[bi]
+							break
+						}
+					}
+				}
+				if matchedBot != nil {
+					notifySenderID = matchedBot.ID
+					if notifySenderName == "" {
+						notifySenderName = matchedBot.Name
+					}
+					notifyAvatarStyle = matchedBot.AvatarStyle
+					notifyAvatarColor = matchedBot.AvatarColor
+					if !notifyIsGroup && notifyConvName == "" {
+						notifyConvName = matchedBot.Name
+					}
+				}
+				if notifyConvName == "" {
+					notifyConvName = notifySenderName
+				}
 				store.BumpBotConvUnread(&c, topicID, sideID)
 				d.BotConversations[i] = c
 				return proto.DeltaPatch{BotConv: &c}
@@ -3102,14 +3518,31 @@ func (e *Engine) requestBotApproval(
 		return proto.DeltaPatch{}
 	})
 
+	var notifyTopicID, notifySideID string
+	if topicID != nil {
+		notifyTopicID = strings.TrimSpace(*topicID)
+	}
+	if sideID != nil {
+		notifySideID = strings.TrimSpace(*sideID)
+	}
 	lang := e.store.AppLanguage()
 	e.store.BroadcastEnvelope(proto.RpcEnvelope{
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
-			Kind:     "approval_required",
-			Title:    proto.StripMarkdownForNotification(botName + i18n.T(lang, " 等待审批", " awaiting approval")),
-			Body:     proto.StripMarkdownForNotification(title) + " · " + proto.FormatNotificationText(preview, 70),
-			TargetID: convID,
+			Kind:              "approval_required",
+			Title:             proto.StripMarkdownForNotification(notifySenderName + i18n.T(lang, " 等待审批", " awaiting approval")),
+			Body:              proto.StripMarkdownForNotification(title) + " · " + proto.FormatNotificationText(preview, 70),
+			TargetID:          convID,
+			TargetType:        "bot",
+			SenderID:          notifySenderID,
+			SenderName:        proto.StripMarkdownForNotification(notifySenderName),
+			SenderAvatarStyle: notifyAvatarStyle,
+			SenderAvatarColor: notifyAvatarColor,
+			ConversationName:  proto.StripMarkdownForNotification(notifyConvName),
+			TopicID:           notifyTopicID,
+			SideChatID:        notifySideID,
+			BubbleID:          bubbleID,
+			IsGroup:           notifyIsGroup,
 		},
 		TimestampMs: time.Now().UnixMilli(),
 	})
@@ -3183,7 +3616,7 @@ func (e *Engine) ResolveBotToolContextWithMeta(botID, convID, workdirOverride, p
 	// Compute server-authoritative permission ceiling for this Bot/Conversation; never allow
 	// a CLI MCP request parameter to escalate above the configured permission!
 	configuredPerm := strings.TrimSpace(bot.Permission)
-	if conv.SessionPermissionOverride != nil && strings.TrimSpace(*conv.SessionPermissionOverride) != "" {
+	if !strings.EqualFold(strings.TrimSpace(conv.Kind), "GROUP") && conv.SessionPermissionOverride != nil && strings.TrimSpace(*conv.SessionPermissionOverride) != "" {
 		configuredPerm = strings.TrimSpace(*conv.SessionPermissionOverride)
 	}
 	if configuredPerm == "" {
@@ -3318,7 +3751,7 @@ func (e *Engine) executeBotTurn(
 		e.mu.Unlock()
 	}()
 
-	if conv.Kind == "GROUP" {
+	if strings.EqualFold(strings.TrimSpace(conv.Kind), "GROUP") {
 		e.executeGroupTurn(ctx, runID, conv, members, prompt, uID, attachments, origTopicID, origSideID)
 		return
 	}
@@ -3399,7 +3832,7 @@ func (e *Engine) executeBotTurn(
 	var routingHint *RoutingRecommendation
 	var teamIntelBrief string
 	if strings.EqualFold(strings.TrimSpace(leadBot.RoleKind), "DISPATCHER") || conv.Kind == "DISPATCHER" {
-		rec := e.RecommendTeammatesForTask(leadBot, prompt, snapNow)
+		rec := e.RecommendTeammatesForTaskWithCards(leadBot, prompt, snapNow, teammateCards)
 		routingHint = &rec
 		if !inSideChat {
 			teamIntelBrief = e.BuildTeamIntelBrief(leadBot, snapNow, 1400)
@@ -3551,6 +3984,11 @@ func (e *Engine) executeBotTurn(
 			return e.ExecuteBotTool(tctx, toolCtx, name, rawArgs)
 		},
 	}, providers.StreamCallbacks{
+		OnModelConnected: func() {
+			if e.isActiveBotRun(conv.ID, runID) {
+				emitBotModelConnected(e.store, conv.ID, origTopicID, origSideID, bID)
+			}
+		},
 		OnAttachment: func(att proto.Attachment) {
 			botAttsMu.Lock()
 			botTurnAttachments = providers.DeduplicateAttachments(botTurnAttachments, att)
@@ -3710,14 +4148,18 @@ func (e *Engine) executeBotTurn(
 		nextLiveExpr = BotExpression{Emoji: "🤝", Action: "wait_peek"}
 	}
 
-	tokUsed := res.InputTokens + res.OutputTokens
-	if tokUsed == 0 && len(finalText) > 0 {
-		tokUsed = (len(prompt) + len(finalText)) / 4
+	recordRunTokenUsage(e.store, res, leadBot.ProviderName, leadBot.Model, prompt, finalText, fast)
+	usedBotProv := res.ProviderUsed
+	if usedBotProv == "" {
+		usedBotProv = prov
 	}
-	e.store.RecordUsage(tokUsed, fast, false)
-	e.schedulePostTurnUsageRefresh()
+	e.schedulePostTurnUsageRefresh(usedBotProv)
 
-	diffFiles, addN, delN := gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+	var diffFiles []proto.ProjectDiffFile
+	var addN, delN int
+	if perm != "READ_ONLY" {
+		diffFiles, addN, delN = gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+	}
 	var runDiff *proto.BotRunDiffCard
 	if len(diffFiles) > 0 && (addN > 0 || delN > 0) {
 		runDiff = &proto.BotRunDiffCard{
@@ -3809,13 +4251,34 @@ func (e *Engine) executeBotTurn(
 			notifyKind = "approval_required"
 			notifyTitle = leadBot.Name + i18n.T(lang, " 需要你接管", " needs your takeover")
 		}
+		var notifyTopicID, notifySideID string
+		if origTopicID != nil {
+			notifyTopicID = strings.TrimSpace(*origTopicID)
+		}
+		if origSideID != nil {
+			notifySideID = strings.TrimSpace(*origSideID)
+		}
+		notifyBody := proto.FormatNotificationText(finalText, 90)
+		if notifyBody == "" && len(finalBotAttachments) > 0 {
+			notifyBody = i18n.T(lang, "[附件]", "[Attachment]")
+		}
 		e.store.BroadcastEnvelope(proto.RpcEnvelope{
 			Type: proto.EventNotify,
 			Notify: &proto.NotifyEvent{
-				Kind:     notifyKind,
-				Title:    proto.StripMarkdownForNotification(notifyTitle),
-				Body:     proto.FormatNotificationText(finalText, 90),
-				TargetID: conv.ID,
+				Kind:              notifyKind,
+				Title:             proto.StripMarkdownForNotification(notifyTitle),
+				Body:              notifyBody,
+				TargetID:          conv.ID,
+				TargetType:        "bot",
+				SenderID:          leadBot.ID,
+				SenderName:        proto.StripMarkdownForNotification(leadBot.Name),
+				SenderAvatarStyle: leadBot.AvatarStyle,
+				SenderAvatarColor: leadBot.AvatarColor,
+				ConversationName:  proto.StripMarkdownForNotification(leadBot.Name),
+				TopicID:           notifyTopicID,
+				SideChatID:        notifySideID,
+				BubbleID:          bID,
+				IsGroup:           false,
 			},
 			TimestampMs: nowDoneMs,
 		})
@@ -3927,6 +4390,12 @@ func (e *Engine) executeGroupTurn(
 	var groupOutcomeMu sync.Mutex
 	groupHasConclusion := false
 	groupHasTakeover := false
+	var lastSpeakerBot *proto.BotContact
+	var lastSpeakerBubbleID string
+	var lastSpeakerText string
+	var takeoverSpeakerBot *proto.BotContact
+	var takeoverBubbleID string
+	var takeoverText string
 
 	runOne := func(m proto.BotContact, pText string) string {
 		if ctx.Err() != nil || !e.isActiveBotRun(conv.ID, runID) {
@@ -3934,10 +4403,13 @@ func (e *Engine) executeGroupTurn(
 		}
 		if refreshed, ok := e.store.SyncBotFilesFromDisk(m.ID); ok {
 			m = refreshed
+		} else if latest, ok := botByID[m.ID]; ok {
+			m = latest
 		}
+		prov, model, eff, perm, fast := resolveBotDefaultEngine(m, snapNow.ProviderSubscriptions, snapNow.ModelCatalog)
 		bid := e.store.NextID("ba")
 		mID := m.ID
-		eng := m.Model
+		eng := model
 		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			if !e.isActiveBotRun(conv.ID, runID) {
 				return proto.DeltaPatch{}
@@ -3981,7 +4453,7 @@ func (e *Engine) executeGroupTurn(
 			SideChatID: origSideID,
 			BubbleID:   bid,
 			Workdir:    workdir,
-			Permission: m.Permission,
+			Permission: perm,
 			Plugins:    snapNow.Plugins,
 			Depth:      0,
 		}
@@ -3994,7 +4466,7 @@ func (e *Engine) executeGroupTurn(
 		var groupRoutingHint *RoutingRecommendation
 		var groupTeamIntel string
 		if strings.EqualFold(strings.TrimSpace(m.RoleKind), "DISPATCHER") {
-			rec := e.RecommendTeammatesForTask(m, pText, snapNow)
+			rec := e.RecommendTeammatesForTaskWithCards(m, pText, snapNow, groupCards)
 			groupRoutingHint = &rec
 			groupTeamIntel = e.BuildTeamIntelBrief(m, snapNow, 1200)
 		}
@@ -4009,7 +4481,7 @@ func (e *Engine) executeGroupTurn(
 			Plugins:              snapNow.Plugins,
 			Workdir:              workdir,
 			GitBranch:            gitops.CurrentBranch(workdir),
-			EffectivePermission:  m.Permission,
+			EffectivePermission:  perm,
 			UserProfileMD:        e.ReadUserProfileMD(),
 			RecalledMemories:     recalled,
 			TeamIntelBrief:       groupTeamIntel,
@@ -4024,11 +4496,11 @@ func (e *Engine) executeGroupTurn(
 		var grpTurnAttachments []proto.Attachment
 
 		res := providers.RunTurn(ctx, providers.TurnRequest{
-			Provider:           m.ProviderName,
-			Model:              m.Model,
-			ReasoningEffort:    m.Effort,
-			Permission:         m.Permission,
-			FastMode:           m.FastMode,
+			Provider:           prov,
+			Model:              model,
+			ReasoningEffort:    eff,
+			Permission:         perm,
+			FastMode:           fast,
 			SystemPrompt:       sysPrompt,
 			Prompt:             pText,
 			Messages:           historyMsgs,
@@ -4036,13 +4508,18 @@ func (e *Engine) executeGroupTurn(
 			UploadsDir:         e.store.UploadsDir(),
 			Attachments:        attachments,
 			AllowFallback:      false,
-			MiloMCP:            e.miloBotMCPConfigWithScope(m, conv, workdir, m.Permission, bid, 0),
+			MiloMCP:            e.miloBotMCPConfigWithScope(m, conv, workdir, perm, bid, 0),
 			ExternalMCPServers: extMCP,
 			CustomTools:        customTools,
 			ExecuteCustomTool: func(tctx context.Context, name, rawArgs string) (string, proto.BotProcessStep, bool) {
 				return e.ExecuteBotTool(tctx, toolCtx, name, rawArgs)
 			},
 		}, providers.StreamCallbacks{
+			OnModelConnected: func() {
+				if e.isActiveBotRun(conv.ID, runID) {
+					emitBotModelConnected(e.store, conv.ID, origTopicID, origSideID, bid)
+				}
+			},
 			OnAttachment: func(att proto.Attachment) {
 				grpAttsMu.Lock()
 				grpTurnAttachments = providers.DeduplicateAttachments(grpTurnAttachments, att)
@@ -4155,6 +4632,7 @@ func (e *Engine) executeGroupTurn(
 		stepsMu.Lock()
 		finalSteps := append([]proto.BotProcessStep(nil), steps...)
 		stepsMu.Unlock()
+		recordRunTokenUsage(e.store, res, prov, model, pText, cleanedOut, fast)
 		grpDoneMs := time.Now().UnixMilli()
 		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			if !e.isActiveBotRun(conv.ID, runID) {
@@ -4172,6 +4650,10 @@ func (e *Engine) executeGroupTurn(
 							}
 							if strings.TrimSpace(res.ThinkingText) != "" {
 								b.ThinkingText = res.ThinkingText
+							}
+							if strings.TrimSpace(res.ModelUsed) != "" {
+								mUsed := strings.TrimSpace(res.ModelUsed)
+								b.EngineBadge = &mUsed
 							}
 							if len(finalSteps) > 0 {
 								b.ProcessSteps = finalSteps
@@ -4196,14 +4678,28 @@ func (e *Engine) executeGroupTurn(
 			}
 			return proto.DeltaPatch{}
 		})
-		if status == "REPLIED" && strings.TrimSpace(cleanedOut) != "" {
+		if status == "REPLIED" && (strings.TrimSpace(cleanedOut) != "" || len(finalGrpAttachments) > 0) {
 			groupOutcomeMu.Lock()
 			groupHasConclusion = true
+			botCopy := m
+			lastSpeakerBot = &botCopy
+			lastSpeakerBubbleID = bid
+			lastSpeakerText = cleanedOut
+			if strings.TrimSpace(lastSpeakerText) == "" && len(finalGrpAttachments) > 0 {
+				lastSpeakerText = i18n.T(e.store.AppLanguage(), "[附件]", "[Attachment]")
+			}
 			groupOutcomeMu.Unlock()
 		}
 		if tCard != nil {
 			groupOutcomeMu.Lock()
 			groupHasTakeover = true
+			botCopy := m
+			takeoverSpeakerBot = &botCopy
+			takeoverBubbleID = bid
+			takeoverText = cleanedOut
+			if strings.TrimSpace(takeoverText) == "" {
+				takeoverText = tCard.Title
+			}
 			groupOutcomeMu.Unlock()
 		}
 		if status == "REPLIED" && m.AutoUpdateMemory && memEnabled {
@@ -4303,8 +4799,20 @@ func (e *Engine) executeGroupTurn(
 	groupOutcomeMu.Lock()
 	shouldBumpGroupUnread := groupHasConclusion || groupHasTakeover
 	needGroupTakeover := groupHasTakeover
+	notifySpeaker := lastSpeakerBot
+	notifyBubbleID := lastSpeakerBubbleID
+	notifyRawText := lastSpeakerText
+	if needGroupTakeover && takeoverSpeakerBot != nil {
+		notifySpeaker = takeoverSpeakerBot
+		notifyBubbleID = takeoverBubbleID
+		notifyRawText = takeoverText
+	}
 	groupOutcomeMu.Unlock()
+	if notifySpeaker != nil {
+		e.schedulePostTurnUsageRefresh(notifySpeaker.ProviderName)
+	}
 
+	var latestGroupTitle = strings.TrimSpace(conv.Title)
 	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		if !e.isActiveBotRun(conv.ID, runID) {
 			return proto.DeltaPatch{}
@@ -4312,6 +4820,9 @@ func (e *Engine) executeGroupTurn(
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == conv.ID {
 				c := d.BotConversations[i]
+				if strings.TrimSpace(c.Title) != "" {
+					latestGroupTitle = strings.TrimSpace(c.Title)
+				}
 				if needGroupTakeover {
 					c.RunState = "TAKEOVER_REQUIRED"
 					setBotLiveExpression(&c, "等待你接管", BotExpression{Emoji: "🤝", Action: "wait_peek"})
@@ -4336,6 +4847,51 @@ func (e *Engine) executeGroupTurn(
 		}
 		return proto.DeltaPatch{}
 	})
+
+	if shouldBumpGroupUnread && notifySpeaker != nil {
+		lang := e.store.AppLanguage()
+		notifyKind := "task_complete"
+		groupTitle := latestGroupTitle
+		if groupTitle == "" {
+			groupTitle = notifySpeaker.Name
+		}
+		notifyTitle := groupTitle
+		if needGroupTakeover {
+			notifyKind = "approval_required"
+			notifyTitle = notifySpeaker.Name + i18n.T(lang, " 需要你接管", " needs your takeover")
+		}
+		var notifyTopicID, notifySideID string
+		if origTopicID != nil {
+			notifyTopicID = strings.TrimSpace(*origTopicID)
+		}
+		if origSideID != nil {
+			notifySideID = strings.TrimSpace(*origSideID)
+		}
+		bodyPreview := proto.FormatNotificationText(notifyRawText, 90)
+		if !needGroupTakeover && notifySpeaker.Name != "" && bodyPreview != "" {
+			bodyPreview = notifySpeaker.Name + i18n.T(lang, "：", ": ") + bodyPreview
+		}
+		e.store.BroadcastEnvelope(proto.RpcEnvelope{
+			Type: proto.EventNotify,
+			Notify: &proto.NotifyEvent{
+				Kind:              notifyKind,
+				Title:             proto.StripMarkdownForNotification(notifyTitle),
+				Body:              bodyPreview,
+				TargetID:          conv.ID,
+				TargetType:        "bot",
+				SenderID:          notifySpeaker.ID,
+				SenderName:        proto.StripMarkdownForNotification(notifySpeaker.Name),
+				SenderAvatarStyle: notifySpeaker.AvatarStyle,
+				SenderAvatarColor: notifySpeaker.AvatarColor,
+				ConversationName:  proto.StripMarkdownForNotification(groupTitle),
+				TopicID:           notifyTopicID,
+				SideChatID:        notifySideID,
+				BubbleID:          notifyBubbleID,
+				IsGroup:           true,
+			},
+			TimestampMs: time.Now().UnixMilli(),
+		})
+	}
 
 	e.DrainNextQueuedPrompt(conv.ID)
 }
@@ -4478,12 +5034,32 @@ func extractExplicitDate(label string, nowYear int) (int, time.Month, int, bool)
 	return 0, 0, 0, false
 }
 
+func normalizeScheduledCadence(raw string) string {
+	s := strings.TrimSpace(raw)
+	switch strings.ToUpper(s) {
+	case "DAILY", "每天", "每日", "EVERYDAY":
+		return "DAILY"
+	case "WEEKDAYS", "WEEKDAY", "工作日", "每个工作日":
+		return "WEEKDAYS"
+	case "WEEKLY", "每周":
+		return "WEEKLY"
+	case "HOURLY", "每小时":
+		return "HOURLY"
+	case "FOUR_HOURS", "4HOURS", "EVERY_4_HOURS", "每4小时", "每 4 小时":
+		return "FOUR_HOURS"
+	case "ONCE", "单次", "仅一次", "一次":
+		return "ONCE"
+	default:
+		return strings.ToUpper(s)
+	}
+}
+
 func isScheduledTaskDue(t proto.ScheduledTask, now time.Time) bool {
 	if !t.IsEnabled {
 		return false
 	}
 	wd := now.Weekday()
-	switch t.Cadence {
+	switch normalizeScheduledCadence(t.Cadence) {
 	case "DAILY":
 		return matchHM(t.TimeLabel, now)
 	case "WEEKDAYS":
@@ -4497,6 +5073,11 @@ func isScheduledTaskDue(t proto.ScheduledTask, now time.Time) bool {
 			targetWD = time.Monday
 		}
 		return wd == targetWD && matchHM(t.TimeLabel, now)
+	case "HOURLY":
+		if _, m, ok := extractHM(t.TimeLabel); ok {
+			return now.Minute() == m
+		}
+		return now.Minute() == 0
 	case "FOUR_HOURS":
 		if h, m, ok := extractHM(t.TimeLabel); ok {
 			return now.Hour()%4 == h%4 && now.Minute() == m
@@ -4765,9 +5346,14 @@ type BenchResult struct {
 }
 
 func (e *Engine) RunBenchmark(ctx context.Context) []BenchResult {
-	snap := e.store.Snapshot()
+	var benchCatalog []proto.ModelOption
+	var benchSubs []proto.ProviderSubscription
+	e.store.Read(func(d *store.DiskState) {
+		benchCatalog = store.CloneModelCatalog(d.ModelCatalog)
+		benchSubs = store.CloneProviderSubs(d.ProviderSubscriptions)
+	})
 	firstModel := func(prov, fallback string) string {
-		for _, m := range snap.ModelCatalog {
+		for _, m := range benchCatalog {
 			if m.Provider == prov {
 				return m.Name
 			}
@@ -4785,7 +5371,7 @@ func (e *Engine) RunBenchmark(ctx context.Context) []BenchResult {
 		{"OpenCode", firstModel("OpenCode", "DeepSeek V4.1 Flash")},
 		{"DeepSeek", firstModel("DeepSeek", "DeepSeek Reasoner")},
 	}
-	for _, s := range snap.ProviderSubscriptions {
+	for _, s := range benchSubs {
 		if s.Provider == "Ollama" || s.Provider == "Custom" {
 			specs = append(specs, spec{s.Provider, firstModel(s.Provider, s.Provider)})
 		}
@@ -4819,7 +5405,11 @@ func (e *Engine) EvalSandbox(ctx context.Context, lang, code string) (string, in
 	var tmpDir string
 	switch strings.ToLower(strings.TrimSpace(lang)) {
 	case "python", "py", "python3":
-		cmd = exec.CommandContext(cctx, "python3", "-c", code)
+		pyBin := providers.FindBinary("python3")
+		if pyBin == "" {
+			pyBin = "python3"
+		}
+		cmd = exec.CommandContext(cctx, pyBin, "-c", code)
 	case "js", "javascript", "node", "nodejs":
 		nodeBin := providers.FindBinary("node")
 		if nodeBin == "" {
@@ -4839,12 +5429,33 @@ func (e *Engine) EvalSandbox(ctx context.Context, lang, code string) (string, in
 	case "bash", "sh", "zsh", "shell":
 		sh, shFlag := lookupShell()
 		cmd = exec.CommandContext(cctx, sh, shFlag, code)
-	default:
+	case "swift":
 		tmpDir, _ = os.MkdirTemp("", "milo-sandbox-*")
 		defer os.RemoveAll(tmpDir)
 		src := filepath.Join(tmpDir, "main.swift")
 		_ = os.WriteFile(src, []byte(code), 0o600)
-		cmd = exec.CommandContext(cctx, "swift", src)
+		swiftBin := providers.FindBinary("swift")
+		if swiftBin == "" {
+			swiftBin = "swift"
+		}
+		cmd = exec.CommandContext(cctx, swiftBin, src)
+	default:
+		if runtime.GOOS == "darwin" {
+			tmpDir, _ = os.MkdirTemp("", "milo-sandbox-*")
+			defer os.RemoveAll(tmpDir)
+			src := filepath.Join(tmpDir, "main.swift")
+			_ = os.WriteFile(src, []byte(code), 0o600)
+			swiftBin := providers.FindBinary("swift")
+			if swiftBin == "" {
+				swiftBin = "swift"
+			}
+			cmd = exec.CommandContext(cctx, swiftBin, src)
+		} else if pyBin := providers.FindBinary("python3"); pyBin != "" {
+			cmd = exec.CommandContext(cctx, pyBin, "-c", code)
+		} else {
+			sh, shFlag := lookupShell()
+			cmd = exec.CommandContext(cctx, sh, shFlag, code)
+		}
 	}
 	cmd.Env = providers.EnrichedEnv()
 	configureExecProcAttr(cmd)
@@ -4886,9 +5497,9 @@ func (c *sessionDeltaCoalescer) Append(delta string) {
 	}
 	c.buf.WriteString(delta)
 	if c.timer == nil {
-		delay := 12 * time.Millisecond
+		delay := 28 * time.Millisecond
 		if c.isThinking {
-			delay = 16 * time.Millisecond
+			delay = 32 * time.Millisecond
 		}
 		c.timer = time.AfterFunc(delay, c.Flush)
 	}
@@ -4933,12 +5544,13 @@ func (c *sessionDeltaCoalescer) flushInternal(closing bool) {
 	c.store.MutateAndEmit(kind, func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == c.sid {
-				for mi := range d.Sessions[i].Messages {
-					if d.Sessions[i].Messages[mi].ID == c.mid {
+				msgs := d.Sessions[i].Messages
+				for mi := len(msgs) - 1; mi >= 0; mi-- {
+					if msgs[mi].ID == c.mid {
 						if c.isThinking {
-							d.Sessions[i].Messages[mi].ThinkingText += chunk
+							msgs[mi].ThinkingText += chunk
 						} else {
-							d.Sessions[i].Messages[mi].Text += chunk
+							msgs[mi].Text += chunk
 						}
 						break
 					}
@@ -4999,9 +5611,10 @@ func emitSessionProcessStep(st *store.Store, sid, mid string, step proto.BotProc
 		emitted := stCp
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == sid {
-				for mi := range d.Sessions[i].Messages {
-					if d.Sessions[i].Messages[mi].ID == mid {
-						msg := &d.Sessions[i].Messages[mi]
+				msgs := d.Sessions[i].Messages
+				for mi := len(msgs) - 1; mi >= 0; mi-- {
+					if msgs[mi].ID == mid {
+						msg := &msgs[mi]
 						existingIdx := -1
 						if stCp.UID != "" {
 							for si := range msg.ProcessSteps {
@@ -5051,11 +5664,12 @@ func emitSessionAttachment(st *store.Store, sid, mid string, att proto.Attachmen
 		found := false
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == sid {
-				for mi := range d.Sessions[i].Messages {
-					if d.Sessions[i].Messages[mi].ID == mid {
-						before := len(d.Sessions[i].Messages[mi].Attachments)
-						d.Sessions[i].Messages[mi].Attachments = providers.DeduplicateAttachments(d.Sessions[i].Messages[mi].Attachments, attCp)
-						if len(d.Sessions[i].Messages[mi].Attachments) > before {
+				msgs := d.Sessions[i].Messages
+				for mi := len(msgs) - 1; mi >= 0; mi-- {
+					if msgs[mi].ID == mid {
+						before := len(msgs[mi].Attachments)
+						msgs[mi].Attachments = providers.DeduplicateAttachments(msgs[mi].Attachments, attCp)
+						if len(msgs[mi].Attachments) > before {
 							found = true
 						}
 						break
@@ -5083,15 +5697,25 @@ func (e *Engine) PublishAndAttachToChat(sessionID, messageID, workdirOverride, r
 	if sid == "" {
 		return proto.Attachment{}, fmt.Errorf("sessionId is required")
 	}
-	snap := e.store.Snapshot()
 	var sess *proto.ChatSession
-	for i := range snap.Sessions {
-		if snap.Sessions[i].ID == sid {
-			cp := snap.Sessions[i]
-			sess = &cp
-			break
+	var projWorkdir string
+	e.store.Read(func(d *store.DiskState) {
+		for i := range d.Sessions {
+			if d.Sessions[i].ID == sid {
+				cp := store.CloneSession(d.Sessions[i])
+				sess = &cp
+				if sess.ProjectID != nil {
+					for _, p := range d.Projects {
+						if p.ID == *sess.ProjectID && strings.TrimSpace(p.WorkspacePath) != "" {
+							projWorkdir = p.WorkspacePath
+							break
+						}
+					}
+				}
+				break
+			}
 		}
-	}
+	})
 	if sess == nil {
 		return proto.Attachment{}, fmt.Errorf("session not found: %s", sid)
 	}
@@ -5099,13 +5723,8 @@ func (e *Engine) PublishAndAttachToChat(sessionID, messageID, workdirOverride, r
 	if workdir == "" {
 		workdir = strings.TrimSpace(sess.WorktreePath)
 	}
-	if workdir == "" && sess.ProjectID != nil {
-		for _, p := range snap.Projects {
-			if p.ID == *sess.ProjectID && strings.TrimSpace(p.WorkspacePath) != "" {
-				workdir = p.WorkspacePath
-				break
-			}
-		}
+	if workdir == "" {
+		workdir = projWorkdir
 	}
 	targetMsgID := strings.TrimSpace(messageID)
 	if targetMsgID == "" {
@@ -5130,23 +5749,24 @@ func (e *Engine) PublishAndAttachToChat(sessionID, messageID, workdirOverride, r
 // to the active assistant message of sessionID in real time.
 func (e *Engine) GenerateAndAttachChatImage(ctx context.Context, sessionID, messageID, prompt, style, ratio string) (map[string]any, proto.Attachment, error) {
 	sid := strings.TrimSpace(sessionID)
-	snap := e.store.Snapshot()
 	prefProvider := ""
 	targetMsgID := strings.TrimSpace(messageID)
-	for _, s := range snap.Sessions {
-		if s.ID == sid {
-			prefProvider = s.ProviderName
-			if targetMsgID == "" {
-				for mi := len(s.Messages) - 1; mi >= 0; mi-- {
-					if !s.Messages[mi].IsUser {
-						targetMsgID = s.Messages[mi].ID
-						break
+	e.store.Read(func(d *store.DiskState) {
+		for _, s := range d.Sessions {
+			if s.ID == sid {
+				prefProvider = s.ProviderName
+				if targetMsgID == "" {
+					for mi := len(s.Messages) - 1; mi >= 0; mi-- {
+						if !s.Messages[mi].IsUser {
+							targetMsgID = s.Messages[mi].ID
+							break
+						}
 					}
 				}
+				break
 			}
-			break
 		}
-	}
+	})
 	resMap, err := e.GenerateStudioImage(ctx, prompt, style, ratio, prefProvider)
 	if err != nil {
 		return nil, proto.Attachment{}, err
@@ -5199,9 +5819,9 @@ func (c *botDeltaCoalescer) Append(delta string) {
 	}
 	c.buf.WriteString(delta)
 	if c.timer == nil {
-		delay := 12 * time.Millisecond
+		delay := 28 * time.Millisecond
 		if c.isThinking {
-			delay = 16 * time.Millisecond
+			delay = 32 * time.Millisecond
 		}
 		c.timer = time.AfterFunc(delay, c.Flush)
 	}
@@ -5254,16 +5874,13 @@ func (c *botDeltaCoalescer) flushInternal(closing bool) {
 	c.store.MutateAndEmit(kind, func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == c.convID {
-				d.BotConversations[i] = mapScopedBotBubbles(d.BotConversations[i], c.topicID, c.sideID, func(b proto.BotChatBubble) proto.BotChatBubble {
-					if b.ID == c.bid {
-						if c.isThinking {
-							b.ThinkingText += chunk
-						} else {
-							b.Text += chunk
-						}
+				if b := findScopedBotBubblePtr(&d.BotConversations[i], c.topicID, c.sideID, c.bid); b != nil {
+					if c.isThinking {
+						b.ThinkingText += chunk
+					} else {
+						b.Text += chunk
 					}
-					return b
-				})
+				}
 				break
 			}
 		}
@@ -5275,6 +5892,48 @@ func (c *botDeltaCoalescer) flushInternal(closing bool) {
 			BubbleID:   c.bid,
 			TextAppend: chunk,
 		}
+	})
+}
+
+func emitSessionModelConnected(st *store.Store, sid, mid string) {
+	if st == nil || sid == "" || mid == "" {
+		return
+	}
+	st.BroadcastEnvelope(proto.RpcEnvelope{
+		Type: proto.EventTurnPhase,
+		TurnPhase: &proto.TurnPhaseEvent{
+			TargetType: "session",
+			Phase:      "connected",
+			SessionID:  sid,
+			MessageID:  mid,
+		},
+		TimestampMs: time.Now().UnixMilli(),
+	})
+}
+
+func emitBotModelConnected(st *store.Store, convID string, topicID, sideID *string, bid string) {
+	if st == nil || convID == "" || bid == "" {
+		return
+	}
+	topicStr := ""
+	if topicID != nil {
+		topicStr = *topicID
+	}
+	sideStr := ""
+	if sideID != nil {
+		sideStr = *sideID
+	}
+	st.BroadcastEnvelope(proto.RpcEnvelope{
+		Type: proto.EventTurnPhase,
+		TurnPhase: &proto.TurnPhaseEvent{
+			TargetType: "bot",
+			Phase:      "connected",
+			BotConvID:  convID,
+			TopicID:    topicStr,
+			SideChatID: sideStr,
+			BubbleID:   bid,
+		},
+		TimestampMs: time.Now().UnixMilli(),
 	})
 }
 
@@ -5294,12 +5953,9 @@ func emitBotProcessStep(st *store.Store, convID string, topicID, sideID *string,
 	st.MutateAndEmit("botProcessStep", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
-				d.BotConversations[i] = mapScopedBotBubbles(d.BotConversations[i], topicID, sideID, func(b proto.BotChatBubble) proto.BotChatBubble {
-					if b.ID == bid {
-						b.ProcessSteps = providers.UpsertProcessStep(b.ProcessSteps, stCp)
-					}
-					return b
-				})
+				if b := findScopedBotBubblePtr(&d.BotConversations[i], topicID, sideID, bid); b != nil {
+					b.ProcessSteps = providers.UpsertProcessStep(b.ProcessSteps, stCp)
+				}
 				break
 			}
 		}
@@ -5331,16 +5987,13 @@ func emitBotBubbleAttachment(st *store.Store, convID string, topicID, sideID *st
 		found := false
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
-				d.BotConversations[i] = mapScopedBotBubbles(d.BotConversations[i], topicID, sideID, func(b proto.BotChatBubble) proto.BotChatBubble {
-					if b.ID == bid {
-						before := len(b.Attachments)
-						b.Attachments = providers.DeduplicateAttachments(b.Attachments, attCp)
-						if len(b.Attachments) > before {
-							found = true
-						}
+				if b := findScopedBotBubblePtr(&d.BotConversations[i], topicID, sideID, bid); b != nil {
+					before := len(b.Attachments)
+					b.Attachments = providers.DeduplicateAttachments(b.Attachments, attCp)
+					if len(b.Attachments) > before {
+						found = true
 					}
-					return b
-				})
+				}
 				break
 			}
 		}
@@ -5356,6 +6009,39 @@ func emitBotBubbleAttachment(st *store.Store, convID string, topicID, sideID *st
 			Attachment: &attCp,
 		}
 	})
+}
+
+// findScopedBotBubblePtr locates the target bubble in-place via backward scan (O(1) for the
+// active tail streaming bubble) with zero BotConversation value copying.
+func findScopedBotBubblePtr(c *proto.BotConversation, topicID, sideChatID *string, bid string) *proto.BotChatBubble {
+	if c == nil || bid == "" {
+		return nil
+	}
+	var msgs []proto.BotChatBubble
+	if c.Kind == "GROUP" && topicID != nil && *topicID != "" {
+		for i := range c.Topics {
+			if c.Topics[i].ID == *topicID {
+				msgs = c.Topics[i].Messages
+				break
+			}
+		}
+	} else if c.Kind != "GROUP" && sideChatID != nil && *sideChatID != "" {
+		for i := range c.SideChats {
+			if c.SideChats[i].ID == *sideChatID {
+				msgs = c.SideChats[i].Messages
+				break
+			}
+		}
+	}
+	if msgs == nil {
+		msgs = c.Messages
+	}
+	for j := len(msgs) - 1; j >= 0; j-- {
+		if msgs[j].ID == bid {
+			return &msgs[j]
+		}
+	}
+	return nil
 }
 
 func mapScopedBotBubbles(c proto.BotConversation, topicID, sideChatID *string, fn func(proto.BotChatBubble) proto.BotChatBubble) proto.BotConversation {
@@ -5616,6 +6302,51 @@ func (e *Engine) requestChatApproval(ctx context.Context, sid, aID string, r pro
 		Decision:       "PENDING",
 	}
 	e.setChatApprovalCard(sid, aID, card)
+
+	lang := e.store.AppLanguage()
+	sessTitle := i18n.T(lang, "会话", "Chat")
+	var sessProjectID string
+	e.store.Read(func(d *store.DiskState) {
+		for _, s := range d.Sessions {
+			if s.ID == sid {
+				if strings.TrimSpace(s.Title) != "" {
+					sessTitle = strings.TrimSpace(s.Title)
+				}
+				if s.ProjectID != nil {
+					sessProjectID = strings.TrimSpace(*s.ProjectID)
+				}
+				break
+			}
+		}
+	})
+	approvalTitle := strings.TrimSpace(r.Title)
+	if approvalTitle == "" {
+		approvalTitle = i18n.T(lang, "允许执行此工具操作", "Approve tool action")
+	}
+	approvalPreview := strings.TrimSpace(r.Detail)
+	if approvalPreview == "" {
+		approvalPreview = strings.TrimSpace(r.ToolName)
+	}
+	approvalBody := proto.StripMarkdownForNotification(approvalTitle)
+	if approvalPreview != "" {
+		approvalBody += " · " + proto.FormatNotificationText(approvalPreview, 70)
+	}
+	e.store.BroadcastEnvelope(proto.RpcEnvelope{
+		Type: proto.EventNotify,
+		Notify: &proto.NotifyEvent{
+			Kind:             "approval_required",
+			Title:            proto.StripMarkdownForNotification(sessTitle + i18n.T(lang, " 等待审批", " awaiting approval")),
+			Body:             approvalBody,
+			TargetID:         sid,
+			TargetType:       "session",
+			SenderID:         sid,
+			SenderName:       proto.StripMarkdownForNotification(sessTitle),
+			ConversationName: proto.StripMarkdownForNotification(sessTitle),
+			BubbleID:         aID,
+			ProjectID:        sessProjectID,
+		},
+		TimestampMs: time.Now().UnixMilli(),
+	})
 
 	approved := false
 	timer := time.NewTimer(ChatApprovalTimeout)

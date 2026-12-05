@@ -218,6 +218,9 @@ func TestDirectionalNKv2CounterReplayAndOfferQR(t *testing.T) {
 	if parsed.ServerID != offer.ServerID || parsed.HostPubKey != offer.HostPubKey || parsed.TunnelURL != offer.TunnelURL {
 		t.Fatalf("parsed offer mismatch: %+v", parsed)
 	}
+	if _, err := DecodePairingOfferURI("milo://notify/bot/x_agent?kind=bot_reply"); err == nil {
+		t.Fatalf("non-pair milo://notify URI must be rejected by DecodePairingOfferURI")
+	}
 
 	// QR matrix + terminal rendering
 	sz, grid, err := EncodeQRMatrix(uri)

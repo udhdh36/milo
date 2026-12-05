@@ -1,8 +1,8 @@
 use crate::i18n::{is_english, t};
 use crate::icons::{brand_emblem_widget, icon_widget, provider_icon_widget, ring_gauge_widget, MiloIcon};
 use crate::models::{
-    compact_plan_tier, compact_reset_countdown, compact_window_label, ActiveDock, ChatSubPage,
-    PanelSection, SettingsCategory,
+    compact_cost_usd_label, compact_plan_tier, compact_reset_countdown, compact_tokens_label,
+    compact_window_label, ActiveDock, ChatSubPage, PanelSection, SettingsCategory,
 };
 use crate::ui::modals;
 use crate::ui::AppController;
@@ -26,9 +26,24 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
         unread_bots,
         remaining_pct,
         connected,
+        host_label,
+        is_local,
         pal,
     ) = {
         let st = ctrl.state.borrow();
+        let host = if !st.host_info.name.trim().is_empty() {
+            st.host_info.name.trim().to_string()
+        } else if let Some(rh) = st
+            .prefs
+            .remote_host_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            rh.to_string()
+        } else {
+            t("本机", "Local").to_string()
+        };
         (
             st.active_dock,
             st.chat_sub_page,
@@ -36,6 +51,8 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
             st.total_unread_bots(),
             st.quota.remaining_percent,
             st.connected,
+            host,
+            ctrl.daemon.is_loopback_connection(),
             ctrl.palette(),
         )
     };
@@ -43,14 +60,22 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     // Brand mark + connection dot at top
     let brand_ov = Overlay::new();
     let emblem = brand_emblem_widget(30, pal.is_dark);
-    emblem.set_tooltip_text(Some(if connected {
-        t(
-            "Milo · 已加密连接本地守护进程",
-            "Milo · Connected to Local Daemon (Encrypted)",
-        )
+    let conn_tooltip = if connected {
+        if is_local {
+            if is_english() {
+                format!("Milo · Connected to local host ({host_label})")
+            } else {
+                format!("Milo · 已连接本机守护进程（{host_label}）")
+            }
+        } else if is_english() {
+            format!("Milo · Connected to {host_label} (E2EE)")
+        } else {
+            format!("Milo · 已端到端加密连接 {host_label}")
+        }
     } else {
-        t("Milo · 正在连接守护进程…", "Milo · Connecting to daemon…")
-    }));
+        t("Milo · 正在连接守护进程…", "Milo · Connecting to daemon…").to_string()
+    };
+    emblem.set_tooltip_text(Some(&conn_tooltip));
     brand_ov.set_child(Some(&emblem));
     let conn_dot = GtkBox::new(Orientation::Horizontal, 0);
     conn_dot.set_width_request(8);
@@ -58,9 +83,9 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     conn_dot.set_halign(Align::End);
     conn_dot.set_valign(Align::End);
     conn_dot.add_css_class(if connected {
-        "milo-badge-success"
+        "milo-conn-dot-online"
     } else {
-        "milo-badge-warning"
+        "milo-conn-dot-connecting"
     });
     brand_ov.add_overlay(&conn_dot);
     brand_ov.set_margin_bottom(4);
@@ -74,7 +99,7 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
         chat_active,
         unread_chat,
         0,
-        &pal.accent,
+        &pal.text_primary,
     );
     let c1 = ctrl.clone();
     chat_btn.connect_clicked(move |_| c1.select_dock(ActiveDock::Chat));
@@ -92,7 +117,7 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
         bot_active,
         false,
         unread_bots,
-        &pal.accent,
+        &pal.text_primary,
     );
     let c2 = ctrl.clone();
     bot_btn.connect_clicked(move |_| c2.select_dock(ActiveDock::Bot));
@@ -106,7 +131,7 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
         panel_active,
         false,
         0,
-        &pal.accent,
+        &pal.text_primary,
     );
     let c3 = ctrl.clone();
     panel_btn.connect_clicked(move |_| c3.select_dock(ActiveDock::Panel));
@@ -122,11 +147,11 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
         && (chat_sub_page == ChatSubPage::ProjectsHub || chat_sub_page == ChatSubPage::ProjectOverview);
     let proj_btn = rail_button(
         MiloIcon::Folder,
-        t("项目工作区", "Projects"),
+        t("项目", "Projects"),
         proj_active,
         false,
         0,
-        &pal.accent,
+        &pal.text_primary,
     );
     let c4 = ctrl.clone();
     proj_btn.connect_clicked(move |_| c4.open_projects_hub());
@@ -140,7 +165,7 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
         sched_active,
         false,
         0,
-        &pal.accent,
+        &pal.text_primary,
     );
     let c5 = ctrl.clone();
     sched_btn.connect_clicked(move |_| c5.open_scheduled_tasks());
@@ -148,11 +173,11 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
 
     let search_btn = rail_button(
         MiloIcon::Search,
-        t("全局搜索 (Ctrl+K)", "Global Search (Ctrl+K)"),
+        t("搜索 (Ctrl+K)", "Search (Ctrl+K)"),
         false,
         false,
         0,
-        &pal.accent,
+        &pal.text_primary,
     );
     let c6 = ctrl.clone();
     search_btn.connect_clicked(move |_| modals::open_search_modal(&c6));
@@ -176,9 +201,9 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     } else {
         (0.0, 0.0, 0.0, 0.12)
     };
-    let ring_col = if remaining_pct <= 15 {
+    let ring_col = if remaining_pct <= 20 {
         &pal.danger
-    } else if remaining_pct <= 35 {
+    } else if remaining_pct <= 45 {
         &pal.warning
     } else {
         &pal.accent
@@ -201,11 +226,11 @@ pub fn build_rail(ctrl: &Rc<AppController>) -> GtkBox {
     // Bottom: Settings Button
     let settings_btn = rail_button(
         MiloIcon::Settings,
-        t("偏好设置 (Ctrl+,)", "Preferences (Ctrl+,)"),
+        t("设置 (Ctrl+,)", "Settings (Ctrl+,)"),
         false,
         false,
         0,
-        &pal.accent,
+        &pal.text_primary,
     );
     let c7 = ctrl.clone();
     settings_btn.connect_clicked(move |_| {
@@ -250,6 +275,8 @@ fn rail_button(
         b.add_css_class("milo-badge-danger");
         b.set_halign(Align::End);
         b.set_valign(Align::Start);
+        b.set_margin_top(2);
+        b.set_margin_end(2);
         ov.add_overlay(&b);
     } else if dot {
         let d = GtkBox::new(Orientation::Horizontal, 0);
@@ -283,7 +310,12 @@ pub fn build_quota_window_bar(
         } else if clamped <= 45 {
             pb.add_css_class("milo-quota-warn");
         }
-        pb.set_fraction(clamped as f64 / 100.0);
+        let frac = if clamped <= 0 {
+            0.0
+        } else {
+            (clamped as f64 / 100.0).clamp(0.04, 1.0)
+        };
+        pb.set_fraction(frac);
     } else {
         pb.set_fraction(0.0);
     }
@@ -354,14 +386,13 @@ fn build_usage_popover(ctrl: &Rc<AppController>) -> Popover {
     refresh_btn.set_tooltip_text(Some(t("刷新用量", "Refresh usage")));
     refresh_btn.set_child(Some(&icon_widget(MiloIcon::Refresh, 15, None, 1.9)));
     let c_ref = ctrl.clone();
-    let pop_ref = pop.clone();
+    let pop_ref = pop.downgrade();
     refresh_btn.connect_clicked(move |_| {
         c_ref.daemon.fire_rpc("subscriptions.refresh", json!({}));
-        c_ref.show_toast(t(
-            "正在刷新 CLI 通道与额度…",
-            "Refreshing CLI channels & quota…",
-        ));
-        pop_ref.popdown();
+        c_ref.show_toast(t("正在刷新用量…", "Refreshing usage…"));
+        if let Some(p) = pop_ref.upgrade() {
+            p.popdown();
+        }
     });
     head.append(&refresh_btn);
     body.append(&head);
@@ -402,11 +433,20 @@ fn build_usage_popover(ctrl: &Rc<AppController>) -> Popover {
 
             let show_bars = s.is_enabled && s.has_quota_window;
             if !show_bars {
-                let status_lbl = Label::new(Some(if !s.is_enabled {
-                    t("已停用", "Disabled")
+                let summary_text = if !s.is_enabled {
+                    t("已停用", "Disabled").to_string()
+                } else if let Some(ref st) = s.usage_stats {
+                    let m = &st.month;
+                    let tok = format!("{} Tokens", compact_tokens_label(m.tokens));
+                    if m.cost_usd > 0.0 || s.provider == "DeepSeek" {
+                        format!("{tok} · {}", compact_cost_usd_label(m.cost_usd))
+                    } else {
+                        tok
+                    }
                 } else {
-                    t("按需", "On-Demand")
-                }));
+                    t("按需", "On-Demand").to_string()
+                };
+                let status_lbl = Label::new(Some(&summary_text));
                 status_lbl.add_css_class("milo-muted");
                 top.append(&status_lbl);
             }
@@ -455,9 +495,11 @@ fn build_usage_popover(ctrl: &Rc<AppController>) -> Popover {
     let open_panel = Button::with_label(t("额度面板", "Quota"));
     open_panel.add_css_class("milo-chip-btn");
     let c_p = ctrl.clone();
-    let pop_p = pop.clone();
+    let pop_p = pop.downgrade();
     open_panel.connect_clicked(move |_| {
-        pop_p.popdown();
+        if let Some(p) = pop_p.upgrade() {
+            p.popdown();
+        }
         {
             let mut st = c_p.state.borrow_mut();
             st.panel_section = PanelSection::Quota;
@@ -469,12 +511,14 @@ fn build_usage_popover(ctrl: &Rc<AppController>) -> Popover {
     let act_sp = GtkBox::new(Orientation::Horizontal, 0);
     act_sp.set_hexpand(true);
 
-    let open_set = Button::with_label(t("设置与管理", "Settings"));
+    let open_set = Button::with_label(t("设置", "Settings"));
     open_set.add_css_class("milo-chip-btn");
     let c_s = ctrl.clone();
-    let pop_s = pop.clone();
+    let pop_s = pop.downgrade();
     open_set.connect_clicked(move |_| {
-        pop_s.popdown();
+        if let Some(p) = pop_s.upgrade() {
+            p.popdown();
+        }
         modals::open_settings_modal(&c_s, SettingsCategory::Subscriptions);
     });
 
@@ -485,4 +529,43 @@ fn build_usage_popover(ctrl: &Rc<AppController>) -> Popover {
 
     pop.set_child(Some(&body));
     pop
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn quota_window_bar_embeds_percentage_inside_overlay_without_empty_dash() {
+        let src = include_str!("rail.rs");
+        let fn_start = src
+            .find("pub fn build_quota_window_bar(")
+            .expect("build_quota_window_bar must exist");
+        let fn_end = src[fn_start..]
+            .find("fn build_usage_popover(")
+            .map(|off| fn_start + off)
+            .expect("build_usage_popover must follow build_quota_window_bar");
+        let body = &src[fn_start..fn_end];
+
+        assert!(
+            body.contains(") -> Overlay {"),
+            "build_quota_window_bar must return Overlay directly without an external percentage column"
+        );
+        assert!(
+            body.contains("if !reset_label.is_empty()"),
+            "empty reset countdown must be omitted"
+        );
+        assert!(
+            !body.contains("\"—\""),
+            "empty reset countdown must not render an em-dash placeholder"
+        );
+        let pct_append = body
+            .find("row.append(&pct_lbl);")
+            .expect("pct_lbl must be appended inside inner row");
+        let overlay_add = body
+            .find("ov.add_overlay(&row);")
+            .expect("row must be overlaid on progress bar");
+        assert!(
+            pct_append < overlay_add,
+            "percentage label must be embedded inside overlay row"
+        );
+    }
 }

@@ -29,7 +29,9 @@ import com.nexusai.app.runtime.MiloSyncListener
 import com.nexusai.app.runtime.MiloWireCodec
 import com.nexusai.app.runtime.WireDeltaPayload
 import com.nexusai.app.runtime.WireExecutionSettings
+import com.nexusai.app.runtime.WireNotifyEvent
 import com.nexusai.app.runtime.WireSnapshotPayload
+import com.nexusai.app.runtime.WireTurnPhaseEvent
 import java.io.File
 import org.json.JSONArray
 import org.json.JSONObject
@@ -85,6 +87,7 @@ import com.nexusai.app.model.ContextWindowBreakdown
 import com.nexusai.app.model.DockBarItem
 import com.nexusai.app.model.DockItemKind
 import com.nexusai.app.model.GroupDiscussionMode
+import com.nexusai.app.model.HapticConnectStyle
 import com.nexusai.app.model.HostOsKind
 import com.nexusai.app.model.MidTurnSendMode
 import com.nexusai.app.model.MiniProgramItem
@@ -382,6 +385,20 @@ object AppStore {
     var systemDarkActive: Boolean = false
         private set
 
+    var hasSyncedSystemDark: Boolean = false
+        private set
+
+    /**
+     * OS dark-mode state recorded when the user picked a temporary manual LIGHT/DARK override.
+     * Whenever the OS transitions away from this baseline (live, backgrounded, or while closed),
+     * system appearance takes highest priority and automatically restores ThemeMode.SYSTEM.
+     */
+    var themeOverrideSystemIsDark: Boolean? = null
+        private set
+
+    @Volatile
+    private var themeReclaimedDuringRestore: Boolean = false
+
     var appLanguage: AppLanguage = AppLanguage.ZH_CN
         private set
 
@@ -394,10 +411,16 @@ object AppStore {
     var emptyGreetingRefreshSeq: Int = 0
         private set
 
+    var sessionEntryScrollSeq: Int = 0
+        private set
+
+    var botEntryScrollSeq: Int = 0
+        private set
+
     fun bumpEmptyGreetingRefresh(notify: Boolean = false) {
         emptyGreetingRefreshSeq += 1
         if (notify) {
-            notifyChanged()
+            notifyChanged(persistChat = false, persistBot = false)
         }
     }
 
@@ -411,22 +434,38 @@ object AppStore {
             ThemeMode.DARK -> true
         }
 
+    @Volatile
+    private var cachedPaletteKey: Long = Long.MIN_VALUE
+
+    @Volatile
+    private var cachedPaletteValue: ThemePalette? = null
+
     val palette: ThemePalette
         get() {
-            val base = if (isDarkMode) AppTheme.Dark else AppTheme.Light
+            val dark = isDarkMode
+            val preset = userBubblePreset
+            val customColor = customUserBubbleColor
+            val key = (if (dark) 1L else 0L) or
+                ((preset.ordinal.toLong() and 0xFFL) shl 1) or
+                (customColor.toLong() shl 10)
+            val cached = cachedPaletteValue
+            if (cached != null && cachedPaletteKey == key) {
+                return cached
+            }
+            val base = if (dark) AppTheme.Dark else AppTheme.Light
             val (bubbleFill, bubbleText) = resolveUserBubbleColors(
-                preset = userBubblePreset,
-                customColor = customUserBubbleColor,
+                preset = preset,
+                customColor = customColor,
                 isDarkTheme = base.isDark,
             )
             val accentColor = resolveThemeAccentColor(
-                preset = userBubblePreset,
-                customColor = customUserBubbleColor,
+                preset = preset,
+                customColor = customColor,
                 isDarkTheme = base.isDark,
             )
-            val accentSoftColor = withAlphaArgb(accentColor, if (base.isDark) 0x24 else 0x16)
+            val accentSoftColor = withAlphaArgb(accentColor, if (base.isDark) 0x29 else 0x1C)
             val onAccentColor = computeContrastingBubbleTextColor(accentColor)
-            return base.copy(
+            val computed = base.copy(
                 accent = accentColor,
                 accentSoft = accentSoftColor,
                 onAccent = onAccentColor,
@@ -436,6 +475,9 @@ object AppStore {
                 wechatBubbleOut = bubbleFill,
                 wechatBubbleOutText = bubbleText,
             )
+            cachedPaletteValue = computed
+            cachedPaletteKey = key
+            return computed
         }
 
     var chatFontScale: ChatFontScale = ChatFontScale.STANDARD
@@ -477,6 +519,9 @@ object AppStore {
     var hapticsEnabled: Boolean = true
         private set
 
+    var hapticConnectStyle: HapticConnectStyle = HapticConnectStyle.MAGNETIC
+        private set
+
     var notifyOnApprovalRequired: Boolean = true
         private set
 
@@ -489,11 +534,23 @@ object AppStore {
     var localCacheBytes: Long = 17_616_076L
         private set
 
+    data class PendingNotificationBanner(
+        val title: String,
+        val body: String,
+        val avatarStyle: BotAvatarStyle? = null,
+        val avatarColor: Int? = null,
+        val fallbackGlyph: String = "M",
+        val target: MiloStreamService.NotificationTarget,
+    )
+
     private var appContext: Context? = null
     private val projectOverviewDrafts = mutableMapOf<String, String>()
     private val projectOverviewAttachments = mutableMapOf<String, List<ComposerAttachment>>()
     private val hostEndpoints = mutableMapOf<String, String>()
     private var lastToastMessage: String? = null
+    private var pendingNotificationBanner: PendingNotificationBanner? = null
+    private var pendingNotificationTarget: MiloStreamService.NotificationTarget? = null
+    private var pendingNotificationTargetAtMs: Long = 0L
     private val mainHandler: Handler? = runCatching {
         Looper.getMainLooper()?.let { Handler(it) }
     }.getOrNull()
@@ -548,6 +605,7 @@ object AppStore {
             val sysDark = isNightModeConfig(ctx.resources.configuration.uiMode)
             if (isFirstAttach) {
                 systemDarkActive = sysDark
+                hasSyncedSystemDark = true
             } else {
                 syncSystemDarkMode(sysDark)
             }
@@ -579,6 +637,10 @@ object AppStore {
         initializeCleanProductionStateForDevice(ctx)
         BotPersistence.init(ctx.filesDir)
         ChatPersistence.init(ctx.filesDir)
+        if (themeReclaimedDuringRestore) {
+            themeReclaimedDuringRestore = false
+            ChatPersistence.scheduleSave()
+        }
         syncUntouchedBlankSessionsToDefaults(pushRpc = false)
         refreshLocalCacheBytes()
         installRemoteSyncListener()
@@ -918,29 +980,12 @@ object AppStore {
                     applyRemoteDelta(delta)
                 }
 
-                override fun onNotifyReceived(kind: String, title: String, body: String, targetId: String) {
-                    val targetBotConv = targetId.takeIf { it.isNotBlank() }?.let { tid ->
-                        botConversations.firstOrNull { it.id == tid }
-                    }
-                    if (targetBotConv?.isMuted == true) return
-                    val viewingTarget = targetId.isNotBlank() && (
-                        isBotConversationActivelyViewed(targetId) ||
-                            isSessionActivelyViewed(targetId)
-                        )
-                    if (viewingTarget && kind != "deviceApprovalRequired") return
-                    val enabled = when (kind) {
-                        "deviceApprovalRequired" -> true
-                        "approval_required" -> notifyOnApprovalRequired
-                        "task_complete", "routine_alert", "proactive_spark", "subagent_complete" -> notifyOnTaskComplete
-                        else -> false
-                    }
-                    if (enabled) {
-                        val cleanTitle = NotificationTextSanitizer.stripMarkdownForNotification(title)
-                        val cleanBody = NotificationTextSanitizer.stripMarkdownForNotification(body)
-                        lastToastMessage = NotificationTextSanitizer.formatToastMessage(cleanTitle, cleanBody)
-                        appContext?.let { ctx -> MiloStreamService.postAlert(ctx, cleanTitle, cleanBody) }
-                        notifyChanged()
-                    }
+                override fun onNotifyReceived(event: WireNotifyEvent) {
+                    handleIncomingNotify(event)
+                }
+
+                override fun onTurnPhaseReceived(event: WireTurnPhaseEvent) {
+                    dispatchTurnPhaseEvent(event)
                 }
 
                 override fun onConnectionChanged(connected: Boolean, activeUrl: String?, serverId: String?, rttMs: Long?) {
@@ -971,7 +1016,16 @@ object AppStore {
 
                 override fun onStandbyStateChanged() {
                     refreshStandbyBadgesInConnectedDevices()
-                    notifyChanged()
+                    notifyChanged(persistChat = false, persistBot = false)
+                }
+
+                override fun onSyncCatchUpCompleted(serverId: String?) {
+                    isRemoteConnected = true
+                    val prev = hostSwitchProgress
+                    completeHostSwitchOnSnapshot(serverId)
+                    if (hostSwitchProgress != prev) {
+                        notifyChanged(persistChat = false, persistBot = false)
+                    }
                 }
             },
         )
@@ -1186,7 +1240,7 @@ object AppStore {
             title = "会话",
             icon = AppIcon.CHAT,
             kind = DockItemKind.CORE_CHAT,
-            accentColor = 0xFF0F0F12.toInt(),
+            accentColor = 0xFF0D0D0D.toInt(),
         ),
         DockBarItem(
             id = CORE_BOT_ID,
@@ -2461,12 +2515,21 @@ object AppStore {
         defaultFastMode = if (hasUserExplicitDefaultModel) defaultFastMode else null,
     )
 
-    private val hostWorkspaceCache = LinkedHashMap<String, CachedHostWorkspace>()
+    private val hostWorkspaceCache = ConcurrentHashMap<String, CachedHostWorkspace>()
+    private val standbyCacheExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "milo-standby-cache").apply { isDaemon = true }
+    }
+    private var loadedWorkspaceServerId: String? = null
+
+    internal fun resetLoadedWorkspaceServerIdForTests() {
+        loadedWorkspaceServerId = null
+    }
 
     @Volatile
     var hostSwitchProgress: HostSwitchProgress = HostSwitchProgress()
         internal set
 
+    @Volatile
     private var hostSwitchSeqCounter: Long = 0L
 
     private fun hostIdMatchesSwitchTarget(targetId: String, candidateId: String?): Boolean {
@@ -2475,8 +2538,27 @@ object AppStore {
         if (t.isEmpty() || c.isEmpty()) return false
         if (t == c) return true
         val saved = MiloRemoteClient.getSavedPairedHosts()
+        val targetEp = hostEndpoints[t]?.trim().orEmpty()
         return saved.any { rec ->
-            (rec.id == t || rec.serverId == t) && (rec.id == c || rec.serverId == c)
+            val matchesTarget = rec.id == t ||
+                rec.serverId == t ||
+                (targetEp.isNotEmpty() && (
+                    rec.wsUrl == targetEp ||
+                        rec.tunnelUrl == targetEp ||
+                        rec.relayUrl == targetEp ||
+                        rec.endpoints.contains(targetEp) ||
+                        rec.tailscaleEndpoints.contains(targetEp)
+                    ))
+            val matchesCandidate = rec.id == c || rec.serverId == c
+            matchesTarget && matchesCandidate
+        }
+    }
+
+    internal fun dismissStaleHostSwitchIfNeeded(seq: Long) {
+        val cur = hostSwitchProgress
+        if (cur.seq == seq && cur.active) {
+            hostSwitchProgress = HostSwitchProgress(seq = seq)
+            notifyChanged()
         }
     }
 
@@ -2573,39 +2655,55 @@ object AppStore {
     internal fun cacheStandbySnapshot(snap: WireSnapshotPayload) {
         val sid = snap.serverId.trim()
         if (sid.isEmpty()) return
-        val existingActiveSessId = hostWorkspaceCache[sid]?.activeSessionId
-        val resolvedActiveSess = existingActiveSessId?.takeIf { eid ->
-            snap.sessions.any { it.id == eid && !it.isArchived }
-        } ?: snap.sessions.firstOrNull { !it.isArchived && it.parentSessionId == null }?.id
-            ?: snap.sessions.firstOrNull()?.id
-            ?: activeSessionId
+        val fallbackActiveSessId = activeSessionId
+        val buildAndStore = {
+            val existingActiveSessId = hostWorkspaceCache[sid]?.activeSessionId
+            val resolvedActiveSess = existingActiveSessId?.takeIf { eid ->
+                snap.sessions.any { it.id == eid && !it.isArchived }
+            } ?: snap.sessions.firstOrNull { !it.isArchived && it.parentSessionId == null }?.id
+                ?: snap.sessions.firstOrNull()?.id
+                ?: fallbackActiveSessId
 
-        hostWorkspaceCache[sid] = CachedHostWorkspace(
-            serverId = sid,
-            projects = snap.projects.map { it.copy() },
-            sessions = snap.sessions.map { deepCopySession(it) },
-            activeSessionId = resolvedActiveSess,
-            bots = snap.bots.map { it.copy(skills = it.skills.toMutableList(), memories = it.memories.toMutableList(), authorizedPeerIds = it.authorizedPeerIds.toMutableList()) },
-            botConversations = snap.botConversations.map { deepCopyBotConversation(it) },
-            scheduledTasks = snap.scheduledTasks.map { it.copy() },
-            providerSubscriptions = snap.providerSubscriptions.map { it.copy(quotaWindows = it.quotaWindows.toList()) },
-            modelCatalog = snap.modelCatalog.toList(),
-            quota = snap.quota,
-            plugins = snap.plugins?.map { it.copy() },
-            studioArtworks = snap.studioArtworks?.map { it.copy() } ?: emptyList(),
-            providerConfigs = snap.providerConfigs.toMap(),
-            executionSettings = snap.settings,
-            tunnelUrl = snap.tunnelUrl,
-            tailscaleEndpoints = snap.tailscaleEndpoints.toList(),
-            relayUrl = snap.relayUrl,
-            cachedAtMs = System.currentTimeMillis(),
-        )
-        refreshStandbyBadgesInConnectedDevices()
-        notifyChanged()
+            hostWorkspaceCache[sid] = CachedHostWorkspace(
+                serverId = sid,
+                projects = snap.projects.map { it.copy() },
+                sessions = snap.sessions.map { deepCopySession(it) },
+                activeSessionId = resolvedActiveSess,
+                bots = snap.bots.map { it.copy(skills = it.skills.toMutableList(), memories = it.memories.toMutableList(), authorizedPeerIds = it.authorizedPeerIds.toMutableList()) },
+                botConversations = snap.botConversations.map { deepCopyBotConversation(it) },
+                scheduledTasks = snap.scheduledTasks.map { it.copy() },
+                providerSubscriptions = snap.providerSubscriptions.map { it.copy(quotaWindows = it.quotaWindows.toList()) },
+                modelCatalog = snap.modelCatalog.toList(),
+                quota = snap.quota,
+                plugins = snap.plugins?.map { it.copy() },
+                studioArtworks = snap.studioArtworks?.map { it.copy() } ?: emptyList(),
+                providerConfigs = snap.providerConfigs.toMap(),
+                executionSettings = snap.settings,
+                tunnelUrl = snap.tunnelUrl,
+                tailscaleEndpoints = snap.tailscaleEndpoints.toList(),
+                relayUrl = snap.relayUrl,
+                cachedAtMs = System.currentTimeMillis(),
+            )
+        }
+        if (mainHandler != null) {
+            // Deep-copy standby workspace off the main thread so background host sync never drops UI frames.
+            standbyCacheExecutor.execute {
+                buildAndStore()
+                postToMain {
+                    refreshStandbyBadgesInConnectedDevices()
+                    notifyChanged(persistChat = false, persistBot = false)
+                }
+            }
+        } else {
+            buildAndStore()
+            refreshStandbyBadgesInConnectedDevices()
+            notifyChanged(persistChat = false, persistBot = false)
+        }
     }
 
     private fun restoreCachedHostWorkspace(serverId: String): Boolean {
         val cached = hostWorkspaceCache[serverId.trim()] ?: return false
+        if (cached.serverId.isNotBlank()) loadedWorkspaceServerId = cached.serverId
         activeHostTunnelUrl = cached.tunnelUrl
         activeHostTailscaleEndpoints = cached.tailscaleEndpoints
         if (cached.relayUrl.isNotBlank()) activeRelayUrl = cached.relayUrl
@@ -2683,7 +2781,10 @@ object AppStore {
         val restoredFromCache = restoreCachedHostWorkspace(target.id)
 
         // 2. < 1ms E2EE socket hot-swap: if target is pre-warmed in standby pool, promote synchronously!
-        val instantSwitched = MiloRemoteClient.tryInstantSelectPairedHost(deviceId)
+        val instantSwitched = MiloRemoteClient.tryInstantSelectPairedHost(
+            deviceId,
+            requireFullSnapshot = !restoredFromCache,
+        )
         val seq = ++hostSwitchSeqCounter
         if (instantSwitched) {
             isRemoteConnected = true
@@ -2704,15 +2805,6 @@ object AppStore {
             )
             refreshStandbyBadgesInConnectedDevices()
             notifyChanged()
-            if (!restoredFromCache) {
-                MiloRemoteClient.fireRPC(
-                    "hello",
-                    org.json.JSONObject().apply {
-                        put("lastRev", 0L)
-                        put("compactSnapshot", true)
-                    },
-                )
-            }
             if (!needsSnapshotSync) {
                 postToMainDelayed(180L) {
                     val cur = hostSwitchProgress
@@ -2763,10 +2855,40 @@ object AppStore {
         notifyChanged()
         val ep = hostEndpoints[deviceId]
         Thread {
+            if (hostSwitchSeqCounter != seq) return@Thread
             val selectedSaved = MiloRemoteClient.selectPairedHost(deviceId)
-            if (!selectedSaved && ep != null) {
-                MiloRemoteClient.connectDirect(ep)
-            } else if (!selectedSaved) {
+            if (hostSwitchSeqCounter != seq) return@Thread
+            if (selectedSaved) {
+                // If standby warming finished just before selectPairedHost ran, tryInstantSelectPairedHost
+                // promoted the socket synchronously; ensure progress never stalls waiting for a snapshot.
+                if (MiloRemoteClient.isConnected &&
+                    hostIdMatchesSwitchTarget(target.id, MiloRemoteClient.currentServerId) &&
+                    !MiloRemoteClient.lastHotSwapNeedsSync
+                ) {
+                    if (!restoredFromCache) {
+                        MiloRemoteClient.fireRPC(
+                            "hello",
+                            org.json.JSONObject().apply {
+                                put("lastRev", 0L)
+                                put("compactSnapshot", true)
+                            },
+                        )
+                    } else {
+                        postToMain {
+                            val cur = hostSwitchProgress
+                            if (cur.seq == seq && cur.active &&
+                                (cur.phase == HostSwitchPhase.CONNECTING || cur.phase == HostSwitchPhase.SYNCING)
+                            ) {
+                                completeHostSwitchOnSnapshot(MiloRemoteClient.currentServerId)
+                                notifyChanged()
+                            }
+                        }
+                    }
+                }
+                return@Thread
+            }
+            val directStarted = if (ep != null) MiloRemoteClient.connectDirect(ep) else false
+            if (!directStarted && hostSwitchSeqCounter == seq) {
                 postToMain {
                     val cur = hostSwitchProgress
                     if (cur.seq == seq && cur.active) {
@@ -3100,6 +3222,9 @@ object AppStore {
         val idx = providerSubscriptions.indexOfFirst { it.provider == provider }
         if (idx < 0) return false
         val current = providerSubscriptions[idx].isEnabled
+        if (!current && !providerSubscriptions[idx].authenticated) {
+            return false
+        }
         if (current && providerSubscriptions.count { it.isEnabled } <= 1) {
             return true
         }
@@ -3126,6 +3251,7 @@ object AppStore {
         defaultModel: String,
         customModels: List<String>,
         clearApiKey: Boolean = false,
+        enabled: Boolean? = null,
         onDone: (Boolean) -> Unit = {},
     ) {
         val ctx = appContext
@@ -3165,11 +3291,20 @@ object AppStore {
         val sIdx = providerSubscriptions.indexOfFirst { it.provider == provider }
         if (sIdx >= 0) {
             val hasKeyOrBase = nextHasKey || cleanBase.isNotBlank()
+            val nextAuth = if (clearApiKey && cleanBase.isBlank()) {
+                if (provider == "DeepSeek" || provider == "Custom" || !MiloRemoteClient.isConnected) false else providerSubscriptions[sIdx].authenticated
+            } else {
+                hasKeyOrBase || providerSubscriptions[sIdx].authenticated
+            }
+            val nextEnabled = enabled ?: if (!nextAuth) false else providerSubscriptions[sIdx].isEnabled
             providerSubscriptions[sIdx] = providerSubscriptions[sIdx].copy(
-                authenticated = if (clearApiKey && cleanBase.isBlank() && !MiloRemoteClient.isConnected) false else (hasKeyOrBase || providerSubscriptions[sIdx].authenticated),
+                authenticated = nextAuth,
+                isEnabled = nextEnabled,
+                hasApiKey = nextHasKey,
+                baseUrl = cleanBase,
                 windowRemainingPercent = if (hasKeyOrBase && providerSubscriptions[sIdx].windowRemainingPercent == 0) 100 else providerSubscriptions[sIdx].windowRemainingPercent,
                 windowResetLabel = when {
-                    clearApiKey && !MiloRemoteClient.isConnected -> "未检测 / 点击配置"
+                    clearApiKey && !nextAuth -> "未连接 API"
                     cleanKey.isNotBlank() -> "已配置 API Key"
                     else -> providerSubscriptions[sIdx].windowResetLabel
                 },
@@ -3201,12 +3336,197 @@ object AppStore {
                     defaultModel = cleanDefault,
                     customModels = cleanCustom,
                     clearApiKey = clearApiKey,
+                    enabled = enabled,
                 )
-                postToMain { onDone(ok) }
+                postToMain {
+                    if (ok) refreshHostSubscriptionsAsync()
+                    onDone(ok)
+                }
             }.start()
         } else {
             onDone(true)
         }
+    }
+
+    fun checkProviderUpdateAsync(
+        provider: String,
+        onDone: (com.nexusai.app.model.ProviderUpdateCheckResult) -> Unit,
+    ) {
+        if (!MiloRemoteClient.isConnected) {
+            onDone(
+                com.nexusai.app.model.ProviderUpdateCheckResult(
+                    ok = false,
+                    provider = provider,
+                    error = L("未连接到宿主机", "Host not connected"),
+                ),
+            )
+            return
+        }
+        Thread {
+            val resp = MiloRemoteClient.checkProviderUpdateBlocking(provider)
+            val err = resp?.optString("error", "").orEmpty().ifBlank { null }
+            val resultObj = resp?.optJSONObject("result")
+            val ok = err == null && resultObj?.optBoolean("ok", true) == true
+            val latest = resultObj?.optString("latestVersion", "").orEmpty()
+            val cur = resultObj?.optString("currentVersion", "").orEmpty()
+            val status = resultObj?.optString("updateStatus", "unchecked").orEmpty().ifBlank { "unchecked" }
+            val subsArr = resultObj?.optJSONArray("subscriptions")
+            val decodedSubs = subsArr?.let { arr ->
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(MiloWireCodec.decodeSubscription(it)) }
+                    }
+                }
+            }
+            postToMain {
+                if (!decodedSubs.isNullOrEmpty()) {
+                    providerSubscriptions.clear()
+                    providerSubscriptions.addAll(decodedSubs)
+                    notifyChanged()
+                } else if (ok) {
+                    val idx = providerSubscriptions.indexOfFirst { it.provider == provider }
+                    if (idx >= 0) {
+                        providerSubscriptions[idx] = providerSubscriptions[idx].copy(
+                            latestVersion = latest,
+                            updateStatus = status,
+                        )
+                        notifyChanged()
+                    }
+                }
+                onDone(
+                    com.nexusai.app.model.ProviderUpdateCheckResult(
+                        ok = ok,
+                        provider = provider,
+                        currentVersion = cur,
+                        latestVersion = latest,
+                        updateStatus = status,
+                        error = err ?: if (!ok) L("版本检测失败", "Version check failed") else null,
+                    ),
+                )
+            }
+        }.start()
+    }
+
+    fun updateProviderCliAsync(
+        provider: String,
+        onDone: (Boolean, String, String?) -> Unit,
+    ) {
+        if (!MiloRemoteClient.isConnected) {
+            onDone(false, "", L("未连接到宿主机", "Host not connected"))
+            return
+        }
+        Thread {
+            val resp = MiloRemoteClient.updateProviderCliBlocking(provider)
+            val err = resp?.optString("error", "").orEmpty().ifBlank { null }
+            val resultObj = resp?.optJSONObject("result")
+            val ok = err == null && resultObj?.optBoolean("ok", true) == true
+            val curVer = resultObj?.optString("currentVersion", "").orEmpty()
+            val subsArr = resultObj?.optJSONArray("subscriptions")
+            val decodedSubs = subsArr?.let { arr ->
+                buildList {
+                    for (i in 0 until arr.length()) {
+                        arr.optJSONObject(i)?.let { add(MiloWireCodec.decodeSubscription(it)) }
+                    }
+                }
+            }
+            postToMain {
+                if (!decodedSubs.isNullOrEmpty()) {
+                    providerSubscriptions.clear()
+                    providerSubscriptions.addAll(decodedSubs)
+                    notifyChanged()
+                } else if (ok) {
+                    refreshHostSubscriptionsAsync()
+                }
+                onDone(ok, curVer, err ?: if (!ok) L("更新失败", "Update failed") else null)
+            }
+        }.start()
+    }
+
+    fun runProviderAuthActionAsync(
+        provider: String,
+        action: String,
+        onDone: (com.nexusai.app.model.ProviderAuthActionResult) -> Unit,
+    ) {
+        if (!MiloRemoteClient.isConnected) {
+            onDone(
+                com.nexusai.app.model.ProviderAuthActionResult(
+                    ok = false,
+                    provider = provider,
+                    action = action,
+                    error = L("未连接到宿主机", "Host not connected"),
+                ),
+            )
+            return
+        }
+        Thread {
+            val resp = MiloRemoteClient.runProviderAuthActionBlocking(provider, action)
+            val err = resp?.optString("error", "").orEmpty().ifBlank { null }
+            val resultObj = resp?.optJSONObject("result")
+            val ok = err == null && resultObj?.optBoolean("ok", true) == true
+            val res = com.nexusai.app.model.ProviderAuthActionResult(
+                ok = ok,
+                provider = provider,
+                action = action,
+                started = resultObj?.optBoolean("started", false) == true,
+                authUrl = resultObj?.optString("authUrl", "").orEmpty(),
+                command = resultObj?.optString("command", "").orEmpty(),
+                message = resultObj?.optString("message", "").orEmpty(),
+                error = err ?: if (!ok) L("账户操作失败", "Auth action failed") else null,
+            )
+            postToMain { onDone(res) }
+        }.start()
+    }
+
+    fun fetchOpenCodeConfigAsync(onDone: (com.nexusai.app.model.OpenCodeModelConfig?) -> Unit) {
+        if (!MiloRemoteClient.isConnected) {
+            val localModels = modelCatalog.filter { it.provider == "OpenCode" }.map { it.slug?.ifBlank { null } ?: it.name }
+            onDone(com.nexusai.app.model.OpenCodeModelConfig(availableModels = localModels))
+            return
+        }
+        Thread {
+            val resp = MiloRemoteClient.fetchOpenCodeConfigBlocking()
+            val r = resp?.optJSONObject("result")
+            val cfg = if (r != null) {
+                val arr = r.optJSONArray("availableModels")
+                val models = buildList {
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            arr.optString(i, "").takeIf { it.isNotBlank() }?.let { add(it) }
+                        }
+                    }
+                }
+                com.nexusai.app.model.OpenCodeModelConfig(
+                    configPath = r.optString("configPath", ""),
+                    model = r.optString("model", ""),
+                    smallModel = r.optString("smallModel", ""),
+                    availableModels = models,
+                )
+            } else {
+                null
+            }
+            postToMain { onDone(cfg) }
+        }.start()
+    }
+
+    fun saveOpenCodeConfigAsync(
+        model: String,
+        smallModel: String,
+        onDone: (Boolean, String?) -> Unit,
+    ) {
+        if (!MiloRemoteClient.isConnected) {
+            onDone(false, L("未连接到宿主机", "Host not connected"))
+            return
+        }
+        Thread {
+            val resp = MiloRemoteClient.saveOpenCodeConfigBlocking(model, smallModel)
+            val err = resp?.optString("error", "").orEmpty().ifBlank { null }
+            val r = resp?.optJSONObject("result")
+            val ok = err == null && r?.optBoolean("ok", true) == true
+            postToMain {
+                if (ok) refreshHostSubscriptionsAsync()
+                onDone(ok, err ?: if (!ok) L("保存失败", "Failed to save") else null)
+            }
+        }.start()
     }
 
     fun configureRelay(relayUrl: String, onDone: (Boolean) -> Unit = {}) {
@@ -3550,16 +3870,137 @@ object AppStore {
 
     private val listeners = linkedSetOf<() -> Unit>()
     private var streamingPersistPending = false
+    private var streamingChatDirty = false
+    private var streamingBotDirty = false
     private var streamingFrameScheduled = false
 
     @Volatile
     var isDispatchingStreamingTick: Boolean = false
         private set
 
+    @Volatile
+    var lastStreamingSessionId: String? = null
+        private set
+
+    @Volatile
+    var lastStreamingMessageId: String? = null
+        private set
+
+    @Volatile
+    var lastStreamingBotConvId: String? = null
+        private set
+
+    @Volatile
+    var lastStreamingBotBubbleId: String? = null
+        private set
+
+    private class StreamingTextBuffer(
+        val sb: StringBuilder,
+        var lastSnapshot: String,
+    )
+
+    private val activeStreamTextBuffers = HashMap<String, StreamingTextBuffer>(8)
+
+    internal fun appendStreamingText(key: String, currentText: String, delta: String): String {
+        if (delta.isEmpty()) return currentText
+        val existing = activeStreamTextBuffers[key]
+        if (existing != null && existing.lastSnapshot === currentText) {
+            existing.sb.append(delta)
+            val snap = existing.sb.toString()
+            existing.lastSnapshot = snap
+            return snap
+        }
+        if (activeStreamTextBuffers.size >= 32) {
+            activeStreamTextBuffers.clear()
+        }
+        val sb = StringBuilder(maxOf(256, currentText.length + delta.length * 2))
+        sb.append(currentText)
+        sb.append(delta)
+        val snap = sb.toString()
+        activeStreamTextBuffers[key] = StreamingTextBuffer(sb, snap)
+        return snap
+    }
+
+    internal fun clearStreamingTextBuffer(keyPrefix: String) {
+        if (activeStreamTextBuffers.isEmpty()) return
+        val iter = activeStreamTextBuffers.keys.iterator()
+        while (iter.hasNext()) {
+            if (iter.next().startsWith(keyPrefix)) iter.remove()
+        }
+    }
+
+    /**
+     * Coalesces high-frequency Direct API SSE tokens (thinking + text) onto a single 28ms batching
+     * timer instead of posting an uncoalesced main-thread runnable per token.
+     */
+    private class DirectStreamBatcher(
+        private val flushDelayMs: Long = 28L,
+        private val onFlush: (thinkingDelta: String, textDelta: String) -> Unit,
+    ) {
+        private val lock = Any()
+        private val thinkingBuf = StringBuilder(128)
+        private val textBuf = StringBuilder(256)
+        private var flushScheduled = false
+
+        private val flushRunnable = Runnable { flushNow() }
+
+        fun appendThinking(delta: String) {
+            if (delta.isEmpty()) return
+            synchronized(lock) {
+                thinkingBuf.append(delta)
+                scheduleLocked()
+            }
+        }
+
+        fun appendText(delta: String) {
+            if (delta.isEmpty()) return
+            synchronized(lock) {
+                textBuf.append(delta)
+                scheduleLocked()
+            }
+        }
+
+        private fun scheduleLocked() {
+            if (flushScheduled) return
+            flushScheduled = true
+            val h = mainHandler
+            if (h != null) {
+                h.postDelayed(flushRunnable, flushDelayMs)
+            } else {
+                flushScheduled = false
+                val think = thinkingBuf.toString()
+                val txt = textBuf.toString()
+                thinkingBuf.setLength(0)
+                textBuf.setLength(0)
+                if (think.isNotEmpty() || txt.isNotEmpty()) {
+                    onFlush(think, txt)
+                }
+            }
+        }
+
+        fun flushNow() {
+            val think: String
+            val txt: String
+            synchronized(lock) {
+                flushScheduled = false
+                mainHandler?.removeCallbacks(flushRunnable)
+                think = if (thinkingBuf.isNotEmpty()) thinkingBuf.toString().also { thinkingBuf.setLength(0) } else ""
+                txt = if (textBuf.isNotEmpty()) textBuf.toString().also { textBuf.setLength(0) } else ""
+            }
+            if (think.isNotEmpty() || txt.isNotEmpty()) {
+                postToMain { onFlush(think, txt) }
+            }
+        }
+    }
+
     private val streamingPersistRunnable = Runnable {
         streamingPersistPending = false
-        BotPersistence.scheduleSave()
-        ChatPersistence.scheduleSave()
+        val saveBot = streamingBotDirty
+        val saveChat = streamingChatDirty
+        streamingBotDirty = false
+        streamingChatDirty = false
+        if (saveBot) BotPersistence.scheduleSave()
+        if (saveChat) ChatPersistence.scheduleSave()
     }
     private val streamingFrameCallback: Choreographer.FrameCallback by lazy {
         Choreographer.FrameCallback {
@@ -3573,17 +4014,25 @@ object AppStore {
         return { listeners.remove(listener) }
     }
 
-    private fun notifyChanged() {
-        mainHandler?.removeCallbacks(streamingPersistRunnable)
-        streamingPersistPending = false
+    private fun notifyChanged(persistChat: Boolean = true, persistBot: Boolean = true) {
+        if (persistChat || persistBot) {
+            mainHandler?.removeCallbacks(streamingPersistRunnable)
+            streamingPersistPending = false
+            if (persistChat) streamingChatDirty = false
+            if (persistBot) streamingBotDirty = false
+        }
         if (streamingFrameScheduled) {
             streamingFrameScheduled = false
             runCatching { Choreographer.getInstance().removeFrameCallback(streamingFrameCallback) }
         }
         isDispatchingStreamingTick = false
+        lastStreamingSessionId = null
+        lastStreamingMessageId = null
+        lastStreamingBotConvId = null
+        lastStreamingBotBubbleId = null
         syncBotBadge()
-        BotPersistence.scheduleSave()
-        ChatPersistence.scheduleSave()
+        if (persistBot) BotPersistence.scheduleSave()
+        if (persistChat) ChatPersistence.scheduleSave()
         listeners.toList().forEach { it() }
     }
 
@@ -3594,13 +4043,19 @@ object AppStore {
             listeners.toList().forEach { it() }
         } finally {
             isDispatchingStreamingTick = false
+            lastStreamingSessionId = null
+            lastStreamingMessageId = null
+            lastStreamingBotConvId = null
+            lastStreamingBotBubbleId = null
         }
     }
 
-    private fun notifyStreamingChanged() {
+    private fun notifyStreamingChanged(chatDirty: Boolean = true, botDirty: Boolean = true) {
         val h = mainHandler
         if (h != null) {
-            if (!streamingPersistPending) {
+            if (chatDirty) streamingChatDirty = true
+            if (botDirty) streamingBotDirty = true
+            if ((streamingChatDirty || streamingBotDirty) && !streamingPersistPending) {
                 streamingPersistPending = true
                 h.postDelayed(streamingPersistRunnable, 900L)
             }
@@ -3616,9 +4071,18 @@ object AppStore {
             }
         } else {
             syncBotBadge()
-            BotPersistence.scheduleSave()
-            ChatPersistence.scheduleSave()
-            listeners.toList().forEach { it() }
+            if (botDirty) BotPersistence.scheduleSave()
+            if (chatDirty) ChatPersistence.scheduleSave()
+            isDispatchingStreamingTick = true
+            try {
+                listeners.toList().forEach { it() }
+            } finally {
+                isDispatchingStreamingTick = false
+                lastStreamingSessionId = null
+                lastStreamingMessageId = null
+                lastStreamingBotConvId = null
+                lastStreamingBotBubbleId = null
+            }
         }
     }
 
@@ -3640,17 +4104,71 @@ object AppStore {
     }
 
     fun toggleDarkMode() {
-        themeMode = if (isDarkMode) ThemeMode.LIGHT else ThemeMode.DARK
-        notifyChanged()
+        appContext?.let { ctx ->
+            runCatching {
+                systemDarkActive = isNightModeConfig(ctx.resources.configuration.uiMode)
+                hasSyncedSystemDark = true
+            }
+        }
+        val targetDark = !isDarkMode
+        if (hasSyncedSystemDark && targetDark == systemDarkActive) {
+            setThemeMode(ThemeMode.SYSTEM)
+        } else {
+            setThemeMode(if (targetDark) ThemeMode.DARK else ThemeMode.LIGHT)
+        }
     }
 
     fun syncSystemDarkMode(isSystemDark: Boolean) {
-        if (systemDarkActive != isSystemDark) {
+        val osTransitioned = hasSyncedSystemDark && systemDarkActive != isSystemDark
+        val baselineDiverged = themeMode != ThemeMode.SYSTEM &&
+            themeOverrideSystemIsDark != null &&
+            themeOverrideSystemIsDark != isSystemDark
+        val shouldReclaimToSystem = themeMode != ThemeMode.SYSTEM && (osTransitioned || baselineDiverged)
+
+        val systemChanged = systemDarkActive != isSystemDark
+        hasSyncedSystemDark = true
+        if (systemChanged) {
             systemDarkActive = isSystemDark
-            if (themeMode == ThemeMode.SYSTEM) {
-                notifyChanged()
-            }
         }
+
+        if (shouldReclaimToSystem) {
+            themeMode = ThemeMode.SYSTEM
+            themeOverrideSystemIsDark = null
+            notifyChanged()
+        } else if (systemChanged && themeMode == ThemeMode.SYSTEM) {
+            notifyChanged()
+        }
+    }
+
+    private fun reconcileRestoredThemeWithSystem(): Boolean {
+        if (themeMode == ThemeMode.SYSTEM) {
+            themeOverrideSystemIsDark = null
+            return false
+        }
+        if (!hasSyncedSystemDark) {
+            return false
+        }
+        val baseline = themeOverrideSystemIsDark
+        return if (baseline != null) {
+            if (baseline != systemDarkActive) {
+                themeMode = ThemeMode.SYSTEM
+                themeOverrideSystemIsDark = null
+                true
+            } else {
+                false
+            }
+        } else {
+            // Legacy pre-v13 persisted manual theme without baseline: preserve once,
+            // anchor to current OS dark state so the next OS switch immediately reclaims to SYSTEM.
+            themeOverrideSystemIsDark = systemDarkActive
+            false
+        }
+    }
+
+    internal fun resetSystemDarkSyncForTests(systemDark: Boolean = false, hasSynced: Boolean = false) {
+        systemDarkActive = systemDark
+        hasSyncedSystemDark = hasSynced
+        themeOverrideSystemIsDark = null
     }
 
     fun syncSystemLanguage(locale: java.util.Locale?) {
@@ -3711,8 +4229,22 @@ object AppStore {
     }
 
     fun setThemeMode(mode: ThemeMode) {
-        if (themeMode == mode) return
+        appContext?.let { ctx ->
+            runCatching {
+                systemDarkActive = isNightModeConfig(ctx.resources.configuration.uiMode)
+                hasSyncedSystemDark = true
+            }
+        }
+        val nextBaseline = if (mode == ThemeMode.SYSTEM) {
+            null
+        } else if (hasSyncedSystemDark) {
+            systemDarkActive
+        } else {
+            null
+        }
+        if (themeMode == mode && themeOverrideSystemIsDark == nextBaseline) return
         themeMode = mode
+        themeOverrideSystemIsDark = nextBaseline
         notifyChanged()
     }
 
@@ -3902,6 +4434,46 @@ object AppStore {
         notifyChanged()
     }
 
+    fun setHapticConnectStyle(style: HapticConnectStyle) {
+        if (hapticConnectStyle == style) return
+        hapticConnectStyle = style
+        HapticsEngine.connectStyle = style
+        notifyChanged()
+    }
+
+    private val turnPhaseListeners = CopyOnWriteArrayList<(WireTurnPhaseEvent) -> Unit>()
+    private val recentConnectedTurnIds = LinkedHashSet<String>()
+
+    fun subscribeTurnPhase(listener: (WireTurnPhaseEvent) -> Unit): () -> Unit {
+        turnPhaseListeners.add(listener)
+        return { turnPhaseListeners.remove(listener) }
+    }
+
+    fun hasRecentModelConnected(turnId: String): Boolean {
+        if (turnId.isBlank()) return false
+        synchronized(recentConnectedTurnIds) {
+            return recentConnectedTurnIds.contains(turnId)
+        }
+    }
+
+    fun dispatchTurnPhaseEvent(event: WireTurnPhaseEvent) {
+        if (event.phase == "connected") {
+            val tid = event.messageId.ifBlank { event.bubbleId }
+            if (tid.isNotBlank()) {
+                synchronized(recentConnectedTurnIds) {
+                    recentConnectedTurnIds.add(tid)
+                    while (recentConnectedTurnIds.size > 64) {
+                        val first = recentConnectedTurnIds.iterator().next()
+                        recentConnectedTurnIds.remove(first)
+                    }
+                }
+            }
+        }
+        turnPhaseListeners.forEach { listener ->
+            runCatching { listener(event) }
+        }
+    }
+
     fun setNotifyOnApprovalRequired(enabled: Boolean) {
         if (notifyOnApprovalRequired == enabled) return
         notifyOnApprovalRequired = enabled
@@ -4041,6 +4613,14 @@ object AppStore {
             val conv = resolveChiefConversation()
             if (conv != null) {
                 markBotConversationReadInPlace(conv)
+                appContext?.let { ctx ->
+                    MiloStreamService.cancelAlertForTarget(
+                        ctx,
+                        targetType = "bot",
+                        targetId = conv.id,
+                        sideChatId = conv.activeSideChatId.orEmpty(),
+                    )
+                }
             }
             activeDockId = dockId
             clearBotOverlayState()
@@ -4733,18 +5313,19 @@ object AppStore {
         }
     }
 
-    fun selectSession(sessionId: String, allowArchived: Boolean = false) {
+    fun selectSession(sessionId: String, allowArchived: Boolean = false, forceChatDock: Boolean = false) {
         val idx = sessions.indexOfFirst { it.id == sessionId && (allowArchived || !it.isArchived) }
         if (idx < 0) return
         val prevActiveProjId = sessions.firstOrNull { it.id == activeSessionId }?.projectId
         markSessionReadInPlace(sessionId)
         val target = sessions[idx]
-        val preserveHubReturn = target.projectId != null && (
+        val preserveHubReturn = !forceChatDock && target.projectId != null && (
             chatSubPage == ChatSubPage.PROJECT_OVERVIEW ||
                 chatSubPage == ChatSubPage.PROJECTS_HUB ||
                 (chatSubPage == ChatSubPage.CHAT && prevActiveProjId == target.projectId)
             )
         activeSessionId = target.id
+        activeMiniProgram = null
         if (target.projectId == null) {
             if (target.parentSessionId == null) {
                 lastStandaloneSessionId = target.id
@@ -4754,10 +5335,11 @@ object AppStore {
             returnToProjectsHubOnBack = false
         }
         lastExitWasBack = false
+        sessionEntryScrollSeq += 1
         currentViewingProjectId = null
         chatSubPage = ChatSubPage.CHAT
         settingsRoute = SettingsRoute.ROOT
-        val keepProjectsHostDock = target.projectId != null && (
+        val keepProjectsHostDock = !forceChatDock && target.projectId != null && (
             activeDockId == "dock_feat_projects" ||
                 activeDockId == "dock_${target.projectId}" ||
                 (activeDockId == CORE_PANEL_ID && previewFeatureTile?.targetId == "feat_projects")
@@ -4767,6 +5349,14 @@ object AppStore {
             activeDockId = CORE_CHAT_ID
         }
         clearBotOverlayState()
+        appContext?.let { ctx ->
+            MiloStreamService.cancelAlertForTarget(
+                ctx,
+                targetType = "session",
+                targetId = target.id,
+                cancelAllScopesForTarget = true,
+            )
+        }
         notifyChanged()
     }
 
@@ -5517,6 +6107,7 @@ object AppStore {
             returnToProjectsHubOnBack = false
         }
         lastExitWasBack = false
+        sessionEntryScrollSeq += 1
         currentViewingProjectId = null
         chatSubPage = ChatSubPage.CHAT
         settingsRoute = SettingsRoute.ROOT
@@ -5923,6 +6514,7 @@ object AppStore {
             returnToProjectsHubOnBack = false
         }
         lastExitWasBack = false
+        sessionEntryScrollSeq += 1
         currentViewingProjectId = null
         chatSubPage = ChatSubPage.CHAT
         activeDockId = CORE_CHAT_ID
@@ -6771,6 +7363,34 @@ object AppStore {
                             append("You are Milo, a concise engineering assistant running in direct mobile mode.")
                             if (projectName != null) append(" Current project context: $projectName.")
                         }
+                        val batcher = DirectStreamBatcher(flushDelayMs = 28L) { thinkDelta, textDelta ->
+                            val si = sessions.indexOfFirst { it.id == updated.id }
+                            if (si >= 0) {
+                                val msgs = sessions[si].messages
+                                val mi = if (msgs.lastOrNull()?.id == asstId) msgs.lastIndex else msgs.indexOfLast { it.id == asstId }
+                                if (mi >= 0) {
+                                    val curMsg = msgs[mi]
+                                    val nextThink = if (thinkDelta.isNotEmpty()) {
+                                        appendStreamingText("st:${updated.id}:$asstId", curMsg.thinkingText.orEmpty(), thinkDelta)
+                                    } else {
+                                        curMsg.thinkingText
+                                    }
+                                    val nextText = if (textDelta.isNotEmpty()) {
+                                        appendStreamingText("sm:${updated.id}:$asstId", curMsg.text, textDelta)
+                                    } else {
+                                        curMsg.text
+                                    }
+                                    msgs[mi] = curMsg.copy(thinkingText = nextThink, text = nextText)
+                                    sessions[si] = sessions[si].copy(
+                                        updatedAtMs = System.currentTimeMillis(),
+                                        messageSeq = sessions[si].messageSeq + 1,
+                                    )
+                                    lastStreamingSessionId = updated.id
+                                    lastStreamingMessageId = asstId
+                                    notifyStreamingChanged(chatDirty = true, botDirty = false)
+                                }
+                            }
+                        }
                         val err = MobileDirectApiClient.streamChat(
                             context = realCtx,
                             provider = effectiveProvider,
@@ -6778,25 +7398,25 @@ object AppStore {
                             systemPrompt = systemPrompt,
                             messages = historySnapshot,
                             lastTurnAttachments = attachments,
-                            onChunk = { chunk ->
+                            onModelConnected = {
                                 postToMain {
-                                    val si = sessions.indexOfFirst { it.id == updated.id }
-                                    if (si >= 0) {
-                                        val msgs = sessions[si].messages
-                                        val mi = msgs.indexOfLast { it.id == asstId }
-                                        if (mi >= 0) {
-                                            msgs[mi] = msgs[mi].copy(text = msgs[mi].text + chunk)
-                                            sessions[si] = sessions[si].copy(
-                                                updatedAtMs = System.currentTimeMillis(),
-                                                messageSeq = sessions[si].messageSeq + 1,
-                                            )
-                                            notifyStreamingChanged()
-                                        }
-                                    }
+                                    dispatchTurnPhaseEvent(
+                                        WireTurnPhaseEvent(
+                                            targetType = "session",
+                                            phase = "connected",
+                                            sessionId = updated.id,
+                                            messageId = asstId,
+                                        ),
+                                    )
                                 }
                             },
+                            onThinkingDelta = { thinkChunk -> batcher.appendThinking(thinkChunk) },
+                            onChunk = { chunk -> batcher.appendText(chunk) },
                         )
+                        batcher.flushNow()
                         postToMain {
+                            clearStreamingTextBuffer("st:${updated.id}:$asstId")
+                            clearStreamingTextBuffer("sm:${updated.id}:$asstId")
                             val si = sessions.indexOfFirst { it.id == updated.id }
                             if (si >= 0) {
                                 val msgs = sessions[si].messages
@@ -7656,6 +8276,23 @@ object AppStore {
             activeBotConversationId == conversationId &&
             activeMiniProgram == null
 
+    internal fun isBotConversationScopeActivelyViewed(
+        conversationId: String,
+        topicId: String = "",
+        sideChatId: String = "",
+    ): Boolean {
+        if (!isBotConversationActivelyViewed(conversationId)) return false
+        val conv = botConversations.firstOrNull { it.id == conversationId } ?: return true
+        return if (conv.kind == BotConvKind.GROUP) {
+            val wantedTopic = topicId.trim()
+            wantedTopic.isEmpty() || conv.activeTopicId.orEmpty() == wantedTopic
+        } else {
+            val wantedSide = sideChatId.trim()
+            val currentSide = conv.activeSideChatId.orEmpty()
+            currentSide == wantedSide
+        }
+    }
+
     private fun recordBotConvReadWatermark(
         conv: BotConversation,
         topicId: String? = null,
@@ -8444,14 +9081,30 @@ object AppStore {
     private fun markBotConversationReadInPlace(
         conv: BotConversation,
         targetTopicId: String? = null,
+        targetSideChatId: String? = null,
         highlightBubbleId: String? = null,
+        forceScope: Boolean = false,
     ) {
         var clearedUnread = conv.unreadCount > 0
+        var scopeChanged = false
         conv.unreadCount = 0
-        if (targetTopicId != null && conv.kind == BotConvKind.GROUP && conv.topics.any { it.id == targetTopicId }) {
-            conv.activeTopicId = targetTopicId
-        } else if (conv.kind != BotConvKind.GROUP && highlightBubbleId != null) {
-            conv.activeSideChatId = targetTopicId?.takeIf { id -> conv.sideChats.any { it.id == id } }
+        if (conv.kind == BotConvKind.GROUP) {
+            if (!targetTopicId.isNullOrBlank() && conv.topics.any { it.id == targetTopicId }) {
+                if (conv.activeTopicId != targetTopicId) scopeChanged = true
+                conv.activeTopicId = targetTopicId
+            }
+        } else if (forceScope) {
+            val nextSide = targetSideChatId?.takeIf { id -> id.isNotBlank() && conv.sideChats.any { it.id == id } }
+            if (conv.activeSideChatId != nextSide) scopeChanged = true
+            conv.activeSideChatId = nextSide
+        } else if (targetSideChatId != null) {
+            val nextSide = targetSideChatId.takeIf { id -> id.isNotBlank() && conv.sideChats.any { it.id == id } }
+            if (conv.activeSideChatId != nextSide) scopeChanged = true
+            conv.activeSideChatId = nextSide
+        } else if (highlightBubbleId != null) {
+            val nextSide = targetTopicId?.takeIf { id -> conv.sideChats.any { it.id == id } }
+            if (conv.activeSideChatId != nextSide) scopeChanged = true
+            conv.activeSideChatId = nextSide
         }
         var clearedTopicId: String? = null
         var clearedSideId: String? = null
@@ -8478,6 +9131,9 @@ object AppStore {
             sideChatId = clearedSideId,
             pendingMarkRead = clearedUnread || watermarkAdvanced,
         )
+        if (scopeChanged) {
+            syncBotConvUpsertRpc(conv)
+        }
         if (clearedUnread || watermarkAdvanced) {
             sendBotConvMarkReadRpc(
                 conversationId = conv.id,
@@ -8493,16 +9149,33 @@ object AppStore {
         targetTopicId: String? = null,
         highlightBubbleId: String? = null,
         preserveActiveDock: Boolean = false,
+        targetSideChatId: String? = null,
+        forceScope: Boolean = false,
     ) {
         val conv = botConversations.firstOrNull { it.id == conversationId } ?: return
+        activeMiniProgram = null
         markBotConversationReadInPlace(
             conv = conv,
             targetTopicId = targetTopicId,
+            targetSideChatId = targetSideChatId,
             highlightBubbleId = highlightBubbleId,
+            forceScope = forceScope,
         )
+        appContext?.let { ctx ->
+            MiloStreamService.cancelAlertForTarget(
+                ctx,
+                targetType = "bot",
+                targetId = conv.id,
+                topicId = if (conv.kind == BotConvKind.GROUP) conv.activeTopicId.orEmpty() else "",
+                sideChatId = if (conv.kind != BotConvKind.GROUP) conv.activeSideChatId.orEmpty() else "",
+            )
+        }
         if (fromProfile && activeDockId == DOCK_CHIEF_ID && conv.id == currentChiefConversationId()) {
             pendingBotJumpConvId = if (highlightBubbleId != null) conv.id else null
             pendingBotJumpBubbleId = highlightBubbleId
+            if (highlightBubbleId == null) {
+                botEntryScrollSeq += 1
+            }
             botNavStack.clear()
             lastBotExitWasBack = true
             notifyChanged()
@@ -8514,6 +9187,9 @@ object AppStore {
         }
         pendingBotJumpConvId = if (highlightBubbleId != null) conv.id else null
         pendingBotJumpBubbleId = highlightBubbleId
+        if (highlightBubbleId == null) {
+            botEntryScrollSeq += 1
+        }
         val nextEntry = BotNavEntry.Chat(conv.id)
         if (!fromProfile) {
             botNavStack.clear()
@@ -8763,6 +9439,9 @@ object AppStore {
         if (hadUnread) {
             sendBotConvMarkReadRpc(conv.id, topicId = topic.id)
         }
+        appContext?.let { ctx ->
+            MiloStreamService.cancelAlertForTarget(ctx, targetType = "bot", targetId = conv.id, topicId = topic.id)
+        }
         notifyChanged()
     }
 
@@ -8802,6 +9481,9 @@ object AppStore {
         if (hadUnread) {
             recordBotConvReadWatermark(conv, sideChatId = sideChatId, pendingMarkRead = true)
             sendBotConvMarkReadRpc(conv.id, sideChatId = sideChatId)
+        }
+        appContext?.let { ctx ->
+            MiloStreamService.cancelAlertForTarget(ctx, targetType = "bot", targetId = conv.id, sideChatId = sideChatId.orEmpty())
         }
         if (!scopeChanged && !hadUnread) return
         notifyChanged()
@@ -8902,21 +9584,48 @@ object AppStore {
         return true
     }
 
+    private fun clearGroupSessionOverrides(conv: BotConversation): Boolean {
+        if (conv.kind != BotConvKind.GROUP) return false
+        var changed = false
+        if (conv.sessionProviderOverride != null) {
+            conv.sessionProviderOverride = null
+            changed = true
+        }
+        if (conv.sessionModelOverride != null) {
+            conv.sessionModelOverride = null
+            changed = true
+        }
+        if (conv.sessionEffortOverride != null) {
+            conv.sessionEffortOverride = null
+            changed = true
+        }
+        if (conv.sessionPermissionOverride != null) {
+            conv.sessionPermissionOverride = null
+            changed = true
+        }
+        if (conv.sessionFastModeOverride != null) {
+            conv.sessionFastModeOverride = null
+            changed = true
+        }
+        return changed
+    }
+
     fun currentBotConversationModelConfig(conversationId: String): SessionModelConfig {
         val conv = botConversations.firstOrNull { it.id == conversationId } ?: return currentSessionModelConfig()
         val bot = botById(conv.botId)
-        val model = conv.sessionModelOverride ?: bot?.model ?: defaultModelName
-        val provider = conv.sessionProviderOverride
+        val allowOverride = conv.kind != BotConvKind.GROUP
+        val model = (if (allowOverride) conv.sessionModelOverride else null) ?: bot?.model ?: defaultModelName
+        val provider = (if (allowOverride) conv.sessionProviderOverride else null)
             ?: modelOptionFor(bot?.providerName ?: defaultProviderName, model)?.provider
             ?: bot?.providerName
             ?: defaultProviderName
         val effort = coerceEffortForModel(
             provider,
             model,
-            conv.sessionEffortOverride ?: bot?.effort ?: defaultReasoningEffort,
+            (if (allowOverride) conv.sessionEffortOverride else null) ?: bot?.effort ?: defaultReasoningEffort,
         )
-        val perm = conv.sessionPermissionOverride ?: bot?.permission ?: ModelPermission.APPROVAL
-        val fast = conv.sessionFastModeOverride ?: bot?.fastMode ?: false
+        val perm = (if (allowOverride) conv.sessionPermissionOverride else null) ?: bot?.permission ?: ModelPermission.APPROVAL
+        val fast = (if (allowOverride) conv.sessionFastModeOverride else null) ?: bot?.fastMode ?: false
         return SessionModelConfig(
             providerName = provider,
             modelName = model,
@@ -8935,6 +9644,13 @@ object AppStore {
         fastMode: Boolean,
     ): SessionModelConfig {
         val conv = botConversations.firstOrNull { it.id == conversationId } ?: return currentSessionModelConfig()
+        if (conv.kind == BotConvKind.GROUP) {
+            if (clearGroupSessionOverrides(conv)) {
+                syncBotConvUpsertRpc(conv)
+                notifyChanged()
+            }
+            return currentBotConversationModelConfig(conversationId)
+        }
         val matchedOpt = modelOptionFor(providerName, modelName)
         val resolvedProv = matchedOpt?.provider ?: providerName
         val resolvedEffort = coerceEffortForModel(resolvedProv, modelName, effort)
@@ -8962,6 +9678,13 @@ object AppStore {
         effort: ReasoningEffort? = null,
     ) {
         val conv = botConversations.firstOrNull { it.id == conversationId } ?: return
+        if (conv.kind == BotConvKind.GROUP) {
+            if (clearGroupSessionOverrides(conv)) {
+                syncBotConvUpsertRpc(conv)
+                notifyChanged()
+            }
+            return
+        }
         conv.sessionModelOverride = modelName
         conv.sessionEffortOverride = effort
         syncBotConvUpsertRpc(conv)
@@ -9673,6 +10396,9 @@ object AppStore {
             ),
         )
         if (MiloRemoteClient.isConnected) {
+            if (conv.kind == BotConvKind.GROUP) {
+                clearGroupSessionOverrides(conv)
+            }
             val bBubbleId = nextUid("ba")
             val leadBot = botById(conv.botId)
             if (conv.kind != BotConvKind.GROUP) {
@@ -9759,9 +10485,172 @@ object AppStore {
         }
         val realCtx = appContext
         if (realCtx != null) {
+            if (conv.kind == BotConvKind.GROUP) {
+                clearGroupSessionOverrides(conv)
+                val members = conv.memberBotIds.mapNotNull { botById(it) }
+                val mentionAll = effectivePrompt.contains("@全体成员") || effectivePrompt.contains("@全体")
+                val mentioned = if (mentionAll) {
+                    members
+                } else {
+                    members.filter { m ->
+                        effectivePrompt.contains("@${m.name}") || effectivePrompt.contains(m.handle, ignoreCase = true)
+                    }
+                }
+                val targets = when (conv.discussionMode) {
+                    GroupDiscussionMode.MENTION_ONLY -> {
+                        if (mentioned.isEmpty() && miniProgramTag == null) {
+                            conv.lastTime = "刚刚"
+                            conv.updatedAtMs = System.currentTimeMillis()
+                            conv.unreadCount = 0
+                            conv.orderSeq = nextBotOrderSeq()
+                            notifyChanged()
+                            return
+                        }
+                        mentioned.ifEmpty { members.take(1) }
+                    }
+                    GroupDiscussionMode.PARALLEL -> mentioned.ifEmpty { members }
+                    GroupDiscussionMode.ROUNDTABLE, GroupDiscussionMode.BLIND_REVIEW -> members
+                }
+                if (targets.isEmpty()) {
+                    conv.lastTime = "刚刚"
+                    conv.updatedAtMs = System.currentTimeMillis()
+                    conv.unreadCount = 0
+                    conv.orderSeq = nextBotOrderSeq()
+                    notifyChanged()
+                    return
+                }
+                val historySnapshot = activeMsgs.map { b ->
+                    (if (b.isFromUser) "user" else "assistant") to b.text
+                }
+                val runnableTargets = mutableListOf<Triple<BotContact, String, String>>()
+                targets.forEach { m ->
+                    val mModel = m.model.ifBlank { defaultModelName }
+                    val mProv = modelOptionFor(m.providerName.ifBlank { defaultProviderName }, mModel)?.provider
+                        ?: m.providerName.ifBlank { defaultProviderName }
+                    if (MobileDirectApiClient.hasProviderKey(realCtx, mProv)) {
+                        runnableTargets.add(Triple(m, mProv, mModel))
+                    } else {
+                        activeMsgs.add(
+                            BotChatBubble(
+                                id = nextUid("ba"),
+                                isFromUser = false,
+                                text = "当前未连接到宿主机，且 ${m.name} 默认模型所属通道「$mProv」未配置移动端直连 API Key。请在「设置 → 主机」配对电脑，或在「设置 → 订阅与模型」填写 API Key。",
+                                timestamp = "刚刚",
+                                speakerBotId = m.id,
+                                engineBadge = "未连接宿主机",
+                                deliveryStatus = BotDeliveryStatus.REPLIED,
+                            ),
+                        )
+                    }
+                }
+                conv.lastTime = "刚刚"
+                conv.updatedAtMs = System.currentTimeMillis()
+                conv.unreadCount = 0
+                conv.orderSeq = nextBotOrderSeq()
+                if (runnableTargets.isEmpty()) {
+                    notifyChanged()
+                    return
+                }
+                conv.runState = BotRunState.RUNNING
+                val planned = runnableTargets.map { (m, prov, mdl) ->
+                    val bid = nextUid("ba")
+                    activeMsgs.add(
+                        BotChatBubble(
+                            id = bid,
+                            isFromUser = false,
+                            text = "",
+                            timestamp = "刚刚",
+                            speakerBotId = m.id,
+                            engineBadge = "$mdl · 移动端直连",
+                            deliveryStatus = BotDeliveryStatus.REPLYING,
+                        ),
+                    )
+                    Triple(Triple(m, prov, mdl), bid, buildString {
+                        append(m.soulPrompt.ifBlank { "You are a helpful AI engineering teammate." })
+                        if (m.memoryMarkdown.isNotBlank()) {
+                            append("\n\n").append(m.memoryMarkdown)
+                        }
+                    })
+                }
+                notifyChanged()
+                val directTopicId = conv.activeTopicId.orEmpty()
+                val directSideId = conv.activeSideChatId.orEmpty()
+                Thread {
+                    for ((meta, bid, sys) in planned) {
+                        val (_, mProv, mModel) = meta
+                        val grpBatcher = DirectStreamBatcher(flushDelayMs = 28L) { thinkDelta, textDelta ->
+                            val bi = if (activeMsgs.lastOrNull()?.id == bid) activeMsgs.lastIndex else activeMsgs.indexOfLast { it.id == bid }
+                            if (bi >= 0) {
+                                val cur = activeMsgs[bi]
+                                val nextThink = if (thinkDelta.isNotEmpty()) {
+                                    appendStreamingText("bt:${conv.id}:$bid", cur.thinkingText.orEmpty(), thinkDelta)
+                                } else {
+                                    cur.thinkingText
+                                }
+                                val nextText = if (textDelta.isNotEmpty()) {
+                                    appendStreamingText("bm:${conv.id}:$bid", cur.text, textDelta)
+                                } else {
+                                    cur.text
+                                }
+                                activeMsgs[bi] = cur.copy(thinkingText = nextThink, text = nextText)
+                                lastStreamingBotConvId = conv.id
+                                lastStreamingBotBubbleId = bid
+                                notifyStreamingChanged(chatDirty = false, botDirty = true)
+                            }
+                        }
+                        val err = MobileDirectApiClient.streamChat(
+                            context = realCtx,
+                            provider = mProv,
+                            model = mModel,
+                            systemPrompt = sys,
+                            messages = historySnapshot,
+                            lastTurnAttachments = attachments,
+                            onModelConnected = {
+                                postToMain {
+                                    dispatchTurnPhaseEvent(
+                                        WireTurnPhaseEvent(
+                                            targetType = "bot",
+                                            phase = "connected",
+                                            botConvId = conv.id,
+                                            topicId = directTopicId,
+                                            sideChatId = directSideId,
+                                            bubbleId = bid,
+                                        ),
+                                    )
+                                }
+                            },
+                            onThinkingDelta = { thinkChunk -> grpBatcher.appendThinking(thinkChunk) },
+                            onChunk = { chunk -> grpBatcher.appendText(chunk) },
+                        )
+                        grpBatcher.flushNow()
+                        postToMain {
+                            clearStreamingTextBuffer("bt:${conv.id}:$bid")
+                            clearStreamingTextBuffer("bm:${conv.id}:$bid")
+                            val bi = activeMsgs.indexOfLast { it.id == bid }
+                            if (bi >= 0) {
+                                val cur = activeMsgs[bi]
+                                val failed = cur.text.isEmpty() && err != null
+                                activeMsgs[bi] = cur.copy(
+                                    text = if (failed) "直连失败：$err" else cur.text,
+                                    deliveryStatus = if (failed) BotDeliveryStatus.FAILED else BotDeliveryStatus.REPLIED,
+                                )
+                            }
+                            notifyChanged()
+                        }
+                    }
+                    postToMain {
+                        conv.runState = BotRunState.IDLE
+                        conv.lastTime = "刚刚"
+                        conv.updatedAtMs = System.currentTimeMillis()
+                        notifyChanged()
+                    }
+                }.start()
+                return
+            }
             val leadBot = botById(conv.botId)
-            val targetProvider = leadBot?.providerName ?: defaultProviderName
-            val targetModel = conv.sessionModelOverride ?: leadBot?.model ?: defaultModelName
+            val resolvedCfg = currentBotConversationModelConfig(conv.id)
+            val targetProvider = resolvedCfg.providerName
+            val targetModel = resolvedCfg.modelName
             if (MobileDirectApiClient.hasProviderKey(realCtx, targetProvider)) {
                 val bBubbleId = nextUid("ba")
                 val historySnapshot = activeMsgs.map { b ->
@@ -9784,11 +10673,33 @@ object AppStore {
                 conv.unreadCount = 0
                 conv.orderSeq = nextBotOrderSeq()
                 notifyChanged()
+                val directTopicId = conv.activeTopicId.orEmpty()
+                val directSideId = conv.activeSideChatId.orEmpty()
                 Thread {
                     val sys = buildString {
                         append(leadBot?.soulPrompt ?: "You are a helpful AI engineering teammate.")
                         if (!leadBot?.memoryMarkdown.isNullOrBlank()) {
                             append("\n\n").append(leadBot?.memoryMarkdown)
+                        }
+                    }
+                    val directBatcher = DirectStreamBatcher(flushDelayMs = 28L) { thinkDelta, textDelta ->
+                        val bi = if (activeMsgs.lastOrNull()?.id == bBubbleId) activeMsgs.lastIndex else activeMsgs.indexOfLast { it.id == bBubbleId }
+                        if (bi >= 0) {
+                            val cur = activeMsgs[bi]
+                            val nextThink = if (thinkDelta.isNotEmpty()) {
+                                appendStreamingText("bt:${conv.id}:$bBubbleId", cur.thinkingText.orEmpty(), thinkDelta)
+                            } else {
+                                cur.thinkingText
+                            }
+                            val nextText = if (textDelta.isNotEmpty()) {
+                                appendStreamingText("bm:${conv.id}:$bBubbleId", cur.text, textDelta)
+                            } else {
+                                cur.text
+                            }
+                            activeMsgs[bi] = cur.copy(thinkingText = nextThink, text = nextText)
+                            lastStreamingBotConvId = conv.id
+                            lastStreamingBotBubbleId = bBubbleId
+                            notifyStreamingChanged(chatDirty = false, botDirty = true)
                         }
                     }
                     val err = MobileDirectApiClient.streamChat(
@@ -9798,23 +10709,34 @@ object AppStore {
                         systemPrompt = sys,
                         messages = historySnapshot,
                         lastTurnAttachments = attachments,
-                        onChunk = { chunk ->
+                        onModelConnected = {
                             postToMain {
-                                val bi = activeMsgs.indexOfLast { it.id == bBubbleId }
-                                if (bi >= 0) {
-                                    activeMsgs[bi] = activeMsgs[bi].copy(text = activeMsgs[bi].text + chunk)
-                                    notifyStreamingChanged()
-                                }
+                                dispatchTurnPhaseEvent(
+                                    WireTurnPhaseEvent(
+                                        targetType = "bot",
+                                        phase = "connected",
+                                        botConvId = conv.id,
+                                        topicId = directTopicId,
+                                        sideChatId = directSideId,
+                                        bubbleId = bBubbleId,
+                                    ),
+                                )
                             }
                         },
+                        onThinkingDelta = { thinkChunk -> directBatcher.appendThinking(thinkChunk) },
+                        onChunk = { chunk -> directBatcher.appendText(chunk) },
                     )
+                    directBatcher.flushNow()
                     postToMain {
+                        clearStreamingTextBuffer("bt:${conv.id}:$bBubbleId")
+                        clearStreamingTextBuffer("bm:${conv.id}:$bBubbleId")
                         val bi = activeMsgs.indexOfLast { it.id == bBubbleId }
                         if (bi >= 0) {
                             val cur = activeMsgs[bi]
+                            val failed = cur.text.isEmpty() && err != null
                             activeMsgs[bi] = cur.copy(
-                                text = if (cur.text.isEmpty() && err != null) "直连失败：$err" else cur.text,
-                                deliveryStatus = BotDeliveryStatus.REPLIED,
+                                text = if (failed) "直连失败：$err" else cur.text,
+                                deliveryStatus = if (failed) BotDeliveryStatus.FAILED else BotDeliveryStatus.REPLIED,
                             )
                         }
                         conv.runState = BotRunState.IDLE
@@ -9989,7 +10911,6 @@ object AppStore {
                 trimmed.contains("@${m.name}") || trimmed.contains(m.handle, ignoreCase = true)
             }
         }
-        val groupModelOverride = conv.sessionModelOverride
         when (conv.discussionMode) {
             GroupDiscussionMode.MENTION_ONLY -> {
                 if (mentioned.isEmpty() && miniProgramTag == null) {
@@ -10005,7 +10926,7 @@ object AppStore {
                             text = "收到点名，针对 **$trimmed** 从 `${m.roleTag}` 视角补充建议如下。",
                             timestamp = "刚刚",
                             speakerBotId = m.id,
-                            engineBadge = groupModelOverride ?: m.model,
+                            engineBadge = m.model,
                         ),
                     )
                 }
@@ -10020,7 +10941,7 @@ object AppStore {
                             text = "**[${m.roleTag}]** 独立结论：围绕 **$trimmed**，建议优先确保 `${m.skills.firstOrNull() ?: m.roleTag}` 边界稳定。",
                             timestamp = "刚刚",
                             speakerBotId = m.id,
-                            engineBadge = groupModelOverride ?: m.model,
+                            engineBadge = m.model,
                         ),
                     )
                 }
@@ -10036,7 +10957,7 @@ object AppStore {
                             text = "$prefix 针对 **$trimmed**，`${m.name}` 认为应落地 `${m.skills.firstOrNull() ?: m.roleTag}`。",
                             timestamp = "刚刚",
                             speakerBotId = m.id,
-                            engineBadge = groupModelOverride ?: m.model,
+                            engineBadge = m.model,
                         ),
                     )
                 }
@@ -10049,7 +10970,7 @@ object AppStore {
                             text = "**[圆桌共识收口]** 已串联 ${members.size} 位成员意见：先对齐核心数据边界，再推进交互与回归验证。",
                             timestamp = "刚刚",
                             speakerBotId = lead.id,
-                            engineBadge = groupModelOverride ?: lead.model,
+                            engineBadge = lead.model,
                         ),
                     )
                 }
@@ -10063,7 +10984,7 @@ object AppStore {
                             text = "**[独立盲评 · 首轮]** 未参考其他成员输出，对 **$trimmed** 给出独立评估：边界清晰，可执行。",
                             timestamp = "刚刚",
                             speakerBotId = m.id,
-                            engineBadge = groupModelOverride ?: m.model,
+                            engineBadge = m.model,
                         ),
                     )
                 }
@@ -10076,7 +10997,7 @@ object AppStore {
                             text = "**[盲评交叉汇总]** ${members.size} 份独立审阅结论一致通过，无阻塞性分歧。",
                             timestamp = "刚刚",
                             speakerBotId = lead.id,
-                            engineBadge = groupModelOverride ?: lead.model,
+                            engineBadge = lead.model,
                         ),
                     )
                 }
@@ -10512,6 +11433,7 @@ object AppStore {
         scoutPermission: ModelPermission? = null,
         scoutFastMode: Boolean? = null,
         quietHours: String? = null,
+        focus: String? = null,
     ): Boolean {
         val idx = bots.indexOfFirst { it.id == botId }
         if (idx < 0) return false
@@ -10528,6 +11450,7 @@ object AppStore {
         val nextPermission = scoutPermission ?: old.proactiveScoutPermission
         val nextFastMode = scoutFastMode ?: old.proactiveScoutFastMode
         val nextQuiet = if (quietHours != null) quietHours.trim().ifEmpty { "22:30-08:30" } else old.proactiveQuietHours
+        val nextFocus = if (focus != null) focus.trim() else old.proactiveFocus
         bots[idx] = old.copy(
             proactiveMode = nextMode,
             proactiveDailyLimit = nextLimit,
@@ -10537,6 +11460,7 @@ object AppStore {
             proactiveScoutPermission = nextPermission,
             proactiveScoutFastMode = nextFastMode,
             proactiveQuietHours = nextQuiet,
+            proactiveFocus = nextFocus,
         )
         syncBotUpsertRpc(bots[idx])
         notifyChanged()
@@ -10553,7 +11477,7 @@ object AppStore {
                 },
             )
         }
-        lastToastMessage = L("已触发一轮主动脉搏侦察，高价值发现将直接推送到对话", "Triggered a proactive pulse check — results will appear in chat")
+        lastToastMessage = L("正在生成试发消息，稍后推送到对话", "Generating preview message…")
         notifyChanged()
     }
 
@@ -11224,6 +12148,74 @@ object AppStore {
         return v
     }
 
+    private val SEARCH_WHITESPACE_REGEX = Regex("""\s+""")
+
+    /** Lightweight shallow snapshot of searchable workspace collections safe to scan on a background thread. */
+    internal data class SearchCorpusSnapshot(
+        val projects: List<ProjectItem>,
+        val scheduledTasks: List<ScheduledTaskItem>,
+        val sessions: List<ChatSession>,
+        val sessionMessages: Map<String, List<ChatMessage>>,
+        val bots: List<BotContact>,
+        val botsById: Map<String, BotContact>,
+        val botConversations: List<BotConversation>,
+        val botConvMainBubbles: Map<String, List<BotChatBubble>>,
+        val botConvTopics: Map<String, List<Triple<String, String, List<BotChatBubble>>>>,
+        val botConvSideChats: Map<String, List<Triple<String, String, List<BotChatBubble>>>>,
+        val studioArtworks: List<StudioArtwork>,
+        val miniPrograms: List<MiniProgramItem>,
+        val pinnableTiles: List<PinnableTile>,
+        val plugins: List<PluginExtension>,
+        val recentSearches: List<String>,
+        val curHostId: String,
+        val showOtherDevices: Boolean,
+    )
+
+    internal fun captureSearchCorpusSnapshot(): SearchCorpusSnapshot {
+        val projectsSnap = projects.toList()
+        val tasksSnap = scheduledTasks.toList()
+        val sessionsSnap = sessions.toList()
+        val sessionMsgsMap = HashMap<String, List<ChatMessage>>(sessionsSnap.size)
+        for (s in sessionsSnap) {
+            sessionMsgsMap[s.id] = s.messages.toList()
+        }
+        val botsSnap = bots.toList()
+        val botsMap = HashMap<String, BotContact>(botsSnap.size)
+        for (b in botsSnap) botsMap[b.id] = b
+        val convsSnap = botConversations.toList()
+        val mainBubbles = HashMap<String, List<BotChatBubble>>(convsSnap.size)
+        val topicsMap = HashMap<String, List<Triple<String, String, List<BotChatBubble>>>>(convsSnap.size)
+        val sidesMap = HashMap<String, List<Triple<String, String, List<BotChatBubble>>>>(convsSnap.size)
+        for (c in convsSnap) {
+            mainBubbles[c.id] = c.messages.toList()
+            if (c.topics.isNotEmpty()) {
+                topicsMap[c.id] = c.topics.map { Triple(it.id, it.title, it.messages.toList()) }
+            }
+            if (c.sideChats.isNotEmpty()) {
+                sidesMap[c.id] = c.sideChats.map { Triple(it.id, it.title, it.messages.toList()) }
+            }
+        }
+        return SearchCorpusSnapshot(
+            projects = projectsSnap,
+            scheduledTasks = tasksSnap,
+            sessions = sessionsSnap,
+            sessionMessages = sessionMsgsMap,
+            bots = botsSnap,
+            botsById = botsMap,
+            botConversations = convsSnap,
+            botConvMainBubbles = mainBubbles,
+            botConvTopics = topicsMap,
+            botConvSideChats = sidesMap,
+            studioArtworks = studioArtworks.toList(),
+            miniPrograms = miniPrograms.toList(),
+            pinnableTiles = pinnableTiles.toList(),
+            plugins = plugins.toList(),
+            recentSearches = recentSearches.toList(),
+            curHostId = currentHostId(),
+            showOtherDevices = showOtherDevices,
+        )
+    }
+
     private fun bodyContainsQuery(text: String, query: String, tokens: List<String>): Boolean {
         if (text.isEmpty()) return false
         if (text.contains(query, ignoreCase = true)) return true
@@ -11235,15 +12227,19 @@ object AppStore {
         query: String,
         tokens: List<String>,
         allowPinyin: Boolean = true,
+        queryUpper: String = query.uppercase(Locale.ROOT),
+        isAlphaNumQuery: Boolean = query.all { it.isLetterOrDigit() },
     ): Boolean {
         if (candidate.isEmpty()) return false
         if (query.isEmpty()) return true
         if (candidate.contains(query, ignoreCase = true)) return true
         if (tokens.size > 1 && tokens.all { tok -> candidate.contains(tok, ignoreCase = true) }) return true
+        // Skip expensive fuzzy scoring & Pinyin indexing on multi-KB bodies; keep them for titles/names/short snippets.
+        if (candidate.length > PinyinIndexer.MAX_PINYIN_INDEX_CHARS) return false
         if (NativePhysicsEngine.fuzzyScore(query, candidate) > 0) return true
-        if (allowPinyin && query.all { it.isLetterOrDigit() }) {
-            val initials = com.nexusai.app.core.PinyinIndexer.initialsKey(candidate)
-            if (initials.isNotEmpty() && initials.contains(query.uppercase(Locale.ROOT))) {
+        if (allowPinyin && isAlphaNumQuery) {
+            val initials = PinyinIndexer.initialsKey(candidate)
+            if (initials.isNotEmpty() && initials.contains(queryUpper)) {
                 return true
             }
         }
@@ -11251,11 +12247,25 @@ object AppStore {
     }
 
     private fun extractMatchSnippet(text: String, query: String, tokens: List<String>, maxLen: Int = 84): String {
-        val clean = text
+        if (text.isBlank()) return ""
+        // Fast pre-slice around first match for very long bodies so we don't normalize/regex-replace multi-KB text.
+        val window = if (text.length > 512 && query.isNotEmpty()) {
+            val hit = text.indexOf(query, ignoreCase = true).let { d ->
+                if (d >= 0) d else tokens.firstNotNullOfOrNull { tok -> text.indexOf(tok, ignoreCase = true).takeIf { it >= 0 } } ?: 0
+            }
+            val ws = (hit - 80).coerceAtLeast(0)
+            val we = (ws + 320).coerceAtMost(text.length)
+            text.substring(ws, we)
+        } else if (text.length > 512) {
+            text.substring(0, 320)
+        } else {
+            text
+        }
+        val clean = window
             .replace("**", "")
             .replace("`", "")
             .replace('\n', ' ')
-            .replace(Regex("""\s+"""), " ")
+            .replace(SEARCH_WHITESPACE_REGEX, " ")
             .trim()
         if (clean.isEmpty()) return ""
         if (query.isEmpty() || clean.length <= maxLen) return clean
@@ -11275,10 +12285,10 @@ object AppStore {
         return prefix + clean.substring(start, end).trim() + suffix
     }
 
-    private fun searchBotConversationTitle(conv: BotConversation): String {
+    private fun searchBotConversationTitle(conv: BotConversation, botsById: Map<String, BotContact>? = null): String {
         val raw = conv.title.trim()
         if (raw.isNotEmpty()) return MiloL10n.localize(raw)
-        val bot = botById(conv.botId)
+        val bot = botsById?.get(conv.botId) ?: botById(conv.botId)
         return if (bot != null) MiloL10n.localize(bot.name) else L("助手对话", "Bot Chat")
     }
 
@@ -11294,24 +12304,105 @@ object AppStore {
             ?: att.uriString?.trim()?.takeIf { it.isNotEmpty() }
             ?: "${att.name}:${att.id}"
 
-    private fun collectAllSearchImages(
-        q: String,
-        tokens: List<String>,
-        scope: SearchImageScopeFilter,
-    ): List<SearchImageHit> {
-        val hits = mutableListOf<SearchImageHit>()
-        val seenKeys = LinkedHashSet<String>()
+    internal fun recentMediaAndFiles(
+        limit: Int = 10,
+        corpus: SearchCorpusSnapshot = captureSearchCorpusSnapshot(),
+    ): List<RecentMediaCardItem> {
+        val res = searchWorkspace(
+            query = "",
+            category = SearchCategory.ALL,
+            filters = SearchFilterOptions(includeArchivedChats = true),
+            corpus = corpus,
+            onlyMediaAndDocs = true,
+        )
+        val imgs = res.images.take(limit).map { RecentMediaCardItem.ImageCard(it) }
+        val docs = res.documents.asSequence().filter { it.attachment != null }.take(limit).map { RecentMediaCardItem.DocumentCard(it) }.toList()
+        return (imgs + docs)
+            .sortedByDescending { it.createdAtMs }
+            .take(limit)
+    }
 
-        if (scope != SearchImageScopeFilter.CONVERSATION_ONLY) {
-            studioArtworks.forEach { art ->
+    fun searchWorkspace(
+        query: String,
+        category: SearchCategory = SearchCategory.ALL,
+        filters: SearchFilterOptions = SearchFilterOptions(),
+    ): WorkspaceSearchResult = searchWorkspace(
+        query = query,
+        category = category,
+        filters = filters,
+        corpus = captureSearchCorpusSnapshot(),
+        onlyMediaAndDocs = false,
+    )
+
+    internal fun searchWorkspace(
+        query: String,
+        category: SearchCategory = SearchCategory.ALL,
+        filters: SearchFilterOptions = SearchFilterOptions(),
+        corpus: SearchCorpusSnapshot,
+        onlyMediaAndDocs: Boolean = false,
+    ): WorkspaceSearchResult {
+        val q = query.trim()
+        val tokens = if (q.isEmpty()) emptyList() else q.split(SEARCH_WHITESPACE_REGEX).filter { it.isNotEmpty() }
+        val qUpper = q.uppercase(Locale.ROOT)
+        val isAlphaNumQ = q.isNotEmpty() && q.all { it.isLetterOrDigit() }
+
+        val wantProjects = !onlyMediaAndDocs && (category == SearchCategory.ALL || category == SearchCategory.PROJECTS)
+        val wantTasks = !onlyMediaAndDocs && (category == SearchCategory.ALL || category == SearchCategory.TASKS)
+        val wantChats = !onlyMediaAndDocs && (category == SearchCategory.ALL || category == SearchCategory.CHATS)
+        val wantBots = !onlyMediaAndDocs && (category == SearchCategory.ALL || category == SearchCategory.BOTS) &&
+            filters.botScope != SearchBotScopeFilter.MESSAGES_ONLY
+        val wantBotMsgs = !onlyMediaAndDocs && (category == SearchCategory.ALL || category == SearchCategory.BOTS) &&
+            filters.botScope != SearchBotScopeFilter.CONTACTS_ONLY
+        val wantImages = onlyMediaAndDocs || category == SearchCategory.ALL || category == SearchCategory.IMAGES
+        val wantDocs = onlyMediaAndDocs || category == SearchCategory.ALL || category == SearchCategory.DOCUMENTS
+        val wantMiniPrograms = !onlyMediaAndDocs && (category == SearchCategory.ALL || category == SearchCategory.MINI_PROGRAMS)
+        val wantTools = !onlyMediaAndDocs && (category == SearchCategory.ALL || category == SearchCategory.TOOLS)
+
+        val matchedProjects = if (wantProjects) {
+            corpus.projects
+                .filter { proj ->
+                    q.isEmpty() ||
+                        matchesSearchField(proj.name, q, tokens, true, qUpper, isAlphaNumQ) ||
+                        matchesSearchField(proj.subtitle, q, tokens, true, qUpper, isAlphaNumQ) ||
+                        matchesSearchField(proj.branch, q, tokens, false, qUpper, isAlphaNumQ) ||
+                        matchesSearchField(proj.workspacePath, q, tokens, false, qUpper, isAlphaNumQ)
+                }
+                .sortedWith(
+                    compareByDescending<ProjectItem> { if (q.isNotEmpty() && it.name.contains(q, ignoreCase = true)) 1 else 0 }
+                        .thenByDescending { it.isPinned },
+                )
+        } else {
+            emptyList()
+        }
+
+        val matchedTasks = if (wantTasks) {
+            corpus.scheduledTasks.filter { task ->
+                q.isEmpty() ||
+                    matchesSearchField(task.title, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(task.prompt, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(task.cadence.label, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(task.timeLabel, q, tokens, false, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(task.modelName, q, tokens, false, qUpper, isAlphaNumQ)
+            }
+        } else {
+            emptyList()
+        }
+
+        val imageHits = if (wantImages) mutableListOf<SearchImageHit>() else null
+        val seenImageKeys = if (wantImages) LinkedHashSet<String>() else null
+        val docHits = if (wantDocs) mutableListOf<SearchDocumentHit>() else null
+        val seenDocKeys = if (wantDocs) LinkedHashSet<String>() else null
+
+        if (wantImages && filters.imageScope != SearchImageScopeFilter.CONVERSATION_ONLY) {
+            corpus.studioArtworks.forEach { art ->
                 val dedupKey = art.downloadPath.trim().ifEmpty { art.localPath?.trim().orEmpty().ifEmpty { art.id } }
                 val matched = q.isEmpty() ||
-                    matchesSearchField(art.prompt, q, tokens) ||
-                    matchesSearchField(art.style, q, tokens) ||
-                    matchesSearchField(art.ratio, q, tokens, allowPinyin = false) ||
-                    matchesSearchField(art.fileName, q, tokens, allowPinyin = false) ||
-                    matchesSearchField(art.providerUsed.orEmpty(), q, tokens, allowPinyin = false)
-                if (matched && seenKeys.add(dedupKey)) {
+                    matchesSearchField(art.prompt, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(art.style, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(art.ratio, q, tokens, false, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(art.fileName, q, tokens, false, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(art.providerUsed.orEmpty(), q, tokens, false, qUpper, isAlphaNumQ)
+                if (matched && seenImageKeys!!.add(dedupKey)) {
                     val att = ComposerAttachment(
                         id = "art_${art.id}",
                         kind = AttachmentKind.IMAGE,
@@ -11327,7 +12418,7 @@ object AppStore {
                         art.style.takeIf { it.isNotBlank() }?.let { MiloL10n.localize(it) },
                         art.ratio.takeIf { it.isNotBlank() },
                     ).joinToString(" · ")
-                    hits.add(
+                    imageHits!!.add(
                         SearchImageHit(
                             id = "img_art_${art.id}",
                             title = title,
@@ -11342,341 +12433,202 @@ object AppStore {
             }
         }
 
-        if (scope != SearchImageScopeFilter.STUDIO_ONLY) {
-            sessions.forEach { sess ->
-                if (sess.parentSessionId != null) return@forEach
-                val baseTs = sess.updatedAtMs
-                sess.messages.forEachIndexed { msgIdx, msg ->
-                    msg.attachments.forEach { att ->
-                        if (!isImageAttachmentForSearch(att)) return@forEach
-                        val dedupKey = attachmentDedupKey(att)
-                        val matched = q.isEmpty() ||
-                            matchesSearchField(att.name, q, tokens) ||
-                            matchesSearchField(msg.text, q, tokens) ||
-                            matchesSearchField(sess.title, q, tokens)
-                        if (matched && seenKeys.add(dedupKey)) {
-                            hits.add(
-                                SearchImageHit(
-                                    id = "img_chat_${sess.id}_${msg.id}_${att.id}",
-                                    title = att.name.ifBlank { sess.title },
-                                    subtitle = sess.title.ifBlank { L("聊天", "Chat") },
-                                    source = SearchImageSource.CHAT_ATTACHMENT,
-                                    attachment = att,
-                                    sessionId = sess.id,
-                                    createdAtMs = if (baseTs > 0L) baseTs + msgIdx else msgIdx.toLong(),
-                                ),
-                            )
-                        }
-                    }
-                }
-            }
-
-            botConversations.forEach { conv ->
-                val convTitle = searchBotConversationTitle(conv)
-                fun scanBubbles(bubbles: List<BotChatBubble>, topicId: String?, scopeLabel: String?) {
-                    bubbles.forEach { bubble ->
-                        if (bubble.isContextResetMarker) return@forEach
-                        bubble.attachments.forEach { att ->
-                            if (!isImageAttachmentForSearch(att)) return@forEach
-                            val dedupKey = attachmentDedupKey(att)
-                            val matched = q.isEmpty() ||
-                                matchesSearchField(att.name, q, tokens) ||
-                                matchesSearchField(bubble.text, q, tokens) ||
-                                matchesSearchField(convTitle, q, tokens) ||
-                                (scopeLabel != null && matchesSearchField(scopeLabel, q, tokens))
-                            if (matched && seenKeys.add(dedupKey)) {
-                                hits.add(
-                                    SearchImageHit(
-                                        id = "img_bot_${conv.id}_${bubble.id}_${att.id}",
-                                        title = att.name.ifBlank { convTitle },
-                                        subtitle = if (scopeLabel != null) "$convTitle · #$scopeLabel" else convTitle,
-                                        source = SearchImageSource.BOT_ATTACHMENT,
-                                        attachment = att,
-                                        botConversationId = conv.id,
-                                        botTopicId = topicId,
-                                        botBubbleId = bubble.id,
-                                        createdAtMs = bubble.createdAtMs,
-                                    ),
-                                )
-                            }
-                        }
-                    }
-                }
-                scanBubbles(conv.messages, null, null)
-                conv.topics.forEach { topic -> scanBubbles(topic.messages, topic.id, topic.title) }
-                conv.sideChats.forEach { sc -> scanBubbles(sc.messages, sc.id, sc.title) }
-            }
-        }
-
-        return hits.sortedByDescending { it.createdAtMs }
-    }
-
-    private fun collectAllSearchDocuments(
-        q: String,
-        tokens: List<String>,
-    ): List<SearchDocumentHit> {
-        val hits = mutableListOf<SearchDocumentHit>()
-        val seenKeys = LinkedHashSet<String>()
-
-        sessions.forEach { sess ->
-            if (sess.parentSessionId != null) return@forEach
-            val baseTs = sess.updatedAtMs
-            sess.messages.forEachIndexed { msgIdx, msg ->
-                val ts = if (baseTs > 0L) baseTs + msgIdx else msgIdx.toLong()
-                msg.attachments.forEach { att ->
-                    if (isImageAttachmentForSearch(att)) return@forEach
-                    val dedupKey = attachmentDedupKey(att)
-                    val ext = att.inferredExtension()
-                    val matched = q.isEmpty() ||
-                        matchesSearchField(att.name, q, tokens) ||
-                        matchesSearchField(ext, q, tokens, allowPinyin = false) ||
-                        matchesSearchField(msg.text, q, tokens) ||
-                        matchesSearchField(sess.title, q, tokens)
-                    if (matched && seenKeys.add(dedupKey)) {
-                        val sizePart = att.formattedSizeLabel()?.let { " · $it" }.orEmpty()
-                        hits.add(
-                            SearchDocumentHit(
-                                id = "doc_chat_${sess.id}_${msg.id}_${att.id}",
-                                title = att.name.ifBlank { ext },
-                                subtitle = "${sess.title.ifBlank { L("聊天", "Chat") }}$sizePart",
-                                extensionBadge = ext,
-                                attachment = att,
-                                sessionId = sess.id,
-                                createdAtMs = ts,
-                            ),
-                        )
-                    }
-                }
-                msg.runDiffCard?.files?.forEach { df ->
-                    val fileName = df.path.substringAfterLast('/')
-                    val ext = fileName.substringAfterLast('.', "DIFF").uppercase(Locale.US).take(6)
-                    val dedupKey = "diff_${sess.id}_${msg.id}_${df.path}"
-                    val matched = q.isEmpty() ||
-                        matchesSearchField(df.path, q, tokens, allowPinyin = false) ||
-                        matchesSearchField(sess.title, q, tokens)
-                    if (matched && seenKeys.add(dedupKey)) {
-                        hits.add(
-                            SearchDocumentHit(
-                                id = dedupKey,
-                                title = fileName.ifBlank { df.path },
-                                subtitle = "${sess.title} · +${df.additions} / -${df.deletions}",
-                                extensionBadge = ext,
-                                diffPath = df.path,
-                                sessionId = sess.id,
-                                createdAtMs = ts,
-                            ),
-                        )
-                    }
-                }
-            }
-        }
-
-        botConversations.forEach { conv ->
-            val convTitle = searchBotConversationTitle(conv)
-            fun scanBubbles(bubbles: List<BotChatBubble>, topicId: String?, scopeLabel: String?) {
-                bubbles.forEach { bubble ->
-                    if (bubble.isContextResetMarker) return@forEach
-                    bubble.attachments.forEach { att ->
-                        if (isImageAttachmentForSearch(att)) return@forEach
-                        val dedupKey = attachmentDedupKey(att)
-                        val ext = att.inferredExtension()
-                        val matched = q.isEmpty() ||
-                            matchesSearchField(att.name, q, tokens) ||
-                            matchesSearchField(ext, q, tokens, allowPinyin = false) ||
-                            matchesSearchField(bubble.text, q, tokens) ||
-                            matchesSearchField(convTitle, q, tokens) ||
-                            (scopeLabel != null && matchesSearchField(scopeLabel, q, tokens))
-                        if (matched && seenKeys.add(dedupKey)) {
-                            val sizePart = att.formattedSizeLabel()?.let { " · $it" }.orEmpty()
-                            val loc = if (scopeLabel != null) "$convTitle · #$scopeLabel" else convTitle
-                            hits.add(
-                                SearchDocumentHit(
-                                    id = "doc_bot_${conv.id}_${bubble.id}_${att.id}",
-                                    title = att.name.ifBlank { ext },
-                                    subtitle = "$loc$sizePart",
-                                    extensionBadge = ext,
-                                    attachment = att,
-                                    botConversationId = conv.id,
-                                    botTopicId = topicId,
-                                    botBubbleId = bubble.id,
-                                    createdAtMs = bubble.createdAtMs,
-                                ),
-                            )
-                        }
-                    }
-                    bubble.runDiffCard?.files?.forEach { df ->
-                        val fileName = df.path.substringAfterLast('/')
-                        val ext = fileName.substringAfterLast('.', "DIFF").uppercase(Locale.US).take(6)
-                        val dedupKey = "diff_bot_${conv.id}_${bubble.id}_${df.path}"
-                        val matched = q.isEmpty() ||
-                            matchesSearchField(df.path, q, tokens, allowPinyin = false) ||
-                            matchesSearchField(convTitle, q, tokens)
-                        if (matched && seenKeys.add(dedupKey)) {
-                            hits.add(
-                                SearchDocumentHit(
-                                    id = dedupKey,
-                                    title = fileName.ifBlank { df.path },
-                                    subtitle = "$convTitle · +${df.additions} / -${df.deletions}",
-                                    extensionBadge = ext,
-                                    diffPath = df.path,
-                                    botConversationId = conv.id,
-                                    botTopicId = topicId,
-                                    botBubbleId = bubble.id,
-                                    createdAtMs = bubble.createdAtMs,
-                                ),
-                            )
-                        }
-                    }
-                }
-            }
-            scanBubbles(conv.messages, null, null)
-            conv.topics.forEach { topic -> scanBubbles(topic.messages, topic.id, topic.title) }
-            conv.sideChats.forEach { sc -> scanBubbles(sc.messages, sc.id, sc.title) }
-        }
-
-        return hits.sortedByDescending { it.createdAtMs }
-    }
-
-    fun recentMediaAndFiles(limit: Int = 10): List<RecentMediaCardItem> {
-        val imgs = collectAllSearchImages("", emptyList(), SearchImageScopeFilter.ALL)
-            .take(limit)
-            .map { RecentMediaCardItem.ImageCard(it) }
-        val docs = collectAllSearchDocuments("", emptyList())
-            .filter { it.attachment != null }
-            .take(limit)
-            .map { RecentMediaCardItem.DocumentCard(it) }
-        return (imgs + docs)
-            .sortedByDescending { it.createdAtMs }
-            .take(limit)
-    }
-
-    fun searchWorkspace(
-        query: String,
-        category: SearchCategory = SearchCategory.ALL,
-        filters: SearchFilterOptions = SearchFilterOptions(),
-    ): WorkspaceSearchResult {
-        val q = query.trim()
-        val tokens = q.split(Regex("""\s+""")).filter { it.isNotEmpty() }
-
-        val matchedProjects = if (category == SearchCategory.ALL || category == SearchCategory.PROJECTS) {
-            projects
-                .filter { proj ->
-                    q.isEmpty() ||
-                        matchesSearchField(proj.name, q, tokens) ||
-                        matchesSearchField(proj.subtitle, q, tokens) ||
-                        matchesSearchField(proj.branch, q, tokens, allowPinyin = false) ||
-                        matchesSearchField(proj.workspacePath, q, tokens, allowPinyin = false)
-                }
-                .sortedWith(
-                    compareByDescending<ProjectItem> { if (q.isNotEmpty() && it.name.contains(q, ignoreCase = true)) 1 else 0 }
-                        .thenByDescending { it.isPinned },
-                )
-        } else {
-            emptyList()
-        }
-
-        val matchedTasks = if (category == SearchCategory.ALL || category == SearchCategory.TASKS) {
-            scheduledTasks.filter { task ->
-                q.isEmpty() ||
-                    matchesSearchField(task.title, q, tokens) ||
-                    matchesSearchField(task.prompt, q, tokens) ||
-                    matchesSearchField(task.cadence.label, q, tokens) ||
-                    matchesSearchField(task.timeLabel, q, tokens, allowPinyin = false) ||
-                    matchesSearchField(task.modelName, q, tokens, allowPinyin = false)
-            }
-        } else {
-            emptyList()
-        }
-
+        // Single pass over sessions: simultaneously matches chats, chat image attachments, and chat documents/diffs!
         val sessionSnippets = linkedMapOf<String, String>()
-        val matchedSessions = if (category == SearchCategory.ALL || category == SearchCategory.CHATS) {
-            val candidates = sessions.filter { sess ->
-                (filters.includeArchivedChats || !sess.isArchived) &&
-                    sess.parentSessionId == null &&
-                    (sess.messages.isNotEmpty() ||
-                        sess.draftText.isNotBlank() ||
-                        (sess.title != "新对话" && sess.title != "New Chat" && !sess.title.startsWith("独立会话 #") && scheduledTasks.none { t -> t.sessionId == sess.id }))
-            }
-            if (q.isEmpty()) {
-                candidates
-                    .sortedWith(
-                        compareByDescending<ChatSession> { !it.isArchived }
-                            .thenByDescending { it.isPinned }
-                            .thenByDescending { it.updatedAtMs },
-                    )
-                    .also { list ->
-                        list.forEach { s ->
-                            val preview = s.draftText.trim().takeIf { it.isNotEmpty() }
-                                ?: s.messages.lastOrNull { it.text.isNotBlank() }?.text.orEmpty()
-                            if (preview.isNotEmpty()) {
-                                sessionSnippets[s.id] = extractMatchSnippet(preview, "", emptyList())
+        val scoredSessions = if (wantChats && q.isNotEmpty()) ArrayList<Pair<ChatSession, Int>>() else null
+        val emptyQuerySessions = if (wantChats && q.isEmpty()) ArrayList<ChatSession>() else null
+        val wantSessionImages = wantImages && filters.imageScope != SearchImageScopeFilter.STUDIO_ONLY
+        if (wantChats || wantSessionImages || wantDocs) {
+            val taskSessionIds = if (wantChats) corpus.scheduledTasks.map { it.sessionId }.toHashSet() else emptySet()
+            corpus.sessions.forEach { sess ->
+                if (sess.parentSessionId != null) return@forEach
+                val msgs = corpus.sessionMessages[sess.id].orEmpty()
+                val baseTs = sess.updatedAtMs
+                val sessTitleMatched = q.isEmpty() || matchesSearchField(sess.title, q, tokens, true, qUpper, isAlphaNumQ)
+
+                // Collect chat images & docs/diffs in this same session pass.
+                if (wantSessionImages || wantDocs) {
+                    msgs.forEachIndexed { msgIdx, msg ->
+                        val ts = if (baseTs > 0L) baseTs + msgIdx else msgIdx.toLong()
+                        var msgBodyHitCached: Boolean? = null
+                        fun msgBodyHit(): Boolean {
+                            msgBodyHitCached?.let { return it }
+                            val res = bodyContainsQuery(msg.text, q, tokens)
+                            msgBodyHitCached = res
+                            return res
+                        }
+                        if (msg.attachments.isNotEmpty()) {
+                            msg.attachments.forEach { att ->
+                                val isImg = isImageAttachmentForSearch(att)
+                                if (isImg && wantSessionImages) {
+                                    val dedupKey = attachmentDedupKey(att)
+                                    val matched = q.isEmpty() ||
+                                        sessTitleMatched ||
+                                        matchesSearchField(att.name, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                        msgBodyHit()
+                                    if (matched && seenImageKeys!!.add(dedupKey)) {
+                                        imageHits!!.add(
+                                            SearchImageHit(
+                                                id = "img_chat_${sess.id}_${msg.id}_${att.id}",
+                                                title = att.name.ifBlank { sess.title },
+                                                subtitle = sess.title.ifBlank { L("聊天", "Chat") },
+                                                source = SearchImageSource.CHAT_ATTACHMENT,
+                                                attachment = att,
+                                                sessionId = sess.id,
+                                                createdAtMs = ts,
+                                            ),
+                                        )
+                                    }
+                                } else if (!isImg && wantDocs) {
+                                    val dedupKey = attachmentDedupKey(att)
+                                    val ext = att.inferredExtension()
+                                    val matched = q.isEmpty() ||
+                                        sessTitleMatched ||
+                                        matchesSearchField(att.name, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                        matchesSearchField(ext, q, tokens, false, qUpper, isAlphaNumQ) ||
+                                        msgBodyHit()
+                                    if (matched && seenDocKeys!!.add(dedupKey)) {
+                                        val sizePart = att.formattedSizeLabel()?.let { " · $it" }.orEmpty()
+                                        docHits!!.add(
+                                            SearchDocumentHit(
+                                                id = "doc_chat_${sess.id}_${msg.id}_${att.id}",
+                                                title = att.name.ifBlank { ext },
+                                                subtitle = "${sess.title.ifBlank { L("聊天", "Chat") }}$sizePart",
+                                                extensionBadge = ext,
+                                                attachment = att,
+                                                sessionId = sess.id,
+                                                createdAtMs = ts,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (wantDocs) {
+                            msg.runDiffCard?.files?.forEach { df ->
+                                val fileName = df.path.substringAfterLast('/')
+                                val ext = fileName.substringAfterLast('.', "DIFF").uppercase(Locale.US).take(6)
+                                val dedupKey = "diff_${sess.id}_${msg.id}_${df.path}"
+                                val matched = q.isEmpty() ||
+                                    sessTitleMatched ||
+                                    matchesSearchField(df.path, q, tokens, false, qUpper, isAlphaNumQ)
+                                if (matched && seenDocKeys!!.add(dedupKey)) {
+                                    docHits!!.add(
+                                        SearchDocumentHit(
+                                            id = dedupKey,
+                                            title = fileName.ifBlank { df.path },
+                                            subtitle = "${sess.title} · +${df.additions} / -${df.deletions}",
+                                            extensionBadge = ext,
+                                            diffPath = df.path,
+                                            sessionId = sess.id,
+                                            createdAtMs = ts,
+                                        ),
+                                    )
+                                }
                             }
                         }
                     }
-            } else {
-                candidates.mapNotNull { sess ->
-                    val titleExact = sess.title.contains(q, ignoreCase = true)
-                    val titleStarts = sess.title.startsWith(q, ignoreCase = true)
-                    val titleFuzzy = NativePhysicsEngine.fuzzyScore(q, sess.title)
-                    val titlePinyin = matchesSearchField(sess.title, q, tokens, allowPinyin = true)
-                    val draftHit = bodyContainsQuery(sess.draftText, q, tokens)
-                    val matchedMsg = sess.messages.lastOrNull { msg ->
-                        bodyContainsQuery(msg.text, q, tokens) ||
-                            (msg.codeSnippet != null && bodyContainsQuery(msg.codeSnippet, q, tokens)) ||
-                            msg.attachments.any { att -> bodyContainsQuery(att.name, q, tokens) }
-                    }
-                    val score = when {
-                        titleStarts -> 5000 + titleFuzzy.coerceAtLeast(0)
-                        titleExact -> 4000 + titleFuzzy.coerceAtLeast(0)
-                        titleFuzzy > 0 -> 1500 + titleFuzzy
-                        titlePinyin -> 1200
-                        draftHit -> 900
-                        matchedMsg != null -> 500
-                        else -> 0
-                    }
-                    if (score > 0) {
-                        val excerptSource = when {
-                            matchedMsg != null && bodyContainsQuery(matchedMsg.text, q, tokens) -> matchedMsg.text
-                            matchedMsg?.codeSnippet != null && bodyContainsQuery(matchedMsg.codeSnippet, q, tokens) -> matchedMsg.codeSnippet
-                            matchedMsg != null -> matchedMsg.attachments.firstOrNull { bodyContainsQuery(it.name, q, tokens) }?.name ?: matchedMsg.text
-                            draftHit -> sess.draftText
-                            else -> sess.messages.lastOrNull { it.text.isNotBlank() }?.text.orEmpty()
+                }
+
+                if (wantChats) {
+                    val eligible = (filters.includeArchivedChats || !sess.isArchived) &&
+                        (msgs.isNotEmpty() ||
+                            sess.draftText.isNotBlank() ||
+                            (sess.title != "新对话" && sess.title != "New Chat" && !sess.title.startsWith("独立会话 #") && sess.id !in taskSessionIds))
+                    if (eligible) {
+                        if (q.isEmpty()) {
+                            emptyQuerySessions!!.add(sess)
+                        } else {
+                            val titleExact = sess.title.contains(q, ignoreCase = true)
+                            val titleStarts = sess.title.startsWith(q, ignoreCase = true)
+                            val titleFuzzy = NativePhysicsEngine.fuzzyScore(q, sess.title)
+                            val draftHit = bodyContainsQuery(sess.draftText, q, tokens)
+                            var matchedMsg: ChatMessage? = null
+                            var matchedMsgTextHit = false
+                            var matchedMsgCodeHit = false
+                            var matchedAttName: String? = null
+                            for (i in msgs.lastIndex downTo 0) {
+                                val msg = msgs[i]
+                                val tHit = bodyContainsQuery(msg.text, q, tokens)
+                                val cHit = !tHit && msg.codeSnippet != null && bodyContainsQuery(msg.codeSnippet, q, tokens)
+                                val aHit = if (!tHit && !cHit) msg.attachments.firstOrNull { bodyContainsQuery(it.name, q, tokens) }?.name else null
+                                if (tHit || cHit || aHit != null) {
+                                    matchedMsg = msg
+                                    matchedMsgTextHit = tHit
+                                    matchedMsgCodeHit = cHit
+                                    matchedAttName = aHit
+                                    break
+                                }
+                            }
+                            val score = when {
+                                titleStarts -> 5000 + titleFuzzy.coerceAtLeast(0)
+                                titleExact -> 4000 + titleFuzzy.coerceAtLeast(0)
+                                titleFuzzy > 0 -> 1500 + titleFuzzy
+                                sessTitleMatched -> 1200
+                                draftHit -> 900
+                                matchedMsg != null -> 500
+                                else -> 0
+                            }
+                            if (score > 0) {
+                                val excerptSource = when {
+                                    matchedMsg != null && matchedMsgTextHit -> matchedMsg.text
+                                    matchedMsg != null && matchedMsgCodeHit -> matchedMsg.codeSnippet.orEmpty()
+                                    matchedAttName != null -> matchedAttName
+                                    draftHit -> sess.draftText
+                                    else -> msgs.lastOrNull { it.text.isNotBlank() }?.text.orEmpty()
+                                }
+                                if (excerptSource.isNotBlank()) {
+                                    sessionSnippets[sess.id] = extractMatchSnippet(excerptSource, q, tokens)
+                                }
+                                val archivePenalty = if (sess.isArchived) -200 else 0
+                                scoredSessions!!.add(sess to (score + (if (sess.isPinned) 150 else 0) + archivePenalty))
+                            }
                         }
-                        if (excerptSource.isNotBlank()) {
-                            sessionSnippets[sess.id] = extractMatchSnippet(excerptSource, q, tokens)
-                        }
-                        val archivePenalty = if (sess.isArchived) -200 else 0
-                        sess to (score + (if (sess.isPinned) 150 else 0) + archivePenalty)
-                    } else {
-                        null
                     }
                 }
-                    .sortedWith(
-                        compareByDescending<Pair<ChatSession, Int>> { it.second }
-                            .thenByDescending { it.first.isPinned }
-                            .thenByDescending { it.first.updatedAtMs },
-                    )
-                    .map { it.first }
             }
-        } else {
-            emptyList()
         }
 
-        val matchedBots = if (
-            (category == SearchCategory.ALL || category == SearchCategory.BOTS) &&
-            filters.botScope != SearchBotScopeFilter.MESSAGES_ONLY
-        ) {
-            val curHost = currentHostId()
-            bots
+        val matchedSessions = if (!wantChats) {
+            emptyList()
+        } else if (q.isEmpty()) {
+            emptyQuerySessions!!
+                .sortedWith(
+                    compareByDescending<ChatSession> { !it.isArchived }
+                        .thenByDescending { it.isPinned }
+                        .thenByDescending { it.updatedAtMs },
+                )
+                .also { list ->
+                    list.forEach { s ->
+                        val preview = s.draftText.trim().takeIf { it.isNotEmpty() }
+                            ?: corpus.sessionMessages[s.id]?.lastOrNull { it.text.isNotBlank() }?.text.orEmpty()
+                        if (preview.isNotEmpty()) {
+                            sessionSnippets[s.id] = extractMatchSnippet(preview, "", emptyList())
+                        }
+                    }
+                }
+        } else {
+            scoredSessions!!
+                .sortedWith(
+                    compareByDescending<Pair<ChatSession, Int>> { it.second }
+                        .thenByDescending { it.first.isPinned }
+                        .thenByDescending { it.first.updatedAtMs },
+                )
+                .map { it.first }
+        }
+
+        val curHost = corpus.curHostId
+        val matchedBots = if (wantBots) {
+            corpus.bots
                 .filter { bot ->
-                    (showOtherDevices || bot.hostId == curHost || bot.hostId.isBlank()) && (
+                    (corpus.showOtherDevices || bot.hostId == curHost || bot.hostId.isBlank()) && (
                         q.isEmpty() ||
-                            matchesSearchField(bot.name, q, tokens) ||
-                            matchesSearchField(bot.handle, q, tokens, allowPinyin = false) ||
-                            matchesSearchField(bot.roleTag, q, tokens) ||
-                            matchesSearchField(bot.category, q, tokens) ||
-                            matchesSearchField(bot.model, q, tokens, allowPinyin = false) ||
-                            bot.skills.any { matchesSearchField(it, q, tokens) } ||
+                            matchesSearchField(bot.name, q, tokens, true, qUpper, isAlphaNumQ) ||
+                            matchesSearchField(bot.handle, q, tokens, false, qUpper, isAlphaNumQ) ||
+                            matchesSearchField(bot.roleTag, q, tokens, true, qUpper, isAlphaNumQ) ||
+                            matchesSearchField(bot.category, q, tokens, true, qUpper, isAlphaNumQ) ||
+                            matchesSearchField(bot.model, q, tokens, false, qUpper, isAlphaNumQ) ||
+                            bot.skills.any { matchesSearchField(it, q, tokens, true, qUpper, isAlphaNumQ) } ||
                             bot.memories.any { bodyContainsQuery(it, q, tokens) } ||
                             bodyContainsQuery(bot.memoryMarkdown, q, tokens) ||
                             bodyContainsQuery(bot.soulPrompt, q, tokens)
@@ -11691,115 +12643,203 @@ object AppStore {
             emptyList()
         }
 
-        val matchedBotMessages = if (
-            (category == SearchCategory.ALL || category == SearchCategory.BOTS) &&
-            filters.botScope != SearchBotScopeFilter.CONTACTS_ONLY
-        ) {
-            val curHost = currentHostId()
-            val hits = mutableListOf<SearchBotMessageHit>()
-            botConversations.forEach { conv ->
-                if (!showOtherDevices && conv.hostId.isNotBlank() && conv.hostId != curHost) return@forEach
-                val convTitle = searchBotConversationTitle(conv)
+        // Single pass over botConversations: simultaneously collects botMessages, bot images, and bot documents/diffs!
+        val botMsgHits = if (wantBotMsgs) mutableListOf<SearchBotMessageHit>() else null
+        if (wantBotMsgs || wantSessionImages || wantDocs) {
+            corpus.botConversations.forEach { conv ->
+                val convVisibleForBotMsg = corpus.showOtherDevices || conv.hostId.isBlank() || conv.hostId == curHost
+                val convTitle = searchBotConversationTitle(conv, corpus.botsById)
+                val convTitleHit = q.isEmpty() || matchesSearchField(convTitle, q, tokens, true, qUpper, isAlphaNumQ)
                 val isGroup = conv.kind == BotConvKind.GROUP
-                fun scan(
+
+                fun scanBucket(
                     bubbles: List<BotChatBubble>,
                     topicId: String?,
                     topicTitle: String?,
                     sideChatId: String?,
                     sideChatTitle: String?,
                 ) {
+                    val scopeLabel = topicTitle ?: sideChatTitle
+                    val scopeHit = scopeLabel != null && matchesSearchField(scopeLabel, q, tokens, true, qUpper, isAlphaNumQ)
                     bubbles.forEach { bubble ->
                         if (bubble.isContextResetMarker) return@forEach
-                        val speaker = if (bubble.isFromUser) null else (bubble.speakerBotId?.let { botById(it) } ?: botById(conv.botId))
-                        val senderName = if (bubble.isFromUser) L("我", "Me") else (speaker?.name ?: L("助手", "Bot"))
-                        val forwardText = bubble.forwardRecord?.let { "${it.title} ${it.lines.joinToString(" ")}" }.orEmpty()
-                        val attNames = bubble.attachments.joinToString(" ") { it.name }
-                        val bodyHit = q.isEmpty() ||
-                            bodyContainsQuery(bubble.text, q, tokens) ||
-                            bodyContainsQuery(forwardText, q, tokens) ||
-                            bodyContainsQuery(attNames, q, tokens) ||
-                            matchesSearchField(convTitle, q, tokens) ||
-                            (topicTitle != null && matchesSearchField(topicTitle, q, tokens)) ||
-                            (sideChatTitle != null && matchesSearchField(sideChatTitle, q, tokens))
-                        if (bodyHit) {
-                            val rawText = bubble.text.ifBlank {
-                                bubble.forwardRecord?.title
-                                    ?: bubble.attachments.firstOrNull()?.let { "[${it.kind.label}] ${it.name}" }
-                                    ?: ""
+                        var bodyTextHitCached: Boolean? = null
+                        fun bubbleBodyHit(): Boolean {
+                            bodyTextHitCached?.let { return it }
+                            val res = bodyContainsQuery(bubble.text, q, tokens)
+                            bodyTextHitCached = res
+                            return res
+                        }
+
+                        if (wantBotMsgs && convVisibleForBotMsg) {
+                            val forwardText = bubble.forwardRecord?.let { "${it.title} ${it.lines.joinToString(" ")}" }.orEmpty()
+                            val attNames = if (bubble.attachments.isNotEmpty()) bubble.attachments.joinToString(" ") { it.name } else ""
+                            val bodyHit = q.isEmpty() ||
+                                convTitleHit ||
+                                scopeHit ||
+                                bubbleBodyHit() ||
+                                (forwardText.isNotEmpty() && bodyContainsQuery(forwardText, q, tokens)) ||
+                                (attNames.isNotEmpty() && bodyContainsQuery(attNames, q, tokens))
+                            if (bodyHit) {
+                                val rawText = bubble.text.ifBlank {
+                                    bubble.forwardRecord?.title
+                                        ?: bubble.attachments.firstOrNull()?.let { "[${it.kind.label}] ${it.name}" }
+                                        ?: ""
+                                }
+                                if (rawText.isNotBlank()) {
+                                    val speaker = if (bubble.isFromUser) null else (bubble.speakerBotId?.let { corpus.botsById[it] } ?: corpus.botsById[conv.botId])
+                                    val senderName = if (bubble.isFromUser) L("我", "Me") else (speaker?.name ?: L("助手", "Bot"))
+                                    botMsgHits!!.add(
+                                        SearchBotMessageHit(
+                                            id = "bmsg_${conv.id}_${topicId ?: sideChatId ?: "main"}_${bubble.id}",
+                                            conversationId = conv.id,
+                                            conversationTitle = convTitle,
+                                            isGroup = isGroup,
+                                            topicId = topicId,
+                                            topicTitle = topicTitle,
+                                            sideChatId = sideChatId,
+                                            sideChatTitle = sideChatTitle,
+                                            bubbleId = bubble.id,
+                                            senderName = senderName,
+                                            speakerBot = speaker,
+                                            snippet = extractMatchSnippet(rawText, q, tokens),
+                                            timestamp = bubble.timestamp,
+                                            createdAtMs = bubble.createdAtMs,
+                                        ),
+                                    )
+                                }
                             }
-                            if (rawText.isBlank()) return@forEach
-                            hits.add(
-                                SearchBotMessageHit(
-                                    id = "bmsg_${conv.id}_${topicId ?: sideChatId ?: "main"}_${bubble.id}",
-                                    conversationId = conv.id,
-                                    conversationTitle = convTitle,
-                                    isGroup = isGroup,
-                                    topicId = topicId,
-                                    topicTitle = topicTitle,
-                                    sideChatId = sideChatId,
-                                    sideChatTitle = sideChatTitle,
-                                    bubbleId = bubble.id,
-                                    senderName = senderName,
-                                    speakerBot = speaker,
-                                    snippet = extractMatchSnippet(rawText, q, tokens),
-                                    timestamp = bubble.timestamp,
-                                    createdAtMs = bubble.createdAtMs,
-                                ),
-                            )
+                        }
+
+                        if ((wantSessionImages || wantDocs) && bubble.attachments.isNotEmpty()) {
+                            val effectiveScopeId = topicId ?: sideChatId
+                            bubble.attachments.forEach { att ->
+                                val isImg = isImageAttachmentForSearch(att)
+                                if (isImg && wantSessionImages) {
+                                    val dedupKey = attachmentDedupKey(att)
+                                    val matched = q.isEmpty() ||
+                                        convTitleHit ||
+                                        scopeHit ||
+                                        matchesSearchField(att.name, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                        bubbleBodyHit()
+                                    if (matched && seenImageKeys!!.add(dedupKey)) {
+                                        imageHits!!.add(
+                                            SearchImageHit(
+                                                id = "img_bot_${conv.id}_${bubble.id}_${att.id}",
+                                                title = att.name.ifBlank { convTitle },
+                                                subtitle = if (scopeLabel != null) "$convTitle · #$scopeLabel" else convTitle,
+                                                source = SearchImageSource.BOT_ATTACHMENT,
+                                                attachment = att,
+                                                botConversationId = conv.id,
+                                                botTopicId = effectiveScopeId,
+                                                botBubbleId = bubble.id,
+                                                createdAtMs = bubble.createdAtMs,
+                                            ),
+                                        )
+                                    }
+                                } else if (!isImg && wantDocs) {
+                                    val dedupKey = attachmentDedupKey(att)
+                                    val ext = att.inferredExtension()
+                                    val matched = q.isEmpty() ||
+                                        convTitleHit ||
+                                        scopeHit ||
+                                        matchesSearchField(att.name, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                        matchesSearchField(ext, q, tokens, false, qUpper, isAlphaNumQ) ||
+                                        bubbleBodyHit()
+                                    if (matched && seenDocKeys!!.add(dedupKey)) {
+                                        val sizePart = att.formattedSizeLabel()?.let { " · $it" }.orEmpty()
+                                        val loc = if (scopeLabel != null) "$convTitle · #$scopeLabel" else convTitle
+                                        docHits!!.add(
+                                            SearchDocumentHit(
+                                                id = "doc_bot_${conv.id}_${bubble.id}_${att.id}",
+                                                title = att.name.ifBlank { ext },
+                                                subtitle = "$loc$sizePart",
+                                                extensionBadge = ext,
+                                                attachment = att,
+                                                botConversationId = conv.id,
+                                                botTopicId = effectiveScopeId,
+                                                botBubbleId = bubble.id,
+                                                createdAtMs = bubble.createdAtMs,
+                                            ),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (wantDocs) {
+                            val effectiveScopeId = topicId ?: sideChatId
+                            bubble.runDiffCard?.files?.forEach { df ->
+                                val fileName = df.path.substringAfterLast('/')
+                                val ext = fileName.substringAfterLast('.', "DIFF").uppercase(Locale.US).take(6)
+                                val dedupKey = "diff_bot_${conv.id}_${bubble.id}_${df.path}"
+                                val matched = q.isEmpty() ||
+                                    convTitleHit ||
+                                    matchesSearchField(df.path, q, tokens, false, qUpper, isAlphaNumQ)
+                                if (matched && seenDocKeys!!.add(dedupKey)) {
+                                    docHits!!.add(
+                                        SearchDocumentHit(
+                                            id = dedupKey,
+                                            title = fileName.ifBlank { df.path },
+                                            subtitle = "$convTitle · +${df.additions} / -${df.deletions}",
+                                            extensionBadge = ext,
+                                            diffPath = df.path,
+                                            botConversationId = conv.id,
+                                            botTopicId = effectiveScopeId,
+                                            botBubbleId = bubble.id,
+                                            createdAtMs = bubble.createdAtMs,
+                                        ),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-                scan(conv.messages, null, null, null, null)
-                conv.topics.forEach { t -> scan(t.messages, t.id, t.title, null, null) }
-                conv.sideChats.forEach { sc -> scan(sc.messages, null, null, sc.id, sc.title) }
+
+                scanBucket(corpus.botConvMainBubbles[conv.id].orEmpty(), null, null, null, null)
+                corpus.botConvTopics[conv.id]?.forEach { (tid, tTitle, tMsgs) ->
+                    scanBucket(tMsgs, tid, tTitle, null, null)
+                }
+                corpus.botConvSideChats[conv.id]?.forEach { (scId, scTitle, scMsgs) ->
+                    scanBucket(scMsgs, null, null, scId, scTitle)
+                }
             }
-            hits.sortedByDescending { it.createdAtMs }.take(60)
-        } else {
-            emptyList()
         }
 
-        val matchedImages = if (category == SearchCategory.ALL || category == SearchCategory.IMAGES) {
-            collectAllSearchImages(q, tokens, filters.imageScope)
-        } else {
-            emptyList()
-        }
+        val matchedBotMessages = botMsgHits?.sortedByDescending { it.createdAtMs }?.take(60) ?: emptyList()
+        val matchedImages = imageHits?.sortedByDescending { it.createdAtMs } ?: emptyList()
+        val matchedDocuments = docHits?.sortedByDescending { it.createdAtMs } ?: emptyList()
 
-        val matchedDocuments = if (category == SearchCategory.ALL || category == SearchCategory.DOCUMENTS) {
-            collectAllSearchDocuments(q, tokens)
-        } else {
-            emptyList()
-        }
-
-        val matchedMiniPrograms = if (category == SearchCategory.ALL || category == SearchCategory.MINI_PROGRAMS) {
-            miniPrograms.filter { mp ->
+        val matchedMiniPrograms = if (wantMiniPrograms) {
+            corpus.miniPrograms.filter { mp ->
                 val locName = MiloL10n.localize(mp.name)
                 val locCat = MiloL10n.localize(mp.category)
                 val locSummary = MiloL10n.localize(mp.summary)
                 q.isEmpty() ||
-                    matchesSearchField(mp.name, q, tokens) ||
-                    matchesSearchField(locName, q, tokens) ||
-                    matchesSearchField(mp.category, q, tokens) ||
-                    matchesSearchField(locCat, q, tokens) ||
-                    matchesSearchField(mp.summary, q, tokens) ||
-                    matchesSearchField(locSummary, q, tokens)
+                    matchesSearchField(mp.name, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(locName, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(mp.category, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(locCat, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(mp.summary, q, tokens, true, qUpper, isAlphaNumQ) ||
+                    matchesSearchField(locSummary, q, tokens, true, qUpper, isAlphaNumQ)
             }
         } else {
             emptyList()
         }
 
-        val matchedTools = if (category == SearchCategory.ALL || category == SearchCategory.TOOLS) {
+        val matchedTools = if (wantTools) {
             buildList {
                 if (filters.toolScope != SearchToolScopeFilter.ENABLED_PLUGINS_ONLY) {
-                    pinnableTiles
+                    corpus.pinnableTiles
                         .filter { it.kind == PinnableKind.FEATURE && it.targetId !in DEDICATED_TAB_FEATURE_TARGETS }
                         .forEach { tile ->
                             val locTitle = MiloL10n.localize(tile.title)
                             val locSub = MiloL10n.localize(tile.subtitle)
                             if (q.isEmpty() ||
-                                matchesSearchField(tile.title, q, tokens) ||
-                                matchesSearchField(locTitle, q, tokens) ||
-                                matchesSearchField(tile.subtitle, q, tokens) ||
-                                matchesSearchField(locSub, q, tokens)
+                                matchesSearchField(tile.title, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                matchesSearchField(locTitle, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                matchesSearchField(tile.subtitle, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                matchesSearchField(locSub, q, tokens, true, qUpper, isAlphaNumQ)
                             ) {
                                 add(
                                     SearchToolHit(
@@ -11817,19 +12857,19 @@ object AppStore {
                         }
                 }
                 if (filters.toolScope != SearchToolScopeFilter.STUDIOS_ONLY) {
-                    plugins
+                    corpus.plugins
                         .filter { filters.toolScope != SearchToolScopeFilter.ENABLED_PLUGINS_ONLY || it.isEnabled }
                         .forEach { plugin ->
                             val locName = MiloL10n.localize(plugin.name)
                             val locDesc = MiloL10n.localize(plugin.description)
                             val locCat = MiloL10n.localize(plugin.category)
                             if (q.isEmpty() ||
-                                matchesSearchField(plugin.name, q, tokens) ||
-                                matchesSearchField(locName, q, tokens) ||
-                                matchesSearchField(plugin.description, q, tokens) ||
-                                matchesSearchField(locDesc, q, tokens) ||
-                                matchesSearchField(plugin.category, q, tokens) ||
-                                matchesSearchField(locCat, q, tokens)
+                                matchesSearchField(plugin.name, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                matchesSearchField(locName, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                matchesSearchField(plugin.description, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                matchesSearchField(locDesc, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                matchesSearchField(plugin.category, q, tokens, true, qUpper, isAlphaNumQ) ||
+                                matchesSearchField(locCat, q, tokens, true, qUpper, isAlphaNumQ)
                             ) {
                                 add(
                                     SearchToolHit(
@@ -11892,6 +12932,8 @@ object AppStore {
         scheduledTasks.addAll(snap.scheduledTasks)
 
         themeMode = snap.themeMode
+        themeOverrideSystemIsDark = snap.themeOverrideSystemIsDark
+        themeReclaimedDuringRestore = reconcileRestoredThemeWithSystem()
         appLanguage = snap.appLanguage
         MiloL10n.setCurrent(effectiveLanguage)
         chatFontScale = snap.chatFontScale
@@ -11905,6 +12947,9 @@ object AppStore {
         autoInitGitOnCreate = snap.autoInitGitOnCreate
         autoPullBeforeWorktree = snap.autoPullBeforeWorktree
         hapticsEnabled = snap.hapticsEnabled
+        hapticConnectStyle = snap.hapticConnectStyle
+        HapticsEngine.isEnabled = snap.hapticsEnabled
+        HapticsEngine.connectStyle = snap.hapticConnectStyle
         notifyOnApprovalRequired = snap.notifyOnApprovalRequired
         notifyOnTaskComplete = snap.notifyOnTaskComplete
         keepBackgroundStreamAlive = snap.keepBackgroundStreamAlive
@@ -11967,6 +13012,236 @@ object AppStore {
         val t = lastToastMessage
         lastToastMessage = null
         return t
+    }
+
+    fun consumePendingNotificationBanner(): PendingNotificationBanner? {
+        val b = pendingNotificationBanner
+        pendingNotificationBanner = null
+        return b
+    }
+
+    internal fun buildEnrichedAlertSpec(event: WireNotifyEvent): MiloStreamService.AlertSpec {
+        val base = MiloStreamService.buildAlertSpecFromWire(event)
+        val matchedConv = event.targetId.takeIf { it.isNotBlank() }?.let { tid ->
+            botConversations.firstOrNull { it.id == tid }
+        }
+        val matchedSess = if (matchedConv == null) {
+            event.targetId.takeIf { it.isNotBlank() }?.let { tid ->
+                sessions.firstOrNull { it.id == tid }
+            }
+        } else {
+            null
+        }
+        val resolvedType = when {
+            base.targetType.isNotBlank() -> base.targetType
+            matchedConv != null -> "bot"
+            matchedSess != null -> "session"
+            event.kind == "deviceApprovalRequired" -> "device"
+            else -> ""
+        }
+        if (resolvedType == "bot") {
+            val isGroup = base.isGroup || matchedConv?.kind == BotConvKind.GROUP
+            val speakerBot = event.senderId.takeIf { it.isNotBlank() }?.let { botById(it) }
+                ?: matchedConv?.botId?.takeIf { it.isNotBlank() }?.let { botById(it) }
+                ?: if (isGroup) matchedConv?.memberBotIds?.firstOrNull()?.let { botById(it) } else null
+            val convName = when {
+                base.conversationName.isNotBlank() -> base.conversationName
+                matchedConv != null && isGroup -> matchedConv.title.ifBlank { conversationDisplayName(matchedConv) }
+                matchedConv != null -> conversationDisplayName(matchedConv)
+                speakerBot != null -> speakerBot.name
+                else -> ""
+            }
+            val senderName = base.senderName.ifBlank { speakerBot?.name ?: convName }
+            val avatarStyle = speakerBot?.avatarStyle ?: base.senderAvatarStyle
+            val avatarColor = speakerBot?.avatarColor ?: base.senderAvatarColor ?: avatarStyle?.defaultColor
+            return base.copy(
+                targetType = "bot",
+                senderId = base.senderId.ifBlank { speakerBot?.id.orEmpty() },
+                senderName = senderName,
+                senderAvatarStyle = avatarStyle,
+                senderAvatarColor = avatarColor,
+                conversationName = convName,
+                isGroup = isGroup,
+            )
+        }
+        if (resolvedType == "session") {
+            val sessTitle = base.conversationName.ifBlank {
+                matchedSess?.title?.takeIf { it.isNotBlank() } ?: base.senderName
+            }
+            return base.copy(
+                targetType = "session",
+                senderId = base.senderId.ifBlank { event.targetId },
+                senderName = base.senderName.ifBlank { sessTitle },
+                conversationName = sessTitle,
+            )
+        }
+        return base.copy(targetType = resolvedType)
+    }
+
+    internal fun handleIncomingNotify(event: WireNotifyEvent) {
+        val spec = buildEnrichedAlertSpec(event)
+        val targetBotConv = if (spec.targetType == "bot" && spec.targetId.isNotBlank()) {
+            botConversations.firstOrNull { it.id == spec.targetId }
+        } else {
+            null
+        }
+        if (targetBotConv?.isMuted == true) return
+        val viewingTarget = spec.targetId.isNotBlank() && when (spec.targetType) {
+            "bot" -> isBotConversationScopeActivelyViewed(spec.targetId, spec.topicId, spec.sideChatId)
+            "session" -> isSessionActivelyViewed(spec.targetId)
+            else -> isBotConversationScopeActivelyViewed(spec.targetId, spec.topicId, spec.sideChatId) ||
+                isSessionActivelyViewed(spec.targetId)
+        }
+        if (viewingTarget && spec.kind != "deviceApprovalRequired" && spec.kind != "proactive_status") return
+        val enabled = when (spec.kind) {
+            "deviceApprovalRequired", "proactive_status" -> true
+            "approval_required" -> notifyOnApprovalRequired
+            "task_complete", "routine_alert", "proactive_spark", "subagent_complete" -> notifyOnTaskComplete
+            else -> false
+        }
+        if (!enabled) return
+
+        val presentation = MiloStreamService.resolvePresentation(spec)
+        val navTarget = MiloStreamService.NotificationTarget(
+            targetType = presentation.targetType,
+            targetId = spec.targetId,
+            topicId = spec.topicId,
+            sideChatId = spec.sideChatId,
+            bubbleId = spec.bubbleId,
+            senderId = spec.senderId,
+            kind = spec.kind,
+        )
+        if (isAppInForeground) {
+            val bannerTitle = if (presentation.isGroupConversation && presentation.conversationTitle.isNotBlank()) {
+                "${presentation.conversationTitle} · ${presentation.senderName}"
+            } else {
+                presentation.contentTitle
+            }
+            pendingNotificationBanner = PendingNotificationBanner(
+                title = bannerTitle,
+                body = presentation.messageBody,
+                avatarStyle = spec.senderAvatarStyle,
+                avatarColor = spec.senderAvatarColor,
+                fallbackGlyph = presentation.senderName.ifBlank { presentation.contentTitle },
+                target = navTarget,
+            )
+            notifyChanged(persistChat = false, persistBot = false)
+        } else {
+            appContext?.let { ctx -> MiloStreamService.postAlert(ctx, spec) }
+        }
+    }
+
+    fun openNotificationTarget(target: MiloStreamService.NotificationTarget): Boolean {
+        if (!target.isNavigable) return false
+        val resolvedType = when {
+            target.targetType.isNotBlank() -> target.targetType.lowercase()
+            target.kind == "deviceApprovalRequired" -> "device"
+            botConversations.any { it.id == target.targetId } -> "bot"
+            sessions.any { it.id == target.targetId } -> "session"
+            else -> MiloStreamService.inferTargetType(target.targetType, target.kind, target.targetId)
+        }
+        if (resolvedType == "device") {
+            pendingNotificationTarget = null
+            activeMiniProgram = null
+            openSettings(SettingsRoute.HOSTS)
+            appContext?.let { ctx ->
+                MiloStreamService.cancelAlertForTarget(
+                    ctx,
+                    targetType = "device",
+                    targetId = target.targetId,
+                    cancelAllScopesForTarget = true,
+                )
+            }
+            return true
+        }
+        if (resolvedType == "bot") {
+            val conv = botConversations.firstOrNull { it.id == target.targetId }
+                ?: target.senderId.takeIf { it.isNotBlank() }?.let { sid ->
+                    botConversations.firstOrNull { it.kind != BotConvKind.GROUP && it.botId == sid }
+                }
+            if (conv == null) {
+                pendingNotificationTarget = target.copy(targetType = "bot")
+                pendingNotificationTargetAtMs = System.currentTimeMillis()
+                return false
+            }
+            pendingNotificationTarget = null
+            activeMiniProgram = null
+            clearPanelFeaturePreview()
+            if (chatSubPage == ChatSubPage.SETTINGS) {
+                chatSubPage = ChatSubPage.CHAT
+                settingsRoute = SettingsRoute.ROOT
+            }
+            val highlightBubble = target.bubbleId.takeIf { it.isNotBlank() }
+            val wantedTopic = target.topicId.takeIf { it.isNotBlank() }
+            val wantedSide = target.sideChatId.takeIf { it.isNotBlank() }
+            val hasChiefDock = dockItems.any { it.id == DOCK_CHIEF_ID }
+            if (hasChiefDock && conv.kind != BotConvKind.GROUP && conv.id == currentChiefConversationId()) {
+                markBotConversationReadInPlace(
+                    conv = conv,
+                    targetSideChatId = wantedSide,
+                    highlightBubbleId = highlightBubble,
+                    forceScope = true,
+                )
+                pendingBotJumpConvId = if (highlightBubble != null) conv.id else null
+                pendingBotJumpBubbleId = highlightBubble
+                activeDockId = DOCK_CHIEF_ID
+                botNavStack.clear()
+                lastBotExitWasBack = false
+                appContext?.let { ctx ->
+                    MiloStreamService.cancelAlertForTarget(
+                        ctx,
+                        targetType = "bot",
+                        targetId = conv.id,
+                        sideChatId = conv.activeSideChatId.orEmpty(),
+                    )
+                }
+                notifyChanged()
+                return true
+            }
+            openBotConversation(
+                conversationId = conv.id,
+                fromProfile = false,
+                targetTopicId = wantedTopic,
+                highlightBubbleId = highlightBubble,
+                preserveActiveDock = false,
+                targetSideChatId = wantedSide,
+                forceScope = true,
+            )
+            return true
+        }
+        if (resolvedType == "session") {
+            val sess = sessions.firstOrNull { it.id == target.targetId }
+            if (sess == null) {
+                pendingNotificationTarget = target.copy(targetType = "session")
+                pendingNotificationTargetAtMs = System.currentTimeMillis()
+                return false
+            }
+            pendingNotificationTarget = null
+            selectSession(sess.id, allowArchived = true, forceChatDock = true)
+            return true
+        }
+        // Fallback when targetType couldn't be determined before sync completed
+        pendingNotificationTarget = target
+        pendingNotificationTargetAtMs = System.currentTimeMillis()
+        return false
+    }
+
+    private fun tryFulfillPendingNotificationTarget() {
+        val pending = pendingNotificationTarget ?: return
+        if (System.currentTimeMillis() - pendingNotificationTargetAtMs > 15_000L) {
+            pendingNotificationTarget = null
+            return
+        }
+        val exists = when (pending.targetType) {
+            "bot" -> botConversations.any { it.id == pending.targetId } ||
+                (pending.senderId.isNotBlank() && botConversations.any { it.kind != BotConvKind.GROUP && it.botId == pending.senderId })
+            "session" -> sessions.any { it.id == pending.targetId }
+            "device" -> true
+            else -> botConversations.any { it.id == pending.targetId } || sessions.any { it.id == pending.targetId }
+        }
+        if (exists) {
+            openNotificationTarget(pending)
+        }
     }
 
     fun evalLiveSandboxBlocking(language: String, code: String): JSONObject? {
@@ -12117,6 +13392,10 @@ object AppStore {
         }
 
         for (conv in botConversations) {
+            if (conv.kind == BotConvKind.GROUP) {
+                clearGroupSessionOverrides(conv)
+                continue
+            }
             val bot = botById(conv.botId)
             val rawOverrideModel = conv.sessionModelOverride
             if (rawOverrideModel != null) {
@@ -12583,6 +13862,13 @@ object AppStore {
 
     internal fun applyRemoteSnapshot(snap: WireSnapshotPayload) {
         isRemoteConnected = true
+        val incomingSid = snap.serverId.trim()
+        val sameWorkspace = loadedWorkspaceServerId == null ||
+            incomingSid.isEmpty() ||
+            loadedWorkspaceServerId == incomingSid
+        if (incomingSid.isNotEmpty()) {
+            loadedWorkspaceServerId = incomingSid
+        }
         activeHostTunnelUrl = snap.tunnelUrl
         activeHostTailscaleEndpoints = snap.tailscaleEndpoints
         if (snap.relayUrl.isNotBlank()) activeRelayUrl = snap.relayUrl
@@ -12599,7 +13885,7 @@ object AppStore {
         if (dockItems.none { it.id == activeDockId }) activeDockId = CORE_CHAT_ID
         snap.projects.forEach { proj -> syncProjectTileAndDock(proj) }
         if (snap.sessions.isNotEmpty() || snap.rev > 0L) {
-            val prevMap = sessions.associateBy { it.id }
+            val prevMap = if (sameWorkspace) sessions.associateBy { it.id } else emptyMap()
             val nowMs = System.currentTimeMillis()
             sessions.clear()
             snap.sessions.forEach { ws ->
@@ -12630,7 +13916,7 @@ object AppStore {
             bots.addAll(snap.bots)
         }
         if (snap.botConversations.isNotEmpty() || snap.rev > 0L) {
-            val prevConvs = botConversations.associateBy { it.id }
+            val prevConvs = if (sameWorkspace) botConversations.associateBy { it.id } else emptyMap()
             botConversations.clear()
             snap.botConversations.forEach { wc ->
                 botConversations.add(reconcileIncomingBotConversation(wc, prevConvs[wc.id], syncReadBackToRemote = true))
@@ -12646,11 +13932,15 @@ object AppStore {
                 plugins.addAll(list)
             }
         }
-        snap.studioArtworks?.let { list ->
+        if (snap.studioArtworks != null) {
             studioArtworks.clear()
-            studioArtworks.addAll(list)
+            studioArtworks.addAll(snap.studioArtworks)
+        } else if (!sameWorkspace) {
+            studioArtworks.clear()
         }
-        if (snap.providerConfigs.isNotEmpty()) {
+        if (!sameWorkspace) {
+            providerConfigs = snap.providerConfigs.toMap()
+        } else if (snap.providerConfigs.isNotEmpty()) {
             providerConfigs = providerConfigs.toMutableMap().apply { putAll(snap.providerConfigs) }
         }
         if (snap.providerSubscriptions.isNotEmpty()) {
@@ -12729,6 +14019,7 @@ object AppStore {
             syncSettingsToDaemon()
         }
         syncBotBadge()
+        tryFulfillPendingNotificationTarget()
         notifyChanged()
     }
 
@@ -12756,7 +14047,13 @@ object AppStore {
                 val mi = if (msgs.lastOrNull()?.id == delta.messageId) msgs.lastIndex else msgs.indexOfLast { it.id == delta.messageId }
                 if (mi >= 0) {
                     val m = msgs[mi]
-                    val nextText = delta.textReplace ?: (m.text + delta.textAppend.orEmpty())
+                    val bufKey = "sm:${delta.sessionId}:${delta.messageId}"
+                    val nextText = if (delta.textReplace != null) {
+                        clearStreamingTextBuffer(bufKey)
+                        delta.textReplace
+                    } else {
+                        appendStreamingText(bufKey, m.text, delta.textAppend.orEmpty())
+                    }
                     msgs[mi] = m.copy(text = nextText)
                     val cur = sessions[si]
                     sessions[si] = cur.copy(
@@ -12764,7 +14061,9 @@ object AppStore {
                         updatedAtMs = System.currentTimeMillis(),
                         messageSeq = cur.messageSeq + 1,
                     )
-                    notifyStreamingChanged()
+                    lastStreamingSessionId = delta.sessionId
+                    lastStreamingMessageId = delta.messageId
+                    notifyStreamingChanged(chatDirty = true, botDirty = false)
                 }
             }
             return
@@ -12777,14 +14076,18 @@ object AppStore {
                 val mi = if (msgs.lastOrNull()?.id == delta.messageId) msgs.lastIndex else msgs.indexOfLast { it.id == delta.messageId }
                 if (mi >= 0) {
                     val m = msgs[mi]
-                    msgs[mi] = m.copy(thinkingText = m.thinkingText.orEmpty() + delta.textAppend)
+                    val bufKey = "st:${delta.sessionId}:${delta.messageId}"
+                    val nextThink = appendStreamingText(bufKey, m.thinkingText.orEmpty(), delta.textAppend)
+                    msgs[mi] = m.copy(thinkingText = nextThink)
                     val cur = sessions[si]
                     sessions[si] = cur.copy(
                         updatedAt = if (cur.isRunning) "进行中" else cur.updatedAt,
                         updatedAtMs = System.currentTimeMillis(),
                         messageSeq = cur.messageSeq + 1,
                     )
-                    notifyStreamingChanged()
+                    lastStreamingSessionId = delta.sessionId
+                    lastStreamingMessageId = delta.messageId
+                    notifyStreamingChanged(chatDirty = true, botDirty = false)
                 }
             }
             return
@@ -12804,7 +14107,13 @@ object AppStore {
                         updatedAtMs = System.currentTimeMillis(),
                         messageSeq = cur.messageSeq + 1,
                     )
-                    if (cur.isRunning) notifyStreamingChanged() else notifyChanged()
+                    if (cur.isRunning) {
+                        lastStreamingSessionId = delta.sessionId
+                        lastStreamingMessageId = delta.messageId
+                        notifyStreamingChanged(chatDirty = true, botDirty = false)
+                    } else {
+                        notifyChanged(persistChat = true, persistBot = false)
+                    }
                 }
             }
             return
@@ -12829,7 +14138,7 @@ object AppStore {
                             updatedAtMs = System.currentTimeMillis(),
                             messageSeq = cur.messageSeq + 1,
                         )
-                        notifyChanged()
+                        notifyChanged(persistChat = true, persistBot = false)
                     }
                 }
             }
@@ -12843,8 +14152,12 @@ object AppStore {
                 val bi = if (bucket.lastOrNull()?.id == delta.bubbleId) bucket.lastIndex else bucket.indexOfLast { it.id == delta.bubbleId }
                 if (bi >= 0) {
                     val b = bucket[bi]
-                    bucket[bi] = b.copy(thinkingText = b.thinkingText.orEmpty() + delta.textAppend)
-                    notifyStreamingChanged()
+                    val bufKey = "bt:${delta.botConvId}:${delta.topicId.orEmpty()}:${delta.sideChatId.orEmpty()}:${delta.bubbleId}"
+                    val nextThink = appendStreamingText(bufKey, b.thinkingText.orEmpty(), delta.textAppend)
+                    bucket[bi] = b.copy(thinkingText = nextThink)
+                    lastStreamingBotConvId = delta.botConvId
+                    lastStreamingBotBubbleId = delta.bubbleId
+                    notifyStreamingChanged(chatDirty = false, botDirty = true)
                 }
             }
             return
@@ -12872,8 +14185,10 @@ object AppStore {
                         val b = bucket[bi]
                         bucket[bi] = b.copy(activityLabel = delta.activityLabel?.ifEmpty { null })
                     }
+                    lastStreamingBotBubbleId = delta.bubbleId
                 }
-                notifyChanged()
+                lastStreamingBotConvId = delta.botConvId
+                notifyStreamingChanged(chatDirty = false, botDirty = false)
             }
             return
         }
@@ -12885,12 +14200,20 @@ object AppStore {
                 val bi = if (bucket.lastOrNull()?.id == delta.bubbleId) bucket.lastIndex else bucket.indexOfLast { it.id == delta.bubbleId }
                 if (bi >= 0) {
                     val b = bucket[bi]
-                    val nextText = delta.textReplace ?: (b.text + delta.textAppend.orEmpty())
+                    val bufKey = "bm:${delta.botConvId}:${delta.topicId.orEmpty()}:${delta.sideChatId.orEmpty()}:${delta.bubbleId}"
+                    val nextText = if (delta.textReplace != null) {
+                        clearStreamingTextBuffer(bufKey)
+                        delta.textReplace
+                    } else {
+                        appendStreamingText(bufKey, b.text, delta.textAppend.orEmpty())
+                    }
                     bucket[bi] = b.copy(
                         text = nextText,
                         activityLabel = null,
                     )
-                    notifyStreamingChanged()
+                    lastStreamingBotConvId = delta.botConvId
+                    lastStreamingBotBubbleId = delta.bubbleId
+                    notifyStreamingChanged(chatDirty = false, botDirty = true)
                 }
             }
             return
@@ -12900,11 +14223,17 @@ object AppStore {
             val conv = botConversations.firstOrNull { it.id == delta.botConvId }
             if (conv != null) {
                 val bucket = resolveBotTargetBucket(conv, delta.topicId, delta.sideChatId)
-                val bi = bucket.indexOfLast { it.id == delta.bubbleId }
+                val bi = if (bucket.lastOrNull()?.id == delta.bubbleId) bucket.lastIndex else bucket.indexOfLast { it.id == delta.bubbleId }
                 if (bi >= 0) {
                     val b = bucket[bi]
                     bucket[bi] = b.copy(processSteps = upsertProcessStep(b.processSteps, delta.processStep))
-                    notifyChanged()
+                    if (conv.runState == BotRunState.RUNNING) {
+                        lastStreamingBotConvId = delta.botConvId
+                        lastStreamingBotBubbleId = delta.bubbleId
+                        notifyStreamingChanged(chatDirty = false, botDirty = true)
+                    } else {
+                        notifyChanged(persistChat = false, persistBot = true)
+                    }
                 }
             }
             return
@@ -12923,11 +14252,20 @@ object AppStore {
                     }
                     if (!exists) {
                         bucket[bi] = b.copy(attachments = b.attachments + incoming)
-                        notifyChanged()
+                        notifyChanged(persistChat = false, persistBot = true)
                     }
                 }
             }
             return
+        }
+
+        delta.session?.let { s ->
+            clearStreamingTextBuffer("sm:${s.id}:")
+            clearStreamingTextBuffer("st:${s.id}:")
+        }
+        delta.botConv?.let { c ->
+            clearStreamingTextBuffer("bm:${c.id}:")
+            clearStreamingTextBuffer("bt:${c.id}:")
         }
 
         val deltaNowMs = System.currentTimeMillis()
@@ -13074,6 +14412,7 @@ object AppStore {
             connectedDevices.addAll(list)
         }
         delta.quota?.let { quota = it }
+        tryFulfillPendingNotificationTarget()
         notifyChanged()
     }
 }

@@ -579,6 +579,19 @@ class MiloRuntimeSyncTest {
         val parsedExpired = MiloOfferCodec.parsePairingOffer(expiredUri, rejectExpired = false)
         assertNotNull(parsedExpired)
         assertTrue("Expired offer must report isExpired=true", parsedExpired!!.isExpired)
+        assertTrue("Valid milo://pair URI must be recognized as offer input", MiloOfferCodec.isOfferInput(expiredUri))
+        assertFalse(
+            "Internal notification deep link must NOT trigger pairing offer parsing",
+            MiloOfferCodec.isOfferInput("milo://notify/bot/bot_x?kind=bot_reply&bubbleId=b1"),
+        )
+        assertNull(
+            "Internal notification deep link must return null from parsePairingOffer",
+            MiloOfferCodec.parsePairingOffer("milo://notify/bot/bot_x?kind=bot_reply", rejectExpired = false),
+        )
+        assertFalse(
+            "Unknown milo:// host must NOT be treated as pairing offer",
+            MiloOfferCodec.isOfferInput("milo://pairing-fake#offer=$expiredB64"),
+        )
 
         // 2. Wire decoding supports Go daemon field aliases for WorkspaceScript and PullRequestSummary
         val script = MiloWireCodec.decodeWorkspaceScript(
@@ -1113,6 +1126,19 @@ class MiloRuntimeSyncTest {
             AppStore.completeHostSwitchOnSnapshot(pairA.serverId)
             assertEquals(com.nexusai.app.state.HostSwitchPhase.DONE, AppStore.hostSwitchProgress.phase)
             assertEquals(100, AppStore.hostSwitchProgress.progress)
+
+            // Cold switch (without standby) must reset lastRev to 0 so the target host always delivers a full snapshot
+            AppStore.clearHostSwitchProgressForTests()
+            MiloRemoteClient.disconnect()
+            assertTrue("Cold reconnect to Host B must succeed", MiloRemoteClient.reconnectSavedHost(pairB.serverId))
+            val coldDeadline = System.currentTimeMillis() + 6000L
+            while ((!MiloRemoteClient.isConnected || MiloRemoteClient.currentServerId != pairB.serverId) &&
+                System.currentTimeMillis() < coldDeadline
+            ) {
+                Thread.sleep(25)
+            }
+            assertTrue("Host B must reconnect cleanly", MiloRemoteClient.isConnected)
+            assertEquals(pairB.serverId, MiloRemoteClient.currentServerId)
         } finally {
             AppStore.clearHostSwitchProgressForTests()
             MiloRemoteClient.disconnect()
@@ -1130,6 +1156,219 @@ class MiloRuntimeSyncTest {
             AppStore.resetModelCatalogForTests()
             stopTempDaemonAndDeleteDir(procA, dirA)
             stopTempDaemonAndDeleteDir(procB, dirB)
+        }
+    }
+
+    @Test
+    fun hostSwitchOverlayLifecyclePreventsPreVsyncOrphanAndStreamingExitLoop() {
+        val lifecycle = com.nexusai.app.ui.components.HostSwitchOverlayLifecycle<String, String>()
+        val act1 = "MainActivity#1"
+        val act2 = "MainActivity#2"
+
+        val sw1 = com.nexusai.app.state.HostSwitchProgress(
+            active = true,
+            targetHostId = "srv_b",
+            targetHostName = "Mac Studio",
+            phase = com.nexusai.app.state.HostSwitchPhase.SYNCING,
+            progress = 48,
+            detail = "正在切换至 Mac Studio…",
+            isInstantHotSwap = true,
+            seq = 1L,
+        )
+
+        // 1. First update attaches view_1 to WindowManager
+        val d1 = lifecycle.evaluateUpdate(act1, ownerAlive = true, state = sw1, isDark = false, isEnglish = false)
+        assertEquals(com.nexusai.app.ui.components.HostSwitchOverlayLifecycle.UpdateAction.RECREATE_AND_ATTACH, d1.action)
+        lifecycle.onAttachedToWindowManager(act1, "view_1", sw1, isDark = false, isEnglish = false)
+        assertEquals(1, lifecycle.liveViewCount)
+
+        // 2. Back-to-back identical updates BEFORE VSYNC (e.g., onConnectionChanged + onStandbyStateChanged)
+        // must be NO_OP — NEVER tear down and leak view_1!
+        val d2 = lifecycle.evaluateUpdate(act1, ownerAlive = true, state = sw1, isDark = false, isEnglish = false)
+        assertEquals(com.nexusai.app.ui.components.HostSwitchOverlayLifecycle.UpdateAction.NO_OP, d2.action)
+        assertEquals(1, lifecycle.liveViewCount)
+        assertEquals("view_1", lifecycle.activeView)
+
+        // 3. Phase advance (SYNCING -> DONE) BEFORE VSYNC reuses view_1 in place
+        val sw1Done = sw1.copy(phase = com.nexusai.app.state.HostSwitchPhase.DONE, progress = 100, detail = "已秒切至 Mac Studio")
+        val d3 = lifecycle.evaluateUpdate(act1, ownerAlive = true, state = sw1Done, isDark = false, isEnglish = false)
+        assertEquals(com.nexusai.app.ui.components.HostSwitchOverlayLifecycle.UpdateAction.REUSE_EXISTING, d3.action)
+        assertFalse(d3.isNewSwitch)
+        assertEquals(1800L, d3.watchdogDelayMs)
+
+        // 4. Theme change BEFORE VSYNC forces recreate, and drainAllForImmediateDismiss returns view_1 unconditionally
+        val d4 = lifecycle.evaluateUpdate(act1, ownerAlive = true, state = sw1Done, isDark = true, isEnglish = false)
+        assertEquals(com.nexusai.app.ui.components.HostSwitchOverlayLifecycle.UpdateAction.RECREATE_AND_ATTACH, d4.action)
+        val drained = lifecycle.drainAllForImmediateDismiss()
+        assertEquals(listOf("view_1"), drained)
+        assertEquals(0, lifecycle.liveViewCount)
+        lifecycle.onAttachedToWindowManager(act1, "view_2", sw1Done, isDark = true, isEnglish = false)
+        assertEquals(1, lifecycle.liveViewCount)
+
+        // 5. IDLE transitions to animate-out ONCE; repeated 60Hz streaming ticks must NOT restart animateOut()
+        val idle = com.nexusai.app.state.HostSwitchProgress(seq = 1L)
+        val d5 = lifecycle.evaluateUpdate(act1, ownerAlive = true, state = idle, isDark = true, isEnglish = false)
+        assertEquals(com.nexusai.app.ui.components.HostSwitchOverlayLifecycle.UpdateAction.START_ANIMATE_OUT, d5.action)
+        lifecycle.beginAnimateOut()
+        assertTrue(lifecycle.isAnimatingOut)
+
+        val d6 = lifecycle.evaluateUpdate(act1, ownerAlive = true, state = idle, isDark = true, isEnglish = false)
+        assertEquals(com.nexusai.app.ui.components.HostSwitchOverlayLifecycle.UpdateAction.NO_OP, d6.action)
+
+        // 6. A brand-new host switch arriving mid-animate-out cancels exit and reuses view_2 cleanly
+        val sw2 = sw1.copy(targetHostId = "srv_c", targetHostName = "Ubuntu", seq = 2L)
+        val d7 = lifecycle.evaluateUpdate(act1, ownerAlive = true, state = sw2, isDark = true, isEnglish = false)
+        assertEquals(com.nexusai.app.ui.components.HostSwitchOverlayLifecycle.UpdateAction.REUSE_AND_CANCEL_EXIT, d7.action)
+        assertTrue(d7.isNewSwitch)
+        assertFalse(lifecycle.isAnimatingOut)
+        assertEquals("view_2", lifecycle.activeView)
+
+        // 7. Activity change or destroyed owner cleanly drains all tracked windows
+        val d8 = lifecycle.evaluateUpdate(act2, ownerAlive = false, state = sw2, isDark = true, isEnglish = false)
+        assertEquals(com.nexusai.app.ui.components.HostSwitchOverlayLifecycle.UpdateAction.DISMISS_IMMEDIATELY, d8.action)
+        assertEquals(listOf("view_2"), lifecycle.drainAllForImmediateDismiss())
+        assertEquals(0, lifecycle.liveViewCount)
+
+        // 8. External detach callback cleans state cleanly
+        lifecycle.onAttachedToWindowManager(act2, "view_3", sw2, isDark = true, isEnglish = false)
+        assertTrue(lifecycle.onViewDetachedExternally("view_3"))
+        assertNull(lifecycle.activeView)
+        assertEquals(0, lifecycle.liveViewCount)
+    }
+
+    @Test
+    fun hostSwitchSyncDeltaBatchAndWatchdogCompleteCleanly() {
+        val origDevices = AppStore.connectedDevices.toList()
+        try {
+            MiloRemoteClient.clearInMemorySessionForTests()
+            AppStore.clearHostSwitchProgressForTests()
+
+            // Invalid direct URL must immediately return false instead of hanging
+            assertFalse(MiloRemoteClient.connectDirect(""))
+            assertFalse(MiloRemoteClient.connectDirect("   "))
+
+            // 1. Omitted "deltas" field on sync.delta_batch must complete host switch cleanly
+            AppStore.hostSwitchProgress = com.nexusai.app.state.HostSwitchProgress(
+                active = true,
+                targetHostId = "srv_batch_test",
+                targetHostName = "TestHost",
+                phase = com.nexusai.app.state.HostSwitchPhase.SYNCING,
+                progress = 64,
+                detail = "正在同步 TestHost 工作区…",
+                isInstantHotSwap = true,
+                seq = 77L,
+            )
+            MiloRemoteClient.applySyncEnvelope(
+                JSONObject().apply {
+                    put("type", "sync.delta_batch")
+                    put("ok", true)
+                },
+            )
+            assertEquals(com.nexusai.app.state.HostSwitchPhase.DONE, AppStore.hostSwitchProgress.phase)
+            assertEquals(100, AppStore.hostSwitchProgress.progress)
+
+            // 2. Explicit empty "deltas":[] on sync.delta_batch must also complete host switch cleanly
+            AppStore.hostSwitchProgress = com.nexusai.app.state.HostSwitchProgress(
+                active = true,
+                targetHostId = "srv_batch_test",
+                targetHostName = "TestHost",
+                phase = com.nexusai.app.state.HostSwitchPhase.CONNECTING,
+                progress = 20,
+                detail = "正在连接 TestHost…",
+                isInstantHotSwap = false,
+                seq = 78L,
+            )
+            MiloRemoteClient.applySyncEnvelope(
+                JSONObject().apply {
+                    put("type", "sync.delta_batch")
+                    put("ok", true)
+                    put("deltas", org.json.JSONArray())
+                },
+            )
+            assertEquals(com.nexusai.app.state.HostSwitchPhase.DONE, AppStore.hostSwitchProgress.phase)
+            assertEquals(100, AppStore.hostSwitchProgress.progress)
+
+            // 3. Stale watchdog helper only dismisses matching seq
+            AppStore.dismissStaleHostSwitchIfNeeded(999L)
+            assertTrue("Mismatched seq must not dismiss active progress", AppStore.hostSwitchProgress.active)
+            AppStore.dismissStaleHostSwitchIfNeeded(78L)
+            assertFalse("Matching seq must clear stale progress to IDLE", AppStore.hostSwitchProgress.active)
+            assertEquals(com.nexusai.app.state.HostSwitchPhase.IDLE, AppStore.hostSwitchProgress.phase)
+        } finally {
+            AppStore.clearHostSwitchProgressForTests()
+            MiloRemoteClient.clearInMemorySessionForTests()
+            AppStore.connectedDevices.apply { clear(); addAll(origDevices) }
+        }
+    }
+
+    @Test
+    fun applyRemoteSnapshotHostSwitchClearsStaleProviderConfigsAndArtworks() {
+        val origConfigs = AppStore.providerConfigs
+        val origArtworks = AppStore.studioArtworks.toList()
+        val origProjects = AppStore.projects.toList()
+        val origTasks = AppStore.scheduledTasks.toList()
+        val origConnected = AppStore.isRemoteConnected
+        try {
+            AppStore.resetLoadedWorkspaceServerIdForTests()
+            val snapA = com.nexusai.app.runtime.WireSnapshotPayload(
+                rev = 0L,
+                stateHash = "hash_a_1",
+                serverId = "srv_android_host_a",
+                hostName = "Host-A",
+                endpoints = emptyList(),
+                projects = origProjects,
+                sessions = emptyList(),
+                bots = emptyList(),
+                botConversations = emptyList(),
+                scheduledTasks = origTasks,
+                providerSubscriptions = emptyList(),
+                modelCatalog = emptyList(),
+                quota = null,
+                connectedHosts = emptyList(),
+                hostEndpoints = emptyMap(),
+                settings = null,
+                plugins = null,
+                studioArtworks = listOf(
+                    com.nexusai.app.model.StudioArtwork(
+                        id = "art_host_a",
+                        prompt = "host a art",
+                        style = "editorial",
+                        ratio = "1:1",
+                        fileName = "a.png",
+                        downloadPath = "/v1/attachments/a.png",
+                        localPath = "/tmp/a.png",
+                    ),
+                ),
+                providerConfigs = mapOf(
+                    "OpenAI" to com.nexusai.app.model.ProviderUserConfig(
+                        provider = "OpenAI",
+                        baseUrl = "https://host-a.example/v1",
+                        defaultModel = "gpt-5",
+                        customModels = listOf("gpt-5"),
+                        hasApiKey = true,
+                    ),
+                ),
+            )
+            AppStore.applyRemoteSnapshot(snapA)
+            assertEquals("https://host-a.example/v1", AppStore.providerConfigs["OpenAI"]?.baseUrl)
+            assertEquals(1, AppStore.studioArtworks.size)
+
+            // Switch to a different host with no provider configs and null artworks
+            val snapB = snapA.copy(
+                serverId = "srv_android_host_b",
+                providerConfigs = emptyMap(),
+                studioArtworks = null,
+            )
+            AppStore.applyRemoteSnapshot(snapB)
+            assertTrue("Switching hosts must not retain previous host providerConfigs", AppStore.providerConfigs.isEmpty())
+            assertTrue("Switching hosts must clear previous host studioArtworks when null", AppStore.studioArtworks.isEmpty())
+        } finally {
+            AppStore.resetLoadedWorkspaceServerIdForTests()
+            AppStore.isRemoteConnected = origConnected
+            AppStore.projects.apply { clear(); addAll(origProjects) }
+            AppStore.scheduledTasks.apply { clear(); addAll(origTasks) }
+            AppStore.providerConfigs = origConfigs
+            AppStore.studioArtworks.apply { clear(); addAll(origArtworks) }
         }
     }
 }

@@ -6,7 +6,7 @@ import { MiloPromoLandscape } from "./MiloPromo";
 import { MiloPromoApple34 } from "./MiloPromoApple34";
 import { MiloPromoFull34 } from "./MiloPromoFull34";
 import { MiloPromoReal34 } from "./MiloPromoReal34";
-import { MiloPromoUltimate34 } from "./MiloPromoUltimate34";
+import { MiloPromoUltimate34, MiloPromoUltimate34EN } from "./MiloPromoUltimate34";
 
 export const RemotionRoot: React.FC = () => {
   return (
@@ -14,6 +14,14 @@ export const RemotionRoot: React.FC = () => {
       <Composition
         id="MiloPromoUltimate34"
         component={MiloPromoUltimate34}
+        durationInFrames={ULTIMATE_TOTAL_FRAMES}
+        fps={APPLE_FPS}
+        width={1080}
+        height={1440}
+      />
+      <Composition
+        id="MiloPromoUltimate34EN"
+        component={MiloPromoUltimate34EN}
         durationInFrames={ULTIMATE_TOTAL_FRAMES}
         fps={APPLE_FPS}
         width={1080}

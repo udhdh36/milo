@@ -20,14 +20,14 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloSpeechController
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.applyLiquidGlass
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -105,7 +105,7 @@ class PinnedFeatureWorkspaceView(
     private val headerBar = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(14f), dp(8f), dp(14f), dp(8f))
+        setPadding(dp(14f), dp(8f), dp(14f), dp(6f))
         clipChildren = false
         clipToPadding = false
     }
@@ -116,7 +116,7 @@ class PinnedFeatureWorkspaceView(
         addView(backIcon, FrameLayout.LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
     }
     private val titleView = TextView(context).apply {
-        textSize = 22f
+        textSize = MiloTypography.TITLE
         typeface = fontSemibold
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
@@ -168,7 +168,6 @@ class PinnedFeatureWorkspaceView(
         headerBar.addView(unpinChip)
 
         backBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             clearEmbeddedFocusAndHideIme()
             if (currentPreviewTile != null) {
                 onBackFromPreview()
@@ -178,7 +177,6 @@ class PinnedFeatureWorkspaceView(
         }
 
         addActionBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             when (currentTargetId) {
                 "feat_projects" -> {
                     embeddedProjectsHubView.clearSearchFocusAndHideIme()
@@ -189,13 +187,13 @@ class PinnedFeatureWorkspaceView(
                             fromProjectsHub = false,
                             preserveCurrentDock = true,
                         )
-                        Toast.makeText(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""))
                     }
                 }
                 "feat_scheduled_tasks" -> {
                     MonochromeDialog.showScheduledTaskEditor(context) { title, prompt, cadence, timeLabel, targetSessionId ->
                         val task = AppStore.createScheduledTask(title, prompt, cadence, timeLabel, targetSessionId)
-                        Toast.makeText(context, L("已创建定时任务「${task.title}」", "Created scheduled task \"${task.title}\""), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("已创建定时任务「${task.title}」", "Created scheduled task \"${task.title}\""))
                     }
                 }
                 else -> {
@@ -207,7 +205,6 @@ class PinnedFeatureWorkspaceView(
         }
 
         unpinChip.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             val preview = currentPreviewTile
             if (preview != null) {
                 onPinFromPreview(preview)
@@ -228,7 +225,7 @@ class PinnedFeatureWorkspaceView(
     fun setTopSafeInset(topPx: Int) {
         if (topSafeInsetPx != topPx) {
             topSafeInsetPx = topPx
-            headerBar.setPadding(dp(14f), topPx + dp(8f), dp(14f), dp(8f))
+            headerBar.setPadding(dp(14f), topPx + dp(8f), dp(14f), dp(6f))
         }
     }
 
@@ -308,7 +305,7 @@ class PinnedFeatureWorkspaceView(
 
         val isPreview = previewTile != null
         backBtn.visibility = View.VISIBLE
-        backBtn.applyLiquidGlass(p.isDark, dpF(20f), elevationDp = 9f)
+        backBtn.applyLiquidGlass(p.isDark, dpF(MiloRadius.TOP_BAR_BTN_RADIUS_DP), elevationDp = MiloRadius.TOP_BAR_BTN_ELEVATION_DP)
         if (isPreview) {
             backBtn.contentDescription = L("返回面板", "Back to panel")
             backIcon.setImageDrawable(AppIconDrawable(AppIcon.BACK, p.textPrimary, dpF(1.9f)))
@@ -422,7 +419,6 @@ class PinnedFeatureWorkspaceView(
                     background = roundedBg(pal.bgSurface, dpF(18f))
                     applySoftShadow(this, 3f)
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         AppStore.openMiniProgram(mp)
                     }
                 }
@@ -455,7 +451,7 @@ class PinnedFeatureWorkspaceView(
                 titleRow.addView(
                     TextView(context).apply {
                         text = mpCategory
-                        textSize = 10.5f
+                        textSize = MiloTypography.BADGE
                         typeface = fontRegular
                         setTextColor(pal.textMuted)
                         setPadding(dp(7f), dp(2f), dp(7f), dp(2f))
@@ -501,7 +497,6 @@ class PinnedFeatureWorkspaceView(
                 textSize = 12.5f
                 setPadding(dp(13f), dp(7f), dp(13f), dp(7f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     selectedMiniCategory = cat
                     renderFilteredMiniPrograms()
                 }
@@ -654,7 +649,7 @@ class PinnedFeatureWorkspaceView(
             if (android.os.Build.VERSION.SDK_INT >= 34) {
                 isAutoHandwritingEnabled = false
             }
-            hint = L("描述你想创作的画面（调用宿主机 SVG/Imagen 渲染真实 PNG）…", "Describe what you want to create (rendered as PNG on host)…")
+            hint = L("描述你想创作的画面…", "Describe what you want to create…")
             AppStore.consumePendingDrawingPrompt()?.let { preset ->
                 setText(preset)
                 setSelection(preset.length)
@@ -1104,7 +1099,7 @@ private class ProceduralArtCanvasView(context: Context) : View(context) {
     private val rect = RectF()
     private val palettes = listOf(
         intArrayOf(0xFF181826.toInt(), 0xFF6366F1.toInt(), 0xFFEC4899.toInt()),
-        intArrayOf(0xFF0F172A.toInt(), 0xFF0F766E.toInt(), 0xFFF59E0B.toInt()),
+        intArrayOf(0xFF171717.toInt(), 0xFF0F766E.toInt(), 0xFFF59E0B.toInt()),
         intArrayOf(0xFF1F1633.toInt(), 0xFF8B5CF6.toInt(), 0xFF38BDF8.toInt()),
     )
     private var cachedShader: LinearGradient? = null

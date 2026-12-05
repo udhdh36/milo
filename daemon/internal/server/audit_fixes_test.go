@@ -415,3 +415,53 @@ func TestRepeatE2EEUpgradeRepliesAndResetsCounters(t *testing.T) {
 		t.Fatalf("post-rekey RPC failed: %+v", env3)
 	}
 }
+
+func TestProviderConfigureClearKeyPreservesBaseURLAndCustomModels(t *testing.T) {
+	srv, hs := setupTestServer(t)
+	wsAddr := strings.TrimPrefix(hs.URL, "http://")
+
+	enabled := true
+	srv.Store.SetProviderSecret("DeepSeek", store.ProviderSecretEntry{
+		APIKey:       "sk-test-123456",
+		BaseURL:      "https://proxy.example.com/v1",
+		DefaultModel: "deepseek-reasoner",
+		CustomModels: []string{"deepseek-v4"},
+		Enabled:      &enabled,
+	})
+
+	conn, err := ws.Dial(wsAddr, "/ws", localAuthHeaders(srv), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_, _, _ = conn.ReadMessage() // initial loopback snapshot
+
+	reqBytes, _ := json.Marshal(proto.RpcEnvelope{
+		ID:     "clr_1",
+		Method: "provider.configure",
+		Params: mustJSON(map[string]any{"provider": "DeepSeek", "clearApiKey": true}),
+	})
+	if err := conn.WriteText(reqBytes); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 6; i++ {
+		_, raw, rErr := conn.ReadMessage()
+		if rErr != nil {
+			t.Fatal(rErr)
+		}
+		var env proto.RpcEnvelope
+		if json.Unmarshal(raw, &env) == nil && env.ID == "clr_1" {
+			if env.OK == nil || !*env.OK {
+				t.Fatalf("provider.configure clearApiKey failed: %+v", env)
+			}
+			break
+		}
+	}
+	sec := srv.Store.ProviderSecrets()["DeepSeek"]
+	if sec.APIKey != "" {
+		t.Fatalf("expected APIKey cleared, got %q", sec.APIKey)
+	}
+	if sec.BaseURL != "https://proxy.example.com/v1" || sec.DefaultModel != "deepseek-reasoner" || len(sec.CustomModels) != 1 || sec.CustomModels[0] != "deepseek-v4" || sec.Enabled == nil || !*sec.Enabled {
+		t.Fatalf("expected clearApiKey to preserve baseUrl/defaultModel/customModels/enabled, got %+v", sec)
+	}
+}

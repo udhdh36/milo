@@ -21,7 +21,6 @@ import android.view.Window
 import android.widget.FrameLayout
 import android.widget.ImageView
 import com.nexusai.app.core.ChoreographerSpringAnimator
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.smootherStep01
 import com.nexusai.app.state.AppStore
@@ -965,9 +964,6 @@ class FullScreenPushDrawerLayout(context: Context) : FrameLayout(context) {
                         vxPx < -flingThreshold -> false
                         wasOpen -> currentProgress > 0.64f
                         else -> currentProgress > 0.34f
-                    }
-                    if (targetOpen != wasOpen) {
-                        HapticsEngine.selectionTick(this)
                     }
 
                     isOpen = targetOpen

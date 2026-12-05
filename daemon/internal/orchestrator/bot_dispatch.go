@@ -133,17 +133,7 @@ func (e *Engine) AskTeammate(
 		peer = refreshed
 	}
 
-	prov := peer.ProviderName
-	model := peer.Model
-	if prov == "" || model == "" {
-		dp, dm := pickDefaultEngine(snap.ProviderSubscriptions, snap.ModelCatalog)
-		if prov == "" {
-			prov = dp
-		}
-		if model == "" {
-			model = dm
-		}
-	}
+	prov, model, peerEffort, _, peerFast := resolveBotDefaultEngine(peer, snap.ProviderSubscriptions, snap.ModelCatalog)
 
 	// Respect caller permission ceiling so a READ_ONLY caller cannot escalate through a FULL_ACCESS peer.
 	peerPerm := clampPermissionCeiling(peer.Permission, toolCtx.Permission)
@@ -223,9 +213,9 @@ func (e *Engine) AskTeammate(
 	res := providers.RunTurn(cctx, providers.TurnRequest{
 		Provider:           prov,
 		Model:              model,
-		ReasoningEffort:    peer.Effort,
+		ReasoningEffort:    peerEffort,
 		Permission:         peerPerm,
-		FastMode:           peer.FastMode,
+		FastMode:           peerFast,
 		SystemPrompt:       peerSys,
 		Prompt:             delegatedPrompt,
 		Workdir:            peerWorkdir,
@@ -253,7 +243,11 @@ func (e *Engine) AskTeammate(
 
 	e.RecordRoutingOutcome(toolCtx.Bot.ID, peer.ID, task, status == "DONE", durMs)
 
-	diffFiles, addN, delN := gitops.ComputeDualDiffs(context.Background(), peerWorkdir, preTree)
+	var diffFiles []proto.ProjectDiffFile
+	var addN, delN int
+	if peerPerm != "READ_ONLY" {
+		diffFiles, addN, delN = gitops.ComputeDualDiffs(context.Background(), peerWorkdir, preTree)
+	}
 	diffSummary := ""
 	if len(diffFiles) > 0 && (addN > 0 || delN > 0) {
 		diffSummary = fmt.Sprintf("+%d -%d (%d 个文件)", addN, delN, len(diffFiles))

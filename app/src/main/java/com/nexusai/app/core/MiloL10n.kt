@@ -125,6 +125,13 @@ object MiloL10n {
         "局域网" to "LAN",
         "隧道" to "Tunnel",
         "中继" to "Relay",
+        "中继节点" to "Relay Node",
+        "全局搜索" to "Global Search",
+        "压缩上下文" to "Compact Context",
+        "分叉对话" to "Fork Chat",
+        "清空消息" to "Clear Messages",
+        "Fast 模式" to "Fast Mode",
+        "大号" to "Large",
         "进行中" to "Running",
         "执行中" to "Running",
         "运行中" to "Running",
@@ -366,6 +373,8 @@ object MiloL10n {
         "正在生成配图…" to "Generating image…",
         "正在调用扩展工具…" to "Running extension tool…",
         "正在读取本机信息…" to "Reading local info…",
+        "正在汇集全员团队情报…" to "Gathering team intelligence…",
+        "正在调整主动脉搏…" to "Adjusting proactive pulse…",
         "已拒绝该操作，正在继续…" to "Operation rejected, continuing…",
         "等待你确认" to "Awaiting approval",
         "等待你选择" to "Awaiting your choice",
@@ -406,7 +415,7 @@ object MiloL10n {
         "已复制" to "Copied",
         "已复制到剪贴板" to "Copied to clipboard",
         "连接失败，请重试" to "Connection failed, please retry",
-        "请在电脑上点「允许」" to "Tap \"Allow\" on your computer",
+        "请在电脑上点「允许」" to "Click \"Allow\" on your computer",
         "请在电脑上点击「允许」确认连接" to "Click \"Allow\" on your computer to confirm",
         "无效的 Milo 配对链接" to "Invalid Milo pairing link",
         "连接链接已过期，请在电脑上刷新后重试" to "Pairing link expired. Refresh on your computer and try again",
@@ -475,6 +484,12 @@ object MiloL10n {
         }
         if (trimmed.startsWith("调用工具 · ")) {
             return "Tool · ${trimmed.removePrefix("调用工具 · ")}"
+        }
+        if (trimmed.startsWith("内置工具 · ")) {
+            return "Built-in · ${trimmed.removePrefix("内置工具 · ")}"
+        }
+        if (trimmed.startsWith("已阻止重复调用 · ")) {
+            return "Blocked duplicate call · ${trimmed.removePrefix("已阻止重复调用 · ")}"
         }
         if (trimmed.startsWith("多阶段编排 · ")) {
             return "Workflow · ${trimmed.removePrefix("多阶段编排 · ")}"

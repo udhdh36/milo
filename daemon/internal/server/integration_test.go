@@ -927,5 +927,47 @@ func TestPairLandingRespectsAcceptLanguageAndAppLanguage(t *testing.T) {
 	}
 }
 
+func TestHelloCaughtUpSyncDeltaBatchEmitsExplicitEmptyArray(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	curRev := srv.Store.Snapshot().Rev
+	if curRev == 0 {
+		// Ensure rev >= 1 so hello(lastRev == curRev) hits the caught-up delta_batch branch.
+		enParams, _ := json.Marshal(proto.ExecutionSettings{
+			DefaultWorkspaceIsolation: "WORKTREE",
+			DefaultProjectsRootPath:   "~/Workspace",
+			WorktreeLocationMode:      "CENTRAL_CACHE",
+			DefaultBranchPrefix:       "feat/",
+			MidTurnSendMode:           "QUEUE",
+		})
+		res := srv.executeSyncRPC(proto.RpcEnvelope{Type: "req", ID: "seed_rev", Method: "settings.update", Params: enParams})
+		if res.OK == nil || !*res.OK {
+			t.Fatalf("settings.update failed: %s", res.Error)
+		}
+		curRev = srv.Store.Snapshot().Rev
+	}
+	helloParams, _ := json.Marshal(map[string]any{"lastRev": curRev})
+	env := srv.executeSyncRPC(proto.RpcEnvelope{Type: "req", ID: "hello_caught_up", Method: "hello", Params: helloParams})
+	if env.Type != proto.EventSyncBatch || env.OK == nil || !*env.OK {
+		t.Fatalf("expected ok sync.delta_batch for caught-up hello, got %+v", env)
+	}
+	wireBytes, err := json.Marshal(env)
+	if err != nil {
+		t.Fatalf("marshal caught-up sync.delta_batch: %v", err)
+	}
+	if !bytes.Contains(wireBytes, []byte(`"deltas":[]`)) {
+		t.Fatalf("expected caught-up sync.delta_batch wire JSON to contain explicit \"deltas\":[], got %s", string(wireBytes))
+	}
+
+	// Non-batch envelopes must still omit "deltas" when empty.
+	okTrue := true
+	rpcWire, err := json.Marshal(proto.RpcEnvelope{ID: "r1", Type: proto.EventRpcResult, OK: &okTrue})
+	if err != nil {
+		t.Fatalf("marshal rpc.result: %v", err)
+	}
+	if bytes.Contains(rpcWire, []byte(`"deltas"`)) {
+		t.Fatalf("non-batch envelope must omit empty deltas, got %s", string(rpcWire))
+	}
+}
+
 
 var _ *ecdh.PrivateKey

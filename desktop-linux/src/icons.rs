@@ -1,15 +1,295 @@
 use crate::theme::parse_hex_rgba_f64;
 use gtk4::cairo;
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::graphene;
 use gtk4::prelude::*;
 use gtk4::DrawingArea;
 use qrcode::QrCode;
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::f64::consts::PI;
 use std::fs::File;
 use std::io::BufWriter;
 use std::path::Path;
 
+/// Lightweight GTK4 widget subclass that blits a cached `gdk::MemoryTexture` directly onto
+/// the GSK `Snapshot` (`GskTextureNode`) instead of creating a `GskCairoNode` and re-parsing
+/// SVG paths or 48-point `powf` geometry on every frame.
+mod cached_paint {
+    use super::*;
+    use gtk4::subclass::prelude::*;
+    use std::cell::Cell;
+
+    pub type TextureResolver = Box<dyn Fn(&gtk4::Widget, i32, i32) -> Option<gdk::MemoryTexture>>;
+
+    #[derive(Default)]
+    pub struct MiloCachedPaintInner {
+        pub content_size: Cell<i32>,
+        pub resolver: RefCell<Option<TextureResolver>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for MiloCachedPaintInner {
+        const NAME: &'static str = "MiloCachedPaint";
+        type Type = MiloCachedPaint;
+        type ParentType = gtk4::Widget;
+    }
+
+    impl ObjectImpl for MiloCachedPaintInner {}
+
+    impl WidgetImpl for MiloCachedPaintInner {
+        fn measure(&self, _orientation: gtk4::Orientation, _for_size: i32) -> (i32, i32, i32, i32) {
+            let s = self.content_size.get().max(0);
+            (s, s, -1, -1)
+        }
+
+        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
+            let obj = self.obj();
+            let w = obj.width();
+            let h = obj.height();
+            if w <= 0 || h <= 0 {
+                return;
+            }
+            let side = w.min(h).max(1);
+            let scale = obj.scale_factor().clamp(1, 4);
+            let tex = {
+                let resolver = self.resolver.borrow();
+                resolver
+                    .as_ref()
+                    .and_then(|f| f(obj.upcast_ref::<gtk4::Widget>(), side, scale))
+            };
+            if let Some(tex) = tex {
+                let ox = ((w - side) as f32) * 0.5;
+                let oy = ((h - side) as f32) * 0.5;
+                snapshot.append_texture(
+                    &tex,
+                    &graphene::Rect::new(ox, oy, side as f32, side as f32),
+                );
+            }
+        }
+    }
+
+    glib::wrapper! {
+        pub struct MiloCachedPaint(ObjectSubclass<MiloCachedPaintInner>)
+            @extends gtk4::Widget,
+            @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+    }
+
+    impl MiloCachedPaint {
+        pub fn new(size: i32, resolver: TextureResolver) -> Self {
+            let obj: Self = glib::Object::new();
+            obj.imp().content_size.set(size.max(1));
+            *obj.imp().resolver.borrow_mut() = Some(resolver);
+            obj.set_valign(gtk4::Align::Center);
+            obj.set_halign(gtk4::Align::Center);
+            obj
+        }
+    }
+}
+
+pub use cached_paint::MiloCachedPaint;
+
+pub(crate) struct BoundedTexCache<K: Eq + std::hash::Hash + Clone> {
+    map: HashMap<K, gdk::MemoryTexture>,
+    order: VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Clone> BoundedTexCache<K> {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(cap.min(256)),
+            order: VecDeque::with_capacity(cap.min(256)),
+            cap: cap.max(1),
+        }
+    }
+
+    pub(crate) fn get_or_insert_with(
+        &mut self,
+        key: K,
+        render: impl FnOnce() -> Option<gdk::MemoryTexture>,
+    ) -> Option<gdk::MemoryTexture> {
+        if let Some(tex) = self.map.get(&key) {
+            return Some(tex.clone());
+        }
+        let tex = render()?;
+        if self.map.len() >= self.cap {
+            while let Some(oldest) = self.order.pop_front() {
+                if self.map.remove(&oldest).is_some() {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, tex.clone());
+        Some(tex)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+/// Rasterizes Cairo drawing commands onto a crisp HiDPI `ImageSurface` and packages the pixels
+/// as a `gdk::MemoryTexture` ready for zero-copy GPU texture upload in GSK.
+pub(crate) fn render_to_memory_texture(
+    logical_size: i32,
+    scale_factor: i32,
+    draw: impl FnOnce(&cairo::Context, f64),
+) -> Option<gdk::MemoryTexture> {
+    let scale = scale_factor.clamp(1, 4);
+    let side = logical_size.max(1);
+    let px = (side * scale).clamp(1, 2048);
+    let mut surface = cairo::ImageSurface::create(cairo::Format::ARgb32, px, px).ok()?;
+    {
+        let cr = cairo::Context::new(&surface).ok()?;
+        cr.scale(scale as f64, scale as f64);
+        draw(&cr, side as f64);
+    }
+    surface.flush();
+    let stride = surface.stride() as usize;
+    let data = surface.data().ok()?;
+    let bytes = glib::Bytes::from(&*data);
+    #[cfg(target_endian = "little")]
+    let fmt = gdk::MemoryFormat::B8g8r8a8Premultiplied;
+    #[cfg(target_endian = "big")]
+    let fmt = gdk::MemoryFormat::A8r8g8b8Premultiplied;
+    Some(gdk::MemoryTexture::new(px, px, fmt, &bytes, stride))
+}
+
+#[inline]
+fn quantize_rgba(r: f64, g: f64, b: f64, a: f64) -> (u8, u8, u8, u8) {
+    let to_u8 = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    (to_u8(r), to_u8(g), to_u8(b), to_u8(a))
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum IconTexKey {
+    Milo {
+        icon: MiloIcon,
+        rgba: (u8, u8, u8, u8),
+        size: i32,
+        scale: i32,
+        lw_tenths: u16,
+    },
+    Provider {
+        kind: ProviderLogoKind,
+        rgba: (u8, u8, u8, u8),
+        size: i32,
+        scale: i32,
+    },
+    Brand {
+        size: i32,
+        scale: i32,
+        is_dark: bool,
+    },
+}
+
+thread_local! {
+    static ICON_TEX_CACHE: RefCell<BoundedTexCache<IconTexKey>> =
+        RefCell::new(BoundedTexCache::new(384));
+}
+
+pub(crate) fn cached_icon_texture(
+    icon: MiloIcon,
+    rgba: (u8, u8, u8, u8),
+    size: i32,
+    scale: i32,
+    line_width: f64,
+) -> Option<gdk::MemoryTexture> {
+    let effective_lw = match icon {
+        MiloIcon::MoreDots | MiloIcon::MoreVertical => line_width.max(2.6),
+        _ => line_width,
+    };
+    let lw_tenths = (effective_lw * 10.0).round().clamp(1.0, 200.0) as u16;
+    let key = IconTexKey::Milo {
+        icon,
+        rgba,
+        size,
+        scale,
+        lw_tenths,
+    };
+    ICON_TEX_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_with(key, || {
+            render_to_memory_texture(size, scale, |cr, side| {
+                let s = side / 24.0;
+                cr.scale(s, s);
+                cr.set_source_rgba(
+                    rgba.0 as f64 / 255.0,
+                    rgba.1 as f64 / 255.0,
+                    rgba.2 as f64 / 255.0,
+                    rgba.3 as f64 / 255.0,
+                );
+                cr.set_line_width(effective_lw);
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.set_line_join(cairo::LineJoin::Round);
+                apply_svg_path(cr, icon.svg_path());
+                if matches!(icon, MiloIcon::Stop) {
+                    let _ = cr.fill();
+                } else {
+                    let _ = cr.stroke();
+                }
+            })
+        })
+    })
+}
+
+fn cached_provider_texture(
+    kind: ProviderLogoKind,
+    rgba: (u8, u8, u8, u8),
+    size: i32,
+    scale: i32,
+) -> Option<gdk::MemoryTexture> {
+    let uses_fg = matches!(kind, ProviderLogoKind::ChatGpt | ProviderLogoKind::OpenCode);
+    let key_rgba = if uses_fg { rgba } else { (0, 0, 0, 0) };
+    let key = IconTexKey::Provider {
+        kind,
+        rgba: key_rgba,
+        size,
+        scale,
+    };
+    ICON_TEX_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_with(key, || {
+            render_to_memory_texture(size, scale, |cr, side| {
+                draw_provider_logo(
+                    cr,
+                    kind,
+                    side,
+                    (
+                        rgba.0 as f64 / 255.0,
+                        rgba.1 as f64 / 255.0,
+                        rgba.2 as f64 / 255.0,
+                        rgba.3 as f64 / 255.0,
+                    ),
+                );
+            })
+        })
+    })
+}
+
+pub(crate) fn cached_brand_emblem_texture(
+    size: i32,
+    scale: i32,
+    is_dark: bool,
+) -> Option<gdk::MemoryTexture> {
+    let key = IconTexKey::Brand {
+        size,
+        scale,
+        is_dark,
+    };
+    ICON_TEX_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_with(key, || {
+            render_to_memory_texture(size, scale, |cr, side| {
+                draw_milo_brand_mark(cr, side, true, is_dark);
+            })
+        })
+    })
+}
+
 /// Full Milo custom 24x24 Lucide-style vector icon set (exact paths from MiloIconData.swift).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[allow(dead_code)]
 pub enum MiloIcon {
     Chat,
@@ -69,6 +349,11 @@ pub enum MiloIcon {
     BranchSplit,
     Laptop,
     BellOff,
+    User,
+    Sliders,
+    Key,
+    SwitchHorizontal,
+    LogIn,
 }
 
 impl MiloIcon {
@@ -85,11 +370,11 @@ impl MiloIcon {
             Self::Voice => "M 2,10 V 13 M 6,6 V 17 M 10,3 V 21 M 14,8 V 15 M 18,5 V 18 M 22,10 V 13",
             Self::Folder => "M 20,20 A 2,2 0 0,0 22,18 V 8 A 2,2 0 0,0 20,6 H 12.1 A 2,2 0 0,1 10.4,5.1 L 9.6,3.9 A 2,2 0 0,0 7.9,3 H 4 A 2,2 0 0,0 2,5 V 18 A 2,2 0 0,0 4,20 Z",
             Self::Sparkle => "M 9.937,15.5 A 2,2 0 0,0 8.5,14.063 L 2.365,12.487 A 0.5,0.5 0 0,1 2.365,11.517 L 8.5,9.94 A 2,2 0 0,0 9.937,8.503 L 11.513,2.368 A 0.5,0.5 0 0,1 12.483,2.368 L 14.06,8.503 A 2,2 0 0,0 15.497,9.94 L 21.632,11.517 A 0.5,0.5 0 0,1 21.632,12.487 L 15.497,14.064 A 2,2 0 0,0 14.06,15.5 L 12.483,21.635 A 0.5,0.5 0 0,1 11.513,21.635 Z",
-            Self::Drawing => "M 21.64,3.64 L 20.36,2.36 A 1.21,1.21 0 0,0 18.64,2.36 L 2.36,18.64 A 1.21,1.21 0 0,0 2.36,20.36 L 3.64,21.64 A 1.21,1.21 0 0,0 5.36,21.64 L 21.64,5.36 A 1.21,1.21 0 0,0 21.64,3.64 Z M 14,7 L 17,10",
+            Self::Drawing => "M 21.64,3.64 L 20.36,2.36 A 1.21,1.21 0 0,0 18.64,2.36 L 2.36,18.64 A 1.21,1.21 0 0,0 2.36,20.36 L 3.64,21.64 A 1.21,1.21 0 0,0 5.36,21.64 L 21.64,5.36 A 1.21,1.21 0 0,0 21.64,3.64 Z M 14,7 L 17,10 M 5,6 V 2 M 3,4 H 7 M 19,18 V 14 M 17,16 H 21",
             Self::Code => "M 18,16 L 22,12 L 18,8 M 6,8 L 2,12 L 6,16 M 14.5,4 L 9.5,20",
             Self::Globe => "M 2,12 a 10,10 0 1,0 20,0 a 10,10 0 1,0 -20,0 M 12,2 A 14.5,14.5 0 0,0 12,22 A 14.5,14.5 0 0,0 12,2 M 2,12 H 22",
             Self::Pin => "M 12,17 V 22 M 9,10.76 A 2,2 0 0,1 7.89,12.55 L 7.11,12.94 A 2,2 0 0,0 6,14.73 V 16 A 1,1 0 0,0 7,17 H 17 A 1,1 0 0,0 18,16 V 14.73 A 2,2 0 0,0 16.89,12.94 L 16.11,12.55 A 2,2 0 0,1 15,10.76 V 7 A 1,1 0 0,1 16,6 A 2,2 0 0,0 16,2 H 8 A 2,2 0 0,0 8,6 A 1,1 0 0,1 9,7 Z",
-            Self::Unpin => "M 2,2 L 22,22 M 12,17 V 22 M 9,9 V 10.76 A 2,2 0 0,1 7.89,12.55 L 7.11,12.94 A 2,2 0 0,0 6,14.73 V 16 A 1,1 0 0,0 7,17 H 17",
+            Self::Unpin => "M 2,2 L 22,22 M 12,17 V 22 M 9,9 V 10.76 A 2,2 0 0,1 7.89,12.55 L 7.11,12.94 A 2,2 0 0,0 6,14.73 V 16 A 1,1 0 0,0 7,17 H 17 M 15,9.34 V 7 A 1,1 0 0,1 16,6 A 2,2 0 0,0 16,2 H 8.89",
             Self::MiniProgram => "M 15,7 A 4,4 0 0,1 15,15 H 12 M 9,17 A 4,4 0 0,1 9,9 H 12 M 9,15 L 15,9",
             Self::Plugin => "M 12,22 V 17 M 9,8 V 2 M 15,8 V 2 M 18,8 V 13 A 4,4 0 0,1 14,17 H 10 A 4,4 0 0,1 6,13 V 8 Z",
             Self::Back => "M 15,18 L 9,12 L 15,6",
@@ -102,7 +387,7 @@ impl MiloIcon {
             Self::ChevronUp => "M 18,15 L 12,9 L 6,15",
             Self::ChevronDown => "M 6,9 L 12,15 L 18,9",
             Self::ChevronRight => "M 9,18 L 15,12 L 9,6",
-            Self::Unlink => "M 18.84,12.25 L 20.56,10.53 A 5,5 0 0,0 13.49,3.46 L 11.77,5.18 M 5.16,11.75 L 3.44,13.47 A 5,5 0 0,0 10.51,20.54 L 12.23,18.82",
+            Self::Unlink => "M 18.84,12.25 L 20.56,10.53 A 5,5 0 0,0 13.49,3.46 L 11.77,5.18 M 5.16,11.75 L 3.44,13.47 A 5,5 0 0,0 10.51,20.54 L 12.23,18.82 M 8,2 V 5 M 2,8 H 5 M 16,19 V 22 M 19,16 H 22",
             Self::Users => "M 16,21 V 19 A 4,4 0 0,0 12,15 H 6 A 4,4 0 0,0 2,19 V 21 M 5,7 a 4,4 0 1,0 8,0 a 4,4 0 1,0 -8,0 M 22,21 V 19 A 4,4 0 0,0 19,15.13 M 16,3.13 A 4,4 0 0,1 16,10.87",
             Self::Copy => "M 10,8 H 20 A 2,2 0 0,1 22,10 V 20 A 2,2 0 0,1 20,22 H 10 A 2,2 0 0,1 8,20 V 10 A 2,2 0 0,1 10,8 Z M 4,16 C 2.9,16 2,15.1 2,14 V 4 C 2,2.9 2.9,2 4,2 H 14 C 15.1,2 16,2.9 16,4",
             Self::Fork => "M 6,3 V 15 M 15,6 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 3,18 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 18,9 A 9,9 0 0,1 9,18",
@@ -112,7 +397,7 @@ impl MiloIcon {
             Self::Trash => "M 3,6 H 21 M 19,6 V 20 A 2,2 0 0,1 17,22 H 7 A 2,2 0 0,1 5,20 V 6 M 8,6 V 4 A 2,2 0 0,1 10,2 H 14 A 2,2 0 0,1 16,4 V 6 M 10,11 V 17 M 14,11 V 17",
             Self::Share => "M 15,5 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 3,12 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 15,19 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 8.59,13.51 L 15.42,17.49 M 15.41,6.51 L 8.59,10.49",
             Self::Reply => "M 9,14 L 4,9 L 9,4 M 20,20 V 13 A 4,4 0 0,0 16,9 H 4",
-            Self::Stop => "M 6,6 H 18 V 18 H 6 Z",
+            Self::Stop => "M 6,8 A 2,2 0 0,1 8,6 H 16 A 2,2 0 0,1 18,8 V 16 A 2,2 0 0,1 16,18 H 8 A 2,2 0 0,1 6,16 Z",
             Self::Zap => "M 4,14 A 1,1 0 0,1 3.22,12.37 L 13.22,2.37 A 0.5,0.5 0 0,1 14.08,2.93 L 12.16,9.72 A 1,1 0 0,0 13.12,11 H 20 A 1,1 0 0,1 20.78,12.63 L 10.78,22.63 A 0.5,0.5 0 0,1 9.92,22.07 L 11.84,15.28 A 1,1 0 0,0 10.88,14 Z",
             Self::Clock => "M 3,12 a 9,9 0 1,0 18,0 a 9,9 0 1,0 -18,0 M 12,7 V 12 L 15.5,14",
             Self::Play => "M 6,4 L 20,12 L 6,20 Z",
@@ -130,101 +415,207 @@ impl MiloIcon {
             Self::ListFilter => "M 3,6 H 21 M 7,12 H 17 M 10,18 H 14",
             Self::BranchSplit => "M 3,12 H 9.5 L 14.5,7 H 20 M 17,4 L 20,7 L 17,10 M 9.5,12 L 14.5,17 H 20 M 17,14 L 20,17 L 17,20",
             Self::Laptop => "M 4,6 A 2,2 0 0,1 6,4 H 18 A 2,2 0 0,1 20,6 V 16 H 4 Z M 2,19 H 22",
-            Self::BellOff => "M 8.7,3 A 6,6 0 0,1 18,8 C 18,11.09 18.83,13.06 19.65,14.23 M 17,17 H 4 C 5.5,15.5 6,13.5 6,8 A 6,6 0 0,1 6.3,6.1 M 2,2 L 22,22",
+            Self::BellOff => "M 8.7,3 A 6,6 0 0,1 18,8 C 18,11.09 18.83,13.06 19.65,14.23 M 17,17 H 4 C 5.5,15.5 6,13.5 6,8 A 6,6 0 0,1 6.3,6.1 M 10.3,21 A 1.94,1.94 0 0,0 13.7,21 M 2,2 L 22,22",
+            Self::User => "M 20,21 V 19 A 4,4 0 0,0 16,15 H 8 A 4,4 0 0,0 4,19 V 21 M 8,7 a 4,4 0 1,0 8,0 a 4,4 0 1,0 -8,0",
+            Self::Sliders => "M 4,7 H 10 M 14,7 H 20 M 10,7 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0 M 4,17 H 12 M 16,17 H 20 M 12,17 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0",
+            Self::Key => "M 21,2 L 19,4 M 11.39,11.61 A 5.5,5.5 0 1,1 7.78,7.78 A 5.5,5.5 0 0,1 11.39,11.61 Z M 11.39,11.61 L 15.5,7.5 M 15.5,7.5 L 18.5,10.5 M 18,5 L 21,8",
+            Self::SwitchHorizontal => "M 16,3 L 20,7 L 16,11 M 20,7 H 4 M 8,21 L 4,17 L 8,13 M 4,17 H 20",
+            Self::LogIn => "M 15,3 H 19 A 2,2 0 0,1 21,5 V 19 A 2,2 0 0,1 19,21 H 15 M 10,17 L 15,12 L 10,7 M 15,12 H 3",
         }
     }
 }
 
-/// Creates a crisp HiDPI Cairo-backed icon widget using the exact Milo vector path.
-pub fn icon_widget(icon: MiloIcon, size: i32, color_hex: Option<&str>, line_width: f64) -> DrawingArea {
-    let area = DrawingArea::new();
-    area.set_content_width(size);
-    area.set_content_height(size);
-    area.set_valign(gtk4::Align::Center);
-    area.set_halign(gtk4::Align::Center);
-    let override_color = color_hex.map(|s| s.to_string());
-    area.set_draw_func(move |w, cr, width, height| {
-        let side = (width.min(height) as f64).max(1.0);
-        let ox = (width as f64 - side) * 0.5;
-        let oy = (height as f64 - side) * 0.5;
-        let _ = cr.save();
-        cr.translate(ox, oy);
-        let scale = side / 24.0;
-        cr.scale(scale, scale);
-
-        if let Some(ref hex) = override_color {
-            let (r, g, b, a) = parse_hex_rgba_f64(hex);
-            cr.set_source_rgba(r, g, b, a);
-        } else {
-            let rgba = w.color();
-            cr.set_source_rgba(
-                rgba.red() as f64,
-                rgba.green() as f64,
-                rgba.blue() as f64,
-                rgba.alpha() as f64,
-            );
-        }
-        cr.set_line_width(line_width);
-        cr.set_line_cap(cairo::LineCap::Round);
-        cr.set_line_join(cairo::LineJoin::Round);
-        apply_svg_path(cr, icon.svg_path());
-        let _ = cr.stroke();
-        let _ = cr.restore();
+/// Creates a crisp HiDPI cached-texture icon widget using the exact Milo vector path.
+pub fn icon_widget(
+    icon: MiloIcon,
+    size: i32,
+    color_hex: Option<&str>,
+    line_width: f64,
+) -> MiloCachedPaint {
+    let fixed_rgba = color_hex.map(|hex| {
+        let (r, g, b, a) = parse_hex_rgba_f64(hex);
+        quantize_rgba(r, g, b, a)
     });
-    area
+    MiloCachedPaint::new(
+        size,
+        Box::new(move |w, side, scale| {
+            let rgba = fixed_rgba.unwrap_or_else(|| {
+                let c = w.color();
+                quantize_rgba(
+                    c.red() as f64,
+                    c.green() as f64,
+                    c.blue() as f64,
+                    c.alpha() as f64,
+                )
+            });
+            cached_icon_texture(icon, rgba, side, scale, line_width)
+        }),
+    )
 }
 
-/// Renders a crisp Provider brand icon (Claude / ChatGPT / Antigravity / DeepSeek).
-pub fn provider_icon_widget(provider: &str, size: i32) -> DrawingArea {
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ProviderLogoKind {
+    Claude,
+    ChatGpt,
+    Antigravity,
+    DeepSeek,
+    Ollama,
+    OpenCode,
+    Custom,
+}
+
+fn draw_provider_logo(cr: &cairo::Context, kind: ProviderLogoKind, side: f64, fg_rgba: (f64, f64, f64, f64)) {
+    let _ = cr.save();
+    match kind {
+        ProviderLogoKind::Claude => {
+            let scale = side / 24.0;
+            cr.scale(scale, scale);
+            let (r, g, b, a) = parse_hex_rgba_f64("#D97757");
+            cr.set_source_rgba(r, g, b, a);
+            apply_svg_path(
+                cr,
+                "m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.3813Z",
+            );
+            let _ = cr.fill();
+        }
+        ProviderLogoKind::ChatGpt => {
+            let scale = side / 24.0;
+            cr.scale(scale, scale);
+            cr.set_source_rgba(fg_rgba.0, fg_rgba.1, fg_rgba.2, fg_rgba.3);
+            apply_svg_path(
+                cr,
+                "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z",
+            );
+            let _ = cr.fill();
+        }
+        ProviderLogoKind::Antigravity => {
+            let scale = side / 17.8;
+            cr.scale(scale, scale);
+            cr.translate(1.1, 1.6);
+            // 4-color brand gradient (green -> blue -> red -> yellow, bottom-left to top-right)
+            let grad = cairo::LinearGradient::new(0.0, 14.5, 15.6, 0.0);
+            let (r1, g1, b1, _) = parse_hex_rgba_f64("#34A853");
+            let (r2, g2, b2, _) = parse_hex_rgba_f64("#4285F4");
+            let (r3, g3, b3, _) = parse_hex_rgba_f64("#EA4335");
+            let (r4, g4, b4, _) = parse_hex_rgba_f64("#FBBC05");
+            grad.add_color_stop_rgb(0.0, r1, g1, b1);
+            grad.add_color_stop_rgb(0.36, r2, g2, b2);
+            grad.add_color_stop_rgb(0.72, r3, g3, b3);
+            grad.add_color_stop_rgb(1.0, r4, g4, b4);
+            let _ = cr.set_source(&grad);
+            apply_svg_path(
+                cr,
+                "M14.0777 13.984C14.945 14.6345 16.2458 14.2008 15.0533 13.0084C11.476 9.53949 12.2349 0 7.79033 0C3.34579 0 4.10461 9.53949 0.527295 13.0084C-0.773543 14.3092 0.635692 14.6345 1.50293 13.984C4.86344 11.7076 4.64663 7.69664 7.79033 7.69664C10.934 7.69664 10.7172 11.7076 14.0777 13.984Z",
+            );
+            let _ = cr.fill();
+        }
+        ProviderLogoKind::DeepSeek => {
+            let scale = side / 24.0;
+            cr.scale(scale, scale);
+            let (r, g, b, a) = parse_hex_rgba_f64("#4D6BFE");
+            cr.set_source_rgba(r, g, b, a);
+            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+            apply_svg_path(
+                cr,
+                "M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 0 1-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 0 0-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 0 1-.465.137 9.597 9.597 0 0 0-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 0 0 1.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588zM11.581 18c-2.089-1.642-3.102-2.183-3.52-2.16-.392.024-.321.471-.235.763.09.288.207.486.371.739.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.167-1.361-.802-2.5-1.86-3.301-3.307-.774-1.393-1.224-2.887-1.298-4.482-.02-.386.093-.522.477-.592a4.696 4.696 0 0 1 1.529-.039c2.132.312 3.946 1.265 5.468 2.774.868.86 1.525 1.887 2.202 2.891.72 1.066 1.494 2.082 2.48 2.914.348.292.625.514.891.677-.802.09-2.14.11-3.054-.614zm1-6.44a.306.306 0 0 1 .415-.287.302.302 0 0 1 .2.288.306.306 0 0 1-.31.307.303.303 0 0 1-.304-.308zm3.11 1.596c-.2.081-.399.151-.59.16a1.245 1.245 0 0 1-.798-.254c-.274-.23-.47-.358-.552-.758a1.73 1.73 0 0 1 .016-.588c.07-.327-.008-.537-.239-.727-.187-.156-.426-.199-.688-.199a.559.559 0 0 1-.254-.078.253.253 0 0 1-.167-.373.252.252 0 0 1 .247-.145c.422.02.793.18 1.077.416.27.227.424.512.355.879-.043.23.031.39.215.543.164.137.36.196.567.195.27-.004.53-.086.778-.204a.255.255 0 0 1 .324.11.253.253 0 0 1-.09.336z",
+            );
+            let _ = cr.fill();
+        }
+        ProviderLogoKind::Ollama => {
+            let scale = side / 24.0;
+            cr.scale(scale, scale);
+            let (r, g, b, a) = parse_hex_rgba_f64("#0F766E");
+            cr.set_source_rgba(r, g, b, a);
+            // Draw head + ears first, then punch eyes using EvenOdd on a combined path
+            let add_ellipse = |cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64| {
+                let cx = x + w * 0.5;
+                let cy = y + h * 0.5;
+                let rx = w * 0.5;
+                let ry = h * 0.5;
+                let k = 0.552_284_749_8;
+                cr.new_sub_path();
+                cr.move_to(cx + rx, cy);
+                cr.curve_to(cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry);
+                cr.curve_to(cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy);
+                cr.curve_to(cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry);
+                cr.curve_to(cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy);
+                cr.close_path();
+            };
+            // Ears first (solid), then head with EvenOdd eye cutouts so ears never cut into head
+            add_ellipse(cr, 5.5, 2.5, 4.0, 5.5);
+            add_ellipse(cr, 14.5, 2.5, 4.0, 5.5);
+            let _ = cr.fill();
+            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+            rounded_rect_path(cr, 4.0, 6.0, 16.0, 14.0, 7.0);
+            add_ellipse(cr, 8.2, 11.2, 2.2, 2.2);
+            add_ellipse(cr, 13.6, 11.2, 2.2, 2.2);
+            let _ = cr.fill();
+        }
+        ProviderLogoKind::OpenCode => {
+            let scale = side / 24.0;
+            cr.scale(scale, scale);
+            cr.set_source_rgba(fg_rgba.0, fg_rgba.1, fg_rgba.2, fg_rgba.3);
+            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+            cr.rectangle(3.0, 3.0, 18.0, 18.0);
+            cr.rectangle(6.5, 6.5, 11.0, 11.0);
+            cr.rectangle(9.2, 9.2, 5.6, 5.6);
+            let _ = cr.fill();
+        }
+        ProviderLogoKind::Custom => {
+            let scale = side / 24.0;
+            cr.scale(scale, scale);
+            let (r, g, b, a) = parse_hex_rgba_f64("#6D28D9");
+            cr.set_source_rgba(r, g, b, a);
+            cr.set_fill_rule(cairo::FillRule::EvenOdd);
+            cr.move_to(12.0, 2.0);
+            cr.line_to(21.0, 7.0);
+            cr.line_to(21.0, 17.0);
+            cr.line_to(12.0, 22.0);
+            cr.line_to(3.0, 17.0);
+            cr.line_to(3.0, 7.0);
+            cr.close_path();
+            cr.new_sub_path();
+            cr.arc(12.0, 12.0, 3.0, 0.0, 2.0 * PI);
+            let _ = cr.fill();
+        }
+    }
+    let _ = cr.restore();
+}
+
+/// Renders a crisp Provider brand icon (Claude / ChatGPT / Antigravity / DeepSeek / Ollama / OpenCode / Custom).
+pub fn provider_icon_widget(provider: &str, size: i32) -> MiloCachedPaint {
     let p = provider.to_lowercase();
-    let (svg, viewbox, hex) = if p.contains("claude") {
-        (
-            "m4.7144 15.9555 4.7174-2.6471.079-.2307-.079-.1275h-.2307l-.7893-.0486-2.6956-.0729-2.3375-.0971-2.2646-.1214-.5707-.1215-.5343-.7042.0546-.3522.4797-.3218.686.0608 1.5179.1032 2.2767.1578 1.6514.0972 2.4468.255h.3886l.0546-.1579-.1336-.0971-.1032-.0972L6.973 9.8356l-2.55-1.6879-1.3356-.9714-.7225-.4918-.3643-.4614-.1578-1.0078.6557-.7225.8803.0607.2246.0607.8925.686 1.9064 1.4754 2.4893 1.8336.3643.3035.1457-.1032.0182-.0728-.164-.2733-1.3539-2.4467-1.445-2.4893-.6435-1.032-.17-.6194c-.0607-.255-.1032-.4674-.1032-.7285L6.287.1335 6.6997 0l.9957.1336.419.3642.6192 1.4147 1.0018 2.2282 1.5543 3.0296.4553.8985.2429.8318.091.255h.1579v-.1457l.1275-1.706.2368-2.0947.2307-2.6957.0789-.7589.3764-.9107.7468-.4918.5828.2793.4797.686-.0668.4433-.2853 1.8517-.5586 2.9021-.3643 1.9429h.2125l.2429-.2429.9835-1.3053 1.6514-2.0643.7286-.8196.85-.9046.5464-.4311h1.0321l.759 1.1293-.34 1.1657-1.0625 1.3478-.8804 1.1414-1.2628 1.7-.7893 1.36.0729.1093.1882-.0183 2.8535-.607 1.5421-.2794 1.8396-.3157.8318.3886.091.3946-.3278.8075-1.967.4857-2.3072.4614-3.4364.8136-.0425.0304.0486.0607 1.5482.1457.6618.0364h1.621l3.0175.2247.7892.522.4736.6376-.079.4857-1.2142.6193-1.6393-.3886-3.825-.9107-1.3113-.3279h-.1822v.1093l1.0929 1.0686 2.0035 1.8092 2.5075 2.3314.1275.5768-.3218.4554-.34-.0486-2.2039-1.6575-.85-.7468-1.9246-1.621h-.1275v.17l.4432.6496 2.3436 3.5214.1214 1.0807-.17.3521-.6071.2125-.6679-.1214-1.3721-1.9246L14.38 17.959l-1.1414-1.9428-.1397.079-.674 7.2552-.3156.3703-.7286.2793-.6071-.4614-.3218-.7468.3218-1.4753.3886-1.9246.3157-1.53.2853-1.9004.17-.6314-.0121-.0425-.1397.0182-1.4328 1.9672-2.1796 2.9446-1.7243 1.8456-.4128.164-.7164-.3704.0667-.6618.4008-.5889 2.386-3.0357 1.4389-1.882.929-1.0868-.0062-.1579h-.0546l-6.3385 4.3813Z",
-            24.0,
-            "#D97757",
-        )
+    let kind = if p.contains("claude") {
+        ProviderLogoKind::Claude
     } else if p.contains("chatgpt") || p.contains("openai") || p.contains("codex") {
-        (
-            "M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z",
-            24.0,
-            "#10A37F",
-        )
+        ProviderLogoKind::ChatGpt
     } else if p.contains("antigravity") || p.contains("gemini") {
-        (
-            "M14.0777 13.984C14.945 14.6345 16.2458 14.2008 15.0533 13.0084C11.476 9.53949 12.2349 0 7.79033 0C3.34579 0 4.10461 9.53949 0.527295 13.0084C-0.773543 14.3092 0.635692 14.6345 1.50293 13.984C4.86344 11.7076 4.64663 7.69664 7.79033 7.69664C10.934 7.69664 10.7172 11.7076 14.0777 13.984Z",
-            16.0,
-            "#4F86F7",
-        )
+        ProviderLogoKind::Antigravity
     } else if p.contains("deepseek") {
-        (
-            "M23.748 4.482c-.254-.124-.364.113-.512.234-.051.039-.094.09-.137.136-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.156-.708-.311-.955-.65-.172-.241-.219-.51-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.093.172.187.129.323-.082.28-.18.552-.266.833-.055.179-.137.217-.329.14a5.526 5.526 0 0 1-1.736-1.18c-.857-.828-1.631-1.742-2.597-2.458a11.365 11.365 0 0 0-.689-.471c-.985-.957.13-1.743.388-1.836.27-.098.093-.432-.779-.428-.872.004-1.67.295-2.687.684a3.055 3.055 0 0 1-.465.137 9.597 9.597 0 0 0-2.883-.102c-1.885.21-3.39 1.102-4.497 2.623C.082 8.606-.231 10.684.152 12.85c.403 2.284 1.569 4.175 3.36 5.653 1.858 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.133-.284 4.994-1.86.47.234.962.327 1.78.397.63.059 1.236-.03 1.705-.128.735-.156.684-.837.419-.961-2.155-1.004-1.682-.595-2.113-.926 1.096-1.296 2.746-2.642 3.392-7.003.05-.347.007-.565 0-.845-.004-.17.035-.237.23-.256a4.173 4.173 0 0 0 1.545-.475c1.396-.763 1.96-2.015 2.093-3.517.02-.23-.004-.467-.247-.588z",
-            24.0,
-            "#4D6BFE",
-        )
+        ProviderLogoKind::DeepSeek
+    } else if p.contains("ollama") {
+        ProviderLogoKind::Ollama
+    } else if p.contains("opencode") {
+        ProviderLogoKind::OpenCode
+    } else if p.contains("custom") || p.contains("自定义") {
+        ProviderLogoKind::Custom
     } else {
         return icon_widget(MiloIcon::Sparkle, size, None, 1.8);
     };
 
-    let area = DrawingArea::new();
-    area.set_content_width(size);
-    area.set_content_height(size);
-    area.set_valign(gtk4::Align::Center);
-    area.set_halign(gtk4::Align::Center);
-    area.set_draw_func(move |_w, cr, width, height| {
-        let side = (width.min(height) as f64).max(1.0);
-        let ox = (width as f64 - side) * 0.5;
-        let oy = (height as f64 - side) * 0.5;
-        let _ = cr.save();
-        cr.translate(ox, oy);
-        let scale = side / viewbox;
-        cr.scale(scale, scale);
-        let (r, g, b, a) = parse_hex_rgba_f64(hex);
-        cr.set_source_rgba(r, g, b, a);
-        apply_svg_path(cr, svg);
-        let _ = cr.fill();
-        let _ = cr.restore();
-    });
-    area
+    MiloCachedPaint::new(
+        size,
+        Box::new(move |w, side, scale| {
+            let c = w.color();
+            let rgba = quantize_rgba(
+                c.red() as f64,
+                c.green() as f64,
+                c.blue() as f64,
+                c.alpha() as f64,
+            );
+            cached_provider_texture(kind, rgba, side, scale)
+        }),
+    )
 }
 
 /// Renders the Milo context/quota circular ring gauge in Cairo.
@@ -260,7 +651,7 @@ pub fn ring_gauge_widget(fraction: f64, size: i32, color_hex: &str, track_rgba: 
     area
 }
 
-/// Renders a crisp QR code in Cairo for mobile pairing.
+/// Renders a crisp pixel-snapped QR code in Cairo for mobile pairing (4-module quiet zone, zero AA bleed).
 pub fn qr_code_widget(data: &str, size: i32) -> DrawingArea {
     let area = DrawingArea::new();
     area.set_content_width(size);
@@ -268,29 +659,51 @@ pub fn qr_code_widget(data: &str, size: i32) -> DrawingArea {
     let encoded = QrCode::new(data.as_bytes()).ok();
     area.set_draw_func(move |_w, cr, width, height| {
         let side = (width.min(height) as f64).max(1.0);
-        let ox = (width as f64 - side) * 0.5;
-        let oy = (height as f64 - side) * 0.5;
+        let ox = ((width as f64 - side) * 0.5).floor();
+        let oy = ((height as f64 - side) * 0.5).floor();
 
-        // Crisp white porcelain background with rounded corners
-        rounded_rect_path(cr, ox, oy, side, side, 12.0);
+        // Crisp white porcelain card with subtle border so it remains clearly framed on light themes
+        rounded_rect_path(cr, ox + 0.5, oy + 0.5, side - 1.0, side - 1.0, 12.0);
         cr.set_source_rgb(1.0, 1.0, 1.0);
-        let _ = cr.fill();
+        let _ = cr.fill_preserve();
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.08);
+        cr.set_line_width(1.0);
+        let _ = cr.stroke();
 
         if let Some(ref qr) = encoded {
-            let qr_w = qr.width();
-            let quiet = 3.0;
-            let cell = side / (qr_w as f64 + quiet * 2.0);
+            let qr_w = qr.width() as f64;
+            let quiet = 4.0_f64;
+            let total_modules = qr_w + quiet * 2.0;
+            let cell = (side / total_modules).floor().max(1.0);
+            let drawn = qr_w * cell;
+            let start_x = ox + ((side - drawn) * 0.5).floor();
+            let start_y = oy + ((side - drawn) * 0.5).floor();
+
+            let _ = cr.save();
+            cr.set_antialias(cairo::Antialias::None);
             cr.set_source_rgb(0.07, 0.075, 0.10);
-            for y in 0..qr_w {
-                for x in 0..qr_w {
+            for y in 0..qr.width() {
+                for x in 0..qr.width() {
                     if qr[(x, y)] == qrcode::Color::Dark {
-                        let rx = ox + (x as f64 + quiet) * cell;
-                        let ry = oy + (y as f64 + quiet) * cell;
-                        cr.rectangle(rx, ry, cell + 0.35, cell + 0.35);
+                        let rx = start_x + (x as f64) * cell;
+                        let ry = start_y + (y as f64) * cell;
+                        cr.rectangle(rx, ry, cell, cell);
                     }
                 }
             }
             let _ = cr.fill();
+            let _ = cr.restore();
+        } else {
+            // Clean fallback placeholder when payload exceeds QR capacity or fails encoding
+            let inset = side * 0.22;
+            cr.set_source_rgba(0.45, 0.45, 0.50, 0.45);
+            cr.set_line_width(2.0);
+            cr.set_line_cap(cairo::LineCap::Round);
+            cr.move_to(ox + inset, oy + inset);
+            cr.line_to(ox + side - inset, oy + side - inset);
+            cr.move_to(ox + side - inset, oy + inset);
+            cr.line_to(ox + inset, oy + side - inset);
+            let _ = cr.stroke();
         }
     });
     area
@@ -419,22 +832,11 @@ pub fn draw_milo_brand_mark(cr: &cairo::Context, size: f64, include_squircle_bg:
     let _ = cr.restore();
 }
 
-pub fn brand_emblem_widget(size: i32, is_dark: bool) -> DrawingArea {
-    let area = DrawingArea::new();
-    area.set_content_width(size);
-    area.set_content_height(size);
-    area.set_valign(gtk4::Align::Center);
-    area.set_halign(gtk4::Align::Center);
-    area.set_draw_func(move |_w, cr, width, height| {
-        let side = (width.min(height) as f64).max(1.0);
-        let ox = (width as f64 - side) * 0.5;
-        let oy = (height as f64 - side) * 0.5;
-        let _ = cr.save();
-        cr.translate(ox, oy);
-        draw_milo_brand_mark(cr, side, true, is_dark);
-        let _ = cr.restore();
-    });
-    area
+pub fn brand_emblem_widget(size: i32, is_dark: bool) -> MiloCachedPaint {
+    MiloCachedPaint::new(
+        size,
+        Box::new(move |_w, side, scale| cached_brand_emblem_texture(side, scale, is_dark)),
+    )
 }
 
 /// Exports the Milo Grokbot app icon as a crisp PNG directly using Cairo + png crate.
@@ -940,5 +1342,66 @@ mod tests {
         // Left eye center (108, 126): white on obsidian vs obsidian on porcelain
         assert!(sample_luma(&mut light, 108, 126) > 0.90);
         assert!(sample_luma(&mut dark, 108, 126) < 0.18);
+    }
+
+    #[test]
+    fn provider_logos_render_deepseek_evenodd_and_new_brands() {
+        let size = 96;
+        // DeepSeek whale eye/belly uses EvenOdd cutouts over transparent canvas
+        let mut ds = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).unwrap();
+        {
+            let cr = cairo::Context::new(&ds).unwrap();
+            draw_provider_logo(&cr, ProviderLogoKind::DeepSeek, size as f64, (0.1, 0.1, 0.1, 1.0));
+        }
+        // Whale body near (x=36, y=40) should be colored (alpha > 0); inner belly cutout near (24, 52) is punched out
+        ds.flush();
+        let stride = ds.stride() as usize;
+        let data = ds.data().unwrap();
+        let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+        assert!(alpha_at(48, 48) > 200, "DeepSeek whale body should be filled");
+        assert_eq!(alpha_at(24, 52), 0, "DeepSeek whale belly cutout should be transparent via EvenOdd");
+        assert!(alpha_at(56, 48) < 32, "DeepSeek whale cheek/eye cutout should be transparent via EvenOdd");
+
+        // Ollama, OpenCode, Custom should all render non-empty alpha without panic
+        for kind in [
+            ProviderLogoKind::Ollama,
+            ProviderLogoKind::OpenCode,
+            ProviderLogoKind::Custom,
+            ProviderLogoKind::Antigravity,
+        ] {
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                draw_provider_logo(&cr, kind, size as f64, (0.1, 0.1, 0.1, 1.0));
+            }
+            surf.flush();
+            let buf = surf.data().unwrap();
+            let non_zero = buf.chunks_exact(4).filter(|px| px[3] > 128).count();
+            assert!(non_zero > 200, "Provider logo should draw visible pixels");
+        }
+    }
+
+    #[test]
+    fn cached_icon_textures_hit_cache_and_scale_hidpi() {
+        let t1 = cached_icon_texture(MiloIcon::Sparkle, (13, 13, 13, 255), 16, 1, 1.8)
+            .expect("1x icon texture");
+        let t1_again = cached_icon_texture(MiloIcon::Sparkle, (13, 13, 13, 255), 16, 1, 1.8)
+            .expect("cached 1x icon texture");
+        assert_eq!(t1.width(), 16);
+        assert_eq!(t1.height(), 16);
+        assert_eq!(t1, t1_again, "Repeat lookup must reuse identical GdkMemoryTexture instance");
+
+        let t2 = cached_icon_texture(MiloIcon::Sparkle, (13, 13, 13, 255), 16, 2, 1.8)
+            .expect("2x HiDPI icon texture");
+        assert_eq!(t2.width(), 32);
+        assert_eq!(t2.height(), 32);
+        assert_ne!(t1, t2);
+
+        // Verify bounded cache eviction
+        let mut small = BoundedTexCache::new(2);
+        let _ = small.get_or_insert_with(1u8, || render_to_memory_texture(8, 1, |_, _| {}));
+        let _ = small.get_or_insert_with(2u8, || render_to_memory_texture(8, 1, |_, _| {}));
+        let _ = small.get_or_insert_with(3u8, || render_to_memory_texture(8, 1, |_, _| {}));
+        assert_eq!(small.len(), 2);
     }
 }

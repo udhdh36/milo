@@ -153,7 +153,7 @@ func (e *Engine) resolveMCPTransport() (bin, base, sock string) {
 		bin = resolveMiloCLIBinary()
 	}
 	if base == "" {
-		if port := e.store.HostInfo().Port; port > 0 {
+		if port := e.store.Port(); port > 0 {
 			base = fmt.Sprintf("http://127.0.0.1:%d", port)
 		}
 	}
@@ -238,8 +238,12 @@ func enabledProviderSet(subs []proto.ProviderSubscription) map[string]bool {
 
 // ListOrchestratorModels returns all enabled provider/model options currently runnable in Milo with live quota status.
 func (e *Engine) ListOrchestratorModels() []OrchestratorModelInfo {
-	snap := e.store.Snapshot()
-	return listOrchestratorModelsFromSnapshot(snap)
+	var partial proto.WorkspaceSyncSnapshot
+	e.store.Read(func(d *store.DiskState) {
+		partial.ModelCatalog = store.CloneModelCatalog(d.ModelCatalog)
+		partial.ProviderSubscriptions = store.CloneProviderSubs(d.ProviderSubscriptions)
+	})
+	return listOrchestratorModelsFromSnapshot(partial)
 }
 
 func listOrchestratorModelsFromSnapshot(snap proto.WorkspaceSyncSnapshot) []OrchestratorModelInfo {
@@ -500,13 +504,18 @@ func truncateRunes(s string, max int) string {
 }
 
 func (e *Engine) lookupSession(sid string) (proto.ChatSession, bool) {
-	snap := e.store.Snapshot()
-	for _, s := range snap.Sessions {
-		if s.ID == sid {
-			return s, true
+	var foundSess proto.ChatSession
+	found := false
+	e.store.Read(func(d *store.DiskState) {
+		for _, s := range d.Sessions {
+			if s.ID == sid {
+				foundSess = store.CloneSession(s)
+				found = true
+				return
+			}
 		}
-	}
-	return proto.ChatSession{}, false
+	})
+	return foundSess, found
 }
 
 func sessionToDelegateResult(s proto.ChatSession) DelegateSubagentResult {
@@ -555,13 +564,14 @@ func sessionToDelegateResult(s proto.ChatSession) DelegateSubagentResult {
 }
 
 func (e *Engine) countRunningChildren(parentID string) int {
-	snap := e.store.Snapshot()
 	n := 0
-	for _, s := range snap.Sessions {
-		if s.ParentSessionID != nil && *s.ParentSessionID == parentID && s.IsRunning {
-			n++
+	e.store.Read(func(d *store.DiskState) {
+		for _, s := range d.Sessions {
+			if s.ParentSessionID != nil && *s.ParentSessionID == parentID && s.IsRunning {
+				n++
+			}
 		}
-	}
+	})
 	return n
 }
 
@@ -1094,15 +1104,19 @@ func (e *Engine) executeDelegatedSubagent(
 		finalText = fmt.Sprintf("子代理执行失败：%v", res.Error)
 	}
 
-	tokUsed := res.InputTokens + res.OutputTokens
-	if tokUsed == 0 && len(finalText) > 0 {
-		tokUsed = (len(prompt) + len(finalText)) / 4
+	recordRunTokenUsage(e.store, res, activeTarget.Provider, activeTarget.Name, prompt, finalText, false)
+	usedProv := res.ProviderUsed
+	if usedProv == "" {
+		usedProv = activeTarget.Provider
 	}
-	e.store.RecordUsage(tokUsed, false, false)
-	e.schedulePostTurnUsageRefresh()
+	e.schedulePostTurnUsageRefresh(usedProv)
 
 	isRepo := gitops.IsGitRepo(workdir)
-	diffFiles, addN, delN := gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+	var diffFiles []proto.ProjectDiffFile
+	var addN, delN int
+	if !childPlanMode && childPerm != "READ_ONLY" && isRepo {
+		diffFiles, addN, delN = gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+	}
 
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {

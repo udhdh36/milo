@@ -17,9 +17,9 @@ import android.widget.TextView
 import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ReasoningOrbitalView
 import com.nexusai.app.core.ReasoningVisualState
 import com.nexusai.app.core.ThemePalette
@@ -314,27 +314,27 @@ internal fun resolveBottomStreamingHint(
     // When a tool card (inline or unified leading trace) is actively running, the card itself is the live indicator.
     if (hasRunningStep && (hasInlineTools || displayedText.isBlank())) return null
     if (displayedText.isBlank()) {
+        // Post-tool synthesis before first prose token arrives
         if (visibleSteps.isNotEmpty()) {
             return if (thinkingRaw.isNotEmpty()) {
-                L("正在整理工具结果并思考…", "Reviewing tool output & thinking…")
+                L("正在整理结果并思考…", "Reviewing output & thinking…")
             } else {
-                L("正在整理工具结果并回复…", "Reviewing tool output & replying…")
+                L("正在整理结果…", "Synthesizing output…")
             }
         }
-        return if (thinkingRaw.isNotEmpty()) {
-            L("正在推进任务并整理回复…", "Working on task and preparing reply…")
-        } else {
-            L("正在推理中…", "Reasoning…")
-        }
+        // Top quiet inline status row already handles initial wait and live thinking — avoid double-stacking!
+        return null
     }
-    if (visibleSteps.isNotEmpty() && !hasRunningStep) {
+    // Only show a calm synthesis hint after mid-text inline tools settle and we are waiting for follow-up prose.
+    if (hasInlineTools && visibleSteps.isNotEmpty() && !hasRunningStep) {
         return if (thinkingRaw.isNotEmpty()) {
             L("正在整理结果并继续思考…", "Processing results & thinking…")
         } else {
-            L("正在整理结果并继续回复…", "Processing results & continuing…")
+            L("正在整理结果…", "Synthesizing…")
         }
     }
-    return L("正在继续生成…", "Continuing response…")
+    // While prose is actively flowing, the streaming text itself is the cleanest indicator — no bouncing footer.
+    return null
 }
 
 internal sealed class TimelineSegment {
@@ -462,7 +462,7 @@ internal fun buildProcessArgsChipsRow(context: Context, args: List<ProcessStepAr
         chip.addView(
             TextView(context).apply {
                 text = arg.key
-                textSize = 10.5f
+                textSize = MiloTypography.BADGE
                 typeface = fontRegular
                 setTextColor(palette.textMuted)
                 includeFontPadding = false
@@ -475,7 +475,7 @@ internal fun buildProcessArgsChipsRow(context: Context, args: List<ProcessStepAr
         chip.addView(
             TextView(context).apply {
                 text = arg.value
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, MiloTypography.BADGE)
                 typeface = Typeface.MONOSPACE
                 setTextColor(palette.textPrimary)
                 includeFontPadding = false
@@ -585,15 +585,12 @@ internal fun populateTimelineStepsInto(
             val badgeBgColor = when {
                 showDanger -> ColorUtils.setAlphaComponent(palette.danger, 40)
                 isStepBlocked || isStepFailed -> ColorUtils.setAlphaComponent(palette.warning, 44)
-                else -> ColorUtils.setAlphaComponent(
-                    if (palette.isDark) 0xFF22C55E.toInt() else 0xFF16A34A.toInt(),
-                    34,
-                )
+                else -> ColorUtils.setAlphaComponent(palette.success, 34)
             }
             val badgeTextColor = when {
                 showDanger -> palette.danger
                 isStepBlocked || isStepFailed -> palette.warning
-                else -> if (palette.isDark) 0xFF4ADE80.toInt() else 0xFF16A34A.toInt()
+                else -> palette.success
             }
             TextView(context).apply {
                 text = when {
@@ -601,7 +598,7 @@ internal fun populateTimelineStepsInto(
                     isStepBlocked || isStepFailed -> "!"
                     else -> "✓"
                 }
-                textSize = 9f
+                textSize = MiloTypography.BADGE
                 typeface = fontSemibold
                 gravity = Gravity.CENTER
                 includeFontPadding = false
@@ -863,7 +860,7 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
 
         headerRow.addView(
             headerOrbital,
-            LayoutParams(dp(14f), dp(14f)).apply { marginEnd = dp(8f) },
+            LayoutParams(dp(12f), dp(12f)).apply { marginEnd = dp(8f) },
         )
         headerRow.addView(
             headerTitleTv,
@@ -878,12 +875,10 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
             LayoutParams(dp(11f), dp(11f)),
         )
         headerRow.setOnClickListener { v ->
-            HapticsEngine.selectionTick(v)
             onToggleExpand?.invoke(boundGroupKey, boundIsExpanded, boundIsLive)
         }
 
         logLinkTv.setOnClickListener { v ->
-            HapticsEngine.selectionTick(v)
             BotSheets.showProcessLogSheet(context, boundAllStepsForSheet, boundThinkingForSheet)
         }
 
@@ -928,22 +923,23 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
         boundIsLive = isLive
         boundIsExpanded = isExpanded
 
-        val cardFill = ColorUtils.blendARGB(
-            palette.bgChat,
-            palette.bgElevated,
-            when {
-                isExpanded -> if (palette.isDark) 0.62f else 0.68f
-                else -> if (palette.isDark) 0.54f else 0.58f
-            },
-        )
+        val cardFill = if (isExpanded) {
+            ColorUtils.blendARGB(
+                palette.bgChat,
+                palette.bgElevated,
+                if (palette.isDark) 0.42f else 0.46f,
+            )
+        } else {
+            0x00000000
+        }
         val cardStroke = when {
-            hasError -> ColorUtils.setAlphaComponent(palette.warning, 105)
-            isLive -> ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 82 else 62)
-            else -> ColorUtils.setAlphaComponent(palette.borderStrong, if (palette.isDark) 135 else 110)
+            hasError -> ColorUtils.setAlphaComponent(palette.warning, 82)
+            isExpanded -> ColorUtils.setAlphaComponent(palette.borderStrong, if (palette.isDark) 96 else 78)
+            else -> 0x00000000
         }
         cardBgDrawable.setColor(cardFill)
-        cardBgDrawable.setStroke(dp(0.6f).coerceAtLeast(1), cardStroke)
-        headerBodyDivider.setBackgroundColor(ColorUtils.setAlphaComponent(palette.border, 180))
+        cardBgDrawable.setStroke(if (cardStroke == 0) 0 else dp(0.55f).coerceAtLeast(1), cardStroke)
+        headerBodyDivider.setBackgroundColor(ColorUtils.setAlphaComponent(palette.border, 120))
 
         val visualState = when {
             isLive -> ReasoningVisualState.STREAMING

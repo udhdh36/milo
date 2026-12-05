@@ -7,12 +7,9 @@ public struct BotWorkspaceView: View {
     @Environment(\.controlActiveState) private var controlActiveState
     @Bindable public var store: AppStore
 
-    @State private var showModelPopover = false
-    @State private var showPlusPopover = false
     @State private var showMorePopover = false
     @State private var showDiscussionModePopover = false
     @State private var showMiniProgramPopover = false
-    @State private var showMentionTray = false
 
     @State private var showQueueSheet = false
     @State private var showForwardSheet = false
@@ -22,12 +19,8 @@ public struct BotWorkspaceView: View {
     @State private var confirmClearMessages = false
     @State private var confirmDeleteMulti = false
 
-    @State private var draftText = ""
-    @State private var draftSyncTask: Task<Void, Never>? = nil
-    @State private var syncedScopeKey = ""
     @State private var isDropTargeted = false
     @State private var lightboxRequest: AttachmentLightboxRequest? = nil
-    @State private var botPasteCoordinator = MiloPasteKeyCoordinator()
 
     @State private var newTopicTitle = ""
     @State private var newTopicSoul = ""
@@ -47,7 +40,6 @@ public struct BotWorkspaceView: View {
     @State private var botJumpSeq: Int = 0
     @State private var botJumpRequest: MiloVirtualScrollJump? = nil
     @State private var botSendScrollTrigger: Int = 0
-    @State private var dismissedMentionHintBubbleId: String? = nil
     @State private var headerAvatarBurst: BotAvatarBurstTrigger? = nil
     @State private var headerBurstSeq: Int = 0
     @State private var headerPunctuationPulse: BotAvatarPunctuationPulse? = nil
@@ -56,9 +48,10 @@ public struct BotWorkspaceView: View {
     @State private var lastObservedLiveAction: BotAvatarAction? = nil
     @State private var lastObservedLiveEye: BotAvatarEyeStyle? = nil
     @State private var lastStreamedBubbleId: String? = nil
-    @State private var lastStreamedTextLen: Int = 0
+    @State private var lastStreamedTextUTF8Len: Int = 0
     @State private var botComposerFocusTrigger: Int = 0
-    @State private var isBotComposerFocusedState: Bool = false
+    @State private var quickPromptInjectSeq: Int = 0
+    @State private var quickPromptInjectText: String = ""
 
     public init(store: AppStore) {
         self.store = store
@@ -111,26 +104,203 @@ public struct BotWorkspaceView: View {
                     botTopicOrSideBar(conv: conv)
                 }
 
-                botMessageFeed(conv: conv, messages: messages)
+                let convId = conv.id
+                let convBotId = conv.botId
+                BotMessageFeedView(
+                    palette: palette,
+                    convId: convId,
+                    convKind: conv.kind,
+                    convTitle: conv.title,
+                    convBotId: convBotId,
+                    convMemberBotIds: conv.memberBotIds,
+                    convActiveSideChatId: conv.activeSideChatId,
+                    convRunState: conv.runState,
+                    scopeKey: botScopeKey(conv),
+                    messages: messages,
+                    bots: state.bots,
+                    miniPrograms: state.miniPrograms,
+                    activeJumpBubbleId: activeJumpBubbleId,
+                    pendingJump: state.pendingBotJumpBubbleId,
+                    multiSelectMode: multiSelectMode,
+                    selectedBubbleIds: selectedBubbleIds,
+                    codeWordWrap: state.codeWordWrap,
+                    fontScale: state.chatFontScale,
+                    languageRaw: MiloL10n.current.rawValue,
+                    scrollToBottomTrigger: botSendScrollTrigger &+ store.botEntryScrollSeq,
+                    jumpRequest: botJumpRequest,
+                    onToggleSelect: { bubbleId in
+                        if selectedBubbleIds.contains(bubbleId) { selectedBubbleIds.remove(bubbleId) }
+                        else { selectedBubbleIds.insert(bubbleId) }
+                    },
+                    onOpenProfile: { botId in
+                        store.openBotProfile(botId)
+                    },
+                    onCopyText: { bubble in
+                        copyToClipboard(store.botBubblePlainText(bubble), toast: L("已复制到剪贴板", "Copied to clipboard"))
+                    },
+                    onCopyCode: { snippet in
+                        copyToClipboard(snippet, toast: L("已复制代码", "Code copied"))
+                    },
+                    onReplyQuote: { bubble, senderName in
+                        replyQuote = BotReplyQuote(
+                            bubbleId: bubble.id,
+                            senderName: senderName,
+                            excerpt: String(store.botBubblePlainText(bubble).prefix(56))
+                        )
+                        botComposerFocusTrigger += 1
+                    },
+                    onJumpToBubble: { targetId in
+                        triggerBotJump(to: targetId)
+                    },
+                    onForwardSingle: { bubbleId in
+                        selectedBubbleIds = [bubbleId]
+                        forwardTargets = []
+                        forwardNote = ""
+                        forwardMerged = false
+                        showForwardSheet = true
+                    },
+                    onDistillToMemory: { rawText in
+                        if store.distillSideChatBubbleToMemory(convBotId, rawText: rawText) {
+                            store.showToast(L("已写入该 Bot 的 MEMORY.md", "Saved to this bot's MEMORY.md"))
+                        } else {
+                            store.showToast(L("该条记忆已存在", "Memory item already exists"))
+                        }
+                    },
+                    onEnterMultiSelect: { bubbleId in
+                        multiSelectMode = true
+                        selectedBubbleIds = [bubbleId]
+                    },
+                    onDeleteBubble: { bubbleId in
+                        _ = store.deleteBotBubbles(convId, bubbleIds: [bubbleId])
+                        store.showToast(L("已删除该条消息", "Deleted message"))
+                    },
+                    onResendFailed: { bubbleId in
+                        store.resendFailedBotBubble(convId, bubbleId: bubbleId)
+                    },
+                    onRetryReply: { bubbleId in
+                        store.retryBotReply(convId, bubbleId: bubbleId)
+                    },
+                    onToggleProcess: { bubbleId in
+                        store.toggleProcessExpanded(convId, bubbleId: bubbleId)
+                    },
+                    onToggleReaction: { bubble, emoji in
+                        let alreadyUserReacted = bubble.reactions.contains { $0.isFromUser && $0.emoji == emoji }
+                        store.toggleBotBubbleReaction(convId, bubbleId: bubble.id, emoji: emoji)
+                        if !alreadyUserReacted && !bubble.isFromUser && ["👍", "❤️", "🔥"].contains(emoji) {
+                            fireHeaderAvatarBurst(emoji == "❤️" ? .loveSwoon : .giggleShiver, durationSec: 1.85)
+                        }
+                    },
+                    onResolveApproval: { bubbleId, approve in
+                        store.resolveBotApproval(convId, bubbleId: bubbleId, approve: approve)
+                    },
+                    onAnswerQuestion: { bubbleId, opt in
+                        store.answerBotQuestion(convId, bubbleId: bubbleId, option: opt)
+                    },
+                    onResolveTakeover: { bubbleId in
+                        store.resolveBotTakeover(convId, bubbleId: bubbleId)
+                    },
+                    onDismissTakeover: { bubbleId in
+                        store.dismissBotTakeover(convId, bubbleId: bubbleId)
+                    },
+                    onOpenBrowserTakeover: { bubbleId, senderName, tk in
+                        let sid = (tk.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                            ?? (convBotId.isEmpty ? convId : convBotId)
+                        activeBrowserTakeover = DesktopBrowserTakeoverContext(
+                            id: "\(bubbleId)_\(sid)",
+                            conversationId: convId,
+                            bubbleId: bubbleId,
+                            sessionId: sid,
+                            botName: senderName,
+                            title: tk.title,
+                            initialUrl: tk.pageUrl ?? "",
+                            previewBase64: tk.previewBase64
+                        )
+                    },
+                    onQuoteDiffFollowUp: { bubbleId, senderName, diff in
+                        let firstFile = diff.files.first?.path ?? L("改动", "changes")
+                        replyQuote = BotReplyQuote(
+                            bubbleId: bubbleId,
+                            senderName: senderName,
+                            excerpt: "\(diff.summary) (\(firstFile))"
+                        )
+                        botComposerFocusTrigger += 1
+                    },
+                    onQuoteDiffFile: { bubbleId, senderName, file in
+                        replyQuote = BotReplyQuote(
+                            bubbleId: bubbleId,
+                            senderName: senderName,
+                            excerpt: L("文件 \(file.path) (+\(file.additions)/-\(file.deletions))", "File \(file.path) (+\(file.additions)/-\(file.deletions))")
+                        )
+                        botComposerFocusTrigger += 1
+                    },
+                    onOpenAttachment: { bubbleAttachments, att in
+                        let siblings = bubbleAttachments.isEmpty ? [att] : bubbleAttachments
+                        let idx = siblings.firstIndex(where: { $0.id == att.id }) ?? 0
+                        lightboxRequest = AttachmentLightboxRequest(attachments: siblings, initialIndex: idx)
+                    },
+                    onOpenMiniProgram: { mp in
+                        store.openMiniProgram(mp)
+                    },
+                    onOpenForwardRecord: { fw in
+                        viewingForwardRecord = fw
+                    },
+                    onPickQuickPrompt: { prompt in
+                        quickPromptInjectText = prompt
+                        quickPromptInjectSeq &+= 1
+                        botComposerFocusTrigger &+= 1
+                    },
+                    onHandlePendingJump: { jumpId, asyncClear in
+                        triggerBotJump(to: jumpId)
+                        if asyncClear {
+                            DispatchQueue.main.async {
+                                store.clearPendingBotJump()
+                            }
+                        } else {
+                            store.clearPendingBotJump()
+                        }
+                    }
+                )
+                .equatable()
 
                 if multiSelectMode {
                     botMultiSelectBar(conv: conv)
                 } else {
-                    botComposerDock(conv: conv, primaryBot: primaryBot, members: members, host: host, modelConfig: modelConfig)
+                    BotComposerDockView(
+                        store: store,
+                        conv: conv,
+                        primaryBot: primaryBot,
+                        members: members,
+                        host: host,
+                        modelConfig: modelConfig,
+                        replyQuote: $replyQuote,
+                        attachments: $attachments,
+                        externalFocusTrigger: botComposerFocusTrigger,
+                        quickPromptInjectSeq: quickPromptInjectSeq,
+                        quickPromptInjectText: quickPromptInjectText,
+                        onRequestNewTopic: {
+                            newTopicTitle = ""
+                            newTopicSoul = ""
+                            showNewTopicSheet = true
+                        },
+                        onRequestShowQueue: { showQueueSheet = true },
+                        onRequestShowMiniProgram: { showMiniProgramPopover = true },
+                        onOpenLightbox: { req in lightboxRequest = req },
+                        onSentMessage: { botSendScrollTrigger += 1 }
+                    )
                 }
             } else {
                 Spacer()
                 VStack(spacing: 14) {
                     MiloIconView(.BOT, size: 36)
                         .foregroundStyle(palette.textMuted)
-                    Text(L("暂无进行中的助手对话", "No Active Bot Chats"))
+                    Text(L("暂无对话", "No Bot Chats"))
                         .font(.system(size: MiloTypography.lg, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                     HStack(spacing: 10) {
                         MiloPillButton(title: L("新建助手", "New Bot"), icon: .PLUS, isActive: true) {
                             store.openCreateBotPage()
                         }
-                        MiloPillButton(title: L("新建团队群", "New Group"), icon: .USERS) {
+                        MiloPillButton(title: L("新建群聊", "New Group"), icon: .USERS) {
                             store.openCreateGroupPage()
                         }
                     }
@@ -143,9 +313,9 @@ public struct BotWorkspaceView: View {
         .background(palette.bgChat)
         .overlay {
             if isDropTargeted {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                RoundedRectangle(cornerRadius: 16, style: .circular)
                     .strokeBorder(palette.accent, style: StrokeStyle(lineWidth: 2, dash: [8, 5]))
-                    .background(palette.accentSoft.opacity(0.35), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .background(palette.accentSoft.opacity(0.35), in: RoundedRectangle(cornerRadius: 16, style: .circular))
                     .padding(12)
                     .allowsHitTesting(false)
             }
@@ -156,10 +326,9 @@ public struct BotWorkspaceView: View {
         }
         .onAppear {
             if let conv {
-                syncedScopeKey = botScopeKey(conv)
+                let scopeKey = botScopeKey(conv)
                 lastObservedRunState = conv.runState
-                draftText = store.currentBotDraft(conv)
-                attachments = store.currentBotScopeAttachments(scopeKey: syncedScopeKey)
+                attachments = store.currentBotScopeAttachments(scopeKey: scopeKey)
                 if conv.kind != .GROUP && conv.runState == .IDLE {
                     fireHeaderAvatarBurst(.winkGreet, durationSec: 1.35)
                 }
@@ -175,18 +344,22 @@ public struct BotWorkspaceView: View {
                 lastObservedLiveEye = eye
             }
         }
-        .onChange(of: conv.flatMap { store.activeBotMessages($0).last(where: { !$0.isContextResetMarker }) }?.text.count ?? 0) { _, _ in
+        .onChange(of: conv.flatMap { store.activeBotMessages($0).last(where: { !$0.isContextResetMarker }) }?.text.utf8.count ?? 0) { _, _ in
             guard let conv, conv.runState == .RUNNING,
                   let last = store.activeBotMessages(conv).last(where: { !$0.isContextResetMarker }),
                   !last.isFromUser, last.deliveryStatus == .REPLYING else { return }
             let txt = last.text
+            let utf8Count = txt.utf8.count
             if lastStreamedBubbleId != last.id {
                 lastStreamedBubbleId = last.id
-                lastStreamedTextLen = txt.count
-            } else if txt.count > lastStreamedTextLen {
-                let startIdx = txt.index(txt.startIndex, offsetBy: min(lastStreamedTextLen, txt.count))
-                let added = txt[startIdx...]
-                lastStreamedTextLen = txt.count
+                lastStreamedTextUTF8Len = utf8Count
+            } else if utf8Count > lastStreamedTextUTF8Len {
+                let delta = utf8Count - lastStreamedTextUTF8Len
+                let utf8 = txt.utf8
+                let rawStart = utf8.index(utf8.endIndex, offsetBy: -delta, limitedBy: utf8.startIndex) ?? utf8.startIndex
+                let alignedStart = rawStart.samePosition(in: txt) ?? txt.startIndex
+                let added = txt[alignedStart...]
+                lastStreamedTextUTF8Len = utf8Count
                 if let cue = added.last(where: { $0 == "?" || $0 == "？" || $0 == "!" || $0 == "！" || $0 == "…" }) {
                     headerPunctSeq &+= 1
                     headerPunctuationPulse = BotAvatarPunctuationPulse(id: headerPunctSeq, char: cue)
@@ -210,36 +383,17 @@ public struct BotWorkspaceView: View {
                 lastObservedLiveAction = nil
                 lastObservedLiveEye = nil
                 lastStreamedBubbleId = nil
-                lastStreamedTextLen = 0
+                lastStreamedTextUTF8Len = 0
             }
         }
         .onChange(of: currentScope) { oldScope, newScope in
-            draftSyncTask?.cancel()
-            draftSyncTask = nil
             if !oldScope.isEmpty {
-                let parts = oldScope.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-                let oldConvId = parts.count > 0 ? parts[0] : ""
-                let oldTopicId = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
-                let oldSideId = parts.count > 2 && !parts[2].isEmpty ? parts[2] : nil
-                if !oldConvId.isEmpty {
-                    store.updateBotConversationDraft(
-                        oldConvId,
-                        draft: draftText,
-                        explicitTopicId: oldTopicId,
-                        explicitSideChatId: oldSideId,
-                        useExplicitScope: true
-                    )
-                }
                 store.setBotScopeAttachments(attachments, scopeKey: oldScope)
             }
-            syncedScopeKey = newScope
-            draftText = conv.map { store.currentBotDraft($0) } ?? ""
             attachments = newScope.isEmpty ? [] : store.currentBotScopeAttachments(scopeKey: newScope)
-            showPlusPopover = false
             showMorePopover = false
             showDiscussionModePopover = false
             showMiniProgramPopover = false
-            showMentionTray = false
             replyQuote = nil
             multiSelectMode = false
             selectedBubbleIds.removeAll()
@@ -247,17 +401,8 @@ public struct BotWorkspaceView: View {
             activeJumpBubbleId = nil
         }
         .onDisappear {
-            draftSyncTask?.cancel()
-            draftSyncTask = nil
             if let conv {
                 let scopeKey = botScopeKey(conv)
-                store.updateBotConversationDraft(
-                    conv.id,
-                    draft: draftText,
-                    explicitTopicId: conv.activeTopicId,
-                    explicitSideChatId: conv.activeSideChatId,
-                    useExplicitScope: true
-                )
                 store.setBotScopeAttachments(attachments, scopeKey: scopeKey)
             }
         }
@@ -378,19 +523,6 @@ public struct BotWorkspaceView: View {
         "\(conv.id)|\(conv.activeTopicId ?? "")|\(conv.activeSideChatId ?? "")"
     }
 
-    private func scheduleDraftSync(_ convId: String, text: String) {
-        let targetScope = syncedScopeKey
-        let parts = targetScope.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
-        let topicId = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
-        let sideChatId = parts.count > 2 && !parts[2].isEmpty ? parts[2] : nil
-        draftSyncTask?.cancel()
-        draftSyncTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled else { return }
-            store.updateBotConversationDraft(convId, draft: text, explicitTopicId: topicId, explicitSideChatId: sideChatId, useExplicitScope: true)
-        }
-    }
-
     private func handleDroppedBotFiles(_ providers: [NSItemProvider], targetScopeKey: String) -> Bool {
         var accepted = false
         for (idx, provider) in providers.enumerated() where provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
@@ -420,7 +552,8 @@ public struct BotWorkspaceView: View {
                 Task { @MainActor in
                     let next = store.currentBotScopeAttachments(scopeKey: targetScopeKey) + [att]
                     store.setBotScopeAttachments(next, scopeKey: targetScopeKey)
-                    if syncedScopeKey == targetScopeKey {
+                    let activeConv = store.state.botConversations.first { $0.id == store.state.activeBotConversationId } ?? store.state.botConversations.first
+                    if activeConv.map({ botScopeKey($0) }) == targetScopeKey {
                         attachments = next
                     }
                     store.showToast(L("已添加附件「\(url.lastPathComponent)」", "Added attachment \"\(url.lastPathComponent)\""))
@@ -499,7 +632,7 @@ public struct BotWorkspaceView: View {
                                     .foregroundStyle(palette.accent)
                                     .padding(.horizontal, 6)
                                     .frame(height: 19)
-                                    .background(palette.accentSoft, in: Capsule())
+                                    .background(palette.accentSoft, in: Capsule(style: .circular))
                             }
 
                             if conv.isPinned {
@@ -511,6 +644,7 @@ public struct BotWorkspaceView: View {
                                     .foregroundStyle(palette.textMuted)
                             }
                         }
+                        .animation(MiloMotion.quick, value: liveEmoji)
 
                         let liveHeaderText = botLiveHeaderStatus(conv: conv)
                         HStack(spacing: 6) {
@@ -558,7 +692,7 @@ public struct BotWorkspaceView: View {
                         .foregroundStyle(palette.danger)
                         .padding(.horizontal, 10)
                         .frame(height: 28)
-                        .background(palette.dangerSoft, in: Capsule())
+                        .background(palette.dangerSoft, in: Capsule(style: .circular))
                     }
                     .buttonStyle(.miloPlain)
                 }
@@ -583,7 +717,7 @@ public struct BotWorkspaceView: View {
                         .foregroundStyle(palette.accent)
                         .padding(.horizontal, 10)
                         .frame(height: 30)
-                        .background(palette.accentSoft, in: Capsule())
+                        .background(palette.accentSoft, in: Capsule(style: .circular))
                     }
                     .buttonStyle(.miloPlain)
                     .help(L("切换群讨论协作模式", "Switch group discussion mode"))
@@ -765,13 +899,20 @@ public struct BotWorkspaceView: View {
                     }
                     .padding(6)
                     .frame(width: 230)
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
                     .miloPopoverChrome()
                 }
             }
         }
         .padding(.horizontal, 18)
-        .frame(height: 52)
-        .background(palette.bgChat.ignoresSafeArea(.container, edges: .top))
+        .frame(height: 50)
+        .background {
+            ZStack {
+                palette.bgChat.ignoresSafeArea(.container, edges: .top)
+                MiloWindowDragArea()
+            }
+        }
         .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
     }
 
@@ -867,7 +1008,7 @@ public struct BotWorkspaceView: View {
                             .foregroundStyle(active ? palette.bgSurface : palette.textSecondary)
                             .padding(.horizontal, 11)
                             .frame(height: 28)
-                            .background(active ? palette.textPrimary : palette.bgElevated, in: Capsule())
+                            .background(active ? palette.textPrimary : palette.bgElevated, in: Capsule(style: .circular))
                         }
                         .buttonStyle(.miloPlain)
                         .contextMenu {
@@ -896,8 +1037,8 @@ public struct BotWorkspaceView: View {
                         .foregroundStyle(palette.textMuted)
                         .padding(.horizontal, 10)
                         .frame(height: 28)
-                        .background(palette.bgSurface, in: Capsule())
-                        .overlay(Capsule().stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgSurface, in: Capsule(style: .circular))
+                        .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
                     }
                     .buttonStyle(.miloPlain)
                 } else {
@@ -910,7 +1051,7 @@ public struct BotWorkspaceView: View {
                             .foregroundStyle(mainActive ? palette.bgSurface : palette.textSecondary)
                             .padding(.horizontal, 11)
                             .frame(height: 28)
-                            .background(mainActive ? palette.textPrimary : palette.bgElevated, in: Capsule())
+                            .background(mainActive ? palette.textPrimary : palette.bgElevated, in: Capsule(style: .circular))
                     }
                     .buttonStyle(.miloPlain)
 
@@ -929,7 +1070,7 @@ public struct BotWorkspaceView: View {
                             .foregroundStyle(active ? palette.bgSurface : palette.textSecondary)
                             .padding(.horizontal, 11)
                             .frame(height: 28)
-                            .background(active ? palette.textPrimary : palette.bgElevated, in: Capsule())
+                            .background(active ? palette.textPrimary : palette.bgElevated, in: Capsule(style: .circular))
                         }
                         .buttonStyle(.miloPlain)
                         .contextMenu {
@@ -956,8 +1097,8 @@ public struct BotWorkspaceView: View {
                         .foregroundStyle(palette.textMuted)
                         .padding(.horizontal, 10)
                         .frame(height: 28)
-                        .background(palette.bgSurface, in: Capsule())
-                        .overlay(Capsule().stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgSurface, in: Capsule(style: .circular))
+                        .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
                     }
                     .buttonStyle(.miloPlain)
                 }
@@ -969,343 +1110,12 @@ public struct BotWorkspaceView: View {
         .overlay(alignment: .bottom) { Rectangle().fill(palette.border).frame(height: 1) }
     }
 
-    // MARK: - Message Stream
+    // MARK: - Message Stream Jump Helper
 
     private func triggerBotJump(to bubbleId: String) {
         triggerJumpHighlight(bubbleId)
         botJumpSeq += 1
         botJumpRequest = MiloVirtualScrollJump(seq: botJumpSeq, rowId: bubbleId, anchor: .center, animated: true)
-    }
-
-    private func combineBotBubble(_ bubble: BotChatBubble, into hasher: inout Hasher) {
-        hasher.combine(bubble.id)
-        hasher.combine(bubble.isFromUser)
-        hasher.combine(bubble.text)
-        hasher.combine(bubble.timestamp)
-        hasher.combine(bubble.miniProgramTag)
-        hasher.combine(bubble.speakerBotId)
-        hasher.combine(bubble.engineBadge)
-        hasher.combine(bubble.proactiveKind)
-        hasher.combine(bubble.deliveryStatus.rawValue)
-        hasher.combine(bubble.thinkingText)
-        hasher.combine(bubble.activityLabel)
-        hasher.combine(bubble.reactions.count)
-        for r in bubble.reactions {
-            hasher.combine(r.emoji)
-            hasher.combine(r.actorId)
-            hasher.combine(r.isFromUser)
-        }
-        hasher.combine(bubble.isProcessExpanded)
-        hasher.combine(bubble.isContextResetMarker)
-        hasher.combine(bubble.createdAtMs)
-        hasher.combine(bubble.processSteps.count)
-        for step in bubble.processSteps {
-            hasher.combine(step.title)
-            hasher.combine(step.command)
-            hasher.combine(step.durationLabel)
-            hasher.combine(step.outputLog)
-            hasher.combine(step.isWarning)
-        }
-        if let app = bubble.approvalCard {
-            hasher.combine(app.id)
-            hasher.combine(app.decision.rawValue)
-        }
-        if let q = bubble.questionCard {
-            hasher.combine(q.id)
-            hasher.combine(q.selectedOption)
-        }
-        if let diff = bubble.runDiffCard {
-            hasher.combine(diff.summary)
-            hasher.combine(diff.files.count)
-        }
-        if let tk = bubble.takeoverCard {
-            hasher.combine(tk.id)
-            hasher.combine(tk.isResolved)
-        }
-        hasher.combine(bubble.attachments.count)
-        for att in bubble.attachments {
-            hasher.combine(att.id)
-            hasher.combine(att.kind.rawValue)
-            hasher.combine(att.name)
-            hasher.combine(att.uriString)
-            hasher.combine(att.remotePath)
-            hasher.combine(att.mimeType)
-            hasher.combine(att.sizeBytes)
-        }
-        if let rq = bubble.replyQuote {
-            hasher.combine(rq.bubbleId)
-            hasher.combine(rq.excerpt)
-        }
-        if let fw = bubble.forwardRecord {
-            hasher.combine(fw.title)
-            hasher.combine(fw.lines.count)
-        }
-    }
-
-    private func estimateBotBubbleHeight(_ bubble: BotChatBubble, showTimeDivider: Bool) -> CGFloat {
-        if bubble.isContextResetMarker { return showTimeDivider ? 70 : 40 }
-        let lineCount = max(1, bubble.text.split(separator: "\n", omittingEmptySubsequences: false).count)
-        let proseLines = max(lineCount, (bubble.text.count / 64) + 1)
-        let dividerH: CGFloat = showTimeDivider ? 28 : 0
-        let cardH: CGFloat = (bubble.approvalCard != nil || bubble.questionCard != nil || bubble.runDiffCard != nil || bubble.takeoverCard != nil || bubble.forwardRecord != nil) ? 140 : 0
-        let attachH: CGFloat = bubble.attachments.isEmpty ? 0 : CGFloat(min(bubble.attachments.count, 3)) * 148
-        let hasVisibleSteps = !MiloProcessTraceHelper.visibleSteps(bubble.processSteps).isEmpty
-        let procH: CGFloat = bubble.isProcessExpanded ? 160 : (hasVisibleSteps ? 40 : 0)
-        return min(1800, max(68, 72 + dividerH + cardH + attachH + procH + CGFloat(proseLines) * 22))
-    }
-
-    @ViewBuilder
-    private func botMessageFeed(conv: BotConversation, messages: [BotChatBubble]) -> some View {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
-        let pendingJump = state.pendingBotJumpBubbleId
-        let lastUserBubbleId = messages.last(where: { $0.isFromUser && !$0.isContextResetMarker })?.id
-        let items: [MiloVirtualRowItem] = Array(messages.enumerated()).map { index, bubble in
-            let prev = index > 0 ? messages[index - 1] : nil
-            let showTimeDivider: Bool = {
-                if bubble.isContextResetMarker { return false }
-                guard let prev else { return true }
-                if bubble.createdAtMs > 0 && prev.createdAtMs > 0 {
-                    return BotTimeFormat.needsSeparator(prevMs: prev.createdAtMs, currMs: bubble.createdAtMs)
-                }
-                return false
-            }()
-            let timeLabel = showTimeDivider
-                ? BotTimeFormat.separatorLabel(timestampMs: bubble.createdAtMs, fallback: bubble.timestamp, nowMs: nowMs)
-                : ""
-            let senderName = store.botBubbleSenderName(conv: conv, bubble: bubble)
-            let speaker = bubble.speakerBotId.flatMap { store.botById($0) } ?? store.botById(conv.botId)
-            let isJumpHighlighted = activeJumpBubbleId == bubble.id || pendingJump == bubble.id
-            let isSelected = selectedBubbleIds.contains(bubble.id)
-            let isLatestUserBubble = bubble.isFromUser && bubble.id == lastUserBubbleId
-
-            var hasher = Hasher()
-            combineBotBubble(bubble, into: &hasher)
-            hasher.combine(showTimeDivider)
-            hasher.combine(timeLabel)
-            hasher.combine(isLatestUserBubble)
-            hasher.combine(conv.id)
-            hasher.combine(conv.kind.rawValue)
-            hasher.combine(conv.activeSideChatId)
-            hasher.combine(senderName)
-            hasher.combine(speaker?.id)
-            hasher.combine(speaker?.name)
-            hasher.combine(speaker?.avatarStyle.rawValue)
-            hasher.combine(speaker?.avatarColor)
-            hasher.combine(speaker?.runState.rawValue)
-            hasher.combine(state.miniPrograms.count)
-            hasher.combine(isJumpHighlighted)
-            hasher.combine(multiSelectMode)
-            hasher.combine(isSelected)
-            hasher.combine(state.codeWordWrap)
-            hasher.combine(state.chatFontScale.rawValue)
-            hasher.combine(palette.isDark)
-            hasher.combine(palette.accentHex)
-            hasher.combine(palette.userBubbleHex)
-            hasher.combine(MiloL10n.current.rawValue)
-            let revKey = hasher.finalize()
-
-            let rowView = BotBubbleRowView(
-                bubble: bubble,
-                convId: conv.id,
-                convKind: conv.kind,
-                activeSideChatId: conv.activeSideChatId,
-                senderName: senderName,
-                speaker: speaker,
-                miniPrograms: state.miniPrograms,
-                isLatestUserBubble: isLatestUserBubble,
-                isJumpHighlighted: isJumpHighlighted,
-                multiSelectMode: multiSelectMode,
-                isSelected: isSelected,
-                codeWordWrap: state.codeWordWrap,
-                fontScale: state.chatFontScale,
-                isDark: palette.isDark,
-                accentHex: palette.accentHex,
-                userBubbleHex: palette.userBubbleHex,
-                onToggleSelect: {
-                    if selectedBubbleIds.contains(bubble.id) { selectedBubbleIds.remove(bubble.id) }
-                    else { selectedBubbleIds.insert(bubble.id) }
-                },
-                onOpenProfile: { botId in
-                    store.openBotProfile(botId)
-                },
-                onCopyText: {
-                    copyToClipboard(store.botBubblePlainText(bubble), toast: L("已复制到剪贴板", "Copied to clipboard"))
-                },
-                onCopyCode: { snippet in
-                    copyToClipboard(snippet, toast: L("已复制代码", "Code copied"))
-                },
-                onReplyQuote: {
-                    replyQuote = BotReplyQuote(
-                        bubbleId: bubble.id,
-                        senderName: senderName,
-                        excerpt: String(store.botBubblePlainText(bubble).prefix(56))
-                    )
-                    botComposerFocusTrigger += 1
-                },
-                onJumpToBubble: { targetId in
-                    triggerBotJump(to: targetId)
-                },
-                onForwardSingle: {
-                    selectedBubbleIds = [bubble.id]
-                    forwardTargets = []
-                    forwardNote = ""
-                    forwardMerged = false
-                    showForwardSheet = true
-                },
-                onDistillToMemory: {
-                    if store.distillSideChatBubbleToMemory(conv.botId, rawText: bubble.text) {
-                        store.showToast(L("已写入该 Bot 的 MEMORY.md", "Saved to this bot's MEMORY.md"))
-                    } else {
-                        store.showToast(L("该条记忆已存在", "Memory item already exists"))
-                    }
-                },
-                onEnterMultiSelect: {
-                    multiSelectMode = true
-                    selectedBubbleIds = [bubble.id]
-                },
-                onDeleteBubble: {
-                    _ = store.deleteBotBubbles(conv.id, bubbleIds: [bubble.id])
-                    store.showToast(L("已删除该条消息", "Deleted message"))
-                },
-                onResendFailed: {
-                    store.resendFailedBotBubble(conv.id, bubbleId: bubble.id)
-                },
-                onRetryReply: {
-                    store.retryBotReply(conv.id, bubbleId: bubble.id)
-                },
-                onToggleProcess: {
-                    store.toggleProcessExpanded(conv.id, bubbleId: bubble.id)
-                },
-                onToggleReaction: { emoji in
-                    let alreadyUserReacted = bubble.reactions.contains { $0.isFromUser && $0.emoji == emoji }
-                    store.toggleBotBubbleReaction(conv.id, bubbleId: bubble.id, emoji: emoji)
-                    if !alreadyUserReacted && !bubble.isFromUser && ["👍", "❤️", "🔥"].contains(emoji) {
-                        fireHeaderAvatarBurst(emoji == "❤️" ? .loveSwoon : .giggleShiver, durationSec: 1.85)
-                    }
-                },
-                onResolveApproval: { approve in
-                    store.resolveBotApproval(conv.id, bubbleId: bubble.id, approve: approve)
-                },
-                onAnswerQuestion: { opt in
-                    store.answerBotQuestion(conv.id, bubbleId: bubble.id, option: opt)
-                },
-                onResolveTakeover: {
-                    store.resolveBotTakeover(conv.id, bubbleId: bubble.id)
-                },
-                onDismissTakeover: {
-                    store.dismissBotTakeover(conv.id, bubbleId: bubble.id)
-                },
-                onOpenBrowserTakeover: { tk in
-                    let sid = (tk.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                        ?? (conv.botId.isEmpty ? conv.id : conv.botId)
-                    activeBrowserTakeover = DesktopBrowserTakeoverContext(
-                        id: "\(bubble.id)_\(sid)",
-                        conversationId: conv.id,
-                        bubbleId: bubble.id,
-                        sessionId: sid,
-                        botName: senderName,
-                        title: tk.title,
-                        initialUrl: tk.pageUrl ?? "",
-                        previewBase64: tk.previewBase64
-                    )
-                },
-                onQuoteDiffFollowUp: { diff in
-                    let firstFile = diff.files.first?.path ?? L("改动", "changes")
-                    replyQuote = BotReplyQuote(
-                        bubbleId: bubble.id,
-                        senderName: senderName,
-                        excerpt: "\(diff.summary) (\(firstFile))"
-                    )
-                    botComposerFocusTrigger += 1
-                },
-                onQuoteDiffFile: { file in
-                    replyQuote = BotReplyQuote(
-                        bubbleId: bubble.id,
-                        senderName: senderName,
-                        excerpt: L("文件 \(file.path) (+\(file.additions)/-\(file.deletions))", "File \(file.path) (+\(file.additions)/-\(file.deletions))")
-                    )
-                    botComposerFocusTrigger += 1
-                },
-                onOpenAttachment: { att in
-                    let siblings = bubble.attachments.isEmpty ? [att] : bubble.attachments
-                    let idx = siblings.firstIndex(where: { $0.id == att.id }) ?? 0
-                    lightboxRequest = AttachmentLightboxRequest(attachments: siblings, initialIndex: idx)
-                },
-                onOpenMiniProgram: { mp in
-                    store.openMiniProgram(mp)
-                },
-                onOpenForwardRecord: { fw in
-                    viewingForwardRecord = fw
-                }
-            )
-            .equatable()
-
-            return MiloVirtualRowItem(
-                id: bubble.id,
-                revisionKey: revKey,
-                estimatedHeight: estimateBotBubbleHeight(bubble, showTimeDivider: showTimeDivider),
-                canRasterizeWhileScrolling: bubble.deliveryStatus != .QUEUED
-                    && bubble.deliveryStatus != .REPLYING
-                    && !(conv.runState == .RUNNING && index == messages.count - 1)
-                    && bubble.attachments.isEmpty
-                    && !MiloMarkdownInspector.containsInlineMedia(bubble.text)
-                    && bubble.takeoverCard?.previewBase64 == nil
-            ) {
-                if showTimeDivider {
-                    AnyView(
-                        VStack(spacing: 14) {
-                            Text(MiloL10n.localize(timeLabel))
-                                .font(.system(size: MiloTypography.xs))
-                                .foregroundStyle(palette.textMuted)
-                                .padding(.top, index == 0 ? 4 : 8)
-                            rowView
-                        }
-                    )
-                } else {
-                    AnyView(rowView)
-                }
-            }
-        }
-
-        let streamToken: Int = {
-            var h = Hasher()
-            h.combine(messages.last?.id)
-            h.combine(messages.last?.text.utf8.count ?? 0)
-            h.combine(messages.last?.thinkingText?.utf8.count ?? 0)
-            h.combine(messages.last?.activityLabel)
-            h.combine(messages.last?.processSteps.count ?? 0)
-            return h.finalize()
-        }()
-
-        MiloVirtualizedScrollView(
-            scopeKey: botScopeKey(conv),
-            items: items,
-            maxContentWidth: 820,
-            horizontalPadding: 24,
-            topPadding: 20,
-            bottomPadding: 26,
-            rowSpacing: 14,
-            newMessageScrollToken: messages.count,
-            streamPinToken: streamToken,
-            isStreamingPinEnabled: conv.runState == .RUNNING && pendingJump == nil,
-            scrollToBottomTrigger: botSendScrollTrigger,
-            showsScrollToBottomButton: true,
-            jumpRequest: botJumpRequest
-        )
-        .clipped()
-        .onAppear {
-            if let jumpId = state.pendingBotJumpBubbleId {
-                triggerBotJump(to: jumpId)
-                DispatchQueue.main.async {
-                    store.clearPendingBotJump()
-                }
-            }
-        }
-        .onChange(of: state.pendingBotJumpBubbleId) { _, jumpId in
-            guard let jumpId else { return }
-            triggerBotJump(to: jumpId)
-            store.clearPendingBotJump()
-        }
     }
 
     // MARK: - Multi-Select Bottom Bar
@@ -1360,7 +1170,7 @@ public struct BotWorkspaceView: View {
                 .foregroundStyle(palette.danger)
                 .padding(.horizontal, 12)
                 .frame(height: 32)
-                .background(palette.dangerSoft, in: Capsule())
+                .background(palette.dangerSoft, in: Capsule(style: .circular))
             }
             .buttonStyle(.miloPlain)
             .disabled(count == 0)
@@ -1373,605 +1183,15 @@ public struct BotWorkspaceView: View {
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
         .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
+            RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
                 .fill(palette.bgSurface)
-                .shadow(color: Color.black.opacity(palette.isDark ? 0.28 : 0.06), radius: 12, y: 4)
+                .miloShadow(.floating, isDark: palette.isDark)
         )
-        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
         .frame(maxWidth: 820)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 24)
         .padding(.bottom, 18)
-    }
-
-    // MARK: - Codex-Style Two-Tier Composer Dock
-
-    @ViewBuilder
-    private func botComposerDock(
-        conv: BotConversation,
-        primaryBot: BotContact?,
-        members: [BotContact],
-        host: ConnectedDevice?,
-        modelConfig: SessionModelConfig
-    ) -> some View {
-        let canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
-        let mentionQuery = activeMentionQuery(in: draftText)
-        let showMentions = conv.kind == .GROUP && !members.isEmpty && (showMentionTray || mentionQuery != nil)
-        let activeMsgs = store.activeBotMessages(conv).filter { !$0.isContextResetMarker }
-        let hasActiveReplyingBubble = activeMsgs.contains { !$0.isFromUser && $0.deliveryStatus == .REPLYING }
-        let unmentionedUserBubble: BotChatBubble? = {
-            guard conv.kind == .GROUP,
-                  conv.discussionMode == .MENTION_ONLY,
-                  conv.runState == .IDLE,
-                  !members.isEmpty,
-                  let last = activeMsgs.last,
-                  last.isFromUser,
-                  last.id != dismissedMentionHintBubbleId else { return nil }
-            let txt = last.text
-            if txt.contains("@全体") { return nil }
-            let lower = txt.lowercased()
-            let hit = members.contains { m in
-                txt.contains("@\(m.name)") || lower.contains(m.handle.lowercased())
-            }
-            return hit ? nil : last
-        }()
-
-        VStack(spacing: 8) {
-            if conv.kind == .GROUP && conv.runState == .RUNNING && !hasActiveReplyingBubble {
-                HStack(spacing: 8) {
-                    BotTypingDotsView(dotSize: 5, tint: palette.accent)
-                    Text(conv.liveStatusText?.isEmpty == false ? MiloL10n.localize(conv.liveStatusText!) : L("队友正在思考…", "Teammates are thinking…"))
-                        .font(.system(size: MiloTypography.xs, weight: .medium))
-                        .foregroundStyle(palette.textSecondary)
-                        .lineLimit(1)
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(palette.border, lineWidth: 1))
-            }
-
-            if let unmentioned = unmentionedUserBubble {
-                HStack(spacing: 8) {
-                    Text(L("指定回应模式 · 点选队友接话：", "Mention-Only · Pick who responds:"))
-                        .font(.system(size: MiloTypography.xs, weight: .medium))
-                        .foregroundStyle(palette.textSecondary)
-                        .fixedSize()
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 6) {
-                            ForEach(members) { m in
-                                Button {
-                                    dismissedMentionHintBubbleId = unmentioned.id
-                                    store.sendBotConversationMessage(conv.id, text: "@\(m.name) \(unmentioned.text)")
-                                    botSendScrollTrigger += 1
-                                } label: {
-                                    HStack(spacing: 5) {
-                                        BotAvatarView(style: m.avatarStyle, color: m.avatarColor, size: 18)
-                                        Text(m.name)
-                                            .font(.system(size: MiloTypography.xs, weight: .medium))
-                                            .foregroundStyle(palette.textPrimary)
-                                    }
-                                    .padding(.horizontal, 8)
-                                    .frame(height: 26)
-                                    .background(palette.bgElevated, in: Capsule())
-                                    .overlay(Capsule().stroke(palette.border, lineWidth: 1))
-                                }
-                                .buttonStyle(.miloPlain)
-                            }
-                            Button {
-                                dismissedMentionHintBubbleId = unmentioned.id
-                                store.sendBotConversationMessage(conv.id, text: "@全体 \(unmentioned.text)")
-                                botSendScrollTrigger += 1
-                            } label: {
-                                Text(L("@全体", "@All"))
-                                    .font(.system(size: MiloTypography.xs, weight: .semibold))
-                                    .foregroundStyle(palette.accent)
-                                    .padding(.horizontal, 9)
-                                    .frame(height: 26)
-                                    .background(palette.accentSoft, in: Capsule())
-                            }
-                            .buttonStyle(.miloPlain)
-                        }
-                    }
-                    MiloIconButton(icon: .CLOSE, size: 13, helpText: L("关闭提示", "Dismiss")) {
-                        dismissedMentionHintBubbleId = unmentioned.id
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(palette.border, lineWidth: 1))
-            }
-
-            if !conv.queuedPrompts.isEmpty {
-                HStack(spacing: 8) {
-                    MiloIconView(.CLOCK, size: 13)
-                        .foregroundStyle(palette.accent)
-                    Text(L("待执行指令队列 · \(conv.queuedPrompts.count) 条", "Queued Prompts · \(conv.queuedPrompts.count)"))
-                        .font(.system(size: MiloTypography.sm, weight: .medium))
-                        .foregroundStyle(palette.textPrimary)
-                    Spacer()
-                    Button(L("立即派发下一条", "Dispatch Next")) {
-                        store.dispatchNextQueuedPrompt(conv.id)
-                    }
-                    .buttonStyle(.miloPlain)
-                    .font(.system(size: MiloTypography.xs, weight: .semibold))
-                    .foregroundStyle(palette.accent)
-                    Button(L("管理", "Manage")) {
-                        showQueueSheet = true
-                    }
-                    .buttonStyle(.miloPlain)
-                    .font(.system(size: MiloTypography.xs, weight: .medium))
-                    .foregroundStyle(palette.textSecondary)
-                }
-                .padding(.horizontal, 12)
-                .frame(height: 32)
-                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(palette.border, lineWidth: 1))
-            }
-
-            if showMentions {
-                mentionCandidateStrip(conv: conv, members: members, draft: draftText, query: mentionQuery)
-            }
-
-            VStack(spacing: 0) {
-                // Upper Context Bar
-                HStack(spacing: 8) {
-                    if let host {
-                        HStack(spacing: 5) {
-                            HostOsIconView(os: host.osKind, size: 13)
-                                .foregroundStyle(palette.textSecondary)
-                            Text(host.name)
-                                .font(.system(size: MiloTypography.xs, weight: .medium))
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                    }
-
-                    Text("·")
-                        .font(.system(size: MiloTypography.xs))
-                        .foregroundStyle(palette.textMuted)
-
-                    if conv.kind == .GROUP {
-                        HStack(spacing: 4) {
-                            MiloIconView(.SPARKLE, size: 13)
-                                .foregroundStyle(palette.accent)
-                            Text(SeedData.groupDiscussionMeta(conv.discussionMode).label)
-                                .font(.system(size: MiloTypography.xs, weight: .medium))
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                    } else if let wp = primaryBot?.workspacePath, !wp.isEmpty {
-                        HStack(spacing: 5) {
-                            MiloIconView(.FOLDER, size: 13)
-                                .foregroundStyle(palette.textMuted)
-                            Text(wp)
-                                .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                .foregroundStyle(palette.textMuted)
-                                .lineLimit(1)
-                                .truncationMode(.head)
-                        }
-                    }
-
-                    Spacer(minLength: 8)
-
-                    Button {
-                        newTopicTitle = ""
-                        newTopicSoul = ""
-                        showNewTopicSheet = true
-                    } label: {
-                        HStack(spacing: 4) {
-                            MiloIconView(.PLUS, size: 13)
-                            Text(conv.kind == .GROUP ? L("新话题", "New Topic") : L("开启旁聊", "New Side Chat"))
-                                .font(.system(size: MiloTypography.xs, weight: .medium))
-                        }
-                        .foregroundStyle(palette.textSecondary)
-                        .padding(.horizontal, 8)
-                        .frame(height: 22)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.miloPlain)
-                }
-                .padding(.horizontal, 14)
-                .frame(height: 34)
-
-                // Lower Composer Surface
-                VStack(alignment: .leading, spacing: 10) {
-                    if let rq = replyQuote {
-                        HStack(spacing: 8) {
-                            Rectangle()
-                                .fill(palette.accent)
-                                .frame(width: 2.5, height: 18)
-                                .clipShape(Capsule())
-                            Text(L("回复 \(rq.senderName)：\(rq.excerpt)", "Replying to \(rq.senderName): \(rq.excerpt)"))
-                                .font(.system(size: MiloTypography.sm))
-                                .foregroundStyle(palette.textSecondary)
-                                .lineLimit(1)
-                            Spacer()
-                            Button { replyQuote = nil } label: {
-                                MiloIconView(.CLOSE, size: MiloTypography.xs)
-                                    .foregroundStyle(palette.textMuted)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.miloPlain)
-                        }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 6)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    }
-
-                    let scopeKey = botScopeKey(conv)
-                    let liveBotAttachments = store.currentBotScopeAttachments(scopeKey: scopeKey)
-                    if !liveBotAttachments.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(liveBotAttachments) { att in
-                                    MiloStagedAttachmentPillView(
-                                        attachment: att,
-                                        canRemove: true,
-                                        onPreview: {
-                                            let idx = liveBotAttachments.firstIndex(where: { $0.id == att.id }) ?? 0
-                                            lightboxRequest = AttachmentLightboxRequest(attachments: liveBotAttachments, initialIndex: idx)
-                                        },
-                                        onRetry: {
-                                            store.retryStagedAttachmentUpload(
-                                                attachmentId: att.id,
-                                                sessionId: nil,
-                                                viewingProjId: nil,
-                                                botScopeKey: scopeKey
-                                            )
-                                        },
-                                        onRemove: {
-                                            let next = store.currentBotScopeAttachments(scopeKey: scopeKey).filter { $0.id != att.id }
-                                            attachments = next
-                                            store.setBotScopeAttachments(next, scopeKey: scopeKey)
-                                        }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    BotIsolatedComposerField(
-                        placeholder: conv.kind == .GROUP
-                            ? L("向群组发消息，输入 @ 点名成员，或输入 /reset 重置上下文…", "Message group, type @ to mention, or /reset to clear context…")
-                            : (conv.activeSideChatId != nil
-                                ? L("在旁聊中提问（独立临时上下文，不计入主聊记忆）…", "Ask in side chat (isolated context, separate from main memory)…")
-                                : L("向 \(store.conversationDisplayName(conv)) 发消息，输入 /reset 重置引擎上下文…", "Message \(store.conversationDisplayName(conv)), or /reset to clear context…")),
-                        text: $draftText,
-                        fontSize: MiloTypography.chat(state.chatFontScale),
-                        focusTrigger: botComposerFocusTrigger,
-                        onFocusChanged: { isFocused in
-                            isBotComposerFocusedState = isFocused
-                            refreshBotPasteCoordinator(scopeKey: scopeKey)
-                        },
-                        onSubmit: {
-                            let shouldSteer = conv.runState == .RUNNING
-                                && conv.kind != .GROUP
-                                && state.midTurnSendMode == .STEER
-                            sendBotMsg(conv: conv, asSteer: shouldSteer)
-                        }
-                    )
-                    .onAppear {
-                        refreshBotPasteCoordinator(scopeKey: scopeKey)
-                    }
-                    .onChange(of: draftText) { _, newValue in
-                        if syncedScopeKey == scopeKey {
-                            scheduleDraftSync(conv.id, text: newValue)
-                        }
-                    }
-                    .onChange(of: scopeKey) { _, nextScope in
-                        refreshBotPasteCoordinator(scopeKey: nextScope)
-                    }
-                    .onChange(of: controlActiveState) { _, _ in
-                        refreshBotPasteCoordinator(scopeKey: scopeKey)
-                    }
-                    .onDisappear {
-                        botPasteCoordinator.stop()
-                    }
-
-                    HStack(spacing: 6) {
-                        // Circular + Menu
-                        Button {
-                            showPlusPopover.toggle()
-                        } label: {
-                            MiloIconView(.PLUS, size: 15)
-                                .foregroundStyle(palette.textSecondary)
-                                .frame(width: 30, height: 30)
-                                .background(palette.bgElevated, in: Circle())
-                        }
-                        .buttonStyle(.miloPlain)
-                        .help(L("添加附件或快捷指令", "Add attachments or shortcuts"))
-                        .popover(isPresented: $showPlusPopover, arrowEdge: .top) {
-                            VStack(spacing: 2) {
-                                MiloPopoverMenuRow(title: L("添加图片或文件…", "Add Images or Files…"), leading: {
-                                    MiloIconView(.IMAGE, size: 15).foregroundStyle(palette.textSecondary)
-                                }) {
-                                    let targetScope = botScopeKey(conv)
-                                    showPlusPopover = false
-                                    DispatchQueue.main.async {
-                                        let picked = pickAttachmentsViaOpenPanel()
-                                        guard !picked.isEmpty else { return }
-                                        let next = store.currentBotScopeAttachments(scopeKey: targetScope) + picked
-                                        store.setBotScopeAttachments(next, scopeKey: targetScope)
-                                        if syncedScopeKey == targetScope {
-                                            attachments = next
-                                        }
-                                    }
-                                }
-
-                                MiloPopoverMenuRow(
-                                    title: conv.kind == .GROUP ? L("新建群话题…", "New Group Topic…") : L("开启独立旁聊…", "Start Side Chat…"),
-                                    leading: {
-                                        MiloIconView(.PLUS, size: 15).foregroundStyle(palette.textSecondary)
-                                    }
-                                ) {
-                                    showPlusPopover = false
-                                    newTopicTitle = ""
-                                    newTopicSoul = ""
-                                    showNewTopicSheet = true
-                                }
-
-                                if conv.kind == .GROUP {
-                                    MiloPopoverMenuRow(title: L("@ 点名群成员", "@ Mention Member"), leading: {
-                                        MiloIconView(.USERS, size: 15).foregroundStyle(palette.textSecondary)
-                                    }) {
-                                        showPlusPopover = false
-                                        showMentionTray.toggle()
-                                        botComposerFocusTrigger += 1
-                                    }
-                                }
-
-                                if state.miniProgramScheme != .SCHEME_2_PANEL_FIXED, let firstMp = state.miniPrograms.first {
-                                    MiloPopoverMenuRow(title: L("小程序：\(MiloL10n.localize(firstMp.name))…", "Mini App: \(MiloL10n.localize(firstMp.name))…"), leading: {
-                                        MiloIconView(.MINI_PROGRAM, size: 15).foregroundStyle(palette.accent)
-                                    }) {
-                                        showPlusPopover = false
-                                        showMiniProgramPopover = true
-                                    }
-                                }
-
-                                Rectangle().fill(palette.border).frame(height: 1).padding(.vertical, 3)
-
-                                MiloPopoverMenuRow(
-                                    title: L("重置引擎上下文", "Reset Engine Context"),
-                                    subtitle: "/reset",
-                                    leading: {
-                                        MiloIconView(.REFRESH, size: 15).foregroundStyle(palette.textSecondary)
-                                    }
-                                ) {
-                                    showPlusPopover = false
-                                    store.resetBotConversationContext(conv.id)
-                                    store.showToast(L("已重置引擎上下文", "Engine context reset"))
-                                }
-                            }
-                            .padding(6)
-                            .frame(width: 232)
-                            .miloPopoverChrome()
-                        }
-
-                        if conv.kind == .GROUP && !members.isEmpty {
-                            Button {
-                                showMentionTray.toggle()
-                                botComposerFocusTrigger += 1
-                            } label: {
-                                Text(L("@ 成员", "@ Mention"))
-                                    .font(.system(size: MiloTypography.xs, weight: showMentionTray ? .semibold : .medium))
-                                    .foregroundStyle(showMentionTray ? palette.accent : palette.textSecondary)
-                                    .padding(.horizontal, 10)
-                                    .frame(height: 28)
-                                    .background(showMentionTray ? palette.accentSoft : palette.bgElevated, in: Capsule())
-                            }
-                            .buttonStyle(.miloPlain)
-                        }
-
-                        Spacer(minLength: 8)
-
-                        MiloModelTriggerPill(config: modelConfig, showPermission: true) {
-                            showModelPopover.toggle()
-                        }
-                        .popover(isPresented: $showModelPopover, arrowEdge: .top) {
-                            ModelSelectorPopoverView(config: modelConfig, store: store) { prov, mod, eff, perm, fast in
-                                store.setBotConversationModelConfig(
-                                    conversationId: conv.id,
-                                    providerName: prov,
-                                    modelName: mod,
-                                    effort: eff,
-                                    permission: perm,
-                                    fastMode: fast
-                                )
-                            } onClose: {
-                                showModelPopover = false
-                            }
-                            .miloPopoverChrome()
-                        }
-
-                        MiloIconButton(icon: .MIC, size: 15, helpText: L("语音输入（系统听写）", "Voice Input (Dictation)")) {
-                            botComposerFocusTrigger += 1
-                            startSystemDictation(store: store)
-                        }
-
-                        if conv.runState == .RUNNING || conv.runState == .APPROVAL_PAUSED {
-                            if conv.kind != .GROUP && canSend {
-                                Button(L("引导", "Steer")) {
-                                    sendBotMsg(conv: conv, asSteer: true)
-                                }
-                                .buttonStyle(.miloPlain)
-                                .font(.system(size: MiloTypography.sm, weight: .semibold))
-                                .foregroundStyle(palette.accent)
-                                .padding(.horizontal, 11)
-                                .frame(height: 30)
-                                .background(palette.accentSoft, in: Capsule())
-
-                                Button(L("排队", "Queue")) {
-                                    sendBotMsg(conv: conv, asSteer: false)
-                                }
-                                .buttonStyle(.miloPlain)
-                                .font(.system(size: MiloTypography.sm, weight: .semibold))
-                                .foregroundStyle(palette.onAccent)
-                                .padding(.horizontal, 12)
-                                .frame(height: 32)
-                                .background(palette.accent, in: Capsule())
-                            } else if conv.kind == .GROUP && canSend {
-                                Button {
-                                    sendBotMsg(conv: conv, asSteer: false)
-                                } label: {
-                                    MiloIconView(.SEND_UP, size: 15)
-                                        .foregroundStyle(palette.onAccent)
-                                        .frame(width: 32, height: 32)
-                                        .background(palette.accent, in: Circle())
-                                }
-                                .buttonStyle(.miloPlain)
-                            }
-
-                            Button {
-                                store.stopBotConversationRun(conv.id)
-                                store.showToast(L("已停止当前运行", "Stopped current run"))
-                            } label: {
-                                MiloIconView(.STOP, size: 13)
-                                    .foregroundStyle(.white)
-                                    .frame(width: 32, height: 32)
-                                    .background(palette.danger, in: Circle())
-                            }
-                            .buttonStyle(.miloPlain)
-                            .help(L("停止当前生成", "Stop generation"))
-                        } else {
-                            Button {
-                                sendBotMsg(conv: conv, asSteer: false)
-                            } label: {
-                                MiloIconView(.SEND_UP, size: 15)
-                                    .foregroundStyle(canSend ? palette.onAccent : palette.textMuted)
-                                    .frame(width: 32, height: 32)
-                                    .background(canSend ? palette.accent : palette.bgElevated, in: Circle())
-                            }
-                            .buttonStyle(.miloPlain)
-                            .disabled(!canSend)
-                        }
-                    }
-                }
-                .padding(.horizontal, 14)
-                .padding(.top, 12)
-                .padding(.bottom, 10)
-                .background(palette.composerBg, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 18, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
-            }
-            .background(
-                RoundedRectangle(cornerRadius: 19, style: .continuous)
-                    .fill(palette.isDark ? Color.white.opacity(0.035) : palette.bgPrimary)
-                    .shadow(color: Color.black.opacity(palette.isDark ? 0.26 : 0.05), radius: 10, y: 4)
-            )
-            .overlay(RoundedRectangle(cornerRadius: 19, style: .continuous).stroke(palette.border, lineWidth: 1))
-            .compositingGroup()
-        }
-        .frame(maxWidth: 820)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 28)
-        .padding(.top, 6)
-        .padding(.bottom, 18)
-        .onChange(of: store.pendingComposerInject?.seq) { _, _ in
-            if let inj = store.pendingComposerInject, inj.target == .BOT {
-                let merged = draftText.isEmpty ? inj.text : "\(draftText)\n\n\(inj.text)"
-                draftSyncTask?.cancel()
-                draftSyncTask = nil
-                draftText = merged
-                store.updateBotConversationDraft(conv.id, draft: merged)
-                store.clearComposerInject(inj.seq)
-                botComposerFocusTrigger += 1
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func mentionCandidateStrip(conv: BotConversation, members: [BotContact], draft: String, query: String?) -> some View {
-        let cleanQ = (query ?? "").lowercased()
-        let matchedMembers = cleanQ.isEmpty ? members : members.filter {
-            $0.name.lowercased().contains(cleanQ)
-                || $0.handle.lowercased().contains(cleanQ)
-                || $0.roleTag.lowercased().contains(cleanQ)
-        }
-        let showAllOption = cleanQ.isEmpty || "全体成员".contains(cleanQ) || "all".contains(cleanQ)
-
-        if showAllOption || !matchedMembers.isEmpty {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
-                    if showAllOption {
-                        Button {
-                            insertMentionToken("@全体成员", into: draft, convId: conv.id)
-                        } label: {
-                            HStack(spacing: 5) {
-                                MiloIconView(.USERS, size: 13)
-                                    .foregroundStyle(palette.accent)
-                                Text(L("@全体成员", "@All Members"))
-                                    .font(.system(size: MiloTypography.xs, weight: .semibold))
-                                    .foregroundStyle(palette.textPrimary)
-                            }
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(palette.bgSurface, in: Capsule())
-                            .overlay(Capsule().stroke(palette.borderStrong, lineWidth: 1))
-                        }
-                        .buttonStyle(.miloPlain)
-                    }
-
-                    ForEach(matchedMembers) { m in
-                        Button {
-                            insertMentionToken("@\(m.name)", into: draft, convId: conv.id)
-                        } label: {
-                            HStack(spacing: 6) {
-                                BotAvatarView(style: m.avatarStyle, color: m.avatarColor, size: 18)
-                                Text(m.name)
-                                    .font(.system(size: MiloTypography.xs, weight: .medium))
-                                    .foregroundStyle(palette.textPrimary)
-                                Text(MiloL10n.localize(m.roleTag))
-                                    .font(.system(size: MiloTypography.xs))
-                                    .foregroundStyle(palette.textMuted)
-                            }
-                            .padding(.horizontal, 9)
-                            .frame(height: 28)
-                            .background(palette.bgSurface, in: Capsule())
-                            .overlay(Capsule().stroke(palette.border, lineWidth: 1))
-                        }
-                        .buttonStyle(.miloPlain)
-                    }
-                }
-                .padding(.horizontal, 2)
-            }
-        }
-    }
-
-    private func trailingMentionAtIndex(in draft: String) -> String.Index? {
-        guard let atIdx = draft.lastIndex(of: "@") else { return nil }
-        if atIdx > draft.startIndex {
-            let prevChar = draft[draft.index(before: atIdx)]
-            if prevChar.isASCII && (prevChar.isLetter || prevChar.isNumber || prevChar == "." || prevChar == "_" || prevChar == "-") {
-                return nil
-            }
-        }
-        let suffix = draft[draft.index(after: atIdx)...]
-        if suffix.contains(where: { $0.isWhitespace || $0.isNewline }) {
-            return nil
-        }
-        return atIdx
-    }
-
-    private func activeMentionQuery(in draft: String) -> String? {
-        guard let atIdx = trailingMentionAtIndex(in: draft) else { return nil }
-        return String(draft[draft.index(after: atIdx)...])
-    }
-
-    private func insertMentionToken(_ token: String, into draft: String, convId: String) {
-        let nextText: String
-        if let atIdx = trailingMentionAtIndex(in: draft) {
-            nextText = String(draft[..<atIdx]) + "\(token) "
-        } else {
-            nextText = draft.isEmpty ? "\(token) " : (draft.hasSuffix(" ") ? "\(draft)\(token) " : "\(draft) \(token) ")
-        }
-        draftSyncTask?.cancel()
-        draftSyncTask = nil
-        draftText = nextText
-        store.updateBotConversationDraft(convId, draft: nextText)
-        showMentionTray = false
-        botComposerFocusTrigger += 1
     }
 
     // MARK: - Sheets
@@ -1990,17 +1210,17 @@ public struct BotWorkspaceView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
 
             if conv.kind != .GROUP {
-                TextField(L("旁聊临时人设提示词（可选，不污染主聊记忆）…", "Temporary persona prompt (optional, isolated from main memory)…"), text: $newTopicSoul, axis: .vertical)
+                TextField(L("临时人设提示词（可选）…", "Temporary prompt (optional)…"), text: $newTopicSoul, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.base))
                     .lineLimit(2...4)
                     .padding(10)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
             }
 
             HStack {
@@ -2010,7 +1230,7 @@ public struct BotWorkspaceView: View {
                     .foregroundStyle(palette.textPrimary)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                 Button(L("创建并切换", "Create & Open")) {
                     let trimmedTitle = newTopicTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmedTitle.isEmpty else { return }
@@ -2028,7 +1248,7 @@ public struct BotWorkspaceView: View {
                 .frame(height: 36)
                 .background(
                     palette.textPrimary.opacity(newTopicTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1),
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 10, style: .circular)
                 )
                 .disabled(newTopicTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -2051,8 +1271,8 @@ public struct BotWorkspaceView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
             HStack {
                 Spacer()
                 Button(L("取消", "Cancel")) { renamingBucket = nil }
@@ -2060,7 +1280,7 @@ public struct BotWorkspaceView: View {
                     .foregroundStyle(palette.textPrimary)
                     .padding(.horizontal, 14)
                     .frame(height: 34)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
                 Button(L("保存", "Save")) {
                     let trimmed = renameBucketDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !trimmed.isEmpty else { return }
@@ -2078,7 +1298,7 @@ public struct BotWorkspaceView: View {
                 .frame(height: 34)
                 .background(
                     palette.textPrimary.opacity(renameBucketDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.35 : 1),
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 9, style: .circular)
                 )
                 .disabled(renameBucketDraft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
@@ -2111,7 +1331,7 @@ public struct BotWorkspaceView: View {
                                         .textFieldStyle(.plain)
                                         .font(.system(size: MiloTypography.base))
                                         .padding(8)
-                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8))
+                                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                                     HStack {
                                         Button(L("保存", "Save")) {
                                             store.editQueuedPrompt(conv.id, promptId: qp.id, newText: editingQueuedText)
@@ -2190,7 +1410,7 @@ public struct BotWorkspaceView: View {
                             }
                             .padding(.horizontal, 10)
                             .frame(height: 42)
-                            .background(checked ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(checked ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                         }
                         .buttonStyle(.miloPlain)
                     }
@@ -2201,7 +1421,7 @@ public struct BotWorkspaceView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.base))
                 .padding(10)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
 
             HStack {
                 Spacer()
@@ -2210,7 +1430,7 @@ public struct BotWorkspaceView: View {
                     .foregroundStyle(palette.textPrimary)
                     .padding(.horizontal, 14)
                     .frame(height: 36)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                 Button(L("确认转发", "Forward")) {
                     let count = store.forwardBotBubbles(
                         sourceConversationId: conv.id,
@@ -2229,7 +1449,7 @@ public struct BotWorkspaceView: View {
                 .foregroundStyle(palette.bgSurface)
                 .padding(.horizontal, 16)
                 .frame(height: 36)
-                .background(palette.textPrimary.opacity(canForward ? 1 : 0.35), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(palette.textPrimary.opacity(canForward ? 1 : 0.35), in: RoundedRectangle(cornerRadius: 10, style: .circular))
                 .disabled(!canForward)
             }
         }
@@ -2257,7 +1477,7 @@ public struct BotWorkspaceView: View {
                             .foregroundStyle(palette.textPrimary)
                             .padding(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
                     }
                 }
             }
@@ -2267,23 +1487,624 @@ public struct BotWorkspaceView: View {
         .foregroundStyle(palette.textPrimary)
     }
 
-    private func refreshBotPasteCoordinator(scopeKey: String) {
+    private func triggerJumpHighlight(_ bubbleId: String) {
+        jumpHighlightTask?.cancel()
+        activeJumpBubbleId = bubbleId
+        jumpHighlightTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(2400))
+            guard !Task.isCancelled else { return }
+            if activeJumpBubbleId == bubbleId {
+                activeJumpBubbleId = nil
+            }
+        }
+    }
+
+    private func copyToClipboard(_ text: String, toast: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        store.showToast(toast)
+    }
+}
+
+// MARK: - Memoized Bot Message Feed (Equatable + per-bubble CoW row cache)
+
+private func fastBotLineCount(_ text: String) -> Int {
+    guard !text.isEmpty else { return 1 }
+    var lines = 1
+    for byte in text.utf8 where byte == 0x0A {
+        lines &+= 1
+    }
+    return lines
+}
+
+@MainActor
+private final class BotRowItemMemoCache {
+    struct ContextKey: Equatable {
+        let showTimeDivider: Bool
+        let timeLabel: String
+        let isLatestUserBubble: Bool
+        let isRunningTail: Bool
+        let convId: String
+        let convKind: BotConvKind
+        let activeSideChatId: String?
+        let senderName: String
+        let speaker: BotContact?
+        let miniProgramsCount: Int
+        let isJumpHighlighted: Bool
+        let multiSelectMode: Bool
+        let isSelected: Bool
+        let codeWordWrap: Bool
+        let fontScale: ChatFontScale
+        let isDark: Bool
+        let accentHex: String
+        let userBubbleHex: String
+        let languageRaw: String
+        let isFirstIndex: Bool
+    }
+
+    struct Entry {
+        let bubble: BotChatBubble
+        let ctx: ContextKey
+        let item: MiloVirtualRowItem
+    }
+
+    var cachedScopeKey: String = ""
+    var entries: [String: Entry] = [:]
+
+    func resetIfScopeChanged(_ scopeKey: String) {
+        if cachedScopeKey != scopeKey {
+            cachedScopeKey = scopeKey
+            entries.removeAll(keepingCapacity: true)
+        }
+    }
+
+    func pruneIfNeeded(liveIds: Set<String>) {
+        if entries.count > liveIds.count + 32 {
+            entries = entries.filter { liveIds.contains($0.key) }
+        }
+    }
+}
+
+private struct BotMessageFeedView: View, Equatable {
+    let palette: MiloPalette
+    let convId: String
+    let convKind: BotConvKind
+    let convTitle: String
+    let convBotId: String
+    let convMemberBotIds: [String]
+    let convActiveSideChatId: String?
+    let convRunState: BotRunState
+    let scopeKey: String
+    let messages: [BotChatBubble]
+    let bots: [BotContact]
+    let miniPrograms: [MiniProgramItem]
+    let activeJumpBubbleId: String?
+    let pendingJump: String?
+    let multiSelectMode: Bool
+    let selectedBubbleIds: Set<String>
+    let codeWordWrap: Bool
+    let fontScale: ChatFontScale
+    let languageRaw: String
+    let scrollToBottomTrigger: Int
+    let jumpRequest: MiloVirtualScrollJump?
+
+    let onToggleSelect: (String) -> Void
+    let onOpenProfile: (String) -> Void
+    let onCopyText: (BotChatBubble) -> Void
+    let onCopyCode: (String) -> Void
+    let onReplyQuote: (BotChatBubble, String) -> Void
+    let onJumpToBubble: (String) -> Void
+    let onForwardSingle: (String) -> Void
+    let onDistillToMemory: (String) -> Void
+    let onEnterMultiSelect: (String) -> Void
+    let onDeleteBubble: (String) -> Void
+    let onResendFailed: (String) -> Void
+    let onRetryReply: (String) -> Void
+    let onToggleProcess: (String) -> Void
+    let onToggleReaction: (BotChatBubble, String) -> Void
+    let onResolveApproval: (String, Bool) -> Void
+    let onAnswerQuestion: (String, String) -> Void
+    let onResolveTakeover: (String) -> Void
+    let onDismissTakeover: (String) -> Void
+    let onOpenBrowserTakeover: (String, String, BotTakeoverCard) -> Void
+    let onQuoteDiffFollowUp: (String, String, BotRunDiffCard) -> Void
+    let onQuoteDiffFile: (String, String, BotDiffFile) -> Void
+    let onOpenAttachment: ([ComposerAttachment], ComposerAttachment) -> Void
+    let onOpenMiniProgram: (MiniProgramItem) -> Void
+    let onOpenForwardRecord: (BotForwardRecord) -> Void
+    let onPickQuickPrompt: (String) -> Void
+    let onHandlePendingJump: (String, Bool) -> Void
+
+    @State private var rowMemoCache = BotRowItemMemoCache()
+
+    nonisolated static func == (lhs: BotMessageFeedView, rhs: BotMessageFeedView) -> Bool {
+        lhs.palette == rhs.palette
+            && lhs.convId == rhs.convId
+            && lhs.convKind == rhs.convKind
+            && lhs.convTitle == rhs.convTitle
+            && lhs.convBotId == rhs.convBotId
+            && lhs.convMemberBotIds == rhs.convMemberBotIds
+            && lhs.convActiveSideChatId == rhs.convActiveSideChatId
+            && lhs.convRunState == rhs.convRunState
+            && lhs.scopeKey == rhs.scopeKey
+            && lhs.messages == rhs.messages
+            && lhs.bots == rhs.bots
+            && lhs.miniPrograms == rhs.miniPrograms
+            && lhs.activeJumpBubbleId == rhs.activeJumpBubbleId
+            && lhs.pendingJump == rhs.pendingJump
+            && lhs.multiSelectMode == rhs.multiSelectMode
+            && lhs.selectedBubbleIds == rhs.selectedBubbleIds
+            && lhs.codeWordWrap == rhs.codeWordWrap
+            && lhs.fontScale == rhs.fontScale
+            && lhs.languageRaw == rhs.languageRaw
+            && lhs.scrollToBottomTrigger == rhs.scrollToBottomTrigger
+            && lhs.jumpRequest == rhs.jumpRequest
+    }
+
+    private func combineBotBubble(_ bubble: BotChatBubble, into hasher: inout Hasher) {
+        hasher.combine(bubble.id)
+        hasher.combine(bubble.isFromUser)
+        hasher.combine(bubble.text)
+        hasher.combine(bubble.timestamp)
+        hasher.combine(bubble.miniProgramTag)
+        hasher.combine(bubble.speakerBotId)
+        hasher.combine(bubble.engineBadge)
+        hasher.combine(bubble.proactiveKind)
+        hasher.combine(bubble.deliveryStatus.rawValue)
+        hasher.combine(bubble.thinkingText)
+        hasher.combine(bubble.activityLabel)
+        hasher.combine(bubble.reactions.count)
+        for r in bubble.reactions {
+            hasher.combine(r.emoji)
+            hasher.combine(r.actorId)
+            hasher.combine(r.isFromUser)
+        }
+        hasher.combine(bubble.isProcessExpanded)
+        hasher.combine(bubble.isContextResetMarker)
+        hasher.combine(bubble.createdAtMs)
+        hasher.combine(bubble.processSteps.count)
+        for step in bubble.processSteps {
+            hasher.combine(step.title)
+            hasher.combine(step.command)
+            hasher.combine(step.durationLabel)
+            hasher.combine(step.outputLog)
+            hasher.combine(step.isWarning)
+            hasher.combine(step.status)
+            hasher.combine(step.durationMs)
+            hasher.combine(step.target)
+            hasher.combine(step.toolKind)
+            hasher.combine(step.toolName)
+            hasher.combine(step.argsSummary.count)
+        }
+        if let app = bubble.approvalCard {
+            hasher.combine(app.id)
+            hasher.combine(app.decision.rawValue)
+        }
+        if let q = bubble.questionCard {
+            hasher.combine(q.id)
+            hasher.combine(q.selectedOption)
+        }
+        if let diff = bubble.runDiffCard {
+            hasher.combine(diff.summary)
+            hasher.combine(diff.files.count)
+        }
+        if let tk = bubble.takeoverCard {
+            hasher.combine(tk.id)
+            hasher.combine(tk.isResolved)
+        }
+        hasher.combine(bubble.attachments.count)
+        for att in bubble.attachments {
+            hasher.combine(att.id)
+            hasher.combine(att.kind.rawValue)
+            hasher.combine(att.name)
+            hasher.combine(att.uriString)
+            hasher.combine(att.remotePath)
+            hasher.combine(att.mimeType)
+            hasher.combine(att.sizeBytes)
+        }
+        if let rq = bubble.replyQuote {
+            hasher.combine(rq.bubbleId)
+            hasher.combine(rq.excerpt)
+        }
+        if let fw = bubble.forwardRecord {
+            hasher.combine(fw.title)
+            hasher.combine(fw.lines.count)
+        }
+    }
+
+    private func estimateBotBubbleHeight(_ bubble: BotChatBubble, showTimeDivider: Bool) -> CGFloat {
+        if bubble.isContextResetMarker { return showTimeDivider ? 70 : 40 }
+        let lineCount = fastBotLineCount(bubble.text)
+        let proseLines = max(lineCount, (bubble.text.utf8.count / 64) + 1)
+        let dividerH: CGFloat = showTimeDivider ? 28 : 0
+        let cardH: CGFloat = (bubble.approvalCard != nil || bubble.questionCard != nil || bubble.runDiffCard != nil || bubble.takeoverCard != nil || bubble.forwardRecord != nil) ? 140 : 0
+        let attachH: CGFloat = bubble.attachments.isEmpty ? 0 : CGFloat(min(bubble.attachments.count, 3)) * 148
+        let hasVisibleSteps = !MiloProcessTraceHelper.visibleSteps(bubble.processSteps).isEmpty
+        let procH: CGFloat = bubble.isProcessExpanded ? 160 : (hasVisibleSteps ? 40 : 0)
+        return min(1800, max(68, 72 + dividerH + cardH + attachH + procH + CGFloat(proseLines) * 22))
+    }
+
+    private func buildItems(botsById: [String: BotContact]) -> [MiloVirtualRowItem] {
+        rowMemoCache.resetIfScopeChanged(scopeKey)
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let lastUserBubbleId = messages.last(where: { $0.isFromUser && !$0.isContextResetMarker })?.id
+        let lastIndex = messages.count - 1
+        let defaultSpeaker = botsById[convBotId]
+
+        var items: [MiloVirtualRowItem] = []
+        items.reserveCapacity(messages.count)
+
+        for index in messages.indices {
+            let bubble = messages[index]
+            let prev = index > 0 ? messages[index - 1] : nil
+            let showTimeDivider: Bool = {
+                if bubble.isContextResetMarker { return false }
+                guard let prev else { return true }
+                if bubble.createdAtMs > 0 && prev.createdAtMs > 0 {
+                    return BotTimeFormat.needsSeparator(prevMs: prev.createdAtMs, currMs: bubble.createdAtMs)
+                }
+                return false
+            }()
+            let timeLabel = showTimeDivider
+                ? BotTimeFormat.separatorLabel(timestampMs: bubble.createdAtMs, fallback: bubble.timestamp, nowMs: nowMs)
+                : ""
+            let speaker = bubble.speakerBotId.flatMap { botsById[$0] } ?? defaultSpeaker
+            let senderName = bubble.isFromUser ? "我" : (speaker?.name ?? "助手")
+            let isJumpHighlighted = activeJumpBubbleId == bubble.id || pendingJump == bubble.id
+            let isSelected = selectedBubbleIds.contains(bubble.id)
+            let isLatestUserBubble = bubble.isFromUser && bubble.id == lastUserBubbleId
+            let isRunningTail = convRunState == .RUNNING && index == lastIndex
+
+            let ctxKey = BotRowItemMemoCache.ContextKey(
+                showTimeDivider: showTimeDivider,
+                timeLabel: timeLabel,
+                isLatestUserBubble: isLatestUserBubble,
+                isRunningTail: isRunningTail,
+                convId: convId,
+                convKind: convKind,
+                activeSideChatId: convActiveSideChatId,
+                senderName: senderName,
+                speaker: speaker,
+                miniProgramsCount: miniPrograms.count,
+                isJumpHighlighted: isJumpHighlighted,
+                multiSelectMode: multiSelectMode,
+                isSelected: isSelected,
+                codeWordWrap: codeWordWrap,
+                fontScale: fontScale,
+                isDark: palette.isDark,
+                accentHex: palette.accentHex,
+                userBubbleHex: palette.userBubbleHex,
+                languageRaw: languageRaw,
+                isFirstIndex: index == 0
+            )
+
+            if let cached = rowMemoCache.entries[bubble.id],
+               cached.ctx == ctxKey,
+               cached.bubble == bubble {
+                items.append(cached.item)
+                continue
+            }
+
+            var hasher = Hasher()
+            combineBotBubble(bubble, into: &hasher)
+            hasher.combine(showTimeDivider)
+            hasher.combine(timeLabel)
+            hasher.combine(isLatestUserBubble)
+            hasher.combine(convId)
+            hasher.combine(convKind.rawValue)
+            hasher.combine(convActiveSideChatId)
+            hasher.combine(senderName)
+            hasher.combine(speaker?.id)
+            hasher.combine(speaker?.name)
+            hasher.combine(speaker?.avatarStyle.rawValue)
+            hasher.combine(speaker?.avatarColor)
+            hasher.combine(speaker?.runState.rawValue)
+            hasher.combine(miniPrograms.count)
+            hasher.combine(isJumpHighlighted)
+            hasher.combine(multiSelectMode)
+            hasher.combine(isSelected)
+            hasher.combine(codeWordWrap)
+            hasher.combine(fontScale.rawValue)
+            hasher.combine(palette.isDark)
+            hasher.combine(palette.accentHex)
+            hasher.combine(palette.userBubbleHex)
+            hasher.combine(languageRaw)
+            let revKey = hasher.finalize()
+
+            let bid = bubble.id
+            let rowView = BotBubbleRowView(
+                bubble: bubble,
+                convId: convId,
+                convKind: convKind,
+                activeSideChatId: convActiveSideChatId,
+                senderName: senderName,
+                speaker: speaker,
+                miniPrograms: miniPrograms,
+                isLatestUserBubble: isLatestUserBubble,
+                isJumpHighlighted: isJumpHighlighted,
+                multiSelectMode: multiSelectMode,
+                isSelected: isSelected,
+                codeWordWrap: codeWordWrap,
+                fontScale: fontScale,
+                isDark: palette.isDark,
+                accentHex: palette.accentHex,
+                userBubbleHex: palette.userBubbleHex,
+                onToggleSelect: { onToggleSelect(bid) },
+                onOpenProfile: onOpenProfile,
+                onCopyText: { onCopyText(bubble) },
+                onCopyCode: onCopyCode,
+                onReplyQuote: { onReplyQuote(bubble, senderName) },
+                onJumpToBubble: onJumpToBubble,
+                onForwardSingle: { onForwardSingle(bid) },
+                onDistillToMemory: { onDistillToMemory(bubble.text) },
+                onEnterMultiSelect: { onEnterMultiSelect(bid) },
+                onDeleteBubble: { onDeleteBubble(bid) },
+                onResendFailed: { onResendFailed(bid) },
+                onRetryReply: { onRetryReply(bid) },
+                onToggleProcess: { onToggleProcess(bid) },
+                onToggleReaction: { emoji in onToggleReaction(bubble, emoji) },
+                onResolveApproval: { approve in onResolveApproval(bid, approve) },
+                onAnswerQuestion: { opt in onAnswerQuestion(bid, opt) },
+                onResolveTakeover: { onResolveTakeover(bid) },
+                onDismissTakeover: { onDismissTakeover(bid) },
+                onOpenBrowserTakeover: { tk in onOpenBrowserTakeover(bid, senderName, tk) },
+                onQuoteDiffFollowUp: { diff in onQuoteDiffFollowUp(bid, senderName, diff) },
+                onQuoteDiffFile: { file in onQuoteDiffFile(bid, senderName, file) },
+                onOpenAttachment: { att in onOpenAttachment(bubble.attachments, att) },
+                onOpenMiniProgram: onOpenMiniProgram,
+                onOpenForwardRecord: onOpenForwardRecord
+            )
+            .equatable()
+
+            let isFirst = (index == 0)
+            let item = MiloVirtualRowItem(
+                id: bid,
+                revisionKey: revKey,
+                estimatedHeight: estimateBotBubbleHeight(bubble, showTimeDivider: showTimeDivider),
+                canRasterizeWhileScrolling: bubble.deliveryStatus != .QUEUED
+                    && bubble.deliveryStatus != .REPLYING
+                    && !isRunningTail
+                    && bubble.attachments.isEmpty
+                    && !MiloMarkdownInspector.containsInlineMedia(bubble.text)
+                    && bubble.takeoverCard?.previewBase64 == nil
+            ) {
+                if showTimeDivider {
+                    AnyView(
+                        VStack(spacing: 14) {
+                            Text(MiloL10n.localize(timeLabel))
+                                .font(.system(size: MiloTypography.xs))
+                                .foregroundStyle(palette.textMuted)
+                                .padding(.top, isFirst ? 4 : 8)
+                            rowView
+                        }
+                    )
+                } else {
+                    AnyView(rowView)
+                }
+            }
+            rowMemoCache.entries[bid] = BotRowItemMemoCache.Entry(bubble: bubble, ctx: ctxKey, item: item)
+            items.append(item)
+        }
+        if rowMemoCache.entries.count > messages.count + 32 {
+            rowMemoCache.pruneIfNeeded(liveIds: Set(messages.map(\.id)))
+        }
+        return items
+    }
+
+    var body: some View {
+        let botsById: [String: BotContact] = Dictionary(uniqueKeysWithValues: bots.map { ($0.id, $0) })
+        let items = buildItems(botsById: botsById)
+        let streamToken: Int = {
+            var h = Hasher()
+            h.combine(messages.last?.id)
+            h.combine(messages.last?.text.utf8.count ?? 0)
+            h.combine(messages.last?.thinkingText?.utf8.count ?? 0)
+            h.combine(messages.last?.activityLabel)
+            h.combine(messages.last?.processSteps.count ?? 0)
+            return h.finalize()
+        }()
+
+        MiloVirtualizedScrollView(
+            scopeKey: scopeKey,
+            items: items,
+            maxContentWidth: 820,
+            horizontalPadding: 24,
+            topPadding: 20,
+            bottomPadding: 26,
+            rowSpacing: 14,
+            emptyRevisionKey: convId.hashValue ^ (convTitle.hashValue << 1),
+            newMessageScrollToken: messages.count,
+            streamPinToken: streamToken,
+            isStreamingPinEnabled: convRunState == .RUNNING && pendingJump == nil,
+            scrollToBottomTrigger: scrollToBottomTrigger,
+            showsScrollToBottomButton: true,
+            jumpRequest: jumpRequest,
+            headerView: Optional<@MainActor () -> EmptyView>.none,
+            footerView: Optional<@MainActor () -> EmptyView>.none,
+            emptyView: {
+                emptyConversationWelcome(botsById: botsById)
+            }
+        )
+        .clipped()
+        .onAppear {
+            if let jumpId = pendingJump {
+                onHandlePendingJump(jumpId, true)
+            }
+        }
+        .onChange(of: pendingJump) { _, jumpId in
+            guard let jumpId else { return }
+            onHandlePendingJump(jumpId, false)
+        }
+    }
+
+    @ViewBuilder
+    private func emptyConversationWelcome(botsById: [String: BotContact]) -> some View {
+        let primaryBot = botsById[convBotId]
+            ?? convMemberBotIds.compactMap { botsById[$0] }.first
+        let convDisplayName: String = {
+            if convKind == .GROUP {
+                return convTitle.isEmpty ? L("团队群聊", "Team Group") : convTitle
+            }
+            return primaryBot?.name ?? (convTitle.isEmpty ? L("助手对话", "Bot Chat") : convTitle)
+        }()
+        let subtitle: String = {
+            if convKind == .GROUP {
+                return L("输入 @ 点名成员", "Type @ to mention a member")
+            }
+            if let role = primaryBot?.roleTag.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty {
+                return role
+            }
+            return L("发送消息开始对话", "Send a message to start")
+        }()
+        let quickPrompts: [String] = convKind == .GROUP
+            ? [
+                L("先对齐一下当前项目进展与阻塞点", "Align on current project progress and blockers"),
+                L("帮我拆分本周研发任务并给出分工建议", "Break down this week's tasks with suggested owners")
+            ]
+            : [
+                L("先介绍一下你最擅长协助处理的工作流", "Summarize what workflows you can best help me with"),
+                L("帮我梳理今天最重要的 3 件事", "Help me prioritize my top 3 tasks for today")
+            ]
+
+        VStack(spacing: 16) {
+            if convKind == .GROUP {
+                let members = convMemberBotIds.compactMap { botsById[$0] }
+                GroupMosaicAvatarView(members: members, size: 54)
+            } else if let bot = primaryBot {
+                BotAvatarView(style: bot.avatarStyle, color: bot.avatarColor, size: 54)
+            } else {
+                MiloBrandEmblemView(size: 50, framed: true)
+            }
+
+            VStack(spacing: 6) {
+                Text(convDisplayName)
+                    .font(.system(size: MiloTypography.lg, weight: .semibold))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(.system(size: MiloTypography.sm))
+                    .foregroundStyle(palette.textSecondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(3)
+                    .frame(maxWidth: 460)
+            }
+
+            HStack(spacing: 10) {
+                ForEach(quickPrompts, id: \.self) { prompt in
+                    Button {
+                        onPickQuickPrompt(prompt)
+                    } label: {
+                        Text(prompt)
+                            .font(.system(size: MiloTypography.xs, weight: .medium))
+                            .foregroundStyle(palette.textPrimary)
+                            .lineLimit(1)
+                            .padding(.horizontal, 13)
+                            .frame(height: 32)
+                            .background(
+                                palette.isDark ? palette.bgSurface : palette.bgPrimary,
+                                in: Capsule(style: .circular)
+                            )
+                            .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.miloPlain)
+                }
+            }
+            .padding(.top, 4)
+        }
+        .frame(maxWidth: 560)
+        .padding(.vertical, 24)
+    }
+}
+
+// MARK: - Isolated Bot Composer Dock (Keystrokes never invalidate BotWorkspaceView or BotMessageFeedView)
+
+private struct BotComposerDockView: View {
+    @Environment(\.miloPalette) private var palette
+    @Environment(\.controlActiveState) private var controlActiveState
+    @Bindable var store: AppStore
+    let conv: BotConversation
+    let primaryBot: BotContact?
+    let members: [BotContact]
+    let host: ConnectedDevice?
+    let modelConfig: SessionModelConfig
+    @Binding var replyQuote: BotReplyQuote?
+    @Binding var attachments: [ComposerAttachment]
+    let externalFocusTrigger: Int
+    let quickPromptInjectSeq: Int
+    let quickPromptInjectText: String
+    let onRequestNewTopic: () -> Void
+    let onRequestShowQueue: () -> Void
+    let onRequestShowMiniProgram: () -> Void
+    let onOpenLightbox: (AttachmentLightboxRequest) -> Void
+    let onSentMessage: () -> Void
+
+    @State private var draftText = ""
+    @State private var draftSyncTask: Task<Void, Never>? = nil
+    @State private var syncedScopeKey = ""
+    @State private var showModelPopover = false
+    @State private var showPlusPopover = false
+    @State private var showMentionTray = false
+    @State private var botPasteCoordinator = MiloPasteKeyCoordinator()
+    @State private var isBotComposerFocusedState: Bool = false
+    @State private var localFocusTrigger: Int = 0
+    @State private var dismissedMentionHintBubbleId: String? = nil
+
+    private var state: AppState { store.state }
+
+    private func scopeKey(for c: BotConversation) -> String {
+        "\(c.id)|\(c.activeTopicId ?? "")|\(c.activeSideChatId ?? "")"
+    }
+
+    private func scheduleDraftSync(_ convId: String, text: String) {
+        let targetScope = syncedScopeKey
+        let parts = targetScope.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        let topicId = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
+        let sideChatId = parts.count > 2 && !parts[2].isEmpty ? parts[2] : nil
+        draftSyncTask?.cancel()
+        draftSyncTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            store.updateBotConversationDraft(convId, draft: text, explicitTopicId: topicId, explicitSideChatId: sideChatId, useExplicitScope: true)
+        }
+    }
+
+    private func flushDraft(forScope rawScope: String) {
+        draftSyncTask?.cancel()
+        draftSyncTask = nil
+        guard !rawScope.isEmpty else { return }
+        let parts = rawScope.split(separator: "|", omittingEmptySubsequences: false).map(String.init)
+        let oldConvId = parts.count > 0 ? parts[0] : ""
+        let oldTopicId = parts.count > 1 && !parts[1].isEmpty ? parts[1] : nil
+        let oldSideId = parts.count > 2 && !parts[2].isEmpty ? parts[2] : nil
+        if !oldConvId.isEmpty {
+            store.updateBotConversationDraft(
+                oldConvId,
+                draft: draftText,
+                explicitTopicId: oldTopicId,
+                explicitSideChatId: oldSideId,
+                useExplicitScope: true
+            )
+        }
+    }
+
+    private func refreshBotPasteCoordinator(scopeKey currentKey: String) {
         let shouldMonitor = isBotComposerFocusedState && controlActiveState == .key
         botPasteCoordinator.update(active: shouldMonitor) { pasted in
             guard !pasted.isEmpty else { return }
-            let next = store.currentBotScopeAttachments(scopeKey: scopeKey) + pasted
-            store.setBotScopeAttachments(next, scopeKey: scopeKey)
-            if syncedScopeKey == scopeKey {
+            let next = store.currentBotScopeAttachments(scopeKey: currentKey) + pasted
+            store.setBotScopeAttachments(next, scopeKey: currentKey)
+            if syncedScopeKey == currentKey {
                 attachments = next
             }
             store.showToast(L("已从剪贴板添加 \(pasted.count) 个附件", "Added \(pasted.count) attachment\(pasted.count == 1 ? "" : "s") from clipboard"))
         }
     }
 
-    private func sendBotMsg(conv: BotConversation, asSteer: Bool) {
+    private func sendBotMsg(asSteer: Bool) {
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-        let scopeKey = botScopeKey(conv)
-        let outgoingAttachments = store.currentBotScopeAttachments(scopeKey: scopeKey)
+        let currentKey = scopeKey(for: conv)
+        let outgoingAttachments = store.currentBotScopeAttachments(scopeKey: currentKey)
         guard !trimmed.isEmpty || !outgoingAttachments.isEmpty else { return }
         if store.hasFailedAttachments(outgoingAttachments) {
             store.showToast(L("有附件上传失败，请点击重试或移除后再发送", "Some attachments failed to upload; retry or remove them before sending"))
@@ -2304,31 +2125,607 @@ public struct BotWorkspaceView: View {
             explicitSideChatId: conv.activeSideChatId,
             useExplicitScope: true
         )
-        store.setBotScopeAttachments([], scopeKey: scopeKey)
-        botSendScrollTrigger += 1
+        store.setBotScopeAttachments([], scopeKey: currentKey)
+        onSentMessage()
         store.sendBotConversationMessage(conv.id, text: payload, asSteer: asSteer, attachments: outgoingAttachments, replyQuote: replyQuote)
         attachments = []
         replyQuote = nil
         showMentionTray = false
     }
 
-    private func triggerJumpHighlight(_ bubbleId: String) {
-        jumpHighlightTask?.cancel()
-        activeJumpBubbleId = bubbleId
-        jumpHighlightTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(2400))
-            guard !Task.isCancelled else { return }
-            if activeJumpBubbleId == bubbleId {
-                activeJumpBubbleId = nil
+    private func trailingMentionAtIndex(in draft: String) -> String.Index? {
+        guard let atIdx = draft.lastIndex(of: "@") else { return nil }
+        if atIdx > draft.startIndex {
+            let prevChar = draft[draft.index(before: atIdx)]
+            if prevChar.isASCII && (prevChar.isLetter || prevChar.isNumber || prevChar == "." || prevChar == "_" || prevChar == "-") {
+                return nil
+            }
+        }
+        let suffix = draft[draft.index(after: atIdx)...]
+        if suffix.contains(where: { $0.isWhitespace || $0.isNewline }) {
+            return nil
+        }
+        return atIdx
+    }
+
+    private func activeMentionQuery(in draft: String) -> String? {
+        guard let atIdx = trailingMentionAtIndex(in: draft) else { return nil }
+        return String(draft[draft.index(after: atIdx)...])
+    }
+
+    private func insertMentionToken(_ token: String, into draft: String, convId: String) {
+        let nextText: String
+        if let atIdx = trailingMentionAtIndex(in: draft) {
+            nextText = String(draft[..<atIdx]) + "\(token) "
+        } else {
+            nextText = draft.isEmpty ? "\(token) " : (draft.hasSuffix(" ") ? "\(draft)\(token) " : "\(draft) \(token) ")
+        }
+        draftSyncTask?.cancel()
+        draftSyncTask = nil
+        draftText = nextText
+        store.updateBotConversationDraft(convId, draft: nextText)
+        showMentionTray = false
+        localFocusTrigger += 1
+    }
+
+    var body: some View {
+        let currentKey = scopeKey(for: conv)
+        let canSend = !draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty
+        let mentionQuery = activeMentionQuery(in: draftText)
+        let showMentions = conv.kind == .GROUP && !members.isEmpty && (showMentionTray || mentionQuery != nil)
+        let activeMsgs = store.activeBotMessages(conv)
+        let hasActiveReplyingBubble = activeMsgs.contains { !$0.isContextResetMarker && !$0.isFromUser && $0.deliveryStatus == .REPLYING }
+        let unmentionedUserBubble: BotChatBubble? = {
+            guard conv.kind == .GROUP,
+                  conv.discussionMode == .MENTION_ONLY,
+                  conv.runState == .IDLE,
+                  !members.isEmpty,
+                  let last = activeMsgs.last(where: { !$0.isContextResetMarker }),
+                  last.isFromUser,
+                  last.id != dismissedMentionHintBubbleId else { return nil }
+            let txt = last.text
+            if txt.contains("@全体") { return nil }
+            let lower = txt.lowercased()
+            let hit = members.contains { m in
+                txt.contains("@\(m.name)") || lower.contains(m.handle.lowercased())
+            }
+            return hit ? nil : last
+        }()
+
+        VStack(spacing: 8) {
+            if conv.kind == .GROUP && conv.runState == .RUNNING && !hasActiveReplyingBubble {
+                HStack(spacing: 8) {
+                    BotTypingDotsView(dotSize: 5, tint: palette.accent)
+                    Text(conv.liveStatusText?.isEmpty == false ? MiloL10n.localize(conv.liveStatusText!) : L("队友正在思考…", "Teammates are thinking…"))
+                        .font(.system(size: MiloTypography.xs, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .circular).stroke(palette.border, lineWidth: 1))
+            }
+
+            if let unmentioned = unmentionedUserBubble {
+                HStack(spacing: 8) {
+                    Text(L("指定回应模式 · 点选队友接话：", "Mention-Only · Pick who responds:"))
+                        .font(.system(size: MiloTypography.xs, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .fixedSize()
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(members) { m in
+                                Button {
+                                    dismissedMentionHintBubbleId = unmentioned.id
+                                    store.sendBotConversationMessage(conv.id, text: "@\(m.name) \(unmentioned.text)")
+                                    onSentMessage()
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        BotAvatarView(style: m.avatarStyle, color: m.avatarColor, size: 18)
+                                        Text(m.name)
+                                            .font(.system(size: MiloTypography.xs, weight: .medium))
+                                            .foregroundStyle(palette.textPrimary)
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 26)
+                                    .background(palette.bgElevated, in: Capsule(style: .circular))
+                                    .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
+                                }
+                                .buttonStyle(.miloPlain)
+                            }
+                            Button {
+                                dismissedMentionHintBubbleId = unmentioned.id
+                                store.sendBotConversationMessage(conv.id, text: "@全体 \(unmentioned.text)")
+                                onSentMessage()
+                            } label: {
+                                Text(L("@全体", "@All"))
+                                    .font(.system(size: MiloTypography.xs, weight: .semibold))
+                                    .foregroundStyle(palette.accent)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 26)
+                                    .background(palette.accentSoft, in: Capsule(style: .circular))
+                            }
+                            .buttonStyle(.miloPlain)
+                        }
+                    }
+                    MiloIconButton(icon: .CLOSE, size: 13, helpText: L("关闭提示", "Dismiss")) {
+                        dismissedMentionHintBubbleId = unmentioned.id
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .circular).stroke(palette.border, lineWidth: 1))
+            }
+
+            if !conv.queuedPrompts.isEmpty {
+                HStack(spacing: 8) {
+                    MiloIconView(.CLOCK, size: 13)
+                        .foregroundStyle(palette.accent)
+                    Text(L("待执行指令队列 · \(conv.queuedPrompts.count) 条", "Queued Prompts · \(conv.queuedPrompts.count)"))
+                        .font(.system(size: MiloTypography.sm, weight: .medium))
+                        .foregroundStyle(palette.textPrimary)
+                    Spacer()
+                    Button(L("立即派发下一条", "Dispatch Next")) {
+                        store.dispatchNextQueuedPrompt(conv.id)
+                    }
+                    .buttonStyle(.miloPlain)
+                    .font(.system(size: MiloTypography.xs, weight: .semibold))
+                    .foregroundStyle(palette.accent)
+                    Button(L("管理", "Manage")) {
+                        onRequestShowQueue()
+                    }
+                    .buttonStyle(.miloPlain)
+                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                    .foregroundStyle(palette.textSecondary)
+                }
+                .padding(.horizontal, 12)
+                .frame(height: 32)
+                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 11, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 11, style: .circular).stroke(palette.border, lineWidth: 1))
+            }
+
+            if showMentions {
+                mentionCandidateStrip(draft: draftText, query: mentionQuery)
+            }
+
+            VStack(spacing: 0) {
+                // Upper Context Bar
+                HStack(spacing: 8) {
+                    if let host {
+                        HStack(spacing: 5) {
+                            HostOsIconView(os: host.osKind, size: 13)
+                                .foregroundStyle(palette.textSecondary)
+                            Text(host.name)
+                                .font(.system(size: MiloTypography.xs, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                    }
+
+                    Text("·")
+                        .font(.system(size: MiloTypography.xs))
+                        .foregroundStyle(palette.textMuted)
+
+                    if conv.kind == .GROUP {
+                        HStack(spacing: 4) {
+                            MiloIconView(.SPARKLE, size: 13)
+                                .foregroundStyle(palette.accent)
+                            Text(SeedData.groupDiscussionMeta(conv.discussionMode).label)
+                                .font(.system(size: MiloTypography.xs, weight: .medium))
+                                .foregroundStyle(palette.textSecondary)
+                        }
+                    } else if let wp = primaryBot?.workspacePath, !wp.isEmpty {
+                        HStack(spacing: 5) {
+                            MiloIconView(.FOLDER, size: 13)
+                                .foregroundStyle(palette.textMuted)
+                            Text(wp)
+                                .font(.system(size: MiloTypography.xs, design: .monospaced))
+                                .foregroundStyle(palette.textMuted)
+                                .lineLimit(1)
+                                .truncationMode(.head)
+                        }
+                    }
+
+                    Spacer(minLength: 8)
+
+                    Button {
+                        onRequestNewTopic()
+                    } label: {
+                        HStack(spacing: 4) {
+                            MiloIconView(.PLUS, size: 13)
+                            Text(conv.kind == .GROUP ? L("新话题", "New Topic") : L("开启旁聊", "New Side Chat"))
+                                .font(.system(size: MiloTypography.xs, weight: .medium))
+                        }
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.miloPlain)
+                }
+                .padding(.horizontal, 14)
+                .frame(height: 34)
+
+                MiloDivider()
+
+                // Lower Composer Surface
+                VStack(alignment: .leading, spacing: 10) {
+                    if let rq = replyQuote {
+                        HStack(spacing: 8) {
+                            Rectangle()
+                                .fill(palette.accent)
+                                .frame(width: 2.5, height: 18)
+                                .clipShape(Capsule(style: .circular))
+                            Text(L("回复 \(rq.senderName)：\(rq.excerpt)", "Replying to \(rq.senderName): \(rq.excerpt)"))
+                                .font(.system(size: MiloTypography.sm))
+                                .foregroundStyle(palette.textSecondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Button { replyQuote = nil } label: {
+                                MiloIconView(.CLOSE, size: MiloTypography.xs)
+                                    .foregroundStyle(palette.textMuted)
+                                    .frame(width: 22, height: 22)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.miloPlain)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
+                    }
+
+                    let liveBotAttachments = store.currentBotScopeAttachments(scopeKey: currentKey)
+                    if !liveBotAttachments.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(liveBotAttachments) { att in
+                                    MiloStagedAttachmentPillView(
+                                        attachment: att,
+                                        canRemove: true,
+                                        onPreview: {
+                                            let idx = liveBotAttachments.firstIndex(where: { $0.id == att.id }) ?? 0
+                                            onOpenLightbox(AttachmentLightboxRequest(attachments: liveBotAttachments, initialIndex: idx))
+                                        },
+                                        onRetry: {
+                                            store.retryStagedAttachmentUpload(
+                                                attachmentId: att.id,
+                                                sessionId: nil,
+                                                viewingProjId: nil,
+                                                botScopeKey: currentKey
+                                            )
+                                        },
+                                        onRemove: {
+                                            let next = store.currentBotScopeAttachments(scopeKey: currentKey).filter { $0.id != att.id }
+                                            attachments = next
+                                            store.setBotScopeAttachments(next, scopeKey: currentKey)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    BotIsolatedComposerField(
+                        placeholder: conv.kind == .GROUP
+                            ? L("发消息，或 @ 成员…", "Message group, or @…")
+                            : (conv.activeSideChatId != nil
+                                ? L("在旁聊中提问…", "Ask in side chat…")
+                                : L("给 \(store.conversationDisplayName(conv)) 发消息…", "Message \(store.conversationDisplayName(conv))…")),
+                        text: $draftText,
+                        fontSize: MiloTypography.chat(state.chatFontScale),
+                        focusTrigger: externalFocusTrigger &+ localFocusTrigger,
+                        onFocusChanged: { isFocused in
+                            isBotComposerFocusedState = isFocused
+                            refreshBotPasteCoordinator(scopeKey: currentKey)
+                        },
+                        onSubmit: {
+                            let shouldSteer = conv.runState == .RUNNING
+                                && conv.kind != .GROUP
+                                && state.midTurnSendMode == .STEER
+                            sendBotMsg(asSteer: shouldSteer)
+                        }
+                    )
+                    .onAppear {
+                        syncedScopeKey = currentKey
+                        draftText = store.currentBotDraft(conv)
+                        refreshBotPasteCoordinator(scopeKey: currentKey)
+                    }
+                    .onChange(of: draftText) { _, newValue in
+                        if syncedScopeKey == currentKey {
+                            scheduleDraftSync(conv.id, text: newValue)
+                        }
+                    }
+                    .onChange(of: currentKey) { oldScope, nextScope in
+                        flushDraft(forScope: oldScope)
+                        syncedScopeKey = nextScope
+                        draftText = store.currentBotDraft(conv)
+                        showModelPopover = false
+                        showPlusPopover = false
+                        showMentionTray = false
+                        refreshBotPasteCoordinator(scopeKey: nextScope)
+                    }
+                    .onChange(of: controlActiveState) { _, _ in
+                        refreshBotPasteCoordinator(scopeKey: currentKey)
+                    }
+                    .onChange(of: quickPromptInjectSeq) { _, _ in
+                        guard !quickPromptInjectText.isEmpty else { return }
+                        draftSyncTask?.cancel()
+                        draftSyncTask = nil
+                        draftText = quickPromptInjectText
+                        store.updateBotConversationDraft(conv.id, draft: quickPromptInjectText)
+                    }
+                    .onDisappear {
+                        flushDraft(forScope: syncedScopeKey)
+                        botPasteCoordinator.stop()
+                    }
+
+                    HStack(spacing: 6) {
+                        // Circular + Menu
+                        Button {
+                            showPlusPopover.toggle()
+                        } label: {
+                            MiloIconView(.PLUS, size: 15)
+                                .foregroundStyle(palette.textSecondary)
+                                .frame(width: 30, height: 30)
+                                .background(palette.bgElevated, in: Circle())
+                        }
+                        .buttonStyle(.miloPlain)
+                        .help(L("添加附件或快捷指令", "Add attachments or shortcuts"))
+                        .popover(isPresented: $showPlusPopover, arrowEdge: .top) {
+                            VStack(spacing: 2) {
+                                MiloPopoverMenuRow(title: L("添加图片或文件…", "Add Images or Files…"), leading: {
+                                    MiloIconView(.IMAGE, size: 15).foregroundStyle(palette.textSecondary)
+                                }) {
+                                    let targetScope = currentKey
+                                    showPlusPopover = false
+                                    DispatchQueue.main.async {
+                                        let picked = pickAttachmentsViaOpenPanel()
+                                        guard !picked.isEmpty else { return }
+                                        let next = store.currentBotScopeAttachments(scopeKey: targetScope) + picked
+                                        store.setBotScopeAttachments(next, scopeKey: targetScope)
+                                        if syncedScopeKey == targetScope {
+                                            attachments = next
+                                        }
+                                    }
+                                }
+
+                                MiloPopoverMenuRow(
+                                    title: conv.kind == .GROUP ? L("新建群话题…", "New Group Topic…") : L("开启独立旁聊…", "Start Side Chat…"),
+                                    leading: {
+                                        MiloIconView(.PLUS, size: 15).foregroundStyle(palette.textSecondary)
+                                    }
+                                ) {
+                                    showPlusPopover = false
+                                    onRequestNewTopic()
+                                }
+
+                                if conv.kind == .GROUP {
+                                    MiloPopoverMenuRow(title: L("@ 点名群成员", "@ Mention Member"), leading: {
+                                        MiloIconView(.USERS, size: 15).foregroundStyle(palette.textSecondary)
+                                    }) {
+                                        showPlusPopover = false
+                                        showMentionTray.toggle()
+                                        localFocusTrigger += 1
+                                    }
+                                }
+
+                                if state.miniProgramScheme != .SCHEME_2_PANEL_FIXED, let firstMp = state.miniPrograms.first {
+                                    MiloPopoverMenuRow(title: L("小程序：\(MiloL10n.localize(firstMp.name))…", "Mini App: \(MiloL10n.localize(firstMp.name))…"), leading: {
+                                        MiloIconView(.MINI_PROGRAM, size: 15).foregroundStyle(palette.accent)
+                                    }) {
+                                        showPlusPopover = false
+                                        onRequestShowMiniProgram()
+                                    }
+                                }
+
+                                Rectangle().fill(palette.border).frame(height: 1).padding(.vertical, 3)
+
+                                MiloPopoverMenuRow(
+                                    title: L("重置引擎上下文", "Reset Engine Context"),
+                                    subtitle: "/reset",
+                                    leading: {
+                                        MiloIconView(.REFRESH, size: 15).foregroundStyle(palette.textSecondary)
+                                    }
+                                ) {
+                                    showPlusPopover = false
+                                    store.resetBotConversationContext(conv.id)
+                                    store.showToast(L("已重置引擎上下文", "Engine context reset"))
+                                }
+                            }
+                            .padding(6)
+                            .frame(width: 232)
+                            .miloPopoverChrome()
+                        }
+
+                        if conv.kind == .GROUP && !members.isEmpty {
+                            Button {
+                                showMentionTray.toggle()
+                                localFocusTrigger += 1
+                            } label: {
+                                Text(L("@ 成员", "@ Mention"))
+                                    .font(.system(size: MiloTypography.xs, weight: showMentionTray ? .semibold : .medium))
+                                    .foregroundStyle(showMentionTray ? palette.accent : palette.textSecondary)
+                                    .padding(.horizontal, 10)
+                                    .frame(height: 28)
+                                    .background(showMentionTray ? palette.accentSoft : palette.bgElevated, in: Capsule(style: .circular))
+                            }
+                            .buttonStyle(.miloPlain)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        if conv.kind != .GROUP {
+                            MiloModelTriggerPill(config: modelConfig, showPermission: true) {
+                                showModelPopover.toggle()
+                            }
+                            .popover(isPresented: $showModelPopover, arrowEdge: .top) {
+                                ModelSelectorPopoverView(config: modelConfig, store: store) { prov, mod, eff, perm, fast in
+                                    store.setBotConversationModelConfig(
+                                        conversationId: conv.id,
+                                        providerName: prov,
+                                        modelName: mod,
+                                        effort: eff,
+                                        permission: perm,
+                                        fastMode: fast
+                                    )
+                                } onClose: {
+                                    showModelPopover = false
+                                }
+                                .miloPopoverChrome()
+                            }
+                        }
+
+                        MiloIconButton(icon: .MIC, size: 15, helpText: L("语音输入（系统听写）", "Voice Input (Dictation)")) {
+                            localFocusTrigger += 1
+                            startSystemDictation(store: store)
+                        }
+
+                        if conv.runState == .RUNNING || conv.runState == .APPROVAL_PAUSED {
+                            if conv.kind != .GROUP && canSend {
+                                Button(L("引导", "Steer")) {
+                                    sendBotMsg(asSteer: true)
+                                }
+                                .buttonStyle(.miloPlain)
+                                .font(.system(size: MiloTypography.sm, weight: .semibold))
+                                .foregroundStyle(palette.accent)
+                                .padding(.horizontal, 12)
+                                .frame(height: 32)
+                                .background(palette.accentSoft, in: Capsule(style: .circular))
+
+                                Button(L("排队", "Queue")) {
+                                    sendBotMsg(asSteer: false)
+                                }
+                                .buttonStyle(.miloPlain)
+                                .font(.system(size: MiloTypography.sm, weight: .semibold))
+                                .foregroundStyle(palette.onAccent)
+                                .padding(.horizontal, 12)
+                                .frame(height: 32)
+                                .background(palette.accent, in: Capsule(style: .circular))
+                            } else if conv.kind == .GROUP && canSend {
+                                Button {
+                                    sendBotMsg(asSteer: false)
+                                } label: {
+                                    MiloIconView(.SEND_UP, size: 15)
+                                        .foregroundStyle(palette.onAccent)
+                                        .frame(width: 32, height: 32)
+                                        .background(palette.accent, in: Circle())
+                                }
+                                .buttonStyle(.miloPlain)
+                            }
+
+                            Button {
+                                store.stopBotConversationRun(conv.id)
+                                store.showToast(L("已停止当前运行", "Stopped current run"))
+                            } label: {
+                                MiloIconView(.STOP, size: 13)
+                                    .foregroundStyle(palette.onDanger)
+                                    .frame(width: 32, height: 32)
+                                    .background(palette.danger, in: Circle())
+                            }
+                            .buttonStyle(.miloPlain)
+                            .help(L("停止当前生成", "Stop generation"))
+                        } else {
+                            Button {
+                                sendBotMsg(asSteer: false)
+                            } label: {
+                                MiloIconView(.SEND_UP, size: 15)
+                                    .foregroundStyle(canSend ? palette.onAccent : palette.textMuted)
+                                    .frame(width: 32, height: 32)
+                                    .background(canSend ? palette.accent : palette.bgElevated, in: Circle())
+                            }
+                            .buttonStyle(.miloPlain)
+                            .disabled(!canSend)
+                        }
+                    }
+                    .animation(MiloMotion.quick, value: conv.runState)
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
+                .background(palette.composerBg)
+            }
+            .background(palette.isDark ? Color.white.opacity(0.035) : palette.bgPrimary)
+            .clipShape(RoundedRectangle(cornerRadius: MiloRadius.xl, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: MiloRadius.xl, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
+            .miloShadow(.floating, isDark: palette.isDark)
+            .compositingGroup()
+        }
+        .frame(maxWidth: 820)
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 28)
+        .padding(.top, 6)
+        .padding(.bottom, 18)
+        .onChange(of: store.pendingComposerInject?.seq) { _, _ in
+            if let inj = store.pendingComposerInject, inj.target == .BOT {
+                let merged = draftText.isEmpty ? inj.text : "\(draftText)\n\n\(inj.text)"
+                draftSyncTask?.cancel()
+                draftSyncTask = nil
+                draftText = merged
+                store.updateBotConversationDraft(conv.id, draft: merged)
+                store.clearComposerInject(inj.seq)
+                localFocusTrigger += 1
             }
         }
     }
 
-    private func copyToClipboard(_ text: String, toast: String) {
-        let pb = NSPasteboard.general
-        pb.clearContents()
-        pb.setString(text, forType: .string)
-        store.showToast(toast)
+    @ViewBuilder
+    private func mentionCandidateStrip(draft: String, query: String?) -> some View {
+        let cleanQ = (query ?? "").lowercased()
+        let matchedMembers = cleanQ.isEmpty ? members : members.filter {
+            $0.name.lowercased().contains(cleanQ)
+                || $0.handle.lowercased().contains(cleanQ)
+                || $0.roleTag.lowercased().contains(cleanQ)
+        }
+        let showAllOption = cleanQ.isEmpty || "全体成员".contains(cleanQ) || "all".contains(cleanQ)
+
+        if showAllOption || !matchedMembers.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    if showAllOption {
+                        Button {
+                            insertMentionToken("@全体成员", into: draft, convId: conv.id)
+                        } label: {
+                            HStack(spacing: 5) {
+                                MiloIconView(.USERS, size: 13)
+                                    .foregroundStyle(palette.accent)
+                                Text(L("@全体成员", "@All Members"))
+                                    .font(.system(size: MiloTypography.xs, weight: .semibold))
+                                    .foregroundStyle(palette.textPrimary)
+                            }
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(palette.bgSurface, in: Capsule(style: .circular))
+                            .overlay(Capsule(style: .circular).stroke(palette.borderStrong, lineWidth: 1))
+                        }
+                        .buttonStyle(.miloPlain)
+                    }
+
+                    ForEach(matchedMembers) { m in
+                        Button {
+                            insertMentionToken("@\(m.name)", into: draft, convId: conv.id)
+                        } label: {
+                            HStack(spacing: 6) {
+                                BotAvatarView(style: m.avatarStyle, color: m.avatarColor, size: 18)
+                                Text(m.name)
+                                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                                    .foregroundStyle(palette.textPrimary)
+                                Text(MiloL10n.localize(m.roleTag))
+                                    .font(.system(size: MiloTypography.xs))
+                                    .foregroundStyle(palette.textMuted)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(height: 28)
+                            .background(palette.bgSurface, in: Capsule(style: .circular))
+                            .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.miloPlain)
+                    }
+                }
+                .padding(.horizontal, 2)
+            }
+        }
     }
 }
 
@@ -2498,7 +2895,7 @@ private struct BotBubbleRowView: View, Equatable {
                                     .foregroundStyle(palette.warning)
                                     .padding(.horizontal, 10)
                                     .frame(height: 26)
-                                    .background(palette.warningSoft, in: Capsule())
+                                    .background(palette.warningSoft, in: Capsule(style: .circular))
                                 }
                                 .buttonStyle(.miloPlain)
                             }
@@ -2543,7 +2940,7 @@ private struct BotBubbleRowView: View, Equatable {
                                 .frame(width: 24, height: 24)
                                 .background(
                                     bubble.reactions.contains(where: { $0.isFromUser && $0.emoji == emoji }) ? palette.accentSoft : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    in: RoundedRectangle(cornerRadius: 6, style: .circular)
                                 )
                         }
                         .buttonStyle(.miloPlain)
@@ -2649,7 +3046,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                     }
                     .padding(.horizontal, 8)
                     .frame(height: 21)
-                    .background(palette.accentSoft, in: Capsule())
+                    .background(palette.accentSoft, in: Capsule(style: .circular))
                 }
                 .buttonStyle(.miloPlain)
             }
@@ -2666,7 +3063,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                         Rectangle()
                             .fill(palette.accent)
                             .frame(width: 2.5, height: 16)
-                            .clipShape(Capsule())
+                            .clipShape(Capsule(style: .circular))
                         Text(L("\(rq.senderName)：\(rq.excerpt)", "\(rq.senderName): \(rq.excerpt)"))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textSecondary)
@@ -2674,7 +3071,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
             }
@@ -2707,9 +3104,9 @@ private struct BotBubbleDisplayView: View, Equatable {
                 .equatable()
                 .padding(.horizontal, 16)
                 .padding(.vertical, 11)
-                .background(palette.wechatBubbleOut, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                .background(palette.wechatBubbleOut, in: RoundedRectangle(cornerRadius: 18, style: .circular))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 18, style: .circular)
                         .stroke(
                             isJumpHighlighted ? palette.accent : (needsOutline ? palette.borderStrong : (palette.isDark ? palette.border : Color.clear)),
                             lineWidth: isJumpHighlighted ? 1.5 : 1
@@ -2721,6 +3118,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                             .offset(x: -6, y: -11)
                     }
                 }
+                .padding(.top, bubble.reactions.isEmpty ? 0 : 12)
                 .frame(maxWidth: 600, alignment: .trailing)
             } else if !bubble.reactions.isEmpty {
                 BotReactionCornerBadgeView(reactions: bubble.reactions, onToggle: onToggleReaction)
@@ -2745,7 +3143,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                             .foregroundStyle(palette.danger)
                             .padding(.horizontal, 9)
                             .frame(height: 24)
-                            .background(palette.dangerSoft, in: Capsule())
+                            .background(palette.dangerSoft, in: Capsule(style: .circular))
                         }
                         .buttonStyle(.miloPlain)
                     }
@@ -2830,7 +3228,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                     }
                     .padding(.horizontal, 8)
                     .frame(height: 21)
-                    .background(palette.accentSoft, in: Capsule())
+                    .background(palette.accentSoft, in: Capsule(style: .circular))
                 }
 
                 if let mpTag = bubble.miniProgramTag {
@@ -2851,7 +3249,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                         }
                         .padding(.horizontal, 8)
                         .frame(height: 21)
-                        .background(palette.accentSoft, in: Capsule())
+                        .background(palette.accentSoft, in: Capsule(style: .circular))
                     }
                     .buttonStyle(.miloPlain)
                 }
@@ -2875,7 +3273,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                         Rectangle()
                             .fill(palette.accent)
                             .frame(width: 2.5, height: 16)
-                            .clipShape(Capsule())
+                            .clipShape(Capsule(style: .circular))
                         Text(L("\(rq.senderName)：\(rq.excerpt)", "\(rq.senderName): \(rq.excerpt)"))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textSecondary)
@@ -2883,7 +3281,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 5)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
             }
@@ -2912,7 +3310,8 @@ private struct BotBubbleDisplayView: View, Equatable {
                         fontScale: fontScale,
                         accentHex: palette.accentHex,
                         isDark: palette.isDark,
-                        selectionEnabled: selectionEnabled
+                        selectionEnabled: selectionEnabled,
+                        isStreaming: isReplying
                     ) { code in
                         onCopyCode(code)
                     }
@@ -2931,11 +3330,11 @@ private struct BotBubbleDisplayView: View, Equatable {
                 .padding(.horizontal, 15)
                 .padding(.vertical, 12)
                 .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 18, style: .circular)
                         .fill(palette.botBubbleIn)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 18, style: .circular)
                         .stroke(isJumpHighlighted ? palette.accent : Color.clear, lineWidth: isJumpHighlighted ? 1.5 : 0)
                 )
                 .overlay(alignment: .topTrailing) {
@@ -2944,6 +3343,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                             .offset(x: 6, y: -11)
                     }
                 }
+                .padding(.top, bubble.reactions.isEmpty ? 0 : 12)
                 .frame(maxWidth: 640, alignment: .leading)
             } else if !bubble.reactions.isEmpty {
                 BotReactionCornerBadgeView(reactions: bubble.reactions, onToggle: onToggleReaction)
@@ -3009,93 +3409,80 @@ private struct BotBubbleDisplayView: View, Equatable {
             return L("已思考过程", "Thought Process")
         }()
 
-        VStack(alignment: .leading, spacing: 6) {
+        VStack(alignment: .leading, spacing: 0) {
             Button(action: onToggleProcess) {
-                HStack(spacing: 6) {
-                    MiloIconView(bubble.isProcessExpanded ? .CHEVRON_DOWN : .CHEVRON_RIGHT, size: 13)
-                        .foregroundStyle(palette.textMuted)
+                HStack(spacing: 8) {
+                    ActivityDotView(activity: visibleSteps.contains(where: { $0.isWarning }) ? .FAILED : .COMPLETED_DOT)
                     Text(summaryLabel)
                         .font(.system(size: MiloTypography.xs, weight: .medium))
-                        .foregroundStyle(palette.textSecondary)
+                        .foregroundStyle(bubble.isProcessExpanded ? palette.textPrimary : palette.textSecondary)
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    MiloIconView(.CHEVRON_DOWN, size: 12)
+                        .foregroundStyle(palette.textMuted)
+                        .rotationEffect(.degrees(bubble.isProcessExpanded ? 180 : 0))
                 }
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(palette.bgElevated, in: Capsule())
+                .padding(.horizontal, 12)
+                .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.miloPlain)
 
             if bubble.isProcessExpanded {
-                VStack(alignment: .leading, spacing: 8) {
+                Rectangle()
+                    .fill(palette.border)
+                    .frame(height: 1)
+                    .padding(.horizontal, 12)
+
+                VStack(alignment: .leading, spacing: 10) {
                     if hasThinking {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(L("思考过程", "Thinking"))
-                                .font(.system(size: MiloTypography.xs, weight: .semibold))
-                                .foregroundStyle(palette.textMuted)
-                            Text(trimmedThinking)
-                                .font(.system(size: MiloTypography.xs))
-                                .foregroundStyle(palette.codeText.opacity(0.86))
-                                .lineLimit(16)
-                        }
-                        if hasSteps {
-                            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
+                            if hasSteps {
+                                Text(L("思考过程", "Thinking Process"))
+                                    .font(.system(size: MiloTypography.xs, weight: .semibold))
+                                    .foregroundStyle(palette.textMuted)
+                            }
+                            HStack(alignment: .top, spacing: 8) {
+                                RoundedRectangle(cornerRadius: 1.5, style: .circular)
+                                    .fill(palette.borderStrong)
+                                    .frame(width: 2.5)
+                                Text(trimmedThinking)
+                                    .font(.system(size: MiloTypography.xs))
+                                    .foregroundStyle(palette.textSecondary)
+                                    .lineSpacing(4)
+                                    .lineLimit(16)
+                            }
                         }
                     }
-                    ForEach(visibleSteps) { st in
-                        let stepKind = MiloProcessTraceHelper.effectiveToolKind(st)
-                        let stepAction = MiloProcessTraceHelper.actionTitle(for: st)
-                        let stepTarget = MiloProcessTraceHelper.targetText(for: st)
-                        let stepDur = MiloProcessTraceHelper.formatStepDuration(st, parentIsStreaming: false)
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 6) {
-                                MiloIconView(MiloProcessTraceHelper.iconForToolKind(stepKind), size: 13)
-                                    .foregroundStyle(st.isWarning ? palette.danger : palette.textMuted)
-                                Text(stepAction)
-                                    .font(.system(size: MiloTypography.sm, weight: .semibold))
-                                    .foregroundStyle(palette.codeText)
-                                if stepKind != "shell" && !stepTarget.isEmpty && !stepAction.localizedCaseInsensitiveContains(stepTarget) {
-                                    Text(stepTarget)
-                                        .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                        .foregroundStyle(palette.textMuted)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-                                }
-                                Spacer()
-                                Text(stepDur.isEmpty ? MiloL10n.localize(st.durationLabel) : stepDur)
-                                    .font(.system(size: MiloTypography.xs))
-                                    .monospacedDigit()
-                                    .foregroundStyle(palette.textMuted)
+                    if hasSteps {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(Array(visibleSteps.enumerated()), id: \.element.id) { idx, st in
+                                MiloToolTimelineStepRow(
+                                    step: st,
+                                    isLast: idx == visibleSteps.count - 1,
+                                    isLiveGroup: false,
+                                    parentIsStreaming: false,
+                                    isFatalError: false,
+                                    nowMs: 0,
+                                    selectionEnabled: selectionEnabled
+                                )
                             }
-                            if stepKind == "shell" {
-                                let cleanedCmd = MiloProcessTraceHelper.cleanCommandPreview(st.command, maxChars: 140)
-                                if !cleanedCmd.isEmpty {
-                                    Text("$ \(cleanedCmd)")
-                                        .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                        .foregroundStyle(palette.heroAccent)
-                                        .lineLimit(2)
-                                }
-                            } else if !st.argsSummary.isEmpty {
-                                Text(st.argsSummary.map { "\($0.key): \($0.value)" }.joined(separator: " · "))
-                                    .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                    .foregroundStyle(palette.textMuted)
-                                    .lineLimit(2)
-                            }
-                            if !st.outputLog.isEmpty {
-                                Text(st.outputLog)
-                                    .font(.system(size: MiloTypography.xs))
-                                    .foregroundStyle(palette.codeText.opacity(0.78))
-                            }
-                        }
-                        if st.id != visibleSteps.last?.id {
-                            Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
                         }
                     }
                 }
-                .padding(12)
-                .frame(maxWidth: 620, alignment: .leading)
-                .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
         }
+        .frame(maxWidth: 620, alignment: .leading)
+        .background(
+            palette.isDark ? palette.bgElevated.opacity(0.65) : palette.bgPrimary,
+            in: RoundedRectangle(cornerRadius: 12, style: .circular)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .circular)
+                .stroke(palette.border, lineWidth: 1)
+        )
     }
 
     @ViewBuilder
@@ -3125,8 +3512,8 @@ private struct BotBubbleDisplayView: View, Equatable {
             }
             .padding(14)
             .frame(maxWidth: 460, alignment: .leading)
-            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(palette.border, lineWidth: 1))
+            .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 14, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .circular).stroke(palette.border, lineWidth: 1))
         }
         .buttonStyle(.miloPlain)
     }
@@ -3153,7 +3540,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                 .foregroundStyle(palette.codeText)
                 .padding(10)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 9, style: .circular))
 
             if app.decision == .PENDING {
                 HStack(spacing: 8) {
@@ -3163,7 +3550,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                         .foregroundStyle(palette.bgSurface)
                         .padding(.horizontal, 14)
                         .frame(height: 32)
-                        .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.textPrimary, in: RoundedRectangle(cornerRadius: 8, style: .circular))
 
                     Button(L("驳回", "Reject")) { onResolveApproval(false) }
                         .buttonStyle(.miloPlain)
@@ -3171,8 +3558,8 @@ private struct BotBubbleDisplayView: View, Equatable {
                         .foregroundStyle(palette.danger)
                         .padding(.horizontal, 14)
                         .frame(height: 32)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
             } else {
                 Text(app.decision == .APPROVED ? L("已批准执行", "Approved") : L("已驳回", "Rejected"))
@@ -3182,8 +3569,8 @@ private struct BotBubbleDisplayView: View, Equatable {
         }
         .padding(15)
         .frame(maxWidth: 580, alignment: .leading)
-        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 15, style: .circular))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -3216,8 +3603,8 @@ private struct BotBubbleDisplayView: View, Equatable {
                         .foregroundStyle(chosen ? palette.accent : palette.textPrimary)
                         .padding(.horizontal, 12)
                         .frame(height: 34)
-                        .background(chosen ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(chosen ? palette.accent : palette.border, lineWidth: 1))
+                        .background(chosen ? palette.accentSoft : palette.bgElevated, in: RoundedRectangle(cornerRadius: 9, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 9, style: .circular).stroke(chosen ? palette.accent : palette.border, lineWidth: 1))
                         .opacity(locked && !chosen ? 0.55 : 1)
                     }
                     .buttonStyle(.miloPlain)
@@ -3227,8 +3614,8 @@ private struct BotBubbleDisplayView: View, Equatable {
         }
         .padding(15)
         .frame(maxWidth: 540, alignment: .leading)
-        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 15, style: .circular))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -3278,8 +3665,8 @@ private struct BotBubbleDisplayView: View, Equatable {
                                 .resizable()
                                 .scaledToFit()
                                 .frame(maxWidth: 520, maxHeight: 280)
-                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
+                                .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                             HStack(spacing: 5) {
                                 MiloIconView(.GLOBE, size: 13)
                                 Text(L("点击实时操控 ↗", "Open Live Browser ↗"))
@@ -3288,7 +3675,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 11)
                             .padding(.vertical, 6)
-                            .background(Color.black.opacity(0.75), in: Capsule())
+                            .background(Color.black.opacity(0.75), in: Capsule(style: .circular))
                             .padding(10)
                         }
                     }
@@ -3298,8 +3685,8 @@ private struct BotBubbleDisplayView: View, Equatable {
                         .resizable()
                         .scaledToFit()
                         .frame(maxWidth: 520, maxHeight: 280)
-                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.border, lineWidth: 1))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
             }
 
@@ -3314,23 +3701,23 @@ private struct BotBubbleDisplayView: View, Equatable {
                                 Text(L("接管实时网页", "Take Over Live Page"))
                                     .font(.system(size: MiloTypography.sm, weight: .semibold))
                             }
-                            .foregroundStyle(.white)
+                            .foregroundStyle(palette.onAccent)
                             .padding(.horizontal, 14)
                             .frame(height: 34)
-                            .background(palette.accent, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .background(palette.accent, in: RoundedRectangle(cornerRadius: 9, style: .circular))
                         }
                         .buttonStyle(.miloPlain)
                     }
 
                     Button(action: onResolveTakeover) {
-                        Text(isBrowser ? L("登好了 · 交回 Bot 继续", "Done — Hand Back to Bot") : L("我已接管并完成确认 · 交还 Bot 继续", "Done — Hand Back to Bot"))
+                        Text(L("已完成，交回 Bot", "Done, hand back to Bot"))
                             .font(.system(size: MiloTypography.sm, weight: .semibold))
-                            .foregroundStyle(isBrowser ? palette.textPrimary : .white)
+                            .foregroundStyle(isBrowser ? palette.textPrimary : palette.onDanger)
                             .padding(.horizontal, 14)
                             .frame(height: 34)
-                            .background(isBrowser ? palette.bgElevated : palette.danger, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                            .background(isBrowser ? palette.bgElevated : palette.danger, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                             .overlay(
-                                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
                                     .stroke(isBrowser ? palette.borderStrong : Color.clear, lineWidth: 1)
                             )
                     }
@@ -3340,8 +3727,8 @@ private struct BotBubbleDisplayView: View, Equatable {
         }
         .padding(15)
         .frame(maxWidth: 560, alignment: .leading)
-        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 15, style: .circular))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
     }
 
     @ViewBuilder
@@ -3365,10 +3752,10 @@ private struct BotBubbleDisplayView: View, Equatable {
                             .lineLimit(1)
                         Spacer()
                         Text("+\(f.additions)")
-                            .font(.system(size: MiloTypography.sm, weight: .semibold))
-                            .foregroundStyle(Color(hex: "#34D399"))
+                            .font(.system(size: MiloTypography.sm, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(palette.success)
                         Text("-\(f.deletions)")
-                            .font(.system(size: MiloTypography.sm, weight: .semibold))
+                            .font(.system(size: MiloTypography.sm, weight: .semibold).monospacedDigit())
                             .foregroundStyle(palette.danger)
                         Button {
                             onQuoteDiffFile(f)
@@ -3378,8 +3765,8 @@ private struct BotBubbleDisplayView: View, Equatable {
                                 .foregroundStyle(palette.textSecondary)
                                 .padding(.horizontal, 8)
                                 .frame(height: 22)
-                                .background(palette.bgElevated, in: Capsule())
-                                .overlay(Capsule().stroke(palette.border, lineWidth: 1))
+                                .background(palette.bgElevated, in: Capsule(style: .circular))
+                                .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
                         }
                         .buttonStyle(.miloPlain)
                     }
@@ -3388,18 +3775,18 @@ private struct BotBubbleDisplayView: View, Equatable {
                         let snippetLines = f.diffSnippet.components(separatedBy: "\n")
                         ForEach(Array(snippetLines.enumerated()), id: \.offset) { _, rawLine in
                             let lineColor: Color = if rawLine.hasPrefix("@@") {
-                                palette.textMuted
+                                palette.diffHunk
                             } else if rawLine.hasPrefix("+") {
-                                Color(hex: "#34D399")
+                                palette.diffAdded
                             } else if rawLine.hasPrefix("-") {
-                                palette.danger
+                                palette.diffRemoved
                             } else {
                                 palette.codeText
                             }
                             let lineBg: Color = if rawLine.hasPrefix("+") {
-                                Color(hex: "#34D399").opacity(0.12)
+                                palette.successSoft
                             } else if rawLine.hasPrefix("-") {
-                                palette.danger.opacity(0.10)
+                                palette.dangerSoft
                             } else {
                                 Color.clear
                             }
@@ -3413,7 +3800,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                     }
                     .padding(.vertical, 7)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
             }
 
@@ -3428,15 +3815,15 @@ private struct BotBubbleDisplayView: View, Equatable {
                 .foregroundStyle(palette.textSecondary)
                 .padding(.horizontal, 10)
                 .frame(height: 28)
-                .background(palette.bgElevated, in: Capsule())
-                .overlay(Capsule().stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: Capsule(style: .circular))
+                .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
             }
             .buttonStyle(.miloPlain)
         }
         .padding(15)
         .frame(maxWidth: 620, alignment: .leading)
-        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+        .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 15, style: .circular))
+        .overlay(RoundedRectangle(cornerRadius: 15, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
     }
 }
 
@@ -3453,8 +3840,8 @@ private struct BotGhostActionBtn: View {
             MiloIconView(icon, size: 14)
                 .foregroundStyle(hovering ? palette.textPrimary : palette.textMuted)
                 .frame(width: 26, height: 26)
-                .background(hovering ? palette.bgHover : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                .background(hovering ? palette.bgHover : Color.clear, in: RoundedRectangle(cornerRadius: 6, style: .circular))
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .circular))
         }
         .buttonStyle(.miloPlain)
         .onHover { newHover in
@@ -3470,7 +3857,7 @@ private struct BotHeaderLiveDot: View {
     let color: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 20.0, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: nil, paused: reduceMotion)) { context in
             let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
             let alpha = reduceMotion ? 0.9 : (0.45 + 0.55 * (0.5 + 0.5 * sin(t * 3.4)))
             Circle()
@@ -3486,7 +3873,7 @@ private struct BotTypingDotsView: View {
     var tint: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: nil, paused: reduceMotion)) { context in
             let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
             HStack(spacing: max(4, dotSize * 0.65)) {
                 ForEach(0..<3, id: \.self) { idx in
@@ -3546,7 +3933,7 @@ private struct BotLivePresenceBubbleView: View {
                 .padding(.horizontal, 15)
                 .padding(.vertical, 11)
                 .background(
-                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    RoundedRectangle(cornerRadius: 18, style: .circular)
                         .fill(palette.botBubbleIn)
                 )
                 .opacity(elapsedSec < 0.22 && !reduceMotion ? 0.65 : 1.0)
@@ -3583,7 +3970,7 @@ private struct BotLivePresenceBubbleView: View {
                     .padding(.horizontal, 14)
                     .padding(.vertical, 10)
                     .background(
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        RoundedRectangle(cornerRadius: 18, style: .circular)
                             .fill(palette.botBubbleIn)
                     )
                 }
@@ -3688,9 +4075,6 @@ private struct BotReactionCornerBadgeView: View {
         HStack(spacing: 3) {
             ForEach(grouped) { g in
                 Button {
-                    if !g.hasUser {
-                        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-                    }
                     onToggle(g.emoji)
                 } label: {
                     HStack(spacing: 2) {
@@ -3705,12 +4089,12 @@ private struct BotReactionCornerBadgeView: View {
                     .padding(.horizontal, g.count > 1 ? 6 : 5)
                     .frame(minWidth: 24, minHeight: 24)
                     .background(
-                        Capsule()
+                        Capsule(style: .circular)
                             .fill(g.hasUser ? palette.accentSoft : palette.bgSurface)
-                            .shadow(color: Color.black.opacity(palette.isDark ? 0.34 : 0.12), radius: 5, y: 1.5)
+                            .miloShadow(.subtle, isDark: palette.isDark)
                     )
                     .overlay(
-                        Capsule().stroke(g.hasUser ? palette.accent.opacity(0.65) : palette.borderStrong, lineWidth: 1)
+                        Capsule(style: .circular).stroke(g.hasUser ? palette.accent.opacity(0.65) : palette.borderStrong, lineWidth: 1)
                     )
                 }
                 .buttonStyle(.miloPlain)
@@ -3721,13 +4105,13 @@ private struct BotReactionCornerBadgeView: View {
         .opacity(appeared || reduceMotion ? 1.0 : 0.0)
         .onAppear {
             if !reduceMotion {
-                withAnimation(.spring(response: 0.24, dampingFraction: 0.66)) {
+                withAnimation(MiloMotion.reactionPop) {
                     appeared = true
                 }
             } else {
                 appeared = true
             }
-            if reactions.contains(where: { !$0.isFromUser }) {
+            if MiloDesktopHaptics.isEnabled && reactions.contains(where: { !$0.isFromUser }) {
                 NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             }
         }
@@ -3735,6 +4119,7 @@ private struct BotReactionCornerBadgeView: View {
 }
 
 private struct BotIsolatedComposerField: View {
+    @Environment(\.miloPalette) private var palette
     let placeholder: String
     @Binding var text: String
     let fontSize: CGFloat
@@ -3747,6 +4132,7 @@ private struct BotIsolatedComposerField: View {
     var body: some View {
         TextField(placeholder, text: $text, axis: .vertical)
             .textFieldStyle(.plain)
+            .foregroundStyle(palette.textPrimary)
             .focused($focused)
             .font(.system(size: fontSize))
             .lineLimit(1...7)
@@ -3821,7 +4207,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                         .font(.system(size: MiloTypography.base, weight: .semibold))
                         .foregroundStyle(palette.textPrimary)
                         .lineLimit(1)
-                    Text(pageUrl.isEmpty || pageUrl == "about:blank" ? L("输入网址或直接点击下方画面操作", "Enter a URL or click directly on the live page") : pageUrl)
+                    Text(pageUrl.isEmpty || pageUrl == "about:blank" ? L("输入网址或直接操作页面", "Enter a URL or interact directly") : pageUrl)
                         .font(.system(size: MiloTypography.xs, design: .monospaced))
                         .foregroundStyle(palette.textMuted)
                         .lineLimit(1)
@@ -3840,7 +4226,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                         .foregroundStyle(palette.accent)
                         .padding(.horizontal, 11)
                         .frame(height: 30)
-                        .background(palette.accentSoft, in: Capsule())
+                        .background(palette.accentSoft, in: Capsule(style: .circular))
                     }
                     .buttonStyle(.miloPlain)
                     .popover(isPresented: $showCredentialPopover, arrowEdge: .bottom) {
@@ -3849,12 +4235,12 @@ private struct DesktopBrowserTakeoverSheet: View {
                 }
 
                 Button(action: onResolve) {
-                    Text(context.bubbleId.isEmpty ? L("完成并交回", "Done & Hand Back") : L("登好了 · 交回 \(context.botName)", "Done — Hand Back"))
+                    Text(L("已完成，交回 Bot", "Done, hand back to Bot"))
                         .font(.system(size: MiloTypography.sm, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.onAccent)
                         .padding(.horizontal, 14)
                         .frame(height: 32)
-                        .background(palette.accent, in: Capsule())
+                        .background(palette.accent, in: Capsule(style: .circular))
                 }
                 .buttonStyle(.miloPlain)
 
@@ -3870,7 +4256,7 @@ private struct DesktopBrowserTakeoverSheet: View {
             .padding(.vertical, 12)
             .background(palette.bgSurface)
 
-            Divider().overlay(palette.border)
+            MiloDivider()
 
             HStack(spacing: 8) {
                 Button {
@@ -3879,7 +4265,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                     MiloIconView(.ARROW_LEFT, size: 14)
                         .foregroundStyle(canGoBack ? palette.textPrimary : palette.textMuted.opacity(0.4))
                         .frame(width: 30, height: 30)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
                 .disabled(!canGoBack)
@@ -3890,7 +4276,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                     MiloIconView(.CHEVRON_RIGHT, size: 14)
                         .foregroundStyle(canGoForward ? palette.textPrimary : palette.textMuted.opacity(0.4))
                         .frame(width: 30, height: 30)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
                 .disabled(!canGoForward)
@@ -3901,7 +4287,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                     MiloIconView(.REFRESH, size: 14)
                         .foregroundStyle(palette.textSecondary)
                         .frame(width: 30, height: 30)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
 
@@ -3911,8 +4297,8 @@ private struct DesktopBrowserTakeoverSheet: View {
                     .foregroundStyle(palette.textPrimary)
                     .padding(.horizontal, 11)
                     .frame(height: 32)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                     .onSubmit {
                         navigateToAddress()
                     }
@@ -3925,8 +4311,8 @@ private struct DesktopBrowserTakeoverSheet: View {
                         .foregroundStyle(palette.textPrimary)
                         .padding(.horizontal, 12)
                         .frame(height: 32)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
                 }
                 .buttonStyle(.miloPlain)
             }
@@ -3946,8 +4332,8 @@ private struct DesktopBrowserTakeoverSheet: View {
                             .resizable()
                             .interpolation(.high)
                             .frame(width: canvasSize.width, height: canvasSize.height)
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(palette.borderStrong, lineWidth: 1))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
+                            .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
                             .gesture(
                                 DragGesture(minimumDistance: 0)
                                     .onChanged { val in
@@ -4009,7 +4395,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
-            Divider().overlay(palette.border)
+            MiloDivider()
 
             HStack(spacing: 8) {
                 Button {
@@ -4018,7 +4404,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                     MiloIconView(.CHEVRON_UP, size: 14)
                         .foregroundStyle(palette.textSecondary)
                         .frame(width: 30, height: 30)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
                 .help(L("向上滚动页面", "Scroll Up"))
@@ -4029,19 +4415,19 @@ private struct DesktopBrowserTakeoverSheet: View {
                     MiloIconView(.CHEVRON_DOWN, size: 14)
                         .foregroundStyle(palette.textSecondary)
                         .frame(width: 30, height: 30)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
                 .help(L("向下滚动页面", "Scroll Down"))
 
-                TextField(L("先点击网页中的输入框，再在此输入文字并回车发送…", "Click an input field on the page, then type here & press Return…"), text: $textInput)
+                TextField(L("点击页面输入框后在此输入并回车…", "Click a field on the page, then type & Return…"), text: $textInput)
                     .textFieldStyle(.plain)
                     .font(.system(size: MiloTypography.sm))
                     .foregroundStyle(palette.textPrimary)
                     .padding(.horizontal, 11)
                     .frame(height: 32)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                     .onSubmit {
                         sendTypedTextAndEnter()
                     }
@@ -4054,8 +4440,8 @@ private struct DesktopBrowserTakeoverSheet: View {
                         .foregroundStyle(palette.textPrimary)
                         .padding(.horizontal, 10)
                         .frame(height: 32)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
                 }
                 .buttonStyle(.miloPlain)
 
@@ -4066,7 +4452,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                         .font(.system(size: MiloTypography.sm, weight: .medium))
                         .foregroundStyle(palette.textSecondary)
                         .frame(width: 32, height: 32)
-                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
                 .help(L("退格键", "Backspace"))
@@ -4076,9 +4462,9 @@ private struct DesktopBrowserTakeoverSheet: View {
                 } label: {
                     Text("↵")
                         .font(.system(size: MiloTypography.sm, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.onAccent)
                         .frame(width: 34, height: 32)
-                        .background(palette.accent, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        .background(palette.accent, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                 }
                 .buttonStyle(.miloPlain)
                 .help(L("回车提交", "Enter"))
@@ -4087,7 +4473,7 @@ private struct DesktopBrowserTakeoverSheet: View {
             .padding(.vertical, 10)
             .background(palette.bgSurface)
         }
-        .frame(width: 620, height: 760)
+        .frame(minWidth: 580, idealWidth: 620, minHeight: 540, idealHeight: 660, maxHeight: 720)
         .onAppear {
             if let b64 = context.previewBase64, !b64.isEmpty,
                let raw = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
@@ -4117,24 +4503,24 @@ private struct DesktopBrowserTakeoverSheet: View {
                 .font(.system(size: MiloTypography.sm))
                 .padding(.horizontal, 10)
                 .frame(height: 32)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
 
             SecureField(L("密码", "Password"), text: $credPassword)
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.sm))
                 .padding(.horizontal, 10)
                 .frame(height: 32)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
 
             TextField(L("验证码（选填）", "OTP / Code (Optional)"), text: $credOtp)
                 .textFieldStyle(.plain)
                 .font(.system(size: MiloTypography.sm))
                 .padding(.horizontal, 10)
                 .frame(height: 32)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(palette.border, lineWidth: 1))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .circular).stroke(palette.border, lineWidth: 1))
 
             HStack {
                 Spacer()
@@ -4160,10 +4546,10 @@ private struct DesktopBrowserTakeoverSheet: View {
                 } label: {
                     Text(L("加密填入并登录", "Autofill & Submit"))
                         .font(.system(size: MiloTypography.xs, weight: .semibold))
-                        .foregroundStyle(.white)
+                        .foregroundStyle(palette.onAccent)
                         .padding(.horizontal, 14)
                         .frame(height: 32)
-                        .background(palette.accent, in: Capsule())
+                        .background(palette.accent, in: Capsule(style: .circular))
                 }
                 .buttonStyle(.miloPlain)
             }

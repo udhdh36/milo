@@ -4,6 +4,11 @@ import Observation
 import os
 import Security
 
+@MainActor
+public enum MiloDesktopHaptics {
+    public static var isEnabled: Bool = true
+}
+
 public struct StudioArtworkItem: Identifiable, Equatable, Sendable {
     public let id: String
     public var prompt: String
@@ -63,22 +68,73 @@ public extension Notification.Name {
 @MainActor
 @Observable
 public final class AppStore {
-    public var state: AppState
-    public private(set) var systemIsDark: Bool = false
-    public var effectiveIsDark: Bool {
-        switch state.themeMode {
-        case .DARK: return true
-        case .LIGHT: return false
-        case .SYSTEM: return systemIsDark
+    public var state: AppState {
+        didSet {
+            invalidateDerivedStateCaches()
+            syncDerivedThemeAndLanguage()
         }
     }
-    public private(set) var systemLanguage: ResolvedLanguage = .zhCN
-    public var effectiveLanguage: ResolvedLanguage {
-        state.appLanguage.resolve(system: systemLanguage)
+    public private(set) var systemIsDark: Bool = false {
+        didSet {
+            syncDerivedThemeAndLanguage()
+        }
     }
-    @ObservationIgnored private var chatApprovalObserver: NSObjectProtocol?
+    public private(set) var hasSyncedSystemDark: Bool = false
+    public private(set) var resolvedIsDark: Bool = false
+    public var effectiveIsDark: Bool { resolvedIsDark }
+    public private(set) var systemLanguage: ResolvedLanguage = .zhCN {
+        didSet {
+            syncDerivedThemeAndLanguage()
+        }
+    }
+    public private(set) var resolvedLanguage: ResolvedLanguage = .zhCN
+    public var effectiveLanguage: ResolvedLanguage { resolvedLanguage }
+    public private(set) var resolvedPalette: MiloPalette = .forDark(false)
+    @ObservationIgnored nonisolated(unsafe) private var chatApprovalObserver: NSObjectProtocol?
     @ObservationIgnored private var systemAppearanceMonitor: MiloSystemAppearanceMonitor?
+    @ObservationIgnored private var subagentsByParentCache: [String: [ChatSession]]? = nil
+    @ObservationIgnored private var scheduledTasksBySessionCache: [String: [ScheduledTaskItem]]? = nil
+    @ObservationIgnored private var botsByIdCache: [String: BotContact]? = nil
+    @ObservationIgnored private var messageTokenCache: [String: CachedMessageTokens] = [:]
+
+    private struct CachedMessageTokens {
+        let text: String
+        let codeSnippet: String?
+        let attachCount: Int
+        let useNative: Bool
+        let tokens: Int
+    }
+
+    private func invalidateDerivedStateCaches() {
+        subagentsByParentCache = nil
+        scheduledTasksBySessionCache = nil
+        botsByIdCache = nil
+    }
+
+    private func syncDerivedThemeAndLanguage() {
+        let nextDark: Bool = switch state.themeMode {
+        case .DARK: true
+        case .LIGHT: false
+        case .SYSTEM: systemIsDark
+        }
+        if resolvedIsDark != nextDark {
+            resolvedIsDark = nextDark
+        }
+        let nextLang = state.appLanguage.resolve(system: systemLanguage)
+        if resolvedLanguage != nextLang {
+            resolvedLanguage = nextLang
+        }
+        let nextPalette = MiloPalette.resolve(
+            isDark: nextDark,
+            preset: state.themeColorPreset,
+            customHex: state.customThemeColorHex
+        )
+        if resolvedPalette != nextPalette {
+            resolvedPalette = nextPalette
+        }
+    }
     public var toasts: [ToastItem] = []
+    public private(set) var isAppActive: Bool = true
     public private(set) var pendingComposerInject: ComposerQuoteInject?
 
     // Transient UI-only state (excluded from Codable persistence)
@@ -86,6 +142,8 @@ public final class AppStore {
     public var panelNavResetSeq: Int = 0
     public var chatSearchFocusRequestSeq: Int = 0
     public var emptyGreetingRefreshSeq: Int = 0
+    public var chatEntryScrollSeq: Int = 0
+    public var botEntryScrollSeq: Int = 0
     public var showCreateProjectSheet: Bool = false
     public var createProjectMoveSessionId: String? = nil
     public var botScopeAttachments: [String: [ComposerAttachment]] = [:]
@@ -158,6 +216,8 @@ public final class AppStore {
     private var uidSeq: Int = 100
     private var botOrderCursor: Int = 1000
     private var injectSeq: Int = 0
+    private var pendingNotificationTarget: NotificationNavigationTarget? = nil
+    private var pendingNotificationTargetAt: Date = .distantPast
     private var pendingReplyFinishers: [String: @MainActor () -> Void] = [:]
     private var pendingReplyTasks: [String: Task<Void, Never>] = [:]
     private var pendingPersistTask: Task<Void, Never>?
@@ -203,7 +263,10 @@ public final class AppStore {
         MiloL10n.setCurrent(self.state.appLanguage.resolve(system: self.systemLanguage))
         self.botOrderCursor = max(1000, initial.botConversations.map(\.orderSeq).max() ?? 1000)
         if !inMemory {
-            self.systemIsDark = MiloSystemAppearanceMonitor.detectSystemDarkMode()
+            let liveSystemDark = MiloSystemAppearanceMonitor.detectSystemDarkMode()
+            self.systemIsDark = liveSystemDark
+            self.hasSyncedSystemDark = true
+            self.reconcilePersistedThemeWithSystem(liveSystemDark)
             let monitor = MiloSystemAppearanceMonitor { [weak self] isDark in
                 self?.syncSystemDarkMode(isDark)
             }
@@ -215,8 +278,15 @@ public final class AppStore {
             self.loadBotReadWatermarks()
             self.reconcileLoadedBotConversations()
             self.recentSearches = UserDefaults.standard.stringArray(forKey: Self.recentSearchesKey) ?? []
-            self.state.localCacheBytes = Self.computeLocalCacheBytes()
+            Task.detached(priority: .utility) { [weak self] in
+                let bytes = Self.computeLocalCacheBytes()
+                await MainActor.run {
+                    guard let self, self.state.localCacheBytes != bytes else { return }
+                    self.commit({ $0.localCacheBytes = bytes }, persist: false, syncBadge: false)
+                }
+            }
         }
+        self.syncDerivedThemeAndLanguage()
         if !inMemory || liveDaemonURL != nil {
             MiloAttachmentResolver.shared.configure(client: daemonClient)
             startLiveRuntime(explicitURL: liveDaemonURL)
@@ -230,6 +300,14 @@ public final class AppStore {
                 self?.resolveChatApproval(cardId: cardId, approve: approve)
             }
         }
+        MiloDesktopHaptics.isEnabled = state.hapticsEnabled
+    }
+
+    deinit {
+        if let observer = chatApprovalObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        daemonClient.invalidate()
     }
 
     /// Answers a pending chat approval card (daemon blocks the turn until this arrives).
@@ -339,7 +417,7 @@ public final class AppStore {
         }
     }
 
-    public static func cacheDirectoryURL() -> URL? {
+    public nonisolated static func cacheDirectoryURL() -> URL? {
         guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
             return nil
         }
@@ -347,7 +425,7 @@ public final class AppStore {
     }
 
     /// Transient local cache directories safe to clear. Never includes daemon's permanent `~/.milo/uploads`.
-    public static func transientCacheDirectoryURLs() -> [URL] {
+    public nonisolated static func transientCacheDirectoryURLs() -> [URL] {
         var dirs: [URL] = []
         if let appCache = cacheDirectoryURL() {
             dirs.append(appCache)
@@ -361,7 +439,7 @@ public final class AppStore {
         return dirs
     }
 
-    public static func computeLocalCacheBytes(directories: [URL]? = nil) -> Int {
+    public nonisolated static func computeLocalCacheBytes(directories: [URL]? = nil) -> Int {
         var total = 0
         let fm = FileManager.default
         let targets = directories ?? transientCacheDirectoryURLs()
@@ -545,13 +623,17 @@ public final class AppStore {
         return copy
     }
 
-    private func commit(_ mutate: (inout AppState) -> Void, persist: Bool = true) {
+    private func commit(_ mutate: (inout AppState) -> Void, persist: Bool = true, syncBadge: Bool = true) {
         var next = state
         mutate(&next)
-        state = Self.syncBotBadge(in: next)
+        state = syncBadge ? Self.syncBotBadge(in: next) : next
         if persist {
             schedulePersistState()
         }
+    }
+
+    public func setAppActive(_ active: Bool) {
+        isAppActive = active
     }
 
     public func showToast(_ message: String) {
@@ -560,6 +642,33 @@ public final class AppStore {
         let toastId = item.id
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.8))
+            self?.dismissToast(toastId)
+        }
+    }
+
+    public func showNotificationToast(
+        message: String,
+        senderTitle: String,
+        detailBody: String,
+        avatarStyle: BotAvatarStyle? = nil,
+        avatarColor: String? = nil,
+        fallbackGlyph: String? = nil,
+        target: NotificationNavigationTarget? = nil
+    ) {
+        let item = ToastItem(
+            id: nextUid("toast"),
+            message: MiloL10n.localize(message),
+            senderTitle: senderTitle,
+            detailBody: detailBody,
+            avatarStyle: avatarStyle,
+            avatarColor: avatarColor,
+            fallbackGlyph: fallbackGlyph,
+            navigationTarget: target
+        )
+        toasts = Array(toasts.suffix(2)) + [item]
+        let toastId = item.id
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(4.2))
             self?.dismissToast(toastId)
         }
     }
@@ -767,8 +876,22 @@ public final class AppStore {
             ?? activeSession()
     }
 
+    private func subagentsIndex() -> [String: [ChatSession]] {
+        if let cached = subagentsByParentCache {
+            return cached
+        }
+        var index: [String: [ChatSession]] = [:]
+        for sess in state.sessions where !sess.isArchived {
+            if let pid = sess.parentSessionId {
+                index[pid, default: []].append(sess)
+            }
+        }
+        subagentsByParentCache = index
+        return index
+    }
+
     public func subagentsForParent(_ parentSessionId: String) -> [ChatSession] {
-        state.sessions.filter { $0.parentSessionId == parentSessionId && !$0.isArchived }
+        subagentsIndex()[parentSessionId] ?? []
     }
 
     public func parentSessionFor(_ session: ChatSession?) -> ChatSession? {
@@ -932,6 +1055,35 @@ public final class AppStore {
         !inMemory || liveDaemonURL != nil || isDaemonConnected
     }
 
+    private func estimateMessageTokensMemoized(_ msg: ChatMessage, useNative: Bool) -> Int {
+        if let cached = messageTokenCache[msg.id],
+           cached.useNative == useNative,
+           cached.attachCount == msg.attachments.count,
+           cached.text == msg.text,
+           cached.codeSnippet == msg.codeSnippet {
+            return cached.tokens
+        }
+        let tokens: Int
+        if useNative {
+            let textTok = NativeComputeKernel.estimateTokens(msg.text)
+            let codeTok = msg.codeSnippet.map { NativeComputeKernel.estimateTokens($0) } ?? 0
+            tokens = textTok + codeTok + msg.attachments.count * 1200 + 64
+        } else {
+            tokens = msg.text.count * 6 + (msg.codeSnippet?.count ?? 0) * 8 + msg.attachments.count * 1200 + 1650
+        }
+        if messageTokenCache.count >= 2048 {
+            messageTokenCache.removeAll(keepingCapacity: true)
+        }
+        messageTokenCache[msg.id] = CachedMessageTokens(
+            text: msg.text,
+            codeSnippet: msg.codeSnippet,
+            attachCount: msg.attachments.count,
+            useNative: useNative,
+            tokens: tokens
+        )
+        return tokens
+    }
+
     public func computeContextBreakdown(
         session: ChatSession,
         draftText: String = "",
@@ -942,14 +1094,10 @@ public final class AppStore {
         let systemAndProjectTokens = session.projectId != nil ? 14_400 : 2_600
         let subagentOverhead = subagentsForParent(session.id).count * 850
         let useNative = useNativeTokenEstimator
-        let rawHistory = session.messages.reduce(0) { acc, msg in
-            if useNative {
-                let textTok = NativeComputeKernel.estimateTokens(msg.text)
-                let codeTok = msg.codeSnippet.map { NativeComputeKernel.estimateTokens($0) } ?? 0
-                return acc + textTok + codeTok + msg.attachments.count * 1200 + 64
-            }
-            return acc + msg.text.count * 6 + (msg.codeSnippet?.count ?? 0) * 8 + msg.attachments.count * 1200 + 1650
-        } + subagentOverhead
+        var rawHistory = subagentOverhead
+        for msg in session.messages {
+            rawHistory += estimateMessageTokensMemoized(msg, useNative: useNative)
+        }
         let minHistory = session.messages.isEmpty ? 0 : (useNative ? 120 : 600)
         let historyTokens = max(minHistory, rawHistory - session.compactedTokensSaved)
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1001,7 +1149,15 @@ public final class AppStore {
     }
 
     public func botById(_ botId: String) -> BotContact? {
-        state.bots.first { $0.id == botId }
+        if botsByIdCache == nil {
+            var map: [String: BotContact] = [:]
+            map.reserveCapacity(state.bots.count)
+            for b in state.bots where map[b.id] == nil {
+                map[b.id] = b
+            }
+            botsByIdCache = map
+        }
+        return botsByIdCache?[botId]
     }
 
     public func hostById(_ hostId: String) -> ConnectedDevice? {
@@ -1128,23 +1284,51 @@ public final class AppStore {
             : "我和\(conversationDisplayName(conv))的聊天记录"
     }
 
+    @discardableResult
+    private static func clearGroupSessionOverrides(_ conv: inout BotConversation) -> Bool {
+        guard conv.kind == .GROUP else { return false }
+        var changed = false
+        if conv.sessionProviderOverride != nil {
+            conv.sessionProviderOverride = nil
+            changed = true
+        }
+        if conv.sessionModelOverride != nil {
+            conv.sessionModelOverride = nil
+            changed = true
+        }
+        if conv.sessionEffortOverride != nil {
+            conv.sessionEffortOverride = nil
+            changed = true
+        }
+        if conv.sessionPermissionOverride != nil {
+            conv.sessionPermissionOverride = nil
+            changed = true
+        }
+        if conv.sessionFastModeOverride != nil {
+            conv.sessionFastModeOverride = nil
+            changed = true
+        }
+        return changed
+    }
+
     public func currentBotConversationModelConfig(_ conversationId: String) -> SessionModelConfig {
         guard let conv = state.botConversations.first(where: { $0.id == conversationId }) else {
             return currentSessionModelConfig()
         }
         let bot = botById(conv.botId)
-        let model = conv.sessionModelOverride ?? bot?.model ?? state.defaultModelName
-        let provider = conv.sessionProviderOverride
+        let allowOverride = conv.kind != .GROUP
+        let model = (allowOverride ? conv.sessionModelOverride : nil) ?? bot?.model ?? state.defaultModelName
+        let provider = (allowOverride ? conv.sessionProviderOverride : nil)
             ?? modelOptionFor(providerName: bot?.providerName ?? state.defaultProviderName, modelName: model)?.provider
             ?? bot?.providerName
             ?? state.defaultProviderName
         let effort = coerceEffortForModel(
             providerName: provider,
             modelName: model,
-            requested: conv.sessionEffortOverride ?? bot?.effort ?? state.defaultReasoningEffort
+            requested: (allowOverride ? conv.sessionEffortOverride : nil) ?? bot?.effort ?? state.defaultReasoningEffort
         )
-        let permission = conv.sessionPermissionOverride ?? bot?.permission ?? .APPROVAL
-        let fastMode = conv.sessionFastModeOverride ?? bot?.fastMode ?? false
+        let permission = (allowOverride ? conv.sessionPermissionOverride : nil) ?? bot?.permission ?? .APPROVAL
+        let fastMode = (allowOverride ? conv.sessionFastModeOverride : nil) ?? bot?.fastMode ?? false
         return SessionModelConfig(
             providerName: provider,
             modelName: model,
@@ -2213,7 +2397,14 @@ public final class AppStore {
     }
 
     public func scheduledTasksForSession(_ sessionId: String) -> [ScheduledTaskItem] {
-        state.scheduledTasks.filter { $0.sessionId == sessionId }
+        if scheduledTasksBySessionCache == nil {
+            var map: [String: [ScheduledTaskItem]] = [:]
+            for t in state.scheduledTasks {
+                map[t.sessionId, default: []].append(t)
+            }
+            scheduledTasksBySessionCache = map
+        }
+        return scheduledTasksBySessionCache?[sessionId] ?? []
     }
 
     public func isTilePinned(_ tile: PinnableTile) -> Bool {
@@ -2539,6 +2730,9 @@ public final class AppStore {
             sessionForwardStack.removeAll()
         }
         var markedRead = false
+        if (pendingInChatSearchQuery ?? "").isEmpty {
+            chatEntryScrollSeq += 1
+        }
         commit { s in
             s.activeDockId = SeedData.coreChatId
             s.chatSubPage = .CHAT
@@ -2571,6 +2765,7 @@ public final class AppStore {
             struct MarkReadParams: Encodable, Sendable { let sessionId: String }
             daemonClient.fireRPC(method: "session.markRead", params: MarkReadParams(sessionId: sessionId))
         }
+        MiloSystemNotificationCenter.shared.removeDeliveredWithPrefix("session:\(target.id)")
     }
 
     public func goBackSession() {
@@ -2826,6 +3021,36 @@ public final class AppStore {
             && s.botViewMode == .CHAT
             && s.activeBotConversationId == conversationId
             && s.activeMiniProgram == nil
+    }
+
+    internal static func isBotConversationScopeActivelyViewed(
+        in s: AppState,
+        _ conversationId: String,
+        topicId: String = "",
+        sideChatId: String = ""
+    ) -> Bool {
+        guard isBotConversationActivelyViewed(in: s, conversationId), !s.settingsOpen else {
+            return false
+        }
+        guard let conv = s.botConversations.first(where: { $0.id == conversationId }) else {
+            return true
+        }
+        if conv.kind == .GROUP {
+            if topicId.isEmpty { return true }
+            let activeTopic = conv.activeTopicId ?? conv.topics.first?.id ?? ""
+            return activeTopic.isEmpty || activeTopic == topicId
+        }
+        let activeSide = conv.activeSideChatId ?? ""
+        return activeSide == sideChatId
+    }
+
+    internal static func isSessionActivelyViewed(in s: AppState, _ sessionId: String) -> Bool {
+        !sessionId.isEmpty
+            && s.activeDockId == SeedData.coreChatId
+            && s.chatSubPage == .CHAT
+            && s.activeSessionId == sessionId
+            && s.activeMiniProgram == nil
+            && !s.settingsOpen
     }
 
     private func recordBotConvReadWatermark(
@@ -5397,9 +5622,18 @@ public final class AppStore {
         commit { $0.botSearchQuery = query }
     }
 
-    public func openBotConversation(_ conversationId: String, targetTopicId: String? = nil, highlightBubbleId: String? = nil) {
+    public func openBotConversation(
+        _ conversationId: String,
+        targetTopicId: String? = nil,
+        highlightBubbleId: String? = nil,
+        targetSideChatId: String? = nil,
+        forceScope: Bool = false
+    ) {
         guard state.botConversations.contains(where: { $0.id == conversationId }) else { return }
         botNavStack.removeAll()
+        if highlightBubbleId == nil {
+            botEntryScrollSeq += 1
+        }
         var clearedUnread = false
         var scopeChanged = false
         var watermarkAdvanced = false
@@ -5413,12 +5647,20 @@ public final class AppStore {
             if let i = s.botConversations.firstIndex(where: { $0.id == conversationId }) {
                 if s.botConversations[i].unreadCount > 0 { clearedUnread = true }
                 s.botConversations[i].unreadCount = 0
-                if s.botConversations[i].kind == .GROUP, let tid = targetTopicId,
+                if s.botConversations[i].kind == .GROUP, let tid = targetTopicId, !tid.isEmpty,
                    s.botConversations[i].topics.contains(where: { $0.id == tid }) {
                     if s.botConversations[i].activeTopicId != tid { scopeChanged = true }
                     s.botConversations[i].activeTopicId = tid
-                } else if s.botConversations[i].kind != .GROUP && highlightBubbleId != nil {
-                    let nextSide: String? = (targetTopicId != nil && s.botConversations[i].sideChats.contains(where: { $0.id == targetTopicId })) ? targetTopicId : nil
+                } else if s.botConversations[i].kind != .GROUP && (forceScope || targetSideChatId != nil || highlightBubbleId != nil) {
+                    let requestedSide: String?
+                    if let sid = targetSideChatId, !sid.isEmpty {
+                        requestedSide = sid
+                    } else if let tid = targetTopicId, !tid.isEmpty {
+                        requestedSide = tid
+                    } else {
+                        requestedSide = nil
+                    }
+                    let nextSide: String? = (requestedSide != nil && s.botConversations[i].sideChats.contains(where: { $0.id == requestedSide })) ? requestedSide : nil
                     if s.botConversations[i].activeSideChatId != nextSide { scopeChanged = true }
                     s.botConversations[i].activeSideChatId = nextSide
                 }
@@ -5447,6 +5689,13 @@ public final class AppStore {
                 sideChatId: activeSideToClear,
                 pendingMarkRead: clearedUnread || watermarkAdvanced
             )
+            let notifId = Self.buildNotificationIdentifier(
+                targetType: "bot",
+                targetId: conversationId,
+                topicId: conv.kind == .GROUP ? (conv.activeTopicId ?? "") : "",
+                sideChatId: conv.kind != .GROUP ? (conv.activeSideChatId ?? "") : ""
+            )
+            MiloSystemNotificationCenter.shared.removeDelivered(identifier: notifId)
         }
         if scopeChanged {
             syncBotConversationToDaemon(conversationId)
@@ -5886,6 +6135,9 @@ public final class AppStore {
         }
         if scopeChanged { syncBotConversationToDaemon(conversationId) }
         if clearedUnread { sendBotConvMarkRead(conversationId, topicId: topicId) }
+        MiloSystemNotificationCenter.shared.removeDelivered(
+            identifier: Self.buildNotificationIdentifier(targetType: "bot", targetId: conversationId, topicId: topicId)
+        )
     }
 
     @discardableResult
@@ -5982,6 +6234,9 @@ public final class AppStore {
         }
         if scopeChanged { syncBotConversationToDaemon(conversationId) }
         if clearedUnread { sendBotConvMarkRead(conversationId, sideChatId: sideChatId) }
+        MiloSystemNotificationCenter.shared.removeDelivered(
+            identifier: Self.buildNotificationIdentifier(targetType: "bot", targetId: conversationId, sideChatId: sideChatId ?? "")
+        )
     }
 
     @discardableResult
@@ -6135,6 +6390,19 @@ public final class AppStore {
         permission: ModelPermission,
         fastMode: Bool
     ) -> SessionModelConfig {
+        if let existing = state.botConversations.first(where: { $0.id == conversationId }),
+           existing.kind == .GROUP {
+            var cleared = false
+            commit { s in
+                if let i = s.botConversations.firstIndex(where: { $0.id == conversationId }) {
+                    cleared = Self.clearGroupSessionOverrides(&s.botConversations[i])
+                }
+            }
+            if cleared {
+                syncBotConversationToDaemon(conversationId)
+            }
+            return currentBotConversationModelConfig(conversationId)
+        }
         let matched = modelOptionFor(providerName: providerName, modelName: modelName)
         let resolvedProv = matched?.provider ?? providerName
         let resolvedEffort = coerceEffortForModel(providerName: resolvedProv, modelName: modelName, requested: effort)
@@ -6446,7 +6714,6 @@ public final class AppStore {
             let mentioned = mentionAll ? members : members.filter {
                 effectivePrompt.contains("@\($0.name)") || effectivePrompt.lowercased().contains($0.handle.lowercased())
             }
-            let ovModel = conv.sessionModelOverride
             var replies: [BotChatBubble] = []
 
             switch conv.discussionMode {
@@ -6460,7 +6727,7 @@ public final class AppStore {
                         text: "收到点名，针对 **\(effectivePrompt)** 从 `\(m.roleTag)` 视角补充建议如下。",
                         timestamp: "刚刚",
                         speakerBotId: m.id,
-                        engineBadge: ovModel ?? m.model
+                        engineBadge: m.model
                     ))
                 }
             case .PARALLEL:
@@ -6472,7 +6739,7 @@ public final class AppStore {
                         text: "**[\(m.roleTag)]** 独立结论：围绕 **\(effectivePrompt)**，建议优先确保 `\(m.skills.first ?? m.roleTag)` 边界稳定。",
                         timestamp: "刚刚",
                         speakerBotId: m.id,
-                        engineBadge: ovModel ?? m.model
+                        engineBadge: m.model
                     ))
                 }
             case .ROUNDTABLE:
@@ -6485,7 +6752,7 @@ public final class AppStore {
                         text: "\(prefix)针对 **\(effectivePrompt)**，`\(m.name)` 认为应落地 `\(m.skills.first ?? m.roleTag)`。",
                         timestamp: "刚刚",
                         speakerBotId: m.id,
-                        engineBadge: ovModel ?? m.model
+                        engineBadge: m.model
                     ))
                 }
                 if members.count >= 2, let lead = members.first {
@@ -6495,7 +6762,7 @@ public final class AppStore {
                         text: "**[圆桌共识收口]** 已串联 \(members.count) 位成员意见：先对齐核心数据边界，再推进交互与回归验证。",
                         timestamp: "刚刚",
                         speakerBotId: lead.id,
-                        engineBadge: ovModel ?? lead.model
+                        engineBadge: lead.model
                     ))
                 }
             case .BLIND_REVIEW:
@@ -6506,7 +6773,7 @@ public final class AppStore {
                         text: "**[独立盲评 · 首轮]** 未参考其他成员输出，对 **\(effectivePrompt)** 给出独立评估：边界清晰，可执行。",
                         timestamp: "刚刚",
                         speakerBotId: m.id,
-                        engineBadge: ovModel ?? m.model
+                        engineBadge: m.model
                     ))
                 }
                 if members.count >= 2, let lead = members.first {
@@ -6516,7 +6783,7 @@ public final class AppStore {
                         text: "**[盲评交叉汇总]** \(members.count) 份独立审阅结论一致通过，无阻塞性分歧。",
                         timestamp: "刚刚",
                         speakerBotId: lead.id,
-                        engineBadge: ovModel ?? lead.model
+                        engineBadge: lead.model
                     ))
                 }
             }
@@ -6707,6 +6974,7 @@ public final class AppStore {
                     deliveryStatus: .REPLYING
                 )
                 var base = conv
+                Self.clearGroupSessionOverrides(&base)
                 if base.kind == .GROUP, let tid = base.activeTopicId, let ti = base.topics.firstIndex(where: { $0.id == tid }) {
                     base.topics[ti].draftText = ""
                 } else if base.kind != .GROUP, let sid = base.activeSideChatId, let si = base.sideChats.firstIndex(where: { $0.id == sid }) {
@@ -6774,6 +7042,7 @@ public final class AppStore {
 
             if !inMemory || liveDaemonURL != nil {
                 var base = conv
+                Self.clearGroupSessionOverrides(&base)
                 if base.kind == .GROUP, let tid = base.activeTopicId, let ti = base.topics.firstIndex(where: { $0.id == tid }) {
                     base.topics[ti].draftText = ""
                 } else if base.kind != .GROUP, let sid = base.activeSideChatId, let si = base.sideChats.firstIndex(where: { $0.id == sid }) {
@@ -6881,11 +7150,15 @@ public final class AppStore {
                     deliveryStatus: .REPLYING
                 )
                 var base = s.botConversations[ci]
+                Self.clearGroupSessionOverrides(&base)
                 base.runState = .RUNNING
                 base.lastTime = "刚刚"
                 base.orderSeq = nextBotOrderSeq()
                 base.messageSeq += 1
-                let updatedConv = updateActiveMessages(of: base) { $0.filter { $0.id != bubbleId } + [placeholder] }
+                let updatedConv = updateActiveMessages(of: base) { msgs in
+                    let filtered = msgs.filter { $0.id != bubbleId }
+                    return base.kind == .GROUP ? filtered : (filtered + [placeholder])
+                }
                 s.botConversations[ci] = updatedConv
                 let promptAttachments = prompt.attachments
                 let promptBubbleId = prompt.id
@@ -7904,7 +8177,8 @@ public final class AppStore {
         scoutEffort: ReasoningEffort? = nil,
         scoutPermission: ModelPermission? = nil,
         scoutFastMode: Bool? = nil,
-        quietHours: String? = nil
+        quietHours: String? = nil,
+        focus: String? = nil
     ) -> Bool {
         guard botById(botId) != nil else { return false }
         commit { s in
@@ -7929,6 +8203,9 @@ public final class AppStore {
                 let cleanQuiet = quietHours.trimmingCharacters(in: .whitespacesAndNewlines)
                 s.bots[i].proactiveQuietHours = cleanQuiet.isEmpty ? "22:30-08:30" : cleanQuiet
             }
+            if let focus {
+                s.bots[i].proactiveFocus = focus.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
         }
         syncBotToDaemon(botId)
         return true
@@ -7940,7 +8217,7 @@ public final class AppStore {
             let force: Bool
         }
         daemonClient.fireRPC(method: "bot.proactive.trigger", params: TriggerParams(botId: botId, force: true))
-        showToast(L("已触发一轮主动脉搏侦察，高价值发现将直接推送到对话", "Triggered a proactive pulse check — results will appear in chat"))
+        showToast(L("正在生成试发消息，稍后推送到对话", "Generating preview message…"))
     }
 
     @discardableResult
@@ -8401,6 +8678,9 @@ public final class AppStore {
     @discardableResult
     public func toggleProviderSubscription(_ provider: String) -> Bool {
         guard let i = state.providerSubscriptions.firstIndex(where: { $0.provider == provider }) else { return false }
+        if !state.providerSubscriptions[i].isEnabled && !state.providerSubscriptions[i].authenticated {
+            return false
+        }
         if state.providerSubscriptions[i].isEnabled && state.providerSubscriptions.filter(\.isEnabled).count <= 1 {
             return true
         }
@@ -8423,49 +8703,110 @@ public final class AppStore {
         return state.providerSubscriptions.filter(\.isEnabled).count
     }
 
-    public func syncSystemDarkMode(_ isDark: Bool) {
-        if systemIsDark != isDark {
-            systemIsDark = isDark
-            if !inMemory {
-                MiloAppIcon.syncRuntimeDockIcon(isDark: effectiveIsDark)
+    /// Reconciles persisted theme mode against the current OS appearance on cold start.
+    /// If the OS switched dark/light while the app was closed, system takes highest priority
+    /// and automatically restores `.SYSTEM`.
+    private func reconcilePersistedThemeWithSystem(_ liveSystemDark: Bool) {
+        if state.themeMode == .SYSTEM {
+            state.themeOverrideSystemIsDark = nil
+            return
+        }
+        if let baseline = state.themeOverrideSystemIsDark {
+            if baseline != liveSystemDark {
+                state.themeMode = .SYSTEM
+                state.themeOverrideSystemIsDark = nil
+                schedulePersistState()
             }
+        } else {
+            // Legacy persisted manual theme from before baseline tracking: preserve once,
+            // anchor to current OS appearance so the next OS switch immediately reclaims to .SYSTEM.
+            state.themeOverrideSystemIsDark = liveSystemDark
         }
     }
 
-    public func syncApplicationAppearance() {
+    public func syncSystemDarkMode(_ isDark: Bool) {
+        let osTransitioned = hasSyncedSystemDark && systemIsDark != isDark
+        let baselineDiverged = state.themeMode != .SYSTEM
+            && state.themeOverrideSystemIsDark != nil
+            && state.themeOverrideSystemIsDark != isDark
+        let shouldReclaimToSystem = state.themeMode != .SYSTEM && (osTransitioned || baselineDiverged)
+
+        let didChangeSystem = systemIsDark != isDark
+        hasSyncedSystemDark = true
+        if didChangeSystem {
+            systemIsDark = isDark
+        }
+
+        if shouldReclaimToSystem {
+            commit {
+                $0.themeMode = .SYSTEM
+                $0.themeOverrideSystemIsDark = nil
+            }
+            syncApplicationAppearance(refreshMonitor: false)
+        } else if didChangeSystem, !inMemory {
+            syncWindowAppearances()
+            MiloAppIcon.syncRuntimeDockIcon(isDark: effectiveIsDark)
+        }
+    }
+
+    public func syncWindowAppearances() {
         guard !inMemory else { return }
+        let pal = MiloPalette.resolve(
+            isDark: effectiveIsDark,
+            preset: state.themeColorPreset,
+            customHex: state.customThemeColorHex
+        )
+        let targetAppearance = NSAppearance(named: pal.isDark ? .darkAqua : .aqua)
         if let app = NSApp {
-            switch state.themeMode {
-            case .SYSTEM:
-                if app.appearance != nil {
-                    app.appearance = nil
-                }
-            case .LIGHT:
-                app.appearance = NSAppearance(named: .aqua)
-            case .DARK:
-                app.appearance = NSAppearance(named: .darkAqua)
+            for win in app.windows where win.isVisible || win.title == "Milo" {
+                win.appearance = targetAppearance
             }
         }
-        systemAppearanceMonitor?.refreshNow(force: false)
-        if state.themeMode == .SYSTEM {
+        MiloSessionWindowManager.shared.syncAppearance(palette: pal)
+    }
+
+    public func syncApplicationAppearance(refreshMonitor: Bool = true) {
+        guard !inMemory else { return }
+        // Always leave NSApp.appearance == nil so NSApp.effectiveAppearance and its KVO observer
+        // continuously reflect the true OS appearance (Light / Dark / Auto) even during a temporary
+        // manual override. Per-window and SwiftUI appearance handles the effective palette.
+        if let app = NSApp, app.appearance != nil {
+            app.appearance = nil
+        }
+        if refreshMonitor {
+            systemAppearanceMonitor?.refreshNow(force: false)
             syncSystemDarkMode(MiloSystemAppearanceMonitor.detectSystemDarkMode())
         }
+        syncWindowAppearances()
         MiloAppIcon.syncRuntimeDockIcon(isDark: effectiveIsDark)
     }
 
     public func refreshSystemAppearanceIfLive() {
         guard !inMemory else { return }
-        syncApplicationAppearance()
+        syncApplicationAppearance(refreshMonitor: true)
     }
 
     public func toggleDarkMode(currentlyDark: Bool? = nil) {
         let isDark = currentlyDark ?? effectiveIsDark
-        setThemeMode(isDark ? .LIGHT : .DARK)
+        let targetDark = !isDark
+        if hasSyncedSystemDark && targetDark == systemIsDark {
+            setThemeMode(.SYSTEM)
+        } else {
+            setThemeMode(targetDark ? .DARK : .LIGHT)
+        }
     }
 
     public func setThemeMode(_ mode: ThemeMode) {
-        commit { $0.themeMode = mode }
-        syncApplicationAppearance()
+        if !inMemory {
+            let liveDark = MiloSystemAppearanceMonitor.detectSystemDarkMode()
+            systemIsDark = liveDark
+            hasSyncedSystemDark = true
+        }
+        commit {
+            $0.themeMode = mode
+            $0.themeOverrideSystemIsDark = (mode == .SYSTEM) ? nil : (hasSyncedSystemDark ? systemIsDark : nil)
+        }
+        syncApplicationAppearance(refreshMonitor: false)
     }
 
     public func syncSystemLanguage(_ lang: ResolvedLanguage? = nil) {
@@ -8616,7 +8957,10 @@ public final class AppStore {
         syncExecutionSettingsToDaemon()
     }
 
-    public func setHapticsEnabled(_ enabled: Bool) { commit { $0.hapticsEnabled = enabled } }
+    public func setHapticsEnabled(_ enabled: Bool) {
+        MiloDesktopHaptics.isEnabled = enabled
+        commit { $0.hapticsEnabled = enabled }
+    }
     public func setNotifyOnApprovalRequired(_ enabled: Bool) { commit { $0.notifyOnApprovalRequired = enabled } }
     public func setNotifyOnTaskComplete(_ enabled: Bool) { commit { $0.notifyOnTaskComplete = enabled } }
     public func setKeepBackgroundStreamAlive(_ enabled: Bool) { commit { $0.keepBackgroundStreamAlive = enabled } }
@@ -8651,9 +8995,12 @@ public final class AppStore {
 
     public func refreshLocalCacheBytes() {
         guard !inMemory else { return }
-        let bytes = Self.computeLocalCacheBytes()
-        if bytes != state.localCacheBytes {
-            commit { $0.localCacheBytes = bytes }
+        Task.detached(priority: .utility) { [weak self] in
+            let bytes = Self.computeLocalCacheBytes()
+            await MainActor.run {
+                guard let self, bytes != self.state.localCacheBytes else { return }
+                self.commit({ $0.localCacheBytes = bytes }, persist: false, syncBadge: false)
+            }
         }
     }
 
@@ -8726,7 +9073,6 @@ public final class AppStore {
 
     private func configureWorkspaceCallbacks() {
         let generation = workspaceConnectionGeneration
-        let capturedSeed = buildWireSnapshot()
         daemonClient.configure(
             onSnapshot: { [weak self] snap in
                 Task { @MainActor [weak self] in
@@ -8737,7 +9083,13 @@ public final class AppStore {
             onDelta: { [weak self] delta in
                 Task { @MainActor [weak self] in
                     guard let self, self.workspaceConnectionGeneration == generation else { return }
-                    self.applyRemoteDelta(delta)
+                    self.applyRemoteDeltas([delta])
+                }
+            },
+            onDeltaBatch: { [weak self] batch in
+                Task { @MainActor [weak self] in
+                    guard let self, self.workspaceConnectionGeneration == generation else { return }
+                    self.applyRemoteDeltas(batch)
                 }
             },
             onNotify: { [weak self] note in
@@ -8760,7 +9112,7 @@ public final class AppStore {
                     }
                 }
             },
-            seedProvider: { capturedSeed }
+            seedProvider: { nil }
         )
     }
 
@@ -8951,6 +9303,10 @@ public final class AppStore {
         }
 
         for idx in s.botConversations.indices {
+            if s.botConversations[idx].kind == .GROUP {
+                Self.clearGroupSessionOverrides(&s.botConversations[idx])
+                continue
+            }
             let bot = s.bots.first { $0.id == s.botConversations[idx].botId }
             if let rawOverride = s.botConversations[idx].sessionModelOverride {
                 let baseProv = s.botConversations[idx].sessionProviderOverride ?? bot?.providerName ?? s.defaultProviderName
@@ -9072,9 +9428,17 @@ public final class AppStore {
         isDaemonConnected = true
         let sameWorkspace = loadedWorkspaceHostId == nil || loadedWorkspaceHostId == snap.hostInfo.serverId
         if !snap.hostInfo.serverId.isEmpty { loadedWorkspaceHostId = snap.hostInfo.serverId }
+        if !sameWorkspace {
+            workspaceScripts.removeAll()
+            gitStatuses.removeAll()
+            pullRequestsByProject.removeAll()
+            issuesByProject.removeAll()
+        }
         applyHostInfo(snap.hostInfo)
         if let cfgs = snap.providerConfigs {
             providerConfigs = cfgs
+        } else if !sameWorkspace {
+            providerConfigs = [:]
         }
         let hosts = workspaceDevices(from: snap.connectedHosts, serverId: snap.hostInfo.serverId)
         let domainCatalog = snap.modelCatalog.map { $0.toDomain() }
@@ -9192,6 +9556,7 @@ public final class AppStore {
             syncExecutionSettingsToDaemon()
         }
         sessionIndexCacheRev = -1
+        tryFulfillPendingNotificationTarget()
     }
 
     private func workspaceDevices(from hosts: [WireConnectedHost], serverId: String) -> [ConnectedDevice]? {
@@ -9243,118 +9608,162 @@ public final class AppStore {
 
     static func sanitizeSessionReplayDuplicates(_ sess: inout ChatSession) {
         guard sess.messages.count >= 2 else { return }
-        func hasOverlappingStepUID(_ prevSteps: [BotProcessStep], _ curSteps: [BotProcessStep]) -> Bool {
-            guard !prevSteps.isEmpty, !curSteps.isEmpty else { return false }
-            var prevUIDs = Set<String>()
-            for st in prevSteps {
-                let uid = (st.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !isRunLocalStepUID(uid) {
-                    prevUIDs.insert(uid)
-                }
-            }
-            guard !prevUIDs.isEmpty else { return false }
-            for st in curSteps {
-                let uid = (st.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if !isRunLocalStepUID(uid) && prevUIDs.contains(uid) {
-                    return true
-                }
-            }
-            return false
+
+        struct PriorTurn {
+            let rawText: String
+            let peeledText: String
+            let rawThink: String
+            let peeledThink: String
         }
+
         func runLocalStepSig(_ st: BotProcessStep) -> String {
             let uid = (st.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let title = st.title.trimmingCharacters(in: .whitespacesAndNewlines)
             let cmd = st.command.trimmingCharacters(in: .whitespacesAndNewlines)
             return "\(uid)\u{0000}\(title)\u{0000}\(cmd)"
         }
-        for _ in 0..<64 {
-            var passChanged = false
-            for j in stride(from: sess.messages.count - 1, through: 1, by: -1) {
-                if sess.messages[j].isUser { continue }
-                var curTrim = sess.messages[j].text.trimmingCharacters(in: .whitespacesAndNewlines)
-                var curThinkTrim = (sess.messages[j].thinkingText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                var replayedTurn = false
-                if !curTrim.isEmpty {
-                    for k in stride(from: j - 1, through: 0, by: -1) {
-                        if sess.messages[k].isUser { continue }
-                        let prevThinkTrim = (sess.messages[k].thinkingText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        let thinkingReplayed = prevThinkTrim.count >= 40 && curThinkTrim.hasPrefix(prevThinkTrim)
-                        let stepsReplayed = hasOverlappingStepUID(sess.messages[k].processSteps, sess.messages[j].processSteps)
-                        guard thinkingReplayed || stepsReplayed else { continue }
-                        replayedTurn = true
-                        let prevTrim = sess.messages[k].text.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if prevTrim.count >= 40 && curTrim.hasPrefix(prevTrim) {
-                            let rem = String(curTrim.dropFirst(prevTrim.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !rem.isEmpty && rem != sess.messages[j].text {
-                                sess.messages[j].text = rem
-                                curTrim = rem
-                                passChanged = true
-                                break
-                            }
-                        }
-                    }
-                }
-                if !curThinkTrim.isEmpty {
-                    for k in stride(from: j - 1, through: 0, by: -1) {
-                        if sess.messages[k].isUser { continue }
-                        let prevThinkTrim = (sess.messages[k].thinkingText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                        if prevThinkTrim.count >= 40 && curThinkTrim.hasPrefix(prevThinkTrim) {
+
+        func prefix40Key(_ s: String) -> String? {
+            guard s.count >= 40 else { return nil }
+            return String(s.prefix(40))
+        }
+
+        var priors: [PriorTurn] = []
+        priors.reserveCapacity(sess.messages.count / 2 + 1)
+        var thinkOwnersByPrefix40: [String: [Int]] = [:]
+        var globalUIDOwners: [String: [Int]] = [:]
+        var seenGlobalUIDs: Set<String> = []
+        var seenRunLocalSigs: Set<String> = []
+
+        for j in 0..<sess.messages.count {
+            if sess.messages[j].isUser { continue }
+
+            let rawTrim = sess.messages[j].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            let rawThinkTrim = (sess.messages[j].thinkingText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            var curTrim = rawTrim
+            var curThinkTrim = rawThinkTrim
+            var replayedTurn = false
+
+            var curGlobalUIDs: [String] = []
+            var matchedPriors: Set<Int> = []
+            if !sess.messages[j].processSteps.isEmpty {
+                for st in sess.messages[j].processSteps {
+                    let uid = (st.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !isRunLocalStepUID(uid) {
+                        curGlobalUIDs.append(uid)
+                        if let owners = globalUIDOwners[uid] {
                             replayedTurn = true
-                            let remThink = String(curThinkTrim.dropFirst(prevThinkTrim.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                            let nextVal: String? = remThink.isEmpty ? nil : remThink
-                            if sess.messages[j].thinkingText != nextVal {
-                                sess.messages[j].thinkingText = nextVal
-                                curThinkTrim = remThink
-                                passChanged = true
+                            for pos in owners {
+                                matchedPriors.insert(pos)
                             }
-                            break
-                        }
-                    }
-                }
-                if !sess.messages[j].processSteps.isEmpty {
-                    for k in stride(from: j - 1, through: 0, by: -1) {
-                        if sess.messages[k].isUser { continue }
-                        if hasOverlappingStepUID(sess.messages[k].processSteps, sess.messages[j].processSteps) {
-                            replayedTurn = true
-                            break
-                        }
-                    }
-                }
-                if replayedTurn && !sess.messages[j].processSteps.isEmpty {
-                    var seenUIDs = Set<String>()
-                    var seenRunLocalSigs = Set<String>()
-                    for k in 0..<j {
-                        if sess.messages[k].isUser { continue }
-                        for st in sess.messages[k].processSteps {
-                            let uid = (st.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            if !uid.isEmpty && uid != "agy_thought_usage" {
-                                if isRunLocalStepUID(uid) {
-                                    seenRunLocalSigs.insert(runLocalStepSig(st))
-                                } else {
-                                    seenUIDs.insert(uid)
-                                }
-                            }
-                        }
-                    }
-                    if !seenUIDs.isEmpty || !seenRunLocalSigs.isEmpty {
-                        let filtered = sess.messages[j].processSteps.filter { st in
-                            let uid = (st.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                            if uid.isEmpty || uid == "agy_thought_usage" {
-                                return true
-                            }
-                            if isRunLocalStepUID(uid) {
-                                return !seenRunLocalSigs.contains(runLocalStepSig(st))
-                            }
-                            return !seenUIDs.contains(uid)
-                        }
-                        if filtered.count != sess.messages[j].processSteps.count {
-                            sess.messages[j].processSteps = filtered
-                            passChanged = true
                         }
                     }
                 }
             }
-            if !passChanged { break }
+
+            if !priors.isEmpty {
+                for _ in 0..<64 {
+                    if let key = prefix40Key(curThinkTrim), let owners = thinkOwnersByPrefix40[key] {
+                        for pos in owners {
+                            let pt = priors[pos]
+                            if (pt.rawThink.count >= 40 && curThinkTrim.hasPrefix(pt.rawThink))
+                                || (pt.peeledThink.count >= 40 && curThinkTrim.hasPrefix(pt.peeledThink)) {
+                                matchedPriors.insert(pos)
+                                replayedTurn = true
+                            }
+                        }
+                    }
+                    guard !matchedPriors.isEmpty else { break }
+
+                    var peeledAny = false
+                    let sortedPositions = matchedPriors.sorted(by: >)
+
+                    if !curTrim.isEmpty {
+                        outerText: for pos in sortedPositions {
+                            let pt = priors[pos]
+                            let candidates = pt.rawText == pt.peeledText ? [pt.rawText] : [pt.rawText, pt.peeledText]
+                            for prevTrim in candidates {
+                                if prevTrim.count >= 40 && curTrim.hasPrefix(prevTrim) {
+                                    let rem = String(curTrim.dropFirst(prevTrim.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !rem.isEmpty && rem != sess.messages[j].text {
+                                        sess.messages[j].text = rem
+                                        curTrim = rem
+                                        peeledAny = true
+                                        break outerText
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !curThinkTrim.isEmpty, let key = prefix40Key(curThinkTrim), let owners = thinkOwnersByPrefix40[key] {
+                        outerThink: for pos in owners.reversed() {
+                            let pt = priors[pos]
+                            let candidates = pt.rawThink == pt.peeledThink ? [pt.rawThink] : [pt.rawThink, pt.peeledThink]
+                            for prevThink in candidates {
+                                if prevThink.count >= 40 && curThinkTrim.hasPrefix(prevThink) {
+                                    replayedTurn = true
+                                    let remThink = String(curThinkTrim.dropFirst(prevThink.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                                    let nextVal: String? = remThink.isEmpty ? nil : remThink
+                                    if sess.messages[j].thinkingText != nextVal {
+                                        sess.messages[j].thinkingText = nextVal
+                                        curThinkTrim = remThink
+                                        peeledAny = true
+                                    }
+                                    break outerThink
+                                }
+                            }
+                        }
+                    }
+
+                    if !peeledAny { break }
+                }
+            }
+
+            if replayedTurn && !sess.messages[j].processSteps.isEmpty && (!seenGlobalUIDs.isEmpty || !seenRunLocalSigs.isEmpty) {
+                let filtered = sess.messages[j].processSteps.filter { st in
+                    let uid = (st.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if uid.isEmpty || uid == "agy_thought_usage" {
+                        return true
+                    }
+                    if isRunLocalStepUID(uid) {
+                        return !seenRunLocalSigs.contains(runLocalStepSig(st))
+                    }
+                    return !seenGlobalUIDs.contains(uid)
+                }
+                if filtered.count != sess.messages[j].processSteps.count {
+                    sess.messages[j].processSteps = filtered
+                }
+            }
+
+            let priorPos = priors.count
+            priors.append(PriorTurn(
+                rawText: rawTrim,
+                peeledText: curTrim,
+                rawThink: rawThinkTrim,
+                peeledThink: curThinkTrim
+            ))
+            if let k1 = prefix40Key(rawThinkTrim) {
+                thinkOwnersByPrefix40[k1, default: []].append(priorPos)
+            }
+            if curThinkTrim != rawThinkTrim, let k2 = prefix40Key(curThinkTrim) {
+                if thinkOwnersByPrefix40[k2]?.last != priorPos {
+                    thinkOwnersByPrefix40[k2, default: []].append(priorPos)
+                }
+            }
+            for uid in curGlobalUIDs {
+                globalUIDOwners[uid, default: []].append(priorPos)
+            }
+            for st in sess.messages[j].processSteps {
+                let uid = (st.uid ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !uid.isEmpty && uid != "agy_thought_usage" {
+                    if isRunLocalStepUID(uid) {
+                        seenRunLocalSigs.insert(runLocalStepSig(st))
+                    } else {
+                        seenGlobalUIDs.insert(uid)
+                    }
+                }
+            }
         }
     }
 
@@ -9382,229 +9791,75 @@ public final class AppStore {
         steps.append(step)
     }
 
-    private func updateBotMessagesByTarget(
-        of conv: BotConversation,
+    private func mutateBotBubbleInPlace(
+        in conv: inout BotConversation,
         topicId: String?,
         sideChatId: String?,
-        transform: ([BotChatBubble]) -> [BotChatBubble]
-    ) -> BotConversation {
-        var copy = conv
-        if copy.kind == .GROUP, let tid = topicId ?? copy.activeTopicId,
-           let idx = copy.topics.firstIndex(where: { $0.id == tid }) {
-            copy.topics[idx].messages = transform(copy.topics[idx].messages)
-            return copy
+        bubbleId: String,
+        mutate: (inout BotChatBubble) -> Void
+    ) {
+        func applyTo(_ msgs: inout [BotChatBubble]) {
+            if let last = msgs.indices.last, msgs[last].id == bubbleId {
+                mutate(&msgs[last])
+                return
+            }
+            if let idx = msgs.lastIndex(where: { $0.id == bubbleId }) {
+                mutate(&msgs[idx])
+            }
         }
-        if copy.kind != .GROUP, let sid = sideChatId ?? copy.activeSideChatId,
-           let idx = copy.sideChats.firstIndex(where: { $0.id == sid }) {
-            copy.sideChats[idx].messages = transform(copy.sideChats[idx].messages)
-            return copy
+        if conv.kind == .GROUP, let tid = topicId ?? conv.activeTopicId,
+           let idx = conv.topics.firstIndex(where: { $0.id == tid }) {
+            applyTo(&conv.topics[idx].messages)
+            return
         }
-        copy.messages = transform(copy.messages)
-        return copy
+        if conv.kind != .GROUP, let sid = sideChatId ?? conv.activeSideChatId,
+           let idx = conv.sideChats.firstIndex(where: { $0.id == sid }) {
+            applyTo(&conv.sideChats[idx].messages)
+            return
+        }
+        applyTo(&conv.messages)
+    }
+
+    private func sessionIndex(for sessionId: String, in sessions: [ChatSession]) -> Int? {
+        if sessionIndexCacheRev == sessions.count,
+           let idx = sessionIndexById[sessionId],
+           idx < sessions.count,
+           sessions[idx].id == sessionId {
+            return idx
+        }
+        var map: [String: Int] = [:]
+        map.reserveCapacity(sessions.count)
+        for (i, sess) in sessions.enumerated() {
+            map[sess.id] = i
+        }
+        sessionIndexById = map
+        sessionIndexCacheRev = sessions.count
+        return map[sessionId]
+    }
+
+    private static func isPureStreamingChunkDelta(_ delta: WireDeltaPatch) -> Bool {
+        delta.kind == "messageChunk"
+            || delta.kind == "thinkingChunk"
+            || delta.kind == "botThinkingChunk"
+            || delta.kind == "botBubbleChunk"
     }
 
     func applyRemoteDelta(_ delta: WireDeltaPatch) {
-        if delta.kind == "messageChunk",
-           let sid = delta.sessionId,
-           let mid = delta.messageId,
-           let appendText = delta.textAppend,
-           !appendText.isEmpty,
-           let si = sessionIndex(for: sid) {
-            commit { s in
-                guard si < s.sessions.count && s.sessions[si].id == sid else { return }
-                if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
-                    s.sessions[si].messages[last].text += appendText
-                    s.sessions[si].updatedAt = "进行中"
-                    return
-                }
-                if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
-                    s.sessions[si].messages[mi].text += appendText
-                    s.sessions[si].updatedAt = "进行中"
-                }
-            }
-            return
-        }
+        applyRemoteDeltas([delta])
+    }
 
-        if delta.kind == "thinkingChunk",
-           let sid = delta.sessionId,
-           let mid = delta.messageId,
-           let appendText = delta.textAppend,
-           !appendText.isEmpty,
-           let si = sessionIndex(for: sid) {
-            commit { s in
-                guard si < s.sessions.count && s.sessions[si].id == sid else { return }
-                if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
-                    s.sessions[si].messages[last].thinkingText = (s.sessions[si].messages[last].thinkingText ?? "") + appendText
-                    s.sessions[si].updatedAt = "进行中"
-                    return
-                }
-                if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
-                    s.sessions[si].messages[mi].thinkingText = (s.sessions[si].messages[mi].thinkingText ?? "") + appendText
-                    s.sessions[si].updatedAt = "进行中"
-                }
-            }
-            return
-        }
-
-        if delta.kind == "sessionProcessStep",
-           let sid = delta.sessionId,
-           let mid = delta.messageId,
-           let step = delta.processStep,
-           let si = sessionIndex(for: sid) {
-            commit { s in
-                guard si < s.sessions.count && s.sessions[si].id == sid else { return }
-                if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
-                    Self.upsertProcessStep(&s.sessions[si].messages[last].processSteps, step: step)
-                    s.sessions[si].updatedAt = "进行中"
-                    return
-                }
-                if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
-                    Self.upsertProcessStep(&s.sessions[si].messages[mi].processSteps, step: step)
-                    s.sessions[si].updatedAt = "进行中"
-                }
-            }
-            return
-        }
-
-        if delta.kind == "sessionAttachment",
-           let sid = delta.sessionId,
-           let mid = delta.messageId,
-           let wireAtt = delta.attachment,
-           let si = sessionIndex(for: sid) {
-            let domainAtt = wireAtt.toDomain()
-            commit { s in
-                guard si < s.sessions.count && s.sessions[si].id == sid else { return }
-                if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
-                    let exists = s.sessions[si].messages[mi].attachments.contains {
-                        $0.id == domainAtt.id || ($0.remotePath != nil && $0.remotePath == domainAtt.remotePath)
-                    }
-                    if !exists {
-                        s.sessions[si].messages[mi].attachments.append(domainAtt)
-                    }
-                    s.sessions[si].updatedAt = "进行中"
-                }
-            }
-            return
-        }
-
-        if delta.kind == "botThinkingChunk",
-           let cid = delta.botConvId,
-           let bid = delta.bubbleId,
-           let appendText = delta.textAppend,
-           !appendText.isEmpty {
-            commit { s in
-                guard let ci = s.botConversations.firstIndex(where: { $0.id == cid }) else { return }
-                s.botConversations[ci] = updateBotMessagesByTarget(of: s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId) { msgs in
-                    msgs.map { b in
-                        guard b.id == bid else { return b }
-                        var copy = b
-                        copy.thinkingText = (copy.thinkingText ?? "") + appendText
-                        return copy
-                    }
-                }
-            }
-            return
-        }
-
-        if delta.kind == "botActivity",
-           let cid = delta.botConvId {
-            commit { s in
-                guard let ci = s.botConversations.firstIndex(where: { $0.id == cid }) else { return }
-                if let liveStatus = delta.liveStatusText {
-                    s.botConversations[ci].liveStatusText = liveStatus.isEmpty ? nil : liveStatus
-                }
-                if let liveEmoji = delta.liveEmoji {
-                    s.botConversations[ci].liveEmoji = liveEmoji.isEmpty ? nil : liveEmoji
-                }
-                if let liveAction = delta.liveAction {
-                    s.botConversations[ci].liveAction = liveAction.isEmpty ? nil : liveAction
-                }
-                if let liveEye = delta.liveEye {
-                    s.botConversations[ci].liveEye = liveEye.isEmpty ? nil : liveEye
-                }
-                if let bid = delta.bubbleId, !bid.isEmpty {
-                    let act = delta.activityLabel ?? ""
-                    s.botConversations[ci] = updateBotMessagesByTarget(of: s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId) { msgs in
-                        msgs.map { b in
-                            guard b.id == bid else { return b }
-                            var copy = b
-                            copy.activityLabel = act.isEmpty ? nil : act
-                            return copy
-                        }
-                    }
-                }
-            }
-            return
-        }
-
-        if delta.kind == "botBubbleChunk",
-           let cid = delta.botConvId,
-           let bid = delta.bubbleId,
-           let appendText = delta.textAppend,
-           !appendText.isEmpty {
-            commit { s in
-                guard let ci = s.botConversations.firstIndex(where: { $0.id == cid }) else { return }
-                s.botConversations[ci] = updateBotMessagesByTarget(of: s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId) { msgs in
-                    msgs.map { b in
-                        guard b.id == bid else { return b }
-                        var copy = b
-                        copy.text += appendText
-                        if copy.activityLabel != nil { copy.activityLabel = nil }
-                        return copy
-                    }
-                }
-            }
-            return
-        }
-
-        if delta.kind == "botProcessStep",
-           let cid = delta.botConvId,
-           let bid = delta.bubbleId,
-           let step = delta.processStep {
-            commit { s in
-                guard let ci = s.botConversations.firstIndex(where: { $0.id == cid }) else { return }
-                s.botConversations[ci] = updateBotMessagesByTarget(of: s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId) { msgs in
-                    msgs.map { b in
-                        guard b.id == bid else { return b }
-                        var copy = b
-                        Self.upsertProcessStep(&copy.processSteps, step: step)
-                        return copy
-                    }
-                }
-            }
-            return
-        }
-
-        if delta.kind == "botBubbleAttachment",
-           let cid = delta.botConvId,
-           let bid = delta.bubbleId,
-           let wireAtt = delta.attachment {
-            let domainAtt = wireAtt.toDomain()
-            commit { s in
-                guard let ci = s.botConversations.firstIndex(where: { $0.id == cid }) else { return }
-                s.botConversations[ci] = updateBotMessagesByTarget(of: s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId) { msgs in
-                    msgs.map { b in
-                        guard b.id == bid else { return b }
-                        var copy = b
-                        let exists = copy.attachments.contains {
-                            $0.id == domainAtt.id || ($0.remotePath != nil && $0.remotePath == domainAtt.remotePath)
-                        }
-                        if !exists {
-                            copy.attachments.append(domainAtt)
-                        }
-                        return copy
-                    }
-                }
-            }
-            return
-        }
-
-        if let cfgs = delta.providerConfigs {
-            providerConfigs = cfgs
-        }
+    func applyRemoteDeltas(_ deltas: [WireDeltaPatch]) {
+        guard !deltas.isEmpty else { return }
+        let allPureStreaming = deltas.allSatisfy(Self.isPureStreamingChunkDelta)
         var markReadSessionIds: [String] = []
         var markReadBotParams: [BotMarkReadRPCParams] = []
-        commit { s in
+        var latestProviderConfigs: [String: ProviderUserConfig]? = nil
+        var pendingArtworksList: [WireStudioArtwork]? = nil
+        var pendingMergedArtworks: [WireStudioArtwork] = []
+        var pendingDeletedArtworkIds: [String] = []
+        var latestHostInfo: WireHostInfo? = nil
+
+        commit({ s in
             let isChatForeground = s.activeDockId == SeedData.coreChatId && s.chatSubPage == .CHAT && s.viewingProjectId == nil
             func isActivelyViewedIn(_ state: AppState, _ sid: String) -> Bool {
                 guard isChatForeground else { return false }
@@ -9647,139 +9902,311 @@ public final class AppStore {
                     s.sessions.insert(dom, at: 0)
                 }
             }
-            if let pls = delta.plugins, !pls.isEmpty {
-                s.plugins = pls
-            }
-            if let st = delta.settings {
-                applyRemoteSettings(st, into: &s)
-                _ = syncUntouchedBlankSessionsToDefaults(into: &s)
-            }
-            var hadSessionUpdate = false
-            if let ws = delta.session {
-                applyIncomingSession(ws)
-                hadSessionUpdate = true
-                sessionIndexCacheRev = -1
-            }
-            if let list = delta.sessions, !list.isEmpty {
-                for ws in list {
+
+            for delta in deltas {
+                if delta.kind == "messageChunk",
+                   let sid = delta.sessionId,
+                   let mid = delta.messageId,
+                   let appendText = delta.textAppend,
+                   !appendText.isEmpty,
+                   let si = sessionIndex(for: sid, in: s.sessions) {
+                    if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
+                        s.sessions[si].messages[last].text += appendText
+                        s.sessions[si].updatedAt = "进行中"
+                    } else if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
+                        s.sessions[si].messages[mi].text += appendText
+                        s.sessions[si].updatedAt = "进行中"
+                    }
+                    continue
+                }
+
+                if delta.kind == "thinkingChunk",
+                   let sid = delta.sessionId,
+                   let mid = delta.messageId,
+                   let appendText = delta.textAppend,
+                   !appendText.isEmpty,
+                   let si = sessionIndex(for: sid, in: s.sessions) {
+                    if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
+                        s.sessions[si].messages[last].thinkingText = (s.sessions[si].messages[last].thinkingText ?? "") + appendText
+                        s.sessions[si].updatedAt = "进行中"
+                    } else if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
+                        s.sessions[si].messages[mi].thinkingText = (s.sessions[si].messages[mi].thinkingText ?? "") + appendText
+                        s.sessions[si].updatedAt = "进行中"
+                    }
+                    continue
+                }
+
+                if delta.kind == "sessionProcessStep",
+                   let sid = delta.sessionId,
+                   let mid = delta.messageId,
+                   let step = delta.processStep,
+                   let si = sessionIndex(for: sid, in: s.sessions) {
+                    if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
+                        Self.upsertProcessStep(&s.sessions[si].messages[last].processSteps, step: step)
+                        s.sessions[si].updatedAt = "进行中"
+                    } else if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
+                        Self.upsertProcessStep(&s.sessions[si].messages[mi].processSteps, step: step)
+                        s.sessions[si].updatedAt = "进行中"
+                    }
+                    continue
+                }
+
+                if delta.kind == "sessionAttachment",
+                   let sid = delta.sessionId,
+                   let mid = delta.messageId,
+                   let wireAtt = delta.attachment,
+                   let si = sessionIndex(for: sid, in: s.sessions) {
+                    let domainAtt = wireAtt.toDomain()
+                    if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
+                        let exists = s.sessions[si].messages[mi].attachments.contains {
+                            $0.id == domainAtt.id || ($0.remotePath != nil && $0.remotePath == domainAtt.remotePath)
+                        }
+                        if !exists {
+                            s.sessions[si].messages[mi].attachments.append(domainAtt)
+                        }
+                        s.sessions[si].updatedAt = "进行中"
+                    }
+                    continue
+                }
+
+                if delta.kind == "botThinkingChunk",
+                   let cid = delta.botConvId,
+                   let bid = delta.bubbleId,
+                   let appendText = delta.textAppend,
+                   !appendText.isEmpty {
+                    if let ci = s.botConversations.firstIndex(where: { $0.id == cid }) {
+                        mutateBotBubbleInPlace(in: &s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId, bubbleId: bid) { bubble in
+                            bubble.thinkingText = (bubble.thinkingText ?? "") + appendText
+                        }
+                    }
+                    continue
+                }
+
+                if delta.kind == "botActivity",
+                   let cid = delta.botConvId {
+                    if let ci = s.botConversations.firstIndex(where: { $0.id == cid }) {
+                        if let liveStatus = delta.liveStatusText {
+                            s.botConversations[ci].liveStatusText = liveStatus.isEmpty ? nil : liveStatus
+                        }
+                        if let liveEmoji = delta.liveEmoji {
+                            s.botConversations[ci].liveEmoji = liveEmoji.isEmpty ? nil : liveEmoji
+                        }
+                        if let liveAction = delta.liveAction {
+                            s.botConversations[ci].liveAction = liveAction.isEmpty ? nil : liveAction
+                        }
+                        if let liveEye = delta.liveEye {
+                            s.botConversations[ci].liveEye = liveEye.isEmpty ? nil : liveEye
+                        }
+                        if let bid = delta.bubbleId, !bid.isEmpty {
+                            let act = delta.activityLabel ?? ""
+                            mutateBotBubbleInPlace(in: &s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId, bubbleId: bid) { bubble in
+                                bubble.activityLabel = act.isEmpty ? nil : act
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                if delta.kind == "botBubbleChunk",
+                   let cid = delta.botConvId,
+                   let bid = delta.bubbleId,
+                   let appendText = delta.textAppend,
+                   !appendText.isEmpty {
+                    if let ci = s.botConversations.firstIndex(where: { $0.id == cid }) {
+                        mutateBotBubbleInPlace(in: &s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId, bubbleId: bid) { bubble in
+                            bubble.text += appendText
+                            if bubble.activityLabel != nil { bubble.activityLabel = nil }
+                        }
+                    }
+                    continue
+                }
+
+                if delta.kind == "botProcessStep",
+                   let cid = delta.botConvId,
+                   let bid = delta.bubbleId,
+                   let step = delta.processStep {
+                    if let ci = s.botConversations.firstIndex(where: { $0.id == cid }) {
+                        mutateBotBubbleInPlace(in: &s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId, bubbleId: bid) { bubble in
+                            Self.upsertProcessStep(&bubble.processSteps, step: step)
+                        }
+                    }
+                    continue
+                }
+
+                if delta.kind == "botBubbleAttachment",
+                   let cid = delta.botConvId,
+                   let bid = delta.bubbleId,
+                   let wireAtt = delta.attachment {
+                    let domainAtt = wireAtt.toDomain()
+                    if let ci = s.botConversations.firstIndex(where: { $0.id == cid }) {
+                        mutateBotBubbleInPlace(in: &s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId, bubbleId: bid) { bubble in
+                            let exists = bubble.attachments.contains {
+                                $0.id == domainAtt.id || ($0.remotePath != nil && $0.remotePath == domainAtt.remotePath)
+                            }
+                            if !exists {
+                                bubble.attachments.append(domainAtt)
+                            }
+                        }
+                    }
+                    continue
+                }
+
+                if let cfgs = delta.providerConfigs {
+                    latestProviderConfigs = cfgs
+                }
+                if let pls = delta.plugins, !pls.isEmpty {
+                    s.plugins = pls
+                }
+                if let st = delta.settings {
+                    applyRemoteSettings(st, into: &s)
+                    _ = syncUntouchedBlankSessionsToDefaults(into: &s)
+                }
+                var hadSessionUpdate = false
+                if let ws = delta.session {
                     applyIncomingSession(ws)
+                    hadSessionUpdate = true
+                    sessionIndexCacheRev = -1
                 }
-                hadSessionUpdate = true
-                sessionIndexCacheRev = -1
-            }
-            if hadSessionUpdate && !s.sessions.contains(where: { $0.id == s.activeSessionId && !$0.isArchived }) {
-                let activeParentId = s.sessions.first(where: { $0.id == s.activeSessionId })?.parentSessionId
-                let fallback = activeParentId.flatMap { pid in s.sessions.first { $0.id == pid && !$0.isArchived } }
-                    ?? s.sessions.first { !$0.isArchived && $0.parentSessionId == nil }
-                    ?? s.sessions.first { !$0.isArchived }
-                    ?? s.sessions.first
-                if let fallback {
-                    s.activeSessionId = fallback.id
+                if let list = delta.sessions, !list.isEmpty {
+                    for ws in list {
+                        applyIncomingSession(ws)
+                    }
+                    hadSessionUpdate = true
+                    sessionIndexCacheRev = -1
+                }
+                if hadSessionUpdate && !s.sessions.contains(where: { $0.id == s.activeSessionId && !$0.isArchived }) {
+                    let activeParentId = s.sessions.first(where: { $0.id == s.activeSessionId })?.parentSessionId
+                    let fallback = activeParentId.flatMap { pid in s.sessions.first { $0.id == pid && !$0.isArchived } }
+                        ?? s.sessions.first { !$0.isArchived && $0.parentSessionId == nil }
+                        ?? s.sessions.first { !$0.isArchived }
+                        ?? s.sessions.first
+                    if let fallback {
+                        s.activeSessionId = fallback.id
+                    }
+                }
+                if let delSid = delta.deletedSessionId, !delSid.isEmpty {
+                    s.sessions.removeAll { $0.id == delSid || $0.parentSessionId == delSid }
+                    if s.activeSessionId == delSid || !s.sessions.contains(where: { $0.id == s.activeSessionId }) {
+                        s.activeSessionId = s.sessions.first { !$0.isArchived && $0.parentSessionId == nil }?.id
+                            ?? s.sessions.first?.id
+                            ?? ""
+                    }
+                    sessionIndexCacheRev = -1
+                }
+                if let wp = delta.project {
+                    let dom = wp.toDomain()
+                    if let idx = s.projects.firstIndex(where: { $0.id == dom.id }) {
+                        s.projects[idx] = dom
+                    } else {
+                        s.projects.insert(dom, at: 0)
+                    }
+                    Self.syncProjectPinnableTiles(in: &s)
+                }
+                if let delPid = delta.deletedProjectId, !delPid.isEmpty {
+                    s.projects.removeAll { $0.id == delPid }
+                    s.projectDrafts.removeValue(forKey: delPid)
+                    s.projectAttachments.removeValue(forKey: delPid)
+                    s.pinnableTiles.removeAll { $0.kind == .PROJECT && $0.targetId == delPid }
+                    s.dockItems.removeAll { $0.kind == .PINNED_PROJECT && $0.targetId == delPid }
+                    if s.activeDockId == "dock_\(delPid)" { s.activeDockId = SeedData.coreChatId }
+                    if s.viewingProjectId == delPid {
+                        s.viewingProjectId = nil
+                        if s.chatSubPage == .PROJECT_OVERVIEW { s.chatSubPage = .CHAT }
+                    }
+                    if s.settingsEditingProjectId == delPid {
+                        s.settingsEditingProjectId = nil
+                    }
+                }
+                if let wb = delta.bot {
+                    let dom = wb.toDomain()
+                    if let idx = s.bots.firstIndex(where: { $0.id == dom.id }) {
+                        s.bots[idx] = dom
+                    } else {
+                        s.bots.insert(dom, at: 0)
+                    }
+                }
+                if let delBid = delta.deletedBotId, !delBid.isEmpty {
+                    s.bots.removeAll { $0.id == delBid }
+                    if s.viewingBotProfileId == delBid {
+                        s.viewingBotProfileId = nil
+                        if s.botViewMode == .PROFILE { s.botViewMode = .CHAT }
+                    }
+                }
+                if let wbc = delta.botConv {
+                    var dom = wbc.toDomain()
+                    if let idx = s.botConversations.firstIndex(where: { $0.id == dom.id }) {
+                        let prev = s.botConversations[idx]
+                        dom = Self.preservingBotConvAttachments(dom, existing: prev)
+                        dom = Self.preservingLiveBotBubbleTimestamps(dom, existing: prev)
+                        dom = Self.preservingBotConvDrafts(dom, existing: prev)
+                        dom = self.reconcileIncomingBotConversation(dom, in: s, markReadOut: &markReadBotParams)
+                        s.botConversations[idx] = dom
+                    } else {
+                        dom = Self.preservingBotConvDrafts(dom, existing: nil)
+                        dom = self.reconcileIncomingBotConversation(dom, in: s, markReadOut: &markReadBotParams)
+                        s.botConversations.insert(dom, at: 0)
+                    }
+                }
+                if let delCid = delta.deletedBotConvId, !delCid.isEmpty {
+                    s.botConversations.removeAll { $0.id == delCid }
+                    self.clearBotConvReadWatermark(delCid)
+                    if s.activeBotConversationId == delCid {
+                        s.activeBotConversationId = s.botConversations.first?.id
+                    }
+                }
+                if let wt = delta.scheduledTask {
+                    let dom = wt.toDomain()
+                    if let idx = s.scheduledTasks.firstIndex(where: { $0.id == dom.id }) {
+                        s.scheduledTasks[idx] = dom
+                    } else {
+                        s.scheduledTasks.insert(dom, at: 0)
+                    }
+                }
+                if let delTid = delta.deletedTaskId, !delTid.isEmpty {
+                    s.scheduledTasks.removeAll { $0.id == delTid }
+                }
+                if let subs = delta.providerSubscriptions {
+                    s.providerSubscriptions = subs.map { $0.toDomain() }
+                }
+                if let mc = delta.modelCatalog, !mc.isEmpty {
+                    applyLiveModelCatalog(mc.map { $0.toDomain() }, into: &s)
+                }
+                if selectedRemoteHostId == nil, let hosts = delta.connectedHosts,
+                   let devices = workspaceDevices(from: hosts, serverId: "") {
+                    s.connectedDevices = devices
+                }
+                if let q = delta.quota {
+                    s.quota = q
+                }
+                if let remoteArts = delta.studioArtworks {
+                    pendingArtworksList = remoteArts
+                }
+                if let art = delta.studioArtwork {
+                    pendingMergedArtworks.append(art)
+                }
+                if let delArtId = delta.deletedArtworkId, !delArtId.isEmpty {
+                    pendingDeletedArtworkIds.append(delArtId)
+                }
+                if let hi = delta.hostInfo {
+                    latestHostInfo = hi
                 }
             }
-            if let delSid = delta.deletedSessionId, !delSid.isEmpty {
-                s.sessions.removeAll { $0.id == delSid || $0.parentSessionId == delSid }
-                if s.activeSessionId == delSid || !s.sessions.contains(where: { $0.id == s.activeSessionId }) {
-                    s.activeSessionId = s.sessions.first { !$0.isArchived && $0.parentSessionId == nil }?.id
-                        ?? s.sessions.first?.id
-                        ?? ""
-                }
-                sessionIndexCacheRev = -1
-            }
-            if let wp = delta.project {
-                let dom = wp.toDomain()
-                if let idx = s.projects.firstIndex(where: { $0.id == dom.id }) {
-                    s.projects[idx] = dom
-                } else {
-                    s.projects.insert(dom, at: 0)
-                }
-                Self.syncProjectPinnableTiles(in: &s)
-            }
-            if let delPid = delta.deletedProjectId, !delPid.isEmpty {
-                s.projects.removeAll { $0.id == delPid }
-                s.projectDrafts.removeValue(forKey: delPid)
-                s.projectAttachments.removeValue(forKey: delPid)
-                s.pinnableTiles.removeAll { $0.kind == .PROJECT && $0.targetId == delPid }
-                s.dockItems.removeAll { $0.kind == .PINNED_PROJECT && $0.targetId == delPid }
-                if s.activeDockId == "dock_\(delPid)" { s.activeDockId = SeedData.coreChatId }
-                if s.viewingProjectId == delPid {
-                    s.viewingProjectId = nil
-                    if s.chatSubPage == .PROJECT_OVERVIEW { s.chatSubPage = .CHAT }
-                }
-                if s.settingsEditingProjectId == delPid {
-                    s.settingsEditingProjectId = nil
-                }
-            }
-            if let wb = delta.bot {
-                let dom = wb.toDomain()
-                if let idx = s.bots.firstIndex(where: { $0.id == dom.id }) {
-                    s.bots[idx] = dom
-                } else {
-                    s.bots.insert(dom, at: 0)
-                }
-            }
-            if let delBid = delta.deletedBotId, !delBid.isEmpty {
-                s.bots.removeAll { $0.id == delBid }
-                if s.viewingBotProfileId == delBid {
-                    s.viewingBotProfileId = nil
-                    if s.botViewMode == .PROFILE { s.botViewMode = .CHAT }
-                }
-            }
-            if let wbc = delta.botConv {
-                var dom = wbc.toDomain()
-                if let idx = s.botConversations.firstIndex(where: { $0.id == dom.id }) {
-                    let prev = s.botConversations[idx]
-                    dom = Self.preservingBotConvAttachments(dom, existing: prev)
-                    dom = Self.preservingLiveBotBubbleTimestamps(dom, existing: prev)
-                    dom = Self.preservingBotConvDrafts(dom, existing: prev)
-                    dom = self.reconcileIncomingBotConversation(dom, in: s, markReadOut: &markReadBotParams)
-                    s.botConversations[idx] = dom
-                } else {
-                    dom = Self.preservingBotConvDrafts(dom, existing: nil)
-                    dom = self.reconcileIncomingBotConversation(dom, in: s, markReadOut: &markReadBotParams)
-                    s.botConversations.insert(dom, at: 0)
-                }
-            }
-            if let delCid = delta.deletedBotConvId, !delCid.isEmpty {
-                s.botConversations.removeAll { $0.id == delCid }
-                self.clearBotConvReadWatermark(delCid)
-                if s.activeBotConversationId == delCid {
-                    s.activeBotConversationId = s.botConversations.first?.id
-                }
-            }
-            if let wt = delta.scheduledTask {
-                let dom = wt.toDomain()
-                if let idx = s.scheduledTasks.firstIndex(where: { $0.id == dom.id }) {
-                    s.scheduledTasks[idx] = dom
-                } else {
-                    s.scheduledTasks.insert(dom, at: 0)
-                }
-            }
-            if let delTid = delta.deletedTaskId, !delTid.isEmpty {
-                s.scheduledTasks.removeAll { $0.id == delTid }
-            }
-            if let subs = delta.providerSubscriptions {
-                s.providerSubscriptions = subs.map { $0.toDomain() }
-            }
-            if let mc = delta.modelCatalog, !mc.isEmpty {
-                applyLiveModelCatalog(mc.map { $0.toDomain() }, into: &s)
-            }
-            if selectedRemoteHostId == nil, let hosts = delta.connectedHosts,
-               let devices = workspaceDevices(from: hosts, serverId: "") {
-                s.connectedDevices = devices
-            }
-            if let q = delta.quota {
-                s.quota = q
-            }
+        }, persist: !allPureStreaming, syncBadge: !allPureStreaming)
+
+        guard !allPureStreaming else { return }
+
+        if let cfgs = latestProviderConfigs {
+            providerConfigs = cfgs
         }
-        if let remoteArts = delta.studioArtworks {
+        if let remoteArts = pendingArtworksList {
             replaceRemoteStudioArtworks(remoteArts)
         }
-        if let art = delta.studioArtwork {
+        for art in pendingMergedArtworks {
             mergeRemoteStudioArtwork(art)
         }
-        if let delArtId = delta.deletedArtworkId, !delArtId.isEmpty {
-            studioArtworks.removeAll { $0.id == delArtId }
+        if !pendingDeletedArtworkIds.isEmpty {
+            let delSet = Set(pendingDeletedArtworkIds)
+            studioArtworks.removeAll { delSet.contains($0.id) }
         }
         if !markReadSessionIds.isEmpty && daemonClient.isConnected {
             struct MarkReadParams: Encodable, Sendable { let sessionId: String }
@@ -9796,29 +10223,339 @@ public final class AppStore {
             )
         }
         flushPendingBotMarkReads()
-        if let hi = delta.hostInfo {
+        if let hi = latestHostInfo {
             applyHostInfo(hi)
+        }
+        tryFulfillPendingNotificationTarget()
+    }
+
+    internal static func inferNotificationTargetType(
+        explicitType: String,
+        kind: String,
+        targetId: String,
+        isGroup: Bool = false,
+        topicId: String = "",
+        sideChatId: String = "",
+        in s: AppState
+    ) -> String {
+        let lower = explicitType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower == "bot" || lower == "session" || lower == "device" {
+            return lower
+        }
+        if kind == "deviceApprovalRequired" {
+            return "device"
+        }
+        if isGroup || !topicId.isEmpty || !sideChatId.isEmpty
+            || kind == "routine_alert" || kind == "proactive_spark" || kind == "proactive_status" {
+            return "bot"
+        }
+        if !targetId.isEmpty {
+            if s.botConversations.contains(where: { $0.id == targetId }) || targetId.hasPrefix("bconv_") {
+                return "bot"
+            }
+            if s.sessions.contains(where: { $0.id == targetId }) {
+                return "session"
+            }
+            return "session"
+        }
+        return ""
+    }
+
+    internal static func buildNotificationIdentifier(
+        targetType: String,
+        targetId: String,
+        topicId: String = "",
+        sideChatId: String = ""
+    ) -> String {
+        switch targetType {
+        case "device":
+            return "device:\(targetId.isEmpty ? "approval" : targetId)"
+        case "bot":
+            if !topicId.isEmpty {
+                return "bot:\(targetId):topic:\(topicId)"
+            }
+            if !sideChatId.isEmpty {
+                return "bot:\(targetId):side:\(sideChatId)"
+            }
+            return "bot:\(targetId):main"
+        case "session":
+            return "session:\(targetId)"
+        default:
+            return "milo:\(targetId.isEmpty ? "general" : targetId)"
         }
     }
 
-    func handleRemoteNotify(_ note: WireNotifyEvent) {
-        let toastText = NotificationTextSanitizer.formatToastMessage(title: note.title, body: note.body)
-        if note.kind == "deviceApprovalRequired" {
-            showToast(toastText)
+    private static func stripRedundantSenderPrefix(_ body: String, senderName: String) -> String {
+        let cleanSender = senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanSender.isEmpty else { return body }
+        for sep in [": ", "：", ":"] {
+            let prefix = cleanSender + sep
+            if body.hasPrefix(prefix) {
+                return String(body.dropFirst(prefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+        return body
+    }
+
+    @discardableResult
+    public func openNotificationTarget(_ target: NotificationNavigationTarget) -> Bool {
+        guard target.isNavigable else { return false }
+        let resolvedType = Self.inferNotificationTargetType(
+            explicitType: target.targetType,
+            kind: target.kind,
+            targetId: target.targetId,
+            topicId: target.topicId,
+            sideChatId: target.sideChatId,
+            in: state
+        )
+        if resolvedType == "device" {
+            pendingNotificationTarget = nil
+            openSettings(.HOSTS)
+            MiloSystemNotificationCenter.shared.removeDeliveredWithPrefix("device:")
+            return true
+        }
+        if resolvedType == "bot" {
+            let conv = state.botConversations.first(where: { $0.id == target.targetId })
+                ?? (!target.senderId.isEmpty
+                    ? state.botConversations.first(where: { $0.kind != .GROUP && $0.botId == target.senderId })
+                    : nil)
+            guard let conv else {
+                pendingNotificationTarget = target
+                pendingNotificationTargetAt = Date()
+                return false
+            }
+            pendingNotificationTarget = nil
+            commit { s in dismissCompetingSheets(in: &s) }
+            openBotConversation(
+                conv.id,
+                targetTopicId: conv.kind == .GROUP && !target.topicId.isEmpty ? target.topicId : nil,
+                highlightBubbleId: target.bubbleId.isEmpty ? nil : target.bubbleId,
+                targetSideChatId: conv.kind != .GROUP && !target.sideChatId.isEmpty ? target.sideChatId : nil,
+                forceScope: true
+            )
+            return true
+        }
+        if resolvedType == "session" {
+            guard let sess = state.sessions.first(where: { $0.id == target.targetId }) else {
+                pendingNotificationTarget = target
+                pendingNotificationTargetAt = Date()
+                return false
+            }
+            pendingNotificationTarget = nil
+            commit { s in dismissCompetingSheets(in: &s) }
+            selectSession(sess.id, allowArchived: true)
+            MiloSystemNotificationCenter.shared.removeDeliveredWithPrefix("session:\(sess.id)")
+            return true
+        }
+        return false
+    }
+
+    private func tryFulfillPendingNotificationTarget() {
+        guard let pending = pendingNotificationTarget else { return }
+        if Date().timeIntervalSince(pendingNotificationTargetAt) > 15 {
+            pendingNotificationTarget = nil
             return
         }
-        if !note.targetId.isEmpty {
-            if state.botConversations.first(where: { $0.id == note.targetId })?.isMuted == true {
+        _ = openNotificationTarget(pending)
+    }
+
+    func handleRemoteNotify(_ note: WireNotifyEvent) {
+        let noteTargetType = note.targetType ?? ""
+        let noteSenderId = note.senderId ?? ""
+        let noteSenderName = note.senderName ?? ""
+        let noteSenderAvatarStyle = note.senderAvatarStyle ?? ""
+        let noteSenderAvatarColor = note.senderAvatarColor ?? ""
+        let noteConversationName = note.conversationName ?? ""
+        let noteTopicId = note.topicId ?? ""
+        let noteSideChatId = note.sideChatId ?? ""
+        let noteBubbleId = note.bubbleId ?? ""
+        let noteIsGroup = note.isGroup ?? false
+
+        let toastText = NotificationTextSanitizer.formatToastMessage(title: note.title, body: note.body)
+        let targetType = Self.inferNotificationTargetType(
+            explicitType: noteTargetType,
+            kind: note.kind,
+            targetId: note.targetId,
+            isGroup: noteIsGroup,
+            topicId: noteTopicId,
+            sideChatId: noteSideChatId,
+            in: state
+        )
+
+        let matchedConv: BotConversation? = (targetType == "bot")
+            ? (state.botConversations.first(where: { $0.id == note.targetId })
+                ?? (!noteSenderId.isEmpty
+                    ? state.botConversations.first(where: { $0.kind != .GROUP && $0.botId == noteSenderId })
+                    : nil))
+            : nil
+        let matchedSession: ChatSession? = (targetType == "session" && !note.targetId.isEmpty)
+            ? state.sessions.first(where: { $0.id == note.targetId })
+            : nil
+
+        let isImmediateSystemAlert = note.kind == "deviceApprovalRequired" || note.kind == "proactive_status"
+        if !isImmediateSystemAlert {
+            if matchedConv?.isMuted == true {
                 return
             }
-            if Self.isBotConversationActivelyViewed(in: state, note.targetId) {
-                return
+            if isAppActive {
+                if targetType == "bot" {
+                    let convId = matchedConv?.id ?? note.targetId
+                    if !convId.isEmpty && Self.isBotConversationScopeActivelyViewed(
+                        in: state,
+                        convId,
+                        topicId: noteTopicId,
+                        sideChatId: noteSideChatId
+                    ) {
+                        return
+                    }
+                } else if targetType == "session" {
+                    if !note.targetId.isEmpty && Self.isSessionActivelyViewed(in: state, note.targetId) {
+                        return
+                    }
+                }
             }
+            let allowed: Bool
+            if note.kind == "approval_required" {
+                allowed = state.notifyOnApprovalRequired
+            } else if note.kind == "task_complete" || note.kind == "routine_alert" || note.kind == "proactive_spark" || note.kind == "subagent_complete" {
+                allowed = state.notifyOnTaskComplete
+            } else {
+                allowed = false
+            }
+            if !allowed { return }
         }
-        if note.kind == "approval_required" && state.notifyOnApprovalRequired {
-            showToast(toastText)
-        } else if (note.kind == "task_complete" || note.kind == "routine_alert" || note.kind == "proactive_spark" || note.kind == "subagent_complete") && state.notifyOnTaskComplete {
-            showToast(toastText)
+
+        let cleanTitle = NotificationTextSanitizer.stripMarkdownForNotification(note.title)
+        let cleanBody = NotificationTextSanitizer.stripMarkdownForNotification(note.body)
+        let cleanWireSender = NotificationTextSanitizer.stripMarkdownForNotification(noteSenderName)
+        let cleanWireConv = NotificationTextSanitizer.stripMarkdownForNotification(noteConversationName)
+
+        let isGroup = noteIsGroup || matchedConv?.kind == .GROUP
+        let speakerBot: BotContact? = {
+            if !noteSenderId.isEmpty, let b = state.bots.first(where: { $0.id == noteSenderId }) {
+                return b
+            }
+            if let conv = matchedConv, conv.kind != .GROUP {
+                return state.bots.first(where: { $0.id == conv.botId })
+            }
+            return nil
+        }()
+
+        let resolvedTargetId: String = {
+            if targetType == "bot" { return matchedConv?.id ?? note.targetId }
+            return note.targetId
+        }()
+        let resolvedSenderId: String = !noteSenderId.isEmpty ? noteSenderId : (speakerBot?.id ?? "")
+
+        let avatarStyle: BotAvatarStyle? = {
+            if !noteSenderAvatarStyle.isEmpty, let parsed = BotAvatarStyle(rawValue: noteSenderAvatarStyle) {
+                return parsed
+            }
+            return speakerBot?.avatarStyle
+        }()
+        let avatarColor: String? = !noteSenderAvatarColor.isEmpty ? noteSenderAvatarColor : speakerBot?.avatarColor
+
+        let senderName: String
+        let groupName: String
+        let osTitle: String
+        let osSubtitle: String
+        let inAppTitle: String
+        let displayBody: String
+        let fallbackGlyph: String?
+
+        switch targetType {
+        case "bot":
+            senderName = !cleanWireSender.isEmpty ? cleanWireSender : (speakerBot?.name ?? (!isGroup ? (matchedConv?.title ?? "") : ""))
+            groupName = !cleanWireConv.isEmpty ? cleanWireConv : (isGroup ? (matchedConv?.title ?? "") : "")
+            if isGroup {
+                let strippedBody = Self.stripRedundantSenderPrefix(cleanBody, senderName: senderName)
+                let finalBody = strippedBody.isEmpty ? cleanTitle : strippedBody
+                osTitle = !groupName.isEmpty ? groupName : (!senderName.isEmpty ? senderName : cleanTitle)
+                osSubtitle = (!senderName.isEmpty && senderName != osTitle) ? senderName : ""
+                inAppTitle = (!groupName.isEmpty && !senderName.isEmpty && senderName != groupName)
+                    ? "\(groupName) · \(senderName)"
+                    : osTitle
+                displayBody = finalBody
+            } else {
+                osTitle = !senderName.isEmpty ? senderName : (!cleanTitle.isEmpty ? cleanTitle : "Bot")
+                if note.kind == "approval_required" {
+                    osSubtitle = L("需要审批", "Approval required")
+                } else if note.kind == "routine_alert" {
+                    osSubtitle = L("定时提醒", "Routine alert")
+                } else {
+                    osSubtitle = ""
+                }
+                inAppTitle = osSubtitle.isEmpty ? osTitle : "\(osTitle) · \(osSubtitle)"
+                displayBody = cleanBody.isEmpty ? cleanTitle : cleanBody
+            }
+            fallbackGlyph = avatarStyle == nil ? String(osTitle.prefix(1)).uppercased() : nil
+        case "session":
+            senderName = !cleanWireSender.isEmpty ? cleanWireSender
+                : (!cleanWireConv.isEmpty ? cleanWireConv : (matchedSession?.title ?? cleanTitle))
+            groupName = ""
+            osTitle = senderName.isEmpty ? L("会话", "Chat") : senderName
+            if note.kind == "approval_required" {
+                osSubtitle = L("需要审批", "Approval required")
+            } else if note.kind == "subagent_complete" {
+                osSubtitle = L("子代理已完成", "Subagent finished")
+            } else {
+                osSubtitle = ""
+            }
+            inAppTitle = osSubtitle.isEmpty ? osTitle : "\(osTitle) · \(osSubtitle)"
+            displayBody = cleanBody.isEmpty ? cleanTitle : cleanBody
+            fallbackGlyph = String(osTitle.prefix(1)).uppercased()
+        case "device":
+            senderName = !cleanWireSender.isEmpty ? cleanWireSender : cleanTitle
+            groupName = ""
+            osTitle = senderName.isEmpty ? L("新设备请求连接", "New device request") : senderName
+            osSubtitle = L("设备连接审批", "Device pairing approval")
+            inAppTitle = osTitle
+            displayBody = cleanBody.isEmpty ? osSubtitle : cleanBody
+            fallbackGlyph = "⌘"
+        default:
+            senderName = cleanTitle
+            groupName = ""
+            osTitle = cleanTitle.isEmpty ? "Milo" : cleanTitle
+            osSubtitle = ""
+            inAppTitle = osTitle
+            displayBody = cleanBody.isEmpty ? cleanTitle : cleanBody
+            fallbackGlyph = "M"
+        }
+
+        let navTarget = NotificationNavigationTarget(
+            targetType: targetType,
+            targetId: resolvedTargetId,
+            topicId: noteTopicId,
+            sideChatId: noteSideChatId,
+            bubbleId: noteBubbleId,
+            senderId: resolvedSenderId,
+            kind: note.kind
+        )
+        let notifId = Self.buildNotificationIdentifier(
+            targetType: targetType,
+            targetId: resolvedTargetId,
+            topicId: noteTopicId,
+            sideChatId: noteSideChatId
+        )
+
+        if isAppActive {
+            showNotificationToast(
+                message: toastText,
+                senderTitle: inAppTitle,
+                detailBody: displayBody,
+                avatarStyle: avatarStyle,
+                avatarColor: avatarColor,
+                fallbackGlyph: fallbackGlyph,
+                target: navTarget.isNavigable ? navTarget : nil
+            )
+        } else {
+            MiloSystemNotificationCenter.shared.post(
+                identifier: notifId,
+                title: osTitle,
+                subtitle: osSubtitle,
+                body: displayBody,
+                target: navTarget
+            )
         }
     }
 
@@ -10349,6 +11086,8 @@ public final class AppStore {
 
     public func handleIncomingDeepLink(_ url: URL) {
         guard url.scheme?.lowercased() == "milo" else { return }
+        // Only `milo://pair` carries pairing offers; ignore internal routes like `milo://notify/...`.
+        guard url.host?.lowercased() == "pair" else { return }
         let raw = url.absoluteString
         guard let decoded = MiloDaemonClient.decodePairingOfferURI(raw, rejectExpired: false) else {
             showToast(L("无效的配对链接", "Invalid pairing link"))
@@ -10382,7 +11121,7 @@ public final class AppStore {
         let input = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
         let offer: WirePairingOfferPayload?
         let candidates: [String]
-        if input.contains("milo://") || input.contains("offer=") {
+        if MiloDaemonClient.isPairingOfferInput(input) {
             guard let decoded = MiloDaemonClient.decodePairingOfferURI(input, rejectExpired: false) else {
                 return (false, L("无效的连接链接", "Invalid pairing link"))
             }
@@ -10399,18 +11138,60 @@ public final class AppStore {
 
         let localName = Host.current().localizedName ?? "Milo-Desktop"
         var lastError = L("目标电脑不可达，请检查地址与网络", "Target computer unreachable. Check address and network.")
-        for candidate in candidates {
-            guard !Task.isCancelled else { return (false, L("已取消连接", "Connection cancelled")) }
+
+        struct CandidateEndpoint: Sendable {
+            let index: Int
+            let wsURL: URL
+            let httpBase: URL
+        }
+        let parsedCandidates: [CandidateEndpoint] = candidates.enumerated().compactMap { idx, candidate in
             guard let wsURL = Self.normalizeWSURL(from: candidate),
                   var components = URLComponents(url: wsURL, resolvingAgainstBaseURL: false),
-                  components.host?.isEmpty == false else { continue }
+                  components.host?.isEmpty == false else { return nil }
             components.scheme = wsURL.scheme == "wss" ? "https" : "http"
             components.path = ""
             components.query = nil
-            guard let httpBase = components.url,
-                  let exchange = await daemonClient.exchangePairOffer(
-                      baseHTTP: httpBase, offerToken: offer?.ot ?? "", deviceName: localName
-                  ) else { continue }
+            guard let httpBase = components.url else { return nil }
+            return CandidateEndpoint(index: idx, wsURL: wsURL, httpBase: httpBase)
+        }
+
+        // Parallelize candidate reachability probing when multiple endpoints exist (LAN + Tailscale + Tunnel)
+        // so unreachable LAN IPs don't stall pairing for 15–20s sequentially.
+        let orderedCandidates: [CandidateEndpoint]
+        if parsedCandidates.count > 1 {
+            let client = self.daemonClient
+            let reachable: [CandidateEndpoint] = await withTaskGroup(of: (CandidateEndpoint, Bool).self) { group in
+                for ep in parsedCandidates {
+                    group.addTask {
+                        let ok = await client.probeHealth(baseHTTP: ep.httpBase, timeoutSeconds: 2.0)
+                        return (ep, ok)
+                    }
+                }
+                var hits: [CandidateEndpoint] = []
+                for await (ep, ok) in group {
+                    if ok {
+                        hits.append(ep)
+                    }
+                }
+                return hits
+            }
+            if !reachable.isEmpty {
+                let hitIndices = Set(reachable.map(\.index))
+                orderedCandidates = reachable + parsedCandidates.filter { !hitIndices.contains($0.index) }
+            } else {
+                orderedCandidates = parsedCandidates
+            }
+        } else {
+            orderedCandidates = parsedCandidates
+        }
+
+        for ep in orderedCandidates {
+            guard !Task.isCancelled else { return (false, L("已取消连接", "Connection cancelled")) }
+            let wsURL = ep.wsURL
+            let httpBase = ep.httpBase
+            guard let exchange = await daemonClient.exchangePairOffer(
+                baseHTTP: httpBase, offerToken: offer?.ot ?? "", deviceName: localName
+            ) else { continue }
             var result = exchange
             if exchange.pendingApproval == true {
                 let approval = await waitForHostApproval(exchange, at: httpBase)
@@ -10505,9 +11286,49 @@ public final class AppStore {
         return res.ok
     }
 
-    public func configureProviderDetailed(provider: String, apiKey: String?, baseUrl: String?, defaultModel: String?, customModels: [String], clearApiKey: Bool = false) async -> (ok: Bool, error: String?) {
-        guard daemonClient.isConnected else { return (false, "守护进程未连接") }
-        let res = await daemonClient.configureProviderDetailed(provider: provider, apiKey: apiKey, baseUrl: baseUrl, defaultModel: defaultModel, customModels: customModels, clearApiKey: clearApiKey)
+    public func configureProviderDetailed(provider: String, apiKey: String?, baseUrl: String?, defaultModel: String?, customModels: [String], clearApiKey: Bool = false, enabled: Bool? = nil) async -> (ok: Bool, error: String?) {
+        guard daemonClient.isConnected else { return (false, L("守护进程未连接", "Daemon disconnected")) }
+        let res = await daemonClient.configureProviderDetailed(provider: provider, apiKey: apiKey, baseUrl: baseUrl, defaultModel: defaultModel, customModels: customModels, clearApiKey: clearApiKey, enabled: enabled)
+        if res.ok { _ = refreshHostSubscriptions() }
+        return res
+    }
+
+    public func checkProviderUpdate(provider: String) async -> ProviderUpdateCheckResult {
+        guard daemonClient.isConnected else {
+            return ProviderUpdateCheckResult(ok: false, provider: provider, currentVersion: "", latestVersion: "", updateStatus: "unchecked", error: L("守护进程未连接", "Daemon disconnected"))
+        }
+        let res = await daemonClient.checkProviderUpdate(provider: provider)
+        if res.ok, let idx = state.providerSubscriptions.firstIndex(where: { $0.provider == provider }) {
+            commit {
+                $0.providerSubscriptions[idx].latestVersion = res.latestVersion
+                $0.providerSubscriptions[idx].updateStatus = res.updateStatus
+            }
+        }
+        return res
+    }
+
+    public func updateProviderCLI(provider: String) async -> (ok: Bool, previousVersion: String, currentVersion: String, error: String?) {
+        guard daemonClient.isConnected else { return (false, "", "", L("守护进程未连接", "Daemon disconnected")) }
+        let res = await daemonClient.updateProviderCLI(provider: provider)
+        if res.ok { _ = refreshHostSubscriptions() }
+        return res
+    }
+
+    public func runProviderAuthAction(provider: String, action: String) async -> ProviderAuthActionResult {
+        guard daemonClient.isConnected else {
+            return ProviderAuthActionResult(ok: false, provider: provider, action: action, started: false, authUrl: "", command: "", message: "", error: L("守护进程未连接", "Daemon disconnected"))
+        }
+        return await daemonClient.runProviderAuthAction(provider: provider, action: action)
+    }
+
+    public func fetchOpenCodeConfig() async -> OpenCodeModelConfig? {
+        guard daemonClient.isConnected else { return nil }
+        return await daemonClient.fetchOpenCodeConfig()
+    }
+
+    public func saveOpenCodeConfig(model: String, smallModel: String) async -> (ok: Bool, config: OpenCodeModelConfig?, error: String?) {
+        guard daemonClient.isConnected else { return (false, nil, L("守护进程未连接", "Daemon disconnected")) }
+        let res = await daemonClient.saveOpenCodeConfig(model: model, smallModel: smallModel)
         if res.ok { _ = refreshHostSubscriptions() }
         return res
     }

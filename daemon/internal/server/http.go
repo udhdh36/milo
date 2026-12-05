@@ -2,7 +2,6 @@ package server
 
 import (
 	"bytes"
-	"compress/gzip"
 	"context"
 	"crypto/ecdh"
 	"crypto/sha256"
@@ -17,7 +16,6 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -73,6 +71,8 @@ type Server struct {
 	relayPeers       map[*relayPeerSubscriber]struct{}
 	pairRateMu       sync.Mutex
 	pairFailTimes    map[string][]time.Time
+	thumbFlightMu    sync.Mutex
+	thumbFlights     map[string]*thumbFlight
 }
 
 func New(st *store.Store, eng *orchestrator.Engine, hub *relay.Hub) *Server {
@@ -1227,10 +1227,14 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 		s.Store.BroadcastEnvelope(proto.RpcEnvelope{
 			Type: proto.EventNotify,
 			Notify: &proto.NotifyEvent{
-				Kind:     "deviceApprovalRequired",
-				Title:    i18n.T(lang, "新设备请求连接", "New Device Pairing Request"),
-				Body:     fmt.Sprintf(i18n.T(lang, "%s 请求连接，请在电脑端点击「允许」", "%s wants to connect. Click \"Allow\" on your computer."), dev.DeviceName),
-				TargetID: dev.DeviceID,
+				Kind:             "deviceApprovalRequired",
+				Title:            i18n.T(lang, "新设备请求连接", "New Device Pairing Request"),
+				Body:             fmt.Sprintf(i18n.T(lang, "%s 请求连接，请在电脑端点击「允许」", "%s wants to connect. Click \"Allow\" on your computer."), dev.DeviceName),
+				TargetID:         dev.DeviceID,
+				TargetType:       "device",
+				SenderID:         dev.DeviceID,
+				SenderName:       dev.DeviceName,
+				ConversationName: dev.DeviceName,
 			},
 			TimestampMs: time.Now().UnixMilli(),
 		})
@@ -1314,6 +1318,11 @@ func isAsyncLongRPC(method string) bool {
 		"models.refresh",
 		"provider.configure",
 		"provider.diagnose",
+		"provider.checkUpdate",
+		"provider.updateCli",
+		"provider.authAction",
+		"provider.opencodeConfig.get",
+		"provider.opencodeConfig.set",
 		"git.status", "git.branches", "git.checkout", "git.commit",
 		"git.pr.list", "git.prs", "git.pr.create",
 		"git.issues.list", "git.issues",
@@ -1356,9 +1365,19 @@ func isBrowserAsyncRPC(method string) bool {
 	return method == "browser.takeover.snapshot" || method == "bot.openBrowserTakeover"
 }
 
+type wsRekeySpec struct {
+	hasE2EE         bool
+	nkV2            bool
+	binaryFrames    bool
+	binaryEnvelopes bool
+	e2eeKey         [32]byte
+	s2cKey          [32]byte
+}
+
 type wsOutMsg struct {
-	binary bool
-	data   []byte
+	raw        []byte       // unsealed JSON payload (sealed in writeLoop under current outbound cipher)
+	packed     []byte       // optional pre-packed [0xBE][gzip] / [0xBD][raw] shared across BroadcastEnvelope clients
+	rekeyAfter *wsRekeySpec // if non-nil, atomically install new outbound E2EE keys right after writing raw
 }
 
 type wsClient struct {
@@ -1382,19 +1401,24 @@ type wsClient struct {
 	callerID         string
 	pendingPubKey    string
 	safetyCode       string
-	// sendMu serializes counter increment + AEAD sealing + c.send enqueue so v2 frames stay monotonic.
-	sendMu sync.Mutex
-	// E2EE state (v1 random-nonce OR v2 directional counter-nonced Noise_NK)
-	e2eeMu          sync.RWMutex
-	hasE2EE         bool
-	nkV2            bool
-	binaryFrames    bool
-	binaryEnvelopes bool
-	e2eeKey         [32]byte
-	c2sKey          [32]byte
-	s2cKey          [32]byte
-	sendSeq         atomic.Uint64
-	recvWin         crypto.ReplayWindow
+	// Lock-free outbound capability flags queried by BroadcastEnvelope and browser streaming.
+	wantBinaryFrames    atomic.Bool
+	wantBinaryEnvelopes atomic.Bool
+	// Read-side E2EE state (guarded by e2eeMu; mutated by handleE2EEUpgradeSync on read goroutine).
+	e2eeMu  sync.RWMutex
+	hasE2EE bool
+	nkV2    bool
+	e2eeKey [32]byte
+	c2sKey  [32]byte
+	recvWin crypto.ReplayWindow
+	// Write-side E2EE state (owned EXCLUSIVELY by writeLoop — zero mutex contention on send path).
+	wHasE2EE         bool
+	wNKv2            bool
+	wBinaryFrames    bool
+	wBinaryEnvelopes bool
+	wE2EEKey         [32]byte
+	wS2CKey          [32]byte
+	wSendSeq         uint64
 }
 
 func (c *wsClient) setPendingPubKey(pubKey, safety string) {
@@ -1449,88 +1473,17 @@ var e2eeSealScratchPool = sync.Pool{
 }
 
 const (
-	binaryJSONRawMagic  byte = 0xBD
-	binaryJSONGzipMagic byte = 0xBE
+	binaryJSONRawMagic  byte = store.BinaryJSONRawMagic
+	binaryJSONGzipMagic byte = store.BinaryJSONGzipMagic
 )
-
-var gzipWriterPool = sync.Pool{
-	New: func() any {
-		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
-		return w
-	},
-}
 
 // packBinaryJSONEnvelope encodes a JSON envelope as [0xBE][gzip(json)] when >=1.5KB and compressible
 // (shrinking 1.5MB sync.snapshot down to ~100KB), or [0xBD][rawJSON] otherwise — zero Base64 overhead.
 func packBinaryJSONEnvelope(b []byte) []byte {
-	if len(b) >= 1536 {
-		var buf bytes.Buffer
-		buf.Grow(len(b)/4 + 64)
-		buf.WriteByte(binaryJSONGzipMagic)
-		zw := gzipWriterPool.Get().(*gzip.Writer)
-		zw.Reset(&buf)
-		_, wErr := zw.Write(b)
-		cErr := zw.Close()
-		zw.Reset(io.Discard)
-		gzipWriterPool.Put(zw)
-		if wErr == nil && cErr == nil && buf.Len() < len(b)*85/100 {
-			return buf.Bytes()
-		}
-	}
-	out := make([]byte, 1+len(b))
-	out[0] = binaryJSONRawMagic
-	copy(out[1:], b)
-	return out
+	return store.PackBinaryJSONEnvelope(b)
 }
 
-// sealAndEnqueueLocked requires the caller to hold c.sendMu and at least c.e2eeMu.RLock.
-func (c *wsClient) sealAndEnqueueLocked(b []byte, block bool) {
-	isBin := false
-	payload := b
-	if c.hasE2EE {
-		if c.nkV2 && c.binaryEnvelopes {
-			packed := packBinaryJSONEnvelope(b)
-			seq := c.sendSeq.Add(1)
-			sealed, err := crypto.SealCounterFrameAppend(nil, c.s2cKey[:], crypto.DirServerToClient, seq, packed)
-			if err != nil {
-				return
-			}
-			isBin = true
-			payload = sealed
-		} else {
-			sp := e2eeSealScratchPool.Get().(*[]byte)
-			var sealed []byte
-			var err error
-			var prefix string
-			if c.nkV2 {
-				seq := c.sendSeq.Add(1)
-				sealed, err = crypto.SealCounterFrameAppend((*sp)[:0], c.s2cKey[:], crypto.DirServerToClient, seq, b)
-				prefix = `{"e2ee2":"`
-			} else {
-				sealed, err = crypto.SealWithRandomNonceAppend((*sp)[:0], c.e2eeKey[:], nil, b)
-				prefix = `{"e2ee":"`
-			}
-			if err != nil {
-				*sp = sealed[:0]
-				e2eeSealScratchPool.Put(sp)
-				return
-			}
-			// Base64 uses only [A-Za-z0-9+/=], so constructing wrapper directly avoids map+json.Marshal overhead.
-			encLen := base64.StdEncoding.EncodedLen(len(sealed))
-			wrapper := make([]byte, len(prefix)+encLen+2)
-			copy(wrapper[:len(prefix)], prefix)
-			base64.StdEncoding.Encode(wrapper[len(prefix):len(prefix)+encLen], sealed)
-			copy(wrapper[len(prefix)+encLen:], `"}`)
-			if cap(sealed) <= 256*1024 {
-				*sp = sealed[:0]
-			} else {
-				*sp = make([]byte, 0, 8192)
-			}
-			e2eeSealScratchPool.Put(sp)
-			payload = wrapper
-		}
-	}
-	out := wsOutMsg{binary: isBin, data: payload}
+func (c *wsClient) enqueueOut(out wsOutMsg, block bool) {
 	if block {
 		select {
 		case c.send <- out:
@@ -1555,12 +1508,16 @@ func (c *wsClient) sealAndEnqueueLocked(b []byte, block bool) {
 	}
 }
 
+func (c *wsClient) NeedsPrepackedEnvelope() bool {
+	return c.wantBinaryEnvelopes.Load()
+}
+
+func (c *wsClient) SendPrepacked(raw, packed []byte) {
+	c.enqueueOut(wsOutMsg{raw: raw, packed: packed}, false)
+}
+
 func (c *wsClient) SendBytes(b []byte) {
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	c.e2eeMu.RLock()
-	defer c.e2eeMu.RUnlock()
-	c.sealAndEnqueueLocked(b, false)
+	c.enqueueOut(wsOutMsg{raw: b}, false)
 }
 
 func (c *wsClient) streamSubID() string {
@@ -1575,20 +1532,17 @@ func (c *wsClient) TrySendBestEffort(b []byte) bool {
 		return false
 	default:
 	}
-	c.sendMu.Lock()
-	defer c.sendMu.Unlock()
-	select {
-	case <-c.done:
-		return false
-	default:
-	}
 	if len(c.send) >= 48 {
 		return false
 	}
-	c.e2eeMu.RLock()
-	defer c.e2eeMu.RUnlock()
-	c.sealAndEnqueueLocked(b, false)
-	return true
+	select {
+	case c.send <- wsOutMsg{raw: b}:
+		return true
+	case <-c.done:
+		return false
+	default:
+		return false
+	}
 }
 
 // TrySendBestEffortBinary stages a raw binary browser frame into a 1-slot latest-only lane and wakes
@@ -1606,10 +1560,7 @@ func (c *wsClient) TrySendBestEffortBinary(plain []byte) bool {
 	if len(c.send) >= 64 || c.browserFrameWake == nil {
 		return false
 	}
-	c.e2eeMu.RLock()
-	okBin := c.hasE2EE && c.nkV2 && c.binaryFrames
-	c.e2eeMu.RUnlock()
-	if !okBin {
+	if !c.wantBinaryFrames.Load() {
 		return false
 	}
 	cp := append([]byte(nil), plain...)
@@ -1622,10 +1573,7 @@ func (c *wsClient) TrySendBestEffortBinary(plain []byte) bool {
 }
 
 func (c *wsClient) binarySendFunc() func([]byte) bool {
-	c.e2eeMu.RLock()
-	ok := c.hasE2EE && c.nkV2 && c.binaryFrames
-	c.e2eeMu.RUnlock()
-	if !ok {
+	if !c.wantBinaryFrames.Load() {
 		return nil
 	}
 	return c.TrySendBestEffortBinary
@@ -1811,22 +1759,80 @@ func (c *wsClient) writeLoop() {
 	defer c.close()
 	pingTicker := time.NewTicker(12 * time.Second)
 	defer pingTicker.Stop()
-	writeOut := func(msg wsOutMsg) bool {
-		var err error
-		if msg.binary {
-			err = c.conn.WriteBinary(msg.data)
-		} else {
-			err = c.conn.WriteText(msg.data)
+
+	sealAndWriteMsg := func(msg wsOutMsg) bool {
+		if len(msg.raw) > 0 {
+			var err error
+			if !c.wHasE2EE {
+				err = c.conn.WriteText(msg.raw)
+			} else if c.wNKv2 && c.wBinaryEnvelopes {
+				packed := msg.packed
+				if len(packed) == 0 {
+					packed = store.PackBinaryJSONEnvelope(msg.raw)
+				}
+				c.wSendSeq++
+				sp := e2eeSealScratchPool.Get().(*[]byte)
+				sealed, sErr := crypto.SealCounterFrameAppend((*sp)[:0], c.wS2CKey[:], crypto.DirServerToClient, c.wSendSeq, packed)
+				if sErr == nil {
+					err = c.conn.WriteBinary(sealed)
+				}
+				if cap(sealed) <= 256*1024 {
+					*sp = sealed[:0]
+				} else {
+					*sp = make([]byte, 0, 8192)
+				}
+				e2eeSealScratchPool.Put(sp)
+			} else {
+				sp := e2eeSealScratchPool.Get().(*[]byte)
+				var sealed []byte
+				var sErr error
+				var prefix string
+				if c.wNKv2 {
+					c.wSendSeq++
+					sealed, sErr = crypto.SealCounterFrameAppend((*sp)[:0], c.wS2CKey[:], crypto.DirServerToClient, c.wSendSeq, msg.raw)
+					prefix = `{"e2ee2":"`
+				} else {
+					sealed, sErr = crypto.SealWithRandomNonceAppend((*sp)[:0], c.wE2EEKey[:], nil, msg.raw)
+					prefix = `{"e2ee":"`
+				}
+				if sErr == nil {
+					encLen := base64.StdEncoding.EncodedLen(len(sealed))
+					wrapper := make([]byte, len(prefix)+encLen+2)
+					copy(wrapper[:len(prefix)], prefix)
+					base64.StdEncoding.Encode(wrapper[len(prefix):len(prefix)+encLen], sealed)
+					copy(wrapper[len(prefix)+encLen:], `"}`)
+					err = c.conn.WriteText(wrapper)
+				}
+				if cap(sealed) <= 256*1024 {
+					*sp = sealed[:0]
+				} else {
+					*sp = make([]byte, 0, 8192)
+				}
+				e2eeSealScratchPool.Put(sp)
+			}
+			if err != nil {
+				return false
+			}
 		}
-		return err == nil
+		if rk := msg.rekeyAfter; rk != nil {
+			c.wHasE2EE = rk.hasE2EE
+			c.wNKv2 = rk.nkV2
+			c.wBinaryFrames = rk.binaryFrames
+			c.wBinaryEnvelopes = rk.binaryEnvelopes
+			c.wE2EEKey = rk.e2eeKey
+			c.wS2CKey = rk.s2cKey
+			c.wSendSeq = 0
+		}
+		return true
 	}
+
 	for {
-		// Priority drain: always flush RPC replies & sync deltas ahead of best-effort browser frames.
+		// Priority drain: always flush RPC replies, rekeys, & sync deltas ahead of best-effort browser frames.
 		select {
 		case <-c.done:
 			return
 		case msg := <-c.send:
-			if !writeOut(msg) {
+			if !sealAndWriteMsg(msg) {
 				return
 			}
 			continue
@@ -1837,7 +1843,7 @@ func (c *wsClient) writeLoop() {
 		case <-c.done:
 			return
 		case msg := <-c.send:
-			if !writeOut(msg) {
+			if !sealAndWriteMsg(msg) {
 				return
 			}
 		case <-c.browserFrameWake:
@@ -1845,33 +1851,32 @@ func (c *wsClient) writeLoop() {
 			if ptr == nil || len(*ptr) == 0 {
 				continue
 			}
-			c.sendMu.Lock()
 			if len(c.send) > 0 {
-				// An earlier-sequenced control packet was just enqueued; flush c.send first so wire
-				// AEAD counters stay 100% strictly sequential.
+				// An earlier-sequenced control packet or rekey is queued; flush c.send first.
 				c.latestBrowserBin.CompareAndSwap(nil, ptr)
-				c.sendMu.Unlock()
 				select {
 				case c.browserFrameWake <- struct{}{}:
 				default:
 				}
 				continue
 			}
-			c.e2eeMu.RLock()
-			okBin := c.hasE2EE && c.nkV2 && c.binaryFrames
-			s2c := c.s2cKey
-			c.e2eeMu.RUnlock()
-			if !okBin {
-				c.sendMu.Unlock()
+			if !c.wHasE2EE || !c.wNKv2 || !c.wBinaryFrames {
 				continue
 			}
-			seq := c.sendSeq.Add(1)
-			sealed, err := crypto.SealCounterFrameAppend(nil, s2c[:], crypto.DirServerToClient, seq, *ptr)
-			c.sendMu.Unlock()
-			if err != nil {
-				continue
+			c.wSendSeq++
+			sp := e2eeSealScratchPool.Get().(*[]byte)
+			sealed, sErr := crypto.SealCounterFrameAppend((*sp)[:0], c.wS2CKey[:], crypto.DirServerToClient, c.wSendSeq, *ptr)
+			var wErr error
+			if sErr == nil {
+				wErr = c.conn.WriteBinary(sealed)
 			}
-			if !writeOut(wsOutMsg{binary: true, data: sealed}) {
+			if cap(sealed) <= 256*1024 {
+				*sp = sealed[:0]
+			} else {
+				*sp = make([]byte, 0, 8192)
+			}
+			e2eeSealScratchPool.Put(sp)
+			if wErr != nil {
 				return
 			}
 		case <-pingTicker.C:
@@ -2650,10 +2655,14 @@ func (s *Server) executeRelayPeerRPC(p *relayPeerSubscriber, env proto.RpcEnvelo
 			s.Store.BroadcastEnvelope(proto.RpcEnvelope{
 				Type: proto.EventNotify,
 				Notify: &proto.NotifyEvent{
-					Kind:     "deviceApprovalRequired",
-					Title:    i18n.T(lang, "新设备请求通过远程中继连接", "New Device Relay Pairing Request"),
-					Body:     fmt.Sprintf(i18n.T(lang, "%s 请求连接，请在电脑端点击「允许」", "%s wants to connect. Click \"Allow\" on your computer."), dev.DeviceName),
-					TargetID: dev.DeviceID,
+					Kind:             "deviceApprovalRequired",
+					Title:            i18n.T(lang, "新设备请求通过远程中继连接", "New Device Relay Pairing Request"),
+					Body:             fmt.Sprintf(i18n.T(lang, "%s 请求连接，请在电脑端点击「允许」", "%s wants to connect. Click \"Allow\" on your computer."), dev.DeviceName),
+					TargetID:         dev.DeviceID,
+					TargetType:       "device",
+					SenderID:         dev.DeviceID,
+					SenderName:       dev.DeviceName,
+					ConversationName: dev.DeviceName,
 				},
 				TimestampMs: time.Now().UnixMilli(),
 			})
@@ -2823,21 +2832,27 @@ func (s *Server) handleE2EEUpgradeSync(cl *wsClient, env proto.RpcEnvelope) {
 					OK:     &ok,
 					Result: mustJSON(resMap),
 				})
-				cl.sendMu.Lock()
+				// Enqueue the reply + in-band rekey atomically as a single wsOutMsg so writeLoop
+				// seals and sends the reply under the PRIOR cipher state, then immediately switches
+				// to the new session keys and resets wSendSeq=0 with zero interleaving possible.
+				cl.enqueueOut(wsOutMsg{
+					raw: resp,
+					rekeyAfter: &wsRekeySpec{
+						hasE2EE:         true,
+						nkV2:            true,
+						binaryFrames:    p.BinaryFrames,
+						binaryEnvelopes: p.BinaryEnvelopes,
+						s2cKey:          s2c,
+					},
+				}, true)
 				cl.e2eeMu.Lock()
-				// Send reply under the prior channel state (plaintext on first upgrade, prior cipher on re-key)
-				// BEFORE installing the new session keys and resetting counters.
-				cl.sealAndEnqueueLocked(resp, true)
 				cl.c2sKey = c2s
-				cl.s2cKey = s2c
 				cl.nkV2 = true
-				cl.binaryFrames = p.BinaryFrames
-				cl.binaryEnvelopes = p.BinaryEnvelopes
 				cl.hasE2EE = true
-				cl.sendSeq.Store(0)
 				cl.recvWin = crypto.ReplayWindow{}
 				cl.e2eeMu.Unlock()
-				cl.sendMu.Unlock()
+				cl.wantBinaryFrames.Store(p.BinaryFrames)
+				cl.wantBinaryEnvelopes.Store(p.BinaryEnvelopes)
 				return
 			}
 		} else if shared, err := crypto.DeriveSharedKey(s.privKey, p.ClientPubKey, info.ServerID); err == nil {
@@ -2849,18 +2864,22 @@ func (s *Server) handleE2EEUpgradeSync(cl *wsClient, env proto.RpcEnvelope) {
 				OK:     &ok,
 				Result: mustJSON(map[string]string{"hostPubKey": s.pubB64, "serverId": info.ServerID}),
 			})
-			cl.sendMu.Lock()
+			cl.enqueueOut(wsOutMsg{
+				raw: resp,
+				rekeyAfter: &wsRekeySpec{
+					hasE2EE: true,
+					nkV2:    false,
+					e2eeKey: shared,
+				},
+			}, true)
 			cl.e2eeMu.Lock()
-			cl.sealAndEnqueueLocked(resp, true)
 			cl.e2eeKey = shared
 			cl.nkV2 = false
-			cl.binaryFrames = false
-			cl.binaryEnvelopes = false
 			cl.hasE2EE = true
-			cl.sendSeq.Store(0)
 			cl.recvWin = crypto.ReplayWindow{}
 			cl.e2eeMu.Unlock()
-			cl.sendMu.Unlock()
+			cl.wantBinaryFrames.Store(false)
+			cl.wantBinaryEnvelopes.Store(false)
 			return
 		}
 	}
@@ -2969,8 +2988,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			if deltas, ok := s.Store.DeltasSince(p.LastRev); ok {
 				stateMismatch := false
 				if len(deltas) == 0 && strings.TrimSpace(p.StateHash) != "" {
-					snap := s.Store.Snapshot()
-					stateMismatch = snap.StateHash != p.StateHash
+					stateMismatch = s.Store.StateHash() != p.StateHash
 				}
 				if !stateMismatch {
 					return proto.RpcEnvelope{
@@ -3359,7 +3377,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 							if existing.SubagentStatus == "COMPLETED" && sess.SubagentStatus == "NEEDS_REVIEW" {
 								sess.SubagentStatus = existing.SubagentStatus
 							}
-						} else if !reflect.DeepEqual(sess.Messages, existing.Messages) {
+						} else if !chatMessagesEqual(sess.Messages, existing.Messages) {
 							// Accepted a client-side message edit: bump the version so other devices'
 							// older copies cannot overwrite it later.
 							if sess.MessageSeq <= existing.MessageSeq {
@@ -4160,6 +4178,13 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					if _, has := rawBotFields["proactiveQuietHours"]; !has && bot.ProactiveQuietHours == "" {
 						bot.ProactiveQuietHours = prev.ProactiveQuietHours
 					}
+					if _, has := rawBotFields["proactiveFocus"]; !has && bot.ProactiveFocus == "" {
+						bot.ProactiveFocus = prev.ProactiveFocus
+					}
+					// Telemetry fields are server-owned; clients never overwrite them via bot.upsert.
+					bot.ProactiveTodaySent = prev.ProactiveTodaySent
+					bot.ProactiveLastSentAtMs = prev.ProactiveLastSentAtMs
+					bot.ProactiveLastStatus = prev.ProactiveLastStatus
 					d.Bots[i] = bot
 					if prevProv != "" && nextProv != "" && !strings.EqualFold(prevProv, nextProv) {
 						for ci := range d.BotConversations {
@@ -4214,6 +4239,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			MinGapHours      *int     `json:"minGapHours,omitempty"`
 			IdleAfterChatMin *int     `json:"idleAfterChatMin,omitempty"`
 			Sources          []string `json:"sources,omitempty"`
+			Focus            *string  `json:"focus,omitempty"`
 			NotesMarkdown    *string  `json:"notesMarkdown,omitempty"`
 			AppendLike       string   `json:"appendLike,omitempty"`
 			AppendDislike    string   `json:"appendDislike,omitempty"`
@@ -4237,6 +4263,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			IdleAfterChatMin: p.IdleAfterChatMin,
 			Sources:          p.Sources,
 			SourcesSet:       sourcesSet,
+			Focus:            p.Focus,
 			NotesMarkdown:    p.NotesMarkdown,
 			AppendLike:       p.AppendLike,
 			AppendDislike:    p.AppendDislike,
@@ -4300,6 +4327,8 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		}
 		// Composer drafts are strictly local per-device UI state; never store or echo stale drafts.
 		store.ClearBotConvDrafts(&conv)
+		// Group chats never use conversation-level model/permission overrides; each member uses its own default model.
+		store.ClearGroupConvSessionOverrides(&conv)
 		store.SanitizeBotConvReplayDuplicates(&conv)
 		store.BackfillBotConvBubbleTimestamps(&conv)
 		if conv.UnreadCount < 0 {
@@ -4464,10 +4493,10 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 						}
 					}
 					if !isActive && !staleMsgCopy {
-						msgsChanged := !reflect.DeepEqual(conv.Messages, existing.Messages) ||
-							!reflect.DeepEqual(conv.QueuedPrompts, existing.QueuedPrompts) ||
-							!reflect.DeepEqual(conv.Topics, existing.Topics) ||
-							!reflect.DeepEqual(conv.SideChats, existing.SideChats)
+						msgsChanged := !botBubblesEqual(conv.Messages, existing.Messages) ||
+							!botQueuedPromptsEqual(conv.QueuedPrompts, existing.QueuedPrompts) ||
+							!botTopicsEqual(conv.Topics, existing.Topics) ||
+							!botSideChatsEqual(conv.SideChats, existing.SideChats)
 						if msgsChanged && conv.MessageSeq <= existing.MessageSeq {
 							conv.MessageSeq = existing.MessageSeq + 1
 						}
@@ -4565,6 +4594,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			}
 			return proto.DeltaPatch{}
 		})
+		go s.Engine.RecordProactiveConvRead(p.ConversationID)
 		return reply(map[string]any{"ok": true, "changed": changed}, "")
 
 	case "botConv.setUnread":
@@ -4673,11 +4703,16 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 
 	case "models.refresh":
 		subs := s.Engine.RefreshSubscriptionsForce(ctx)
-		snap := s.Store.Snapshot()
+		var modelCatalog []proto.ModelOption
+		var quota proto.QuotaSnapshot
+		s.Store.Read(func(d *store.DiskState) {
+			modelCatalog = store.CloneModelCatalog(d.ModelCatalog)
+			quota = d.Quota
+		})
 		return reply(map[string]any{
 			"subscriptions": subs,
-			"modelCatalog":  snap.ModelCatalog,
-			"quota":         snap.Quota,
+			"modelCatalog":  modelCatalog,
+			"quota":         quota,
 		}, "")
 
 	case "subscriptions.toggle":
@@ -4809,13 +4844,13 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 
 	case "provider.configure":
 		var p struct {
-			Provider     string   `json:"provider"`
-			APIKey       *string  `json:"apiKey"`
-			ClearAPIKey  bool     `json:"clearApiKey"`
-			BaseURL      string   `json:"baseUrl"`
-			DefaultModel string   `json:"defaultModel"`
-			CustomModels []string `json:"customModels"`
-			Enabled      *bool    `json:"enabled"`
+			Provider     string    `json:"provider"`
+			APIKey       *string   `json:"apiKey"`
+			ClearAPIKey  bool      `json:"clearApiKey"`
+			BaseURL      *string   `json:"baseUrl"`
+			DefaultModel *string   `json:"defaultModel"`
+			CustomModels *[]string `json:"customModels"`
+			Enabled      *bool     `json:"enabled"`
 		}
 		if err := json.Unmarshal(env.Params, &p); err != nil {
 			return reply(nil, err.Error())
@@ -4823,6 +4858,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		if strings.TrimSpace(p.Provider) == "" {
 			return reply(nil, "missing provider")
 		}
+		prev := s.Store.ProviderSecrets()[p.Provider]
 		apiKeyVal := "__KEEP__"
 		if p.ClearAPIKey {
 			apiKeyVal = ""
@@ -4832,12 +4868,28 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 				apiKeyVal = trimmed
 			}
 		}
+		baseURL := prev.BaseURL
+		if p.BaseURL != nil {
+			baseURL = strings.TrimSpace(*p.BaseURL)
+		}
+		defaultModel := prev.DefaultModel
+		if p.DefaultModel != nil {
+			defaultModel = strings.TrimSpace(*p.DefaultModel)
+		}
+		customModels := prev.CustomModels
+		if p.CustomModels != nil {
+			customModels = *p.CustomModels
+		}
+		enabledVal := prev.Enabled
+		if p.Enabled != nil {
+			enabledVal = p.Enabled
+		}
 		cfgs := s.Store.SetProviderSecret(p.Provider, store.ProviderSecretEntry{
 			APIKey:       apiKeyVal,
-			BaseURL:      p.BaseURL,
-			DefaultModel: p.DefaultModel,
-			CustomModels: p.CustomModels,
-			Enabled:      p.Enabled,
+			BaseURL:      baseURL,
+			DefaultModel: defaultModel,
+			CustomModels: customModels,
+			Enabled:      enabledVal,
 		})
 		s.Engine.SyncRuntimeSecrets()
 		subs := s.Engine.RefreshSubscriptionsForce(ctx)
@@ -4847,12 +4899,149 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		s.Store.MutateAndEmit("subscriptionsUpdate", func(d *store.DiskState) proto.DeltaPatch {
 			return proto.DeltaPatch{ProviderConfigs: cfgs}
 		})
-		return reply(map[string]any{"ok": true, "subscriptions": subs, "providerConfigs": cfgs, "quota": s.Store.Snapshot().Quota}, "")
+		var modelCatalog []proto.ModelOption
+		var quota proto.QuotaSnapshot
+		s.Store.Read(func(d *store.DiskState) {
+			modelCatalog = store.CloneModelCatalog(d.ModelCatalog)
+			quota = d.Quota
+		})
+		return reply(map[string]any{"ok": true, "subscriptions": subs, "modelCatalog": modelCatalog, "providerConfigs": cfgs, "quota": quota}, "")
 
 	case "provider.diagnose":
 		subs := s.Engine.RefreshSubscriptionsForce(ctx)
-		snap := s.Store.Snapshot()
-		return reply(map[string]any{"subscriptions": subs, "modelCatalog": snap.ModelCatalog, "providerConfigs": snap.ProviderConfigs, "quota": snap.Quota}, "")
+		var modelCatalog []proto.ModelOption
+		var providerConfigs map[string]proto.ProviderUserConfig
+		var quota proto.QuotaSnapshot
+		s.Store.Read(func(d *store.DiskState) {
+			modelCatalog = store.CloneModelCatalog(d.ModelCatalog)
+			providerConfigs = store.CloneProviderConfigs(d.ProviderConfigs)
+			quota = d.Quota
+		})
+		return reply(map[string]any{"subscriptions": subs, "modelCatalog": modelCatalog, "providerConfigs": providerConfigs, "quota": quota}, "")
+
+	case "provider.checkUpdate":
+		var p struct {
+			Provider string `json:"provider"`
+		}
+		if err := json.Unmarshal(env.Params, &p); err != nil {
+			return reply(nil, err.Error())
+		}
+		prov := strings.TrimSpace(p.Provider)
+		if prov == "" {
+			return reply(nil, "missing provider")
+		}
+		curVer, latestVer, status, subs, err := s.Engine.CheckProviderCLIUpdate(ctx, prov)
+		if err != nil {
+			return reply(map[string]any{
+				"ok":             false,
+				"provider":       prov,
+				"currentVersion": curVer,
+				"latestVersion":  latestVer,
+				"updateStatus":   status,
+				"subscriptions":  subs,
+			}, err.Error())
+		}
+		return reply(map[string]any{
+			"ok":             true,
+			"provider":       prov,
+			"currentVersion": curVer,
+			"latestVersion":  latestVer,
+			"updateStatus":   status,
+			"subscriptions":  subs,
+		}, "")
+
+	case "provider.updateCli":
+		var p struct {
+			Provider string `json:"provider"`
+		}
+		if err := json.Unmarshal(env.Params, &p); err != nil {
+			return reply(nil, err.Error())
+		}
+		prov := strings.TrimSpace(p.Provider)
+		if prov == "" {
+			return reply(nil, "missing provider")
+		}
+		prevVer, newVer, output, subs, err := s.Engine.UpdateProviderCLI(ctx, prov)
+		if err != nil {
+			return reply(map[string]any{
+				"ok":              false,
+				"provider":        prov,
+				"previousVersion": prevVer,
+				"currentVersion":  newVer,
+				"output":          output,
+				"subscriptions":   subs,
+			}, err.Error())
+		}
+		var modelCatalog []proto.ModelOption
+		s.Store.Read(func(d *store.DiskState) {
+			modelCatalog = store.CloneModelCatalog(d.ModelCatalog)
+		})
+		return reply(map[string]any{
+			"ok":              true,
+			"provider":        prov,
+			"previousVersion": prevVer,
+			"currentVersion":  newVer,
+			"output":          output,
+			"subscriptions":   subs,
+			"modelCatalog":    modelCatalog,
+		}, "")
+
+	case "provider.authAction":
+		var p struct {
+			Provider string `json:"provider"`
+			Action   string `json:"action"`
+		}
+		if err := json.Unmarshal(env.Params, &p); err != nil {
+			return reply(nil, err.Error())
+		}
+		prov := strings.TrimSpace(p.Provider)
+		if prov == "" {
+			return reply(nil, "missing provider")
+		}
+		res, err := s.Engine.RunProviderAuthAction(ctx, prov, p.Action)
+		if err != nil {
+			return reply(res, err.Error())
+		}
+		return reply(res, "")
+
+	case "provider.opencodeConfig.get":
+		cfg, err := s.Engine.GetOpenCodeConfig()
+		if err != nil {
+			return reply(nil, err.Error())
+		}
+		return reply(map[string]any{
+			"ok":              true,
+			"configPath":      cfg.ConfigPath,
+			"model":           cfg.Model,
+			"smallModel":      cfg.SmallModel,
+			"availableModels": cfg.AvailableModels,
+		}, "")
+
+	case "provider.opencodeConfig.set":
+		var p struct {
+			Model      string `json:"model"`
+			SmallModel string `json:"smallModel"`
+		}
+		if err := json.Unmarshal(env.Params, &p); err != nil {
+			return reply(nil, err.Error())
+		}
+		cfg, subs, err := s.Engine.SetOpenCodeConfig(ctx, p.Model, p.SmallModel)
+		if err != nil {
+			return reply(nil, err.Error())
+		}
+		var modelCatalog []proto.ModelOption
+		s.Store.Read(func(d *store.DiskState) {
+			modelCatalog = store.CloneModelCatalog(d.ModelCatalog)
+		})
+		return reply(map[string]any{
+			"ok":              true,
+			"configPath":      cfg.ConfigPath,
+			"model":           cfg.Model,
+			"smallModel":      cfg.SmallModel,
+			"availableModels": cfg.AvailableModels,
+			"subscriptions":   subs,
+			"modelCatalog":    modelCatalog,
+		}, "")
 
 	case "relay.configure":
 		var p struct {
@@ -5377,10 +5566,14 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			s.Store.BroadcastEnvelope(proto.RpcEnvelope{
 				Type: proto.EventNotify,
 				Notify: &proto.NotifyEvent{
-					Kind:     "deviceApprovalRequired",
-					Title:    i18n.T(lang, "新设备请求连接", "New Device Pairing Request"),
-					Body:     fmt.Sprintf(i18n.T(lang, "%s 请求连接，请在电脑端点击「允许」", "%s wants to connect. Click \"Allow\" on your computer."), dev.DeviceName),
-					TargetID: dev.DeviceID,
+					Kind:             "deviceApprovalRequired",
+					Title:            i18n.T(lang, "新设备请求连接", "New Device Pairing Request"),
+					Body:             fmt.Sprintf(i18n.T(lang, "%s 请求连接，请在电脑端点击「允许」", "%s wants to connect. Click \"Allow\" on your computer."), dev.DeviceName),
+					TargetID:         dev.DeviceID,
+					TargetType:       "device",
+					SenderID:         dev.DeviceID,
+					SenderName:       dev.DeviceName,
+					ConversationName: dev.DeviceName,
 				},
 				TimestampMs: time.Now().UnixMilli(),
 			})
@@ -5463,15 +5656,13 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		return reply(map[string]any{"ok": true, "requireDeviceApproval": hi.RequireDeviceApproval, "hostInfo": hi}, "")
 
 	case "tunnel.status":
-		info := s.Store.HostInfo()
 		return reply(map[string]any{
 			"tunnel":    s.Tunnel.Status(),
-			"tailscale": discovery.DetectTailscaleStatus(info.Port),
+			"tailscale": discovery.DetectTailscaleStatus(s.Store.Port()),
 		}, "")
 
 	case "tunnel.start":
-		info := s.Store.HostInfo()
-		if err := s.Tunnel.StartCloudflared(context.Background(), info.Port); err != nil {
+		if err := s.Tunnel.StartCloudflared(context.Background(), s.Store.Port()); err != nil {
 			return reply(s.Tunnel.Status(), err.Error())
 		}
 		return reply(s.Tunnel.Status(), "")
@@ -5501,31 +5692,44 @@ func (s *Server) resolveProjectWorkdirParam(projectID, workdir string) string {
 	if strings.TrimSpace(workdir) != "" {
 		return gitops.ExpandHome(workdir)
 	}
-	snap := s.Store.Snapshot()
-	if projectID != "" {
-		for _, p := range snap.Projects {
-			if p.ID == projectID {
-				return gitops.ExpandHome(p.WorkspacePath)
+	var matchedPath, firstExisting, firstPath, defRoot string
+	s.Store.Read(func(d *store.DiskState) {
+		if projectID != "" {
+			for _, p := range d.Projects {
+				if p.ID == projectID {
+					matchedPath = gitops.ExpandHome(p.WorkspacePath)
+					return
+				}
 			}
 		}
-	}
-	for _, p := range snap.Projects {
-		if wp := gitops.ExpandHome(p.WorkspacePath); wp != "" {
-			if st, err := os.Stat(wp); err == nil && st.IsDir() {
-				return wp
+		for i, p := range d.Projects {
+			wp := gitops.ExpandHome(p.WorkspacePath)
+			if i == 0 {
+				firstPath = wp
+			}
+			if firstExisting == "" && wp != "" {
+				if st, err := os.Stat(wp); err == nil && st.IsDir() {
+					firstExisting = wp
+				}
 			}
 		}
+		defRoot = gitops.ExpandHome(d.Settings.DefaultProjectsRootPath)
+	})
+	if matchedPath != "" {
+		return matchedPath
 	}
-	if len(snap.Projects) > 0 {
-		return gitops.ExpandHome(snap.Projects[0].WorkspacePath)
+	if firstExisting != "" {
+		return firstExisting
 	}
-	defRoot := gitops.ExpandHome(snap.Settings.DefaultProjectsRootPath)
+	if firstPath != "" {
+		return firstPath
+	}
 	if defRoot != "" {
 		if st, err := os.Stat(defRoot); err == nil && st.IsDir() {
 			return defRoot
 		}
 	}
-	if wd, err := os.Getwd(); err == nil && wd != "" {
+	if wd, err := os.Getwd(); err == nil && wd != "" && wd != "/" {
 		return wd
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {

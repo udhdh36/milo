@@ -222,7 +222,7 @@ data class BotAvatarPose(
     }
 }
 
-/** Pure deterministic kinetic choreography evaluator for all 40 mascot actions. */
+/** Pure deterministic kinetic choreography evaluator for all 54 mascot actions. */
 object BotAvatarMotionEngine {
 
     private val TAU = 2.0 * PI
@@ -347,7 +347,7 @@ object BotAvatarMotionEngine {
             .orEmpty()
             .lowercase()
         return when {
-            phrase == "已读" || phrase.contains("已读") || phrase == "seen" -> BotAvatarMood.ACKNOWLEDGED
+            phrase == "已读" || phrase.contains("已读") || phrase == "seen" || phrase.contains("acknowledged") -> BotAvatarMood.ACKNOWLEDGED
             phrase.contains("查资料") || phrase.contains("联网") || phrase.contains("网页") || phrase.contains("web") || phrase.contains("brows") -> BotAvatarMood.BROWSING
             phrase.contains("测试") || phrase.contains("test") -> BotAvatarMood.TESTING
             phrase.contains("构建") || phrase.contains("编译") || phrase.contains("打包") || phrase.contains("build") || phrase.contains("compil") -> BotAvatarMood.BUILDING

@@ -27,7 +27,6 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
-import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
@@ -37,7 +36,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.activity.ComponentDialog
 import androidx.activity.OnBackPressedCallback
 import androidx.core.view.ViewCompat
@@ -47,10 +45,14 @@ import com.nexusai.app.runtime.MiloOfferCodec
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.HostOsLogoDrawable
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -136,8 +138,7 @@ object MonochromeDialog {
                     name = nameInput.text?.toString().orEmpty(),
                     subtitle = descInput.text?.toString().orEmpty(),
                 )
-                HapticsEngine.confirmAction(card)
-                Toast.makeText(ctx, L("已保存项目信息", "Project info saved"), Toast.LENGTH_SHORT).show()
+                MiloToast.show(ctx, L("已保存项目信息", "Project info saved"))
                 dialog.dismiss()
             }
 
@@ -157,7 +158,6 @@ object MonochromeDialog {
                     confirmLabel = L("保存", "Save"),
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = submitAction,
@@ -243,7 +243,6 @@ object MonochromeDialog {
             }
 
             val submitAction = {
-                HapticsEngine.confirmAction(card)
                 dialog.dismiss()
                 onConfirm(
                     nameInput.text?.toString().orEmpty(),
@@ -271,7 +270,6 @@ object MonochromeDialog {
                     confirmLabel = confirmLabel,
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = submitAction,
@@ -313,8 +311,7 @@ object MonochromeDialog {
             val submitAction = {
                 val clean = titleInput.text?.toString().orEmpty()
                 if (AppStore.renameSession(session.id, clean)) {
-                    HapticsEngine.confirmAction(card)
-                    Toast.makeText(ctx, L("已重命名为「${clean.trim()}」", "Renamed to \"${clean.trim()}\""), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(ctx, L("已重命名为「${clean.trim()}」", "Renamed to \"${clean.trim()}\""))
                 }
                 dialog.dismiss()
             }
@@ -336,7 +333,6 @@ object MonochromeDialog {
                     confirmLabel = L("保存", "Save"),
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = submitAction,
@@ -388,9 +384,8 @@ object MonochromeDialog {
             val submitAction = {
                 val clean = input.text?.toString()?.trim().orEmpty()
                 if (clean.isEmpty()) {
-                    Toast.makeText(ctx, L("名称不能为空", "Name cannot be empty"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(ctx, L("名称不能为空", "Name cannot be empty"))
                 } else {
-                    HapticsEngine.confirmAction(card)
                     dialog.dismiss()
                     onConfirm(clean)
                 }
@@ -413,7 +408,6 @@ object MonochromeDialog {
                     confirmLabel = confirmLabel,
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = submitAction,
@@ -426,6 +420,55 @@ object MonochromeDialog {
                 },
             )
             input
+        }
+    }
+
+    fun showConfirmAction(
+        context: Context,
+        title: String,
+        message: String,
+        confirmLabel: String,
+        onConfirm: () -> Unit,
+    ) {
+        val p = AppStore.palette
+        showModalCard(
+            context = context,
+            hasTextInput = false,
+            title = title,
+        ) { ctx, dialog, card ->
+            card.addView(
+                TextView(ctx).apply {
+                    text = message
+                    textSize = 14f
+                    typeface = fontRegular
+                    setLineSpacing(ctx.dpF(3f), 1f)
+                    setTextColor(p.textSecondary)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+            card.addView(
+                buildActionRow(
+                    context = ctx,
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = confirmLabel,
+                    isDestructive = false,
+                    onCancel = { dialog.dismiss() },
+                    onConfirm = {
+                        onConfirm()
+                        dialog.dismiss()
+                    },
+                ),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    topMargin = ctx.dp(18f)
+                },
+            )
+            null
         }
     }
 
@@ -462,11 +505,9 @@ object MonochromeDialog {
                     confirmLabel = confirmLabel,
                     isDestructive = true,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = {
-                        HapticsEngine.confirmAction(card)
                         dialog.dismiss()
                         onConfirm()
                     },
@@ -513,11 +554,9 @@ object MonochromeDialog {
                     confirmLabel = L("连接", "Connect"),
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = {
-                        HapticsEngine.confirmAction(card)
                         dialog.dismiss()
                         onConfirm()
                     },
@@ -581,7 +620,6 @@ object MonochromeDialog {
                                 setPadding(ctx.dp(11f), ctx.dp(6f), ctx.dp(11f), ctx.dp(6f))
                                 background = roundedBg(p.bgElevated, ctx.dpF(10f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
                                 setOnClickListener {
-                                    HapticsEngine.selectionTick(it)
                                     endpointInput.setText(host.wsUrl)
                                     endpointInput.setSelection(host.wsUrl.length)
                                 }
@@ -623,7 +661,6 @@ object MonochromeDialog {
                 if (ep.isEmpty()) {
                     MiloToast.show(ctx, L("请填写电脑地址或粘贴连接链接", "Please enter a host address or paste a pairing link"))
                 } else {
-                    HapticsEngine.confirmAction(card)
                     dialog.dismiss()
                     onConfirm(ep)
                 }
@@ -646,7 +683,6 @@ object MonochromeDialog {
                     confirmLabel = L("连接", "Connect"),
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = submitAction,
@@ -682,7 +718,7 @@ object MonochromeDialog {
                     setPadding(ctx.dp(12f), ctx.dp(9f), ctx.dp(10f), ctx.dp(9f))
                 }
                 activeRow.addView(
-                    View(ctx).apply { background = roundedBg(0xFF10B981.toInt(), ctx.dpF(4f)) },
+                    View(ctx).apply { background = roundedBg(p.success, ctx.dpF(4f)) },
                     LinearLayout.LayoutParams(ctx.dp(7f), ctx.dp(7f)).apply { marginEnd = ctx.dp(8f) },
                 )
                 activeRow.addView(
@@ -745,7 +781,7 @@ object MonochromeDialog {
             val authTrack = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(ctx.dp(3f), ctx.dp(3f), ctx.dp(3f), ctx.dp(3f))
-                background = roundedBg(p.segmentedTrackBg, ctx.dpF(11f))
+                background = roundedBg(p.segmentedTrackBg, ctx.dpF(MiloRadius.SEGMENTED_TRACK))
             }
             val authPills = mutableListOf<Pair<com.nexusai.app.runtime.SshAuthKind, TextView>>()
 
@@ -784,7 +820,7 @@ object MonochromeDialog {
                     val active = kind == authKind
                     pill.typeface = if (active) fontSemibold else fontRegular
                     pill.setTextColor(if (active) p.textPrimary else p.textMuted)
-                    pill.background = if (active) roundedBg(p.segmentedActiveBg, ctx.dpF(8.5f)) else null
+                    pill.background = if (active) roundedBg(p.segmentedActiveBg, ctx.dpF(MiloRadius.SM)) else null
                 }
                 val isPass = authKind == com.nexusai.app.runtime.SshAuthKind.PASSWORD
                 passWrap.visibility = if (isPass) View.VISIBLE else View.GONE
@@ -802,7 +838,6 @@ object MonochromeDialog {
                     gravity = Gravity.CENTER
                     setPadding(ctx.dp(6f), ctx.dp(7.5f), ctx.dp(6f), ctx.dp(7.5f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         authKind = kind
                         refreshAuthMode()
                     }
@@ -873,7 +908,6 @@ object MonochromeDialog {
                 gravity = Gravity.END
                 setPadding(ctx.dp(4f), ctx.dp(8f), ctx.dp(4f), ctx.dp(2f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     val t = targetInput.text?.toString().orEmpty()
                     if (t.isNotBlank()) sshMgr.clearPinnedHostKey(t) else sshMgr.clearAllPinnedHostKeys()
                     MiloToast.show(ctx, L("已清除主机指纹，可重新连接", "Host fingerprint cleared. You can reconnect now"))
@@ -905,7 +939,6 @@ object MonochromeDialog {
                 } else if (authKind == com.nexusai.app.runtime.SshAuthKind.PRIVATE_KEY && cfg.privateKey.isBlank()) {
                     MiloToast.show(ctx, L("请粘贴 SSH 私钥内容", "Paste your SSH private key"))
                 } else {
-                    HapticsEngine.confirmAction(card)
                     dialog.dismiss()
                     MiloToast.show(ctx, L("正在通过 SSH 连接…", "Connecting via SSH…"))
                     AppStore.connectViaSshTunnel(
@@ -927,7 +960,6 @@ object MonochromeDialog {
                     confirmLabel = L("连接", "Connect"),
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = submitAction,
@@ -1019,7 +1051,6 @@ object MonochromeDialog {
                     setTextColor(p.danger)
                     setPadding(ctx.dp(2f), ctx.dp(2f), ctx.dp(4f), ctx.dp(6f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         explicitClearKey = true
                         keyInput.setText("")
                         keyInput.hint = L("已标记清除（点击保存生效）", "Marked for removal (tap Save to apply)")
@@ -1038,13 +1069,16 @@ object MonochromeDialog {
                     .split(",", "，")
                     .map { it.trim() }
                     .filter { it.isNotEmpty() }
+                val enteredBase = baseInput.text?.toString().orEmpty().trim()
+                val enableNow = if (!shouldClear && (enteredKey.isNotEmpty() || enteredBase.isNotEmpty())) true else null
                 AppStore.configureProvider(
                     provider = provider,
                     apiKey = if (shouldClear) "" else enteredKey,
-                    baseUrl = baseInput.text?.toString().orEmpty().trim(),
+                    baseUrl = enteredBase,
                     defaultModel = models.firstOrNull().orEmpty(),
                     customModels = models,
                     clearApiKey = shouldClear,
+                    enabled = enableNow,
                 ) { ok ->
                     MiloToast.show(ctx, if (ok) L("已保存 $provider 配置", "Saved $provider configuration") else L("保存失败", "Save failed"))
                 }
@@ -1084,6 +1118,150 @@ object MonochromeDialog {
                 },
             )
             keyInput
+        }
+    }
+
+    fun showOpenCodeModelConfigDialog(context: Context) {
+        showModalCard(
+            context = context,
+            hasTextInput = true,
+            title = L("OpenCode 模型配置", "OpenCode Model Config"),
+        ) { ctx, dialog, card ->
+            val p = AppStore.palette
+            val statusTv = TextView(ctx).apply {
+                text = L("正在读取宿主机 OpenCode 配置…", "Loading OpenCode config from host…")
+                textSize = 12.5f
+                typeface = fontRegular
+                setTextColor(p.textMuted)
+            }
+            card.addView(
+                statusTv,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = ctx.dp(10f)
+                },
+            )
+
+            val (modelWrap, modelInput) = buildInputField(
+                context = ctx,
+                label = L("主模型 (model)", "Primary Model (model)"),
+                initialText = "",
+                hintText = "opencode/mimo-v2.5-free",
+                multiLine = false,
+                imeOptions = EditorInfo.IME_ACTION_NEXT,
+            )
+            modelInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+
+            val (smallWrap, smallInput) = buildInputField(
+                context = ctx,
+                label = L("轻量模型 (small_model)", "Small Model (small_model)"),
+                initialText = "",
+                hintText = L("可选，留空跟随默认", "Optional, blank uses default"),
+                multiLine = false,
+                imeOptions = EditorInfo.IME_ACTION_DONE,
+            )
+            smallInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+
+            val chipsContainer = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+
+            card.addView(modelWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(10f) })
+            card.addView(smallWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(10f) })
+            card.addView(chipsContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(6f) })
+
+            AppStore.fetchOpenCodeConfigAsync { cfg ->
+                if (!dialog.isShowing) return@fetchOpenCodeConfigAsync
+                if (cfg != null) {
+                    if (cfg.model.isNotBlank()) modelInput.setText(cfg.model)
+                    if (cfg.smallModel.isNotBlank()) smallInput.setText(cfg.smallModel)
+                    statusTv.text = if (cfg.configPath.isNotBlank()) {
+                        L("配置文件已同步，点击下方模型可快速填入", "Config synced. Tap a model below to select.")
+                    } else {
+                        L("点击下方模型快速填入主模型或轻量模型", "Tap a model below to populate.")
+                    }
+                    if (cfg.availableModels.isNotEmpty()) {
+                        chipsContainer.removeAllViews()
+                        chipsContainer.visibility = View.VISIBLE
+                        val label = TextView(ctx).apply {
+                            text = L("可用模型（点选设为主模型，长按设为轻量模型）", "Available models (tap: primary, long-press: small)")
+                            textSize = 11.5f
+                            typeface = fontRegular
+                            setTextColor(p.textMuted)
+                        }
+                        chipsContainer.addView(
+                            label,
+                            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                bottomMargin = ctx.dp(6f)
+                            },
+                        )
+                        val scrollList = ScrollView(ctx).apply {
+                            isVerticalScrollBarEnabled = false
+                        }
+                        val listCol = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+                        cfg.availableModels.take(12).forEach { slug ->
+                            val row = TextView(ctx).apply {
+                                text = slug
+                                textSize = 12.5f
+                                typeface = fontMedium
+                                setTextColor(p.textPrimary)
+                                setPadding(ctx.dp(10f), ctx.dp(8f), ctx.dp(10f), ctx.dp(8f))
+                                background = roundedBg(p.bgElevated, ctx.dpF(8f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
+                                setOnClickListener {
+                                    modelInput.setText(slug)
+                                    MiloToast.show(ctx, L("已选为主模型：$slug", "Primary: $slug"))
+                                }
+                                setOnLongClickListener {
+                                    HapticsEngine.longPressActivate(it)
+                                    smallInput.setText(slug)
+                                    MiloToast.show(ctx, L("已选为轻量模型：$slug", "Small model: $slug"))
+                                    true
+                                }
+                            }
+                            listCol.addView(
+                                row,
+                                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                                    bottomMargin = ctx.dp(5f)
+                                },
+                            )
+                        }
+                        scrollList.addView(listCol)
+                        chipsContainer.addView(
+                            scrollList,
+                            LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.MATCH_PARENT,
+                                ctx.dp((cfg.availableModels.size.coerceAtMost(4) * 40f).coerceAtLeast(44f)),
+                            ),
+                        )
+                    }
+                } else {
+                    statusTv.text = L("暂无法读取宿主机配置，可手动填入模型 ID", "Could not read host config; enter model IDs manually")
+                }
+            }
+
+            val saveAction = {
+                val m = modelInput.text?.toString().orEmpty().trim()
+                val sm = smallInput.text?.toString().orEmpty().trim()
+                AppStore.saveOpenCodeConfigAsync(m, sm) { ok, err ->
+                    MiloToast.show(ctx, if (ok) L("已更新 OpenCode 模型配置", "Updated OpenCode model config") else (err ?: L("保存失败", "Save failed")))
+                }
+                dialog.dismiss()
+            }
+
+            card.addView(
+                buildActionRow(
+                    context = ctx,
+                    cancelLabel = L("取消", "Cancel"),
+                    confirmLabel = L("保存", "Save"),
+                    isDestructive = false,
+                    onCancel = { dialog.dismiss() },
+                    onConfirm = saveAction,
+                ),
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = ctx.dp(12f)
+                },
+            )
+            modelInput
         }
     }
 
@@ -1445,7 +1623,6 @@ object MonochromeDialog {
                         )
                         setPadding(ctx.dp(10f), ctx.dp(5.5f), ctx.dp(10f), ctx.dp(5.5f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             inputEdit.setText(preset)
                             inputEdit.setSelection(preset.length)
                         }
@@ -1476,7 +1653,6 @@ object MonochromeDialog {
             }
 
             val submitAction = {
-                HapticsEngine.confirmAction(card)
                 val value = inputEdit.text?.toString().orEmpty()
                 dialog.dismiss()
                 onConfirm(value)
@@ -1498,7 +1674,6 @@ object MonochromeDialog {
                     confirmLabel = confirmLabel,
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = submitAction,
@@ -1592,7 +1767,6 @@ object MonochromeDialog {
                     typeface = fontMedium
                     setPadding(ctx.dp(10.5f), ctx.dp(6.5f), ctx.dp(10.5f), ctx.dp(6.5f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         selectedSessionKey = key
                         refreshSessionPills()
                     }
@@ -1657,7 +1831,6 @@ object MonochromeDialog {
                     typeface = fontMedium
                     setPadding(ctx.dp(11f), ctx.dp(6.5f), ctx.dp(11f), ctx.dp(6.5f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         selectedCadence = cadence
                         refreshCadencePills()
                     }
@@ -1759,12 +1932,11 @@ object MonochromeDialog {
                 }
                 if (cleanPrompt.isEmpty()) {
                     HapticsEngine.destructiveWarning(card)
-                    Toast.makeText(ctx, L("请输入定时执行指令", "Please enter a prompt for the scheduled task"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(ctx, L("请输入定时执行指令", "Please enter a prompt for the scheduled task"))
                 } else if (parsedTime == null) {
                     HapticsEngine.destructiveWarning(card)
-                    Toast.makeText(ctx, L("请输入有效时间（格式如 08:30）", "Enter a valid time (e.g. 08:30)"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(ctx, L("请输入有效时间（格式如 08:30）", "Enter a valid time (e.g. 08:30)"))
                 } else {
-                    HapticsEngine.confirmAction(card)
                     val cleanTitle = titleInput.text?.toString()?.trim().orEmpty()
                     val resolvedTargetId = if (selectedSessionKey == NEW_SESSION_KEY) null else selectedSessionKey
                     dialog.dismiss()
@@ -1797,7 +1969,6 @@ object MonochromeDialog {
                     confirmLabel = if (existing == null) L("创建", "Create") else L("保存", "Save"),
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = submitAction,
@@ -1930,7 +2101,6 @@ object MonochromeDialog {
                     )
                     setPadding(ctx.dp(14f), ctx.dp(11f), ctx.dp(14f), ctx.dp(11f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dialog.dismiss()
                         onSelected(idx)
                     }
@@ -1988,7 +2158,6 @@ object MonochromeDialog {
                 background = roundedBg(p.bgElevated, ctx.dpF(14f))
                 setPadding(ctx.dp(12f), ctx.dp(11.5f), ctx.dp(12f), ctx.dp(11.5f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(card)
                     dialog.dismiss()
                 }
             }
@@ -2338,11 +2507,9 @@ object MonochromeDialog {
                     confirmLabel = L("应用颜色", "Apply Color"),
                     isDestructive = false,
                     onCancel = {
-                        HapticsEngine.selectionTick(card)
                         dialog.dismiss()
                     },
                     onConfirm = {
-                        HapticsEngine.confirmAction(card)
                         val chosen = parseBubbleHexColor(hexInput.text?.toString().orEmpty())
                             ?: Color.HSVToColor(hsv)
                         onColorSelected(chosen)
@@ -2406,8 +2573,8 @@ object MonochromeDialog {
             isClickable = true
             isFocusable = true
             background = roundedBg(
-                fillColor = if (p.isDark) 0xFF1E1F26.toInt() else p.bgSurface,
-                radiusPx = activity.dpF(24f),
+                fillColor = p.bgSurface,
+                radiusPx = activity.dpF(MiloRadius.DIALOG),
                 strokeWidthPx = activity.dp(0.5f).coerceAtLeast(1),
                 strokeColor = p.borderStrong,
             )
@@ -2421,7 +2588,7 @@ object MonochromeDialog {
         card.addView(
             TextView(activity).apply {
                 text = title
-                textSize = 17.5f
+                textSize = MiloTypography.TITLE
                 typeface = fontSemibold
                 setTextColor(p.textPrimary)
             },
@@ -2529,6 +2696,7 @@ object MonochromeDialog {
                     adjustMode or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
                 }
                 win.setSoftInputMode(softMode)
+                DisplayRefreshRateHelper.applyPeakRefreshRate(win, context, rootView)
             }
             onBackPressedDispatcher.addCallback(
                 this,
@@ -2545,10 +2713,10 @@ object MonochromeDialog {
             val card = cardView ?: return
             val scrim = scrimView ?: return
             val spring = ChoreographerSpringAnimator(
-                stiffness = 560f,
-                dampingRatio = 0.86f,
+                stiffness = MiloMotion.SPRING_SNAPPY_STIFFNESS,
+                dampingRatio = MiloMotion.SPRING_SNAPPY_DAMPING,
                 onUpdate = { pos ->
-                    val t = (pos / 1000f).coerceIn(0f, 1.08f)
+                    val t = (pos / MiloMotion.SPRING_NORM_SCALE).coerceIn(0f, 1.05f)
                     currentProgress = t.coerceIn(0f, 1f)
                     val scale = 0.88f + 0.12f * t
                     card.scaleX = scale
@@ -2565,7 +2733,11 @@ object MonochromeDialog {
                 },
             )
             openSpring = spring
-            spring.animateTo(0f, 1000f)
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                spring.animateTo(0f, MiloMotion.SPRING_NORM_SCALE)
+            } else {
+                spring.snapTo(MiloMotion.SPRING_NORM_SCALE)
+            }
 
             focusTarget?.let { edit ->
                 edit.requestFocus()
@@ -2596,14 +2768,14 @@ object MonochromeDialog {
                 imm?.hideSoftInputFromWindow(edit.windowToken, 0)
             }
             val startT = currentProgress.coerceIn(0f, 1f)
-            if (startT <= 0.001f) {
+            if (startT <= 0.001f || !ValueAnimator.areAnimatorsEnabled()) {
                 activeDialogs.remove(this)
                 super.dismiss()
                 return
             }
             closeAnimator = ValueAnimator.ofFloat(startT, 0f).apply {
-                duration = 140L
-                interpolator = DecelerateInterpolator(1.6f)
+                duration = MiloMotion.QUICK_MS
+                interpolator = MiloMotion.EASE_OUT
                 addUpdateListener { va ->
                     val norm = (va.animatedValue as Float).coerceIn(0f, 1f)
                     currentProgress = norm

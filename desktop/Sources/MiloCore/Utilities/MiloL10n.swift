@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftUI
 
 public enum ResolvedLanguage: String, Codable, Sendable, Equatable {
@@ -66,13 +67,10 @@ public extension EnvironmentValues {
 }
 
 public enum MiloL10n {
-    private static let lock = NSLock()
-    private nonisolated(unsafe) static var _current: ResolvedLanguage = .zhCN
+    private static let stateLock = OSAllocatedUnfairLock<ResolvedLanguage>(initialState: .zhCN)
 
     public static var current: ResolvedLanguage {
-        lock.lock()
-        defer { lock.unlock() }
-        return _current
+        stateLock.withLock { $0 }
     }
 
     public static var isEnglish: Bool {
@@ -80,9 +78,7 @@ public enum MiloL10n {
     }
 
     public static func setCurrent(_ lang: ResolvedLanguage) {
-        lock.lock()
-        _current = lang
-        lock.unlock()
+        stateLock.withLock { $0 = lang }
     }
 
     @inline(__always)
@@ -95,6 +91,14 @@ public enum MiloL10n {
     /// provider metadata, process step labels, and seed items seamlessly localized.
     public static func localize(_ raw: String) -> String {
         guard isEnglish, !raw.isEmpty else { return raw }
+        // Zero-alloc ASCII fast-path: every translated key/pattern contains non-ASCII UTF-8 bytes
+        // (CJK characters or middle dot `·`), so pure-ASCII strings never require map/regex lookup.
+        var hasNonASCII = false
+        for byte in raw.utf8 where byte >= 0x80 {
+            hasNonASCII = true
+            break
+        }
+        guard hasNonASCII else { return raw }
         if let exact = exactMap[raw] {
             return exact
         }
@@ -427,6 +431,8 @@ public enum MiloL10n {
         "正在生成配图…": "Generating image…",
         "正在调用扩展工具…": "Running extension tool…",
         "正在读取本机信息…": "Reading local info…",
+        "正在汇集全员团队情报…": "Gathering team updates…",
+        "正在调整主动脉搏…": "Adjusting proactive pulse…",
         "已拒绝该操作，正在继续…": "Operation rejected, continuing…",
         "等待你确认": "Awaiting approval",
         "等待你选择": "Awaiting your choice",
@@ -458,6 +464,7 @@ public enum MiloL10n {
         "每周": "Weekly",
         "工作日": "Weekdays",
         "每小时": "Hourly",
+        "每 4 小时": "Every 4h",
         "单次": "Once",
         "一次性": "Once",
         "中继节点": "Relay Node",
@@ -564,6 +571,12 @@ public enum MiloL10n {
         }
         if trimmed.hasPrefix("调用工具 · ") {
             return "Tool · " + String(trimmed.dropFirst(7))
+        }
+        if trimmed.hasPrefix("内置工具 · ") {
+            return "Built-in · " + String(trimmed.dropFirst(7))
+        }
+        if trimmed.hasPrefix("已阻止重复调用 · ") {
+            return "Blocked duplicate call · " + String(trimmed.dropFirst(10))
         }
         if trimmed.hasPrefix("多阶段编排 · ") {
             return "Workflow · " + String(trimmed.dropFirst(8))

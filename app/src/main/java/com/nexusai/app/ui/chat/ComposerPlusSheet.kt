@@ -9,8 +9,8 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
+import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -51,7 +51,7 @@ object ComposerPlusSheet {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(
                     fillColor = p.bgSurface,
-                    radiusPx = context.dpF(20f),
+                    radiusPx = context.dpF(MiloRadius.LG),
                     strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
                     strokeColor = p.borderStrong,
                 )
@@ -112,22 +112,18 @@ object ComposerPlusSheet {
             }
 
             addActionRow(AppIcon.IMAGE, L("图片", "Image")) {
-                HapticsEngine.selectionTick(it)
                 dismiss()
                 onMediaAction(ComposerMediaAction.PICK_IMAGE)
             }
             addActionRow(AppIcon.FILE, L("文件", "File")) {
-                HapticsEngine.selectionTick(it)
                 dismiss()
                 onMediaAction(ComposerMediaAction.PICK_FILE)
             }
             addActionRow(AppIcon.VIDEO, L("视频", "Video")) {
-                HapticsEngine.selectionTick(it)
                 dismiss()
                 onMediaAction(ComposerMediaAction.PICK_VIDEO)
             }
             addActionRow(AppIcon.CAMERA, L("拍照", "Camera")) {
-                HapticsEngine.selectionTick(it)
                 dismiss()
                 onMediaAction(ComposerMediaAction.TAKE_PHOTO)
             }
@@ -147,22 +143,12 @@ object ComposerPlusSheet {
 
             addActionRow(AppIcon.PLAN, L("计划模式", "Plan Mode"), isActive = isPlanMode) {
                 val next = AppStore.toggleSessionPlanMode(targetSessionId)
-                if (next) {
-                    HapticsEngine.confirmAction(it)
-                } else {
-                    HapticsEngine.selectionTick(it)
-                }
                 dismiss()
                 onPlanModeToggled(next)
             }
 
             addActionRow(AppIcon.USERS, L("多 Agent 协同", "Multi-Agent"), isActive = isMultiAgentMode) {
                 val next = AppStore.toggleSessionMultiAgentMode(targetSessionId)
-                if (next) {
-                    HapticsEngine.confirmAction(it)
-                } else {
-                    HapticsEngine.selectionTick(it)
-                }
                 dismiss()
                 onMultiAgentToggled(next)
             }

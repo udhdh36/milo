@@ -48,10 +48,10 @@ public struct ActivityRailView: View {
                 }
 
                 if dropTargeted && state.dockItems.count < SeedData.maxDockItems {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .circular)
                         .fill(palette.accentSoft)
                         .overlay(
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .circular)
                                 .stroke(palette.accent, style: StrokeStyle(lineWidth: 1.4, dash: [4, 3]))
                         )
                         .frame(width: 38, height: 38)
@@ -65,10 +65,10 @@ public struct ActivityRailView: View {
             .padding(.horizontal, 4)
             .background(
                 dropTargeted ? palette.accentSoft.opacity(0.65) : Color.clear,
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 12, style: .circular)
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                RoundedRectangle(cornerRadius: 12, style: .circular)
                     .stroke(dropTargeted ? palette.accent.opacity(0.5) : Color.clear, lineWidth: 1.2)
             )
 
@@ -83,7 +83,7 @@ public struct ActivityRailView: View {
                 isActive: state.activeDockId == SeedData.coreChatId
                     && (state.chatSubPage == .PROJECTS_HUB || state.chatSubPage == .PROJECT_OVERVIEW)
                     && !state.dockItems.contains { $0.kind == .PINNED_PROJECT && $0.targetId == state.viewingProjectId },
-                helpText: L("项目工作区", "Projects")
+                helpText: L("项目", "Projects")
             ) {
                 store.openProjectsHub()
             }
@@ -109,7 +109,7 @@ public struct ActivityRailView: View {
             // Bottom: quota ring popover + settings (theme lives in Settings > 外观)
             RailQuotaButton(
                 remainingPercent: state.quota.remainingPercent,
-                helpText: L("额度剩余 \(state.quota.remainingPercent)% · 点击查看已登录用量", "Quota \(state.quota.remainingPercent)% left · Click to view usage")
+                helpText: L("额度 \(state.quota.remainingPercent)%", "Quota \(state.quota.remainingPercent)%")
             ) {
                 showUsagePopover.toggle()
             }
@@ -142,9 +142,9 @@ public struct ActivityRailView: View {
         .frame(width: 52)
         .frame(maxHeight: .infinity)
         .background(railBackgroundColor.ignoresSafeArea(.container, edges: .top))
-        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: state.activeDockId)
-        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: state.chatSubPage)
-        .animation(.spring(response: 0.26, dampingFraction: 0.86), value: state.searchModalOpen)
+        .animation(MiloMotion.snappySpring, value: state.activeDockId)
+        .animation(MiloMotion.snappySpring, value: state.chatSubPage)
+        .animation(MiloMotion.snappySpring, value: state.searchModalOpen)
         .contentShape(Rectangle())
         .onDrop(of: [.utf8PlainText, .plainText, .text], isTargeted: $dropTargeted) { providers in
             handleRailDrop(providers)
@@ -324,21 +324,21 @@ private struct RailDockItemButton: View {
             ZStack(alignment: .topTrailing) {
                 ZStack {
                     if isDropTargeted {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .circular)
                             .fill(palette.accentSoft)
                             .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                RoundedRectangle(cornerRadius: 12, style: .circular)
                                     .stroke(palette.accent, lineWidth: 1.2)
                             )
                     } else if isActive && isMatchedPillOwner {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .circular)
                             .fill(borderlessActivePillFill)
                             .matchedGeometryEffect(id: "miloRailActivePill", in: activePillNamespace)
                     } else if isActive {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .circular)
                             .fill(borderlessActivePillFill)
                     } else if isHovered {
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .circular)
                             .fill(palette.bgHover)
                     }
 
@@ -358,13 +358,13 @@ private struct RailDockItemButton: View {
 
                 if unreadBadgeCount > 0 {
                     Text(unreadBadgeCount > 99 ? "99+" : "\(unreadBadgeCount)")
-                        .font(.system(size: MiloTypography.xs, weight: .bold))
-                        .foregroundStyle(Color.white)
+                        .font(.system(size: MiloTypography.xs, weight: .bold).monospacedDigit())
+                        .foregroundStyle(palette.onDanger)
                         .padding(.horizontal, 4.5)
                         .frame(minWidth: 18)
                         .frame(height: 18)
-                        .background(palette.danger, in: Capsule())
-                        .overlay(Capsule().stroke(badgeCutoutColor, lineWidth: 1.5))
+                        .background(palette.danger, in: Capsule(style: .circular))
+                        .overlay(Capsule(style: .circular).stroke(badgeCutoutColor, lineWidth: 1.5))
                         .scaleEffect(0.76, anchor: .topTrailing)
                         .offset(x: 3, y: -2)
                 } else if activity != .NONE {
@@ -374,7 +374,7 @@ private struct RailDockItemButton: View {
                 }
             }
             .frame(width: 38, height: 38)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .circular))
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -428,17 +428,17 @@ private struct RailShortcutButton: View {
         Button(action: action) {
             ZStack {
                 if isActive {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .circular)
                         .fill(borderlessActivePillFill)
                 } else if isHovered {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: 12, style: .circular)
                         .fill(palette.bgHover)
                 }
                 MiloIconView(icon, size: 19, lineWidth: isActive ? 2.1 : 1.75)
                     .foregroundStyle(isActive ? palette.textPrimary : (isHovered ? palette.textPrimary : palette.textSecondary))
             }
             .frame(width: 38, height: 38)
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: 12, style: .circular))
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -463,9 +463,10 @@ private struct RailQuotaButton: View {
                 .frame(width: 38, height: 38)
                 .background(
                     isHovered ? palette.bgHover : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 12, style: .circular)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .circular))
+                .animation(MiloMotion.hover, value: isHovered)
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -487,9 +488,10 @@ private struct RailAvatarSettingsButton: View {
                 .frame(width: 38, height: 38)
                 .background(
                     isHovered ? palette.bgHover : Color.clear,
-                    in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: 12, style: .circular)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: 12, style: .circular))
+                .animation(MiloMotion.hover, value: isHovered)
         }
         .buttonStyle(.miloPlain)
         .onHover { isHovered = $0 }
@@ -551,8 +553,20 @@ private struct RailUsagePopoverView: View {
                                     }
                                     Spacer(minLength: 6)
                                     if !showBars {
-                                        Text(!sub.isEnabled ? L("已停用", "Disabled") : L("按需", "On-Demand"))
-                                            .font(.system(size: MiloTypography.xs))
+                                        let summaryText: String = {
+                                            if !sub.isEnabled { return L("已停用", "Disabled") }
+                                            if let stats = sub.usageStats {
+                                                let m = stats.month
+                                                let tok = "\(MiloQuotaFormatter.compactTokens(m.tokens)) Tokens"
+                                                if m.costUsd > 0 || sub.provider == "DeepSeek" {
+                                                    return "\(tok) · \(MiloQuotaFormatter.compactCostUSD(m.costUsd))"
+                                                }
+                                                return tok
+                                            }
+                                            return L("按需", "On-Demand")
+                                        }()
+                                        Text(summaryText)
+                                            .font(.system(size: MiloTypography.xs).monospacedDigit())
                                             .foregroundStyle(palette.textMuted)
                                     }
                                 }
@@ -606,7 +620,7 @@ private struct RailUsagePopoverView: View {
 
                 Button(action: onOpenSettings) {
                     HStack(spacing: 3) {
-                        Text(L("设置与管理", "Settings"))
+                        Text(L("设置", "Settings"))
                             .font(.system(size: MiloTypography.xs, weight: .medium))
                         MiloIconView(.CHEVRON_RIGHT, size: 13)
                     }

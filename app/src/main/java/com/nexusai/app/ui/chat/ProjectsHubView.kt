@@ -14,7 +14,6 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.graphics.ColorUtils
 import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.DiffUtil
@@ -23,7 +22,6 @@ import androidx.recyclerview.widget.RecyclerView
 import com.nexusai.app.core.ActivityStatusView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
@@ -37,6 +35,7 @@ import com.nexusai.app.core.roundedBg
 import com.nexusai.app.model.ActivityIndicatorState
 import com.nexusai.app.model.ProjectItem
 import com.nexusai.app.state.AppStore
+import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
 
 private data class ProjectHubCardItem(
@@ -124,7 +123,6 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
         setPadding(dp(18f), dp(10f), dp(18f), dp(10f))
         setOnClickListener {
             clearSearchFocusAndHideIme()
-            HapticsEngine.selectionTick(it)
             MonochromeDialog.showCreateProject(context) { name, desc ->
                 val proj = AppStore.createProject(
                     name = name,
@@ -132,7 +130,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
                     fromProjectsHub = !embeddedInWorkspace,
                     preserveCurrentDock = embeddedInWorkspace,
                 )
-                Toast.makeText(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
+                MiloToast.show(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""))
             }
         }
     }
@@ -151,9 +149,9 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
 
         searchBar.addView(searchIcon, LinearLayout.LayoutParams(dp(17f), dp(17f)))
         searchBar.addView(searchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        searchBar.addView(clearSearchBtn, LinearLayout.LayoutParams(dp(28f), dp(28f)))
+        clearSearchBtn.contentDescription = L("清空搜索", "Clear search")
+        searchBar.addView(clearSearchBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)))
         clearSearchBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             searchInput.setText("")
             searchInput.requestFocus()
         }
@@ -244,7 +242,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
         val p = AppStore.palette
         setBackgroundColor(p.bgChat)
         searchBar.background = roundedBg(
-            fillColor = if (p.isDark) 0xFF1F2028.toInt() else p.bgSurface,
+            fillColor = p.bgSurface,
             radiusPx = dpF(24f),
             strokeWidthPx = dp(0.5f).coerceAtLeast(1),
             strokeColor = p.borderStrong,
@@ -381,6 +379,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
             }
             private val moreIcon = ImageView(context)
             private val moreBtn = FrameLayout(context).apply {
+                contentDescription = L("更多操作", "More options")
                 addView(moreIcon, FrameLayout.LayoutParams(dp(17f), dp(17f), Gravity.CENTER))
             }
 
@@ -436,7 +435,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
                 card.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 card.addView(
                     moreBtn,
-                    LinearLayout.LayoutParams(dp(34f), dp(34f)).apply { marginStart = dp(4f) },
+                    LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginStart = dp(2f) },
                 )
 
                 outer.addView(
@@ -556,7 +555,6 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
                 }
 
                 moreBtn.setOnClickListener { btn ->
-                    HapticsEngine.selectionTick(btn)
                     openMenu(anchor = btn, rawX = null, rawY = null, isLongPress = false)
                 }
 

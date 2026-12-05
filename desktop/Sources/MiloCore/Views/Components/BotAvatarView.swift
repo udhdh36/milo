@@ -1111,17 +1111,23 @@ public struct BotAvatarView: View {
     public var body: some View {
         let geometry = BotAvatarZooGeometry.paths(for: style)
         let colors = BotMascotColors.resolve(hex: color, isDark: palette.isDark)
+        let isPassiveIdleOnly = mood == .aliveIdle && resolvedDirectAction == nil && !isBurstTimelineActive
         let shouldAnimate = !reduceMotion
             && controlActiveState != .inactive
             && (mood != .idle || resolvedDirectAction != nil || isBurstTimelineActive)
-        // For subtle alive-idle lists, 30Hz is ultra-gentle on CPU while active header/bursts run full 60Hz.
-        let interval = (mood == .aliveIdle && resolvedDirectAction == nil && !isBurstTimelineActive) ? (1.0 / 30.0) : (1.0 / 60.0)
-
+            && (!isPassiveIdleOnly || controlActiveState == .key)
+        // Drive active mascot animations at native ProMotion 120Hz DisplayLink cadence;
+        // cap passive idle ambient breathing to 30Hz (and pause when window isn't key) to save CPU/GPU.
         Group {
             if !shouldAnimate {
                 renderMascot(geometry: geometry, colors: colors, pose: .neutral)
+            } else if isPassiveIdleOnly {
+                TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { context in
+                    let pose = sampleCurrentPose(at: context.date)
+                    renderMascot(geometry: geometry, colors: colors, pose: pose)
+                }
             } else {
-                TimelineView(.animation(minimumInterval: interval)) { context in
+                TimelineView(.animation(minimumInterval: nil)) { context in
                     let pose = sampleCurrentPose(at: context.date)
                     renderMascot(geometry: geometry, colors: colors, pose: pose)
                 }
@@ -1164,7 +1170,6 @@ public struct BotAvatarView: View {
         }
         .modifier(OptionalPokeModifier(enabled: onPokeAction != nil) {
             guard !reduceMotion else { return }
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             let chosen = motion.triggerRandomFunAction()
             keepTimelineAwake(for: min(max(chosen.naturalCycleSec, 1.5), 2.6) + 0.45)
             onPokeAction?(chosen)
@@ -1610,15 +1615,15 @@ public struct GroupMosaicAvatarView: View {
             }
         }
         .frame(width: size, height: size)
-        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: corner, style: .continuous))
+        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: corner, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: corner, style: .continuous)
+            RoundedRectangle(cornerRadius: corner, style: .circular)
                 .stroke(palette.border, lineWidth: 1)
         )
     }
 
     private func placeholderTile(_ subSize: CGFloat) -> some View {
-        RoundedRectangle(cornerRadius: round(subSize * 0.28), style: .continuous)
+        RoundedRectangle(cornerRadius: round(subSize * 0.28), style: .circular)
             .fill(palette.borderStrong.opacity(0.45))
             .frame(width: subSize, height: subSize)
     }

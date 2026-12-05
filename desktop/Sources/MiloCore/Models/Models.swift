@@ -835,6 +835,47 @@ public enum BotTimeFormat {
         return 0
     }
 
+    private static let formatterLock = NSLock()
+    private nonisolated(unsafe) static let isoFormatterFractional: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private nonisolated(unsafe) static let isoFormatterStandard: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        return f
+    }()
+    private static let posixDateFormats = [
+        "yyyy-MM-dd HH:mm:ss",
+        "yyyy-MM-dd HH:mm",
+        "yyyy/MM/dd HH:mm:ss",
+        "yyyy/MM/dd HH:mm",
+        "yyyy-MM-dd'T'HH:mm:ss",
+        "yyyy-MM-dd",
+    ]
+    private nonisolated(unsafe) static var posixFormattersByTZ: [String: [DateFormatter]] = [:]
+
+    private static func posixFormatters(for calendar: Calendar) -> [DateFormatter] {
+        let key = "\(calendar.identifier)|\(calendar.timeZone.identifier)"
+        if let cached = posixFormattersByTZ[key] {
+            return cached
+        }
+        let locale = Locale(identifier: "en_US_POSIX")
+        let built: [DateFormatter] = posixDateFormats.map { fmt in
+            let df = DateFormatter()
+            df.calendar = calendar
+            df.timeZone = calendar.timeZone
+            df.locale = locale
+            df.dateFormat = fmt
+            return df
+        }
+        if posixFormattersByTZ.count >= 8 {
+            posixFormattersByTZ.removeAll(keepingCapacity: true)
+        }
+        posixFormattersByTZ[key] = built
+        return built
+    }
+
     public static func parseRawTimestampMs(
         _ raw: String,
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
@@ -842,34 +883,31 @@ public enum BotTimeFormat {
     ) -> Int64 {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let first = trimmed.first, first >= "0" && first <= "9" else { return 0 }
-        if trimmed.count == 13 && trimmed.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+        let byteCount = trimmed.utf8.count
+        if byteCount == 13 && trimmed.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
            let ms = Int64(trimmed), isValidEpochMs(ms, nowMs: nowMs) {
             return ms
         }
-        if trimmed.count == 10 && trimmed.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+        if byteCount == 10 && trimmed.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
            let sec = Int64(trimmed) {
             let ms = sec * 1000
             if isValidEpochMs(ms, nowMs: nowMs) { return ms }
         }
-        if trimmed.contains("T") || trimmed.hasSuffix("Z") {
-            let isoFrac = ISO8601DateFormatter()
-            isoFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let dt = isoFrac.date(from: trimmed) {
+        // Skip expensive DateFormatter parsing for bare HH:mm or non-date strings.
+        guard trimmed.utf8.contains(0x2D) || trimmed.utf8.contains(0x2F) else { return 0 }
+        formatterLock.lock()
+        defer { formatterLock.unlock() }
+        if trimmed.utf8.contains(0x54) || trimmed.utf8.last == 0x5A {
+            if let dt = isoFormatterFractional.date(from: trimmed) {
                 let ms = Int64(dt.timeIntervalSince1970 * 1000)
                 if isValidEpochMs(ms, nowMs: nowMs) { return ms }
             }
-            let iso = ISO8601DateFormatter()
-            if let dt = iso.date(from: trimmed) {
+            if let dt = isoFormatterStandard.date(from: trimmed) {
                 let ms = Int64(dt.timeIntervalSince1970 * 1000)
                 if isValidEpochMs(ms, nowMs: nowMs) { return ms }
             }
         }
-        let df = DateFormatter()
-        df.calendar = calendar
-        df.timeZone = calendar.timeZone
-        df.locale = Locale(identifier: "en_US_POSIX")
-        for fmt in ["yyyy-MM-dd HH:mm:ss", "yyyy-MM-dd HH:mm", "yyyy/MM/dd HH:mm:ss", "yyyy/MM/dd HH:mm", "yyyy-MM-dd'T'HH:mm:ss", "yyyy-MM-dd"] {
-            df.dateFormat = fmt
+        for df in posixFormatters(for: calendar) {
             if let dt = df.date(from: trimmed) {
                 let ms = Int64(dt.timeIntervalSince1970 * 1000)
                 if isValidEpochMs(ms, nowMs: nowMs) { return ms }
@@ -1006,25 +1044,29 @@ public enum BotTimeFormat {
         nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000),
         calendar: Calendar = .current
     ) -> Int64 {
-        var best: Int64 = 0
         if let u = conv.updatedAtMs, isValidEpochMs(u, nowMs: nowMs) {
-            best = u
+            return u
         }
-        func scan(_ bubbles: [BotChatBubble]) {
-            for b in bubbles {
+        var best: Int64 = 0
+        func scanLatest(_ bubbles: [BotChatBubble]) {
+            for b in bubbles.reversed() {
                 let ms = resolveBotBubbleCreatedAtMs(b, nowMs: nowMs, calendar: calendar)
-                if ms > best { best = ms }
+                if ms > 0 {
+                    if ms > best { best = ms }
+                    return
+                }
             }
         }
-        scan(conv.messages)
-        for t in conv.topics { scan(t.messages) }
-        for s in conv.sideChats { scan(s.messages) }
-        for q in conv.queuedPrompts {
-            let qMs = {
-                let fromId = extractEpochMsFromId(q.id, nowMs: nowMs)
-                return fromId > 0 ? fromId : parseRawTimestampMs(q.createdAt, nowMs: nowMs, calendar: calendar)
-            }()
-            if qMs > best { best = qMs }
+        scanLatest(conv.messages)
+        for t in conv.topics { scanLatest(t.messages) }
+        for s in conv.sideChats { scanLatest(s.messages) }
+        for q in conv.queuedPrompts.reversed() {
+            let fromId = extractEpochMsFromId(q.id, nowMs: nowMs)
+            let qMs = fromId > 0 ? fromId : parseRawTimestampMs(q.createdAt, nowMs: nowMs, calendar: calendar)
+            if qMs > 0 {
+                if qMs > best { best = qMs }
+                break
+            }
         }
         if best > 0 { return best }
         let fromLastTime = parseRawTimestampMs(conv.lastTime, nowMs: nowMs, calendar: calendar)
@@ -1745,6 +1787,112 @@ public struct QuotaWindowItem: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public enum UsageStatsPeriod: String, CaseIterable, Codable, Sendable {
+    case today
+    case week
+    case month
+    case total
+
+    public var label: String {
+        switch self {
+        case .today: return L("今日", "Today")
+        case .week: return L("本周", "This Week")
+        case .month: return L("本月", "This Month")
+        case .total: return L("累计", "All Time")
+        }
+    }
+}
+
+public struct UsagePeriodMetrics: Codable, Equatable, Sendable {
+    public var tokens: Int64
+    public var costUsd: Double
+
+    public init(tokens: Int64 = 0, costUsd: Double = 0) {
+        self.tokens = tokens
+        self.costUsd = costUsd
+    }
+
+    enum CodingKeys: String, CodingKey { case tokens, costUsd }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        tokens = try c.decodeIfPresent(Int64.self, forKey: .tokens) ?? 0
+        costUsd = try c.decodeIfPresent(Double.self, forKey: .costUsd) ?? 0
+    }
+}
+
+public struct ProviderUsageStats: Codable, Equatable, Sendable {
+    public var today: UsagePeriodMetrics
+    public var week: UsagePeriodMetrics
+    public var month: UsagePeriodMetrics
+    public var total: UsagePeriodMetrics
+
+    public init(
+        today: UsagePeriodMetrics = UsagePeriodMetrics(),
+        week: UsagePeriodMetrics = UsagePeriodMetrics(),
+        month: UsagePeriodMetrics = UsagePeriodMetrics(),
+        total: UsagePeriodMetrics = UsagePeriodMetrics()
+    ) {
+        self.today = today
+        self.week = week
+        self.month = month
+        self.total = total
+    }
+
+    public func metrics(for period: UsageStatsPeriod) -> UsagePeriodMetrics {
+        switch period {
+        case .today: return today
+        case .week: return week
+        case .month: return month
+        case .total: return total
+        }
+    }
+
+    enum CodingKeys: String, CodingKey { case today, week, month, total }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        today = try c.decodeIfPresent(UsagePeriodMetrics.self, forKey: .today) ?? UsagePeriodMetrics()
+        week = try c.decodeIfPresent(UsagePeriodMetrics.self, forKey: .week) ?? UsagePeriodMetrics()
+        month = try c.decodeIfPresent(UsagePeriodMetrics.self, forKey: .month) ?? UsagePeriodMetrics()
+        total = try c.decodeIfPresent(UsagePeriodMetrics.self, forKey: .total) ?? UsagePeriodMetrics()
+    }
+}
+
+public struct OpenCodeModelConfig: Codable, Equatable, Sendable {
+    public var configPath: String
+    public var model: String
+    public var smallModel: String
+    public var availableModels: [String]
+
+    public init(configPath: String = "", model: String = "", smallModel: String = "", availableModels: [String] = []) {
+        self.configPath = configPath
+        self.model = model
+        self.smallModel = smallModel
+        self.availableModels = availableModels
+    }
+}
+
+public struct ProviderUpdateCheckResult: Sendable {
+    public var ok: Bool
+    public var provider: String
+    public var currentVersion: String
+    public var latestVersion: String
+    public var updateStatus: String
+    public var error: String?
+}
+
+public struct ProviderAuthActionResult: Sendable {
+    public var ok: Bool
+    public var provider: String
+    public var action: String
+    public var started: Bool
+    public var authUrl: String
+    public var command: String
+    public var message: String
+    public var error: String?
+}
+
 public struct ProviderSubscriptionState: Identifiable, Codable, Equatable, Sendable {
     public var id: String { provider }
     public var provider: String
@@ -1758,10 +1906,19 @@ public struct ProviderSubscriptionState: Identifiable, Codable, Equatable, Senda
     public var hasQuotaWindow: Bool
     public var versionLabel: String
     public var authDetail: String
+    public var hasApiKey: Bool
+    public var baseUrl: String
+    public var authMode: String
+    public var cliDisplayName: String
+    public var latestVersion: String
+    public var updateStatus: String
+    public var usageStats: ProviderUsageStats?
+    public var balanceLabel: String
 
     enum CodingKeys: String, CodingKey {
         case provider, cliLabel, planLabel, windowRemainingPercent, windowResetLabel, quotaWindows, isEnabled
-        case authenticated, hasQuotaWindow, versionLabel, authDetail
+        case authenticated, hasQuotaWindow, versionLabel, authDetail, hasApiKey, baseUrl
+        case authMode, cliDisplayName, latestVersion, updateStatus, usageStats, balanceLabel
     }
 
     public init(from decoder: Decoder) throws {
@@ -1777,6 +1934,14 @@ public struct ProviderSubscriptionState: Identifiable, Codable, Equatable, Senda
         hasQuotaWindow = try c.decodeIfPresent(Bool.self, forKey: .hasQuotaWindow) ?? false
         versionLabel = try c.decodeIfPresent(String.self, forKey: .versionLabel) ?? ""
         authDetail = try c.decodeIfPresent(String.self, forKey: .authDetail) ?? ""
+        hasApiKey = try c.decodeIfPresent(Bool.self, forKey: .hasApiKey) ?? false
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        authMode = try c.decodeIfPresent(String.self, forKey: .authMode) ?? ""
+        cliDisplayName = try c.decodeIfPresent(String.self, forKey: .cliDisplayName) ?? ""
+        latestVersion = try c.decodeIfPresent(String.self, forKey: .latestVersion) ?? ""
+        updateStatus = try c.decodeIfPresent(String.self, forKey: .updateStatus) ?? ""
+        usageStats = try c.decodeIfPresent(ProviderUsageStats.self, forKey: .usageStats)
+        balanceLabel = try c.decodeIfPresent(String.self, forKey: .balanceLabel) ?? ""
     }
 
     public init(
@@ -1790,7 +1955,15 @@ public struct ProviderSubscriptionState: Identifiable, Codable, Equatable, Senda
         hasQuotaWindow: Bool = false,
         versionLabel: String = "",
         authDetail: String = "",
-        quotaWindows: [QuotaWindowItem] = []
+        quotaWindows: [QuotaWindowItem] = [],
+        hasApiKey: Bool = false,
+        baseUrl: String = "",
+        authMode: String = "",
+        cliDisplayName: String = "",
+        latestVersion: String = "",
+        updateStatus: String = "",
+        usageStats: ProviderUsageStats? = nil,
+        balanceLabel: String = ""
     ) {
         self.provider = provider
         self.cliLabel = cliLabel
@@ -1803,6 +1976,14 @@ public struct ProviderSubscriptionState: Identifiable, Codable, Equatable, Senda
         self.versionLabel = versionLabel
         self.authDetail = authDetail
         self.quotaWindows = quotaWindows
+        self.hasApiKey = hasApiKey
+        self.baseUrl = baseUrl
+        self.authMode = authMode
+        self.cliDisplayName = cliDisplayName
+        self.latestVersion = latestVersion
+        self.updateStatus = updateStatus
+        self.usageStats = usageStats
+        self.balanceLabel = balanceLabel
     }
 }
 
@@ -2194,18 +2375,56 @@ public enum BotProactiveMode: String, Codable, Equatable, Sendable, CaseIterable
     public var label: String {
         switch self {
         case .OFF: return L("关闭", "Off")
-        case .IMPORTANT_ONLY: return L("仅重要事项", "Important Only")
-        case .SMART: return L("聪明伙伴", "Smart Pulse")
+        case .IMPORTANT_ONLY: return L("仅重要", "Important")
+        case .SMART: return L("智能推荐", "Smart")
         }
     }
 
     public var hint: String {
         switch self {
-        case .OFF: return L("仅在你提问或显式定时任务时发言", "Only replies when asked or on explicit schedules")
-        case .IMPORTANT_ONLY: return L("发现跨 Bot 冲突、风险或未闭环事项时主动提醒", "Reaches out only for cross-bot conflicts, blockers, or high-value reminders")
-        case .SMART: return L("结合全员 Bot 记忆与联网查证，主动分享有用且有趣的发现", "Proactively shares useful insights & interesting finds using team intel and web search")
+        case .OFF: return L("不主动发言，仅在提问时回复", "Only replies when you message")
+        case .IMPORTANT_ONLY: return L("仅在发现进展冲突、风险或待办时提醒", "Alerts only for blockers, risks, or follow-ups")
+        case .SMART: return L("结合记忆、进展与检索，主动分享有用内容", "Shares timely insights from memory, workspace & web")
         }
     }
+}
+
+public func proactiveEffectiveTodaySent(count: Int, lastSentAtMs: Int64, now: Date = Date()) -> Int {
+    guard count > 0, lastSentAtMs > 0 else { return 0 }
+    let sentDate = Date(timeIntervalSince1970: Double(lastSentAtMs) / 1000.0)
+    return Calendar.current.isDate(sentDate, inSameDayAs: now) ? count : 0
+}
+
+public func proactiveEstimatedGapLabel(dailyLimit: Int, quietHours: String) -> String {
+    let limit = min(12, max(1, dailyLimit))
+    var activeMin = 24 * 60
+    let trimmed = quietHours.trimmingCharacters(in: .whitespacesAndNewlines)
+    if !trimmed.isEmpty, trimmed.caseInsensitiveCompare("OFF") != .orderedSame,
+       trimmed.caseInsensitiveCompare("NONE") != .orderedSame, trimmed != "关闭" {
+        let parts = trimmed.split(separator: "-")
+        if parts.count == 2 {
+            func parseHM(_ s: Substring) -> Int? {
+                let p = s.trimmingCharacters(in: .whitespaces).split(separator: ":")
+                guard p.count == 2, let h = Int(p[0]), let m = Int(p[1]),
+                      (0...23).contains(h), (0...59).contains(m) else { return nil }
+                return h * 60 + m
+            }
+            if let sm = parseHM(parts[0]), let em = parseHM(parts[1]), sm != em {
+                let quiet = sm < em ? (em - sm) : (24 * 60 - sm + em)
+                activeMin = max(120, 24 * 60 - quiet)
+            }
+        }
+    }
+    let gapMin = min(360, max(30, Int(Double(activeMin) / Double(limit) * 0.65)))
+    if gapMin < 60 {
+        return L("约每 \(gapMin) 分钟", "~\(gapMin)m min gap")
+    }
+    let h = gapMin / 60
+    let m = gapMin % 60
+    if m == 0 {
+        return L("约每 \(h) 小时", "~\(h)h min gap")
+    }
+    return L("约每 \(h) 小时 \(m) 分", "~\(h)h \(m)m gap")
 }
 
 public func localizedProactiveKindBadge(_ raw: String?) -> String? {
@@ -2256,6 +2475,10 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
     public var proactiveScoutPermission: ModelPermission
     public var proactiveScoutFastMode: Bool
     public var proactiveQuietHours: String
+    public var proactiveFocus: String
+    public var proactiveTodaySent: Int
+    public var proactiveLastSentAtMs: Int64
+    public var proactiveLastStatus: String
 
     enum CodingKeys: String, CodingKey {
         case id, name, roleTag, category, model, avatarColor, avatarGlyph, isStarred, statusText, handle, hostId
@@ -2264,6 +2487,7 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
         case memoryUpdatedAt, replyRhythm
         case proactiveMode, proactiveDailyLimit, proactiveScoutProvider, proactiveScoutModel
         case proactiveScoutEffort, proactiveScoutPermission, proactiveScoutFastMode, proactiveQuietHours
+        case proactiveFocus, proactiveTodaySent, proactiveLastSentAtMs, proactiveLastStatus
     }
 
     public init(from decoder: Decoder) throws {
@@ -2323,6 +2547,10 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
         proactiveScoutFastMode = try c.decodeIfPresent(Bool.self, forKey: .proactiveScoutFastMode) ?? false
         let rawQuiet = try c.decodeIfPresent(String.self, forKey: .proactiveQuietHours) ?? ""
         proactiveQuietHours = rawQuiet.isEmpty ? "22:30-08:30" : rawQuiet
+        proactiveFocus = try c.decodeIfPresent(String.self, forKey: .proactiveFocus) ?? ""
+        proactiveTodaySent = try c.decodeIfPresent(Int.self, forKey: .proactiveTodaySent) ?? 0
+        proactiveLastSentAtMs = try c.decodeIfPresent(Int64.self, forKey: .proactiveLastSentAtMs) ?? 0
+        proactiveLastStatus = try c.decodeIfPresent(String.self, forKey: .proactiveLastStatus) ?? ""
     }
 
     public init(
@@ -2362,7 +2590,11 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
         proactiveScoutEffort: ReasoningEffort = .LOW,
         proactiveScoutPermission: ModelPermission = .READ_ONLY,
         proactiveScoutFastMode: Bool = false,
-        proactiveQuietHours: String = "22:30-08:30"
+        proactiveQuietHours: String = "22:30-08:30",
+        proactiveFocus: String = "",
+        proactiveTodaySent: Int = 0,
+        proactiveLastSentAtMs: Int64 = 0,
+        proactiveLastStatus: String = ""
     ) {
         self.id = id
         self.name = name
@@ -2401,6 +2633,10 @@ public struct BotContact: Identifiable, Codable, Equatable, Sendable {
         self.proactiveScoutPermission = proactiveScoutPermission
         self.proactiveScoutFastMode = proactiveScoutFastMode
         self.proactiveQuietHours = proactiveQuietHours.isEmpty ? "22:30-08:30" : proactiveQuietHours
+        self.proactiveFocus = proactiveFocus
+        self.proactiveTodaySent = proactiveTodaySent
+        self.proactiveLastSentAtMs = proactiveLastSentAtMs
+        self.proactiveLastStatus = proactiveLastStatus
     }
 }
 
@@ -3260,13 +3496,66 @@ public enum BotNavEntry: Equatable, Sendable {
     case contacts
 }
 
+public struct NotificationNavigationTarget: Equatable, Sendable {
+    public var targetType: String // "bot" | "session" | "device" | ""
+    public var targetId: String
+    public var topicId: String
+    public var sideChatId: String
+    public var bubbleId: String
+    public var senderId: String
+    public var kind: String
+
+    public init(
+        targetType: String = "",
+        targetId: String = "",
+        topicId: String = "",
+        sideChatId: String = "",
+        bubbleId: String = "",
+        senderId: String = "",
+        kind: String = ""
+    ) {
+        self.targetType = targetType
+        self.targetId = targetId
+        self.topicId = topicId
+        self.sideChatId = sideChatId
+        self.bubbleId = bubbleId
+        self.senderId = senderId
+        self.kind = kind
+    }
+
+    public var isNavigable: Bool {
+        !targetId.isEmpty || targetType == "device" || kind == "deviceApprovalRequired"
+    }
+}
+
 public struct ToastItem: Identifiable, Equatable, Sendable {
     public var id: String
     public var message: String
+    public var senderTitle: String?
+    public var detailBody: String?
+    public var avatarStyle: BotAvatarStyle?
+    public var avatarColor: String?
+    public var fallbackGlyph: String?
+    public var navigationTarget: NotificationNavigationTarget?
 
-    public init(id: String, message: String) {
+    public init(
+        id: String,
+        message: String,
+        senderTitle: String? = nil,
+        detailBody: String? = nil,
+        avatarStyle: BotAvatarStyle? = nil,
+        avatarColor: String? = nil,
+        fallbackGlyph: String? = nil,
+        navigationTarget: NotificationNavigationTarget? = nil
+    ) {
         self.id = id
         self.message = message
+        self.senderTitle = senderTitle
+        self.detailBody = detailBody
+        self.avatarStyle = avatarStyle
+        self.avatarColor = avatarColor
+        self.fallbackGlyph = fallbackGlyph
+        self.navigationTarget = navigationTarget
     }
 }
 
@@ -3390,6 +3679,10 @@ public struct AppState: Codable, Equatable, Sendable {
         get { appLanguageStorage ?? .ZH_CN }
         set { appLanguageStorage = newValue }
     }
+    /// OS dark-mode state captured when the user explicitly chose a manual `.LIGHT`/`.DARK` override.
+    /// When the OS transitions away from this baseline (live, backgrounded, or across restart),
+    /// system appearance takes highest priority and automatically restores `.SYSTEM`.
+    public var themeOverrideSystemIsDark: Bool? = nil
 
     public init(
         activeDockId: String,
@@ -3457,7 +3750,8 @@ public struct AppState: Codable, Equatable, Sendable {
         customProjectSections: [String]? = nil,
         customSessionSections: [String]? = nil,
         midTurnSendMode: MidTurnSendMode = .QUEUE,
-        appLanguage: AppLanguage? = nil
+        appLanguage: AppLanguage? = nil,
+        themeOverrideSystemIsDark: Bool? = nil
     ) {
         self.activeDockId = activeDockId
         self.chatSubPage = chatSubPage
@@ -3525,5 +3819,6 @@ public struct AppState: Codable, Equatable, Sendable {
         self.customSessionSections = customSessionSections
         self.midTurnSendModeStorage = midTurnSendMode
         self.appLanguageStorage = appLanguage
+        self.themeOverrideSystemIsDark = themeOverrideSystemIsDark
     }
 }

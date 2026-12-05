@@ -1,6 +1,6 @@
 [package]
 name = "milo-desktop"
-version = "2.35.8"
+version = "2.35.10"
 edition = "2021"
 description = "Milo native Linux desktop client (Rust + GTK4/Vulkan)"
 
@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 gtk4 = { version = "0.9", features = ["v4_12"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs", "io-util", "process"] }
 tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }

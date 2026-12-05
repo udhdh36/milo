@@ -9,6 +9,8 @@ import com.nexusai.app.model.BotRoleKind
 import com.nexusai.app.model.ModelPermission
 import com.nexusai.app.model.ReasoningEffort
 import com.nexusai.app.model.localizedProactiveKindBadge
+import com.nexusai.app.model.proactiveEffectiveTodaySent
+import com.nexusai.app.model.proactiveEstimatedGapLabel
 import com.nexusai.app.runtime.MiloWireCodec
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.state.BotPersistence
@@ -44,6 +46,10 @@ class BotProactiveAndIntelTest {
             proactiveScoutPermission = ModelPermission.AUTO_EDIT,
             proactiveScoutFastMode = true,
             proactiveQuietHours = "23:00-08:00",
+            proactiveFocus = "关注仓库进展与开源动态",
+            proactiveTodaySent = 3,
+            proactiveLastSentAtMs = System.currentTimeMillis(),
+            proactiveLastStatus = "已发送 · 灵感火花",
         )
         val encodedBot = MiloWireCodec.encodeBot(chief)
         val decodedBot = MiloWireCodec.decodeBot(encodedBot)
@@ -55,6 +61,12 @@ class BotProactiveAndIntelTest {
         assertEquals(ModelPermission.AUTO_EDIT, decodedBot.proactiveScoutPermission)
         assertTrue(decodedBot.proactiveScoutFastMode)
         assertEquals("23:00-08:00", decodedBot.proactiveQuietHours)
+        assertEquals("关注仓库进展与开源动态", decodedBot.proactiveFocus)
+        assertEquals(3, decodedBot.proactiveTodaySent)
+        assertEquals("已发送 · 灵感火花", decodedBot.proactiveLastStatus)
+        assertEquals(3, proactiveEffectiveTodaySent(decodedBot.proactiveTodaySent, decodedBot.proactiveLastSentAtMs))
+        assertEquals(0, proactiveEffectiveTodaySent(3, 1_000L))
+        assertTrue(proactiveEstimatedGapLabel(8, "22:30-08:30").isNotEmpty())
 
         val bubble = BotChatBubble(
             id = "ba_pr_1",
@@ -89,9 +101,12 @@ class BotProactiveAndIntelTest {
         assertEquals(ModelPermission.AUTO_EDIT, loadedBot.proactiveScoutPermission)
         assertTrue(loadedBot.proactiveScoutFastMode)
         assertEquals("23:00-08:00", loadedBot.proactiveQuietHours)
+        assertEquals("关注仓库进展与开源动态", loadedBot.proactiveFocus)
+        assertEquals(3, loadedBot.proactiveTodaySent)
+        assertEquals("已发送 · 灵感火花", loadedBot.proactiveLastStatus)
         assertEquals("serendipity", loaded.second.first().messages.first().proactiveKind)
 
-        // Store updateBotProactiveConfig clamps 1..12 and persists scout effort/permission/fastMode.
+        // Store updateBotProactiveConfig clamps 1..12 and persists scout effort/permission/fastMode/focus.
         val targetId = AppStore.resolveChiefBot()?.id ?: AppStore.bots.first().id
         assertTrue(
             AppStore.updateBotProactiveConfig(
@@ -104,6 +119,7 @@ class BotProactiveAndIntelTest {
                 scoutPermission = ModelPermission.FULL_ACCESS,
                 scoutFastMode = true,
                 quietHours = "OFF",
+                focus = "跟进 PR 风险",
             ),
         )
         val afterUpdate = AppStore.botById(targetId)!!
@@ -114,6 +130,7 @@ class BotProactiveAndIntelTest {
         assertEquals(ModelPermission.FULL_ACCESS, afterUpdate.proactiveScoutPermission)
         assertTrue(afterUpdate.proactiveScoutFastMode)
         assertEquals("OFF", afterUpdate.proactiveQuietHours)
+        assertEquals("跟进 PR 风险", afterUpdate.proactiveFocus)
 
         assertTrue(AppStore.updateBotProactiveConfig(botId = targetId, dailyLimit = 0, scoutModel = ""))
         val afterReset = AppStore.botById(targetId)!!

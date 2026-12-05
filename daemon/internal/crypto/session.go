@@ -309,6 +309,9 @@ func DecodePairingOfferURI(input string) (PairingOffer, error) {
 	if trimmed == "" {
 		return out, ErrInvalidOffer
 	}
+	if u, err := url.Parse(trimmed); err == nil && strings.EqualFold(u.Scheme, "milo") && !strings.EqualFold(u.Host, "pair") {
+		return out, ErrInvalidOffer
+	}
 	encoded := trimmed
 	if idx := strings.Index(trimmed, "#offer="); idx >= 0 {
 		encoded = trimmed[idx+len("#offer="):]

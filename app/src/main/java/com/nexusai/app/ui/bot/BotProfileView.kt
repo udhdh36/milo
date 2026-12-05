@@ -44,6 +44,9 @@ import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloSwitchView
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applyLiquidGlass
 import com.nexusai.app.core.applySoftShadow
@@ -71,6 +74,8 @@ import com.nexusai.app.model.GroupDiscussionMode
 import com.nexusai.app.model.ModelPermission
 import com.nexusai.app.model.ReasoningEffort
 import com.nexusai.app.model.SessionModelConfig
+import com.nexusai.app.model.proactiveEffectiveTodaySent
+import com.nexusai.app.model.proactiveEstimatedGapLabel
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.chat.ChatMarkdownRenderer
 import com.nexusai.app.ui.chat.LeftEdgeShadowView
@@ -99,7 +104,7 @@ class BotProfileView(
         SOUL("这个助手要帮你做什么？", "What should this Bot do?"),
         MODEL_CONFIG("模型与权限", "Model & Permissions"),
         MEMORIES("长期记忆", "Long-Term Memory"),
-        SCHEDULE("主动脉搏与定时", "Proactive & Schedule"),
+        SCHEDULE("主动消息", "Proactive Messages"),
         CHAT_HISTORY("聊天记录", "Chat History"),
         GROUP_MODE("讨论模式", "Discussion Mode");
 
@@ -148,6 +153,8 @@ class BotProfileView(
     private var isEditingMemoryMd: Boolean = false
     private var editingMemoryDraft: String? = null
     private var editingSoulDraft: String? = null
+    private var editingProactiveFocusDraft: String? = null
+    private var isProactiveAdvancedExpanded: Boolean = false
     private var liveMemoryAutoSwitchSync: ((Boolean) -> Unit)? = null
     private var liveHistoryRefresh: (() -> Unit)? = null
     private var isSoulRevealed: Boolean = false
@@ -167,9 +174,9 @@ class BotProfileView(
                 return
             }
             val dtSec = if (heroAnimLastNanos == 0L) {
-                1f / 60f
+                1f / 120f
             } else {
-                ((frameTimeNanos - heroAnimLastNanos) / 1_000_000_000.0).toFloat().coerceIn(0.004f, 0.06f)
+                ((frameTimeNanos - heroAnimLastNanos) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.06f)
             }
             heroAnimLastNanos = frameTimeNanos
             val dr = heroAvatarDrawable
@@ -228,9 +235,9 @@ class BotProfileView(
         get() = currentSection != ProfileSection.OVERVIEW
 
     private val sectionSpring = ChoreographerSpringAnimator(
-        stiffness = 460f,
-        dampingRatio = 0.98f,
-        onUpdate = { pos -> applySectionDepth((pos / 1000f).coerceIn(0f, 1f)) },
+        stiffness = MiloMotion.SPRING_NAV_STIFFNESS,
+        dampingRatio = MiloMotion.SPRING_NAV_DAMPING,
+        onUpdate = { pos -> applySectionDepth((pos / MiloMotion.SPRING_NORM_SCALE).coerceIn(0f, 1f)) },
         onSettle = {
             releaseSectionLayers()
             applySectionSettled()
@@ -278,7 +285,7 @@ class BotProfileView(
     }
 
     private val floatingTopBar = FrameLayout(context).apply {
-        setPadding(dp(14f), dp(10f), dp(14f), dp(6f))
+        setPadding(dp(14f), dp(8f), dp(14f), dp(6f))
         clipChildren = false
         clipToPadding = false
     }
@@ -302,7 +309,6 @@ class BotProfileView(
 
         backBtn.addView(backIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
         backBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             if (!popSubSectionIfNeeded()) {
                 onBack()
             }
@@ -327,7 +333,7 @@ class BotProfileView(
     fun setTopSafeInset(topPx: Int) {
         if (topSafeInsetPx != topPx) {
             topSafeInsetPx = topPx
-            floatingTopBar.setPadding(dp(14f), topPx + dp(10f), dp(14f), dp(6f))
+            floatingTopBar.setPadding(dp(14f), topPx + dp(8f), dp(14f), dp(6f))
             topScrim.layoutParams = (topScrim.layoutParams as LayoutParams).apply {
                 height = topPx + dp(124f)
             }
@@ -361,6 +367,8 @@ class BotProfileView(
         isEditingMemoryMd = false
         editingMemoryDraft = null
         editingSoulDraft = null
+        editingProactiveFocusDraft = null
+        isProactiveAdvancedExpanded = false
         liveMemoryAutoSwitchSync = null
         liveHistoryRefresh = null
         isSoulRevealed = false
@@ -391,6 +399,8 @@ class BotProfileView(
         isEditingMemoryMd = false
         editingMemoryDraft = null
         editingSoulDraft = null
+        editingProactiveFocusDraft = null
+        isProactiveAdvancedExpanded = false
         liveMemoryAutoSwitchSync = null
         liveHistoryRefresh = null
         isMemoryRevealed = false
@@ -479,6 +489,7 @@ class BotProfileView(
             val hasFocusedDetailInput = !botChanged && !themeChanged && detailCol.findFocus() is EditText
             when {
                 hasFocusedDetailInput && detailTarget == ProfileSection.SOUL -> Unit
+                hasFocusedDetailInput && detailTarget == ProfileSection.SCHEDULE -> Unit
                 hasFocusedDetailInput && detailTarget == ProfileSection.MEMORIES && isEditingMemoryMd -> {
                     liveMemoryAutoSwitchSync?.invoke(bot.autoUpdateMemory)
                 }
@@ -655,6 +666,10 @@ class BotProfileView(
         if (section == ProfileSection.SOUL && bot != null) {
             editingSoulDraft = bot.soulPrompt
         }
+        if (section == ProfileSection.SCHEDULE && bot != null) {
+            editingProactiveFocusDraft = bot.proactiveFocus
+            isProactiveAdvancedExpanded = false
+        }
         isPredictiveBackActive = false
         currentSection = section
         activeDetailSection = section
@@ -756,8 +771,8 @@ class BotProfileView(
             clipChildren = false
             clipToPadding = false
             setPadding(dp(20f), dp(20f), dp(20f), dp(20f))
-            background = roundedBg(p.bgSurface, dpF(20f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
-            applySoftShadow(this, 2f)
+            background = roundedBg(p.bgSurface, dpF(MiloRadius.LG), dp(0.5f).coerceAtLeast(1), p.borderStrong)
+            applySoftShadow(this, 2f, p.isDark)
         }
         val idRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -770,12 +785,12 @@ class BotProfileView(
         }
         heroAvatarDrawable = heroDr
         val pokeActionHint = TextView(context).apply {
-            text = L("戳戳头像互动", "Tap avatar to poke")
             textSize = 11.5f
             typeface = fontRegular
-            setTextColor(p.textMuted)
+            setTextColor(p.accent)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
         }
         idRow.addView(
             ImageView(context).apply {
@@ -785,22 +800,21 @@ class BotProfileView(
                     "点按戳一戳 ${bot.name} 表演动作，长按更换形象",
                     "Tap to poke ${bot.name}, long press to change avatar",
                 )
-                setOnClickListener { v ->
-                    HapticsEngine.reactionPopPulse(v)
+                setOnClickListener {
                     val act = heroDr.playRandomFunAction()
                     startHeroAvatarAnim()
-                    pokeActionHint.text = L("「${act.label}」 · 再戳换一个", "\"${act.label}\" · Tap again")
+                    pokeActionHint.text = "「${act.label}」"
                     pokeActionHint.setTextColor(p.accent)
+                    pokeActionHint.visibility = View.VISIBLE
                     heroPokeClearRunnable?.let { removeCallbacks(it) }
                     val clearTask = Runnable {
-                        pokeActionHint.text = L("戳戳头像互动", "Tap avatar to poke")
-                        pokeActionHint.setTextColor(p.textMuted)
+                        pokeActionHint.visibility = View.GONE
                     }
                     heroPokeClearRunnable = clearTask
                     postDelayed(clearTask, 2200L)
                 }
                 setOnLongClickListener { v ->
-                    HapticsEngine.selectionTick(v)
+                    HapticsEngine.longPressActivate(v)
                     BotSheets.showAvatarPickerSheet(context, bot.avatarStyle, bot.avatarColor) { style, color ->
                         AppStore.updateBotAvatar(bot.id, style, color)
                     }
@@ -815,7 +829,6 @@ class BotProfileView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 MonochromeDialog.showTextInput(
                     context = context,
                     title = L("修改助手名称", "Rename Assistant"),
@@ -870,10 +883,6 @@ class BotProfileView(
             gravity = Gravity.CENTER_VERTICAL
         }
         avatarSubRow.addView(
-            pokeActionHint,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
-        )
-        avatarSubRow.addView(
             TextView(context).apply {
                 text = L("换形象", "Avatar")
                 textSize = 11.5f
@@ -883,12 +892,15 @@ class BotProfileView(
                 background = roundedBg(p.bgElevated, dpF(10f), dp(0.5f).coerceAtLeast(1), p.border)
                 contentDescription = L("更换助手头像与颜色", "Change assistant avatar and color")
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     BotSheets.showAvatarPickerSheet(context, bot.avatarStyle, bot.avatarColor) { style, color ->
                         AppStore.updateBotAvatar(bot.id, style, color)
                     }
                 }
             },
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+        )
+        avatarSubRow.addView(
+            pokeActionHint,
             LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
                 marginStart = dp(10f)
             },
@@ -917,7 +929,6 @@ class BotProfileView(
                 setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
                 background = roundedBg(p.textPrimary, dpF(13f))
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     AppStore.openBotMainOrSideChat(bot.id, sideChatId = null, fromProfile = true)
                 }
             },
@@ -934,7 +945,6 @@ class BotProfileView(
                 setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
                 background = roundedBg(p.bgElevated, dpF(13f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     val existingSideCount = AppStore.botConversations
                         .firstOrNull { c -> c.kind != BotConvKind.GROUP && c.botId == bot.id }
                         ?.sideChats
@@ -966,15 +976,14 @@ class BotProfileView(
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16f), dp(15f), dp(14f), dp(15f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     openSubSection(ProfileSection.SOUL)
                 }
             }
             soulRow.addView(
                 TextView(context).apply {
                     text = L(
-                        "点击定义这个助手的角色、职责与做事原则（SOUL.md）…",
-                        "Tap to define this assistant's role, responsibilities & rules (SOUL.md)…",
+                        "点击定义这个助手的角色、职责与做事原则…",
+                        "Tap to define this assistant's role, responsibilities & rules…",
                     )
                     textSize = 15f
                     typeface = fontRegular
@@ -1028,7 +1037,6 @@ class BotProfileView(
                         setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
                         background = roundedBg(p.bgElevated, dpF(9f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             isSoulRevealed = false
                             animateSoulUnveilOnce = false
                             rebuildOverview(bot)
@@ -1047,7 +1055,6 @@ class BotProfileView(
                         setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
                         background = roundedBg(p.accentSoft, dpF(9f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             openSubSection(ProfileSection.SOUL)
                         }
                     },
@@ -1073,19 +1080,9 @@ class BotProfileView(
             )
         }
 
-        // 3. Streamlined Assistant Settings Card (Avatar, Model & Permission, Auto MEMORY.md, Schedule)
+        // 3. Streamlined Assistant Settings Card (Model & Permission, Reply Rhythm, Memory, Schedule)
         addSectionLabel(overviewCol, L("助手配置", "Assistant Settings"))
         val configCard = makeGroupedCard()
-        addNavRow(
-            card = configCard,
-            icon = AppIcon.BOT,
-            title = L("助手头像", "Assistant Avatar"),
-        ) {
-            BotSheets.showAvatarPickerSheet(context, bot.avatarStyle, bot.avatarColor) { style, color ->
-                AppStore.updateBotAvatar(bot.id, style, color)
-            }
-        }
-        configCard.addView(makeDivider(context, p.border, startMarginDp = 56f))
         addNavRow(
             card = configCard,
             icon = AppIcon.SPARKLE,
@@ -1127,14 +1124,14 @@ class BotProfileView(
         configCard.addView(makeDivider(context, p.border, startMarginDp = 56f))
         val proactiveSummary = when {
             bot.proactiveMode != BotProactiveMode.OFF ->
-                L("${bot.proactiveMode.localizedLabel()} · ${bot.proactiveDailyLimit}条/天", "${bot.proactiveMode.localizedLabel()} · ${bot.proactiveDailyLimit}/day")
+                L("每天 ${bot.proactiveDailyLimit} 次", "${bot.proactiveDailyLimit}/day")
             !bot.cronLabel.isNullOrBlank() -> localizeCronPreset(bot.cronLabel)
             else -> L("未开启", "Off")
         }
         addNavRow(
             card = configCard,
             icon = AppIcon.SPARKLE,
-            title = L("主动脉搏与定时", "Proactive & Schedule"),
+            title = L("主动消息", "Proactive Messages"),
             valueLabel = proactiveSummary,
             valueSizeSp = 13.5f,
         ) {
@@ -1213,7 +1210,6 @@ class BotProfileView(
                 setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
                 background = roundedBg(p.accentSoft, dpF(8f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     MonochromeDialog.showTextInput(
                         context = context,
                         title = L("新建旁聊", "New Side Chat"),
@@ -1325,8 +1321,8 @@ class BotProfileView(
                         context = context,
                         title = L("清空聊天记录", "Clear Chat History"),
                         message = L(
-                            "确定清空与「${bot.name}」的全部聊天记录吗？长期记忆（MEMORY.md）将完整保留，不会被清除。",
-                            "Clear all chat history with \"${bot.name}\"? Long-term memory (MEMORY.md) will be kept intact.",
+                            "确定清空与「${bot.name}」的全部聊天记录吗？长期记忆将完整保留。",
+                            "Clear all chat history with \"${bot.name}\"? Long-term memory will be kept.",
                         ),
                         confirmLabel = L("清空", "Clear"),
                     ) {
@@ -1426,7 +1422,6 @@ class BotProfileView(
                             },
                         )
                         col.setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             AppStore.openBotProfile(b.id, fromChat = false)
                         }
                     } else {
@@ -1454,7 +1449,6 @@ class BotProfileView(
                             },
                         )
                         col.setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             BotSheets.showEditGroupMembersSheet(context, conv.id)
                         }
                     }
@@ -1544,7 +1538,6 @@ class BotProfileView(
                 setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
                 background = roundedBg(p.accentSoft, dpF(8f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     MonochromeDialog.showTextInput(
                         context = context,
                         title = L("新建群话题", "New Group Topic"),
@@ -1584,7 +1577,6 @@ class BotProfileView(
                     minimumHeight = dp(52f)
                     setPadding(dp(16f), dp(10f), dp(12f), dp(10f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         AppStore.selectGroupTopic(conv.id, topic.id)
                         onOpenConversation(conv.id)
                     }
@@ -1605,7 +1597,6 @@ class BotProfileView(
                         setPadding(dp(7f), dp(7f), dp(7f), dp(7f))
                         setImageDrawable(AppIconDrawable(AppIcon.EDIT, p.textSecondary, dpF(1.75f)))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             MonochromeDialog.showTextInput(
                                 context = context,
                                 title = L("重命名话题", "Rename Topic"),
@@ -1755,7 +1746,6 @@ class BotProfileView(
             setTextColor(p.accent)
         }
         val openAvatarPicker = { v: View ->
-            HapticsEngine.selectionTick(v)
             BotSheets.showAvatarPickerSheet(context, createBotAvatarStyle, createBotAvatarColor) { style, color ->
                 createBotAvatarStyle = style
                 createBotAvatarColor = color
@@ -1805,8 +1795,8 @@ class BotProfileView(
             EditText(context).apply {
                 if (createBotSoul.isNotEmpty()) setText(createBotSoul)
                 hint = L(
-                    "描述这个助手的身份、职责分工与做事原则（SOUL.md）…",
-                    "Describe this assistant's identity, responsibilities & rules (SOUL.md)…",
+                    "描述这个助手的身份、职责分工与做事原则…",
+                    "Describe this assistant's identity, responsibilities & rules…",
                 )
                 textSize = 15f
                 typeface = fontRegular
@@ -1836,7 +1826,7 @@ class BotProfileView(
         val roleTrack = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(dp(4f), dp(4f), dp(4f), dp(4f))
-            background = roundedBg(p.segmentedTrackBg, dpF(14f))
+            background = roundedBg(p.segmentedTrackBg, dpF(MiloRadius.SEGMENTED_TRACK))
         }
         fun rebuildRoleSegment() {
             roleTrack.removeAllViews()
@@ -1852,7 +1842,6 @@ class BotProfileView(
                         setPadding(dp(8f), dp(9f), dp(8f), dp(9f))
                         background = if (active) roundedBg(p.segmentedActiveBg, dpF(10f)) else null
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             createBotRoleKind = role
                             rebuildRoleSegment()
                         }
@@ -1958,7 +1947,6 @@ class BotProfileView(
                 setTextColor(p.bgSurface)
                 background = roundedBg(p.textPrimary, dpF(15f))
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     hideIme()
                     val customName = createBotName.trim()
                     val cleanSoul = createBotSoul.trim()
@@ -2129,7 +2117,6 @@ class BotProfileView(
                     minimumHeight = dp(54f)
                     setPadding(dp(14f), dp(9f), dp(14f), dp(9f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         if (chosen) {
                             createGroupSelectedIds.remove(bot.id)
                         } else {
@@ -2187,7 +2174,6 @@ class BotProfileView(
             },
         )
         toggleAllBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             val allBots = AppStore.bots.toList()
             if (createGroupSelectedIds.size >= allBots.size) {
                 createGroupSelectedIds.clear()
@@ -2227,7 +2213,6 @@ class BotProfileView(
                 MiloToast.show(context, L("请至少选择 $minMembers 位助手", "Select at least $minMembers assistant(s)"))
                 return@setOnClickListener
             }
-            HapticsEngine.confirmAction(it)
             hideIme()
             val grp = AppStore.createBotGroup(
                 title = createGroupTitle,
@@ -2253,7 +2238,7 @@ class BotProfileView(
             ProfileSection.OVERVIEW -> Unit
 
             ProfileSection.SOUL -> {
-                addSectionLabel(detailCol, L("角色与职责定义 (SOUL.md)", "Role & Responsibilities (SOUL.md)"), topDp = 6f)
+                addSectionLabel(detailCol, L("角色与职责", "Role & Responsibilities"), topDp = 6f)
                 val editorCard = makeGroupedCard().apply {
                     setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
                 }
@@ -2297,7 +2282,6 @@ class BotProfileView(
                         setTextColor(p.bgSurface)
                         background = roundedBg(p.textPrimary, dpF(14f))
                         setOnClickListener {
-                            HapticsEngine.confirmAction(it)
                             AppStore.updateBotSoulPrompt(bot.id, editingSoulDraft.orEmpty())
                             editingSoulDraft = null
                             MiloToast.show(context, L("已保存助手职责", "Saved assistant role"))
@@ -2400,7 +2384,6 @@ class BotProfileView(
                             setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
                             background = roundedBg(p.bgElevated, dpF(8f))
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 isMemoryRevealed = false
                                 animateMemoryUnveilOnce = false
                                 rebuildDetail(bot, ProfileSection.MEMORIES)
@@ -2420,7 +2403,6 @@ class BotProfileView(
                         setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
                         background = roundedBg(p.accentSoft, dpF(8f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             if (!isEditingMemoryMd) {
                                 if (editingMemoryDraft == null) {
                                     editingMemoryDraft = bot.memoryMarkdown
@@ -2485,14 +2467,13 @@ class BotProfileView(
                             setTextColor(p.bgSurface)
                             background = roundedBg(p.textPrimary, dpF(14f))
                             setOnClickListener {
-                                HapticsEngine.confirmAction(it)
                                 hideIme()
                                 isEditingMemoryMd = false
                                 isMemoryRevealed = true
                                 val toSave = editingMemoryDraft ?: bot.memoryMarkdown
                                 editingMemoryDraft = null
                                 AppStore.updateBotMemoryMarkdown(bot.id, toSave)
-                                MiloToast.show(context, L("已保存 MEMORY.md", "Saved MEMORY.md"))
+                                MiloToast.show(context, L("已保存长期记忆", "Saved long-term memory"))
                             }
                         },
                         LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(46f)).apply {
@@ -2515,7 +2496,6 @@ class BotProfileView(
                             setLineSpacing(dpF(4f), 1f)
                             setPadding(0, dp(8f), 0, dp(8f))
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 editingMemoryDraft = L(
                                     "# MEMORY.md\n\n## 偏好与准则\n- ",
                                     "# MEMORY.md\n\n## Preferences & Rules\n- ",
@@ -2576,11 +2556,10 @@ class BotProfileView(
                                 setTextColor(p.bgSurface)
                                 background = roundedBg(p.textPrimary, dpF(14f))
                                 setOnClickListener {
-                                    HapticsEngine.confirmAction(it)
                                     val toSave = editingMemoryDraft ?: bot.memoryMarkdown
                                     editingMemoryDraft = null
                                     AppStore.updateBotMemoryMarkdown(bot.id, toSave)
-                                    MiloToast.show(context, L("已保存 MEMORY.md", "Saved MEMORY.md"))
+                                    MiloToast.show(context, L("已保存长期记忆", "Saved long-term memory"))
                                 }
                             },
                             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(46f)).apply {
@@ -2592,235 +2571,397 @@ class BotProfileView(
             }
 
             ProfileSection.SCHEDULE -> {
-                // 1. CEO / Bot Proactive Pulse Card (Mode, Daily Limit 1..12, Scout Model, Quiet Hours & Preview)
-                addSectionLabel(
-                    detailCol,
-                    if (bot.roleKind == BotRoleKind.DISPATCHER) {
-                        L("CEO 主动脉搏（有用 · 有趣）", "CEO Proactive Pulse (Useful & Fun)")
-                    } else {
-                        L("主动脉搏（有用 · 有趣）", "Proactive Pulse (Useful & Fun)")
-                    },
-                    topDp = 6f,
-                )
-                val pulseModeCard = makeGroupedCard()
-                BotProactiveMode.entries.forEachIndexed { idx, mode ->
-                    if (idx > 0) {
-                        pulseModeCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
-                    }
-                    addSelectionRow(
-                        card = pulseModeCard,
-                        title = mode.localizedLabel(),
-                        subtitle = mode.localizedHint(),
-                        selected = bot.proactiveMode == mode,
-                    ) {
-                        AppStore.updateBotProactiveConfig(bot.id, mode = mode)
-                        MiloToast.show(context, L("主动脉搏：${mode.localizedLabel()}", "Proactive Pulse: ${mode.localizedLabel()}"))
-                    }
-                }
-                detailCol.addView(pulseModeCard)
+                val isProactiveOn = bot.proactiveMode != BotProactiveMode.OFF
+                val todaySent = proactiveEffectiveTodaySent(bot.proactiveTodaySent, bot.proactiveLastSentAtMs)
+                val gapHint = proactiveEstimatedGapLabel(bot.proactiveDailyLimit, bot.proactiveQuietHours)
 
-                if (bot.proactiveMode != BotProactiveMode.OFF) {
-                    // Daily Proactive Message Limit (configurable 1..12)
-                    addSectionLabel(detailCol, L("每日主动条数上限", "Daily Message Limit"))
-                    val limitCard = makeGroupedCard().apply {
-                        setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-                    }
-                    val limitHeader = LinearLayout(context).apply {
+                // 1. Unified Master Card: Switch + Daily Limit + Style + Quiet Hours
+                val masterCard = makeGroupedCard()
+                addSwitchRow(
+                    card = masterCard,
+                    title = L("主动消息", "Proactive Messages"),
+                    checked = isProactiveOn,
+                    minHeightDp = 56f,
+                ) {
+                    val nextMode = if (isProactiveOn) BotProactiveMode.OFF else BotProactiveMode.SMART
+                    AppStore.updateBotProactiveConfig(bot.id, mode = nextMode)
+                    MiloToast.show(
+                        context,
+                        if (nextMode == BotProactiveMode.OFF) L("已关闭主动消息", "Proactive messages off")
+                        else L("已开启主动消息", "Proactive messages on"),
+                    )
+                }
+
+                // Subtle 1-line live status subtitle inside the master card
+                val statusSummary = if (!isProactiveOn) {
+                    L("关闭后仅在你提问时回复", "Replies only when you message")
+                } else {
+                    buildList {
+                        add(L("今日 $todaySent/${bot.proactiveDailyLimit} 次", "Today $todaySent/${bot.proactiveDailyLimit}"))
+                        add(gapHint)
+                        val st = bot.proactiveLastStatus.trim()
+                        if (st.isNotEmpty()) add(MiloL10n.localize(st))
+                    }.joinToString(" · ")
+                }
+                masterCard.addView(
+                    TextView(context).apply {
+                        text = statusSummary
+                        textSize = 13f
+                        typeface = fontRegular
+                        setTextColor(p.textMuted)
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(dp(16f), 0, dp(16f), dp(12f))
+                    },
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+                )
+
+                if (isProactiveOn) {
+                    // Row 2: Daily Limit (clean compact stepper, no redundant chip wall)
+                    masterCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
+                    val limitRow = LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(56f)
+                        setPadding(dp(16f), dp(8f), dp(14f), dp(8f))
                     }
-                    limitHeader.addView(
+                    limitRow.addView(
                         TextView(context).apply {
-                            text = L("当前上限：${bot.proactiveDailyLimit} 条/天", "Current limit: ${bot.proactiveDailyLimit}/day")
-                            textSize = 14.5f
+                            text = L("每日次数", "Daily Limit")
+                            textSize = 15f
                             typeface = fontMedium
                             setTextColor(p.textPrimary)
                         },
                         LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
                     )
+                    val stepper = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = roundedBg(p.bgElevated, dpF(12f), dp(0.5f).coerceAtLeast(1), p.border)
+                        setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
+                    }
                     val minusBtn = TextView(context).apply {
                         text = "−"
                         textSize = 18f
                         typeface = fontSemibold
                         gravity = Gravity.CENTER
-                        setTextColor(p.textPrimary)
-                        background = roundedBg(p.bgElevated, dpF(12f), dp(0.5f).coerceAtLeast(1), p.border)
-                        contentDescription = L("减少每日主动条数", "Decrease daily proactive limit")
+                        setTextColor(if (bot.proactiveDailyLimit <= 1) p.textMuted else p.textPrimary)
+                        background = roundedBg(p.bgSurface, dpF(9f))
+                        contentDescription = L("减少每日主动消息次数", "Decrease daily proactive limit")
+                        isEnabled = bot.proactiveDailyLimit > 1
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             AppStore.updateBotProactiveConfig(bot.id, dailyLimit = (bot.proactiveDailyLimit - 1).coerceAtLeast(1))
                         }
+                    }
+                    val countLabel = TextView(context).apply {
+                        text = L("${bot.proactiveDailyLimit} 次", "${bot.proactiveDailyLimit}/d")
+                        textSize = 14.5f
+                        typeface = fontSemibold
+                        gravity = Gravity.CENTER
+                        setTextColor(p.textPrimary)
+                        setPadding(dp(10f), 0, dp(10f), 0)
                     }
                     val plusBtn = TextView(context).apply {
                         text = "+"
                         textSize = 18f
                         typeface = fontSemibold
                         gravity = Gravity.CENTER
-                        setTextColor(p.textPrimary)
-                        background = roundedBg(p.bgElevated, dpF(12f), dp(0.5f).coerceAtLeast(1), p.border)
-                        contentDescription = L("增加每日主动条数", "Increase daily proactive limit")
+                        setTextColor(if (bot.proactiveDailyLimit >= 12) p.textMuted else p.textPrimary)
+                        background = roundedBg(p.bgSurface, dpF(9f))
+                        contentDescription = L("增加每日主动消息次数", "Increase daily proactive limit")
+                        isEnabled = bot.proactiveDailyLimit < 12
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             AppStore.updateBotProactiveConfig(bot.id, dailyLimit = (bot.proactiveDailyLimit + 1).coerceAtMost(12))
                         }
                     }
-                    limitHeader.addView(minusBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginEnd = dp(8f) })
-                    limitHeader.addView(plusBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)))
-                    limitCard.addView(limitHeader, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                    stepper.addView(minusBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)))
+                    stepper.addView(countLabel, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+                    stepper.addView(plusBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)))
+                    limitRow.addView(stepper, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+                    masterCard.addView(limitRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
-                    val quickChipRow = LinearLayout(context).apply {
+                    // Row 3: Content Scope (clean 2-way segmented control: Smart vs Important)
+                    masterCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
+                    val styleRow = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(56f)
+                        setPadding(dp(16f), dp(8f), dp(14f), dp(8f))
+                    }
+                    styleRow.addView(
+                        TextView(context).apply {
+                            text = L("内容范围", "Content")
+                            textSize = 15f
+                            typeface = fontMedium
+                            setTextColor(p.textPrimary)
+                        },
+                        LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                    val segTrack = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        setPadding(dp(3f), dp(3f), dp(3f), dp(3f))
+                        background = roundedBg(p.segmentedTrackBg, dpF(MiloRadius.SEGMENTED_TRACK))
+                    }
+                    listOf(BotProactiveMode.SMART, BotProactiveMode.IMPORTANT_ONLY).forEach { m ->
+                        val active = bot.proactiveMode == m
+                        segTrack.addView(
+                            TextView(context).apply {
+                                text = m.localizedLabel()
+                                textSize = 13.5f
+                                typeface = if (active) fontSemibold else fontRegular
+                                gravity = Gravity.CENTER
+                                setTextColor(if (active) p.textPrimary else p.textSecondary)
+                                setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
+                                background = if (active) roundedBg(p.segmentedActiveBg, dpF(MiloRadius.SM)) else null
+                                contentDescription = L("切换主动消息为${m.localizedLabel()}", "Switch proactive content to ${m.localizedLabel()}")
+                                setOnClickListener {
+                                    AppStore.updateBotProactiveConfig(bot.id, mode = m)
+                                }
+                            },
+                            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(36f)),
+                        )
+                    }
+                    styleRow.addView(segTrack, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+                    masterCard.addView(styleRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+                    // Row 4: Quiet Hours (single compact tappable row opening clean bottom sheet)
+                    masterCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
+                    val quietDisplay = if (bot.proactiveQuietHours.equals("OFF", ignoreCase = true)) {
+                        L("关闭", "Off")
+                    } else {
+                        bot.proactiveQuietHours.replace("-", "–")
+                    }
+                    addNavRow(
+                        card = masterCard,
+                        icon = AppIcon.CLOCK,
+                        title = L("免打扰", "Quiet Hours"),
+                        valueLabel = quietDisplay,
+                        valueSizeSp = 14f,
+                    ) {
+                        BotSheets.showProactiveQuietHoursSheet(context, bot.proactiveQuietHours) { chosen ->
+                            AppStore.updateBotProactiveConfig(bot.id, quietHours = chosen)
+                        }
+                    }
+                }
+                detailCol.addView(
+                    masterCard,
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(8f)
+                    },
+                )
+
+                if (isProactiveOn) {
+                    // 2. Concise Focus Card (what topics the user actually wants proactively)
+                    val focusCard = makeGroupedCard().apply {
+                        setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
+                    }
+                    val focusHeader = LinearLayout(context).apply {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                     }
-                    listOf(1, 2, 3, 5, 8).forEachIndexed { idx, cnt ->
-                        val active = bot.proactiveDailyLimit == cnt
-                        quickChipRow.addView(
-                            TextView(context).apply {
-                                text = L("${cnt}条", "$cnt")
-                                textSize = 13.5f
-                                typeface = if (active) fontSemibold else fontMedium
-                                gravity = Gravity.CENTER
-                                setTextColor(if (active) p.bgSurface else p.textSecondary)
-                                background = roundedBg(if (active) p.textPrimary else p.bgElevated, dpF(12f))
-                                contentDescription = L("设置每日最多 $cnt 条主动消息", "Set daily limit to $cnt")
-                                setOnClickListener {
-                                    HapticsEngine.selectionTick(it)
-                                    AppStore.updateBotProactiveConfig(bot.id, dailyLimit = cnt)
+                    focusHeader.addView(
+                        TextView(context).apply {
+                            text = L("关注方向（选填）", "Topics to Watch (Optional)")
+                            textSize = 14f
+                            typeface = fontMedium
+                            setTextColor(p.textSecondary)
+                        },
+                        LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+                    )
+                    val currentFocusDraft = editingProactiveFocusDraft ?: bot.proactiveFocus
+                    val saveFocusBtn = TextView(context).apply {
+                        text = L("保存", "Save")
+                        textSize = 13.5f
+                        typeface = fontSemibold
+                        gravity = Gravity.CENTER
+                        setTextColor(p.bgSurface)
+                        setPadding(dp(14f), dp(6f), dp(14f), dp(6f))
+                        background = roundedBg(p.textPrimary, dpF(10f))
+                        visibility = if (currentFocusDraft.trim() != bot.proactiveFocus.trim()) View.VISIBLE else View.GONE
+                        contentDescription = L("保存主动消息关注方向", "Save proactive focus topics")
+                    }
+                    focusHeader.addView(saveFocusBtn, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(32f)))
+                    focusCard.addView(
+                        focusHeader,
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                            bottomMargin = dp(8f)
+                        },
+                    )
+                    val focusEdit = EditText(context).apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            isAutoHandwritingEnabled = false
+                        }
+                        setText(currentFocusDraft)
+                        setSelection(text?.length ?: 0)
+                        hint = L("例如：仓库进展、AI 开源动态、未收尾待办…（留空自动判断）", "e.g. repo progress, AI news, open tasks…")
+                        textSize = 14.5f
+                        typeface = fontRegular
+                        setTextColor(p.textPrimary)
+                        setHintTextColor(p.textMuted)
+                        minLines = 2
+                        maxLines = 4
+                        gravity = Gravity.TOP or Gravity.START
+                        setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                        background = roundedBg(p.bgElevated, dpF(12f), dp(0.5f).coerceAtLeast(1), p.border)
+                        addTextChangedListener(
+                            object : TextWatcher {
+                                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+                                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+                                override fun afterTextChanged(s: Editable?) {
+                                    val txt = s?.toString().orEmpty()
+                                    editingProactiveFocusDraft = txt
+                                    saveFocusBtn.visibility = if (txt.trim() != bot.proactiveFocus.trim()) View.VISIBLE else View.GONE
                                 }
-                            },
-                            LinearLayout.LayoutParams(0, dp(40f), 1f).apply {
-                                if (idx > 0) marginStart = dp(6f)
                             },
                         )
                     }
-                    limitCard.addView(
-                        quickChipRow,
-                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                            topMargin = dp(10f)
-                        },
-                    )
-                    detailCol.addView(limitCard)
-
-                    // Scout Model Selector (Session-style card: Permission + Effort/Fast + Auto Fast + Provider Tabs + Models)
-                    addSectionLabel(detailCol, L("后台侦察模型、推理与权限（Scout）", "Scout Model, Reasoning & Permissions"))
-                    detailCol.addView(
-                        ModelSelectorSheet.buildEmbeddedScoutCard(
-                            context = context,
-                            currentScoutProvider = bot.proactiveScoutProvider,
-                            currentScoutModel = bot.proactiveScoutModel,
-                            currentScoutEffort = bot.proactiveScoutEffort,
-                            currentScoutPermission = bot.proactiveScoutPermission,
-                            currentScoutFastMode = bot.proactiveScoutFastMode,
-                            fallbackProvider = bot.providerName,
-                        ) { scoutProv, scoutMdl, scoutEff, scoutPerm, scoutFast ->
-                            AppStore.updateBotProactiveConfig(
-                                bot.id,
-                                scoutProvider = scoutProv,
-                                scoutModel = scoutMdl,
-                                scoutEffort = scoutEff,
-                                scoutPermission = scoutPerm,
-                                scoutFastMode = scoutFast,
-                            )
-                        },
-                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
-                    )
-
-                    // Quiet Hours Presets
-                    addSectionLabel(detailCol, L("免打扰时段", "Quiet Hours"))
-                    val quietCard = makeGroupedCard()
-                    val quietOptions = listOf(
-                        "22:30-08:30" to "22:30–08:30",
-                        "23:00-08:00" to "23:00–08:00",
-                        "00:00-07:00" to "00:00–07:00",
-                        "OFF" to L("不免打扰", "Off"),
-                    )
-                    quietOptions.forEachIndexed { idx, (valStr, titleStr) ->
-                        if (idx > 0) {
-                            quietCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
-                        }
-                        addSelectionRow(
-                            card = quietCard,
-                            title = titleStr,
-                            selected = bot.proactiveQuietHours.equals(valStr, ignoreCase = true),
-                        ) {
-                            AppStore.updateBotProactiveConfig(bot.id, quietHours = valStr)
-                        }
+                    saveFocusBtn.setOnClickListener {
+                        val toSave = focusEdit.text?.toString().orEmpty().trim()
+                        editingProactiveFocusDraft = toSave
+                        hideIme()
+                        focusEdit.clearFocus()
+                        AppStore.updateBotProactiveConfig(bot.id, focus = toSave)
+                        MiloToast.show(context, L("已保存关注方向", "Saved focus topics"))
                     }
-                    detailCol.addView(quietCard)
+                    focusCard.addView(focusEdit, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+                    detailCol.addView(
+                        focusCard,
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = dp(12f)
+                        },
+                    )
 
-                    // Preview Trigger Button
+                    // 3. Clean Preview Trigger Button
                     detailCol.addView(
                         TextView(context).apply {
-                            text = L("立刻试发一条主动消息", "Preview Proactive Message Now")
+                            text = L("立即试发一条", "Send a Preview Now")
                             textSize = 15f
-                            typeface = fontMedium
+                            typeface = fontSemibold
                             gravity = Gravity.CENTER
                             minimumHeight = dp(46f)
                             setTextColor(p.bgSurface)
                             background = roundedBg(p.textPrimary, dpF(14f))
-                            contentDescription = L("立刻触发一轮主动脉搏侦察并试发消息", "Trigger proactive pulse preview now")
+                            contentDescription = L("立即试发一条主动消息", "Send a proactive preview message now")
                             setOnClickListener {
-                                HapticsEngine.confirmAction(it)
                                 AppStore.triggerBotProactivePulse(bot.id)
-                                MiloToast.show(context, L("已触发一轮主动脉搏侦察，高价值发现将直接推送到对话", "Triggered proactive pulse check"))
                             }
                         },
                         LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(46f)).apply {
-                            topMargin = dp(14f)
-                            bottomMargin = dp(8f)
+                            topMargin = dp(12f)
                         },
                     )
                 }
 
-                // 2. Existing Explicit Scheduled Reports
-                val isEnabled = !bot.cronLabel.isNullOrBlank()
-                addSectionLabel(detailCol, L("显式定时汇报", "Scheduled Reports"), topDp = 14f)
-                val toggleCard = makeGroupedCard()
-                addSwitchRow(
-                    card = toggleCard,
-                    title = L("定时汇报", "Scheduled Reports"),
-                    checked = isEnabled,
-                ) {
-                    val nextCron = if (isEnabled) "" else "每天 18:00 日终总结"
-                    AppStore.updateBotProfileConfig(bot.id, cronLabel = nextCron)
-                    MiloToast.show(
-                        context,
-                        if (nextCron.isEmpty()) {
-                            L("已关闭定时汇报", "Scheduled reports disabled")
-                        } else {
-                            L("已开启：$nextCron", "Enabled: ${localizeCronPreset(nextCron)}")
-                        },
-                    )
-                }
-                detailCol.addView(toggleCard)
-
-                if (isEnabled) {
-                    addSectionLabel(detailCol, L("推送频率", "Schedule"))
-                    val presets = buildList {
-                        add("每天 09:30 晨间简报")
-                        add("每天 18:00 日终总结")
-                        add("每 4 小时健康巡检")
-                        add("工作日 09:30 晨间拆解")
-                        val custom = bot.cronLabel?.trim().orEmpty()
-                        if (custom.isNotEmpty() && custom !in this) {
-                            add(custom)
-                        }
+                // 4. Collapsed Advanced Card (Scout Model Sheet + Scheduled Reports)
+                val scoutSummary = bot.proactiveScoutModel.ifBlank { L("自动轻量", "Auto Fast") }
+                val cronEnabled = !bot.cronLabel.isNullOrBlank()
+                val cronSummary = if (cronEnabled) localizeCronPreset(bot.cronLabel!!) else L("定时关", "Schedule off")
+                val advCard = makeGroupedCard()
+                val advToggleRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(52f)
+                    setPadding(dp(16f), dp(12f), dp(14f), dp(12f))
+                    contentDescription = L("展开或收起高级选项", "Toggle advanced options")
+                    setOnClickListener {
+                        isProactiveAdvancedExpanded = !isProactiveAdvancedExpanded
+                        rebuildDetail(bot, ProfileSection.SCHEDULE)
                     }
-                    val presetsCard = makeGroupedCard()
-                    presets.forEachIndexed { idx, preset ->
-                        if (idx > 0) {
-                            presetsCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
-                        }
-                        addSelectionRow(
-                            card = presetsCard,
-                            title = localizeCronPreset(preset),
-                            selected = preset == bot.cronLabel,
+                }
+                advToggleRow.addView(
+                    TextView(context).apply {
+                        text = L("高级选项", "Advanced")
+                        textSize = 15f
+                        typeface = fontMedium
+                        setTextColor(p.textPrimary)
+                    },
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+                )
+                advToggleRow.addView(
+                    TextView(context).apply {
+                        text = if (isProactiveOn) "$scoutSummary · $cronSummary" else cronSummary
+                        textSize = 13.5f
+                        typeface = fontRegular
+                        setTextColor(p.textMuted)
+                        gravity = Gravity.END
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                        setPadding(dp(10f), 0, dp(6f), 0)
+                    },
+                    LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
+                )
+                advToggleRow.addView(
+                    ImageView(context).apply {
+                        setImageDrawable(
+                            AppIconDrawable(
+                                if (isProactiveAdvancedExpanded) AppIcon.CHEVRON_DOWN else AppIcon.CHEVRON_RIGHT,
+                                p.textMuted,
+                                dpF(1.85f),
+                            ),
+                        )
+                    },
+                    LinearLayout.LayoutParams(dp(15f), dp(15f)),
+                )
+                advCard.addView(advToggleRow, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+
+                if (isProactiveAdvancedExpanded) {
+                    if (isProactiveOn) {
+                        advCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
+                        addNavRow(
+                            card = advCard,
+                            icon = AppIcon.SPARKLE,
+                            title = L("后台侦察模型", "Scout Model"),
+                            valueLabel = scoutSummary,
+                            valueSizeSp = 13.5f,
                         ) {
-                            AppStore.updateBotProfileConfig(bot.id, cronLabel = preset)
+                            BotSheets.showProactiveScoutModelSheet(context, bot) { scoutProv, scoutMdl, scoutEff, scoutPerm, scoutFast ->
+                                AppStore.updateBotProactiveConfig(
+                                    bot.id,
+                                    scoutProvider = scoutProv,
+                                    scoutModel = scoutMdl,
+                                    scoutEffort = scoutEff,
+                                    scoutPermission = scoutPerm,
+                                    scoutFastMode = scoutFast,
+                                )
+                            }
                         }
                     }
-                    detailCol.addView(presetsCard)
+                    advCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
+                    addSwitchRow(
+                        card = advCard,
+                        title = L("固定定时汇报", "Scheduled Reports"),
+                        checked = cronEnabled,
+                        minHeightDp = 52f,
+                    ) {
+                        val nextCron = if (cronEnabled) "" else "每天 18:00 日终总结"
+                        AppStore.updateBotProfileConfig(bot.id, cronLabel = nextCron)
+                        MiloToast.show(
+                            context,
+                            if (nextCron.isEmpty()) L("已关闭定时汇报", "Scheduled reports disabled")
+                            else L("已开启：${localizeCronPreset(nextCron)}", "Enabled: ${localizeCronPreset(nextCron)}"),
+                        )
+                    }
+                    if (cronEnabled) {
+                        advCard.addView(makeDivider(context, p.border, startMarginDp = 16f))
+                        addNavRow(
+                            card = advCard,
+                            icon = AppIcon.CLOCK,
+                            title = L("推送频率", "Schedule"),
+                            valueLabel = localizeCronPreset(bot.cronLabel!!),
+                            valueSizeSp = 13.5f,
+                        ) {
+                            BotSheets.showCronPresetSheet(context, bot.cronLabel) { preset ->
+                                AppStore.updateBotProfileConfig(bot.id, cronLabel = preset)
+                            }
+                        }
+                    }
                 }
+                detailCol.addView(
+                    advCard,
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(12f)
+                    },
+                )
             }
 
             ProfileSection.CHAT_HISTORY -> {
@@ -2900,7 +3041,6 @@ class BotProfileView(
             )
         }
         clearBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             searchInput.setText("")
         }
         searchBox.addView(searchInput, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -3033,7 +3173,6 @@ class BotProfileView(
                     roundedBg(p.bgSurface, dpF(16f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
                 }
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onTap()
                 }
             }
@@ -3210,7 +3349,6 @@ class BotProfileView(
                             setTextColor(p.accent)
                             setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 resultsLimit += 80
                                 renderResults()
                             }
@@ -3246,7 +3384,6 @@ class BotProfileView(
             setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
             contentDescription = L("定位到 ${item.senderName} 的消息", "Jump to $displaySender's message")
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 hideIme()
                 onOpenConversationAtMessage(item.conversationId, item.bubble.id, item.topicId)
             }
@@ -3344,7 +3481,6 @@ class BotProfileView(
                     background = roundedBg(p.bgElevated, thumbRadius, dp(0.5f).coerceAtLeast(1), p.borderStrong)
                     contentDescription = L("查看 ${att.name}", "View ${att.name}")
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         hideIme()
                         AttachmentMediaPreview.showFullScreenViewer(context, visualAtts, idx)
                     }
@@ -3478,7 +3614,6 @@ class BotProfileView(
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     onReveal()
                 }
             }
@@ -3626,7 +3761,6 @@ class BotProfileView(
             minimumHeight = dp(52f)
             setPadding(dp(16f), dp(13f), dp(14f), dp(13f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 onClick()
             }
         }
@@ -3689,7 +3823,6 @@ class BotProfileView(
             minimumHeight = dp(52f)
             setPadding(dp(16f), dp(10f), dp(12f), dp(10f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 onTap()
             }
         }
@@ -3740,11 +3873,10 @@ class BotProfileView(
             trailingActions = {
                 addView(
                     ImageView(context).apply {
-                        setPadding(dp(7f), dp(7f), dp(7f), dp(7f))
+                        setPadding(dp(13f), dp(13f), dp(13f), dp(13f))
                         contentDescription = L("重命名旁聊", "Rename side chat")
                         setImageDrawable(AppIconDrawable(AppIcon.EDIT, p.textSecondary, dpF(1.75f)))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             MonochromeDialog.showTextInput(
                                 context = context,
                                 title = L("重命名旁聊", "Rename Side Chat"),
@@ -3756,11 +3888,11 @@ class BotProfileView(
                             }
                         }
                     },
-                    LinearLayout.LayoutParams(dp(30f), dp(30f)),
+                    LinearLayout.LayoutParams(dp(44f), dp(44f)),
                 )
                 addView(
                     ImageView(context).apply {
-                        setPadding(dp(7f), dp(7f), dp(7f), dp(7f))
+                        setPadding(dp(13f), dp(13f), dp(13f), dp(13f))
                         contentDescription = L("删除旁聊", "Delete side chat")
                         setImageDrawable(AppIconDrawable(AppIcon.TRASH, p.danger, dpF(1.75f)))
                         setOnClickListener {
@@ -3778,7 +3910,7 @@ class BotProfileView(
                             }
                         }
                     },
-                    LinearLayout.LayoutParams(dp(30f), dp(30f)).apply { marginStart = dp(2f) },
+                    LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginStart = dp(8f) },
                 )
             },
         )
@@ -3800,7 +3932,6 @@ class BotProfileView(
             minimumHeight = dp(54f)
             setPadding(dp(16f), dp(13f), dp(16f), dp(13f))
             setOnClickListener {
-                HapticsEngine.confirmAction(it)
                 onClick()
             }
         }
@@ -3857,15 +3988,19 @@ class BotProfileView(
         onToggle: () -> Unit,
     ) {
         val p = AppStore.palette
+        val switchView = MiloSwitchView(context).apply {
+            applyPalette(p)
+            setChecked(checked, animate = false)
+            isClickable = false
+            isFocusable = false
+        }
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(minHeightDp)
             setPadding(dp(16f), dp(11f), dp(16f), dp(11f))
             setOnClickListener {
-                if (AppStore.hapticsEnabled) {
-                    if (!checked) HapticsEngine.confirmAction(it) else HapticsEngine.selectionTick(it)
-                }
+                switchView.setChecked(!switchView.isChecked, animate = true)
                 onToggle()
             }
         }
@@ -3884,33 +4019,11 @@ class BotProfileView(
             },
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
         )
-        row.addView(buildTogglePill(checked))
-        card.addView(row)
-    }
-
-    private fun buildTogglePill(checked: Boolean): View {
-        val p = AppStore.palette
-        val track = FrameLayout(context).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(44f), dp(26f)).apply { marginStart = dp(12f) }
-            background = roundedBg(
-                fillColor = if (checked) p.accent else p.segmentedTrackBg,
-                radiusPx = dpF(13f),
-            )
-        }
-        val thumb = View(context).apply {
-            background = roundedBg(
-                fillColor = if (checked) p.onAccent else p.textMuted,
-                radiusPx = dpF(10f),
-            )
-            translationX = if (checked) dpF(18f) else 0f
-        }
-        track.addView(
-            thumb,
-            FrameLayout.LayoutParams(dp(20f), dp(20f), Gravity.START or Gravity.CENTER_VERTICAL).apply {
-                marginStart = dp(3f)
-            },
+        row.addView(
+            switchView,
+            LinearLayout.LayoutParams(dp(44f), dp(26f)).apply { marginStart = dp(12f) },
         )
-        return track
+        card.addView(row)
     }
 
     private fun hideIme() {
@@ -3956,7 +4069,7 @@ private class FrostedVeilBackdropView(
     private val glossPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val bandPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = if (isDark) 0x2EFFFFFF else 0x1D0F0F12
+        color = if (isDark) 0x2EFFFFFF else 0x1D0D0D0D
         maskFilter = BlurMaskFilter(context.dpF(6f), BlurMaskFilter.Blur.NORMAL)
     }
     private val rimPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -3978,9 +4091,9 @@ private class FrostedVeilBackdropView(
             wf * 0.25f,
             hf,
             if (isDark) {
-                intArrayOf(0xEB1A1B23.toInt(), 0xDB14151C.toInt(), 0xEA1C1D26.toInt())
+                intArrayOf(0xEB1A1A1A.toInt(), 0xDB171717.toInt(), 0xEA1F1F1F.toInt())
             } else {
-                intArrayOf(0xECFFFFFF.toInt(), 0xDAEBF0F7.toInt(), 0xE8F6F8FC.toInt())
+                intArrayOf(0xECFFFFFF.toInt(), 0xDAF3F3F3.toInt(), 0xE8F9F9F9.toInt())
             },
             floatArrayOf(0f, 0.52f, 1f),
             Shader.TileMode.CLAMP,

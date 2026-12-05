@@ -1,6 +1,7 @@
 package com.nexusai.app.ui.bot
 
 import android.content.Context
+import android.database.ContentObserver
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.os.Handler
@@ -16,7 +17,6 @@ import android.widget.TextView
 import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.applySoftShadow
@@ -31,8 +31,72 @@ import java.util.Locale
 import kotlin.math.max
 import kotlin.math.sin
 
+private object ReduceMotionCache {
+    @Volatile
+    private var cachedValue: Boolean = false
+
+    @Volatile
+    private var lastRefreshNs: Long = 0L
+
+    @Volatile
+    private var observerRegistered: Boolean = false
+
+    private val lock = Any()
+    private const val FALLBACK_TTL_NS = 30_000_000_000L
+
+    fun isEnabled(context: Context): Boolean {
+        if (observerRegistered && lastRefreshNs > 0L) {
+            return cachedValue
+        }
+        val nowNs = System.nanoTime()
+        if (lastRefreshNs > 0L && (nowNs - lastRefreshNs) in 0L until FALLBACK_TTL_NS) {
+            return cachedValue
+        }
+        return refreshAndRegister(context, nowNs)
+    }
+
+    private fun readSystemValue(context: Context): Boolean = try {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun refreshAndRegister(context: Context, nowNs: Long): Boolean {
+        val appCtx = context.applicationContext ?: context
+        val value = readSystemValue(appCtx)
+        cachedValue = value
+        lastRefreshNs = if (nowNs == 0L) 1L else nowNs
+        if (!observerRegistered) {
+            synchronized(lock) {
+                if (!observerRegistered) {
+                    try {
+                        val uri = Settings.Global.getUriFor(Settings.Global.ANIMATOR_DURATION_SCALE)
+                        val resolver = appCtx.contentResolver
+                        if (uri != null && resolver != null) {
+                            val looper = Looper.getMainLooper()
+                            val handler = if (looper != null) Handler(looper) else null
+                            val observer = object : ContentObserver(handler) {
+                                override fun onChange(selfChange: Boolean) {
+                                    cachedValue = readSystemValue(appCtx)
+                                    val t = System.nanoTime()
+                                    lastRefreshNs = if (t == 0L) 1L else t
+                                }
+                            }
+                            resolver.registerContentObserver(uri, false, observer)
+                            observerRegistered = true
+                        }
+                    } catch (_: Throwable) {
+                        // Keep TTL fallback in tests or restricted contexts
+                    }
+                }
+            }
+        }
+        return value
+    }
+}
+
 internal fun isReduceMotionEnabled(context: Context): Boolean = try {
-    Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f
+    ReduceMotionCache.isEnabled(context)
 } catch (_: Throwable) {
     false
 }
@@ -82,7 +146,7 @@ internal class BotTypingDotsView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        startAnim()
+        if (isShown) startAnim()
     }
 
     override fun onDetachedFromWindow() {
@@ -92,7 +156,16 @@ internal class BotTypingDotsView(
 
     override fun onVisibilityChanged(changedView: View, visibility: Int) {
         super.onVisibilityChanged(changedView, visibility)
-        if (visibility == VISIBLE && isAttachedToWindow) {
+        if (visibility == VISIBLE && isShown && isAttachedToWindow) {
+            startAnim()
+        } else {
+            stopAnim()
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE && isShown && isAttachedToWindow) {
             startAnim()
         } else {
             stopAnim()
@@ -100,7 +173,7 @@ internal class BotTypingDotsView(
     }
 
     private fun startAnim() {
-        if (running || isReduceMotionEnabled(context)) return
+        if (running || !isShown || isReduceMotionEnabled(context)) return
         running = true
         startNanos = 0L
         Choreographer.getInstance().postFrameCallback(this)
@@ -113,7 +186,10 @@ internal class BotTypingDotsView(
     }
 
     override fun doFrame(frameTimeNanos: Long) {
-        if (!running || !isAttachedToWindow) return
+        if (!running || !isAttachedToWindow || !isShown || isReduceMotionEnabled(context)) {
+            running = false
+            return
+        }
         if (startNanos == 0L) startNanos = frameTimeNanos
         elapsedSec = (frameTimeNanos - startNanos) / 1_000_000_000.0
         invalidate()
@@ -185,7 +261,7 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
     private val tickRunnable = object : Runnable {
         override fun run() {
             tickScheduled = false
-            if (!isAttachedToWindow) return
+            if (!isAttachedToWindow || !isShown) return
             refreshStageVisuals()
             scheduleTick()
         }
@@ -218,7 +294,6 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
         )
         setOnClickListener { v ->
             if (boundCanExpand) {
-                HapticsEngine.selectionTick(v)
                 onToggleTrace?.invoke()
             }
         }
@@ -321,7 +396,7 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
     }
 
     private fun scheduleTick() {
-        if (tickScheduled || !isAttachedToWindow) return
+        if (tickScheduled || !isAttachedToWindow || !isShown) return
         tickScheduled = true
         tickHandler.postDelayed(tickRunnable, 250L)
     }
@@ -335,7 +410,29 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         refreshStageVisuals()
-        scheduleTick()
+        if (isShown) scheduleTick()
+    }
+
+    override fun onVisibilityChanged(changedView: View, visibility: Int) {
+        super.onVisibilityChanged(changedView, visibility)
+        if (visibility == VISIBLE && isShown && isAttachedToWindow) {
+            refreshStageVisuals()
+            scheduleTick()
+        } else {
+            tickScheduled = false
+            tickHandler.removeCallbacks(tickRunnable)
+        }
+    }
+
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (visibility == VISIBLE && isShown && isAttachedToWindow) {
+            refreshStageVisuals()
+            scheduleTick()
+        } else {
+            tickScheduled = false
+            tickHandler.removeCallbacks(tickRunnable)
+        }
     }
 
     override fun onDetachedFromWindow() {

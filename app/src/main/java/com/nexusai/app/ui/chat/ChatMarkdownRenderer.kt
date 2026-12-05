@@ -50,15 +50,14 @@ import android.widget.ProgressBar
 import android.widget.TableLayout
 import android.widget.TableRow
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.widget.AppCompatTextView
 import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.AttachmentMediaPreview
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.core.applyReadableBodyStyle
 import com.nexusai.app.core.dp
@@ -72,6 +71,7 @@ import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.ComposerAttachment
 import com.nexusai.app.model.resolveThemeAccentColor
 import com.nexusai.app.state.AppStore
+import com.nexusai.app.ui.components.MiloToast
 import kotlin.math.hypot
 import kotlin.math.roundToInt
 
@@ -141,9 +141,28 @@ object ChatMarkdownRenderer {
     )
     private val numberRegex = Regex("""\b\d+(?:\.\d+)?[fFlL]?\b""")
     private val typeRegex = Regex("""\b[A-Z][A-Za-z0-9_]{1,}\b""")
+    private val stripCodeFenceRegex = Regex("""```[A-Za-z0-9_+-]*\n?""")
+    private val stripLinkRegex = Regex(
+        """\[([^\]\n]+)\]\((?:<[^>\n]+>|(?:https?://|file:///|conversation://|/v1/attachments/|/(?:Users|home|var|tmp|opt|etc|Volumes)/)[^\s)]+)\)""",
+    )
+    private val trailingLineColRegex = Regex(":\\d+(?::\\d+)?$")
 
     private const val PROSE_LINE_SPACING_EXTRA_DP = 6.2f
     private const val MAX_PILL_INLINE_CODE_LEN = 26
+    private const val STREAM_CODE_HIGHLIGHT_THROTTLE_MS = 150L
+
+    internal fun countLines(text: String): Int {
+        if (text.isEmpty()) return 1
+        var lines = 1
+        var idx = text.indexOf('\n')
+        while (idx >= 0) {
+            lines++
+            idx = text.indexOf('\n', idx + 1)
+        }
+        return lines
+    }
+
+    private val orderedMarkerMeasurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
 
     private fun countIndentLevel(rawLine: String): Int {
         var spaces = 0
@@ -166,17 +185,41 @@ object ChatMarkdownRenderer {
     private fun countCodeFences(text: String): Int {
         var count = 0
         var idx = 0
-        while (idx < text.length) {
-            val lineEnd = text.indexOf('\n', idx).let { if (it < 0) text.length else it }
-            val trimmed = text.substring(idx, lineEnd).trimStart()
-            if (trimmed.startsWith("```")) count++
-            idx = lineEnd + 1
+        val len = text.length
+        while (idx < len) {
+            var lineStart = idx
+            while (lineStart < len && (text[lineStart] == ' ' || text[lineStart] == '\t')) lineStart++
+            if (lineStart + 2 < len && text[lineStart] == '`' && text[lineStart + 1] == '`' && text[lineStart + 2] == '`') {
+                count++
+            }
+            val nextNl = text.indexOf('\n', lineStart)
+            if (nextNl < 0) break
+            idx = nextNl + 1
         }
         return count
     }
 
+    /** Returns the start offset of the final code fence line in [text], or -1 if none exists. */
+    private fun findLastCodeFenceLineStart(text: String): Int {
+        var lastFenceLineStart = -1
+        var idx = 0
+        val len = text.length
+        while (idx < len) {
+            val rawLineStart = idx
+            var s = idx
+            while (s < len && (text[s] == ' ' || text[s] == '\t')) s++
+            if (s + 2 < len && text[s] == '`' && text[s + 1] == '`' && text[s + 2] == '`') {
+                lastFenceLineStart = rawLineStart
+            }
+            val nextNl = text.indexOf('\n', s)
+            if (nextNl < 0) break
+            idx = nextNl + 1
+        }
+        return lastFenceLineStart
+    }
+
     fun tokenizeBlocks(markdown: String): List<MdBlock> {
-        val normalized = markdown.replace("\r\n", "\n").trim()
+        val normalized = if (markdown.indexOf('\r') >= 0) markdown.replace("\r\n", "\n").trim() else markdown.trim()
         if (normalized.isEmpty()) return emptyList()
         blockCache[normalized]?.let { return it }
 
@@ -196,6 +239,25 @@ object ChatMarkdownRenderer {
                 }
                 blockCache[normalized] = combined
                 return combined
+            } else {
+                // Unclosed code fence during active streaming: split right BEFORE the opening ```
+                // line so all earlier completed blocks stay cached while only the growing fence parses!
+                val openFenceStart = findLastCodeFenceLineStart(prefix)
+                if (openFenceStart > 120) {
+                    val beforeFence = normalized.substring(0, openFenceStart).trimEnd('\n')
+                    if (beforeFence.isNotEmpty() && countCodeFences(beforeFence) % 2 == 0) {
+                        val fenceTail = normalized.substring(openFenceStart)
+                        val prefixBlocks = blockCache[beforeFence] ?: parseBlocksUncached(beforeFence).also {
+                            blockCache[beforeFence] = it
+                        }
+                        val combined = ArrayList<MdBlock>(prefixBlocks.size + 2).apply {
+                            addAll(prefixBlocks)
+                            addAll(parseBlocksUncached(fenceTail))
+                        }
+                        blockCache[normalized] = combined
+                        return combined
+                    }
+                }
             }
         }
 
@@ -440,12 +502,9 @@ object ChatMarkdownRenderer {
             .map { it.trim() }
 
     fun stripMarkdownForSearch(raw: String): String =
-        raw.replace("\r\n", "\n")
-            .replace(Regex("""```[A-Za-z0-9_+-]*\n?"""), "")
-            .replace(
-                Regex("""\[([^\]\n]+)\]\((?:<[^>\n]+>|(?:https?://|file:///|conversation://|/v1/attachments/|/(?:Users|home|var|tmp|opt|etc|Volumes)/)[^\s)]+)\)"""),
-                "$1",
-            )
+        (if (raw.indexOf('\r') >= 0) raw.replace("\r\n", "\n") else raw)
+            .replace(stripCodeFenceRegex, "")
+            .replace(stripLinkRegex, "$1")
             .replace("**", "")
             .replace("~~", "")
             .replace("`", "")
@@ -904,6 +963,18 @@ object ChatMarkdownRenderer {
         val headerTv: TextView,
         val codeTv: TextView,
         var currentCode: String,
+        var lastLineCount: Int = 0,
+        var lastHighlightUptimeMs: Long = 0L,
+        var isHighlightedFinal: Boolean = false,
+    )
+
+    private class TableCardHolder(
+        val tableLayout: TableLayout,
+        val colCount: Int,
+        val headerBg: Int,
+        val rowViews: MutableList<TableRow>,
+        val dividerViews: MutableList<View>,
+        var renderedRows: List<List<String>>,
     )
 
     private class RenderedUnitTag(
@@ -917,7 +988,9 @@ object ChatMarkdownRenderer {
         val selectableText: Boolean,
         val askLabel: String,
         val isEnglish: Boolean = MiloL10n.isEnglish,
+        val streamingTailFade: Boolean = false,
         var codeHolder: CodeCardHolder? = null,
+        var tableHolder: TableCardHolder? = null,
     ) {
         fun sameFullRender(other: RenderedUnitTag): Boolean =
             unit == other.unit &&
@@ -929,7 +1002,8 @@ object ChatMarkdownRenderer {
                 highlightQuery == other.highlightQuery &&
                 selectableText == other.selectableText &&
                 askLabel == other.askLabel &&
-                isEnglish == other.isEnglish
+                isEnglish == other.isEnglish &&
+                streamingTailFade == other.streamingTailFade
 
         fun sameVisualConfig(other: RenderedUnitTag): Boolean =
             isDark == other.isDark &&
@@ -963,8 +1037,24 @@ object ChatMarkdownRenderer {
         MdBlock.DividerBlock -> false
     }
 
-    internal fun groupBlocksIntoRenderUnits(blocks: List<MdBlock>): List<MdRenderUnit> {
+    internal fun groupBlocksIntoRenderUnits(
+        blocks: List<MdBlock>,
+        splitProseForStreaming: Boolean = false,
+    ): List<MdRenderUnit> {
         if (blocks.isEmpty()) return emptyList()
+        if (splitProseForStreaming) {
+            // During active streaming (non-selectable), keep each prose block as its own unit
+            // so completed prefix paragraphs hit sameFullRender in O(1) and only the tail paragraph re-spans/measures!
+            val result = ArrayList<MdRenderUnit>(blocks.size)
+            for (block in blocks) {
+                if (isProseMergeable(block)) {
+                    result.add(MdRenderUnit.ProseRun(listOf(block)))
+                } else {
+                    result.add(MdRenderUnit.SingleBlock(block))
+                }
+            }
+            return result
+        }
         val result = ArrayList<MdRenderUnit>(blocks.size)
         var currentProse: ArrayList<MdBlock>? = null
         for (block in blocks) {
@@ -1104,6 +1194,44 @@ object ChatMarkdownRenderer {
         return false
     }
 
+    /**
+     * Applies a subtle ink-in opacity ramp across the newest trailing characters of an actively
+     * streaming prose block so emerging text glides onto the canvas softly instead of popping abruptly.
+     */
+    private fun applyStreamingTailFade(text: CharSequence, baseColor: Int): CharSequence {
+        val len = text.length
+        if (len < 3) return text
+        val ssb = if (text is SpannableStringBuilder) text else SpannableStringBuilder(text)
+        // Taper the final ~10 non-whitespace characters gently from 92% down to 44% alpha.
+        val maxFadeChars = minOf(10, len)
+        var end = len
+        while (end > 0 && ssb[end - 1].isWhitespace()) {
+            end--
+        }
+        if (end <= 1) return ssb
+        var start = (end - maxFadeChars).coerceAtLeast(0)
+        if (start > 0 && Character.isLowSurrogate(ssb[start])) {
+            start = (start - 1).coerceAtLeast(0)
+        }
+        val spanLen = end - start
+        if (spanLen <= 1) return ssb
+        var idx = start
+        while (idx < end) {
+            val charCount = Character.charCount(Character.codePointAt(ssb, idx))
+            val nextIdx = (idx + charCount).coerceAtMost(end)
+            val progress = (idx - start).toFloat() / (spanLen - 1).coerceAtLeast(1).toFloat()
+            val alpha = (242f - 102f * progress).toInt().coerceIn(140, 244)
+            ssb.setSpan(
+                ForegroundColorSpan(ColorUtils.setAlphaComponent(baseColor, alpha)),
+                idx,
+                nextIdx,
+                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+            )
+            idx = nextIdx
+        }
+        return ssb
+    }
+
     fun renderInto(
         container: LinearLayout,
         text: String,
@@ -1111,29 +1239,42 @@ object ChatMarkdownRenderer {
         extraCodeLang: String? = null,
         highlightQuery: String? = null,
         selectableText: Boolean = true,
+        streamingTailFade: Boolean = false,
         askLabel: String = L("询问 Milo", "Ask Milo"),
         onAskAboutSelection: ((String) -> Unit)? = null,
         onCopyCode: (String) -> Unit,
+        pretokenizedBlocks: List<MdBlock>? = null,
     ) {
         val context = container.context
         val p = AppStore.palette
         val scale = AppStore.chatFontScale.scaleFactor
         val wrapCode = AppStore.codeWordWrap
 
-        val blocks = tokenizeBlocks(text).toMutableList()
-        if (!extraCodeSnippet.isNullOrBlank()) {
-            blocks.add(
-                MdBlock.CodeBlock(
-                    language = extraCodeLang?.takeIf { it.isNotBlank() } ?: "Code",
-                    code = extraCodeSnippet,
-                ),
-            )
+        val baseBlocks = pretokenizedBlocks ?: tokenizeBlocks(text)
+        val blocks: List<MdBlock> = if (!extraCodeSnippet.isNullOrBlank()) {
+            ArrayList<MdBlock>(baseBlocks.size + 1).apply {
+                addAll(baseBlocks)
+                add(
+                    MdBlock.CodeBlock(
+                        language = extraCodeLang?.takeIf { it.isNotBlank() } ?: "Code",
+                        code = extraCodeSnippet,
+                    ),
+                )
+            }
+        } else {
+            baseBlocks
         }
 
-        val units = groupBlocksIntoRenderUnits(blocks)
-        val siblingMediaAttachments = blocks
-            .filterIsInstance<MdBlock.MediaBlock>()
-            .map { mediaBlockToAttachment(it) }
+        val units = groupBlocksIntoRenderUnits(
+            blocks = blocks,
+            splitProseForStreaming = streamingTailFade && !selectableText,
+        )
+        val hasMedia = blocks.any { it is MdBlock.MediaBlock }
+        val siblingMediaAttachments = if (hasMedia) {
+            blocks.filterIsInstance<MdBlock.MediaBlock>().map { mediaBlockToAttachment(it) }
+        } else {
+            emptyList()
+        }
         if (container.childCount > units.size) {
             container.removeViews(units.size, container.childCount - units.size)
         }
@@ -1161,6 +1302,8 @@ object ChatMarkdownRenderer {
                 else -> 13f
             }
 
+            val isLastUnit = idx == units.lastIndex
+            val applyTailFade = streamingTailFade && isLastUnit && !selectableText
             val desiredTag = RenderedUnitTag(
                 unit = unit,
                 topSpaceDp = topSpaceDp,
@@ -1171,6 +1314,7 @@ object ChatMarkdownRenderer {
                 highlightQuery = highlightQuery,
                 selectableText = selectableText,
                 askLabel = askLabel,
+                streamingTailFade = applyTailFade,
             )
 
             val existing = if (idx < container.childCount) container.getChildAt(idx) else null
@@ -1185,30 +1329,48 @@ object ChatMarkdownRenderer {
                 tryUpdateUnitInPlace(existing, oldTag, desiredTag, p, targetMarginPx, onAskAboutSelection)
             ) {
                 desiredTag.codeHolder = oldTag.codeHolder
+                desiredTag.tableHolder = oldTag.tableHolder
                 existing.tag = desiredTag
                 return@forEachIndexed
             }
 
-            val createdHolder: CodeCardHolder?
+            val createdCodeHolder: CodeCardHolder?
+            val createdTableHolder: TableCardHolder?
             val view: View = when (unit) {
                 is MdRenderUnit.ProseRun -> {
-                    createdHolder = null
-                    buildProseRunView(context, unit.blocks, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection)
+                    createdCodeHolder = null
+                    createdTableHolder = null
+                    buildProseRunView(context, unit.blocks, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection).also { tv ->
+                        if (applyTailFade && tv is SelectableProseTextView) {
+                            tv.text = applyStreamingTailFade(tv.text, p.textPrimary)
+                        }
+                    }
                 }
                 is MdRenderUnit.SingleBlock -> when (val block = unit.block) {
                     is MdBlock.ListItemBlock -> {
-                        createdHolder = null
-                        buildChecklistView(context, block, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection)
+                        createdCodeHolder = null
+                        createdTableHolder = null
+                        buildChecklistView(context, block, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection).also { row ->
+                            if (applyTailFade && row is LinearLayout && row.childCount >= 2) {
+                                val bodyTv = row.getChildAt(row.childCount - 1) as? SelectableProseTextView
+                                if (bodyTv != null) {
+                                    bodyTv.text = applyStreamingTailFade(bodyTv.text, p.textPrimary)
+                                }
+                            }
+                        }
                     }
                     is MdBlock.DividerBlock -> {
-                        createdHolder = null
+                        createdCodeHolder = null
+                        createdTableHolder = null
                         View(context).apply {
                             setBackgroundColor(p.borderStrong)
                         }
                     }
                     is MdBlock.TableBlock -> {
-                        createdHolder = null
-                        buildTableView(context, block.rows, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection)
+                        createdCodeHolder = null
+                        val (tableCard, tHolder) = buildTableView(context, block.rows, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection)
+                        createdTableHolder = tHolder
+                        tableCard
                     }
                     is MdBlock.CodeBlock -> {
                         val (card, holder) = buildCodeCard(
@@ -1220,25 +1382,34 @@ object ChatMarkdownRenderer {
                             highlightQuery = highlightQuery,
                             selectableText = selectableText,
                             askLabel = askLabel,
+                            isActivelyStreaming = applyTailFade,
                             onAskAboutSelection = onAskAboutSelection,
                             onCopyCode = onCopyCode,
                         )
-                        createdHolder = holder
+                        createdCodeHolder = holder
+                        createdTableHolder = null
                         card
                     }
                     is MdBlock.Heading,
                     is MdBlock.ParagraphBlock,
                     is MdBlock.QuoteBlock -> {
-                        createdHolder = null
-                        buildProseRunView(context, listOf(block), p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection)
+                        createdCodeHolder = null
+                        createdTableHolder = null
+                        buildProseRunView(context, listOf(block), p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection).also { tv ->
+                            if (applyTailFade && tv is SelectableProseTextView) {
+                                tv.text = applyStreamingTailFade(tv.text, p.textPrimary)
+                            }
+                        }
                     }
                     is MdBlock.MediaBlock -> {
-                        createdHolder = null
+                        createdCodeHolder = null
+                        createdTableHolder = null
                         buildMediaBlockView(context, block, p, scale, siblingMediaAttachments)
                     }
                 }
             }
-            desiredTag.codeHolder = createdHolder
+            desiredTag.codeHolder = createdCodeHolder
+            desiredTag.tableHolder = createdTableHolder
             view.tag = desiredTag
 
             val lp = if (firstBlock is MdBlock.DividerBlock && unit is MdRenderUnit.SingleBlock) {
@@ -1277,13 +1448,18 @@ object ChatMarkdownRenderer {
         val context = existing.context
         val updated = when {
             oldUnit is MdRenderUnit.ProseRun && newUnit is MdRenderUnit.ProseRun && existing is SelectableProseTextView -> {
-                val rendered = buildProseRunSpannable(
+                val baseRendered = buildProseRunSpannable(
                     context = context,
                     blocks = newUnit.blocks,
                     p = p,
                     scale = desiredTag.scale,
                     highlightQuery = desiredTag.highlightQuery,
                 )
+                val rendered = if (desiredTag.streamingTailFade) {
+                    applyStreamingTailFade(baseRendered, p.textPrimary)
+                } else {
+                    baseRendered
+                }
                 configureTextViewSelection(
                     tv = existing,
                     content = rendered,
@@ -1292,7 +1468,7 @@ object ChatMarkdownRenderer {
                     askLabel = desiredTag.askLabel,
                     onAskAboutSelection = onAskAboutSelection,
                 )
-                if (rendered.getSpans(0, rendered.length, ClickableSpan::class.java).isNotEmpty()) {
+                if (rendered is Spanned && rendered.getSpans(0, rendered.length, ClickableSpan::class.java).isNotEmpty()) {
                     attachLinkTapSupport(existing)
                 } else {
                     existing.setOnTouchListener(null)
@@ -1311,7 +1487,7 @@ object ChatMarkdownRenderer {
                         oldBlock.indentLevel == newBlock.indentLevel &&
                         existing is LinearLayout && existing.childCount >= 2 -> {
                         val bodyTv = existing.getChildAt(existing.childCount - 1) as? SelectableProseTextView ?: return false
-                        val rendered = buildInlineSpannable(
+                        val baseRendered = buildInlineSpannable(
                             context = context,
                             rawText = newBlock.text,
                             palette = p,
@@ -1319,6 +1495,11 @@ object ChatMarkdownRenderer {
                             scaleFactor = desiredTag.scale,
                             highlightQuery = desiredTag.highlightQuery,
                         )
+                        val rendered = if (desiredTag.streamingTailFade) {
+                            applyStreamingTailFade(baseRendered, p.textPrimary)
+                        } else {
+                            baseRendered
+                        }
                         configureTextViewSelection(
                             tv = bodyTv,
                             content = rendered,
@@ -1338,17 +1519,49 @@ object ChatMarkdownRenderer {
                         oldBlock.language == newBlock.language -> {
                         val holder = oldTag.codeHolder ?: return false
                         holder.currentCode = newBlock.code
-                        val lineCount = newBlock.code.split('\n').size
-                        holder.headerTv.text = L(
-                            "${newBlock.language} · $lineCount 行",
-                            "${newBlock.language} · $lineCount ${if (lineCount == 1) "line" else "lines"}",
-                        )
-                        val highlighted = highlightCode(newBlock.code, desiredTag.highlightQuery, p.isDark, p.accent)
+                        val lineCount = countLines(newBlock.code)
+                        if (lineCount != holder.lastLineCount) {
+                            holder.lastLineCount = lineCount
+                            holder.headerTv.text = L(
+                                "${newBlock.language} · $lineCount 行",
+                                "${newBlock.language} · $lineCount ${if (lineCount == 1) "line" else "lines"}",
+                            )
+                        }
+                        val nowMs = android.os.SystemClock.uptimeMillis()
+                        val shouldRunFullHighlight = !desiredTag.streamingTailFade ||
+                            newBlock.code.length <= 320 ||
+                            (nowMs - holder.lastHighlightUptimeMs >= STREAM_CODE_HIGHLIGHT_THROTTLE_MS)
+                        val content: CharSequence = if (shouldRunFullHighlight) {
+                            holder.lastHighlightUptimeMs = nowMs
+                            holder.isHighlightedFinal = !desiredTag.streamingTailFade
+                            highlightCode(newBlock.code, desiredTag.highlightQuery, p.isDark, p.accent)
+                        } else {
+                            holder.isHighlightedFinal = false
+                            newBlock.code
+                        }
                         configureTextViewSelection(
                             tv = holder.codeTv,
-                            content = highlighted,
+                            content = content,
                             selectableText = desiredTag.selectableText,
                             isDark = p.isDark,
+                            askLabel = desiredTag.askLabel,
+                            onAskAboutSelection = onAskAboutSelection,
+                        )
+                        true
+                    }
+                    oldBlock is MdBlock.TableBlock && newBlock is MdBlock.TableBlock -> {
+                        val holder = oldTag.tableHolder ?: return false
+                        val newColCount = newBlock.rows.maxOfOrNull { it.size } ?: 1
+                        if (newColCount != holder.colCount || newBlock.rows.isEmpty()) return false
+                        updateTableInPlace(
+                            context = context,
+                            holder = holder,
+                            newRows = newBlock.rows,
+                            p = p,
+                            scale = desiredTag.scale,
+                            highlightQuery = desiredTag.highlightQuery,
+                            selectableText = desiredTag.selectableText,
+                            selectionChanged = oldTag.selectableText != desiredTag.selectableText,
                             askLabel = desiredTag.askLabel,
                             onAskAboutSelection = onAskAboutSelection,
                         )
@@ -1716,11 +1929,9 @@ object ChatMarkdownRenderer {
                                 15.2f * scale,
                                 dm,
                             )
-                            val measurePaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                                textSize = markerPx
-                                typeface = fontSemibold
-                            }
-                            val measuredMarkerW = measurePaint.measureText(block.marker)
+                            orderedMarkerMeasurePaint.textSize = markerPx
+                            orderedMarkerMeasurePaint.typeface = fontSemibold
+                            val measuredMarkerW = orderedMarkerMeasurePaint.measureText(block.marker)
                             val markerSlotPx = maxOf(
                                 context.dp(24f * scale),
                                 (measuredMarkerW + context.dpF(7f * scale)).roundToInt(),
@@ -1920,7 +2131,6 @@ object ChatMarkdownRenderer {
                 }
             }
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 AttachmentMediaPreview.openOrPreviewAttachment(context, att, galleryItems)
             }
         }
@@ -1960,8 +2170,9 @@ object ChatMarkdownRenderer {
         } else null
         val durBadge = if (isVideo) {
             TextView(context).apply {
-                textSize = 10.5f
+                textSize = MiloTypography.BADGE
                 typeface = android.graphics.Typeface.MONOSPACE
+                fontFeatureSettings = "tnum"
                 setTextColor(0xFFFFFFFF.toInt())
                 setPadding(context.dp(6f), context.dp(2f), context.dp(6f), context.dp(2f))
                 background = roundedBg(0xAE000000.toInt(), context.dpF(8f))
@@ -2001,7 +2212,6 @@ object ChatMarkdownRenderer {
             }
         }
         retryBadge.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             loadThumb()
         }
         loadThumb()
@@ -2020,6 +2230,165 @@ object ChatMarkdownRenderer {
         return wrapper
     }
 
+    private fun buildTableCellView(
+        context: Context,
+        cellText: String,
+        isHeader: Boolean,
+        p: ThemePalette,
+        scale: Float,
+        highlightQuery: String?,
+        selectableText: Boolean,
+        askLabel: String,
+        onAskAboutSelection: ((String) -> Unit)?,
+    ): SelectableProseTextView = SelectableProseTextView(context).apply {
+        val rendered = buildInlineSpannable(context, cellText, p, p.textPrimary, scale * 0.94f, highlightQuery)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.2f * scale)
+        typeface = if (isHeader) fontSemibold else fontRegular
+        applyReadableBodyStyle()
+        setTextColor(p.textPrimary)
+        setPadding(
+            context.dp(11f),
+            context.dp(if (isHeader) 9.5f else 9f),
+            context.dp(11f),
+            context.dp(if (isHeader) 9.5f else 9f),
+        )
+        minWidth = context.dp(72f)
+        maxWidth = context.dp(220f)
+        setLineSpacing(context.dpF(3.8f), 1f)
+        configureTextViewSelection(
+            tv = this,
+            content = rendered,
+            selectableText = selectableText,
+            isDark = p.isDark,
+            askLabel = askLabel,
+            onAskAboutSelection = onAskAboutSelection,
+        )
+        if (rendered is Spanned && rendered.getSpans(0, rendered.length, ClickableSpan::class.java).isNotEmpty()) {
+            attachLinkTapSupport(this)
+        }
+    }
+
+    private fun buildTableRowView(
+        context: Context,
+        cells: List<String>,
+        colCount: Int,
+        isHeader: Boolean,
+        headerBg: Int,
+        p: ThemePalette,
+        scale: Float,
+        highlightQuery: String?,
+        selectableText: Boolean,
+        askLabel: String,
+        onAskAboutSelection: ((String) -> Unit)?,
+    ): TableRow {
+        val tableRow = TableRow(context).apply {
+            if (isHeader) {
+                setBackgroundColor(headerBg)
+            }
+        }
+        for (c in 0 until colCount) {
+            val cellText = cells.getOrElse(c) { "" }
+            tableRow.addView(
+                buildTableCellView(context, cellText, isHeader, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection),
+                TableRow.LayoutParams(
+                    TableRow.LayoutParams.WRAP_CONTENT,
+                    TableRow.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                },
+            )
+        }
+        return tableRow
+    }
+
+    private fun updateTableInPlace(
+        context: Context,
+        holder: TableCardHolder,
+        newRows: List<List<String>>,
+        p: ThemePalette,
+        scale: Float,
+        highlightQuery: String?,
+        selectableText: Boolean,
+        selectionChanged: Boolean,
+        askLabel: String,
+        onAskAboutSelection: ((String) -> Unit)?,
+    ) {
+        val oldRows = holder.renderedRows
+        val tableLayout = holder.tableLayout
+        // Remove any excess trailing rows & their preceding dividers if table shrank
+        while (holder.rowViews.size > newRows.size) {
+            val lastRow = holder.rowViews.removeAt(holder.rowViews.lastIndex)
+            tableLayout.removeView(lastRow)
+            if (holder.dividerViews.size >= holder.rowViews.size && holder.dividerViews.isNotEmpty()) {
+                val lastDiv = holder.dividerViews.removeAt(holder.dividerViews.lastIndex)
+                tableLayout.removeView(lastDiv)
+            }
+        }
+        for (r in newRows.indices) {
+            val newCells = newRows[r]
+            if (r < holder.rowViews.size) {
+                val prevCells = oldRows.getOrNull(r)
+                if (!selectionChanged && prevCells == newCells) continue
+                val rowView = holder.rowViews[r]
+                for (c in 0 until holder.colCount) {
+                    val newText = newCells.getOrElse(c) { "" }
+                    val prevText = prevCells?.getOrElse(c) { "" }
+                    if (!selectionChanged && prevText == newText) continue
+                    val cellTv = rowView.getChildAt(c) as? SelectableProseTextView ?: continue
+                    val rendered = buildInlineSpannable(context, newText, p, p.textPrimary, scale * 0.94f, highlightQuery)
+                    configureTextViewSelection(
+                        tv = cellTv,
+                        content = rendered,
+                        selectableText = selectableText,
+                        isDark = p.isDark,
+                        askLabel = askLabel,
+                        onAskAboutSelection = onAskAboutSelection,
+                    )
+                    if (rendered is Spanned && rendered.getSpans(0, rendered.length, ClickableSpan::class.java).isNotEmpty()) {
+                        attachLinkTapSupport(cellTv)
+                    } else {
+                        cellTv.setOnTouchListener(null)
+                    }
+                }
+            } else {
+                // Append divider after previous last row
+                if (r > 0) {
+                    val prevIsHeader = (r - 1) == 0
+                    val divColor = if (prevIsHeader) p.borderStrong else p.border
+                    val divH = if (prevIsHeader) context.dp(0.9f).coerceAtLeast(1) else context.dp(0.6f).coerceAtLeast(1)
+                    val divView = View(context).apply { setBackgroundColor(divColor) }
+                    holder.dividerViews.add(divView)
+                    tableLayout.addView(
+                        divView,
+                        TableLayout.LayoutParams(TableLayout.LayoutParams.MATCH_PARENT, divH),
+                    )
+                }
+                val newRow = buildTableRowView(
+                    context = context,
+                    cells = newCells,
+                    colCount = holder.colCount,
+                    isHeader = r == 0,
+                    headerBg = holder.headerBg,
+                    p = p,
+                    scale = scale,
+                    highlightQuery = highlightQuery,
+                    selectableText = selectableText,
+                    askLabel = askLabel,
+                    onAskAboutSelection = onAskAboutSelection,
+                )
+                holder.rowViews.add(newRow)
+                tableLayout.addView(
+                    newRow,
+                    TableLayout.LayoutParams(
+                        TableLayout.LayoutParams.MATCH_PARENT,
+                        TableLayout.LayoutParams.WRAP_CONTENT,
+                    ),
+                )
+            }
+        }
+        holder.renderedRows = newRows
+    }
+
     private fun buildTableView(
         context: Context,
         rows: List<List<String>>,
@@ -2029,58 +2398,31 @@ object ChatMarkdownRenderer {
         selectableText: Boolean,
         askLabel: String,
         onAskAboutSelection: ((String) -> Unit)?,
-    ): View {
+    ): Pair<View, TableCardHolder> {
         val colCount = rows.maxOfOrNull { it.size } ?: 1
         val tableLayout = TableLayout(context).apply {
             isStretchAllColumns = true
             isShrinkAllColumns = false
         }
         val headerBg = ColorUtils.blendARGB(p.bgChat, p.bgElevated, if (p.isDark) 0.78f else 0.92f)
+        val rowViews = ArrayList<TableRow>(rows.size)
+        val dividerViews = ArrayList<View>(maxOf(0, rows.size - 1))
         rows.forEachIndexed { rowIdx, cells ->
             val isHeader = rowIdx == 0
-            val tableRow = TableRow(context).apply {
-                if (isHeader) {
-                    setBackgroundColor(headerBg)
-                }
-            }
-            for (c in 0 until colCount) {
-                val cellText = cells.getOrElse(c) { "" }
-                tableRow.addView(
-                    SelectableProseTextView(context).apply {
-                        val rendered = buildInlineSpannable(context, cellText, p, p.textPrimary, scale * 0.94f, highlightQuery)
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.2f * scale)
-                        typeface = if (isHeader) fontSemibold else fontRegular
-                        applyReadableBodyStyle()
-                        setTextColor(p.textPrimary)
-                        setPadding(
-                            context.dp(11f),
-                            context.dp(if (isHeader) 9.5f else 9f),
-                            context.dp(11f),
-                            context.dp(if (isHeader) 9.5f else 9f),
-                        )
-                        minWidth = context.dp(72f)
-                        maxWidth = context.dp(220f)
-                        setLineSpacing(context.dpF(3.8f), 1f)
-                        configureTextViewSelection(
-                            tv = this,
-                            content = rendered,
-                            selectableText = selectableText,
-                            isDark = p.isDark,
-                            askLabel = askLabel,
-                            onAskAboutSelection = onAskAboutSelection,
-                        )
-                        if (rendered is Spanned && rendered.getSpans(0, rendered.length, ClickableSpan::class.java).isNotEmpty()) {
-                            attachLinkTapSupport(this)
-                        }
-                    },
-                    TableRow.LayoutParams(
-                        TableRow.LayoutParams.WRAP_CONTENT,
-                        TableRow.LayoutParams.WRAP_CONTENT,
-                    ).apply {
-                        gravity = Gravity.TOP or Gravity.START
-                    },
-                )
-            }
+            val tableRow = buildTableRowView(
+                context = context,
+                cells = cells,
+                colCount = colCount,
+                isHeader = isHeader,
+                headerBg = headerBg,
+                p = p,
+                scale = scale,
+                highlightQuery = highlightQuery,
+                selectableText = selectableText,
+                askLabel = askLabel,
+                onAskAboutSelection = onAskAboutSelection,
+            )
+            rowViews.add(tableRow)
             tableLayout.addView(
                 tableRow,
                 TableLayout.LayoutParams(
@@ -2091,8 +2433,10 @@ object ChatMarkdownRenderer {
             if (rowIdx < rows.lastIndex) {
                 val divColor = if (isHeader) p.borderStrong else p.border
                 val divH = if (isHeader) context.dp(0.9f).coerceAtLeast(1) else context.dp(0.6f).coerceAtLeast(1)
+                val divView = View(context).apply { setBackgroundColor(divColor) }
+                dividerViews.add(divView)
                 tableLayout.addView(
-                    View(context).apply { setBackgroundColor(divColor) },
+                    divView,
                     TableLayout.LayoutParams(TableLayout.LayoutParams.MATCH_PARENT, divH),
                 )
             }
@@ -2112,11 +2456,11 @@ object ChatMarkdownRenderer {
         }
         val swipeHintPill = TextView(context).apply {
             text = L("滑动 →", "Scroll →")
-            textSize = 10f
+            textSize = MiloTypography.BADGE
             typeface = fontMedium
             setTextColor(p.textSecondary)
             background = roundedBg(
-                fillColor = if (p.isDark) 0xE6222530.toInt() else 0xEBFFFFFF.toInt(),
+                fillColor = if (p.isDark) 0xE62A2A2A.toInt() else 0xEBFFFFFF.toInt(),
                 radiusPx = context.dpF(9f),
                 strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
                 strokeColor = p.borderStrong,
@@ -2136,7 +2480,7 @@ object ChatMarkdownRenderer {
         hScroll.setOnScrollChangeListener { _, _, _, _, _ ->
             updateSwipeHint()
         }
-        return FrameLayout(context).apply {
+        val card = FrameLayout(context).apply {
             background = roundedBg(
                 fillColor = p.bgSurface,
                 radiusPx = radiusPx,
@@ -2169,6 +2513,15 @@ object ChatMarkdownRenderer {
                 },
             )
         }
+        val holder = TableCardHolder(
+            tableLayout = tableLayout,
+            colCount = colCount,
+            headerBg = headerBg,
+            rowViews = rowViews,
+            dividerViews = dividerViews,
+            renderedRows = rows,
+        )
+        return card to holder
     }
 
     private fun buildCodeCard(
@@ -2180,6 +2533,7 @@ object ChatMarkdownRenderer {
         highlightQuery: String?,
         selectableText: Boolean,
         askLabel: String,
+        isActivelyStreaming: Boolean = false,
         onAskAboutSelection: ((String) -> Unit)?,
         onCopyCode: (String) -> Unit,
     ): Pair<View, CodeCardHolder> {
@@ -2187,7 +2541,7 @@ object ChatMarkdownRenderer {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(p.codeBg, context.dpF(14f), context.dp(0.5f).coerceAtLeast(1), 0x1EFFFFFF)
         }
-        val lineCount = block.code.split('\n').size
+        val lineCount = countLines(block.code)
         val codeHead = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -2200,7 +2554,7 @@ object ChatMarkdownRenderer {
             )
             textSize = 11.5f
             typeface = fontMedium
-            setTextColor(0xFF9CA3AF.toInt())
+            setTextColor(0xFF8E8E8E.toInt())
         }
         codeHead.addView(
             headerTv,
@@ -2216,13 +2570,13 @@ object ChatMarkdownRenderer {
             layoutParams = LinearLayout.LayoutParams(context.dp(12f), context.dp(12f)).apply {
                 marginEnd = context.dp(4f)
             }
-            setImageDrawable(AppIconDrawable(AppIcon.COPY, 0xFFD1D5DB.toInt(), context.dpF(1.8f)))
+            setImageDrawable(AppIconDrawable(AppIcon.COPY, 0xFFD4D4D4.toInt(), context.dpF(1.8f)))
         }
         val copyLabel = TextView(context).apply {
             text = L("复制", "Copy")
             textSize = 11f
             typeface = fontMedium
-            setTextColor(0xFFD1D5DB.toInt())
+            setTextColor(0xFFD4D4D4.toInt())
         }
         copyChip.addView(copyIconView)
         copyChip.addView(copyLabel)
@@ -2251,7 +2605,14 @@ object ChatMarkdownRenderer {
                 onAskAboutSelection = onAskAboutSelection,
             )
         }
-        val holder = CodeCardHolder(headerTv, codeTv, block.code)
+        val holder = CodeCardHolder(
+            headerTv = headerTv,
+            codeTv = codeTv,
+            currentCode = block.code,
+            lastLineCount = lineCount,
+            lastHighlightUptimeMs = android.os.SystemClock.uptimeMillis(),
+            isHighlightedFinal = !isActivelyStreaming,
+        )
         var resetRunnable: Runnable? = null
         val copiedAccent = resolveThemeAccentColor(
             preset = AppStore.userBubblePreset,
@@ -2259,7 +2620,6 @@ object ChatMarkdownRenderer {
             isDarkTheme = true,
         )
         copyChip.setOnClickListener { btn ->
-            HapticsEngine.confirmAction(btn)
             onCopyCode(holder.currentCode)
             copyLabel.text = L("已复制", "Copied")
             copyLabel.setTextColor(copiedAccent)
@@ -2267,8 +2627,8 @@ object ChatMarkdownRenderer {
             resetRunnable?.let { btn.removeCallbacks(it) }
             val restore = Runnable {
                 copyLabel.text = L("复制", "Copy")
-                copyLabel.setTextColor(0xFFD1D5DB.toInt())
-                copyIconView.setImageDrawable(AppIconDrawable(AppIcon.COPY, 0xFFD1D5DB.toInt(), context.dpF(1.8f)))
+                copyLabel.setTextColor(0xFFD4D4D4.toInt())
+                copyIconView.setImageDrawable(AppIconDrawable(AppIcon.COPY, 0xFFD4D4D4.toInt(), context.dpF(1.8f)))
             }
             resetRunnable = restore
             btn.postDelayed(restore, 1400L)
@@ -2332,13 +2692,13 @@ object ChatMarkdownRenderer {
         fun openLink(ctx: Context, label: String, rawUrl: String) {
             val url = normalizeLinkUrl(rawUrl)
             if (url == null) {
-                Toast.makeText(ctx, L("已拦截不安全的链接", "Blocked unsafe link"), Toast.LENGTH_SHORT).show()
+                MiloToast.show(ctx, L("已拦截不安全的链接", "Blocked unsafe link"))
                 return
             }
             try {
                 if (url.startsWith("conversation://")) {
                     if (!AppStore.openConversationLink(url)) {
-                        Toast.makeText(ctx, L("未找到对应的子代理会话", "Subagent session not found"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(ctx, L("未找到对应的子代理会话", "Subagent session not found"))
                     }
                 } else if (url.startsWith("/v1/attachments/")) {
                     val lower = url.substringBefore('?').lowercase(Locale.US)
@@ -2364,7 +2724,7 @@ object ChatMarkdownRenderer {
                     }
                     val fsPath = rawPath
                         .substringBefore("#")
-                        .replace(Regex(":\\d+(?::\\d+)?$"), "")
+                        .replace(trailingLineColRegex, "")
                     val file = if (fsPath.isNotBlank()) File(fsPath) else null
                     if (file != null && file.exists() && AttachmentMediaPreview.isAllowedShareableFile(ctx, file)) {
                         val ext = file.extension.lowercase(Locale.US)
@@ -2385,7 +2745,7 @@ object ChatMarkdownRenderer {
                         val displayPath = rawPath.ifBlank { url }
                         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                         cm?.setPrimaryClip(ClipData.newPlainText("path", displayPath))
-                        Toast.makeText(ctx, L("已复制文件路径：$displayPath", "Copied file path: $displayPath"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(ctx, L("已复制文件路径：$displayPath", "Copied file path: $displayPath"))
                     }
                 } else if (url.startsWith("http://") || url.startsWith("https://")) {
                     val uri = Uri.parse(url)
@@ -2409,12 +2769,12 @@ object ChatMarkdownRenderer {
                 } else {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("link", url))
-                    Toast.makeText(ctx, L("已复制链接：$url", "Copied link: $url"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(ctx, L("已复制链接：$url", "Copied link: $url"))
                 }
             } catch (_: Throwable) {
                 val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                 cm?.setPrimaryClip(ClipData.newPlainText("link", url))
-                Toast.makeText(ctx, L("无法打开浏览器，已复制链接：$url", "Cannot open browser, copied link: $url"), Toast.LENGTH_SHORT).show()
+                MiloToast.show(ctx, L("无法打开浏览器，已复制链接：$url", "Cannot open browser, copied link: $url"))
             }
         }
 
@@ -2646,7 +3006,7 @@ object ChatMarkdownRenderer {
         val isAchromatic = hsl[1] < 0.14f
         val lum = ColorUtils.calculateLuminance(accentColor)
         if (isAchromatic || (onDarkSurface && lum < 0.18) || (!onDarkSurface && lum > 0.85)) {
-            return if (onDarkSurface) 0x70FBBF24 else 0x66FBBF24
+            return if (onDarkSurface) 0x70F59E0B else 0x66F59E0B
         }
         return ColorUtils.setAlphaComponent(accentColor, if (onDarkSurface) 0x70 else 0x45)
     }
@@ -2750,11 +3110,16 @@ object ChatMarkdownRenderer {
         private val rect = RectF()
         private val matchRect = RectF()
         private val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val codePaint = TextPaint(Paint.ANTI_ALIAS_FLAG)
+        private val parentFm = Paint.FontMetrics()
+        private val codeFm = Paint.FontMetrics()
 
-        private fun configureCodePaint(paint: Paint): TextPaint = TextPaint(paint).apply {
-            typeface = Typeface.MONOSPACE
-            textSize = textSizePx
-            color = textColor
+        private fun configureCodePaint(paint: Paint): TextPaint {
+            codePaint.set(paint)
+            codePaint.typeface = Typeface.MONOSPACE
+            codePaint.textSize = textSizePx
+            codePaint.color = textColor
+            return codePaint
         }
 
         override fun getSize(
@@ -2783,12 +3148,12 @@ object ChatMarkdownRenderer {
             if (text == null) return
             val cp = configureCodePaint(paint)
             val width = cp.measureText(text, start, end)
-            val parentMetrics = paint.fontMetrics
-            val codeMetrics = cp.fontMetrics
-            val parentCenterY = y + (parentMetrics.ascent + parentMetrics.descent) * 0.5f
-            val codeCenterOffset = (codeMetrics.ascent + codeMetrics.descent) * 0.5f
+            paint.getFontMetrics(parentFm)
+            cp.getFontMetrics(codeFm)
+            val parentCenterY = y + (parentFm.ascent + parentFm.descent) * 0.5f
+            val codeCenterOffset = (codeFm.ascent + codeFm.descent) * 0.5f
             val textBaselineY = parentCenterY - codeCenterOffset
-            val halfBoxH = (codeMetrics.descent - codeMetrics.ascent) * 0.5f + hPadPx * 0.22f
+            val halfBoxH = (codeFm.descent - codeFm.ascent) * 0.5f + hPadPx * 0.22f
             rect.set(
                 x,
                 parentCenterY - halfBoxH,

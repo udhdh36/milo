@@ -37,23 +37,59 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 import kotlin.concurrent.thread
 
+data class WireNotifyEvent(
+    val kind: String,
+    val title: String,
+    val body: String,
+    val targetId: String,
+    val targetType: String = "",
+    val senderId: String = "",
+    val senderName: String = "",
+    val senderAvatarStyle: String = "",
+    val senderAvatarColor: String = "",
+    val conversationName: String = "",
+    val topicId: String = "",
+    val sideChatId: String = "",
+    val bubbleId: String = "",
+    val projectId: String = "",
+    val isGroup: Boolean = false,
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
+data class WireTurnPhaseEvent(
+    val targetType: String, // "session" | "bot"
+    val phase: String,      // "connected"
+    val sessionId: String = "",
+    val messageId: String = "",
+    val botConvId: String = "",
+    val topicId: String = "",
+    val sideChatId: String = "",
+    val bubbleId: String = "",
+    val timestampMs: Long = System.currentTimeMillis(),
+)
+
 interface MiloSyncListener {
     fun onSnapshotReceived(snapshot: WireSnapshotPayload)
     fun onDeltaReceived(delta: WireDeltaPayload)
-    fun onNotifyReceived(kind: String, title: String, body: String, targetId: String)
+    fun onNotifyReceived(event: WireNotifyEvent)
+    fun onTurnPhaseReceived(event: WireTurnPhaseEvent) {}
     fun onConnectionChanged(connected: Boolean, activeUrl: String?, serverId: String?, rttMs: Long?)
     fun onStandbySnapshotReceived(snapshot: WireSnapshotPayload) {}
     fun onStandbyStateChanged() {}
+    fun onSyncCatchUpCompleted(serverId: String?) {}
 }
 
 /**
@@ -137,8 +173,27 @@ object MiloRemoteClient {
     private val rpcWriteExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "milo-rpc-send").apply { isDaemon = true }
     }
+    private val rpcAsyncThreadIdx = AtomicInteger(0)
+    private val rpcAsyncExecutor = ThreadPoolExecutor(
+        2,
+        8,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(256),
+        { r -> Thread(r, "milo-rpc-async-${rpcAsyncThreadIdx.incrementAndGet()}").apply { isDaemon = true } },
+        { r, _ -> thread(name = "milo-rpc-overflow", isDaemon = true) { r.run() } },
+    ).apply { allowCoreThreadTimeOut(true) }
 
-    // In-memory fallbacks ensure JVM unit tests (appCtx == null) preserve identity, tokens & paired records.
+    // In-memory authoritative caches eliminate repeated AndroidKeyStore TEE Binder IPC + AES-GCM decryption
+    // on hot paths while keeping JVM unit tests (appCtx == null) consistent.
+    private val keyStoreLock = Any()
+    @Volatile private var cachedAesKey: SecretKey? = null
+    @Volatile private var keyStoreUnavailable: Boolean = false
+    private val decryptedPrefCache = ConcurrentHashMap<String, String>()
+    private const val MISSING_PREF_SENTINEL = "\u0000__MILO_PREF_MISSING__"
+    @Volatile private var pairedHostsCacheLoaded: Boolean = false
+    @Volatile private var cachedIdentityKeyPair: NativeX25519KeyPair? = null
+
     @Volatile private var memClientPrivB64: String? = null
     @Volatile private var memClientPubB64: String? = null
     @Volatile private var memDeviceId: String? = null
@@ -374,6 +429,8 @@ object MiloRemoteClient {
     var lastHotSwapNeedsSync: Boolean = false
         private set
 
+    private val hostSwitchGeneration = AtomicLong(0L)
+
     fun isHostHotStandby(idOrServerId: String): Boolean {
         val clean = idOrServerId.trim()
         if (clean.isEmpty()) return false
@@ -428,7 +485,14 @@ object MiloRemoteClient {
 
     fun attachAndConnect(context: Context, savedSeeds: List<String> = emptyList()) {
         val ctx = context.applicationContext
-        appCtx = ctx
+        if (appCtx !== ctx) {
+            appCtx = ctx
+            decryptedPrefCache.clear()
+            cachedIdentityKeyPair = null
+            synchronized(memPairedHosts) {
+                pairedHostsCacheLoaded = false
+            }
+        }
         explicitSeeds = savedSeeds
         MiloHostDiscovery.startNsdDiscovery(ctx)
         registerNetworkCallback(ctx)
@@ -456,8 +520,9 @@ object MiloRemoteClient {
         return getSavedPairedHosts().any { it.serverId == clean && it.deviceToken.isNotBlank() }
     }
 
-    fun connectDirect(wsUrl: String) {
-        val normalized = MiloHostDiscovery.normalizeWSUrl(wsUrl) ?: return
+    fun connectDirect(wsUrl: String): Boolean {
+        val normalized = MiloHostDiscovery.normalizeWSUrl(wsUrl) ?: return false
+        hostSwitchGeneration.incrementAndGet()
         started.set(true)
         saveLastWsUrl(normalized)
         val matched = findSavedHostByEndpointOrServerId(normalized, "")
@@ -487,6 +552,7 @@ object MiloRemoteClient {
         if (appCtx != null) {
             ensureDiscoveryLoop()
         }
+        return true
     }
 
     /**
@@ -834,32 +900,16 @@ object MiloRemoteClient {
         beginManualConnect()
         try {
             val directCandidates = offer.allDirectEndpoints()
-            val probedCandidates = buildList<Pair<String, TransportKind>> {
-                if (directCandidates.isNotEmpty()) {
-                    MiloHostDiscovery.probeFastest(
-                        explicitSeeds = directCandidates,
-                        includeUDPScan = false,
-                        probeTimeoutMs = 2200,
-                    ).forEach { add(it.wsUrl to it.transport) }
-                }
-            }
-            val unprobedCandidates = buildList<Pair<String, TransportKind>> {
-                directCandidates.forEach { raw ->
-                    val norm = MiloHostDiscovery.normalizeWSUrl(raw)
-                    if (norm != null && probedCandidates.none { it.first == norm } && none { it.first == norm }) {
-                        add(norm to MiloHostDiscovery.classifyTransport(norm))
-                    }
-                }
-            }
-
             val kp = getOrCreateClientIdentityKeyPair() ?: generateX25519KeyPairOrNull()
             val pubB64 = kp?.let { Base64.getEncoder().encodeToString(it.pub32) } ?: ""
             val devId = getOrCreateDeviceId()
             var lastError = ""
+            val triedUrls = linkedSetOf<String>()
 
             val tryDirectList: (List<Pair<String, TransportKind>>) -> PairExchangeResult? = { list ->
                 var matched: PairExchangeResult? = null
                 for ((candWs, candTransport) in list) {
+                    if (!triedUrls.add(candWs)) continue
                     val res = postHttpPairExchange(
                         normalizedWs = candWs,
                         offerToken = offer.offerToken,
@@ -882,8 +932,31 @@ object MiloRemoteClient {
                 matched
             }
 
-            // 1. Prefer verified reachable direct endpoints (LAN / Tailscale / Tunnel) first.
-            tryDirectList(probedCandidates)?.let { return it }
+            // 1. Happy-Eyeballs fast-first parallel reachability probe: pair immediately on the FIRST
+            // reachable direct candidate instead of waiting for every dead LAN/Docker IP to time out.
+            if (directCandidates.isNotEmpty()) {
+                val firstWinner = MiloHostDiscovery.probeFirstReachable(
+                    candidates = directCandidates,
+                    expectedServerId = offer.serverId,
+                    timeoutMs = 1800,
+                )
+                if (firstWinner != null) {
+                    tryDirectList(listOf(firstWinner.wsUrl to firstWinner.transport))?.let { return it }
+                    val remaining = directCandidates
+                        .mapNotNull { MiloHostDiscovery.normalizeWSUrl(it) }
+                        .filter { it !in triedUrls }
+                    if (remaining.isNotEmpty()) {
+                        val moreProbed = MiloHostDiscovery.probeFastest(
+                            explicitSeeds = remaining,
+                            includeUDPScan = false,
+                            probeTimeoutMs = 1500,
+                            expectedServerId = offer.serverId,
+                            returnOnFirstLanHit = true,
+                        ).map { it.wsUrl to it.transport }
+                        tryDirectList(moreProbed)?.let { return it }
+                    }
+                }
+            }
 
             // 2. If no direct endpoint responded to probing and a Relay Hub is advertised,
             // connect via Relay immediately instead of waiting 10–25s timing out on dead private LAN IPs.
@@ -910,7 +983,15 @@ object MiloRemoteClient {
                 if (relayRes.error.isNotBlank()) lastError = relayRes.error
             }
 
-            // 3. Last resort: try unprobed direct endpoints (e.g. if /v1/health timed out under load).
+            // 3. Last resort: try any remaining unprobed direct endpoints (e.g. if /v1/health timed out under load).
+            val unprobedCandidates = buildList<Pair<String, TransportKind>> {
+                directCandidates.forEach { raw ->
+                    val norm = MiloHostDiscovery.normalizeWSUrl(raw)
+                    if (norm != null && norm !in triedUrls && none { it.first == norm }) {
+                        add(norm to MiloHostDiscovery.classifyTransport(norm))
+                    }
+                }
+            }
             tryDirectList(unprobedCandidates)?.let { return it }
 
             return PairExchangeResult(
@@ -1406,10 +1487,18 @@ object MiloRemoteClient {
     }
 
     fun getSavedPairedHosts(): List<PairedHostRecord> {
+        synchronized(memPairedHosts) {
+            if (pairedHostsCacheLoaded || appCtx == null) {
+                return memPairedHosts.toList()
+            }
+        }
         val prefs = appCtx?.getSharedPreferences(PAIRED_PREFS, Context.MODE_PRIVATE)
         val stored = prefs?.getString(KEY_PAIRED_JSON, null)
         if (stored == null) {
-            return synchronized(memPairedHosts) { memPairedHosts.toList() }
+            synchronized(memPairedHosts) {
+                pairedHostsCacheLoaded = true
+                return memPairedHosts.toList()
+            }
         }
         val raw = decryptSecretPref(stored) ?: return emptyList()
         if (!stored.startsWith(ENC_PREF_PREFIX) && raw.isNotBlank()) {
@@ -1417,7 +1506,7 @@ object MiloRemoteClient {
                 prefs.edit().putString(KEY_PAIRED_JSON, enc).apply()
             }
         }
-        return runCatching {
+        val parsed = runCatching {
             val arr = JSONArray(raw)
             buildList {
                 for (i in 0 until arr.length()) {
@@ -1441,6 +1530,12 @@ object MiloRemoteClient {
                 }
             }
         }.getOrDefault(emptyList())
+        synchronized(memPairedHosts) {
+            memPairedHosts.clear()
+            memPairedHosts.addAll(parsed)
+            pairedHostsCacheLoaded = true
+            return memPairedHosts.toList()
+        }
     }
 
     fun hasSavedPairedHosts(): Boolean = getSavedPairedHosts().isNotEmpty()
@@ -1449,6 +1544,7 @@ object MiloRemoteClient {
         synchronized(memPairedHosts) {
             memPairedHosts.clear()
             memPairedHosts.addAll(updated)
+            pairedHostsCacheLoaded = true
         }
         val ctx = appCtx ?: return
         val arr = JSONArray().apply {
@@ -1497,6 +1593,11 @@ object MiloRemoteClient {
         memLastWsUrl = null
         preferredServerId = null
         lastWorkingWsByServer.clear()
+        decryptedPrefCache.clear()
+        cachedIdentityKeyPair = null
+        synchronized(memPairedHosts) {
+            pairedHostsCacheLoaded = false
+        }
     }
 
     fun removePairedHost(idOrServerIdOrUrl: String): Boolean {
@@ -1653,7 +1754,7 @@ object MiloRemoteClient {
      * Attempts a synchronous < 1ms hot-swap to a pre-warmed E2EE standby connection for [idOrUrl].
      * Returns true iff promoted immediately (caller needs zero network wait); false if cold dial is needed.
      */
-    fun tryInstantSelectPairedHost(idOrUrl: String): Boolean {
+    fun tryInstantSelectPairedHost(idOrUrl: String, requireFullSnapshot: Boolean = false): Boolean {
         val target = getSavedPairedHosts().firstOrNull {
             it.id == idOrUrl || it.serverId == idOrUrl || it.wsUrl == idOrUrl
         } ?: return false
@@ -1662,8 +1763,18 @@ object MiloRemoteClient {
 
         // Already active on this exact host and connected -> instant no-op!
         if (connected.get() && activeServerId == targetSid && socket?.isOpen == true) {
+            hostSwitchGeneration.incrementAndGet()
             preferredServerId = targetSid
-            lastHotSwapNeedsSync = false
+            lastHotSwapNeedsSync = requireFullSnapshot
+            if (requireFullSnapshot) {
+                fireRPC(
+                    "hello",
+                    JSONObject().apply {
+                        put("lastRev", 0L)
+                        put("compactSnapshot", true)
+                    },
+                )
+            }
             return true
         }
 
@@ -1718,6 +1829,7 @@ object MiloRemoteClient {
             st
         }
 
+        hostSwitchGeneration.incrementAndGet()
         if (promoted.deviceToken.isNotBlank()) saveDeviceToken(promoted.deviceToken)
         savePinnedPubKey(promoted.hostPubKey.ifBlank { null })
         if (!isLoopbackWsUrl(promoted.wsUrl)) saveLastWsUrl(promoted.wsUrl)
@@ -1730,9 +1842,18 @@ object MiloRemoteClient {
         }
         drainOutboundQueue()
         LiveBrowserManager.onTransportReconnected()
-        lastHotSwapNeedsSync = promoted.hasPendingDeltas
-        // If background deltas happened while parked, trigger a non-blocking incremental catch-up over the live E2EE socket.
-        if (promoted.hasPendingDeltas) {
+        lastHotSwapNeedsSync = requireFullSnapshot || promoted.hasPendingDeltas
+        // Send a single catch-up hello: full snapshot when caller has no local cache,
+        // or incremental catch-up when background deltas happened while parked.
+        if (requireFullSnapshot) {
+            fireRPC(
+                "hello",
+                JSONObject().apply {
+                    put("lastRev", 0L)
+                    put("compactSnapshot", true)
+                },
+            )
+        } else if (promoted.hasPendingDeltas) {
             fireRPC(
                 "hello",
                 JSONObject().apply {
@@ -1767,6 +1888,7 @@ object MiloRemoteClient {
             return true
         }
 
+        val switchGen = hostSwitchGeneration.incrementAndGet()
         beginManualConnect()
         try {
             if (target.serverId.isNotBlank()) preferredServerId = target.serverId
@@ -1786,20 +1908,57 @@ object MiloRemoteClient {
                         handshaking.set(false)
                     }
                     activeServerId = target.serverId.ifBlank { null }
+                    lastRev.set(0L)
+                    purgeOutboundQueueForOtherServers(target.serverId)
                     clearChunkBuffers()
                     drainAndFailPendingRpcs()
                     LiveBrowserManager.clearAllSessions()
                 }
             }
 
+            val relayTarget = when {
+                target.relayUrl.isNotBlank() -> buildRelayUrlForServerId(target.relayUrl, target.serverId)
+                target.wsUrl.contains("/v1/relay/") -> buildRelayUrlForServerId(target.wsUrl, target.serverId)
+                else -> ""
+            }
+
             if (!forceRelay) {
                 val directPool = buildDirectEndpointsForTarget(target)
-                if (directPool.isNotEmpty()) {
-                    val winner = MiloHostDiscovery.probeFirstReachable(
-                        candidates = directPool,
-                        expectedServerId = target.serverId,
-                        timeoutMs = 3500,
-                    )
+                val cellularNoWifi = MiloHostDiscovery.isCellularOnlyNoWifi()
+                val hasNonLanDirect = directPool.any { MiloHostDiscovery.classifyTransport(it) != TransportKind.LAN }
+                // On pure cellular (no Wi-Fi) with only LAN candidates + a configured Relay, jump straight to Relay in 0ms!
+                val skipDirectForCellularRelay = cellularNoWifi && !hasNonLanDirect && relayTarget.isNotBlank()
+                if (directPool.isNotEmpty() && !skipDirectForCellularRelay) {
+                    val winner: DiscoveredHostEndpoint? = if (relayTarget.isNotBlank()) {
+                        // Happy-Eyeballs race: give LAN/Tailscale/Tunnel 750ms head start, then fall back to Relay
+                        // immediately instead of blocking 3–15s on dead RFC1918 IPs.
+                        val probeWinnerRef = AtomicReference<DiscoveredHostEndpoint?>(null)
+                        val probeDone = CountDownLatch(1)
+                        rpcAsyncExecutor.execute {
+                            try {
+                                probeWinnerRef.set(
+                                    MiloHostDiscovery.probeFirstReachable(
+                                        candidates = directPool,
+                                        expectedServerId = target.serverId,
+                                        timeoutMs = 2200,
+                                        includeUDPScan = !cellularNoWifi,
+                                    ),
+                                )
+                            } finally {
+                                probeDone.countDown()
+                            }
+                        }
+                        runCatching { probeDone.await(750L, TimeUnit.MILLISECONDS) }
+                        probeWinnerRef.get()
+                    } else {
+                        MiloHostDiscovery.probeFirstReachable(
+                            candidates = directPool,
+                            expectedServerId = target.serverId,
+                            timeoutMs = 2800,
+                            includeUDPScan = !cellularNoWifi,
+                        )
+                    }
+                    if (hostSwitchGeneration.get() != switchGen) return false
                     if (winner != null) {
                         if (target.serverId.isNotBlank()) lastWorkingWsByServer[target.serverId] = winner.wsUrl
                         saveLastWsUrl(winner.wsUrl)
@@ -1816,11 +1975,7 @@ object MiloRemoteClient {
                 }
             }
 
-            val relayTarget = when {
-                target.relayUrl.isNotBlank() -> buildRelayUrlForServerId(target.relayUrl, target.serverId)
-                target.wsUrl.contains("/v1/relay/") -> buildRelayUrlForServerId(target.wsUrl, target.serverId)
-                else -> ""
-            }
+            if (hostSwitchGeneration.get() != switchGen) return false
             if (relayTarget.isNotBlank()) {
                 saveLastWsUrl(relayTarget)
                 openWebSocket(
@@ -2225,6 +2380,7 @@ object MiloRemoteClient {
     }
 
     fun disconnect() {
+        hostSwitchGeneration.incrementAndGet()
         started.set(false)
         synchronized(socketLock) {
             handshaking.set(false)
@@ -2364,7 +2520,7 @@ object MiloRemoteClient {
             postMain { onResult(null) }
             return
         }
-        thread(name = "milo-rpc-async", isDaemon = true) {
+        rpcAsyncExecutor.execute {
             val res = callRPCBlocking(method, params, timeoutMs)
             postMain { onResult(res) }
         }
@@ -2431,7 +2587,13 @@ object MiloRemoteClient {
                             if (h.wsUrl.isNotBlank() && !h.wsUrl.contains("/v1/relay/")) add(h.wsUrl)
                         }
                     }.distinct()
-                    val best = MiloHostDiscovery.probeFastest(explicitSeeds = combined, includeUDPScan = true)
+                    val best = MiloHostDiscovery.probeFastest(
+                        explicitSeeds = combined,
+                        includeUDPScan = !MiloHostDiscovery.isCellularOnlyNoWifi(),
+                        probeTimeoutMs = 1200,
+                        expectedServerId = preferredServerId.orEmpty(),
+                        returnOnFirstLanHit = true,
+                    )
                     if (connected.get() || handshaking.get() || manualConnectInFlight.get() > 0) {
                         Thread.sleep(1000L)
                         continue
@@ -3421,7 +3583,7 @@ object MiloRemoteClient {
         applySyncEnvelope(env, suppressAutoConnCallback = false)
     }
 
-    private fun applySyncEnvelope(env: JSONObject, suppressAutoConnCallback: Boolean = false) {
+    internal fun applySyncEnvelope(env: JSONObject, suppressAutoConnCallback: Boolean = false) {
         when (env.optString("type", "")) {
             "sync.snapshot" -> {
                 val snapObj = env.optJSONObject("snapshot") ?: return
@@ -3430,11 +3592,16 @@ object MiloRemoteClient {
                 lastRev.set(snap.rev)
                 activeServerId = snap.serverId.ifEmpty { activeServerId }
                 syncSavedHostFromSnapshot(snap, activeWsUrl)
+                val snapSid = activeServerId
+                val snapUrl = activeWsUrl
                 val firstConn = !connected.getAndSet(true)
                 postMain {
-                    listener?.onSnapshotReceived(snap)
-                    if (!suppressAutoConnCallback && firstConn) {
-                        listener?.onConnectionChanged(true, activeWsUrl, activeServerId, null)
+                    val liveSid = activeServerId
+                    if (snapSid.isNullOrBlank() || liveSid.isNullOrBlank() || snapSid == liveSid) {
+                        listener?.onSnapshotReceived(snap)
+                        if (!suppressAutoConnCallback && firstConn) {
+                            listener?.onConnectionChanged(true, snapUrl, snapSid, activeRttMs)
+                        }
                     }
                 }
                 if (!suppressAutoConnCallback && firstConn) {
@@ -3449,25 +3616,65 @@ object MiloRemoteClient {
             }
 
             "sync.delta_batch" -> {
-                val arr = env.optJSONArray("deltas") ?: return
-                for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { dispatchDeltaObj(it) }
+                val arr = env.optJSONArray("deltas")
+                var gapTriggered = false
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optJSONObject(i) ?: continue
+                        if (!dispatchDeltaObj(item)) {
+                            gapTriggered = true
+                            break
+                        }
+                    }
+                }
+                val batchSid = activeServerId
+                val batchUrl = activeWsUrl
+                val firstConn = !connected.getAndSet(true)
+                postMain {
+                    val liveSid = activeServerId
+                    if (batchSid.isNullOrBlank() || liveSid.isNullOrBlank() || batchSid == liveSid) {
+                        if (!suppressAutoConnCallback && firstConn) {
+                            listener?.onConnectionChanged(true, batchUrl, batchSid, activeRttMs)
+                        }
+                        if (!gapTriggered) {
+                            listener?.onSyncCatchUpCompleted(batchSid)
+                        }
+                    }
+                }
+                if (!suppressAutoConnCallback && firstConn) {
+                    drainOutboundQueue()
+                    LiveBrowserManager.onTransportReconnected()
                 }
             }
 
             "notify" -> {
                 val n = env.optJSONObject("notify") ?: return
-                val kind = n.optString("kind", "")
-                val title = n.optString("title", "")
-                val body = n.optString("body", "")
-                val targetId = n.optString("targetId", "")
+                val tsMs = env.optLong("timestampMs", 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
+                val event = WireNotifyEvent(
+                    kind = n.optString("kind", ""),
+                    title = n.optString("title", ""),
+                    body = n.optString("body", ""),
+                    targetId = n.optString("targetId", ""),
+                    targetType = n.optString("targetType", ""),
+                    senderId = n.optString("senderId", ""),
+                    senderName = n.optString("senderName", ""),
+                    senderAvatarStyle = n.optString("senderAvatarStyle", ""),
+                    senderAvatarColor = n.optString("senderAvatarColor", ""),
+                    conversationName = n.optString("conversationName", ""),
+                    topicId = n.optString("topicId", ""),
+                    sideChatId = n.optString("sideChatId", ""),
+                    bubbleId = n.optString("bubbleId", ""),
+                    projectId = n.optString("projectId", ""),
+                    isGroup = n.optBoolean("isGroup", false),
+                    timestampMs = tsMs,
+                )
                 postMain {
                     val activeListener = listener
                     if (activeListener != null) {
-                        activeListener.onNotifyReceived(kind, title, body, targetId)
+                        activeListener.onNotifyReceived(event)
                     } else {
                         appCtx?.let { ctx ->
-                            MiloStreamService.postAlert(ctx, title, body)
+                            MiloStreamService.postAlert(ctx, MiloStreamService.buildAlertSpecFromWire(event))
                         }
                     }
                 }
@@ -3476,6 +3683,24 @@ object MiloRemoteClient {
             "browser.frame" -> {
                 val bf = env.optJSONObject("browserFrame") ?: return
                 LiveBrowserManager.onIncomingFrameEnvelope(bf)
+            }
+
+            "turn.phase" -> {
+                val tp = env.optJSONObject("turnPhase") ?: return
+                val event = WireTurnPhaseEvent(
+                    targetType = tp.optString("targetType", ""),
+                    phase = tp.optString("phase", ""),
+                    sessionId = tp.optString("sessionId", ""),
+                    messageId = tp.optString("messageId", ""),
+                    botConvId = tp.optString("botConvId", ""),
+                    topicId = tp.optString("topicId", ""),
+                    sideChatId = tp.optString("sideChatId", ""),
+                    bubbleId = tp.optString("bubbleId", ""),
+                    timestampMs = env.optLong("timestampMs", 0L).takeIf { it > 0L } ?: System.currentTimeMillis(),
+                )
+                postMain {
+                    listener?.onTurnPhaseReceived(event)
+                }
             }
         }
     }
@@ -3509,17 +3734,17 @@ object MiloRemoteClient {
         )
     }
 
-    private fun dispatchDeltaObj(dObj: JSONObject) {
+    private fun dispatchDeltaObj(dObj: JSONObject): Boolean {
         val delta = MiloWireCodec.decodeDelta(dObj)
         if (delta.rev > 0L) {
             val prevRev = lastRev.get()
             if (prevRev > 0L && delta.rev <= prevRev) {
-                return
+                return true
             }
             if (prevRev > 0L && delta.rev > prevRev + 1L) {
                 // Do not advance lastRev past a missing gap until snapshot resync succeeds.
                 requestSnapshotResync()
-                return
+                return false
             }
             lastRev.updateAndGet { cur -> maxOf(cur, delta.rev) }
         }
@@ -3549,7 +3774,7 @@ object MiloRemoteClient {
                 sessionThinkingBuf.getOrPut(key) { StringBuilder() }.append(delta.textAppend)
                 scheduleChunkFlushLocked()
             }
-            return
+            return true
         }
         if (delta.kind == "messageChunk" && delta.sessionId != null && delta.messageId != null && delta.textReplace == null && !delta.textAppend.isNullOrEmpty()) {
             synchronized(chunkLock) {
@@ -3557,7 +3782,7 @@ object MiloRemoteClient {
                 sessionChunkBuf.getOrPut(key) { StringBuilder() }.append(delta.textAppend)
                 scheduleChunkFlushLocked()
             }
-            return
+            return true
         }
         if (delta.kind == "botThinkingChunk" && delta.botConvId != null && delta.bubbleId != null && !delta.textAppend.isNullOrEmpty()) {
             synchronized(chunkLock) {
@@ -3565,7 +3790,7 @@ object MiloRemoteClient {
                 botThinkingBuf.getOrPut(key) { StringBuilder() }.append(delta.textAppend)
                 scheduleChunkFlushLocked()
             }
-            return
+            return true
         }
         if (delta.kind == "botBubbleChunk" && delta.botConvId != null && delta.bubbleId != null && delta.textReplace == null && !delta.textAppend.isNullOrEmpty()) {
             synchronized(chunkLock) {
@@ -3573,12 +3798,13 @@ object MiloRemoteClient {
                 botChunkBuf.getOrPut(key) { StringBuilder() }.append(delta.textAppend)
                 scheduleChunkFlushLocked()
             }
-            return
+            return true
         }
 
         // Flush any buffered text chunks first so final messages stay in strict causal order
         flushChunksNowSync()
         postMain { listener?.onDeltaReceived(delta) }
+        return true
     }
 
     private fun clearChunkBuffers() {
@@ -3596,7 +3822,7 @@ object MiloRemoteClient {
         flushScheduled = true
         val h = mainHandler
         if (h != null) {
-            h.postDelayed({ flushChunksNowSync() }, 8L)
+            h.postDelayed({ flushChunksNowSync() }, 24L)
         } else {
             flushChunksNowSync()
         }
@@ -3831,8 +4057,10 @@ object MiloRemoteClient {
                 }.filter { it.isNotBlank() && !it.contains("/v1/relay/") && !it.contains("127.0.0.1") }.distinct()
                 val probed = MiloHostDiscovery.probeFastest(
                     explicitSeeds = seeds,
-                    includeUDPScan = true,
+                    includeUDPScan = !MiloHostDiscovery.isCellularOnlyNoWifi(),
                     probeTimeoutMs = 950,
+                    expectedServerId = curSid,
+                    returnOnFirstLanHit = true,
                 )
                 if (!connected.get() || handshaking.get() || manualConnectInFlight.get() > 0 || activeServerId != curSid) {
                     return@thread
@@ -3897,7 +4125,13 @@ object MiloRemoteClient {
                 }
             }.distinct()
             if (manualConnectInFlight.get() > 0) return@thread
-            val best = MiloHostDiscovery.probeFastest(explicitSeeds = combined, includeUDPScan = true, probeTimeoutMs = 1100)
+            val best = MiloHostDiscovery.probeFastest(
+                explicitSeeds = combined,
+                includeUDPScan = !MiloHostDiscovery.isCellularOnlyNoWifi(),
+                probeTimeoutMs = 1000,
+                expectedServerId = preferredServerId.orEmpty(),
+                returnOnFirstLanHit = true,
+            )
             if (manualConnectInFlight.get() > 0) return@thread
             val picked = pickBestPairedEndpoint(best)
             if (picked != null) {
@@ -3944,21 +4178,33 @@ object MiloRemoteClient {
 
     private fun getOrCreateKeyStoreAesKey(): SecretKey? {
         if (appCtx == null) return null
-        return runCatching {
-            val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
-            val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-            val spec = KeyGenParameterSpec.Builder(
-                KEYSTORE_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(256)
-                .build()
-            kg.init(spec)
-            kg.generateKey()
-        }.getOrNull()
+        cachedAesKey?.let { return it }
+        if (keyStoreUnavailable) return null
+        synchronized(keyStoreLock) {
+            cachedAesKey?.let { return it }
+            if (keyStoreUnavailable) return null
+            val resolved = runCatching {
+                val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+                (ks.getKey(KEYSTORE_ALIAS, null) as? SecretKey)?.let { return@runCatching it }
+                val kg = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+                val spec = KeyGenParameterSpec.Builder(
+                    KEYSTORE_ALIAS,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                )
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setKeySize(256)
+                    .build()
+                kg.init(spec)
+                kg.generateKey()
+            }.getOrNull()
+            if (resolved != null) {
+                cachedAesKey = resolved
+            } else if (java.security.Security.getProvider("AndroidKeyStore") == null) {
+                keyStoreUnavailable = true
+            }
+            return resolved
+        }
     }
 
     /** Fail-closed on Android: returns null instead of plaintext if Keystore encryption fails. */
@@ -3992,9 +4238,18 @@ object MiloRemoteClient {
     }
 
     private fun getEncryptedRemotePref(key: String): String? {
+        if (appCtx == null) return null
+        decryptedPrefCache[key]?.let { cached ->
+            return if (cached == MISSING_PREF_SENTINEL) null else cached
+        }
         val prefs = appCtx?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return null
-        val stored = prefs.getString(key, null) ?: return null
+        val stored = prefs.getString(key, null)
+        if (stored == null) {
+            decryptedPrefCache[key] = MISSING_PREF_SENTINEL
+            return null
+        }
         val plain = decryptSecretPref(stored) ?: return null
+        decryptedPrefCache[key] = plain
         if (!stored.startsWith(ENC_PREF_PREFIX) && plain.isNotBlank()) {
             encryptSecretPref(plain)?.takeIf { it.startsWith(ENC_PREF_PREFIX) }?.let { enc ->
                 prefs.edit().putString(key, enc).apply()
@@ -4006,9 +4261,11 @@ object MiloRemoteClient {
     private fun putEncryptedRemotePref(key: String, value: String?) {
         val ed = appCtx?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit() ?: return
         if (value.isNullOrBlank()) {
+            decryptedPrefCache[key] = MISSING_PREF_SENTINEL
             ed.remove(key)
         } else {
             val enc = encryptSecretPref(value) ?: return
+            decryptedPrefCache[key] = value
             ed.putString(key, enc)
         }
         ed.apply()
@@ -4100,6 +4357,9 @@ object MiloRemoteClient {
     )
 
     private fun getOrCreateClientIdentityKeyPair(): NativeX25519KeyPair? {
+        cachedIdentityKeyPair?.let { cached ->
+            return NativeX25519KeyPair(cached.priv32.copyOf(), cached.pub32.copyOf())
+        }
         val prefs = appCtx?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val privB64 = getEncryptedRemotePref(KEY_CLIENT_PRIV_B64) ?: memClientPrivB64
         val pubB64 = prefs?.getString(KEY_CLIENT_PUB_B64, null) ?: memClientPubB64
@@ -4107,7 +4367,9 @@ object MiloRemoteClient {
             val priv = runCatching { Base64.getDecoder().decode(privB64) }.getOrNull()
             val pub = runCatching { Base64.getDecoder().decode(pubB64) }.getOrNull()
             if (priv != null && pub != null && priv.size == 32 && pub.size == 32) {
-                return NativeX25519KeyPair(priv, pub)
+                val kp = NativeX25519KeyPair(priv, pub)
+                cachedIdentityKeyPair = kp
+                return NativeX25519KeyPair(priv.copyOf(), pub.copyOf())
             }
         }
         val kp = generateX25519KeyPairOrNull() ?: return null
@@ -4115,9 +4377,10 @@ object MiloRemoteClient {
         val encPub = Base64.getEncoder().encodeToString(kp.pub32)
         memClientPrivB64 = encPriv
         memClientPubB64 = encPub
+        cachedIdentityKeyPair = kp
         putEncryptedRemotePref(KEY_CLIENT_PRIV_B64, encPriv)
         prefs?.edit()?.putString(KEY_CLIENT_PUB_B64, encPub)?.apply()
-        return kp
+        return NativeX25519KeyPair(kp.priv32.copyOf(), kp.pub32.copyOf())
     }
 
     private fun generateX25519KeyPairOrNull(): NativeX25519KeyPair? {
@@ -4783,6 +5046,7 @@ object MiloRemoteClient {
         defaultModel: String?,
         customModels: List<String> = emptyList(),
         clearApiKey: Boolean = false,
+        enabled: Boolean? = null,
     ): Boolean {
         val params = JSONObject().apply {
             put("provider", provider)
@@ -4791,9 +5055,39 @@ object MiloRemoteClient {
             if (baseUrl != null) put("baseUrl", baseUrl)
             if (defaultModel != null) put("defaultModel", defaultModel)
             put("customModels", JSONArray(customModels))
+            if (enabled != null) put("enabled", enabled)
         }
-        return callRPCBlocking("provider.configure", params, 8000L)?.optBoolean("ok", false) == true
+        return callRPCBlocking("provider.configure", params, 12000L)?.optBoolean("ok", false) == true
     }
+
+    fun checkProviderUpdateBlocking(provider: String): JSONObject? =
+        callRPCBlocking("provider.checkUpdate", JSONObject().apply { put("provider", provider) }, 10000L)
+
+    fun updateProviderCliBlocking(provider: String): JSONObject? =
+        callRPCBlocking("provider.updateCli", JSONObject().apply { put("provider", provider) }, 125000L)
+
+    fun runProviderAuthActionBlocking(provider: String, action: String): JSONObject? =
+        callRPCBlocking(
+            "provider.authAction",
+            JSONObject().apply {
+                put("provider", provider)
+                put("action", action)
+            },
+            12000L,
+        )
+
+    fun fetchOpenCodeConfigBlocking(): JSONObject? =
+        callRPCBlocking("provider.opencodeConfig.get", JSONObject(), 8000L)
+
+    fun saveOpenCodeConfigBlocking(model: String, smallModel: String): JSONObject? =
+        callRPCBlocking(
+            "provider.opencodeConfig.set",
+            JSONObject().apply {
+                put("model", model)
+                put("smallModel", smallModel)
+            },
+            12000L,
+        )
 
     fun configureRelayBlocking(relayUrl: String): Boolean =
         callRPCBlocking("relay.configure", JSONObject().apply { put("relayUrl", relayUrl) }, 6000L)?.optBoolean("ok", false) == true

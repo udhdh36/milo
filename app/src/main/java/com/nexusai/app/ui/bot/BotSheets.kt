@@ -1,5 +1,6 @@
 package com.nexusai.app.ui.bot
 
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -33,9 +34,13 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.BotAvatarDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -52,8 +57,11 @@ import com.nexusai.app.model.BotForwardRecord
 import com.nexusai.app.model.BotProcessStep
 import com.nexusai.app.model.BotRunDiffCard
 import com.nexusai.app.model.HostOsKind
+import com.nexusai.app.model.ModelPermission
+import com.nexusai.app.model.ReasoningEffort
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.chat.ChatMarkdownRenderer
+import com.nexusai.app.ui.chat.ModelSelectorSheet
 import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
 import kotlin.math.roundToInt
@@ -72,7 +80,7 @@ object BotSheets {
     ) {
         showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, L("选择助手头像", "Choose Bot Avatar"), L("50 款无边框极简 Grokbot 萌宠", "50 borderless minimalist Grokbot mascots")) { dialog.dismiss() }
+            addSheetHeader(ctx, body, L("选择助手头像", "Choose Bot Avatar"), null) { dialog.dismiss() }
 
             var selectedStyle = initialStyle
             var selectedColor = initialColor
@@ -80,7 +88,7 @@ object BotSheets {
             var selectedCategory: BotAvatarCategory? = null
 
             val swatches = listOf(
-                0xFF171922.toInt(),
+                0xFF171717.toInt(),
                 0xFF7357FF.toInt(),
                 0xFF129E68.toInt(),
                 0xFFF05A43.toInt(),
@@ -204,7 +212,6 @@ object BotSheets {
                             )
                         }
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             hasCustomColor = true
                             selectedColor = swatchColor
                             refreshPickerUi()
@@ -231,7 +238,6 @@ object BotSheets {
                             setPadding(ctx.dp(12f), ctx.dp(6f), ctx.dp(12f), ctx.dp(6f))
                             background = roundedBg(if (active) p.textPrimary else p.bgElevated, ctx.dpF(14f))
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 selectedCategory = cat
                                 refreshPickerUi()
                             }
@@ -262,7 +268,6 @@ object BotSheets {
                             setPadding(ctx.dp(4f), ctx.dp(8f), ctx.dp(4f), ctx.dp(8f))
                             background = if (active) roundedBg(p.accentSoft, ctx.dpF(14f)) else null
                             setOnClickListener {
-                                HapticsEngine.selectionTick(it)
                                 selectedStyle = style
                                 if (!hasCustomColor) {
                                     selectedColor = style.defaultColor
@@ -306,12 +311,10 @@ object BotSheets {
             }
 
             confirmBtn = primaryButton(ctx, L("确认使用「${selectedStyle.label}」", "Use \"${selectedStyle.label}\"")) {
-                HapticsEngine.confirmAction(body)
                 onConfirm(selectedStyle, selectedColor)
                 dialog.dismiss()
             }
             resetColorChip.setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 hasCustomColor = false
                 selectedColor = selectedStyle.defaultColor
                 refreshPickerUi()
@@ -349,7 +352,6 @@ object BotSheets {
                             strokeColor = if (active) p.accent else p.border,
                         )
                         setOnClickListener {
-                            HapticsEngine.confirmAction(it)
                             AppStore.updateBotWorkspacePath(bot.id, projPath)
                             MiloToast.show(ctx, L("已切换工作区：$projPath", "Switched workspace: $projPath"))
                             dialog.dismiss()
@@ -405,7 +407,6 @@ object BotSheets {
 
             body.addView(
                 primaryButton(ctx, L("输入自定义目录路径…", "Enter custom directory path…")) {
-                    HapticsEngine.selectionTick(body)
                     dialog.dismiss()
                     MonochromeDialog.showTextInput(
                         context = context,
@@ -444,7 +445,7 @@ object BotSheets {
                     ctx,
                     container,
                     L("待执行消息队列 (${conv.queuedPrompts.size})", "Message Queue (${conv.queuedPrompts.size})"),
-                    L("已下发给主机 Worker 的消息已锁定", "Dispatched messages are locked"),
+                    L("已下发的消息无法修改", "Dispatched messages cannot be edited"),
                 ) {
                     dialog.dismiss()
                 }
@@ -499,20 +500,17 @@ object BotSheets {
                             val canDown = idx < conv.queuedPrompts.lastIndex
                             if (canUp) {
                                 topRow.addView(smallChipBtn(ctx, "↑") {
-                                    HapticsEngine.selectionTick(it)
                                     AppStore.moveQueuedPrompt(conversationId, qp.id, -1)
                                     renderQueue()
                                 })
                             }
                             if (canDown) {
                                 topRow.addView(smallChipBtn(ctx, "↓") {
-                                    HapticsEngine.selectionTick(it)
                                     AppStore.moveQueuedPrompt(conversationId, qp.id, +1)
                                     renderQueue()
                                 })
                             }
                             topRow.addView(smallChipBtn(ctx, if (editingId == qp.id) L("收起", "Done") else L("编辑", "Edit")) {
-                                HapticsEngine.selectionTick(it)
                                 editingId = if (editingId == qp.id) null else qp.id
                                 renderQueue()
                             })
@@ -559,7 +557,6 @@ object BotSheets {
                     if (conv.queuedPrompts.any { !it.isLockedDispatched }) {
                         container.addView(
                             primaryButton(ctx, L("立即下发执行下一条", "Dispatch Next Now")) {
-                                HapticsEngine.confirmAction(container)
                                 AppStore.dispatchNextQueuedPrompt(conversationId)
                                 renderQueue()
                             },
@@ -654,7 +651,6 @@ object BotSheets {
                     setPadding(ctx.dp(10f), ctx.dp(5f), ctx.dp(10f), ctx.dp(5f))
                     background = roundedBg(p.bgSurface, ctx.dpF(10f), ctx.dp(0.5f).coerceAtLeast(1), p.borderStrong)
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         onQuoteToInput(L("请检查 `${file.path}` 的改动边界：", "Please review edge cases in `${file.path}`: "))
                         dialog.dismiss()
                     }
@@ -840,7 +836,6 @@ object BotSheets {
                 primaryButton(ctx, L("复制全文", "Copy All")) {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     cm?.setPrimaryClip(ClipData.newPlainText("Milo", display))
-                    HapticsEngine.confirmAction(body)
                     MiloToast.show(ctx, L("已复制全文", "Copied all text"))
                     dialog.dismiss()
                 },
@@ -924,7 +919,6 @@ object BotSheets {
                         setOnClickListener {
                             val nextMerged = idx == 1
                             if (merged != nextMerged) {
-                                HapticsEngine.selectionTick(it)
                                 merged = nextMerged
                                 paintPills()
                                 refreshPreview()
@@ -987,7 +981,6 @@ object BotSheets {
                         minimumHeight = ctx.dp(56f)
                         setPadding(ctx.dp(14f), ctx.dp(9f), ctx.dp(14f), ctx.dp(9f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             if (chosen) selectedTargets.remove(conv.id) else selectedTargets.add(conv.id)
                             rebuildTargets()
                             refreshSendBtn()
@@ -1085,7 +1078,6 @@ object BotSheets {
                     leaveMessage = noteField.text?.toString().orEmpty(),
                 )
                 if (count > 0) {
-                    HapticsEngine.confirmAction(it)
                     MiloToast.show(ctx, if (count > 1) L("已分别转发给 $count 个聊天", "Forwarded to $count chats") else L("已转发", "Forwarded"))
                     dialog.dismiss()
                     onForwarded()
@@ -1167,7 +1159,6 @@ object BotSheets {
             }
             val confirmBtn = primaryButton(ctx, L("保存 (${selectedIds.size})", "Save (${selectedIds.size})")) {
                 if (AppStore.updateGroupMembers(conversationId, selectedIds.toList())) {
-                    HapticsEngine.confirmAction(body)
                     MiloToast.show(ctx, L("已更新群成员（${selectedIds.size} 位）", "Updated group members (${selectedIds.size})"))
                     dialog.dismiss()
                 }
@@ -1191,7 +1182,6 @@ object BotSheets {
                                 MiloToast.show(ctx, L("群聊至少保留 1 位成员", "A group must keep at least 1 member"))
                                 return@setOnClickListener
                             }
-                            HapticsEngine.selectionTick(it)
                             if (chosen) {
                                 selectedIds.remove(bot.id)
                             } else {
@@ -1251,6 +1241,200 @@ object BotSheets {
         }
     }
 
+    fun showProactiveQuietHoursSheet(
+        context: Context,
+        currentQuietHours: String,
+        onSelected: (String) -> Unit,
+    ) {
+        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+            val p = AppStore.palette
+            body.addView(
+                TextView(ctx).apply {
+                    text = L("免打扰时段", "Quiet Hours")
+                    textSize = 17f
+                    typeface = fontSemibold
+                    setTextColor(p.textPrimary)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = ctx.dp(12f) },
+            )
+            val options = listOf(
+                "22:30-08:30" to L("22:30 – 08:30（推荐）", "22:30 – 08:30 (Default)"),
+                "23:00-08:00" to "23:00 – 08:00",
+                "00:00-07:00" to "00:00 – 07:00",
+                "OFF" to L("关闭免打扰（全天可发）", "Off (Anytime)"),
+            )
+            val card = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(p.bgElevated, ctx.dpF(16f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
+            }
+            options.forEachIndexed { idx, (value, label) ->
+                if (idx > 0) {
+                    card.addView(makeDivider(ctx, p.border, startMarginDp = 16f))
+                }
+                val selected = currentQuietHours.equals(value, ignoreCase = true)
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = ctx.dp(50f)
+                    setPadding(ctx.dp(16f), ctx.dp(12f), ctx.dp(16f), ctx.dp(12f))
+                    setOnClickListener {
+                        onSelected(value)
+                        dialog.dismiss()
+                    }
+                }
+                row.addView(
+                    TextView(ctx).apply {
+                        text = label
+                        textSize = 15f
+                        typeface = if (selected) fontSemibold else fontRegular
+                        setTextColor(if (selected) p.textPrimary else p.textSecondary)
+                    },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                if (selected) {
+                    row.addView(
+                        ImageView(ctx).apply {
+                            setImageDrawable(AppIconDrawable(AppIcon.CHECK, p.accent, ctx.dpF(2.1f)))
+                        },
+                        LinearLayout.LayoutParams(ctx.dp(18f), ctx.dp(18f)),
+                    )
+                }
+                card.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
+            body.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    fun showProactiveScoutModelSheet(
+        context: Context,
+        bot: BotContact,
+        onScoutConfigChanged: (
+            providerName: String,
+            modelName: String,
+            effort: ReasoningEffort,
+            permission: ModelPermission,
+            fastMode: Boolean,
+        ) -> Unit,
+    ) {
+        showSpringSheet(context, hasTextInput = false) { ctx, _, body ->
+            val p = AppStore.palette
+            body.addView(
+                TextView(ctx).apply {
+                    text = L("后台侦察模型", "Scout Model")
+                    textSize = 17f
+                    typeface = fontSemibold
+                    setTextColor(p.textPrimary)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = ctx.dp(4f) },
+            )
+            body.addView(
+                TextView(ctx).apply {
+                    text = L("默认自动选择最快轻量模型，仅在必要时手动指定", "Defaults to fastest lightweight model automatically")
+                    textSize = 13f
+                    typeface = fontRegular
+                    setTextColor(p.textMuted)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = ctx.dp(12f) },
+            )
+            body.addView(
+                ModelSelectorSheet.buildEmbeddedScoutCard(
+                    context = ctx,
+                    currentScoutProvider = bot.proactiveScoutProvider,
+                    currentScoutModel = bot.proactiveScoutModel,
+                    currentScoutEffort = bot.proactiveScoutEffort,
+                    currentScoutPermission = bot.proactiveScoutPermission,
+                    currentScoutFastMode = bot.proactiveScoutFastMode,
+                    fallbackProvider = bot.providerName,
+                    onScoutConfigChanged = onScoutConfigChanged,
+                ),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ),
+            )
+        }
+    }
+
+    fun showCronPresetSheet(
+        context: Context,
+        currentCron: String?,
+        onSelected: (String) -> Unit,
+    ) {
+        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+            val p = AppStore.palette
+            body.addView(
+                TextView(ctx).apply {
+                    text = L("推送频率", "Report Schedule")
+                    textSize = 17f
+                    typeface = fontSemibold
+                    setTextColor(p.textPrimary)
+                },
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply { bottomMargin = ctx.dp(12f) },
+            )
+            val presets = buildList {
+                add("每天 09:30 晨间简报")
+                add("每天 18:00 日终总结")
+                add("每 4 小时健康巡检")
+                add("工作日 09:30 晨间拆解")
+                val custom = currentCron?.trim().orEmpty()
+                if (custom.isNotEmpty() && custom !in this) {
+                    add(custom)
+                }
+            }
+            val card = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = roundedBg(p.bgElevated, ctx.dpF(16f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
+            }
+            presets.forEachIndexed { idx, preset ->
+                if (idx > 0) {
+                    card.addView(makeDivider(ctx, p.border, startMarginDp = 16f))
+                }
+                val selected = preset == currentCron
+                val row = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = ctx.dp(50f)
+                    setPadding(ctx.dp(16f), ctx.dp(12f), ctx.dp(16f), ctx.dp(12f))
+                    setOnClickListener {
+                        onSelected(preset)
+                        dialog.dismiss()
+                    }
+                }
+                row.addView(
+                    TextView(ctx).apply {
+                        text = formatCronLabelForDisplay(preset, MiloL10n.isEnglish)
+                        textSize = 15f
+                        typeface = if (selected) fontSemibold else fontRegular
+                        setTextColor(if (selected) p.textPrimary else p.textSecondary)
+                    },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                if (selected) {
+                    row.addView(
+                        ImageView(ctx).apply {
+                            setImageDrawable(AppIconDrawable(AppIcon.CHECK, p.accent, ctx.dpF(2.1f)))
+                        },
+                        LinearLayout.LayoutParams(ctx.dp(18f), ctx.dp(18f)),
+                    )
+                }
+                card.addView(row, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
+            body.addView(card, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
     private fun showSpringSheet(
         context: Context,
         hasTextInput: Boolean,
@@ -1264,7 +1448,7 @@ object BotSheets {
         }
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = topRoundedBg(p.bgSurface, activity.dpF(26f))
+            background = topRoundedBg(p.bgSurface, activity.dpF(MiloRadius.SHEET))
             setOnClickListener { /* absorb */ }
         }
         applySoftShadow(card, 20f)
@@ -1301,7 +1485,21 @@ object BotSheets {
             addView(card, sheetLp)
         }
 
+        var onRequestSmoothDismiss: (() -> Unit)? = null
         val dialog = object : ComponentDialog(activity) {
+            fun dismissImmediately() {
+                super.dismiss()
+            }
+
+            override fun dismiss() {
+                val handler = onRequestSmoothDismiss
+                if (handler != null) {
+                    handler()
+                } else {
+                    super.dismiss()
+                }
+            }
+
             override fun onCreate(savedInstanceState: Bundle?) {
                 requestWindowFeature(Window.FEATURE_NO_TITLE)
                 super.onCreate(savedInstanceState)
@@ -1320,6 +1518,7 @@ object BotSheets {
                             adjust or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
                         },
                     )
+                    DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, root)
                 }
             }
         }
@@ -1345,8 +1544,8 @@ object BotSheets {
         val initialShift = activity.dpF(340f)
         card.translationY = initialShift
         val spring = ChoreographerSpringAnimator(
-            stiffness = 460f,
-            dampingRatio = 0.94f,
+            stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
+            dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
             onUpdate = { pos ->
                 card.translationY = pos
                 val frac = (1f - (pos / initialShift)).coerceIn(0f, 1f)
@@ -1357,10 +1556,29 @@ object BotSheets {
         val dismissSmooth: () -> Unit = {
             if (!closing) {
                 closing = true
+                onRequestSmoothDismiss = null
                 spring.stop()
-                dialog.dismiss()
+                if (ValueAnimator.areAnimatorsEnabled() && card.isAttachedToWindow) {
+                    val exitShift = card.height.takeIf { it > 0 }?.toFloat() ?: initialShift
+                    card.animate().cancel()
+                    scrim.animate().cancel()
+                    card.animate()
+                        .translationY(exitShift)
+                        .setDuration(MiloMotion.SHEET_EXIT_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
+                        .withEndAction { dialog.dismissImmediately() }
+                        .start()
+                    scrim.animate()
+                        .alpha(0f)
+                        .setDuration(MiloMotion.SHEET_EXIT_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
+                        .start()
+                } else {
+                    dialog.dismissImmediately()
+                }
             }
         }
+        onRequestSmoothDismiss = dismissSmooth
         scrim.setOnClickListener { dismissSmooth() }
         dialog.onBackPressedDispatcher.addCallback(
             dialog,
@@ -1370,9 +1588,19 @@ object BotSheets {
                 }
             },
         )
-        dialog.setOnDismissListener { spring.stop() }
+        dialog.setOnDismissListener {
+            onRequestSmoothDismiss = null
+            spring.stop()
+            card.animate().cancel()
+            scrim.animate().cancel()
+        }
         dialog.show()
-        spring.animateTo(initialShift, 0f)
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            spring.animateTo(initialShift, 0f)
+        } else {
+            card.translationY = 0f
+            scrim.alpha = if (p.isDark) 0.56f else 0.34f
+        }
     }
 
     private class SheetScrollView(
@@ -1414,7 +1642,7 @@ object BotSheets {
         col.addView(
             TextView(context).apply {
                 text = title
-                textSize = 17.5f
+                textSize = MiloTypography.TITLE
                 typeface = fontSemibold
                 setTextColor(p.textPrimary)
             },
@@ -1445,7 +1673,6 @@ object BotSheets {
                 FrameLayout.LayoutParams(context.dp(30f), context.dp(30f), Gravity.CENTER),
             )
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 onClose()
             }
         }

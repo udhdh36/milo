@@ -172,6 +172,21 @@ func (e *Engine) routingStatsPath(dispatcherBotID string) string {
 	return filepath.Join(e.store.DataDir(), "bots", safe, "routing_stats.json")
 }
 
+type cachedRoutingStats struct {
+	exists bool
+	mtime  int64
+	size   int64
+	stats  map[string]RoutingStatRecord
+}
+
+func cloneRoutingStatsMap(src map[string]RoutingStatRecord) map[string]RoutingStatRecord {
+	out := make(map[string]RoutingStatRecord, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
 func (e *Engine) loadRoutingStats(dispatcherBotID string) map[string]RoutingStatRecord {
 	e.memoryMu.Lock()
 	defer e.memoryMu.Unlock()
@@ -179,13 +194,35 @@ func (e *Engine) loadRoutingStats(dispatcherBotID string) map[string]RoutingStat
 	if p == "" {
 		return map[string]RoutingStatRecord{}
 	}
-	raw, err := os.ReadFile(p)
-	if err != nil || len(raw) == 0 {
-		return map[string]RoutingStatRecord{}
+	var exists bool
+	var mtime, size int64
+	if st, sErr := os.Stat(p); sErr == nil && !st.IsDir() {
+		exists = true
+		mtime = st.ModTime().UnixNano()
+		size = st.Size()
 	}
-	var m map[string]RoutingStatRecord
-	if json.Unmarshal(raw, &m) != nil || m == nil {
-		return map[string]RoutingStatRecord{}
+	if e.routingStatsCache != nil {
+		if c, ok := e.routingStatsCache[p]; ok && c.exists == exists && c.mtime == mtime && c.size == size {
+			return cloneRoutingStatsMap(c.stats)
+		}
+	}
+	m := map[string]RoutingStatRecord{}
+	if exists {
+		if raw, err := os.ReadFile(p); err == nil && len(raw) > 0 {
+			var parsed map[string]RoutingStatRecord
+			if json.Unmarshal(raw, &parsed) == nil && parsed != nil {
+				m = parsed
+			}
+		}
+	}
+	if e.routingStatsCache == nil {
+		e.routingStatsCache = make(map[string]cachedRoutingStats)
+	}
+	e.routingStatsCache[p] = cachedRoutingStats{
+		exists: exists,
+		mtime:  mtime,
+		size:   size,
+		stats:  cloneRoutingStatsMap(m),
 	}
 	return m
 }
@@ -223,6 +260,9 @@ func (e *Engine) RecordRoutingOutcome(dispatcherBotID, peerBotID, taskSummary st
 	m[peerBotID] = rec
 	if rawOut, err := json.MarshalIndent(m, "", "  "); err == nil {
 		_ = writeFileAtomic(p, rawOut, 0o600)
+	}
+	if e.routingStatsCache != nil {
+		delete(e.routingStatsCache, p)
 	}
 }
 
@@ -289,6 +329,12 @@ func (e *Engine) BuildTeammateCapabilityCards(caller proto.BotContact, snap prot
 // historical routing reliability, and recommends the optimal dispatch topology.
 func (e *Engine) RecommendTeammatesForTask(caller proto.BotContact, prompt string, snap proto.WorkspaceSyncSnapshot) RoutingRecommendation {
 	cards := e.BuildTeammateCapabilityCards(caller, snap)
+	return e.RecommendTeammatesForTaskWithCards(caller, prompt, snap, cards)
+}
+
+// RecommendTeammatesForTaskWithCards reuses already-computed teammate capability cards so a single
+// Bot turn never scans skills and routing stats twice.
+func (e *Engine) RecommendTeammatesForTaskWithCards(caller proto.BotContact, prompt string, snap proto.WorkspaceSyncSnapshot, cards []TeammateCapabilityCard) RoutingRecommendation {
 	if len(cards) == 0 {
 		return RoutingRecommendation{
 			Topology:       "DIRECT_SELF",

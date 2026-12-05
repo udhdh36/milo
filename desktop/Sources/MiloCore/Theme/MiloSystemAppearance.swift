@@ -11,6 +11,7 @@ public final class MiloSystemAppearanceMonitor {
     private var appActiveObserver: NSObjectProtocol?
     private var effectiveAppearanceObservation: NSKeyValueObservation?
     private var delayedRefreshWorkItem: DispatchWorkItem?
+    private var settleRefreshWorkItem: DispatchWorkItem?
     private var lastReportedDark: Bool?
 
     public init(onChange: @escaping @MainActor (Bool) -> Void) {
@@ -86,6 +87,8 @@ public final class MiloSystemAppearanceMonitor {
     public func stop() {
         delayedRefreshWorkItem?.cancel()
         delayedRefreshWorkItem = nil
+        settleRefreshWorkItem?.cancel()
+        settleRefreshWorkItem = nil
         if let distributedObserver {
             DistributedNotificationCenter.default().removeObserver(distributedObserver)
             self.distributedObserver = nil
@@ -101,6 +104,7 @@ public final class MiloSystemAppearanceMonitor {
     private func handleSystemAppearanceNotification() {
         emitCurrent(force: false)
         delayedRefreshWorkItem?.cancel()
+        settleRefreshWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             MainActor.assumeIsolated {
                 self?.emitCurrent(force: false)
@@ -108,6 +112,13 @@ public final class MiloSystemAppearanceMonitor {
         }
         delayedRefreshWorkItem = item
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.08, execute: item)
+        let settleItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.emitCurrent(force: false)
+            }
+        }
+        settleRefreshWorkItem = settleItem
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: settleItem)
     }
 
     private func emitCurrent(force: Bool) {

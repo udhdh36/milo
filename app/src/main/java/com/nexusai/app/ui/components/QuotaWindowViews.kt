@@ -138,11 +138,31 @@ object QuotaDisplayFormatter {
         rxDayHourReset.matchEntire(trimmed)?.let { return "${it.groupValues[1]}d ${it.groupValues[2]}h" }
         return MiloL10n.localize(trimmed)
     }
+
+    fun compactTokens(tokens: Long): String {
+        val t = tokens.coerceAtLeast(0L)
+        return when {
+            t >= 1_000_000_000L -> String.format(java.util.Locale.US, "%.2fB", t / 1_000_000_000.0)
+            t >= 1_000_000L -> String.format(java.util.Locale.US, "%.2fM", t / 1_000_000.0)
+            t >= 1_000L -> String.format(java.util.Locale.US, "%.1fK", t / 1_000.0)
+            else -> t.toString()
+        }
+    }
+
+    fun compactCostUSD(cost: Double): String {
+        if (cost <= 0.0 || cost.isNaN()) return "$0.00"
+        return if (cost < 0.01) {
+            String.format(java.util.Locale.US, "$%.3f", cost)
+        } else {
+            String.format(java.util.Locale.US, "$%.2f", cost)
+        }
+    }
 }
 
 /**
- * Rounded progress pill with embedded window label, compact reset countdown, and right-aligned
- * tabular percentage drawn directly over a soft-tinted proportional fill bar.
+ * Embedded-text quota pill bar with proportional soft-tinted fill behind left label,
+ * optional compact reset countdown (omitted when empty), and right-aligned tabular percentage
+ * contained inside the bar for clean full-width alignment across Settings and Usage Popover.
  */
 class QuotaWindowBarView(
     context: Context,
@@ -151,31 +171,35 @@ class QuotaWindowBarView(
     resetLabel: String,
     remainingPercent: Int,
     isEnabled: Boolean = true,
-    heightDp: Float = 36f,
+    heightDp: Float = 38f,
 ) : FrameLayout(context) {
 
     private val clampedPct = remainingPercent.coerceIn(0, 100)
     private val fillFraction = if (isEnabled) clampedPct / 100f else 0f
     private val cornerRadiusPx = dpF(10f)
-    private val partialRightRadiusPx = dpF(7.5f)
+    private val partialRightRadiusPx = dpF(8f)
     private val minFillWidthPx = dpF(10f)
 
     private val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = if (palette.isDark) {
-            ColorUtils.setAlphaComponent(0xFFFFFFFF.toInt(), 15)
+            ColorUtils.setAlphaComponent(0xFFFFFFFF.toInt(), 14)
         } else {
-            0xFFF4F4F5.toInt()
+            0xFFF1F1F1.toInt()
         }
     }
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
         color = when {
-            !isEnabled -> ColorUtils.setAlphaComponent(palette.textMuted, if (palette.isDark) 34 else 24)
+            !isEnabled -> ColorUtils.setAlphaComponent(palette.textMuted, if (palette.isDark) 30 else 22)
             clampedPct <= 20 -> ColorUtils.setAlphaComponent(palette.danger, if (palette.isDark) 58 else 38)
             clampedPct <= 45 -> ColorUtils.setAlphaComponent(palette.warning, if (palette.isDark) 56 else 40)
-            else -> ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 44 else 33)
+            else -> if (palette.isDark) {
+                ColorUtils.setAlphaComponent(0xFFFFFFFF.toInt(), 28)
+            } else {
+                ColorUtils.setAlphaComponent(0xFF000000.toInt(), 22)
+            }
         }
     }
 
@@ -187,15 +211,15 @@ class QuotaWindowBarView(
         setWillNotDraw(false)
         minimumHeight = dp(heightDp)
 
-        val row = LinearLayout(context).apply {
+        val innerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(12f), 0, dp(12f), 0)
+            setPadding(dp(13f), 0, dp(13f), 0)
         }
-        row.addView(
+        innerRow.addView(
             TextView(context).apply {
                 text = label
-                textSize = 13f
+                textSize = 13.5f
                 typeface = fontMedium
                 includeFontPadding = false
                 maxLines = 1
@@ -207,10 +231,10 @@ class QuotaWindowBarView(
             },
         )
         if (resetLabel.isNotEmpty()) {
-            row.addView(
+            innerRow.addView(
                 TextView(context).apply {
                     text = resetLabel
-                    textSize = 12f
+                    textSize = 12.5f
                     typeface = fontRegular
                     fontFeatureSettings = "tnum"
                     includeFontPadding = false
@@ -219,7 +243,7 @@ class QuotaWindowBarView(
                         if (isEnabled) {
                             ColorUtils.setAlphaComponent(palette.textSecondary, 215)
                         } else {
-                            palette.textMuted
+                            ColorUtils.setAlphaComponent(palette.textMuted, 170)
                         },
                     )
                 },
@@ -228,7 +252,7 @@ class QuotaWindowBarView(
                 },
             )
         }
-        row.addView(
+        innerRow.addView(
             TextView(context).apply {
                 text = "${clampedPct}%"
                 textSize = 13.5f
@@ -236,7 +260,7 @@ class QuotaWindowBarView(
                 fontFeatureSettings = "tnum"
                 includeFontPadding = false
                 gravity = Gravity.END
-                minWidth = dp(40f)
+                minWidth = dp(42f)
                 setTextColor(
                     when {
                         !isEnabled -> palette.textMuted
@@ -246,7 +270,7 @@ class QuotaWindowBarView(
                 )
             },
         )
-        addView(row, LayoutParams(LayoutParams.MATCH_PARENT, dp(heightDp)))
+        addView(innerRow, LayoutParams(LayoutParams.MATCH_PARENT, dp(heightDp)))
 
         contentDescription = buildString {
             append(label)

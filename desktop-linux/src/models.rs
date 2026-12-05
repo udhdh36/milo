@@ -120,6 +120,94 @@ pub struct QuotaWindow {
     pub reset_label: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum UsageStatsPeriod {
+    Today,
+    Week,
+    Month,
+    Total,
+}
+
+impl UsageStatsPeriod {
+    pub fn all() -> &'static [Self] {
+        &[Self::Today, Self::Week, Self::Month, Self::Total]
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Today => "今日",
+            Self::Week => "本周",
+            Self::Month => "本月",
+            Self::Total => "累计",
+        }
+    }
+
+    pub fn label_en(self) -> &'static str {
+        match self {
+            Self::Today => "Today",
+            Self::Week => "This Week",
+            Self::Month => "This Month",
+            Self::Total => "All Time",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct UsagePeriodMetrics {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tokens: i64,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub cost_usd: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderUsageStats {
+    #[serde(default)]
+    pub today: UsagePeriodMetrics,
+    #[serde(default)]
+    pub week: UsagePeriodMetrics,
+    #[serde(default)]
+    pub month: UsagePeriodMetrics,
+    #[serde(default)]
+    pub total: UsagePeriodMetrics,
+}
+
+impl ProviderUsageStats {
+    pub fn metrics(&self, period: UsageStatsPeriod) -> &UsagePeriodMetrics {
+        match period {
+            UsageStatsPeriod::Today => &self.today,
+            UsageStatsPeriod::Week => &self.week,
+            UsageStatsPeriod::Month => &self.month,
+            UsageStatsPeriod::Total => &self.total,
+        }
+    }
+}
+
+pub fn compact_tokens_label(tokens: i64) -> String {
+    let t = tokens.max(0);
+    if t >= 1_000_000_000 {
+        format!("{:.2}B", t as f64 / 1_000_000_000.0)
+    } else if t >= 1_000_000 {
+        format!("{:.2}M", t as f64 / 1_000_000.0)
+    } else if t >= 1_000 {
+        format!("{:.1}K", t as f64 / 1_000.0)
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn compact_cost_usd_label(cost: f64) -> String {
+    if !cost.is_finite() || cost <= 0.0 {
+        "$0.00".to_string()
+    } else if cost < 0.01 {
+        format!("${cost:.3}")
+    } else {
+        format!("${cost:.2}")
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSubscription {
@@ -153,6 +241,18 @@ pub struct ProviderSubscription {
     pub has_api_key: bool,
     #[serde(default)]
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub auth_mode: Option<String>,
+    #[serde(default)]
+    pub cli_display_name: Option<String>,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_status: Option<String>,
+    #[serde(default)]
+    pub usage_stats: Option<ProviderUsageStats>,
+    #[serde(default)]
+    pub balance_label: Option<String>,
 }
 
 impl ProviderSubscription {
@@ -782,6 +882,7 @@ pub struct QuotaSnapshot {
     pub tokens_used: i64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AttachmentUploadStatus {
     #[default]
@@ -1289,17 +1390,17 @@ impl BotTakeoverCard {
 pub struct BrowserFrameEvent {
     #[serde(default, deserialize_with = "de_null_default")]
     pub session_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub seq: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub data: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub width: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub height: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub viewport_width: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub viewport_height: i32,
     #[serde(default, deserialize_with = "de_null_default")]
     pub viewport_mode: String,
@@ -1313,15 +1414,15 @@ pub struct BrowserFrameEvent {
     pub focused_input_kind: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub focused_input_label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub has_password_field: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub can_go_back: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub can_go_forward: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub is_loading: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub timestamp_ms: i64,
 }
 
@@ -1678,6 +1779,14 @@ pub struct BotContact {
     pub proactive_scout_fast_mode: bool,
     #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
     pub proactive_quiet_hours: String,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
+    pub proactive_focus: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub proactive_today_sent: i32,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub proactive_last_sent_at_ms: i64,
+    #[serde(default, deserialize_with = "de_null_default", skip_serializing_if = "String::is_empty")]
+    pub proactive_last_status: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -1747,11 +1856,11 @@ pub struct BotConversation {
     pub session_fast_mode_override: Option<bool>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub provider_session_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub read_seq: i64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub last_read_bubble_id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub message_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_emoji: Option<String>,
@@ -1762,9 +1871,35 @@ pub struct BotConversation {
 }
 
 impl BotConversation {
-    /// Returns a copy with all local UI draft fields cleared for wire transmission.
+    /// Strips conversation-level model/effort/permission overrides from GROUP conversations so every
+    /// member Bot always uses its own default model configuration.
+    pub fn clear_group_session_overrides(&mut self) -> bool {
+        if !self.kind.trim().eq_ignore_ascii_case("GROUP") {
+            return false;
+        }
+        let mut changed = false;
+        if self.session_provider_override.take().is_some() {
+            changed = true;
+        }
+        if self.session_model_override.take().is_some() {
+            changed = true;
+        }
+        if self.session_effort_override.take().is_some() {
+            changed = true;
+        }
+        if self.session_permission_override.take().is_some() {
+            changed = true;
+        }
+        if self.session_fast_mode_override.take().is_some() {
+            changed = true;
+        }
+        changed
+    }
+
+    /// Returns a copy with all local UI draft fields (and any stale group session overrides) cleared for wire transmission.
     pub fn without_drafts(&self) -> Self {
         let mut copy = self.clone();
+        copy.clear_group_session_overrides();
         copy.draft_text.clear();
         for t in &mut copy.topics {
             t.draft_text.clear();
@@ -1862,7 +1997,7 @@ pub struct WorkspaceSyncSnapshot {
     pub rev: u64,
     #[serde(default, deserialize_with = "de_null_default")]
     pub state_hash: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub host_info: HostInfo,
     #[serde(default, deserialize_with = "de_null_default")]
     pub projects: Vec<Project>,
@@ -1878,11 +2013,11 @@ pub struct WorkspaceSyncSnapshot {
     pub provider_subscriptions: Vec<ProviderSubscription>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub model_catalog: Vec<ModelOption>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub quota: QuotaSnapshot,
     #[serde(default, deserialize_with = "de_null_default")]
     pub connected_hosts: Vec<ConnectedHost>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_null_default")]
     pub settings: ExecutionSettings,
     #[serde(default, deserialize_with = "de_null_default")]
     pub plugins: Vec<PluginItem>,
@@ -1940,6 +2075,12 @@ pub struct DeltaPatch {
     #[serde(default)]
     pub live_status_text: Option<String>,
     #[serde(default)]
+    pub live_emoji: Option<String>,
+    #[serde(default)]
+    pub live_action: Option<String>,
+    #[serde(default)]
+    pub live_eye: Option<String>,
+    #[serde(default)]
     pub process_step: Option<BotProcessStep>,
     #[serde(default)]
     pub attachment: Option<Attachment>,
@@ -1971,7 +2112,7 @@ pub struct DeltaPatch {
     pub host_info: Option<HostInfo>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NotifyEvent {
     #[serde(default, deserialize_with = "de_null_default")]
@@ -1982,6 +2123,57 @@ pub struct NotifyEvent {
     pub body: String,
     #[serde(default, deserialize_with = "de_null_default")]
     pub target_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub target_type: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sender_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sender_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sender_avatar_style: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub sender_avatar_color: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub conversation_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub topic_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub side_chat_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub bubble_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub project_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub is_group: bool,
+}
+
+impl NotifyEvent {
+    pub fn is_navigable(&self) -> bool {
+        !self.target_id.trim().is_empty()
+            || self.target_type.eq_ignore_ascii_case("device")
+            || self.kind == "deviceApprovalRequired"
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TurnPhaseEvent {
+    #[serde(default)]
+    pub target_type: String,
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub message_id: String,
+    #[serde(default)]
+    pub bot_conv_id: String,
+    #[serde(default)]
+    pub topic_id: String,
+    #[serde(default)]
+    pub side_chat_id: String,
+    #[serde(default)]
+    pub bubble_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -2009,6 +2201,8 @@ pub struct RpcEnvelope {
     pub snapshot: Option<WorkspaceSyncSnapshot>,
     #[serde(default)]
     pub browser_frame: Option<BrowserFrameEvent>,
+    #[serde(default)]
+    pub turn_phase: Option<TurnPhaseEvent>,
     #[serde(default)]
     pub timestamp_ms: Option<i64>,
 }
@@ -2126,11 +2320,11 @@ impl ThemeColorPreset {
         match self {
             Self::OBSIDIAN => t("曜石黑", "Obsidian"),
             Self::OCEAN_BLUE => t("深海蓝", "Ocean Blue"),
-            Self::EMERALD => t("翡翠绿", "Emerald"),
-            Self::TWILIGHT_PURPLE => t("暮光紫", "Twilight Purple"),
-            Self::WARM_AMBER => t("暖琥珀", "Warm Amber"),
-            Self::CRIMSON_ROSE => t("绯红玫瑰", "Crimson Rose"),
-            Self::MIST_SLATE => t("雾灰岩", "Mist Slate"),
+            Self::EMERALD => t("松石绿", "Emerald"),
+            Self::TWILIGHT_PURPLE => t("暮光紫", "Twilight"),
+            Self::WARM_AMBER => t("琥珀橙", "Amber"),
+            Self::CRIMSON_ROSE => t("绯红", "Crimson"),
+            Self::MIST_SLATE => t("雾岩灰", "Mist Slate"),
             Self::CUSTOM => t("自定义", "Custom"),
         }
     }
@@ -2139,10 +2333,10 @@ impl ThemeColorPreset {
         match self {
             Self::OBSIDIAN => if is_dark { "#2F2F2F" } else { "#171717" }.to_string(),
             Self::OCEAN_BLUE => if is_dark { "#2563EB" } else { "#1A56DB" }.to_string(),
-            Self::EMERALD => if is_dark { "#0E9F7B" } else { "#0F8A68" }.to_string(),
-            Self::TWILIGHT_PURPLE => if is_dark { "#6D5CE7" } else { "#5B46E5" }.to_string(),
-            Self::WARM_AMBER => if is_dark { "#D97706" } else { "#B45309" }.to_string(),
-            Self::CRIMSON_ROSE => if is_dark { "#E11D48" } else { "#BE123C" }.to_string(),
+            Self::EMERALD => if is_dark { "#109872" } else { "#0F8A68" }.to_string(),
+            Self::TWILIGHT_PURPLE => if is_dark { "#6350EC" } else { "#5B46E5" }.to_string(),
+            Self::WARM_AMBER => if is_dark { "#C25E0E" } else { "#B45309" }.to_string(),
+            Self::CRIMSON_ROSE => if is_dark { "#CA1B46" } else { "#BE123C" }.to_string(),
             Self::MIST_SLATE => if is_dark { "#3A3A3A" } else { "#E8E8E8" }.to_string(),
             Self::CUSTOM => {
                 let s = custom_hex.trim();
@@ -2186,9 +2380,9 @@ impl Default for ChatFontScale {
 impl ChatFontScale {
     pub fn body_px(self) -> f64 {
         match self {
-            Self::COMPACT => 14.0,
-            Self::STANDARD => 15.0,
-            Self::LARGE => 17.0,
+            Self::COMPACT => 14.5,
+            Self::STANDARD => 15.5,
+            Self::LARGE => 17.5,
         }
     }
 
@@ -2266,6 +2460,11 @@ pub enum SettingsCategory {
 pub struct DesktopPrefs {
     pub app_language: AppLanguage,
     pub theme_mode: ThemeMode,
+    /// OS dark-mode state recorded when the user explicitly picked a manual LIGHT/DARK override.
+    /// If the OS switches away from this baseline (live or while closed), system takes highest
+    /// priority and automatically restores ThemeMode::SYSTEM.
+    #[serde(default)]
+    pub theme_override_system_is_dark: Option<bool>,
     pub theme_color_preset: ThemeColorPreset,
     pub custom_theme_color_hex: String,
     pub chat_font_scale: ChatFontScale,
@@ -2287,6 +2486,7 @@ impl Default for DesktopPrefs {
         Self {
             app_language: AppLanguage::ZH_CN,
             theme_mode: ThemeMode::SYSTEM,
+            theme_override_system_is_dark: None,
             theme_color_preset: ThemeColorPreset::OBSIDIAN,
             custom_theme_color_hex: "#2563EB".to_string(),
             chat_font_scale: ChatFontScale::STANDARD,
@@ -2538,14 +2738,14 @@ pub fn permission_label(perm: &str) -> (&'static str, &'static str) {
             t("执行前询问", "Ask before edits or commands"),
         ),
         "AUTO_EDIT" => (
-            t("自动改写", "Auto Edit"),
+            t("自动编辑", "Auto Edit"),
             t(
                 "仅读改文件，不执行命令",
                 "Edit files automatically; no shell commands",
             ),
         ),
         "FULL_ACCESS" => (
-            t("完全放权", "Full Access"),
+            t("完全访问", "Full Access"),
             t("自动执行命令", "Full file & shell access"),
         ),
         _ => (
@@ -2673,8 +2873,13 @@ pub fn slash_commands() -> Vec<(&'static str, &'static str, &'static str)> {
         ),
         (
             "/new",
-            t("新建对话", "New Chat"),
+            t("新对话", "New Chat"),
             t("创建一条空白对话", "Start a fresh blank conversation"),
+        ),
+        (
+            "/model",
+            t("切换模型", "Switch Model"),
+            t("打开模型与思考深度选择器", "Open model & reasoning selector"),
         ),
         (
             "/fast",
@@ -2942,6 +3147,74 @@ pub fn format_cron_label_for_display(raw: &str, english: bool) -> String {
     }
 }
 
+pub fn proactive_effective_today_sent(count: i32, last_sent_at_ms: i64) -> i32 {
+    if count <= 0 || last_sent_at_ms <= 0 {
+        return 0;
+    }
+    let Some(sent_utc) = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(last_sent_at_ms) else {
+        return 0;
+    };
+    let sent_local = sent_utc.with_timezone(&chrono::Local);
+    let now_local = chrono::Local::now();
+    if sent_local.date_naive() == now_local.date_naive() {
+        count
+    } else {
+        0
+    }
+}
+
+pub fn proactive_estimated_gap_label(daily_limit: i32, quiet_hours: &str, english: bool) -> String {
+    let limit = daily_limit.clamp(1, 12);
+    let mut active_min: i32 = 24 * 60;
+    let trimmed = quiet_hours.trim();
+    if !trimmed.is_empty()
+        && !trimmed.eq_ignore_ascii_case("OFF")
+        && !trimmed.eq_ignore_ascii_case("NONE")
+        && trimmed != "关闭"
+    {
+        if let Some((a, b)) = trimmed.split_once('-') {
+            let parse_hm = |raw: &str| -> Option<i32> {
+                let (hs, ms) = raw.trim().split_once(':')?;
+                let h: i32 = hs.trim().parse().ok()?;
+                let m: i32 = ms.trim().parse().ok()?;
+                if (0..=23).contains(&h) && (0..=59).contains(&m) {
+                    Some(h * 60 + m)
+                } else {
+                    None
+                }
+            };
+            if let (Some(sm), Some(em)) = (parse_hm(a), parse_hm(b)) {
+                if sm != em {
+                    let quiet = if sm < em { em - sm } else { 24 * 60 - sm + em };
+                    active_min = (24 * 60 - quiet).max(120);
+                }
+            }
+        }
+    }
+    let gap_min = (((active_min as f64) / (limit as f64)) * 0.65).round() as i32;
+    let gap_min = gap_min.clamp(30, 360);
+    if gap_min < 60 {
+        return if english {
+            format!("~{gap_min}m gap")
+        } else {
+            format!("约每 {gap_min} 分钟")
+        };
+    }
+    let h = gap_min / 60;
+    let m = gap_min % 60;
+    if m == 0 {
+        if english {
+            format!("~{h}h gap")
+        } else {
+            format!("约每 {h} 小时")
+        }
+    } else if english {
+        format!("~{h}h {m}m gap")
+    } else {
+        format!("约每 {h} 小时 {m} 分")
+    }
+}
+
 #[cfg(test)]
 mod proactive_model_tests {
     use super::*;
@@ -2959,7 +3232,11 @@ mod proactive_model_tests {
             "proactiveScoutEffort": "HIGH",
             "proactiveScoutPermission": "AUTO_EDIT",
             "proactiveScoutFastMode": true,
-            "proactiveQuietHours": "23:00-08:00"
+            "proactiveQuietHours": "23:00-08:00",
+            "proactiveFocus": "关注仓库进展与 AI 开源动态",
+            "proactiveTodaySent": 3,
+            "proactiveLastSentAtMs": 1764840000000,
+            "proactiveLastStatus": "已发送 · 灵感火花"
         }"#;
         let bot: BotContact = serde_json::from_str(bot_json).expect("decode BotContact");
         assert_eq!(bot.proactive_mode, "SMART");
@@ -2970,6 +3247,10 @@ mod proactive_model_tests {
         assert_eq!(bot.proactive_scout_permission, "AUTO_EDIT");
         assert!(bot.proactive_scout_fast_mode);
         assert_eq!(bot.proactive_quiet_hours, "23:00-08:00");
+        assert_eq!(bot.proactive_focus, "关注仓库进展与 AI 开源动态");
+        assert_eq!(bot.proactive_today_sent, 3);
+        assert_eq!(bot.proactive_last_sent_at_ms, 1764840000000);
+        assert_eq!(bot.proactive_last_status, "已发送 · 灵感火花");
 
         let re = serde_json::to_value(&bot).expect("encode BotContact");
         assert_eq!(re["proactiveDailyLimit"], 5);
@@ -2977,6 +3258,13 @@ mod proactive_model_tests {
         assert_eq!(re["proactiveScoutEffort"], "HIGH");
         assert_eq!(re["proactiveScoutPermission"], "AUTO_EDIT");
         assert_eq!(re["proactiveScoutFastMode"], true);
+        assert_eq!(re["proactiveFocus"], "关注仓库进展与 AI 开源动态");
+        assert_eq!(re["proactiveTodaySent"], 3);
+        assert_eq!(re["proactiveLastStatus"], "已发送 · 灵感火花");
+
+        // Dynamic gap hint scales cleanly for 8/day instead of being stuck at 4h.
+        let gap8 = proactive_estimated_gap_label(8, "22:30-08:30", false);
+        assert!(gap8.contains("1 小时"), "expected ~1h gap for 8/day, got {gap8}");
 
         let bubble_json = r#"{
             "id": "ba_pr_1",
@@ -3251,6 +3539,24 @@ mod proactive_model_tests {
         assert_eq!(bf.control_mode, "USER");
         assert_eq!(bf.focused_input_kind, "password");
         assert!(bf.has_password_field);
+
+        let raw_phase = r#"{
+            "type": "turn.phase",
+            "turnPhase": {
+                "targetType": "bot",
+                "phase": "connected",
+                "botConvId": "bconv_1",
+                "bubbleId": "bb_42"
+            },
+            "timestampMs": 1733350000000
+        }"#;
+        let phase_env: RpcEnvelope = serde_json::from_str(raw_phase).expect("decode turn.phase RpcEnvelope");
+        assert_eq!(phase_env.kind.as_deref(), Some("turn.phase"));
+        let tp = phase_env.turn_phase.expect("turn_phase populated");
+        assert_eq!(tp.target_type, "bot");
+        assert_eq!(tp.phase, "connected");
+        assert_eq!(tp.bot_conv_id, "bconv_1");
+        assert_eq!(tp.bubble_id, "bb_42");
     }
 
     #[test]

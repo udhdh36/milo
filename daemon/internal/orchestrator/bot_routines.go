@@ -641,11 +641,18 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 		modCopy = res.ModelUsed
 	}
 	bubbleText := fmt.Sprintf("**⏱ 主动巡检提醒 · %s**\n\n%s", r.Title, out)
+	bubbleID := e.store.NextID("ba_rt")
+	var (
+		notifyTopicID string
+		notifySideID  string
+		notifyConv    = strings.TrimSpace(bot.Name)
+		notifyIsGroup bool
+	)
 	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == conv.ID {
 				c := appendActiveBotBubble(d.BotConversations[i], proto.BotChatBubble{
-					ID:             e.store.NextID("ba_rt"),
+					ID:             bubbleID,
 					IsFromUser:     false,
 					Text:           bubbleText,
 					Timestamp:      "刚刚",
@@ -658,6 +665,16 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 				c.UpdatedAtMs = nowMs
 				c.OrderSeq = e.store.NextBotOrderSeq()
 				store.BumpBotConvUnread(&c, c.ActiveTopicID, c.ActiveSideChatID)
+				notifyIsGroup = c.Kind == "GROUP"
+				if notifyIsGroup && strings.TrimSpace(c.Title) != "" {
+					notifyConv = strings.TrimSpace(c.Title)
+				}
+				if c.ActiveTopicID != nil {
+					notifyTopicID = strings.TrimSpace(*c.ActiveTopicID)
+				}
+				if c.ActiveSideChatID != nil {
+					notifySideID = strings.TrimSpace(*c.ActiveSideChatID)
+				}
 				d.BotConversations[i] = c
 				return proto.DeltaPatch{BotConv: &c}
 			}
@@ -667,10 +684,20 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 	e.store.BroadcastEnvelope(proto.RpcEnvelope{
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
-			Kind:     "routine_alert",
-			Title:    proto.StripMarkdownForNotification(bot.Name + " · " + r.Title),
-			Body:     proto.FormatNotificationText(out, 90),
-			TargetID: conv.ID,
+			Kind:              "routine_alert",
+			Title:             proto.StripMarkdownForNotification(bot.Name + " · " + r.Title),
+			Body:              proto.FormatNotificationText(out, 90),
+			TargetID:          conv.ID,
+			TargetType:        "bot",
+			SenderID:          bot.ID,
+			SenderName:        proto.StripMarkdownForNotification(bot.Name),
+			SenderAvatarStyle: bot.AvatarStyle,
+			SenderAvatarColor: bot.AvatarColor,
+			ConversationName:  proto.StripMarkdownForNotification(notifyConv),
+			TopicID:           notifyTopicID,
+			SideChatID:        notifySideID,
+			BubbleID:          bubbleID,
+			IsGroup:           notifyIsGroup,
 		},
 		TimestampMs: nowMs,
 	})

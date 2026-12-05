@@ -15,7 +15,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.Interpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -25,9 +24,9 @@ import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
-import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.ReasoningOrbitalView
 import com.nexusai.app.core.ReasoningVisualState
 import com.nexusai.app.core.ShimmerTextView
@@ -141,43 +140,54 @@ internal fun formatStreamingStepSummary(step: BotProcessStep): String {
     ) {
         return actionTitle
     }
+    // Deduplicate when actionTitle already ends with a truncated command prefix,
+    // e.g. "运行单元测试 · go test -race" + "go test -race ./internal/server".
+    val sepIdx = actionTitle.indexOf(" · ")
+    if (sepIdx > 0) {
+        val baseAction = actionTitle.substring(0, sepIdx).trim()
+        val trailing = actionTitle.substring(sepIdx + 3).trim()
+        if (trailing.isNotEmpty() &&
+            (clippedTarget.startsWith(trailing, ignoreCase = true) ||
+                trailing.startsWith(clippedTarget, ignoreCase = true))
+        ) {
+            return if (clippedTarget.length >= trailing.length) {
+                "$baseAction · $clippedTarget"
+            } else {
+                actionTitle
+            }
+        }
+    }
     return "$actionTitle · $clippedTarget"
 }
 
 internal fun resolveEmptyTracePlaceholder(isStreaming: Boolean): String =
     if (isStreaming) {
-        L("正在建立推理上下文，等待模型返回首条思考或工具事件…", "Building reasoning context, waiting for first thought or tool event…")
+        L("思考中", "Thinking")
     } else {
         L("本次回复未返回详细思考内容", "No detailed reasoning returned for this reply")
     }
 
 /**
- * Quiet-Luxury unified reasoning + leading-tools full-width accordion card:
- * - Always spans the full message column width from initial wait through thinking, tools, and settled state,
- *   avoiding distracting short-bar-to-long-bar horizontal width jumps.
- * - Streaming: 120Hz orbital breathing indicator + shimmer + vertical rolling ticker + right-pinned live clock.
- * - Expanded: C++20 spring-revealed body inside the same rounded card uniting editorial quote-bar thinking
- *   and the rich vertical step timeline.
+ * Quiet-Luxury editorial reasoning + leading-tools disclosure section:
+ * - Pre-content wait (no thinking/steps yet): clean borderless inline "思考中" row (no empty box, no fake chevron).
+ * - Live thinking & tools: seamless editorial disclosure header + hair-thin 1.5dp vertical quote-rail aligned
+ *   precisely beneath the calm breathing ink dot, auto-revealing live reasoning & steps without jarring glare.
+ * - Settled: understated one-line summary that springs open on tap to reveal full thinking & tool timeline.
  */
 internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) {
 
     var onToggleExpand: (() -> Unit)? = null
 
-    private val quintOutInterpolator = Interpolator { x ->
-        val t = 1f - x.coerceIn(0f, 1f)
-        1f - t * t * t * t * t
-    }
-
     private val cardBgDrawable = GradientDrawable().apply {
         shape = GradientDrawable.RECTANGLE
-        cornerRadius = dpF(13f)
+        cornerRadius = dpF(10f)
     }
 
     private val headerRow = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(38f)
-        setPadding(dp(12f), dp(8.5f), dp(12f), dp(8.5f))
+        minimumHeight = dp(32f)
+        setPadding(dp(0f), dp(5f), dp(4f), dp(5f))
         isClickable = true
         isFocusable = true
     }
@@ -185,7 +195,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
     private val tickerHost = TickerTitleSwitcher(context)
     private val metaTv = TextView(context).apply {
         textSize = 11.5f
-        typeface = fontMedium
+        typeface = fontRegular
         fontFeatureSettings = "tnum"
         includeFontPadding = false
         maxLines = 1
@@ -193,31 +203,33 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
     private val chevronIv = ImageView(context)
 
     private val bodyHost = AccordionRevealContainer(context)
-    private val headerBodyDivider = View(context)
+    private val headerBodyDivider = View(context).apply {
+        visibility = View.GONE
+    }
     private val bodyWrap = LinearLayout(context).apply {
         orientation = VERTICAL
     }
     private val bodyCol = LinearLayout(context).apply {
         orientation = VERTICAL
-        setPadding(dp(12f), dp(10f), dp(12f), dp(11f))
+        setPadding(dp(0f), dp(4f), dp(2f), dp(6f))
     }
     private val thinkingTitleTv = TextView(context).apply {
         text = L("思考过程", "Thinking Process")
         textSize = 11f
-        typeface = fontSemibold
+        typeface = fontMedium
         includeFontPadding = false
     }
     private val thinkingAccentBar = View(context)
     private val thinkingBodyTv = TextView(context).apply {
-        textSize = 12f
+        textSize = 13f
         typeface = fontRegular
-        setLineSpacing(dpF(2.2f), 1.06f)
+        setLineSpacing(dpF(3.2f), 1.08f)
     }
-    private val thinkingScrollView = CappedThinkingScrollView(context, dp(200f)).apply {
+    private val thinkingScrollView = CappedThinkingScrollView(context, dp(156f)).apply {
         isVerticalScrollBarEnabled = true
         isScrollbarFadingEnabled = true
         isVerticalFadingEdgeEnabled = true
-        setFadingEdgeLength(dp(16f))
+        setFadingEdgeLength(dp(20f))
         overScrollMode = View.OVER_SCROLL_NEVER
         addView(
             thinkingBodyTv,
@@ -231,8 +243,10 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         orientation = HORIZONTAL
         addView(
             thinkingAccentBar,
-            LayoutParams(dp(2f).coerceAtLeast(2), LayoutParams.MATCH_PARENT).apply {
-                marginEnd = dp(9f)
+            LayoutParams(dp(1.5f).coerceAtLeast(2), LayoutParams.MATCH_PARENT).apply {
+                // Geometrically centered directly under the 12dp breathing dot (6dp - 0.75dp = 5.25dp)
+                marginStart = dp(5.25f)
+                marginEnd = dp(12f)
                 topMargin = dp(2f)
                 bottomMargin = dp(2f)
             },
@@ -302,10 +316,10 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
 
     private var animFraction: Float = 0f
     private val accordionSpring = ChoreographerSpringAnimator(
-        stiffness = 460f,
-        dampingRatio = 0.92f,
+        stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
+        dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
         onUpdate = { pos ->
-            applyAccordionFraction((pos / 1000f).coerceIn(0f, 1f))
+            applyAccordionFraction((pos / MiloMotion.SPRING_NORM_SCALE).coerceIn(0f, 1f))
         },
         onSettle = {
             applyAccordionFraction(if (boundIsExpanded) 1f else 0f)
@@ -320,7 +334,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
 
         headerRow.addView(
             orbitalView,
-            LayoutParams(dp(14f), dp(14f)).apply {
+            LayoutParams(dp(12f), dp(12f)).apply {
                 marginEnd = dp(8f)
             },
         )
@@ -333,38 +347,40 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         headerRow.addView(
             metaTv,
             LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = dp(7f)
+                marginEnd = dp(6f)
             },
         )
         headerRow.addView(
             chevronIv,
-            LayoutParams(dp(11f), dp(11f)),
+            LayoutParams(dp(10f), dp(10f)),
         )
 
         headerRow.setOnTouchListener { v, ev ->
+            if (!v.isClickable) return@setOnTouchListener false
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     v.animate().cancel()
                     v.animate()
-                        .alpha(0.68f)
-                        .setDuration(80L)
-                        .setInterpolator(quintOutInterpolator)
+                        .alpha(0.62f)
+                        .setDuration(MiloMotion.PRESS_DOWN_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
                         .start()
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     v.animate().cancel()
                     v.animate()
                         .alpha(1f)
-                        .setDuration(140L)
-                        .setInterpolator(quintOutInterpolator)
+                        .setDuration(MiloMotion.PRESS_UP_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
                         .start()
                 }
             }
             false
         }
-        headerRow.setOnClickListener { btn ->
-            HapticsEngine.selectionTick(btn)
-            onToggleExpand?.invoke()
+        headerRow.setOnClickListener {
+            if (currentThinkingRaw.isNotEmpty() || currentSteps.isNotEmpty()) {
+                onToggleExpand?.invoke()
+            }
         }
 
         bodyCol.addView(
@@ -387,7 +403,6 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
         )
         logLinkTv.setOnClickListener { btn ->
-            HapticsEngine.selectionTick(btn)
             val sheetSteps = if (allStepsForSheet.isNotEmpty()) allStepsForSheet else currentSteps
             BotSheets.showProcessLogSheet(context, sheetSteps, currentThinkingRaw.ifEmpty { null })
         }
@@ -433,11 +448,13 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         palette: ThemePalette,
         allMessageSteps: List<BotProcessStep> = steps,
     ) {
+        val hasContent = thinkingRaw.isNotEmpty() || steps.isNotEmpty()
+        val effectiveExpanded = isExpanded && hasContent
         val msgChanged = boundMsgId != msgId
         val wasExpanded = boundIsExpanded
         boundMsgId = msgId
         boundIsStreaming = isStreaming
-        boundIsExpanded = isExpanded
+        boundIsExpanded = effectiveExpanded
         boundIsFatalError = isFatalError
         boundRightMeta = rightMeta
         boundStreamStartUptimeMs = streamStartUptimeMs
@@ -446,32 +463,25 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         allStepsForSheet = allMessageSteps
         currentThinkingRaw = thinkingRaw
 
-        // Unified full-width card surface & subtle hairline border
-        val cardFill = ColorUtils.blendARGB(
-            palette.bgChat,
-            palette.bgElevated,
-            when {
-                isExpanded -> if (palette.isDark) 0.62f else 0.68f
-                else -> if (palette.isDark) 0.54f else 0.58f
-            },
-        )
-        val cardStroke = when {
-            isFatalError -> ColorUtils.setAlphaComponent(palette.danger, 105)
-            isStreaming -> ColorUtils.setAlphaComponent(palette.accent, if (palette.isDark) 82 else 62)
-            else -> ColorUtils.setAlphaComponent(palette.borderStrong, if (palette.isDark) 135 else 110)
-        }
-        cardBgDrawable.setColor(cardFill)
-        cardBgDrawable.setStroke(dp(0.6f).coerceAtLeast(1), cardStroke)
-        headerBodyDivider.setBackgroundColor(ColorUtils.setAlphaComponent(palette.border, 180))
+        // Editorial borderless Quiet-Luxury surface — seamlessly woven into Porcelain/Obsidian canvas
+        cardBgDrawable.setColor(0x00000000)
+        cardBgDrawable.setStroke(0, 0x00000000)
+        headerBodyDivider.visibility = View.GONE
+
+        headerRow.isClickable = hasContent
+        headerRow.isFocusable = hasContent
+        chevronIv.visibility = if (hasContent) View.VISIBLE else View.GONE
 
         // Accessibility summary on header
         headerRow.contentDescription = buildString {
             append(traceTitle)
             if (rightMeta.isNotEmpty()) append("，").append(rightMeta)
-            if (isExpanded) append(L("，已展开", ", expanded")) else append(L("，点按展开", ", tap to expand"))
+            if (hasContent) {
+                if (effectiveExpanded) append(L("，已展开", ", expanded")) else append(L("，点按展开", ", tap to expand"))
+            }
         }
 
-        // Left orbital indicator
+        // Left calm breathing ink indicator
         val visualState = when {
             isFatalError -> ReasoningVisualState.ERROR
             isStreaming -> ReasoningVisualState.STREAMING
@@ -479,29 +489,22 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         }
         orbitalView.bind(visualState, palette)
 
-        // Middle ticker title + shimmer
+        // Middle title with calm crossfade & whisper-soft silk sheen
         tickerHost.bindTitle(
             msgId = msgId,
             title = traceTitle,
             isStreaming = isStreaming,
-            isExpanded = isExpanded,
+            isExpanded = effectiveExpanded,
             isFatalError = isFatalError,
             palette = palette,
         )
 
-        // Right-aligned meta / live tabular stopwatch
-        val hasRunningStep = isStreaming && steps.any { resolveEffectiveStepStatus(it, parentIsStreaming = true) == "running" }
-        metaTv.setTextColor(
-            when {
-                isFatalError -> palette.danger
-                hasRunningStep -> palette.textPrimary
-                else -> palette.textMuted
-            },
-        )
+        // Right-aligned quiet tabular metadata
+        metaTv.setTextColor(if (isFatalError) palette.danger else palette.textMuted)
 
-        // Chevron icon tint
+        // Delicate chevron icon
         chevronIv.setImageDrawable(
-            AppIconDrawable(AppIcon.CHEVRON_DOWN, palette.textMuted, dpF(1.75f)),
+            AppIconDrawable(AppIcon.CHEVRON_DOWN, ColorUtils.setAlphaComponent(palette.textMuted, 190), dpF(1.6f)),
         )
 
         if (msgChanged) {
@@ -511,7 +514,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         }
 
         // Expanded content (rebuild only when expanded or transitioning into expanded)
-        if (isExpanded || animFraction > 0.005f) {
+        if (effectiveExpanded || animFraction > 0.005f) {
             bindExpandedBody(
                 isStreaming = isStreaming,
                 isFatalError = isFatalError,
@@ -530,13 +533,12 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             cancelClockTick()
         }
 
-        // Drive accordion spring only on explicit toggle of the same message; snap on recycle/bind
-        // and reconcile if a prior spring was interrupted (e.g. by RecyclerView detach/rebind).
-        val targetFraction = if (isExpanded) 1f else 0f
+        // Drive accordion spring cleanly on expand/collapse transitions
+        val targetFraction = if (effectiveExpanded) 1f else 0f
         if (msgChanged) {
             accordionSpring.snapTo(targetFraction * 1000f)
-        } else if (wasExpanded != isExpanded) {
-            if (isExpanded) {
+        } else if (wasExpanded != effectiveExpanded) {
+            if (effectiveExpanded) {
                 thinkingScrollView.resetManualScroll()
             }
             if (ValueAnimator.areAnimatorsEnabled() && isAttachedToWindow && isShown) {
@@ -548,7 +550,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             accordionSpring.snapTo(targetFraction * 1000f)
         }
 
-        if (isExpanded && isStreaming && thinkingRaw.isNotEmpty() && !thinkingScrollView.userScrolledManually) {
+        if (effectiveExpanded && isStreaming && thinkingRaw.isNotEmpty() && !thinkingScrollView.userScrolledManually) {
             thinkingScrollView.scrollToBottomInternal()
         }
     }
@@ -562,14 +564,23 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
 
     private fun updateMetaClockText() {
         val nowWallMs = System.currentTimeMillis()
+        val hasContent = currentThinkingRaw.isNotEmpty() || currentSteps.isNotEmpty()
         val txt = if (boundIsStreaming) {
-            val elapsedSec = if (boundStreamStartUptimeMs > 0L) {
-                ((SystemClock.uptimeMillis() - boundStreamStartUptimeMs) / 1000L).coerceAtLeast(0L)
+            if (!hasContent) {
+                ""
             } else {
-                0L
+                val elapsedSec = if (boundStreamStartUptimeMs > 0L) {
+                    ((SystemClock.uptimeMillis() - boundStreamStartUptimeMs) / 1000L).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                val secStr = if (elapsedSec > 0L) "${elapsedSec}s" else ""
+                when {
+                    boundRightMeta.isNotEmpty() && secStr.isNotEmpty() -> "$boundRightMeta · $secStr"
+                    boundRightMeta.isNotEmpty() -> boundRightMeta
+                    else -> secStr
+                }
             }
-            val secStr = "${elapsedSec}s"
-            if (boundRightMeta.isNotEmpty()) "$boundRightMeta · $secStr" else secStr
         } else {
             boundRightMeta
         }
@@ -651,10 +662,10 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         thinkingTitleTv.setTextColor(palette.textMuted)
         thinkingTitleTv.visibility = if (hasThinking && hasSteps) View.VISIBLE else View.GONE
         thinkingAccentBar.background = com.nexusai.app.core.roundedBg(
-            fillColor = ColorUtils.setAlphaComponent(palette.textMuted, if (palette.isDark) 92 else 76),
+            fillColor = ColorUtils.setAlphaComponent(palette.borderStrong, if (palette.isDark) 150 else 135),
             radiusPx = dpF(1f),
         )
-        sectionDivider.setBackgroundColor(ColorUtils.setAlphaComponent(palette.border, 180))
+        sectionDivider.setBackgroundColor(ColorUtils.setAlphaComponent(palette.border, 120))
         sectionDivider.visibility = if (hasThinking && hasSteps) View.VISIBLE else View.GONE
 
         if (hasThinking) {
@@ -663,7 +674,13 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             if (thinkingBodyTv.text?.toString() != thinkingRaw) {
                 thinkingBodyTv.text = thinkingRaw
             }
-            thinkingScrollView.updateMaxHeightPx(if (hasSteps) dp(168f) else dp(220f))
+            val capDp = when {
+                isStreaming && hasSteps -> 112f
+                isStreaming -> 148f
+                hasSteps -> 168f
+                else -> 240f
+            }
+            thinkingScrollView.updateMaxHeightPx(dp(capDp))
             if (isStreaming && !thinkingScrollView.userScrolledManually) {
                 thinkingScrollView.scrollToBottomInternal()
             }
@@ -675,9 +692,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         }
 
         if (!hasContent) {
-            emptyWaitTv.visibility = View.VISIBLE
-            emptyWaitTv.text = resolveEmptyTracePlaceholder(isStreaming)
-            emptyWaitTv.setTextColor(palette.textMuted)
+            emptyWaitTv.visibility = View.GONE
         } else {
             emptyWaitTv.visibility = View.GONE
         }
@@ -701,11 +716,11 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             liveStepClockViews.clear()
         }
 
-        val showLogLink = hasSteps || hasThinking
+        val showLogLink = !isStreaming && (hasSteps || hasThinking)
         logLinkTv.visibility = if (showLogLink) View.VISIBLE else View.GONE
         logLinkTv.text = L("查看完整日志 ▸", "View full log ▸")
-        logLinkTv.setPadding(if (hasSteps) dp(23f) else 0, dp(6f), dp(8f), 0)
-        logLinkTv.setTextColor(palette.accent)
+        logLinkTv.setPadding(if (hasSteps) dp(20f) else dp(18f), dp(6f), dp(8f), 0)
+        logLinkTv.setTextColor(palette.textMuted)
     }
 
     override fun onAttachedToWindow() {
@@ -739,10 +754,6 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
      */
     private class TickerTitleSwitcher(context: Context) : FrameLayout(context) {
 
-        private val quintOut = Interpolator { x ->
-            val t = 1f - x.coerceIn(0f, 1f)
-            1f - t * t * t * t * t
-        }
         private val slotA = createSlot()
         private val slotB = createSlot()
         private var activeSlot: ShimmerTextView = slotA
@@ -772,7 +783,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         }
 
         private fun createSlot(): ShimmerTextView = ShimmerTextView(context).apply {
-            textSize = 12.5f
+            textSize = 13f
             typeface = fontMedium
             includeFontPadding = false
             maxLines = 1
@@ -819,10 +830,10 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             }
 
             val elapsed = SystemClock.uptimeMillis() - lastTransitionUptimeMs
-            if (elapsed < 240L) {
+            if (elapsed < 420L) {
                 pendingTitle = title
                 handler.removeCallbacks(flushPendingRunnable)
-                handler.postDelayed(flushPendingRunnable, (240L - elapsed).coerceAtLeast(16L))
+                handler.postDelayed(flushPendingRunnable, (420L - elapsed).coerceAtLeast(16L))
             } else {
                 handler.removeCallbacks(flushPendingRunnable)
                 pendingTitle = null
@@ -872,14 +883,13 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             applyShimmer(incoming, isStreaming, isExpanded, isFatalError, palette)
             incoming.visibility = View.VISIBLE
             incoming.alpha = 0f
-            incoming.translationY = dpF(7f)
+            incoming.translationY = 0f
 
-            val outShift = -dpF(7f)
+            // Calm pure-opacity crossfade (zero vertical bounce or visual jitter).
             outgoing.animate()
                 .alpha(0f)
-                .translationY(outShift)
-                .setDuration(170L)
-                .setInterpolator(quintOut)
+                .setDuration(MiloMotion.QUICK_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .setListener(
                     object : AnimatorListenerAdapter() {
                         override fun onAnimationEnd(animation: Animator) {
@@ -894,9 +904,8 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
 
             incoming.animate()
                 .alpha(1f)
-                .translationY(0f)
-                .setDuration(210L)
-                .setInterpolator(quintOut)
+                .setDuration(MiloMotion.STANDARD_MS)
+                .setInterpolator(MiloMotion.EASE_OUT)
                 .setListener(null)
                 .start()
         }
@@ -910,14 +919,11 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         ) {
             val baseColor = when {
                 isFatalError -> palette.danger
-                isStreaming || isExpanded -> palette.textPrimary
-                else -> ColorUtils.blendARGB(palette.textPrimary, palette.textSecondary, 0.30f)
+                isStreaming -> ColorUtils.blendARGB(palette.textMuted, palette.textSecondary, 0.45f)
+                isExpanded -> palette.textPrimary
+                else -> palette.textSecondary
             }
-            val highlightColor = if (palette.isDark) {
-                ColorUtils.blendARGB(0xFFFFFFFF.toInt(), palette.accent, 0.30f)
-            } else {
-                ColorUtils.blendARGB(0xFFFFFFFF.toInt(), palette.accent, 0.42f)
-            }
+            val highlightColor = ColorUtils.blendARGB(palette.textSecondary, palette.textPrimary, 0.72f)
             tv.setShimmerState(isStreaming && !isFatalError, baseColor, highlightColor)
         }
 

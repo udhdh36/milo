@@ -221,7 +221,7 @@ class QrScannerActivity : AppCompatActivity() {
 
     private fun buildUi() {
         rootFrame = FrameLayout(this).apply {
-            setBackgroundColor(0xFF0B0B0E.toInt())
+            setBackgroundColor(0xFF0D0D0D.toInt())
         }
 
         textureView = TextureView(this).apply {
@@ -237,7 +237,6 @@ class QrScannerActivity : AppCompatActivity() {
                 override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
             }
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 triggerAutofocus()
             }
         }
@@ -259,9 +258,8 @@ class QrScannerActivity : AppCompatActivity() {
         }
         val closeBtn = FrameLayout(this).apply {
             contentDescription = L("关闭扫码", "Close scanner")
-            background = roundedBg(0x55181920, dpF(22f))
+            background = roundedBg(0x55171717, dpF(22f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 finish()
             }
             addView(
@@ -290,10 +288,9 @@ class QrScannerActivity : AppCompatActivity() {
         }
         flashBtn = FrameLayout(this).apply {
             contentDescription = L("手电筒", "Flashlight")
-            background = roundedBg(0x55181920, dpF(22f))
+            background = roundedBg(0x55171717, dpF(22f))
             visibility = View.INVISIBLE
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 toggleTorch()
             }
             addView(flashIcon)
@@ -309,7 +306,7 @@ class QrScannerActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             visibility = View.GONE
-            background = roundedBg(0xE81C1C22.toInt(), dpF(18f), dp(1f), 0x26FFFFFF)
+            background = roundedBg(0xE81F1F1F.toInt(), dpF(18f), dp(1f), 0x26FFFFFF)
             setPadding(dp(22f), dp(20f), dp(22f), dp(20f))
         }
         permissionCard.addView(
@@ -324,12 +321,11 @@ class QrScannerActivity : AppCompatActivity() {
             text = L("去开启权限", "Open Settings")
             textSize = 14f
             typeface = fontSemibold
-            setTextColor(0xFF0D0D0F.toInt())
+            setTextColor(0xFF0D0D0D.toInt())
             gravity = Gravity.CENTER
             background = roundedBg(Color.WHITE, dpF(12f))
             setPadding(dp(20f), dp(11f), dp(20f), dp(11f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
                         data = Uri.fromParts("package", packageName, null)
@@ -358,10 +354,9 @@ class QrScannerActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             contentDescription = L("从相册选择二维码", "Choose QR code from gallery")
-            background = roundedBg(0x701C1C22, dpF(22f), dp(1f), 0x28FFFFFF)
+            background = roundedBg(0x701F1F1F, dpF(22f), dp(1f), 0x28FFFFFF)
             setPadding(dp(18f), dp(11f), dp(18f), dp(11f))
             setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 pickImageLauncher.launch("image/*")
             }
             addView(
@@ -589,9 +584,9 @@ class QrScannerActivity : AppCompatActivity() {
             if (torchEnabled) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF,
         )
         runCatching { session.setRepeatingRequest(builder.build(), null, cameraHandler) }
-        flashBtn.background = roundedBg(if (torchEnabled) Color.WHITE else 0x55181920, dpF(22f))
+        flashBtn.background = roundedBg(if (torchEnabled) Color.WHITE else 0x55171717, dpF(22f))
         flashIcon.setImageDrawable(
-            AppIconDrawable(AppIcon.ZAP, if (torchEnabled) 0xFF0D0D0F.toInt() else Color.WHITE, dpF(1.9f)),
+            AppIconDrawable(AppIcon.ZAP, if (torchEnabled) 0xFF0D0D0D.toInt() else Color.WHITE, dpF(1.9f)),
         )
     }
 
@@ -707,7 +702,7 @@ class QrScannerActivity : AppCompatActivity() {
         }
         if (!delivered.compareAndSet(false, true)) return
         runOnUiThread {
-            HapticsEngine.confirmAction(rootFrame)
+            HapticsEngine.modelConnectedPulse(rootFrame)
             setResult(Activity.RESULT_OK, Intent().putExtra(EXTRA_QR_RESULT, clean))
             finish()
         }

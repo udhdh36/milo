@@ -5,7 +5,7 @@ use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, ContentFit, Frame, Label, Orientation, Picture, ScrolledWindow,
+    Align, Box as GtkBox, Button, ContentFit, Label, Orientation, Picture, ScrolledWindow,
     TextView, WrapMode,
 };
 use std::path::Path;
@@ -17,10 +17,64 @@ enum MdBlock {
     Paragraph(String),
     CodeBlock { lang: String, code: String },
     Blockquote(String),
-    ListItem { marker: String, text: String },
+    ListItem { marker: String, text: String, indent: usize, checked: Option<bool> },
     Table { headers: Vec<String>, rows: Vec<Vec<String>> },
     Media { alt: String, url: String },
     Rule,
+}
+
+fn is_horizontal_rule(trimmed: &str) -> bool {
+    trimmed.len() >= 3
+        && ((trimmed.chars().all(|c| c == '-' || c == ' ') && trimmed.matches('-').count() >= 3)
+            || (trimmed.chars().all(|c| c == '*' || c == ' ') && trimmed.matches('*').count() >= 3)
+            || (trimmed.chars().all(|c| c == '_' || c == ' ') && trimmed.matches('_').count() >= 3))
+}
+
+fn leading_indent_level(line: &str) -> usize {
+    let spaces: usize = line
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .map(|c| if c == '\t' { 2 } else { 1 })
+        .sum();
+    (spaces / 2).min(4)
+}
+
+fn parse_atx_heading(trimmed: &str) -> Option<(u8, String)> {
+    let bytes = trimmed.as_bytes();
+    let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+    if (1..=6).contains(&hashes)
+        && bytes
+            .get(hashes)
+            .is_some_and(|&b| b == b' ' || b == b'\t')
+    {
+        let text = trimmed[hashes..].trim().to_string();
+        if !text.is_empty() {
+            return Some((hashes as u8, text));
+        }
+    }
+    None
+}
+
+fn parse_code_fence_open(trimmed: &str) -> Option<(char, usize, String)> {
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '~' {
+        return None;
+    }
+    let count = trimmed.chars().take_while(|&c| c == first).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = trimmed[count..].trim();
+    // CommonMark: backtick fence info string cannot contain backticks (otherwise it's inline code).
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    Some((first, count, rest.to_string()))
+}
+
+fn is_code_fence_close(trimmed: &str, fence_ch: char, min_len: usize) -> bool {
+    let count = trimmed.chars().take_while(|&c| c == fence_ch).count();
+    count >= min_len && trimmed[count..].trim().is_empty()
 }
 
 fn parse_blocks(input: &str) -> Vec<MdBlock> {
@@ -37,12 +91,11 @@ fn parse_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // Fenced code block
-        if trimmed.starts_with("```") {
-            let lang = trimmed.trim_start_matches('`').trim().to_string();
+        // Fenced code block (supports ``` / ```` / ~~~ / ~~~~ with matching close length)
+        if let Some((fence_ch, fence_len, lang)) = parse_code_fence_open(trimmed) {
             i += 1;
             let mut code_lines = Vec::new();
-            while i < lines.len() && !lines[i].trim().starts_with("```") {
+            while i < lines.len() && !is_code_fence_close(lines[i].trim(), fence_ch, fence_len) {
                 code_lines.push(lines[i]);
                 i += 1;
             }
@@ -57,28 +110,17 @@ fn parse_blocks(input: &str) -> Vec<MdBlock> {
         }
 
         // Horizontal rule
-        if (trimmed.len() >= 3)
-            && (trimmed.chars().all(|c| c == '-' || c == ' ')
-                && trimmed.matches('-').count() >= 3
-                || trimmed.chars().all(|c| c == '*' || c == ' ')
-                    && trimmed.matches('*').count() >= 3)
-        {
+        if is_horizontal_rule(trimmed) {
             blocks.push(MdBlock::Rule);
             i += 1;
             continue;
         }
 
-        // Heading
-        if trimmed.starts_with('#') {
-            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-            if hashes <= 6 && trimmed[hashes..].starts_with(' ') {
-                blocks.push(MdBlock::Heading {
-                    level: hashes as u8,
-                    text: trimmed[hashes..].trim().to_string(),
-                });
-                i += 1;
-                continue;
-            }
+        // Heading (strict ATX: 1..=6 `#` followed by space/tab; `#include`, `#!/bin/bash`, `#TODO` stay paragraphs!)
+        if let Some((level, text)) = parse_atx_heading(trimmed) {
+            blocks.push(MdBlock::Heading { level, text });
+            i += 1;
+            continue;
         }
 
         // Table detection
@@ -112,19 +154,26 @@ fn parse_blocks(input: &str) -> Vec<MdBlock> {
             continue;
         }
 
-        // Unordered list item
+        // Unordered list item (including GitHub checklists `- [ ]` / `- [x]`)
         if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("• ") {
-            let text = trimmed[trimmed.chars().next().unwrap().len_utf8()..]
-                .trim()
-                .to_string();
-            emit_list_item_or_media(&mut blocks, "•".into(), &text);
+            let indent = leading_indent_level(line);
+            let raw_text = trimmed[trimmed.chars().next().unwrap().len_utf8()..]
+                .trim();
+            if let Some(rest) = raw_text.strip_prefix("[x] ").or_else(|| raw_text.strip_prefix("[X] ")) {
+                emit_list_item_or_media(&mut blocks, "☑".into(), rest.trim(), indent, Some(true));
+            } else if let Some(rest) = raw_text.strip_prefix("[ ] ") {
+                emit_list_item_or_media(&mut blocks, "☐".into(), rest.trim(), indent, Some(false));
+            } else {
+                emit_list_item_or_media(&mut blocks, "•".into(), raw_text, indent, None);
+            }
             i += 1;
             continue;
         }
 
         // Ordered list item
         if let Some((num, rest)) = parse_ordered_item(trimmed) {
-            emit_list_item_or_media(&mut blocks, format!("{num}."), rest);
+            let indent = leading_indent_level(line);
+            emit_list_item_or_media(&mut blocks, format!("{num}."), rest, indent, None);
             i += 1;
             continue;
         }
@@ -133,13 +182,19 @@ fn parse_blocks(input: &str) -> Vec<MdBlock> {
         let mut para = Vec::new();
         while i < lines.len() {
             let t = lines[i].trim();
-            if t.is_empty()
-                || t.starts_with("```")
-                || t.starts_with('#')
-                || t.starts_with('>')
-                || t.starts_with("- ")
-                || t.starts_with("* ")
-                || parse_ordered_item(t).is_some()
+            if !para.is_empty()
+                && (t.is_empty()
+                    || parse_code_fence_open(t).is_some()
+                    || parse_atx_heading(t).is_some()
+                    || t.starts_with('>')
+                    || t.starts_with("- ")
+                    || t.starts_with("* ")
+                    || t.starts_with("• ")
+                    || is_horizontal_rule(t)
+                    || (t.contains('|')
+                        && i + 1 < lines.len()
+                        && is_table_separator(lines[i + 1].trim()))
+                    || parse_ordered_item(t).is_some())
             {
                 break;
             }
@@ -153,12 +208,20 @@ fn parse_blocks(input: &str) -> Vec<MdBlock> {
     blocks
 }
 
-fn emit_list_item_or_media(blocks: &mut Vec<MdBlock>, marker: String, text: &str) {
+fn emit_list_item_or_media(
+    blocks: &mut Vec<MdBlock>,
+    marker: String,
+    text: &str,
+    indent: usize,
+    checked: Option<bool>,
+) {
     let media_items = extract_markdown_media_spans(text);
     if media_items.is_empty() {
         blocks.push(MdBlock::ListItem {
             marker,
             text: text.to_string(),
+            indent,
+            checked,
         });
         return;
     }
@@ -178,6 +241,8 @@ fn emit_list_item_or_media(blocks: &mut Vec<MdBlock>, marker: String, text: &str
         blocks.push(MdBlock::ListItem {
             marker,
             text: cleaned.to_string(),
+            indent,
+            checked,
         });
     }
     for (_, _, alt, url) in media_items {
@@ -218,6 +283,7 @@ fn extract_markdown_media_spans(input: &str) -> Vec<(usize, usize, String, Strin
     }
     let chars: Vec<(usize, char)> = input.char_indices().collect();
     let n = chars.len();
+    let mut only_chars: Option<Vec<char>> = None;
     let mut out = Vec::new();
     let mut i = 0;
     while i < n {
@@ -230,8 +296,9 @@ fn extract_markdown_media_spans(input: &str) -> Vec<(usize, usize, String, Strin
         if chars[i].1 == '!' && i + 1 < n && chars[i + 1].1 == '[' {
             if let Some(rb) = (i + 2..n).find(|&j| chars[j].1 == ']' || chars[j].1 == '\n') {
                 if chars[rb].1 == ']' && rb + 1 < n && chars[rb + 1].1 == '(' {
-                    let only_chars: Vec<char> = chars.iter().map(|&(_, c)| c).collect();
-                    if let Some((raw_url, next_idx)) = extract_link_target(&only_chars, rb + 1) {
+                    let oc = only_chars
+                        .get_or_insert_with(|| chars.iter().map(|&(_, c)| c).collect());
+                    if let Some((raw_url, next_idx)) = extract_link_target(oc, rb + 1) {
                         let clean_url = raw_url.trim().to_string();
                         if !clean_url.is_empty() {
                             let start_byte = chars[i].0;
@@ -240,7 +307,7 @@ fn extract_markdown_media_spans(input: &str) -> Vec<(usize, usize, String, Strin
                             } else {
                                 input.len()
                             };
-                            let alt: String = only_chars[i + 2..rb].iter().collect();
+                            let alt: String = oc[i + 2..rb].iter().collect();
                             out.push((start_byte, end_byte, alt.trim().to_string(), clean_url));
                             i = next_idx;
                             continue;
@@ -469,13 +536,25 @@ fn extract_link_target(chars: &[char], open_paren: usize) -> Option<(String, usi
     None
 }
 
-fn starts_with_ignore_ascii_case(chars: &[char], idx: usize, pat: &str) -> bool {
-    let pat_chars: Vec<char> = pat.chars().collect();
-    if idx + pat_chars.len() > chars.len() {
-        return false;
+pub(crate) fn starts_with_ignore_ascii_case(chars: &[char], idx: usize, pat: &str) -> bool {
+    if pat.is_ascii() {
+        let bytes = pat.as_bytes();
+        if idx + bytes.len() > chars.len() {
+            return false;
+        }
+        for (k, &b) in bytes.iter().enumerate() {
+            let c = chars[idx + k];
+            if !c.is_ascii() || !(c as u8).eq_ignore_ascii_case(&b) {
+                return false;
+            }
+        }
+        return true;
     }
-    for (k, &pc) in pat_chars.iter().enumerate() {
-        if !chars[idx + k].eq_ignore_ascii_case(&pc) {
+    for (k, pc) in pat.chars().enumerate() {
+        let Some(&c) = chars.get(idx + k) else {
+            return false;
+        };
+        if !c.eq_ignore_ascii_case(&pc) {
             return false;
         }
     }
@@ -570,18 +649,22 @@ pub fn autolink_bare_urls(input: &str) -> String {
     while i < n {
         let ch = chars[i];
         if ch == '`' {
-            if let Some(close) = (i + 1..n).find(|&j| chars[j] == '`') {
-                for &c in &chars[i..=close] {
+            let mut tick_len = 1usize;
+            while i + tick_len < n && chars[i + tick_len] == '`' {
+                tick_len += 1;
+            }
+            if let Some(close) = find_closing_backticks(&chars, i + tick_len, tick_len) {
+                for &c in &chars[i..close + tick_len] {
                     out.push(c);
                 }
-                i = close + 1;
+                i = close + tick_len;
                 continue;
             }
         }
         if ch == '[' || (ch == '!' && i + 1 < n && chars[i + 1] == '[') {
             let b_start = if ch == '!' { i + 1 } else { i };
-            if let Some(rb) = (b_start + 1..n).find(|&j| chars[j] == ']' || chars[j] == '\n') {
-                if chars[rb] == ']' && rb + 1 < n && chars[rb + 1] == '(' {
+            if let Some(rb) = find_balanced_link_label_close(&chars, b_start) {
+                if rb + 1 < n && chars[rb + 1] == '(' {
                     if let Some((_, next_i)) = extract_link_target(&chars, rb + 1) {
                         for &c in &chars[i..next_i] {
                             out.push(c);
@@ -647,48 +730,247 @@ pub fn autolink_bare_urls(input: &str) -> String {
 /// Converts inline Markdown (`**bold**`, `*italic*`, `` `code` ``, `[text](url)`, `~~strike~~`,
 /// plus bare URLs & `<https://...>`) into safe Pango markup.
 pub fn inline_to_pango(input: &str, palette: &MiloPalette) -> String {
-    let cleaned = sanitize_xml_text(input);
-    let autolinked = autolink_bare_urls(&cleaned);
-    inline_to_pango_inner(&autolinked, palette, true)
+    inline_to_pango_for_surface(input, palette, false)
 }
 
-fn inline_to_pango_inner(input: &str, palette: &MiloPalette, allow_links: bool) -> String {
+/// Same as `inline_to_pango`, with contrast-safe link and inline-code colors for user bubbles.
+pub fn inline_to_pango_for_surface(
+    input: &str,
+    palette: &MiloPalette,
+    is_user_bubble: bool,
+) -> String {
+    let cleaned = sanitize_xml_text(input);
+    let autolinked = autolink_bare_urls(&cleaned);
+    inline_to_pango_inner(&autolinked, palette, true, is_user_bubble, false)
+}
+
+fn inline_to_pango_blockquote(
+    input: &str,
+    palette: &MiloPalette,
+    is_user_bubble: bool,
+) -> String {
+    let cleaned = sanitize_xml_text(input);
+    let autolinked = autolink_bare_urls(&cleaned);
+    inline_to_pango_inner(&autolinked, palette, true, is_user_bubble, true)
+}
+
+/// Finds balanced closing `]` for a Markdown link label starting at `chars[open_bracket] == '['`,
+/// skipping inline code spans and escaped brackets so `[[1]](https://...)` works cleanly.
+fn find_balanced_link_label_close(chars: &[char], open_bracket: usize) -> Option<usize> {
+    let n = chars.len();
+    let mut depth = 0usize;
+    let mut j = open_bracket + 1;
+    while j < n {
+        let c = chars[j];
+        if c == '\n' {
+            return None;
+        }
+        if c == '\\' && j + 1 < n {
+            j += 2;
+            continue;
+        }
+        if c == '`' {
+            let mut t = 1;
+            while j + t < n && chars[j + t] == '`' {
+                t += 1;
+            }
+            if let Some(close) = find_closing_backticks(chars, j + t, t) {
+                j = close + t;
+            } else {
+                j += t;
+            }
+            continue;
+        }
+        if c == '[' {
+            depth += 1;
+        } else if c == ']' {
+            if depth == 0 {
+                return Some(j);
+            }
+            depth -= 1;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn decode_percent_uri_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn inline_to_pango_inner(
+    input: &str,
+    palette: &MiloPalette,
+    allow_links: bool,
+    is_user_bubble: bool,
+    in_blockquote: bool,
+) -> String {
     let chars: Vec<char> = input.chars().collect();
     let n = chars.len();
     let mut out = String::with_capacity(input.len() + 32);
     let mut i = 0;
 
-    let code_bg = if palette.is_dark { "#2F2F2F" } else { "#EFEFEF" };
-    let code_fg = if palette.is_dark { "#ECECEC" } else { "#0D0D0D" };
+    let (code_bg, code_fg, link_fg) = if is_user_bubble {
+        let light_text = palette.user_bubble_text.eq_ignore_ascii_case("#FFFFFF")
+            || palette.user_bubble_text.eq_ignore_ascii_case("#ECECEC");
+        if light_text {
+            ("#303030", "#FFFFFF", palette.user_bubble_text.as_str())
+        } else {
+            ("#E6E6E6", "#0D0D0D", palette.user_bubble_text.as_str())
+        }
+    } else if palette.is_dark {
+        let bg = if in_blockquote { "#3A3A3A" } else { "#2F2F2F" };
+        (bg, "#ECECEC", palette.accent.as_str())
+    } else {
+        let bg = if in_blockquote { "#EAEAEA" } else { "#EAEAEA" };
+        (bg, "#0D0D0D", palette.accent.as_str())
+    };
 
     while i < n {
-        // Inline code: `...`
+        // Backslash-escaped Markdown punctuation
+        if chars[i] == '\\' && i + 1 < n && is_escapable_md_punct(chars[i + 1]) {
+            match chars[i + 1] {
+                '&' => out.push_str("&amp;"),
+                '<' => out.push_str("&lt;"),
+                '>' => out.push_str("&gt;"),
+                c => out.push(c),
+            }
+            i += 2;
+            continue;
+        }
+
+        // Inline code: `...` or ``...``
         if chars[i] == '`' {
-            if let Some(end) = (i + 1..n).find(|&j| chars[j] == '`' || chars[j] == '\n') {
-                if chars[end] == '`' && end > i + 1 {
-                    let inner: String = chars[i + 1..end].iter().collect();
+            let mut tick_len = 1;
+            while i + tick_len < n && chars[i + tick_len] == '`' {
+                tick_len += 1;
+            }
+            if let Some(end) = find_closing_backticks(&chars, i + tick_len, tick_len) {
+                let mut inner: String = chars[i + tick_len..end].iter().collect();
+                if !inner.contains('\n') && !inner.is_empty() {
+                    if inner.len() >= 2
+                        && inner.starts_with(' ')
+                        && inner.ends_with(' ')
+                        && !inner.trim().is_empty()
+                    {
+                        inner = inner[1..inner.len() - 1].to_string();
+                    }
                     out.push_str(&format!(
                         "<span font_family=\"monospace\" background=\"{code_bg}\" foreground=\"{code_fg}\"> {} </span>",
                         glib::markup_escape_text(&inner)
                     ));
-                    i = end + 1;
+                    i = end + tick_len;
                     continue;
                 }
             }
         }
 
-        // Bold: **...**
+        // Bold + Italic: ***...***
+        if i + 2 < n && chars[i] == '*' && chars[i + 1] == '*' && chars[i + 2] == '*' {
+            let prev_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+            let next_ok = i + 3 < n && !chars[i + 3].is_whitespace() && chars[i + 3] != '*';
+            if !prev_alnum && next_ok {
+                if let Some(end) = find_closing_star_run(&chars, i + 3, 3) {
+                    let inner: String = chars[i + 3..end].iter().collect();
+                    if !inner.contains('\n') && !inner.is_empty() {
+                        out.push_str("<b><i>");
+                        out.push_str(&inline_to_pango_inner(
+                            &inner,
+                            palette,
+                            allow_links,
+                            is_user_bubble,
+                            in_blockquote,
+                        ));
+                        out.push_str("</i></b>");
+                        i = end + 3;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Bold: **...** (protects math `2**10` and globs `**/*.tmp`, `src/**/dist`)
         if i + 1 < n && chars[i] == '*' && chars[i + 1] == '*' {
-            if let Some(end) = (i + 2..n.saturating_sub(1))
-                .find(|&j| chars[j] == '*' && chars[j + 1] == '*')
-            {
-                let inner: String = chars[i + 2..end].iter().collect();
-                if !inner.contains('\n') && !inner.is_empty() {
-                    out.push_str("<b>");
-                    out.push_str(&inline_to_pango_inner(&inner, palette, allow_links));
-                    out.push_str("</b>");
-                    i = end + 2;
-                    continue;
+            let prev_is_alnum = i > 0 && chars[i - 1].is_ascii_alphanumeric();
+            let prev_is_slash = i > 0 && (chars[i - 1] == '/' || chars[i - 1] == '\\');
+            let next_is_slash = i + 2 < n && (chars[i + 2] == '/' || chars[i + 2] == '\\');
+            let next_ok = i + 2 < n
+                && !chars[i + 2].is_whitespace()
+                && chars[i + 2] != '*'
+                && !(prev_is_alnum && chars[i + 2].is_ascii_alphanumeric())
+                && !(prev_is_slash && next_is_slash)
+                && !((i == 0 || chars[i - 1].is_whitespace()) && next_is_slash);
+            if next_ok {
+                if let Some(end) = find_closing_star_run(&chars, i + 2, 2) {
+                    let inner: String = chars[i + 2..end].iter().collect();
+                    if !inner.contains('\n') && !inner.is_empty() {
+                        out.push_str("<b>");
+                        out.push_str(&inline_to_pango_inner(
+                            &inner,
+                            palette,
+                            allow_links,
+                            is_user_bubble,
+                            in_blockquote,
+                        ));
+                        out.push_str("</b>");
+                        i = end + 2;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Bold: __...__ (protects Python dunders like `__init__` and `__main__`)
+        if i + 1 < n && chars[i] == '_' && chars[i + 1] == '_' {
+            let left_ok = i == 0 || (!chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_');
+            if left_ok && i + 2 < n && !chars[i + 2].is_whitespace() && chars[i + 2] != '_' {
+                if let Some(end) = find_closing_underscore_run(&chars, i + 2, 2) {
+                    let inner: String = chars[i + 2..end].iter().collect();
+                    let is_python_dunder = matches!(
+                        inner.as_str(),
+                        "init" | "main" | "name" | "file" | "str" | "repr" | "len" | "eq"
+                        | "hash" | "call" | "dict" | "class" | "doc" | "all" | "enter" | "exit"
+                        | "iter" | "next" | "getitem" | "setitem" | "getattr" | "setattr"
+                        | "del" | "new" | "post_init" | "slots" | "version" | "future" | "path"
+                        | "package" | "spec" | "annotations" | "bases" | "mro" | "bool" | "int"
+                        | "float" | "bytes" | "format" | "contains" | "aenter" | "aexit" | "await"
+                    );
+                    if !inner.contains('\n') && !inner.is_empty() && !is_python_dunder {
+                        out.push_str("<b>");
+                        out.push_str(&inline_to_pango_inner(
+                            &inner,
+                            palette,
+                            allow_links,
+                            is_user_bubble,
+                            in_blockquote,
+                        ));
+                        out.push_str("</b>");
+                        i = end + 2;
+                        continue;
+                    } else if is_python_dunder {
+                        // Emit full dunder literally so single `_` never partially italicizes it
+                        for &c in &chars[i..end + 2] {
+                            out.push(c);
+                        }
+                        i = end + 2;
+                        continue;
+                    }
                 }
             }
         }
@@ -701,7 +983,13 @@ fn inline_to_pango_inner(input: &str, palette: &MiloPalette, allow_links: bool) 
                 let inner: String = chars[i + 2..end].iter().collect();
                 if !inner.contains('\n') && !inner.is_empty() {
                     out.push_str("<s>");
-                    out.push_str(&inline_to_pango_inner(&inner, palette, allow_links));
+                    out.push_str(&inline_to_pango_inner(
+                        &inner,
+                        palette,
+                        allow_links,
+                        is_user_bubble,
+                        in_blockquote,
+                    ));
                     out.push_str("</s>");
                     i = end + 2;
                     continue;
@@ -709,32 +997,83 @@ fn inline_to_pango_inner(input: &str, palette: &MiloPalette, allow_links: bool) 
             }
         }
 
-        // Italic: *...*
-        if chars[i] == '*' && (i + 1 < n && chars[i + 1] != ' ' && chars[i + 1] != '*') {
-            if let Some(end) = (i + 1..n).find(|&j| chars[j] == '*' || chars[j] == '\n') {
-                if chars[end] == '*' && end > i + 1 {
+        // Italic: *...* (skip file globs like *.go and *.rs)
+        if chars[i] == '*'
+            && (i + 1 < n && chars[i + 1] != ' ' && chars[i + 1] != '*')
+            && !is_star_dot_glob(&chars, i)
+        {
+            if let Some(end) = find_closing_single_emphasis(&chars, i + 1, '*') {
+                if end > i + 1 {
                     let inner: String = chars[i + 1..end].iter().collect();
-                    out.push_str("<i>");
-                    out.push_str(&inline_to_pango_inner(&inner, palette, allow_links));
-                    out.push_str("</i>");
-                    i = end + 1;
-                    continue;
+                    if !inner.contains('\n') && !inner.is_empty() {
+                        out.push_str("<i>");
+                        out.push_str(&inline_to_pango_inner(
+                            &inner,
+                            palette,
+                            allow_links,
+                            is_user_bubble,
+                            in_blockquote,
+                        ));
+                        out.push_str("</i>");
+                        i = end + 1;
+                        continue;
+                    }
                 }
             }
         }
 
-        // Link: [label](target) with balanced parens, optional title, and safe href validation
+        // Italic: _..._ (word-bounded so `foo_bar_baz` and `__dunder__` are never italicized)
+        if chars[i] == '_'
+            && (i == 0 || (!chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_'))
+            && (i + 1 < n && !chars[i + 1].is_whitespace() && chars[i + 1] != '_')
+        {
+            if let Some(end) = find_closing_single_emphasis(&chars, i + 1, '_') {
+                if end > i + 1 {
+                    let inner: String = chars[i + 1..end].iter().collect();
+                    if !inner.contains('\n') && !inner.is_empty() {
+                        out.push_str("<i>");
+                        out.push_str(&inline_to_pango_inner(
+                            &inner,
+                            palette,
+                            allow_links,
+                            is_user_bubble,
+                            in_blockquote,
+                        ));
+                        out.push_str("</i>");
+                        i = end + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Link: [label](target) with nested brackets, balanced parens, optional title, and safe href validation
         if allow_links && chars[i] == '[' {
-            if let Some(rb) = (i + 1..n).find(|&j| chars[j] == ']' || chars[j] == '\n') {
-                if chars[rb] == ']' && rb > i + 1 && rb + 1 < n && chars[rb + 1] == '(' {
+            if let Some(rb) = find_balanced_link_label_close(&chars, i) {
+                if rb > i + 1 && rb + 1 < n && chars[rb + 1] == '(' {
                     if let Some((raw_href, next_i)) = extract_link_target(&chars, rb + 1) {
                         if let Some(norm_href) = normalize_link_url(&raw_href) {
                             let label: String = chars[i + 1..rb].iter().collect();
                             let safe_href = glib::markup_escape_text(&norm_href);
-                            let formatted_label = inline_to_pango_inner(&label, palette, false);
+                            let label_low = label.trim().to_ascii_lowercase();
+                            // If label itself is a raw URL (e.g. autolinked), escape directly so `*`/`_` in URLs aren't mangled.
+                            let formatted_label = if label_low.starts_with("http://")
+                                || label_low.starts_with("https://")
+                                || label_low.starts_with("www.")
+                                || label_low.starts_with("mailto:")
+                            {
+                                glib::markup_escape_text(&label).to_string()
+                            } else {
+                                inline_to_pango_inner(
+                                    &label,
+                                    palette,
+                                    false,
+                                    is_user_bubble,
+                                    in_blockquote,
+                                )
+                            };
                             out.push_str(&format!(
-                                "<a href=\"{safe_href}\"><span foreground=\"{}\">{formatted_label}</span></a>",
-                                palette.accent
+                                "<a href=\"{safe_href}\"><span foreground=\"{link_fg}\" underline=\"single\">{formatted_label}</span></a>"
                             ));
                             i = next_i;
                             continue;
@@ -766,14 +1105,30 @@ pub fn render_markdown_box(
     on_link: Rc<dyn Fn(&str)>,
     on_copy: Rc<dyn Fn(&str)>,
 ) -> GtkBox {
-    let root = GtkBox::new(Orientation::Vertical, 7);
+    render_markdown_box_styled(text, palette, false, on_link, on_copy)
+}
+
+/// Renders Markdown with optional user-bubble contrast styling (ensuring links and inline code stay
+/// readable on dark/colored user bubbles).
+pub fn render_markdown_box_styled(
+    text: &str,
+    palette: &MiloPalette,
+    is_user_bubble: bool,
+    on_link: Rc<dyn Fn(&str)>,
+    on_copy: Rc<dyn Fn(&str)>,
+) -> GtkBox {
+    let root = GtkBox::new(Orientation::Vertical, 10);
     root.set_hexpand(true);
 
     let blocks = parse_blocks(text);
     for block in blocks {
         match block {
             MdBlock::Heading { level, text } => {
-                let lbl = make_rich_label(&inline_to_pango(&text, palette), on_link.clone());
+                let lbl = make_rich_label_with_fallback(
+                    &inline_to_pango_for_surface(&text, palette, is_user_bubble),
+                    &text,
+                    on_link.clone(),
+                );
                 lbl.add_css_class(match level {
                     1 => "milo-md-h1",
                     2 => "milo-md-h2",
@@ -782,29 +1137,87 @@ pub fn render_markdown_box(
                 root.append(&lbl);
             }
             MdBlock::Paragraph(p) => {
-                let lbl = make_rich_label(&inline_to_pango(&p, palette), on_link.clone());
+                let lbl = make_rich_label_with_fallback(
+                    &inline_to_pango_for_surface(&p, palette, is_user_bubble),
+                    &p,
+                    on_link.clone(),
+                );
                 lbl.add_css_class("milo-chat-body");
                 root.append(&lbl);
             }
             MdBlock::Blockquote(q) => {
                 let qbox = GtkBox::new(Orientation::Vertical, 2);
                 qbox.add_css_class("milo-md-quote");
-                let lbl = make_rich_label(&inline_to_pango(&q, palette), on_link.clone());
+                let lbl = make_rich_label_with_fallback(
+                    &inline_to_pango_blockquote(&q, palette, is_user_bubble),
+                    &q,
+                    on_link.clone(),
+                );
                 lbl.add_css_class("milo-chat-body");
                 qbox.append(&lbl);
                 root.append(&qbox);
             }
-            MdBlock::ListItem { marker, text } => {
+            MdBlock::ListItem {
+                marker,
+                text,
+                indent,
+                checked,
+            } => {
                 let row = GtkBox::new(Orientation::Horizontal, 8);
-                row.set_margin_start(4);
-                let mk = Label::new(Some(&marker));
-                mk.add_css_class("milo-secondary");
-                mk.set_valign(Align::Start);
-                mk.set_margin_top(1);
-                let lbl = make_rich_label(&inline_to_pango(&text, palette), on_link.clone());
+                row.set_margin_start(4 + (indent as i32) * 16);
+                if let Some(is_checked) = checked {
+                    let cb = gtk4::DrawingArea::new();
+                    cb.set_content_width(15);
+                    cb.set_content_height(15);
+                    cb.set_valign(Align::Start);
+                    cb.set_margin_top(4);
+                    let accent = palette.accent.to_string();
+                    let on_accent = palette.on_accent.to_string();
+                    let border = palette.text_muted.to_string();
+                    cb.set_draw_func(move |_w, cr, w, h| {
+                        let side = (w.min(h) as f64).max(1.0);
+                        let ox = (w as f64 - side) * 0.5;
+                        let oy = (h as f64 - side) * 0.5;
+                        crate::icons::rounded_rect_path(cr, ox + 0.75, oy + 0.75, side - 1.5, side - 1.5, 4.0);
+                        if is_checked {
+                            let (r, g, b, a) = crate::theme::parse_hex_rgba_f64(&accent);
+                            cr.set_source_rgba(r, g, b, a);
+                            let _ = cr.fill();
+                            let (ir, ig, ib, ia) = crate::theme::parse_hex_rgba_f64(&on_accent);
+                            cr.set_source_rgba(ir, ig, ib, ia);
+                            cr.set_line_width(1.75);
+                            cr.set_line_cap(gtk4::cairo::LineCap::Round);
+                            cr.set_line_join(gtk4::cairo::LineJoin::Round);
+                            cr.move_to(ox + side * 0.25, oy + side * 0.53);
+                            cr.line_to(ox + side * 0.44, oy + side * 0.71);
+                            cr.line_to(ox + side * 0.76, oy + side * 0.32);
+                            let _ = cr.stroke();
+                        } else {
+                            let (r, g, b, a) = crate::theme::parse_hex_rgba_f64(&border);
+                            cr.set_source_rgba(r, g, b, a.max(0.55));
+                            cr.set_line_width(1.3);
+                            let _ = cr.stroke();
+                        }
+                    });
+                    row.append(&cb);
+                } else {
+                    let mk = Label::new(Some(&marker));
+                    mk.add_css_class("milo-secondary");
+                    mk.set_valign(Align::Start);
+                    mk.set_margin_top(2);
+                    row.append(&mk);
+                }
+                let body_markup = if checked == Some(true) {
+                    format!(
+                        "<s>{}</s>",
+                        inline_to_pango_for_surface(&text, palette, is_user_bubble)
+                    )
+                } else {
+                    inline_to_pango_for_surface(&text, palette, is_user_bubble)
+                };
+                let lbl = make_rich_label_with_fallback(&body_markup, &text, on_link.clone());
                 lbl.add_css_class("milo-chat-body");
                 lbl.set_hexpand(true);
-                row.append(&mk);
                 row.append(&lbl);
                 root.append(&row);
             }
@@ -824,12 +1237,13 @@ pub fn render_markdown_box(
                 inner.set_margin_start(6);
                 inner.set_margin_end(6);
 
-                let local_candidate = url
+                let local_raw = url
                     .strip_prefix("file://")
                     .unwrap_or(&url)
                     .split('?')
                     .next()
                     .unwrap_or(&url);
+                let local_candidate = decode_percent_uri_path(local_raw);
                 let ext = local_candidate
                     .rsplit('.')
                     .next()
@@ -843,12 +1257,17 @@ pub fn render_markdown_box(
                     ext.as_str(),
                     "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" | "3gp"
                 );
-                if is_img && local_candidate.starts_with('/') && Path::new(local_candidate).is_file()
+                if is_img && local_candidate.starts_with('/') && Path::new(&local_candidate).is_file()
                 {
-                    let pic = Picture::for_filename(local_candidate);
+                    let pic = Picture::new();
+                    crate::ui::set_picture_cached_file(&pic, Path::new(&local_candidate));
                     pic.set_content_fit(ContentFit::Contain);
+                    pic.set_can_shrink(true);
                     pic.set_size_request(260, 170);
-                    inner.append(&pic);
+                    let frame = gtk4::AspectFrame::new(0.5, 0.5, 16.0 / 10.0, false);
+                    frame.set_size_request(260, 170);
+                    frame.set_child(Some(&pic));
+                    inner.append(&frame);
                 } else {
                     let row = GtkBox::new(Orientation::Horizontal, 8);
                     let ic = if is_vid {
@@ -873,13 +1292,15 @@ pub fn render_markdown_box(
                     let lbl = Label::new(Some(&title));
                     lbl.add_css_class("milo-title");
                     lbl.set_xalign(0.0);
+                    lbl.set_ellipsize(pango::EllipsizeMode::Middle);
+                    lbl.set_max_width_chars(32);
                     row.append(&lbl);
                     let hint = Label::new(Some(t("点击预览 / 下载", "Click to preview / download")));
                     hint.add_css_class("milo-muted");
                     row.append(&hint);
                     inner.append(&row);
                 }
-                if !alt.is_empty() && is_img && local_candidate.starts_with('/') && Path::new(local_candidate).is_file() {
+                if !alt.is_empty() && is_img && local_candidate.starts_with('/') && Path::new(&local_candidate).is_file() {
                     let cap = Label::new(Some(&alt));
                     cap.add_css_class("milo-muted");
                     cap.set_xalign(0.0);
@@ -911,7 +1332,7 @@ pub fn render_markdown_box(
                 copy_btn.add_css_class("milo-icon-btn");
                 copy_btn.set_tooltip_text(Some(t("复制代码", "Copy code")));
                 let btn_row = GtkBox::new(Orientation::Horizontal, 4);
-                btn_row.append(&icon_widget(MiloIcon::Copy, 13, Some("#9CA3AF"), 1.8));
+                btn_row.append(&icon_widget(MiloIcon::Copy, 13, Some("#B4B4B4"), 1.8));
                 let cl = Label::new(Some(t("复制", "Copy")));
                 cl.add_css_class("milo-code-lang");
                 btn_row.append(&cl);
@@ -930,41 +1351,86 @@ pub fn render_markdown_box(
                 tv.set_cursor_visible(false);
                 tv.set_monospace(true);
                 tv.set_wrap_mode(WrapMode::None);
+                tv.set_left_margin(12);
+                tv.set_right_margin(12);
+                tv.set_top_margin(10);
+                tv.set_bottom_margin(10);
+                tv.set_pixels_above_lines(2);
+                tv.set_pixels_below_lines(2);
                 tv.buffer().set_text(&code);
 
                 let sc = ScrolledWindow::new();
                 sc.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+                sc.set_propagate_natural_height(true);
                 sc.set_child(Some(&tv));
                 card.append(&sc);
                 root.append(&card);
             }
             MdBlock::Table { headers, rows } => {
-                let frame = Frame::new(None);
-                frame.add_css_class("milo-card-flat");
-                let grid = gtk4::Grid::new();
-                grid.set_row_spacing(6);
-                grid.set_column_spacing(14);
+                let table_card = GtkBox::new(Orientation::Vertical, 0);
+                table_card.add_css_class("milo-table-card");
+                table_card.set_overflow(gtk4::Overflow::Hidden);
 
-                for (ci, h) in headers.iter().enumerate() {
-                    let lbl = make_rich_label(
+                let col_count = headers
+                    .len()
+                    .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+                let compact_fit = col_count <= 3;
+
+                let grid = gtk4::Grid::new();
+                grid.set_row_spacing(0);
+                grid.set_column_spacing(0);
+                grid.set_hexpand(compact_fit);
+
+                for ci in 0..col_count {
+                    let h = headers.get(ci).map(|s| s.as_str()).unwrap_or("");
+                    let cell_box = GtkBox::new(Orientation::Horizontal, 0);
+                    cell_box.add_css_class("milo-table-header-cell");
+                    cell_box.set_hexpand(compact_fit);
+                    let lbl = make_rich_label_with_fallback(
                         &format!("<b>{}</b>", inline_to_pango(h, palette)),
+                        h,
                         on_link.clone(),
                     );
-                    grid.attach(&lbl, ci as i32, 0, 1, 1);
+                    lbl.add_css_class("milo-chat-body");
+                    lbl.set_wrap(true);
+                    lbl.set_max_width_chars(if compact_fit { 32 } else { 36 });
+                    cell_box.append(&lbl);
+                    grid.attach(&cell_box, ci as i32, 0, 1, 1);
                 }
                 for (ri, row) in rows.iter().enumerate() {
-                    for (ci, cell) in row.iter().enumerate() {
-                        let lbl =
-                            make_rich_label(&inline_to_pango(cell, palette), on_link.clone());
+                    let cell_cls = if ri % 2 == 1 {
+                        "milo-table-cell-alt"
+                    } else {
+                        "milo-table-cell"
+                    };
+                    for ci in 0..col_count {
+                        let cell = row.get(ci).map(|s| s.as_str()).unwrap_or("");
+                        let cell_box = GtkBox::new(Orientation::Horizontal, 0);
+                        cell_box.add_css_class(cell_cls);
+                        cell_box.set_hexpand(compact_fit);
+                        let lbl = make_rich_label_with_fallback(
+                            &inline_to_pango(cell, palette),
+                            cell,
+                            on_link.clone(),
+                        );
                         lbl.add_css_class("milo-secondary");
-                        grid.attach(&lbl, ci as i32, (ri + 1) as i32, 1, 1);
+                        lbl.add_css_class("milo-chat-body");
+                        lbl.set_wrap(true);
+                        lbl.set_max_width_chars(if compact_fit { 36 } else { 40 });
+                        cell_box.append(&lbl);
+                        grid.attach(&cell_box, ci as i32, (ri + 1) as i32, 1, 1);
                     }
                 }
-                let sc = ScrolledWindow::new();
-                sc.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
-                sc.set_child(Some(&grid));
-                frame.set_child(Some(&sc));
-                root.append(&frame);
+                if compact_fit {
+                    table_card.append(&grid);
+                } else {
+                    let sc = ScrolledWindow::new();
+                    sc.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+                    sc.set_propagate_natural_height(true);
+                    sc.set_child(Some(&grid));
+                    table_card.append(&sc);
+                }
+                root.append(&table_card);
             }
         }
     }
@@ -973,20 +1439,99 @@ pub fn render_markdown_box(
 }
 
 pub fn make_rich_label(markup: &str, on_link: Rc<dyn Fn(&str)>) -> Label {
+    make_rich_label_with_fallback(markup, markup, on_link)
+}
+
+/// Validates GTK Label markup (which extends Pango markup with `<a href="...">...</a>`).
+/// Rewrites well-formed `<a href="...">` / `</a>` pairs into `<span>` / `</span>` so
+/// `pango::parse_markup` can strictly verify XML balance and tag/attribute validity.
+fn is_valid_gtk_label_markup(markup: &str) -> bool {
+    if !markup.contains("<a ") {
+        return pango::parse_markup(markup, '\0').is_ok();
+    }
+    let mut normalized = String::with_capacity(markup.len());
+    let mut rest = markup;
+    while let Some(idx) = rest.find("<a ") {
+        normalized.push_str(&rest[..idx]);
+        let after = &rest[idx..];
+        let Some(gt) = after.find('>') else {
+            return false;
+        };
+        let open_tag = &after[..=gt];
+        if !open_tag.starts_with("<a href=\"") || !open_tag.ends_with("\">") {
+            return false;
+        }
+        // Verify the href attribute value itself contains no unescaped `<`, `>`, or `"`
+        let href_val = &open_tag[9..open_tag.len() - 2];
+        if href_val.contains('<') || href_val.contains('>') || href_val.contains('"') {
+            return false;
+        }
+        normalized.push_str("<span>");
+        rest = &after[gt + 1..];
+    }
+    normalized.push_str(rest);
+    let normalized = normalized.replace("</a>", "</span>");
+    pango::parse_markup(&normalized, '\0').is_ok()
+}
+
+pub fn make_rich_label_with_fallback(
+    markup: &str,
+    plain_fallback: &str,
+    on_link: Rc<dyn Fn(&str)>,
+) -> Label {
     let lbl = Label::new(None);
-    lbl.set_use_markup(true);
-    lbl.set_markup(markup);
+    if !markup.contains("<a ") {
+        // Parse Pango markup ONCE and apply (text, attrs) directly, avoiding a second parse inside `set_markup`.
+        match pango::parse_markup(markup, '\0') {
+            Ok((attrs, plain, _)) => {
+                lbl.set_use_markup(false);
+                lbl.set_text(&plain);
+                lbl.set_attributes(Some(&attrs));
+            }
+            Err(_) => {
+                lbl.set_use_markup(false);
+                lbl.set_text(plain_fallback);
+            }
+        }
+    } else if is_valid_gtk_label_markup(markup) {
+        lbl.set_use_markup(true);
+        lbl.set_markup(markup);
+    } else {
+        lbl.set_use_markup(false);
+        lbl.set_text(plain_fallback);
+    }
     lbl.set_wrap(true);
     lbl.set_wrap_mode(pango::WrapMode::WordChar);
     lbl.set_xalign(0.0);
     lbl.set_halign(Align::Fill);
     lbl.set_hexpand(true);
     lbl.set_selectable(true);
+    lbl.set_focusable(false);
+    let attrs = pango::AttrList::new();
+    attrs.insert(pango::AttrFloat::new_line_height(1.48));
+    lbl.set_attributes(Some(&attrs));
     lbl.connect_activate_link(move |_, uri| {
         on_link(uri);
         glib::Propagation::Stop
     });
     lbl
+}
+
+/// Zero-allocation UTF-8 char-boundary truncation prefix (used before stripping long sidebar previews).
+pub fn truncate_preview_chars(raw: &str, max_chars: usize) -> &str {
+    if max_chars == 0 {
+        return "";
+    }
+    match raw.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => &raw[..byte_idx],
+        None => raw,
+    }
+}
+
+/// Truncates `raw` to `max_chars` characters BEFORE running Markdown stripping so huge replies
+/// never waste CPU formatting text that will be ellipsized in a 1-line sidebar preview.
+pub fn strip_markdown_preview(raw: &str, max_chars: usize) -> String {
+    strip_markdown_for_notification(truncate_preview_chars(raw, max_chars))
 }
 
 /// Strips Markdown syntax into clean, single-line plain text suitable for
@@ -1778,5 +2323,99 @@ mod tests {
             format_notification_toast("幕僚长 已回复", "  ---\n", "："),
             "幕僚长 已回复"
         );
+    }
+
+    #[test]
+    fn test_surface_contrast_glob_italic_and_table_checklist_blocks() {
+        let light_pal = MiloPalette::resolve(false, ThemeColorPreset::OBSIDIAN, "");
+        // On Obsidian user bubble in light mode, user_bubble is dark (#0D0D0D) and user_bubble_text is #FFFFFF.
+        // Links & inline code must use user_bubble_text rather than dark accent so contrast stays legible.
+        let user_pango = inline_to_pango_for_surface(
+            "Check `go test` and [docs](https://example.com) with *.go and *.rs and *real italic*",
+            &light_pal,
+            true,
+        );
+        assert!(user_pango.contains(&light_pal.user_bubble_text));
+        assert!(user_pango.contains("*.go and *.rs"), "Globs must not be mangled into italics: {user_pango}");
+        assert!(user_pango.contains("<i>real italic</i>"), "Real emphasis must stay italic: {user_pango}");
+
+        let md = "Intro line\n| ColA | ColB |\n| --- | --- |\n| 1 | 2 |\nNext para\n---\n- [x] Done task\n  - [ ] Nested todo";
+        let blocks = parse_blocks(md);
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Table { .. })), "Table must split from preceding paragraph");
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Rule)), "Rule must split from preceding paragraph");
+        let checklists: Vec<(usize, Option<bool>)> = blocks
+            .iter()
+            .filter_map(|b| match b {
+                MdBlock::ListItem { indent, checked, .. } => Some((*indent, *checked)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(checklists, vec![(0, Some(true)), (1, Some(false))]);
+    }
+
+    #[test]
+    fn test_non_heading_hash_lines_never_infinite_loop_and_inline_edge_cases() {
+        // Regression test for P0 infinite loop on `#include`, `#!/bin/bash`, `#TODO`, `###`
+        let tricky = "#include <stdio.h>\n#!/bin/bash\n#TODO fix\n###\n####### seven\n#![allow(dead_code)]\n# Real Heading\n\n````markdown\n```rust\nfn x() {}\n```\n````\n\n~~~~sh\necho hi\n~~~~";
+        let blocks = parse_blocks(tricky);
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Heading { level: 1, text } if text == "Real Heading")));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::Paragraph(p) if p.contains("#include <stdio.h>"))));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { lang, code } if lang == "markdown" && code.contains("```rust"))));
+        assert!(blocks.iter().any(|b| matches!(b, MdBlock::CodeBlock { lang, code } if lang == "sh" && code == "echo hi")));
+
+        let pal = MiloPalette::resolve(true, ThemeColorPreset::OBSIDIAN, "");
+        let math = inline_to_pango("2**10 + 3**4 and **/*.tmp and foo_bar_baz and __init__", &pal);
+        assert!(!math.contains("<b>"), "Math/glob/dunder must not be bolded: {math}");
+        assert!(!math.contains("<i>"), "Snake_case must not be italicized: {math}");
+
+        let rich = inline_to_pango(
+            "***both*** __bold__ _italic_ ``a `b` c`` \\*esc\\* [[1]](https://example.com/a*b)",
+            &pal,
+        );
+        assert!(rich.contains("<b><i>both</i></b>"), "{rich}");
+        assert!(rich.contains("<b>bold</b>"), "{rich}");
+        assert!(rich.contains("<i>italic</i>"), "{rich}");
+        assert!(rich.contains("a `b` c"), "{rich}");
+        assert!(rich.contains("*esc*"), "{rich}");
+        assert!(rich.contains("href=\"https://example.com/a*b\""), "{rich}");
+        assert!(is_valid_gtk_label_markup(&rich), "Generated GTK/Pango markup must be valid: {rich}");
+    }
+
+    #[test]
+    fn test_starts_with_ignore_ascii_case_ascii_and_unicode_parity() {
+        let sample: Vec<char> = "前置中文 HTTPS://Example.com 和 www.demo.dev 结束".chars().collect();
+        // ASCII case-insensitive match at mid-string offset after CJK characters
+        assert!(starts_with_ignore_ascii_case(&sample, 5, "https://"));
+        assert!(starts_with_ignore_ascii_case(&sample, 5, "HTTPS://"));
+        assert!(!starts_with_ignore_ascii_case(&sample, 5, "http://"));
+        assert!(!starts_with_ignore_ascii_case(&sample, 0, "https://"));
+        // Out-of-bounds must never panic
+        assert!(!starts_with_ignore_ascii_case(&sample, sample.len(), "a"));
+        assert!(!starts_with_ignore_ascii_case(&sample, sample.len() - 1, "www."));
+        // Non-ASCII pattern fallback parity
+        assert!(starts_with_ignore_ascii_case(&sample, 0, "前置中文"));
+        assert!(!starts_with_ignore_ascii_case(&sample, 0, "前置日文"));
+        assert!(starts_with_ignore_ascii_case(&sample, 0, ""));
+    }
+
+    #[test]
+    fn test_strip_markdown_preview_truncates_before_strip() {
+        // Construct a long 10_000-char Markdown string with a marker far past char 300
+        let mut long_md = String::from("### **摘要标题** ");
+        for _ in 0..400 {
+            long_md.push_str("中文内容");
+        }
+        long_md.push_str(" TAIL_MARKER_SHOULD_NOT_APPEAR");
+
+        let truncated = truncate_preview_chars(&long_md, 300);
+        assert_eq!(truncated.chars().count(), 300);
+        assert!(!truncated.contains("TAIL_MARKER_SHOULD_NOT_APPEAR"));
+
+        let preview = strip_markdown_preview(&long_md, 300);
+        assert!(preview.starts_with("摘要标题 中文内容"));
+        assert!(!preview.contains("**"));
+        assert!(!preview.contains("###"));
+        assert!(!preview.contains("TAIL_MARKER_SHOULD_NOT_APPEAR"));
+        assert!(preview.chars().count() <= 300);
     }
 }

@@ -31,6 +31,8 @@ import com.nexusai.app.model.ComposerAttachment
 import com.nexusai.app.model.GroupDiscussionMode
 import com.nexusai.app.model.ModelPermission
 import com.nexusai.app.model.ReasoningEffort
+import android.os.Handler
+import android.os.Looper
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
@@ -43,6 +45,7 @@ import java.io.OutputStream
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Lightweight, dependency-free atomic binary persistence for Bot contacts, long-term MEMORY.md,
@@ -52,7 +55,7 @@ import java.util.concurrent.TimeUnit
  */
 object BotPersistence {
     private const val MAGIC = 0x4D424F54 // "MBOT"
-    private const val VERSION = 11
+    private const val VERSION = 12
     private const val FILE_NAME = "bot_workspace_v1.bin"
 
     @Volatile
@@ -64,8 +67,20 @@ object BotPersistence {
     private val saveExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "milo-bot-persistence").apply { isDaemon = true }
     }
+    private val mainHandler: Handler? = runCatching {
+        Looper.getMainLooper()?.let { Handler(it) }
+    }.getOrNull()
     private val scheduleLock = Any()
     private var pendingTask: ScheduledFuture<*>? = null
+    private val dirty = AtomicBoolean(false)
+    private var mainDebounceScheduled = false
+
+    private val debouncedCaptureRunnable = Runnable {
+        synchronized(scheduleLock) {
+            mainDebounceScheduled = false
+        }
+        captureAndEnqueueWriteIfDirty()
+    }
 
     fun init(filesDir: File) {
         val file = File(filesDir, FILE_NAME)
@@ -86,15 +101,53 @@ object BotPersistence {
         }
     }
 
-    fun scheduleSave() {
+    /**
+     * Marks bot state dirty and schedules a single debounced snapshot capture.
+     * Avoids deep-copying all bot conversations synchronously on the main thread before debounce fires.
+     */
+    fun scheduleSave(delayMs: Long = 260L) {
         val file = targetFile ?: return
         if (suppressSave) return
-        val snapshot = snapshotCurrentState()
+        dirty.set(true)
+        val h = mainHandler
+        if (h != null) {
+            synchronized(scheduleLock) {
+                h.removeCallbacks(debouncedCaptureRunnable)
+                mainDebounceScheduled = true
+                h.postDelayed(debouncedCaptureRunnable, delayMs)
+            }
+        } else {
+            synchronized(scheduleLock) {
+                pendingTask?.cancel(false)
+                pendingTask = saveExecutor.schedule({
+                    if (!dirty.getAndSet(false)) return@schedule
+                    val snapshot = snapshotCurrentState()
+                    writeAtomically(file, snapshot.first, snapshot.second)
+                }, delayMs, TimeUnit.MILLISECONDS)
+            }
+        }
+    }
+
+    /** Captures any pending dirty state immediately (e.g., Activity.onStop) and writes atomically on disk thread. */
+    fun flushNow() {
+        val h = mainHandler
         synchronized(scheduleLock) {
+            if (h != null && mainDebounceScheduled) {
+                h.removeCallbacks(debouncedCaptureRunnable)
+                mainDebounceScheduled = false
+            }
             pendingTask?.cancel(false)
-            pendingTask = saveExecutor.schedule({
-                writeAtomically(file, snapshot.first, snapshot.second)
-            }, 180L, TimeUnit.MILLISECONDS)
+            pendingTask = null
+        }
+        captureAndEnqueueWriteIfDirty()
+    }
+
+    private fun captureAndEnqueueWriteIfDirty() {
+        val file = targetFile ?: return
+        if (suppressSave || !dirty.getAndSet(false)) return
+        val snapshot = snapshotCurrentState()
+        saveExecutor.execute {
+            writeAtomically(file, snapshot.first, snapshot.second)
         }
     }
 
@@ -277,6 +330,10 @@ object BotPersistence {
         dos.writeLongString(b.proactiveScoutPermission.name)
         dos.writeBoolean(b.proactiveScoutFastMode)
         dos.writeLongString(b.proactiveQuietHours)
+        dos.writeLongString(b.proactiveFocus)
+        dos.writeInt(b.proactiveTodaySent.coerceAtLeast(0))
+        dos.writeLong(b.proactiveLastSentAtMs.coerceAtLeast(0L))
+        dos.writeLongString(b.proactiveLastStatus)
     }
 
     private fun readBot(dis: DataInputStream, version: Int = VERSION): BotContact {
@@ -334,6 +391,10 @@ object BotPersistence {
         }
         val proactiveScoutFastMode = if (version >= 9) dis.readBoolean() else false
         val proactiveQuietHours = if (version >= 8) dis.readLongString().ifBlank { "22:30-08:30" } else "22:30-08:30"
+        val proactiveFocus = if (version >= 12) dis.readLongString() else ""
+        val proactiveTodaySent = if (version >= 12) dis.readInt().coerceAtLeast(0) else 0
+        val proactiveLastSentAtMs = if (version >= 12) dis.readLong().coerceAtLeast(0L) else 0L
+        val proactiveLastStatus = if (version >= 12) dis.readLongString() else ""
 
         val parsedRunState = BotRunState.entries.firstOrNull { it.name == runStateName } ?: BotRunState.IDLE
         val safeRunState = if (parsedRunState == BotRunState.RUNNING) {
@@ -380,6 +441,10 @@ object BotPersistence {
             proactiveScoutPermission = proactiveScoutPermission,
             proactiveScoutFastMode = proactiveScoutFastMode,
             proactiveQuietHours = proactiveQuietHours,
+            proactiveFocus = proactiveFocus,
+            proactiveTodaySent = proactiveTodaySent,
+            proactiveLastSentAtMs = proactiveLastSentAtMs,
+            proactiveLastStatus = proactiveLastStatus,
         )
     }
 

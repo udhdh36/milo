@@ -22,7 +22,7 @@ Most AI orchestration tools are built for terminal geeks. Milo turns **Claude, C
 <p>
   <a href="https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-Promo-EN-60fps.mp4"><b>🎬 Watch / Download Full 92s 60fps English Promo Video (MP4 with Audio)</b></a>
   &nbsp;·&nbsp;
-  <a href="https://github.com/udhdh36/milo/releases/tag/v2.35.8"><b>📦 Download Installers for All Platforms (v2.35.8)</b></a>
+  <a href="https://github.com/udhdh36/milo/releases/tag/v2.35.10"><b>📦 Download Installers for All Platforms (v2.35.10)</b></a>
 </p>
 
 </div>
@@ -40,17 +40,17 @@ Most AI orchestration tools are built for terminal geeks. Milo turns **Claude, C
 
 ---
 
-## 📥 Direct Downloads (v2.35.8)
+## 📥 Direct Downloads (v2.35.10)
 
 No command-line setup needed — grab the installer for your device and start right away:
 
 | Platform | Download Link | Quick Note |
 | :--- | :--- | :--- |
-| **Android Phone** | [**Milo-v2.35.8.apk**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-v2.35.8.apk) | Install on Android (`arm64` / `x86_64`) and scan your computer's QR code to pair |
-| **macOS Desktop** | [**Milo-v2.35.8-macos-universal.dmg**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-v2.35.8-macos-universal.dmg) | Universal binary for both Apple Silicon (M1–M4) & Intel Macs; drag to Applications and open |
-| **Linux Desktop** | [**Milo-v2.35.8-linux-amd64.deb**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-v2.35.8-linux-amd64.deb) · [**Portable .tar.gz**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-v2.35.8-linux-amd64.tar.gz) | One-click Ubuntu / Debian installer with native GTK4 desktop app & background service |
-| **Windows Host** | [**x64 (.zip)**](https://github.com/udhdh36/milo/releases/download/v2.35.8/milo-daemon-v2.35.8-windows-amd64.zip) · [**ARM64 (.zip)**](https://github.com/udhdh36/milo/releases/download/v2.35.8/milo-daemon-v2.35.8-windows-arm64.zip) | Unzip and run `milod.exe` to control your Windows PC from your phone (includes `milo.exe` CLI) |
-| **Linux Server / Relay** | [**amd64 (.tar.gz)**](https://github.com/udhdh36/milo/releases/download/v2.35.8/milo-daemon-v2.35.8-linux-amd64.tar.gz) · [**arm64 (.tar.gz)**](https://github.com/udhdh36/milo/releases/download/v2.35.8/milo-daemon-v2.35.8-linux-arm64.tar.gz) | Lightweight background service for cloud VMs, remote dev boxes, or a self-hosted private relay |
+| **Android Phone** | [**Milo-v2.35.10.apk**](https://github.com/udhdh36/milo/releases/download/v2.35.10/Milo-v2.35.10.apk) | Install on Android (`arm64` / `x86_64`) and scan your computer's QR code to pair |
+| **macOS Desktop** | [**Milo-v2.35.10-macos-universal.dmg**](https://github.com/udhdh36/milo/releases/download/v2.35.10/Milo-v2.35.10-macos-universal.dmg) | Universal binary for both Apple Silicon (M1–M4) & Intel Macs; drag to Applications and open |
+| **Linux Desktop** | [**Milo-v2.35.10-linux-amd64.deb**](https://github.com/udhdh36/milo/releases/download/v2.35.10/Milo-v2.35.10-linux-amd64.deb) · [**Portable .tar.gz**](https://github.com/udhdh36/milo/releases/download/v2.35.10/Milo-v2.35.10-linux-amd64.tar.gz) | One-click Ubuntu / Debian installer with native GTK4 desktop app & background service |
+| **Windows Host** | [**x64 (.zip)**](https://github.com/udhdh36/milo/releases/download/v2.35.10/milo-daemon-v2.35.10-windows-amd64.zip) · [**ARM64 (.zip)**](https://github.com/udhdh36/milo/releases/download/v2.35.10/milo-daemon-v2.35.10-windows-arm64.zip) | Unzip and run `milod.exe` to control your Windows PC from your phone (includes `milo.exe` CLI) |
+| **Linux Server / Relay** | [**amd64 (.tar.gz)**](https://github.com/udhdh36/milo/releases/download/v2.35.10/milo-daemon-v2.35.10-linux-amd64.tar.gz) · [**arm64 (.tar.gz)**](https://github.com/udhdh36/milo/releases/download/v2.35.10/milo-daemon-v2.35.10-linux-arm64.tar.gz) | Lightweight background service for cloud VMs, remote dev boxes, or a self-hosted private relay |
 | **Full 60fps Promo Videos** | [**English Final MP4**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-Promo-EN-60fps.mp4) · [**Chinese Final MP4**](https://github.com/udhdh36/milo/releases/download/v2.35.8/Milo-Promo-ZH-60fps.mp4) | 92-second 60fps showcase with custom 120 BPM soundtrack covering all 25 flagship features |
 
 ---
@@ -135,7 +135,7 @@ Instead of one lonely chat box, Milo gives you a whole cast of AI teammates work
 ## 🚀 Get Started in 3 Simple Steps
 
 1. **Start Milo on Your Computer**: Download the installer above for your OS (drag `Milo.app` to Applications on Mac, install the `.deb` on Ubuntu, or run `milod.exe` on Windows).
-2. **Install the App on Your Phone**: Download and open `Milo-v2.35.8.apk` on Android.
+2. **Install the App on Your Phone**: Download and open `Milo-v2.35.10.apk` on Android.
 3. **Scan & Go**: Open **Settings → Pair Mobile Device** on your computer, scan the QR code with your phone, and start chatting right away.
 
 ---

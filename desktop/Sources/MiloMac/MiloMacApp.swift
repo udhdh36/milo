@@ -69,9 +69,12 @@ private final class MiloAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidResignActive(_ notification: Notification) {
         didResignActive = true
+        store?.setAppActive(false)
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
+        store?.setAppActive(true)
+        store?.refreshSystemAppearanceIfLive()
         if didResignActive {
             didResignActive = false
             store?.bumpEmptyGreetingRefresh()
@@ -85,8 +88,13 @@ private final class MiloAppDelegate: NSObject, NSApplicationDelegate {
 }
 
 private struct WindowConfigurator: NSViewRepresentable {
+    let backgroundHex: String
+    let isDark: Bool
+
     final class Coordinator {
         var configuredWindowNumber: Int?
+        var lastAppliedIsDark: Bool?
+        var lastAppliedBgHex: String?
     }
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -98,21 +106,41 @@ private struct WindowConfigurator: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        configureWindowIfNeeded(for: nsView, coordinator: context.coordinator)
+        let coord = context.coordinator
+        if let win = nsView.window,
+           coord.configuredWindowNumber == win.windowNumber,
+           coord.lastAppliedIsDark == isDark,
+           coord.lastAppliedBgHex == backgroundHex {
+            return
+        }
+        configureWindowIfNeeded(for: nsView, coordinator: coord)
     }
 
     private func configureWindowIfNeeded(for view: NSView, coordinator: Coordinator) {
+        let bgHex = backgroundHex
+        let dark = isDark
         DispatchQueue.main.async {
             guard let window = view.window else { return }
             let winNum = window.windowNumber
-            guard coordinator.configuredWindowNumber != winNum else { return }
-            coordinator.configuredWindowNumber = winNum
-            window.titleVisibility = .hidden
-            window.titlebarAppearsTransparent = true
-            window.isMovableByWindowBackground = false
-            window.contentView?.wantsLayer = true
-            window.contentView?.layerContentsRedrawPolicy = .onSetNeedsDisplay
-            MiloScrollActivityTracker.shared.ensureInstalled()
+            let themeChanged = (coordinator.lastAppliedIsDark != dark) || (coordinator.lastAppliedBgHex != bgHex)
+            let windowChanged = (coordinator.configuredWindowNumber != winNum)
+            guard themeChanged || windowChanged else { return }
+
+            if themeChanged {
+                coordinator.lastAppliedIsDark = dark
+                coordinator.lastAppliedBgHex = bgHex
+                window.backgroundColor = NSColor(MiloPalette.forDark(dark).bgChat)
+                window.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            }
+            if windowChanged {
+                coordinator.configuredWindowNumber = winNum
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+                window.isMovableByWindowBackground = false
+                window.contentView?.wantsLayer = true
+                window.contentView?.layerContentsRedrawPolicy = .onSetNeedsDisplay
+                MiloScrollActivityTracker.shared.ensureInstalled()
+            }
         }
     }
 }
@@ -128,11 +156,17 @@ struct MiloMacApp: App {
 
     var body: some Scene {
         WindowGroup("Milo") {
+            let isDark = store.effectiveIsDark
+            let bgHex = store.resolvedPalette.bgChatHex
             MiloRootView(store: store)
-                .background(WindowConfigurator())
+                .background(WindowConfigurator(backgroundHex: bgHex, isDark: isDark))
                 .onAppear {
                     appDelegate.store = store
                     store.syncApplicationAppearance()
+                    store.setAppActive(NSApplication.shared.isActive)
+                    MiloSystemNotificationCenter.shared.configure { target in
+                        _ = store.openNotificationTarget(target)
+                    }
                 }
                 .onOpenURL { url in
                     store.handleIncomingDeepLink(url)

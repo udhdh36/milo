@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"milo.nexusai/daemon/internal/gitops"
@@ -499,6 +500,7 @@ func (e *Engine) BuildBotToolSpecs(tctx BotToolContext) ([]providers.CustomToolS
 					"min_gap_hours":       map[string]any{"type": "integer", "description": "Min hours between proactive messages (1-24)"},
 					"idle_after_chat_min": map[string]any{"type": "integer", "description": "Minutes to stay quiet after user chats (0-720)"},
 					"sources":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Allowed signal whitelist: team_intel, memory, workspace, web, macos_calendar"},
+					"focus":               map[string]any{"type": "string", "description": "Concise user-facing topics/focus for proactive messages"},
 					"append_like":         map[string]any{"type": "string", "description": "Append a topic/style preference the user wants more of"},
 					"append_dislike":      map[string]any{"type": "string", "description": "Append a topic/style preference the user wants to avoid"},
 					"notes_markdown":      map[string]any{"type": "string", "description": "Optional full replacement for PROACTIVE.md notes body"},
@@ -1243,6 +1245,10 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 			patch.Sources = strSliceArg("sources")
 			patch.SourcesSet = true
 		}
+		if v, ok := args["focus"].(string); ok {
+			s := strings.TrimSpace(v)
+			patch.Focus = &s
+		}
 		if v, ok := args["notes_markdown"].(string); ok && strings.TrimSpace(v) != "" {
 			s := strings.TrimSpace(v)
 			patch.NotesMarkdown = &s
@@ -1671,13 +1677,85 @@ func (e *Engine) externalMCPServersIfEnabled(plugins []proto.PluginItem) []provi
 	return DiscoverExternalMCPServers(e.store.DataDir())
 }
 
+type externalMCPFileStat struct {
+	exists bool
+	mtime  int64
+	size   int64
+}
+
+type cachedExternalMCPEntry struct {
+	stats   [4]externalMCPFileStat
+	servers []providers.ExternalMCPServer
+}
+
+var (
+	externalMCPCacheMu sync.RWMutex
+	externalMCPCache   = map[string]cachedExternalMCPEntry{}
+)
+
+func statExternalMCPFile(path string) externalMCPFileStat {
+	if path == "" {
+		return externalMCPFileStat{}
+	}
+	st, err := os.Stat(path)
+	if err != nil || st.IsDir() {
+		return externalMCPFileStat{}
+	}
+	return externalMCPFileStat{exists: true, mtime: st.ModTime().UnixNano(), size: st.Size()}
+}
+
+func cloneExternalMCPServers(in []providers.ExternalMCPServer) []providers.ExternalMCPServer {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]providers.ExternalMCPServer, len(in))
+	for i, s := range in {
+		if s.Args != nil {
+			s.Args = append([]string(nil), s.Args...)
+		}
+		if s.Env != nil {
+			envCopy := make(map[string]string, len(s.Env))
+			for k, v := range s.Env {
+				envCopy[k] = v
+			}
+			s.Env = envCopy
+		}
+		out[i] = s
+	}
+	return out
+}
+
 // DiscoverExternalMCPServers auto-discovers user-configured stdio MCP servers from:
 //  1. <dataDir>/mcp_servers.json (Milo explicit config, highest priority)
 //  2. ~/.claude.json
 //  3. ~/.cursor/mcp.json
 //  4. ~/.codex/config.toml ([mcp_servers.<name>])
 // Never returns the internal "milo" server to prevent recursion.
+// Results are mtime-cached per (dataDir, home) across all 4 config paths.
 func DiscoverExternalMCPServers(dataDir string) []providers.ExternalMCPServer {
+	home, _ := os.UserHomeDir()
+	var paths [4]string
+	if dataDir != "" {
+		paths[0] = filepath.Join(dataDir, "mcp_servers.json")
+	}
+	if home != "" {
+		paths[1] = filepath.Join(home, ".claude.json")
+		paths[2] = filepath.Join(home, ".cursor", "mcp.json")
+		paths[3] = filepath.Join(home, ".codex", "config.toml")
+	}
+	var curStats [4]externalMCPFileStat
+	for i, p := range paths {
+		curStats[i] = statExternalMCPFile(p)
+	}
+	cacheKey := dataDir + "\x00" + home
+	externalMCPCacheMu.RLock()
+	if ent, ok := externalMCPCache[cacheKey]; ok && ent.stats == curStats {
+		cached := cloneExternalMCPServers(ent.servers)
+		externalMCPCacheMu.RUnlock()
+		return cached
+	}
+	externalMCPCacheMu.RUnlock()
+
 	found := map[string]providers.ExternalMCPServer{}
 	addServer := func(s providers.ExternalMCPServer) {
 		n := strings.TrimSpace(s.Name)
@@ -1716,13 +1794,17 @@ func DiscoverExternalMCPServers(dataDir string) []providers.ExternalMCPServer {
 		}
 	}
 
-	if dataDir != "" {
-		parseJSONMCPFile(filepath.Join(dataDir, "mcp_servers.json"))
+	if paths[0] != "" && curStats[0].exists {
+		parseJSONMCPFile(paths[0])
 	}
-	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		parseJSONMCPFile(filepath.Join(home, ".claude.json"))
-		parseJSONMCPFile(filepath.Join(home, ".cursor", "mcp.json"))
-		for _, srv := range parseCodexTOMLMCPServers(filepath.Join(home, ".codex", "config.toml")) {
+	if paths[1] != "" && curStats[1].exists {
+		parseJSONMCPFile(paths[1])
+	}
+	if paths[2] != "" && curStats[2].exists {
+		parseJSONMCPFile(paths[2])
+	}
+	if paths[3] != "" && curStats[3].exists {
+		for _, srv := range parseCodexTOMLMCPServers(paths[3]) {
 			addServer(srv)
 		}
 	}
@@ -1732,6 +1814,16 @@ func DiscoverExternalMCPServers(dataDir string) []providers.ExternalMCPServer {
 		out = append(out, v)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+
+	externalMCPCacheMu.Lock()
+	if len(externalMCPCache) > 32 {
+		clear(externalMCPCache)
+	}
+	externalMCPCache[cacheKey] = cachedExternalMCPEntry{
+		stats:   curStats,
+		servers: cloneExternalMCPServers(out),
+	}
+	externalMCPCacheMu.Unlock()
 	return out
 }
 
@@ -1791,7 +1883,13 @@ func callExternalStdioMCP(ctx context.Context, srv providers.ExternalMCPServer, 
 	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(cctx, srv.Command, srv.Args...)
+	cmdBin := srv.Command
+	if !strings.ContainsRune(cmdBin, os.PathSeparator) {
+		if resolved := providers.FindBinary(cmdBin); resolved != "" {
+			cmdBin = resolved
+		}
+	}
+	cmd := exec.CommandContext(cctx, cmdBin, srv.Args...)
 	env := providers.EnrichedEnv()
 	for k, v := range srv.Env {
 		env = append(env, k+"="+v)

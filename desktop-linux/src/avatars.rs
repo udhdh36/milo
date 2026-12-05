@@ -1,10 +1,78 @@
-use crate::icons::rounded_rect_path;
+use crate::icons::{
+    render_to_memory_texture, rounded_rect_path, BoundedTexCache, MiloCachedPaint,
+};
 use crate::models::BotContact;
 use crate::theme::{parse_hex_rgb, relative_luminance};
 use gtk4::cairo;
-use gtk4::prelude::*;
-use gtk4::DrawingArea;
+use gtk4::gdk;
+use std::cell::RefCell;
 use std::f64::consts::PI;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum AvatarTexKey {
+    Single {
+        style: String,
+        color: String,
+        size: i32,
+        scale: i32,
+        is_dark: bool,
+    },
+    GroupMosaic {
+        items: Vec<(String, String)>,
+        size: i32,
+        scale: i32,
+        is_dark: bool,
+    },
+}
+
+thread_local! {
+    static AVATAR_TEX_CACHE: RefCell<BoundedTexCache<AvatarTexKey>> =
+        RefCell::new(BoundedTexCache::new(256));
+}
+
+pub(crate) fn cached_bot_avatar_texture(
+    style: &str,
+    color_hex: &str,
+    size: i32,
+    scale: i32,
+    is_dark: bool,
+) -> Option<gdk::MemoryTexture> {
+    let key = AvatarTexKey::Single {
+        style: style.to_string(),
+        color: color_hex.to_string(),
+        size,
+        scale,
+        is_dark,
+    };
+    AVATAR_TEX_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_with(key, || {
+            render_to_memory_texture(size, scale, |cr, side| {
+                draw_bot_mascot(cr, style, color_hex, 0.0, 0.0, side, is_dark);
+            })
+        })
+    })
+}
+
+fn cached_group_mosaic_texture(
+    items: &[(String, String)],
+    size: i32,
+    scale: i32,
+    is_dark: bool,
+) -> Option<gdk::MemoryTexture> {
+    let key = AvatarTexKey::GroupMosaic {
+        items: items.to_vec(),
+        size,
+        scale,
+        is_dark,
+    };
+    AVATAR_TEX_CACHE.with(|cache| {
+        cache.borrow_mut().get_or_insert_with(key, || {
+            render_to_memory_texture(size, scale, |cr, side| {
+                draw_group_mosaic(cr, items, 0.0, 0.0, side, is_dark);
+            })
+        })
+    })
+}
 
 #[allow(dead_code)]
 pub struct BotAvatarMeta {
@@ -30,11 +98,11 @@ impl BotAvatarMeta {
 /// Complete 50-animal Grokbot mascot catalog (1:1 match with SeedData.swift & BotAvatarView.swift).
 pub const BOT_AVATAR_CATALOG: &[BotAvatarMeta] = &[
     // Woodland
-    BotAvatarMeta { style: "KITSUNE_FOX", label: "小狐狸", label_en: "Kitsune Fox", category: "萌宠森林", category_en: "Woodland", default_color: "#7357FF" },
-    BotAvatarMeta { style: "MOCHI_BUNNY", label: "糯米兔", label_en: "Mochi Bunny", category: "萌宠森林", category_en: "Woodland", default_color: "#DC477D" },
-    BotAvatarMeta { style: "SHIBA_INU", label: "柴犬", label_en: "Shiba Inu", category: "萌宠森林", category_en: "Woodland", default_color: "#E68A15" },
-    BotAvatarMeta { style: "NEKO_CAT", label: "小黑猫", label_en: "Neko Cat", category: "萌宠森林", category_en: "Woodland", default_color: "#171922" },
-    BotAvatarMeta { style: "BAMBOO_PANDA", label: "圆滚熊猫", label_en: "Bamboo Panda", category: "萌宠森林", category_en: "Woodland", default_color: "#2563EB" },
+    BotAvatarMeta { style: "KITSUNE_FOX", label: "小狐狸", label_en: "Fox", category: "萌宠森林", category_en: "Woodland", default_color: "#7357FF" },
+    BotAvatarMeta { style: "MOCHI_BUNNY", label: "糯米兔", label_en: "Bunny", category: "萌宠森林", category_en: "Woodland", default_color: "#DC477D" },
+    BotAvatarMeta { style: "SHIBA_INU", label: "柴犬", label_en: "Shiba", category: "萌宠森林", category_en: "Woodland", default_color: "#E68A15" },
+    BotAvatarMeta { style: "NEKO_CAT", label: "小黑猫", label_en: "Black Cat", category: "萌宠森林", category_en: "Woodland", default_color: "#171922" },
+    BotAvatarMeta { style: "BAMBOO_PANDA", label: "圆滚熊猫", label_en: "Panda", category: "萌宠森林", category_en: "Woodland", default_color: "#2563EB" },
     BotAvatarMeta { style: "RED_PANDA", label: "小熊猫", label_en: "Red Panda", category: "萌宠森林", category_en: "Woodland", default_color: "#EA580C" },
     BotAvatarMeta { style: "RACCOON_BANDIT", label: "小浣熊", label_en: "Raccoon", category: "萌宠森林", category_en: "Woodland", default_color: "#129E68" },
     BotAvatarMeta { style: "TEDDY_BEAR", label: "泰迪熊", label_en: "Teddy Bear", category: "萌宠森林", category_en: "Woodland", default_color: "#B45334" },
@@ -66,12 +134,12 @@ pub const BOT_AVATAR_CATALOG: &[BotAvatarMeta] = &[
     BotAvatarMeta { style: "CAPYBARA_ZEN", label: "卡皮巴拉", label_en: "Capybara", category: "草原牧场", category_en: "Savanna", default_color: "#2B6BE6" },
     BotAvatarMeta { style: "CORGI_LOAF", label: "小柯基", label_en: "Corgi", category: "草原牧场", category_en: "Savanna", default_color: "#D55315" },
     BotAvatarMeta { style: "LOP_LAMB", label: "小绵羊", label_en: "Lamb", category: "草原牧场", category_en: "Savanna", default_color: "#7C3AED" },
-    BotAvatarMeta { style: "HIGHLAND_CALF", label: "小奶牛", label_en: "Highland Calf", category: "草原牧场", category_en: "Savanna", default_color: "#9A452F" },
+    BotAvatarMeta { style: "HIGHLAND_CALF", label: "小奶牛", label_en: "Calf", category: "草原牧场", category_en: "Savanna", default_color: "#9A452F" },
     BotAvatarMeta { style: "PIGLET_BOOP", label: "小粉猪", label_en: "Piglet", category: "草原牧场", category_en: "Savanna", default_color: "#E83C73" },
     BotAvatarMeta { style: "GIRAFFE_SPOT", label: "长颈鹿", label_en: "Giraffe", category: "草原牧场", category_en: "Savanna", default_color: "#CB7309" },
-    BotAvatarMeta { style: "LION_MANE", label: "小狮子", label_en: "Lion", category: "草原牧场", category_en: "Savanna", default_color: "#C4580B" },
+    BotAvatarMeta { style: "LION_MANE", label: "小狮子", label_en: "Lion Cub", category: "草原牧场", category_en: "Savanna", default_color: "#C4580B" },
     BotAvatarMeta { style: "ELEPHANT_TRUNK", label: "小象", label_en: "Elephant", category: "草原牧场", category_en: "Savanna", default_color: "#2563EB" },
-    BotAvatarMeta { style: "FENNEC_RADAR", label: "耳廓狐", label_en: "Fennec Fox", category: "草原牧场", category_en: "Savanna", default_color: "#EF6430" },
+    BotAvatarMeta { style: "FENNEC_RADAR", label: "耳廓狐", label_en: "Fennec", category: "草原牧场", category_en: "Savanna", default_color: "#EF6430" },
     BotAvatarMeta { style: "DEER_FAWN", label: "梅花鹿", label_en: "Fawn", category: "草原牧场", category_en: "Savanna", default_color: "#A4511B" },
     // Critters
     BotAvatarMeta { style: "FROG_RIBBIT", label: "小青蛙", label_en: "Frog", category: "奇趣灵兽", category_en: "Critters", default_color: "#16863D" },
@@ -129,70 +197,126 @@ fn resolve_mascot_colors(hex: &str, is_dark: bool) -> MascotColors {
     }
 }
 
-pub fn bot_avatar_widget(style: &str, color_hex: &str, size: i32, is_dark: bool) -> DrawingArea {
-    let area = DrawingArea::new();
-    area.set_content_width(size);
-    area.set_content_height(size);
-    area.set_valign(gtk4::Align::Center);
-    area.set_halign(gtk4::Align::Center);
+pub fn bot_avatar_widget(
+    style: &str,
+    color_hex: &str,
+    size: i32,
+    is_dark: bool,
+) -> MiloCachedPaint {
     let st = style.to_uppercase();
     let col = if color_hex.trim().is_empty() {
         "#4F46E5".to_string()
     } else {
         color_hex.to_string()
     };
-    area.set_draw_func(move |_w, cr, width, height| {
-        let side = (width.min(height) as f64).max(1.0);
-        let ox = (width as f64 - side) * 0.5;
-        let oy = (height as f64 - side) * 0.5;
-        draw_bot_mascot(cr, &st, &col, ox, oy, side, is_dark);
-    });
-    area
+    MiloCachedPaint::new(
+        size,
+        Box::new(move |_w, side, scale| cached_bot_avatar_texture(&st, &col, side, scale, is_dark)),
+    )
 }
 
-pub fn group_mosaic_avatar_widget(members: &[BotContact], size: i32, is_dark: bool) -> DrawingArea {
-    let area = DrawingArea::new();
-    area.set_content_width(size);
-    area.set_content_height(size);
-    area.set_valign(gtk4::Align::Center);
-    area.set_halign(gtk4::Align::Center);
+fn draw_group_mosaic(
+    cr: &cairo::Context,
+    items: &[(String, String)],
+    ox: f64,
+    oy: f64,
+    side: f64,
+    is_dark: bool,
+) {
+    let corner = side * 0.26;
+    rounded_rect_path(cr, ox, oy, side, side, corner);
+    if is_dark {
+        cr.set_source_rgb(0.145, 0.145, 0.145);
+    } else {
+        cr.set_source_rgb(0.945, 0.945, 0.945);
+    }
+    let _ = cr.fill_preserve();
+    if is_dark {
+        cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+    } else {
+        cr.set_source_rgba(0.0, 0.0, 0.0, 0.08);
+    }
+    cr.set_line_width(1.0);
+    let _ = cr.stroke();
+
+    let pad = (side * 0.09).max(2.0);
+    let gap = (side * 0.05).max(1.5);
+    let sub = ((side - pad * 2.0 - gap) * 0.5).max(8.0);
+    match items.len() {
+        0 => {
+            draw_bot_mascot(
+                cr,
+                "WISE_OWL",
+                "#52525B",
+                ox + pad,
+                oy + pad,
+                side - pad * 2.0,
+                is_dark,
+            );
+        }
+        1 => {
+            let (ref st, ref col) = items[0];
+            let inset = side * 0.14;
+            draw_bot_mascot(
+                cr,
+                st,
+                col,
+                ox + inset,
+                oy + inset,
+                side - inset * 2.0,
+                is_dark,
+            );
+        }
+        2 => {
+            let ty = oy + (side - sub) * 0.5;
+            for (idx, (st, col)) in items.iter().enumerate() {
+                let tx = ox + pad + (idx as f64) * (sub + gap);
+                draw_bot_mascot(cr, st, col, tx, ty, sub, is_dark);
+            }
+        }
+        3 => {
+            // Pyramid layout matching macOS/Android: top centered + two on bottom row
+            let top_x = ox + (side - sub) * 0.5;
+            let top_y = oy + pad;
+            draw_bot_mascot(cr, &items[0].0, &items[0].1, top_x, top_y, sub, is_dark);
+            let bot_y = oy + pad + sub + gap;
+            draw_bot_mascot(cr, &items[1].0, &items[1].1, ox + pad, bot_y, sub, is_dark);
+            draw_bot_mascot(
+                cr,
+                &items[2].0,
+                &items[2].1,
+                ox + pad + sub + gap,
+                bot_y,
+                sub,
+                is_dark,
+            );
+        }
+        _ => {
+            for (idx, (st, col)) in items.iter().enumerate() {
+                let gx = (idx % 2) as f64;
+                let gy = (idx / 2) as f64;
+                let tx = ox + pad + gx * (sub + gap);
+                let ty = oy + pad + gy * (sub + gap);
+                draw_bot_mascot(cr, st, col, tx, ty, sub, is_dark);
+            }
+        }
+    }
+}
+
+pub fn group_mosaic_avatar_widget(
+    members: &[BotContact],
+    size: i32,
+    is_dark: bool,
+) -> MiloCachedPaint {
     let items: Vec<(String, String)> = members
         .iter()
         .take(4)
-        .map(|b| (b.avatar_style.clone(), b.avatar_color.clone()))
+        .map(|b| (b.avatar_style.to_uppercase(), b.avatar_color.clone()))
         .collect();
-    area.set_draw_func(move |_w, cr, width, height| {
-        let side = (width.min(height) as f64).max(1.0);
-        let ox = (width as f64 - side) * 0.5;
-        let oy = (height as f64 - side) * 0.5;
-        let corner = side * 0.26;
-        rounded_rect_path(cr, ox, oy, side, side, corner);
-        if is_dark {
-            cr.set_source_rgb(0.125, 0.125, 0.157);
-        } else {
-            cr.set_source_rgb(0.945, 0.949, 0.965);
-        }
-        let _ = cr.fill_preserve();
-        if is_dark {
-            cr.set_source_rgba(1.0, 1.0, 1.0, 0.10);
-        } else {
-            cr.set_source_rgba(0.0, 0.0, 0.0, 0.08);
-        }
-        cr.set_line_width(1.0);
-        let _ = cr.stroke();
-
-        let pad = (side * 0.09).max(2.0);
-        let gap = (side * 0.05).max(1.5);
-        let sub = ((side - pad * 2.0 - gap) * 0.5).max(8.0);
-        for (idx, (st, col)) in items.iter().enumerate() {
-            let gx = (idx % 2) as f64;
-            let gy = (idx / 2) as f64;
-            let tx = ox + pad + gx * (sub + gap);
-            let ty = oy + pad + gy * (sub + gap);
-            draw_bot_mascot(cr, st, col, tx, ty, sub, is_dark);
-        }
-    });
-    area
+    MiloCachedPaint::new(
+        size,
+        Box::new(move |_w, side, scale| cached_group_mosaic_texture(&items, side, scale, is_dark)),
+    )
 }
 
 struct EyeSpec {
@@ -477,9 +601,37 @@ pub fn draw_bot_mascot(
             eye = EyeSpec { cy: 50.0, spacing: 19.5, width: 8.2, height: 15.0, ..Default::default() };
         }
         "CHAMELEON_CURL" => {
+            // Render silhouette into an isolated group so DestOut tail spiral only punches out the mascot
+            cr.push_group();
+            let _ = cr.set_source(&grad);
             draw_superellipse(cr, 46.0, 56.0, 34.0, 29.0, 2.5);
-            draw_rounded_poly(cr, 0.24, &[28, 37, 53, 9, 58, 15, 68, 38]);
-            draw_oval(cr, 74.0, 74.0, 16.0, 16.0);
+            cr.move_to(28.0, 37.0);
+            cr.curve_to(32.0, 22.0, 41.0, 14.0, 53.0, 9.0);
+            cr.curve_to(57.0, 8.0, 59.0, 10.0, 58.0, 15.0);
+            cr.curve_to(57.0, 25.0, 63.0, 31.0, 68.0, 38.0);
+            cr.close_path();
+            let _ = cr.fill();
+            // Curled chameleon tail
+            cr.move_to(62.0, 62.0);
+            cr.curve_to(66.0, 52.0, 84.0, 49.0, 90.0, 64.0);
+            cr.curve_to(98.0, 83.0, 80.0, 96.0, 65.0, 90.0);
+            cr.curve_to(60.0, 88.0, 53.0, 84.0, 50.0, 81.0);
+            cr.close_path();
+            let _ = cr.fill();
+            // Punch out spiral notch
+            cr.set_operator(cairo::Operator::DestOut);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 1.0);
+            cr.move_to(79.0, 61.0);
+            cr.curve_to(86.0, 61.0, 88.0, 71.0, 83.0, 77.0);
+            cr.curve_to(80.0, 80.0, 74.0, 81.0, 72.0, 77.0);
+            cr.curve_to(70.0, 73.0, 74.0, 68.0, 78.0, 70.0);
+            cr.curve_to(81.0, 71.0, 82.0, 67.0, 78.0, 66.0);
+            cr.curve_to(75.0, 65.0, 76.0, 61.0, 79.0, 61.0);
+            cr.close_path();
+            let _ = cr.fill();
+            let _ = cr.pop_group_to_source();
+            cr.set_operator(cairo::Operator::Over);
+            let _ = cr.paint();
             eye = EyeSpec { cy: 52.0, spacing: 17.0, height: 16.0, cx: 46.0, ..Default::default() };
         }
         "TURTLE_SHELL" => {
@@ -496,9 +648,18 @@ pub fn draw_bot_mascot(
             eye = EyeSpec { cy: 53.0, spacing: 16.5, ..Default::default() };
         }
         "LADYBUG_DOT" => {
+            cr.push_group();
+            let _ = cr.set_source(&grad);
             draw_dome(cr, 23.0, 91.0, 10.0);
             draw_capsule_pair(cr, 34.0, 24.0, 8.0, 22.0, -29.0);
             draw_oval_pair(cr, 29.0, 15.0, 6.0, 6.0);
+            // Wing split notch matching BotAvatarView.swift
+            cr.set_operator(cairo::Operator::DestOut);
+            cr.set_source_rgba(0.0, 0.0, 0.0, 1.0);
+            draw_rounded_poly(cr, 0.34, &[44, 94, 48, 81, 52, 81, 56, 94]);
+            let _ = cr.pop_group_to_source();
+            cr.set_operator(cairo::Operator::Over);
+            let _ = cr.paint();
             eye = EyeSpec { cy: 53.0, spacing: 17.5, height: 16.5, ..Default::default() };
         }
         "SNAIL_COZY" => {
@@ -652,7 +813,11 @@ fn draw_polar_blob(cr: &cairo::Context, cx: f64, cy: f64, r: f64, lobes: usize, 
 
 fn draw_polar_blob_pair(cr: &cairo::Context, cx: f64, cy: f64, r: f64, lobes: usize, depth: f64, phase_deg: f64) {
     draw_polar_blob(cr, cx, cy, r, lobes, depth, phase_deg);
-    draw_polar_blob(cr, 100.0 - cx, cy, r, lobes, depth, 180.0 - phase_deg);
+    let _ = cr.save();
+    cr.translate(100.0, 0.0);
+    cr.scale(-1.0, 1.0);
+    draw_polar_blob(cr, cx, cy, r, lobes, depth, phase_deg);
+    let _ = cr.restore();
 }
 
 fn draw_rounded_poly(cr: &cairo::Context, rounding: f64, pts: &[i32]) {
@@ -696,4 +861,77 @@ fn draw_rounded_poly_pair(cr: &cairo::Context, rounding: f64, pts: &[i32]) {
         i += 2;
     }
     draw_rounded_poly(cr, rounding, &mirrored);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gtk4::prelude::TextureExt;
+
+    fn alpha_at(surface: &mut cairo::ImageSurface, x: usize, y: usize) -> u8 {
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().expect("surface data");
+        data[y * stride + x * 4 + 3]
+    }
+
+    #[test]
+    fn koala_ears_mirror_symmetrically_and_cutout_mascots_punch_transparent_notches() {
+        let size = 100;
+        // Koala ears (odd 7-lobe polar blob pair) must be horizontally symmetric around x = 50
+        let mut koala = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).unwrap();
+        {
+            let cr = cairo::Context::new(&koala).unwrap();
+            draw_bot_mascot(&cr, "KOALA_NAP", "#6366F1", 0.0, 0.0, size as f64, false);
+        }
+        let mut asym = 0usize;
+        for y in 20..68 {
+            for x in 5..30 {
+                let left = alpha_at(&mut koala, x, y) > 128;
+                let right = alpha_at(&mut koala, 99 - x, y) > 128;
+                if left != right {
+                    asym += 1;
+                }
+            }
+        }
+        assert!(
+            asym <= 12,
+            "KOALA_NAP ears should be horizontally symmetric (asym pixels = {asym})"
+        );
+
+        // Chameleon curled tail spiral notch around (78, 74) should be punched out (transparent)
+        let mut cham = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).unwrap();
+        {
+            let cr = cairo::Context::new(&cham).unwrap();
+            draw_bot_mascot(&cr, "CHAMELEON_CURL", "#059669", 0.0, 0.0, size as f64, false);
+        }
+        assert!(alpha_at(&mut cham, 46, 56) > 200, "Chameleon body filled");
+        assert!(alpha_at(&mut cham, 78, 74) < 32, "Chameleon tail spiral cutout punched");
+
+        // Ladybug bottom wing notch at (50, 88) should be punched out (transparent)
+        let mut bug = cairo::ImageSurface::create(cairo::Format::ARgb32, size, size).unwrap();
+        {
+            let cr = cairo::Context::new(&bug).unwrap();
+            draw_bot_mascot(&cr, "LADYBUG_DOT", "#E11D48", 0.0, 0.0, size as f64, false);
+        }
+        assert!(alpha_at(&mut bug, 50, 60) > 200, "Ladybug body filled");
+        assert!(alpha_at(&mut bug, 50, 88) < 32, "Ladybug wing notch punched");
+    }
+
+    #[test]
+    fn cached_bot_avatar_textures_reuse_entries_and_respect_hidpi_scale() {
+        let a1 = cached_bot_avatar_texture("WISE_OWL", "#171922", 32, 1, false)
+            .expect("1x owl avatar");
+        let a1_hit = cached_bot_avatar_texture("WISE_OWL", "#171922", 32, 1, false)
+            .expect("cached 1x owl avatar");
+        assert_eq!(a1, a1_hit);
+        assert_eq!(a1.width(), 32);
+        assert_eq!(a1.height(), 32);
+
+        let a2 = cached_bot_avatar_texture("WISE_OWL", "#171922", 32, 2, true)
+            .expect("2x dark owl avatar");
+        assert_eq!(a2.width(), 64);
+        assert_eq!(a2.height(), 64);
+        assert_ne!(a1, a2);
+    }
 }

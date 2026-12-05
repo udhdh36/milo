@@ -396,14 +396,14 @@ func (e *Engine) executeSubagentFollowUp(
 		finalText = fmt.Sprintf("子代理执行失败：%v", res.Error)
 	}
 
-	tokUsed := res.InputTokens + res.OutputTokens
-	if tokUsed == 0 && len(finalText) > 0 {
-		tokUsed = (len(prompt) + len(finalText)) / 4
-	}
-	e.store.RecordUsage(tokUsed, false, false)
+	recordRunTokenUsage(e.store, res, "", "", prompt, finalText, false)
 
 	isRepo := gitops.IsGitRepo(workdir)
-	diffFiles, addN, delN := gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+	var diffFiles []proto.ProjectDiffFile
+	var addN, delN int
+	if !child.PlanMode && child.Permission != "READ_ONLY" && isRepo {
+		diffFiles, addN, delN = gitops.ComputeDualDiffs(context.Background(), workdir, preTree)
+	}
 
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {

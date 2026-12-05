@@ -25,11 +25,19 @@ import (
 )
 
 func lookupShell() (bin string, flag string) {
-	for _, sh := range []string{"zsh", "bash", "sh"} {
-		if p, err := exec.LookPath(sh); err == nil {
-			if sh == "zsh" || sh == "bash" {
-				return p, "-lc"
+	if envShell := strings.TrimSpace(os.Getenv("SHELL")); envShell != "" {
+		base := strings.ToLower(filepath.Base(envShell))
+		if base == "bash" || base == "zsh" || base == "sh" || base == "dash" {
+			if st, err := os.Stat(envShell); err == nil && !st.IsDir() && (st.Mode()&0o111) != 0 {
+				return envShell, "-c"
 			}
+		}
+	}
+	for _, sh := range []string{"bash", "zsh", "sh"} {
+		if p := providers.FindBinary(sh); p != "" {
+			return p, "-c"
+		}
+		if p, err := exec.LookPath(sh); err == nil {
 			return p, "-c"
 		}
 	}
@@ -134,10 +142,14 @@ func (e *Engine) DiscoverWorkspaceScripts(rawDir string) []proto.WorkspaceScript
 		}
 	}
 
-	// 3. go.mod / Package.swift / gradlew heuristics
+	// 3. go.mod / Cargo.toml / Package.swift / gradlew heuristics
 	if _, err := os.Stat(filepath.Join(dir, "go.mod")); err == nil {
 		addScript("go_test", "go test", "go test ./...", "test")
 		addScript("go_build", "go build", "go build ./...", "build")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "Cargo.toml")); err == nil {
+		addScript("cargo_test", "cargo test", "cargo test", "test")
+		addScript("cargo_build", "cargo build", "cargo build", "build")
 	}
 	if _, err := os.Stat(filepath.Join(dir, "Package.swift")); err == nil {
 		addScript("swift_test", "swift test", "swift test", "test")
@@ -385,11 +397,7 @@ func (e *Engine) RunQuickLLM(ctx context.Context, task, input, targetLang, provi
 	if res.Error != nil && strings.TrimSpace(res.FullText) == "" {
 		return "", res.ProviderUsed, res.Error
 	}
-	toks := res.InputTokens + res.OutputTokens
-	if toks == 0 {
-		toks = (len(prompt) + len(res.FullText)) / 4
-	}
-	e.store.RecordUsage(toks, false, false)
+	recordRunTokenUsage(e.store, res, providerName, modelName, prompt, res.FullText, false)
 	return res.FullText, res.ProviderUsed, nil
 }
 

@@ -6,12 +6,10 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.graphics.ColorUtils
 import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.DiffUtil
@@ -22,6 +20,8 @@ import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloSwitchView
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -33,6 +33,7 @@ import com.nexusai.app.model.ScheduledTaskItem
 import com.nexusai.app.model.TaskRepeatCadence
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.components.AnchoredPopover
+import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
 
 private enum class TaskFilter(private val labelZh: String, private val labelEn: String) {
@@ -231,14 +232,14 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 activeFilter = TaskFilter.ALL
             }
             val created = AppStore.createScheduledTask(title, prompt, cadence, timeLabel, targetSessionId)
-            Toast.makeText(context, L("已创建定时任务「${created.title}」", "Created scheduled task \"${created.title}\""), Toast.LENGTH_SHORT).show()
+            MiloToast.show(context, L("已创建定时任务「${created.title}」", "Created scheduled task \"${created.title}\""))
         }
     }
 
     private fun openEditTaskModal(task: ScheduledTaskItem) {
         MonochromeDialog.showScheduledTaskEditor(context, existing = task) { title, prompt, cadence, timeLabel, targetSessionId ->
             AppStore.updateScheduledTask(task.id, title, prompt, cadence, timeLabel, targetSessionId)
-            Toast.makeText(context, L("已保存定时任务", "Scheduled task saved"), Toast.LENGTH_SHORT).show()
+            MiloToast.show(context, L("已保存定时任务", "Scheduled task saved"))
         }
     }
 
@@ -256,30 +257,26 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
             if (boundSess != null) {
                 add(
                     SessionContextMenu.MenuActionItem(icon = AppIcon.CHAT, label = L("打开对话", "Open Chat")) {
-                        HapticsEngine.selectionTick(anchor)
                         AppStore.selectSession(task.sessionId)
                     },
                 )
             } else if (archivedSess != null) {
                 add(
                     SessionContextMenu.MenuActionItem(icon = AppIcon.ARCHIVE, label = L("恢复并打开对话", "Restore & Open Chat")) {
-                        HapticsEngine.confirmAction(anchor)
                         AppStore.toggleSessionArchived(archivedSess.id)
                         AppStore.selectSession(archivedSess.id)
-                        Toast.makeText(context, L("已恢复「${archivedSess.title}」", "Restored \"${archivedSess.title}\""), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("已恢复「${archivedSess.title}」", "Restored \"${archivedSess.title}\""))
                     },
                 )
             }
             add(
                 SessionContextMenu.MenuActionItem(icon = AppIcon.PLAY, label = L("立即运行", "Run Now")) {
-                    HapticsEngine.confirmAction(anchor)
                     AppStore.runScheduledTaskNow(task.id)
-                    Toast.makeText(context, L("已在对话中执行「${task.title}」", "Running \"${task.title}\" in chat"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(context, L("已在对话中执行「${task.title}」", "Running \"${task.title}\" in chat"))
                 },
             )
             add(
                 SessionContextMenu.MenuActionItem(icon = AppIcon.EDIT, label = L("编辑定时任务", "Edit Scheduled Task")) {
-                    HapticsEngine.selectionTick(anchor)
                     openEditTaskModal(task)
                 },
             )
@@ -288,17 +285,15 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                     icon = if (task.isEnabled) AppIcon.PAUSE else AppIcon.PLAY,
                     label = if (task.isEnabled) L("暂停任务", "Pause Task") else L("启用任务", "Enable Task"),
                 ) {
-                    HapticsEngine.confirmAction(anchor)
                     val enabled = AppStore.toggleScheduledTask(task.id)
-                    Toast.makeText(
+                    MiloToast.show(
                         context,
                         if (enabled) {
                             L("已启用「${task.title}」", "Enabled \"${task.title}\"")
                         } else {
                             L("已暂停「${task.title}」", "Paused \"${task.title}\"")
                         },
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    )
                 },
             )
             add(
@@ -319,7 +314,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                         confirmLabel = L("删除任务", "Delete Task"),
                     ) {
                         AppStore.deleteScheduledTask(task.id)
-                        Toast.makeText(context, L("已删除定时任务", "Scheduled task deleted"), Toast.LENGTH_SHORT).show()
+                        MiloToast.show(context, L("已删除定时任务", "Scheduled task deleted"))
                     }
                 },
             )
@@ -415,7 +410,6 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                         )
                         setPadding(dp(12f), dp(6.5f), dp(12f), dp(6.5f))
                         setOnClickListener {
-                            HapticsEngine.selectionTick(it)
                             activeFilter = filter
                             refresh()
                         }
@@ -452,10 +446,10 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 maxLines = 1
                 ellipsize = TextUtils.TruncateAt.END
             }
-            private val toggleTrack = FrameLayout(context)
-            private val toggleThumb = View(context)
+            private val toggleSwitch = MiloSwitchView(context)
             private val moreIcon = ImageView(context)
             private val moreBtn = FrameLayout(context).apply {
+                contentDescription = L("更多操作", "More options")
                 addView(moreIcon, FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER))
             }
 
@@ -470,7 +464,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
             private val boundSessionBar = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10f), dp(7.5f), dp(8f), dp(7.5f))
+                setPadding(0, dp(4f), dp(4f), dp(4f))
             }
             private val boundSessionIcon = ImageView(context)
             private val boundSessionLabel = TextView(context).apply {
@@ -527,14 +521,8 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 headerRow.addView(clockBadge, LinearLayout.LayoutParams(dp(28f), dp(28f)).apply { marginEnd = dp(10f) })
                 headerRow.addView(titleView, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
 
-                toggleTrack.addView(
-                    toggleThumb,
-                    FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.START or Gravity.CENTER_VERTICAL).apply {
-                        marginStart = dp(3f)
-                    },
-                )
-                headerRow.addView(toggleTrack, LinearLayout.LayoutParams(dp(42f), dp(24f)).apply { marginStart = dp(8f) })
-                headerRow.addView(moreBtn, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { marginStart = dp(2f) })
+                headerRow.addView(toggleSwitch, LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginStart = dp(8f) })
+                headerRow.addView(moreBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginStart = dp(2f) })
 
                 card.addView(headerRow)
                 card.addView(
@@ -614,11 +602,11 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 val p = AppStore.palette
                 val task = row.task
                 val baseFill = p.bgSurface
-                val pressedFill = if (p.isDark) 0xFF252630.toInt() else 0xFFEAEBF0.toInt()
+                val pressedFill = if (p.isDark) 0xFF323232.toInt() else 0xFFEBEBEB.toInt()
                 val strokeWidth = dp(0.5f).coerceAtLeast(1)
                 val cardBg: GradientDrawable = roundedBg(
                     fillColor = baseFill,
-                    radiusPx = dpF(18f),
+                    radiusPx = dpF(MiloRadius.LG),
                     strokeWidthPx = strokeWidth,
                     strokeColor = p.border,
                 )
@@ -643,29 +631,14 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 titleView.text = task.title
                 titleView.setTextColor(if (task.isEnabled) p.textPrimary else p.textSecondary)
 
-                toggleTrack.background = roundedBg(
-                    fillColor = if (task.isEnabled) p.accent else p.bgElevated,
-                    radiusPx = dpF(12f),
-                    strokeWidthPx = if (task.isEnabled) 0 else strokeWidth,
-                    strokeColor = p.borderStrong,
-                )
-                toggleThumb.background = roundedBg(
-                    fillColor = if (task.isEnabled) p.onAccent else p.textMuted,
-                    radiusPx = dpF(9f),
-                )
-                val thumbShift = if (task.isEnabled) dpF(18f) else 0f
                 val shouldAnimateToggle = boundTaskId == task.id && boundEnabled != null && boundEnabled != task.isEnabled
                 boundTaskId = task.id
                 boundEnabled = task.isEnabled
-                toggleThumb.animate().cancel()
-                if (shouldAnimateToggle) {
-                    toggleThumb.animate()
-                        .translationX(thumbShift)
-                        .setDuration(150L)
-                        .setInterpolator(DecelerateInterpolator(1.6f))
-                        .start()
-                } else {
-                    toggleThumb.translationX = thumbShift
+                toggleSwitch.contentDescription = task.title
+                toggleSwitch.onCheckedChange = null
+                toggleSwitch.bind(task.isEnabled, p, animate = shouldAnimateToggle)
+                toggleSwitch.onCheckedChange = {
+                    AppStore.toggleScheduledTask(task.id)
                 }
 
                 moreIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_VERTICAL, p.textMuted, dpF(1.8f)))
@@ -673,7 +646,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 promptView.text = task.prompt
                 promptView.setTextColor(p.textSecondary)
 
-                boundSessionBar.background = roundedBg(p.bgElevated, dpF(11f), strokeWidth, p.border)
+                boundSessionBar.background = null
                 if (row.boundSessionTitle != null) {
                     val iconType = if (row.boundProjectName != null) AppIcon.FOLDER else AppIcon.CHAT
                     boundSessionIcon.setImageDrawable(AppIconDrawable(iconType, p.textSecondary, dpF(1.75f)))
@@ -683,34 +656,28 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                     boundSessionArrow.visibility = View.VISIBLE
                     boundSessionArrow.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.textMuted, dpF(1.8f)))
                     boundSessionBar.setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         AppStore.selectSession(task.sessionId)
                     }
                 } else if (row.boundArchivedSessionTitle != null) {
                     boundSessionIcon.setImageDrawable(AppIconDrawable(AppIcon.ARCHIVE, p.textMuted, dpF(1.75f)))
                     boundSessionLabel.text = L(
-                        "所属对话「${row.boundArchivedSessionTitle}」已归档 · 轻触恢复",
-                        "Chat \"${row.boundArchivedSessionTitle}\" is archived · Tap to restore",
+                        "已归档 · ${row.boundArchivedSessionTitle}",
+                        "Archived · ${row.boundArchivedSessionTitle}",
                     )
                     boundSessionLabel.setTextColor(p.textSecondary)
                     boundSessionArrow.visibility = View.VISIBLE
                     boundSessionArrow.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.textMuted, dpF(1.8f)))
                     boundSessionBar.setOnClickListener {
-                        HapticsEngine.confirmAction(it)
                         AppStore.toggleSessionArchived(task.sessionId)
                         AppStore.selectSession(task.sessionId)
-                        Toast.makeText(
+                        MiloToast.show(
                             context,
                             L("已恢复「${row.boundArchivedSessionTitle}」", "Restored \"${row.boundArchivedSessionTitle}\""),
-                            Toast.LENGTH_SHORT,
-                        ).show()
+                        )
                     }
                 } else {
                     boundSessionIcon.setImageDrawable(AppIconDrawable(AppIcon.CHAT, p.textMuted, dpF(1.75f)))
-                    boundSessionLabel.text = L(
-                        "原对话已删除 · 立即运行将新建对话",
-                        "Original chat deleted · Run Now creates a new chat",
-                    )
+                    boundSessionLabel.text = L("原对话已删除", "Original chat deleted")
                     boundSessionLabel.setTextColor(p.textMuted)
                     boundSessionArrow.visibility = View.GONE
                     boundSessionBar.setOnClickListener { openEditTaskModal(task) }
@@ -749,15 +716,9 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                     lastRunView.setTextColor(p.textMuted)
                 }
 
-                toggleTrack.setOnClickListener {
-                    HapticsEngine.selectionTick(it)
-                    AppStore.toggleScheduledTask(task.id)
-                }
-
                 runNowBtn.setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     AppStore.runScheduledTaskNow(task.id)
-                    Toast.makeText(context, L("已在对话中执行「${task.title}」", "Running \"${task.title}\" in chat"), Toast.LENGTH_SHORT).show()
+                    MiloToast.show(context, L("已在对话中执行「${task.title}」", "Running \"${task.title}\" in chat"))
                 }
 
                 fun openCardMenu(
@@ -794,7 +755,6 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 }
 
                 moreBtn.setOnClickListener { btn ->
-                    HapticsEngine.selectionTick(btn)
                     openCardMenu(anchor = btn, rawX = null, rawY = null, isLongPress = false)
                 }
 
@@ -821,7 +781,6 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 gravity = Gravity.CENTER
                 setPadding(dp(16f), dp(9.5f), dp(16f), dp(9.5f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     openCreateTaskModal()
                 }
             }

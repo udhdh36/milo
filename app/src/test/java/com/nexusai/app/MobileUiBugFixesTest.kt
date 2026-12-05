@@ -296,6 +296,56 @@ class MobileUiBugFixesTest {
                 supportedModes = listOf(DisplayModeCandidate(1, 1080, 2400, 60.0f)),
             ),
         )
+
+        val spec120 = DisplayRefreshRateHelper.selectPreferredHighRefreshSpec(
+            currentPhysicalWidth = 1440,
+            currentPhysicalHeight = 3120,
+            currentRefreshRate = 60.0f,
+            currentModeId = 1,
+            supportedModes = modes,
+        )
+        assertEquals(3, spec120?.modeId)
+        assertEquals(120.0f, spec120?.refreshRate)
+    }
+
+    @Test
+    fun allAndroidAnimationLoopsAndSubWindowsEnforce120Hz() {
+        val repoRoot = listOf(java.io.File("."), java.io.File(".."))
+            .first { java.io.File(it, "app/src/main/java/com/nexusai/app/MainActivity.kt").isFile }
+
+        fun readSrc(rel: String): String = java.io.File(repoRoot, rel).readText()
+
+        // 1. LiveBrowserProgressBar must be driven by Choreographer (120Hz), never 32ms/24ms postDelayed
+        val browserSrc = readSrc("app/src/main/java/com/nexusai/app/ui/bot/LiveBrowserTakeoverSheet.kt")
+        assertTrue(browserSrc.contains("class LiveBrowserProgressBar(context: Context) : View(context), Choreographer.FrameCallback"))
+        assertFalse(browserSrc.contains("postDelayed(this, 32L)"))
+        assertFalse(browserSrc.contains("postDelayed(this, 24L)"))
+
+        // 2. Choreographer avatar loops must use 120Hz first-frame dt fallback (never 1f / 60f)
+        for (rel in listOf(
+            "app/src/main/java/com/nexusai/app/ui/bot/BotTabView.kt",
+            "app/src/main/java/com/nexusai/app/ui/bot/BotProfileView.kt",
+            "app/src/main/java/com/nexusai/app/ui/bot/BotChatDetailView.kt",
+        )) {
+            val src = readSrc(rel)
+            assertFalse("$rel must not use 60Hz first-frame dt fallback", src.contains("1f / 60f"))
+            assertTrue("$rel must use 120Hz first-frame dt fallback", src.contains("1f / 120f"))
+        }
+
+        // 3. Every secondary Window / Dialog / Overlay must apply peak 120Hz refresh rate so LTPO never drops to 60Hz
+        for (rel in listOf(
+            "app/src/main/java/com/nexusai/app/MainActivity.kt",
+            "app/src/main/java/com/nexusai/app/ui/components/HostSwitchProgressOverlay.kt",
+            "app/src/main/java/com/nexusai/app/ui/components/MiloToast.kt",
+            "app/src/main/java/com/nexusai/app/ui/components/MonochromeDialog.kt",
+            "app/src/main/java/com/nexusai/app/ui/bot/BotSheets.kt",
+            "app/src/main/java/com/nexusai/app/ui/bot/LiveBrowserTakeoverSheet.kt",
+            "app/src/main/java/com/nexusai/app/core/AttachmentMediaPreview.kt",
+            "app/src/main/java/com/nexusai/app/ui/chat/ForkSessionSheet.kt",
+        )) {
+            val src = readSrc(rel)
+            assertTrue("$rel must request peak 120Hz refresh rate", src.contains("DisplayRefreshRateHelper.applyPeakRefreshRate"))
+        }
     }
 
     @Test
@@ -647,6 +697,144 @@ class MobileUiBugFixesTest {
     }
 
     @Test
+    fun chatAndBotEntryScrollRulesAlwaysPinToBottomUnlessTargetJumpOrUserScrolledUp() {
+        // 1) Switching session/bot/topic/side-chat MUST pin to bottom even if user was detached before
+        assertTrue(
+            ChatScrollMath.shouldFullPinToBottomOnBind(
+                itemCount = 24,
+                hasTargetJump = false,
+                contextChanged = true,
+                forceEntryPin = false,
+                previousItemCount = 40,
+                countGrew = false,
+                lastItemIsFromUser = false,
+                isFreshEmptyPlaceholder = false,
+                userDetachedFromBottom = true,
+            ),
+        )
+
+        // 2) Re-entering the same pushed conversation / bot chat MUST pin to bottom
+        assertTrue(
+            ChatScrollMath.shouldFullPinToBottomOnBind(
+                itemCount = 12,
+                hasTargetJump = false,
+                contextChanged = false,
+                forceEntryPin = true,
+                previousItemCount = 12,
+                countGrew = false,
+                lastItemIsFromUser = false,
+                isFreshEmptyPlaceholder = false,
+                userDetachedFromBottom = true,
+            ),
+        )
+
+        // 3) Cold-start / remote snapshot arrival populating 0 -> N messages MUST full-pin to bottom
+        //    (previously fell into anchored follow with null anchor and got stuck at index 0!)
+        assertTrue(
+            ChatScrollMath.shouldFullPinToBottomOnBind(
+                itemCount = 18,
+                hasTargetJump = false,
+                contextChanged = false,
+                forceEntryPin = false,
+                previousItemCount = 0,
+                countGrew = true,
+                lastItemIsFromUser = false,
+                isFreshEmptyPlaceholder = false,
+                userDetachedFromBottom = false,
+            ),
+        )
+
+        // 4) Explicit target message jump (search hit / quote jump) MUST NOT be overridden by bottom pin
+        assertFalse(
+            ChatScrollMath.shouldFullPinToBottomOnBind(
+                itemCount = 24,
+                hasTargetJump = true,
+                contextChanged = true,
+                forceEntryPin = true,
+                previousItemCount = 0,
+                countGrew = true,
+                lastItemIsFromUser = true,
+                isFreshEmptyPlaceholder = false,
+                userDetachedFromBottom = false,
+            ),
+        )
+
+        // 5) Background delta / streaming chunk while user intentionally scrolled up MUST NOT yank to bottom
+        assertFalse(
+            ChatScrollMath.shouldFullPinToBottomOnBind(
+                itemCount = 18,
+                hasTargetJump = false,
+                contextChanged = false,
+                forceEntryPin = false,
+                previousItemCount = 18,
+                countGrew = false,
+                lastItemIsFromUser = false,
+                isFreshEmptyPlaceholder = false,
+                userDetachedFromBottom = true,
+            ),
+        )
+
+        // 6) Top-chrome layout listener guard: NEVER reset scroll to (0, 0) while unlaid-out or bottom-pinning
+        assertFalse(
+            ChatScrollMath.shouldResetTopChromeScroll(
+                hasActiveBottomPin = true,
+                laidOutChildCount = 0,
+                itemCount = 20,
+                canScrollUp = false,
+                canScrollDown = false,
+            ),
+        )
+        assertFalse(
+            ChatScrollMath.shouldResetTopChromeScroll(
+                hasActiveBottomPin = false,
+                laidOutChildCount = 0,
+                itemCount = 20,
+                canScrollUp = false,
+                canScrollDown = false,
+            ),
+        )
+        assertTrue(
+            ChatScrollMath.shouldResetTopChromeScroll(
+                hasActiveBottomPin = false,
+                laidOutChildCount = 2,
+                itemCount = 2,
+                canScrollUp = false,
+                canScrollDown = false,
+            ),
+        )
+    }
+
+    @Test
+    fun appStoreEntryScrollSeqTracksExplicitSessionAndBotEntriesWithoutBreakingJump() {
+        val beforeSessSeq = AppStore.sessionEntryScrollSeq
+        val sess = AppStore.activeSession()
+        AppStore.selectSession(sess.id)
+        assertTrue(
+            "Explicitly selecting even the active session should advance sessionEntryScrollSeq",
+            AppStore.sessionEntryScrollSeq > beforeSessSeq,
+        )
+
+        val conv = AppStore.botConversations.firstOrNull()
+        if (conv != null) {
+            val beforeBotSeq = AppStore.botEntryScrollSeq
+            AppStore.openBotConversation(conv.id)
+            assertTrue(
+                "Opening a bot conversation without target bubble jump should advance botEntryScrollSeq",
+                AppStore.botEntryScrollSeq > beforeBotSeq,
+            )
+
+            val seqBeforeJump = AppStore.botEntryScrollSeq
+            AppStore.openBotConversation(conv.id, highlightBubbleId = "b_target_hit")
+            assertEquals(
+                "Opening a bot conversation with highlightBubbleId must not bump botEntryScrollSeq",
+                seqBeforeJump,
+                AppStore.botEntryScrollSeq,
+            )
+            AppStore.consumePendingBotJumpBubbleId(conv.id)
+        }
+    }
+
+    @Test
     fun modelAcceptedHapticTriggersOnlyOnGenuineNonErrorModelActivity() {
         val emptyPlaceholder = ChatMessage(
             id = "a_wait",
@@ -731,6 +919,7 @@ class MobileUiBugFixesTest {
     fun followSystemThemeTracksUiModeConfigAndNotifiesSubscribers() {
         val savedMode = AppStore.themeMode
         val savedSysDark = AppStore.systemDarkActive
+        val savedHasSynced = AppStore.hasSyncedSystemDark
         var notifications = 0
         val unsub = AppStore.subscribe { notifications++ }
         try {
@@ -745,7 +934,7 @@ class MobileUiBugFixesTest {
             assertFalse(AppStore.isNightModeConfig(android.content.res.Configuration.UI_MODE_NIGHT_NO))
             assertFalse(AppStore.isNightModeConfig(android.content.res.Configuration.UI_MODE_NIGHT_UNDEFINED))
 
-            AppStore.syncSystemDarkMode(false)
+            AppStore.resetSystemDarkSyncForTests(systemDark = false, hasSynced = true)
             AppStore.setThemeMode(ThemeMode.SYSTEM)
             assertFalse(AppStore.isDarkMode)
             assertFalse(AppStore.palette.isDark)
@@ -767,39 +956,80 @@ class MobileUiBugFixesTest {
             assertFalse(AppStore.palette.isDark)
             assertEquals(2, notifications)
 
-            // Manual DARK ignores OS transitions for isDarkMode & does not spam subscribers,
-            // while still recording latest OS state for when user returns to SYSTEM
+            // Temporary manual DARK while OS is Light: holds while OS stays Light,
+            // then OS switching Light -> Dark has highest priority and reclaims ThemeMode.SYSTEM.
             AppStore.setThemeMode(ThemeMode.DARK)
+            assertEquals(false, AppStore.themeOverrideSystemIsDark)
             notifications = 0
-            AppStore.syncSystemDarkMode(true)
-            assertTrue(AppStore.isDarkMode)
-            assertEquals(0, notifications)
             AppStore.syncSystemDarkMode(false)
+            assertEquals(ThemeMode.DARK, AppStore.themeMode)
             assertTrue(AppStore.isDarkMode)
             assertEquals(0, notifications)
 
-            // Switching back to SYSTEM immediately adopts cached OS light mode
-            AppStore.setThemeMode(ThemeMode.SYSTEM)
+            AppStore.syncSystemDarkMode(true)
+            assertEquals(ThemeMode.SYSTEM, AppStore.themeMode)
+            assertEquals(null, AppStore.themeOverrideSystemIsDark)
+            assertTrue(AppStore.isDarkMode)
+            assertEquals(1, notifications)
+
+            // Subsequent OS switch Dark -> Light immediately flips to light
+            AppStore.syncSystemDarkMode(false)
+            assertEquals(ThemeMode.SYSTEM, AppStore.themeMode)
+            assertFalse(AppStore.isDarkMode)
+            assertEquals(2, notifications)
+
+            // Temporary manual LIGHT while OS is Dark -> OS switch Dark -> Light reclaims SYSTEM
+            AppStore.syncSystemDarkMode(true)
+            AppStore.setThemeMode(ThemeMode.LIGHT)
+            assertEquals(true, AppStore.themeOverrideSystemIsDark)
+            assertFalse(AppStore.isDarkMode)
+            AppStore.syncSystemDarkMode(false)
+            assertEquals(ThemeMode.SYSTEM, AppStore.themeMode)
             assertFalse(AppStore.isDarkMode)
 
-            // toggleDarkMode from SYSTEM(dark) switches to LIGHT
+            // toggleDarkMode from SYSTEM(dark) switches to LIGHT;
+            // toggling back to Dark (matching OS) automatically returns to ThemeMode.SYSTEM.
             AppStore.syncSystemDarkMode(true)
             assertTrue(AppStore.isDarkMode)
             AppStore.toggleDarkMode()
             assertEquals(ThemeMode.LIGHT, AppStore.themeMode)
+            assertEquals(true, AppStore.themeOverrideSystemIsDark)
             assertFalse(AppStore.isDarkMode)
+            AppStore.toggleDarkMode()
+            assertEquals(ThemeMode.SYSTEM, AppStore.themeMode)
+            assertEquals(null, AppStore.themeOverrideSystemIsDark)
+            assertTrue(AppStore.isDarkMode)
 
-            // ChatPersistence preserves ThemeMode.SYSTEM across save/load
+            // ChatPersistence v13 preserves ThemeMode.SYSTEM and themeOverrideSystemIsDark,
+            // and restorePersistedChatState reclaims stale manual overrides when OS changed offline.
             val baos = ByteArrayOutputStream()
             ChatPersistence.saveToStream(
                 out = baos,
-                snap = ChatPersistence.captureCurrentSnapshot().copy(themeMode = ThemeMode.SYSTEM),
+                snap = ChatPersistence.captureCurrentSnapshot().copy(
+                    themeMode = ThemeMode.LIGHT,
+                    themeOverrideSystemIsDark = true,
+                ),
             )
             val reloaded = ChatPersistence.loadFromStream(ByteArrayInputStream(baos.toByteArray()))!!
-            assertEquals(ThemeMode.SYSTEM, reloaded.themeMode)
+            assertEquals(ThemeMode.LIGHT, reloaded.themeMode)
+            assertEquals(true, reloaded.themeOverrideSystemIsDark)
+
+            // Simulate cold start after OS changed from dark(true) -> light(false) while closed
+            AppStore.resetSystemDarkSyncForTests(systemDark = false, hasSynced = true)
+            AppStore.restorePersistedChatState(reloaded)
+            assertEquals(ThemeMode.SYSTEM, AppStore.themeMode)
+            assertEquals(null, AppStore.themeOverrideSystemIsDark)
+            assertFalse(AppStore.isDarkMode)
+
+            // Simulate cold start while OS is still dark(true) -> manual LIGHT is preserved until OS changes
+            AppStore.resetSystemDarkSyncForTests(systemDark = true, hasSynced = true)
+            AppStore.restorePersistedChatState(reloaded)
+            assertEquals(ThemeMode.LIGHT, AppStore.themeMode)
+            assertEquals(true, AppStore.themeOverrideSystemIsDark)
+            assertFalse(AppStore.isDarkMode)
         } finally {
             unsub()
-            AppStore.syncSystemDarkMode(savedSysDark)
+            AppStore.resetSystemDarkSyncForTests(systemDark = savedSysDark, hasSynced = savedHasSynced)
             AppStore.setThemeMode(savedMode)
         }
     }

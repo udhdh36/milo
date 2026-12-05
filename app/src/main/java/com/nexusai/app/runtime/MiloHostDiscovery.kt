@@ -155,21 +155,97 @@ object MiloHostDiscovery {
         return host.startsWith("fe80:")
     }
 
+    fun isCellularOnlyNoWifi(): Boolean {
+        val ctx = appContext ?: return false
+        val cm = runCatching { ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
+            ?: return false
+        val activeNet = runCatching { cm.activeNetwork }.getOrNull() ?: return false
+        val activeCaps = runCatching { cm.getNetworkCapabilities(activeNet) }.getOrNull() ?: return false
+        if (activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        ) {
+            return false
+        }
+        // Double-check no physical Wi-Fi network is simultaneously up (e.g. while VPN is active over Wi-Fi).
+        if (findActiveWifiNetwork() != null) return false
+        return activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+    }
+
+    fun hasActiveVpnNetwork(): Boolean {
+        val ctx = appContext ?: return false
+        val cm = runCatching { ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager }.getOrNull()
+            ?: return false
+        val activeNet = runCatching { cm.activeNetwork }.getOrNull()
+        val activeCaps = activeNet?.let { runCatching { cm.getNetworkCapabilities(it) }.getOrNull() }
+        if (activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) return true
+        @Suppress("DEPRECATION")
+        return runCatching {
+            cm.allNetworks.any { net ->
+                cm.getNetworkCapabilities(net)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+            }
+        }.getOrDefault(false)
+    }
+
     /**
      * Attempts to connect a TCP socket bound directly to the physical Wi-Fi Network (`wlan0`),
      * so bypassable Android VPN apps (Clash/Mihomo/Sing-box `tun0`) do not hijack local LAN traffic
      * onto an overseas exit node. Returns null on failure so caller transparently falls back.
      */
     fun openLanBoundTcpSocket(host: String, port: Int, timeoutMs: Int): Socket? {
-        if (!isPhysicalLanHost(host)) return null
-        val wifiNet = findActiveWifiNetwork() ?: return null
+        return openSmartTcpSocket(host, port, timeoutMs, fallbackToUnbound = false)
+    }
+
+    /**
+     * Opens a TCP socket with single-budget timeout handling so unreachable RFC1918 LAN IPs
+     * never suffer double (wlan0-bound + unbound) timeouts, while still bypassing consumer VPNs
+     * when physical Wi-Fi is available and honoring corporate RFC1918 VPNs within the same timeout budget.
+     */
+    fun openSmartTcpSocket(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+        fallbackToUnbound: Boolean = true,
+        useNoProxyForLocal: Boolean = true,
+    ): Socket? {
+        val isLan = isPhysicalLanHost(host)
+        val deadlineNs = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
+        if (isLan) {
+            val wifiNet = findActiveWifiNetwork()
+            if (wifiNet != null) {
+                var sock: Socket? = null
+                var bindSucceeded = false
+                try {
+                    sock = Socket(Proxy.NO_PROXY)
+                    wifiNet.bindSocket(sock)
+                    bindSucceeded = true
+                    sock.tcpNoDelay = true
+                    sock.soTimeout = timeoutMs
+                    sock.connect(InetSocketAddress(host, port), timeoutMs)
+                    return sock
+                } catch (_: Throwable) {
+                    runCatching { sock?.close() }
+                }
+                if (!fallbackToUnbound) return null
+                // If wlan0 itself failed and no VPN is active, an unbound connect would only re-timeout on wlan0.
+                if (bindSucceeded && !hasActiveVpnNetwork()) return null
+            } else if (!fallbackToUnbound) {
+                return null
+            } else if (isCellularOnlyNoWifi() && !hasActiveVpnNetwork()) {
+                // Physical RFC1918 LAN IPs cannot be reached on pure cellular without a VPN.
+                return null
+            }
+        } else if (!fallbackToUnbound) {
+            return null
+        }
+
+        val remainingMs = ((deadlineNs - System.nanoTime()) / 1_000_000L).toInt()
+        if (remainingMs < 120) return null
         var sock: Socket? = null
         return try {
-            sock = Socket(Proxy.NO_PROXY)
-            wifiNet.bindSocket(sock)
+            sock = if (useNoProxyForLocal && isPrivateOrLocalHost(host)) Socket(Proxy.NO_PROXY) else Socket()
             sock.tcpNoDelay = true
-            sock.soTimeout = timeoutMs
-            sock.connect(InetSocketAddress(host, port), timeoutMs)
+            sock.soTimeout = remainingMs
+            sock.connect(InetSocketAddress(host, port), remainingMs)
             sock
         } catch (_: Throwable) {
             runCatching { sock?.close() }
@@ -264,8 +340,16 @@ object MiloHostDiscovery {
         }
     }
 
-    fun scanUDP(timeoutMs: Int = 550, ports: IntArray = intArrayOf(8787, 8788)): List<String> {
+    fun scanUDP(
+        timeoutMs: Int = 550,
+        ports: IntArray = intArrayOf(8787, 8788),
+        expectedServerId: String = "",
+        earlyExitOnFirstMatch: Boolean = expectedServerId.isNotBlank(),
+        onEndpointDiscovered: ((String) -> Unit)? = null,
+    ): List<String> {
+        if (isCellularOnlyNoWifi()) return emptyList()
         val found = linkedSetOf<String>()
+        val expectedClean = expectedServerId.trim()
         runCatching {
             DatagramSocket().use { sock ->
                 findActiveWifiNetwork()?.let { wifiNet -> runCatching { wifiNet.bindSocket(sock) } }
@@ -293,7 +377,8 @@ object MiloHostDiscovery {
                     }
                 }
 
-                val deadline = System.currentTimeMillis() + timeoutMs
+                var deadline = System.currentTimeMillis() + timeoutMs
+                var narrowedAfterFirstHit = false
                 val buf = ByteArray(4096)
                 while (System.currentTimeMillis() < deadline) {
                     val left = (deadline - System.currentTimeMillis()).toInt().coerceAtLeast(10)
@@ -303,13 +388,14 @@ object MiloHostDiscovery {
                         sock.receive(pkt)
                         val msg = String(pkt.data, pkt.offset, pkt.length, Charsets.UTF_8)
                         val json = JSONObject(msg)
-                        val serverId = json.optString("serverId", "")
+                        val serverId = json.optString("serverId", "").trim()
                         val kind = json.optString("kind", "")
                         if (serverId.isNotEmpty() || kind == "MILO_ANNOUNCE_V1") {
                             val port = json.optInt("port", 8787)
                             val senderIp = pkt.address?.hostAddress
                             if (!senderIp.isNullOrBlank()) {
-                                found.add("ws://$senderIp:$port/ws")
+                                val ep = "ws://$senderIp:$port/ws"
+                                if (found.add(ep)) onEndpointDiscovered?.invoke(ep)
                             }
                             for (arrKey in arrayOf("addrs", "endpoints", "tailscaleEndpoints")) {
                                 val eps = json.optJSONArray(arrKey)
@@ -317,14 +403,28 @@ object MiloHostDiscovery {
                                     for (i in 0 until eps.length()) {
                                         val ep = eps.optString(i)
                                         if (ep.startsWith("ws://") || ep.startsWith("wss://")) {
-                                            found.add(ep)
+                                            if (found.add(ep)) onEndpointDiscovered?.invoke(ep)
                                         }
                                     }
                                 }
                             }
                             val tun = json.optString("tunnelUrl", "")
                             if (tun.startsWith("ws://") || tun.startsWith("wss://") || tun.startsWith("http://") || tun.startsWith("https://")) {
-                                normalizeWSUrl(tun)?.let { found.add(it) }
+                                normalizeWSUrl(tun)?.let { ep ->
+                                    if (found.add(ep)) onEndpointDiscovered?.invoke(ep)
+                                }
+                            }
+                            // Early exit immediately as soon as the target host responds over UDP!
+                            if (expectedClean.isNotEmpty() && serverId == expectedClean) {
+                                break
+                            }
+                            if (earlyExitOnFirstMatch && expectedClean.isEmpty() && found.isNotEmpty()) {
+                                break
+                            }
+                            // Otherwise tighten remaining window to 90ms so multiple LAN hosts still answer quickly.
+                            if (!narrowedAfterFirstHit && found.isNotEmpty()) {
+                                narrowedAfterFirstHit = true
+                                deadline = minOf(deadline, System.currentTimeMillis() + 90L)
                             }
                         }
                     } catch (_: Throwable) {
@@ -451,25 +551,42 @@ object MiloHostDiscovery {
         explicitSeeds: List<String> = emptyList(),
         includeUDPScan: Boolean = true,
         probeTimeoutMs: Int = 1400,
+        expectedServerId: String = "",
+        returnOnFirstLanHit: Boolean = false,
     ): List<DiscoveredHostEndpoint> {
-        val candidates = linkedSetOf<String>()
-        candidates.add("ws://127.0.0.1:8787/ws")
+        val cellularOnly = isCellularOnlyNoWifi()
+        val hasVpn = if (cellularOnly) hasActiveVpnNetwork() else false
+        val seedCandidates = linkedSetOf<String>()
+        seedCandidates.add("ws://127.0.0.1:8787/ws")
         if (isAndroidEmulator()) {
-            candidates.add("ws://10.0.2.2:8787/ws")
+            seedCandidates.add("ws://10.0.2.2:8787/ws")
         }
-        explicitSeeds.forEach { normalizeWSUrl(it)?.let(candidates::add) }
-        nsdDiscovered.keys.forEach { candidates.add(it) }
-        if (includeUDPScan) {
-            scanUDP(timeoutMs = 450).forEach { normalizeWSUrl(it)?.let(candidates::add) }
+        explicitSeeds.forEach { normalizeWSUrl(it)?.let(seedCandidates::add) }
+        if (!cellularOnly) {
+            nsdDiscovered.keys.forEach { seedCandidates.add(it) }
         }
 
-        val directCandidates = candidates.filterNot { it.contains("/v1/relay/") }
-        if (directCandidates.isEmpty()) return emptyList()
-
+        val submitted = ConcurrentHashMap.newKeySet<String>()
         val results = ConcurrentHashMap<String, DiscoveredHostEndpoint>()
-        val latch = CountDownLatch(directCandidates.size)
+        val expectedClean = expectedServerId.trim()
+        val doneLatch = CountDownLatch(1)
+        val inFlight = java.util.concurrent.atomic.AtomicInteger(0)
+        val closed = AtomicBoolean(false)
         var maxEffectiveTimeout = probeTimeoutMs
-        for (ws in directCandidates) {
+
+        fun maybeSignalDone() {
+            if (inFlight.get() <= 0) {
+                doneLatch.countDown()
+            }
+        }
+
+        fun submitProbe(rawWs: String) {
+            val ws = normalizeWSUrl(rawWs) ?: return
+            if (ws.contains("/v1/relay/")) return
+            val host = runCatching { URI(toHTTPBase(ws)).host.orEmpty() }.getOrDefault("")
+            if (cellularOnly && !hasVpn && isPhysicalLanHost(host)) return
+            if (!submitted.add(ws)) return
+
             val transport = classifyTransport(ws)
             // Tailscale / Cloudflare tunnel / SSH over 5G/proxy often needs > 900ms on first packet wake.
             val effectiveTimeout = when (transport) {
@@ -477,8 +594,10 @@ object MiloHostDiscovery {
                 else -> probeTimeoutMs
             }
             if (effectiveTimeout > maxEffectiveTimeout) maxEffectiveTimeout = effectiveTimeout
+            inFlight.incrementAndGet()
             probePool.execute {
                 try {
+                    if (closed.get()) return@execute
                     val httpBase = toHTTPBase(ws)
                     val t0 = System.nanoTime()
                     val resp = lanAwareHttpRequest("GET", "$httpBase/v1/health", null, effectiveTimeout)
@@ -486,23 +605,63 @@ object MiloHostDiscovery {
                         val json = JSONObject(resp.second)
                         if (json.optBoolean("ok", false)) {
                             val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
-                            results[ws] = DiscoveredHostEndpoint(
+                            val srvId = json.optString("serverId", "").trim()
+                            val ep = DiscoveredHostEndpoint(
                                 wsUrl = ws,
                                 httpBase = httpBase,
-                                serverId = json.optString("serverId", ""),
+                                serverId = srvId,
                                 hostName = json.optString("name", "Milo Host"),
                                 rttMs = rtt,
                                 transport = transport,
                             )
+                            results[ws] = ep
+                            val isLanHit = transport == TransportKind.LAN || transport == TransportKind.USB
+                            val matchesTarget = expectedClean.isEmpty() || srvId == expectedClean
+                            if (returnOnFirstLanHit && isLanHit && matchesTarget) {
+                                closed.set(true)
+                                doneLatch.countDown()
+                            }
                         }
                     }
                 } catch (_: Throwable) {
                 } finally {
-                    latch.countDown()
+                    inFlight.decrementAndGet()
+                    maybeSignalDone()
                 }
             }
         }
-        runCatching { latch.await(maxEffectiveTimeout.toLong() + 300L, TimeUnit.MILLISECONDS) }
+
+        val runUdp = includeUDPScan && !cellularOnly
+        // Reserve a slot for parallel UDP scan so inFlight never hits 0 before UDP finishes.
+        if (runUdp) {
+            inFlight.incrementAndGet()
+        }
+        for (ws in seedCandidates) {
+            submitProbe(ws)
+        }
+        if (runUdp) {
+            probePool.execute {
+                try {
+                    if (!closed.get()) {
+                        scanUDP(
+                            timeoutMs = 450,
+                            expectedServerId = expectedClean,
+                            earlyExitOnFirstMatch = expectedClean.isNotEmpty(),
+                            onEndpointDiscovered = { ep ->
+                                if (!closed.get()) submitProbe(ep)
+                            },
+                        )
+                    }
+                } finally {
+                    inFlight.decrementAndGet()
+                    maybeSignalDone()
+                }
+            }
+        }
+        if (submitted.isEmpty() && !runUdp) return emptyList()
+        maybeSignalDone()
+        runCatching { doneLatch.await(maxEffectiveTimeout.toLong() + 250L, TimeUnit.MILLISECONDS) }
+        closed.set(true)
         return results.values.sortedWith(
             compareBy<DiscoveredHostEndpoint> {
                 if (it.transport == TransportKind.LAN || it.transport == TransportKind.USB) 0 else 1
@@ -511,37 +670,56 @@ object MiloHostDiscovery {
     }
 
     /**
-     * Happy-Eyeballs fast-first probe: races all direct endpoints in parallel and returns the
-     * instant the FIRST reachable endpoint matching [expectedServerId] responds HTTP 200,
-     * instead of waiting for unreachable LAN/Docker IPs to time out.
+     * Happy-Eyeballs fast-first probe: races all direct endpoints (and optional UDP broadcast)
+     * in parallel and returns the instant the FIRST reachable endpoint matching [expectedServerId]
+     * responds HTTP 200, instead of waiting for unreachable LAN/Docker IPs to time out.
      */
     fun probeFirstReachable(
         candidates: List<String>,
         expectedServerId: String = "",
         timeoutMs: Int = 2400,
+        includeUDPScan: Boolean = false,
     ): DiscoveredHostEndpoint? {
+        val cellularOnly = isCellularOnlyNoWifi()
+        val hasVpn = if (cellularOnly) hasActiveVpnNetwork() else false
         val direct = candidates
             .mapNotNull { normalizeWSUrl(it) }
             .filterNot { it.contains("/v1/relay/") }
+            .filterNot { ws ->
+                if (!cellularOnly || hasVpn) return@filterNot false
+                val host = runCatching { URI(toHTTPBase(ws)).host.orEmpty() }.getOrDefault("")
+                isPhysicalLanHost(host)
+            }
             .distinct()
-        if (direct.isEmpty()) return null
+        val runUdp = includeUDPScan && !cellularOnly
+        if (direct.isEmpty() && !runUdp) return null
 
+        val submitted = ConcurrentHashMap.newKeySet<String>()
         val winner = java.util.concurrent.atomic.AtomicReference<DiscoveredHostEndpoint?>(null)
-        val remaining = java.util.concurrent.atomic.AtomicInteger(direct.size)
+        val remaining = java.util.concurrent.atomic.AtomicInteger(0)
         val doneLatch = CountDownLatch(1)
         var maxEffectiveTimeout = timeoutMs
 
-        for (ws in direct) {
-            val transport = classifyTransport(ws)
+        fun finishOne() {
+            if (remaining.decrementAndGet() <= 0) {
+                doneLatch.countDown()
+            }
+        }
+
+        fun submitProbe(ws: String) {
+            val norm = normalizeWSUrl(ws) ?: return
+            if (norm.contains("/v1/relay/") || !submitted.add(norm)) return
+            val transport = classifyTransport(norm)
             val effectiveTimeout = when (transport) {
                 TransportKind.TAILSCALE, TransportKind.TUNNEL, TransportKind.SSH -> maxOf(timeoutMs, 2600)
                 else -> minOf(timeoutMs, 1500)
             }
             if (effectiveTimeout > maxEffectiveTimeout) maxEffectiveTimeout = effectiveTimeout
+            remaining.incrementAndGet()
             probePool.execute {
                 try {
                     if (winner.get() != null) return@execute
-                    val httpBase = toHTTPBase(ws)
+                    val httpBase = toHTTPBase(norm)
                     val t0 = System.nanoTime()
                     val resp = lanAwareHttpRequest("GET", "$httpBase/v1/health", null, effectiveTimeout)
                     if (resp != null && resp.first in 200..299) {
@@ -551,7 +729,7 @@ object MiloHostDiscovery {
                             if (expectedServerId.isBlank() || srvId.isBlank() || srvId == expectedServerId) {
                                 val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
                                 val ep = DiscoveredHostEndpoint(
-                                    wsUrl = ws,
+                                    wsUrl = norm,
                                     httpBase = httpBase,
                                     serverId = srvId,
                                     hostName = json.optString("name", "Milo Host"),
@@ -566,13 +744,33 @@ object MiloHostDiscovery {
                     }
                 } catch (_: Throwable) {
                 } finally {
-                    if (remaining.decrementAndGet() <= 0) {
-                        doneLatch.countDown()
-                    }
+                    finishOne()
                 }
             }
         }
-        runCatching { doneLatch.await(maxEffectiveTimeout.toLong() + 250L, TimeUnit.MILLISECONDS) }
+
+        if (runUdp) remaining.incrementAndGet()
+        for (ws in direct) submitProbe(ws)
+        if (runUdp) {
+            probePool.execute {
+                try {
+                    if (winner.get() == null) {
+                        scanUDP(
+                            timeoutMs = minOf(450, timeoutMs),
+                            expectedServerId = expectedServerId,
+                            earlyExitOnFirstMatch = expectedServerId.isNotBlank(),
+                            onEndpointDiscovered = { ep ->
+                                if (winner.get() == null) submitProbe(ep)
+                            },
+                        )
+                    }
+                } finally {
+                    finishOne()
+                }
+            }
+        }
+        if (remaining.get() <= 0) return winner.get()
+        runCatching { doneLatch.await(maxEffectiveTimeout.toLong() + 200L, TimeUnit.MILLISECONDS) }
         return winner.get()
     }
 
@@ -662,11 +860,8 @@ object MiloHostDiscovery {
             if (!parsed.rawQuery.isNullOrEmpty()) append('?').append(parsed.rawQuery)
         }
         val bodyBytes = jsonBody?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
-        val lanBound = openLanBoundTcpSocket(cleanHost, port, minOf(timeoutMs, 1100))
-        val activeSock = lanBound ?: Socket(Proxy.NO_PROXY).apply {
-            soTimeout = timeoutMs
-            connect(InetSocketAddress(cleanHost, port), timeoutMs)
-        }
+        val activeSock = openSmartTcpSocket(cleanHost, port, timeoutMs, fallbackToUnbound = true, useNoProxyForLocal = true)
+            ?: return null
         activeSock.use { sock ->
             sock.soTimeout = timeoutMs
             val hostBracketed = if (cleanHost.contains(':')) "[$cleanHost]" else cleanHost

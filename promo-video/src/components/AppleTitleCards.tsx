@@ -341,7 +341,7 @@ export const AppleDropBreathCard: React.FC<{
         <AbsoluteFill
           style={{
             backgroundColor: "#FFFFFF",
-            opacity: flash * 0.85,
+            opacity: flash * 0.42,
           }}
         />
       )}

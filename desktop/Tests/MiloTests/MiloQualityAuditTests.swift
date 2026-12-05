@@ -272,6 +272,59 @@ final class MiloQualityAuditTests: XCTestCase {
         savePNG("12_panel_overview_light.png", width: 1340, height: 860, isDark: false) {
             MiloRootView(store: panelLight).safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 32) }
         }
+
+        // 13. Markdown table + inline code + 1-line user bubble + Quiet Luxury ChatApprovalCard verification
+        let tableApprovalStore = AppStore(inMemory: true)
+        let tableSid = tableApprovalStore.createSession(projectId: "proj_nexus", title: "表格与审批卡片验收").id
+        tableApprovalStore.applyRemoteDelta(
+            try! JSONDecoder().decode(
+                WireDeltaPatch.self,
+                from: Data("""
+                {
+                    "rev": 510,
+                    "kind": "session",
+                    "session": {
+                        "id": "\(tableSid)",
+                        "title": "表格与审批卡片验收",
+                        "projectId": "proj_nexus",
+                        "providerName": "Claude",
+                        "modelName": "Claude 4.6 Opus",
+                        "reasoningEffort": "HIGH",
+                        "isRunning": false,
+                        "messages": [
+                            {
+                                "id": "u_tbl_1",
+                                "isUser": true,
+                                "text": "对比各端 UI 修复进度并准备执行发布脚本",
+                                "timestamp": "13:50"
+                            },
+                            {
+                                "id": "a_tbl_1",
+                                "isUser": false,
+                                "text": "各端修复状态对比如下（含 `style: .circular` 与 `milo-table-card` 校验）：\\n\\n| 平台 | 核心修复 | 回归状态 |\\n| --- | --- | --- |\\n| `macOS` | Tahoe 描边、表格对齐、空状态居中 | 已通过 |\\n| `Linux GTK4` | 原生渐变清除、响应式宽度、O(1) 流式 | 已同步 |\\n| `Android` | 步骤摘要去重与四端契约对齐 | 已通过 |\\n\\n请确认是否执行下方工作区检查命令：",
+                                "timestamp": "13:50",
+                                "providerName": "Claude",
+                                "modelName": "Claude 4.6 Opus",
+                                "effortLabel": "HIGH",
+                                "approvalCard": {
+                                    "id": "ap_audit_1",
+                                    "title": "执行全栈质量回归门禁脚本",
+                                    "hostName": "MacBook-Pro",
+                                    "commandPreview": "bash qa/scripts/run_qa_suite.sh",
+                                    "riskLabel": "只读校验",
+                                    "decision": "PENDING"
+                                }
+                            }
+                        ]
+                    }
+                }
+                """.utf8)
+            )
+        )
+        tableApprovalStore.selectSession(tableSid)
+        savePNG("13_chat_table_approval_light.png", width: 1340, height: 860, isDark: false) {
+            MiloRootView(store: tableApprovalStore).safeAreaInset(edge: .top, spacing: 0) { Color.clear.frame(height: 32) }
+        }
     }
 
     func testMarkdownBlockCachePrefixHitAndRemoteDeltaReconciliation() {

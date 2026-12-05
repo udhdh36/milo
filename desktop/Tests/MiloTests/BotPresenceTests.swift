@@ -196,7 +196,8 @@ final class BotPresenceTests: XCTestCase {
             scoutEffort: .HIGH,
             scoutPermission: .AUTO_EDIT,
             scoutFastMode: true,
-            quietHours: "23:00-08:00"
+            quietHours: "23:00-08:00",
+            focus: "关注仓库进展与开源动态"
         ))
         let updated = try XCTUnwrap(store.botById("bot_chief"))
         XCTAssertEqual(updated.proactiveMode, .IMPORTANT_ONLY)
@@ -207,6 +208,7 @@ final class BotPresenceTests: XCTestCase {
         XCTAssertEqual(updated.proactiveScoutPermission, .AUTO_EDIT)
         XCTAssertTrue(updated.proactiveScoutFastMode)
         XCTAssertEqual(updated.proactiveQuietHours, "23:00-08:00")
+        XCTAssertEqual(updated.proactiveFocus, "关注仓库进展与开源动态")
 
         // Clearing scoutModel back to Auto Fast clears scoutProvider too.
         XCTAssertTrue(store.updateBotProactiveConfig(chief.id, dailyLimit: 0, scoutModel: ""))
@@ -215,8 +217,12 @@ final class BotPresenceTests: XCTestCase {
         XCTAssertEqual(autoFast.proactiveScoutProvider, "")
         XCTAssertEqual(autoFast.proactiveScoutModel, "")
 
-        // Wire round-trip preserves proactive fields on BotContact and proactiveKind on BotChatBubble.
-        let wireBot = WireBotContact(domain: updated)
+        // Wire round-trip preserves proactive focus & server telemetry fields on BotContact.
+        var telemetryBot = updated
+        telemetryBot.proactiveTodaySent = 3
+        telemetryBot.proactiveLastSentAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        telemetryBot.proactiveLastStatus = "已发送 · 灵感火花"
+        let wireBot = WireBotContact(domain: telemetryBot)
         let rawBot = try JSONEncoder().encode(wireBot)
         let decodedBot = try JSONDecoder().decode(WireBotContact.self, from: rawBot).toDomain()
         XCTAssertEqual(decodedBot.proactiveMode, .IMPORTANT_ONLY)
@@ -225,6 +231,12 @@ final class BotPresenceTests: XCTestCase {
         XCTAssertEqual(decodedBot.proactiveScoutEffort, .HIGH)
         XCTAssertEqual(decodedBot.proactiveScoutPermission, .AUTO_EDIT)
         XCTAssertTrue(decodedBot.proactiveScoutFastMode)
+        XCTAssertEqual(decodedBot.proactiveFocus, "关注仓库进展与开源动态")
+        XCTAssertEqual(decodedBot.proactiveTodaySent, 3)
+        XCTAssertEqual(decodedBot.proactiveLastStatus, "已发送 · 灵感火花")
+        XCTAssertEqual(proactiveEffectiveTodaySent(count: 3, lastSentAtMs: decodedBot.proactiveLastSentAtMs), 3)
+        XCTAssertEqual(proactiveEffectiveTodaySent(count: 3, lastSentAtMs: 1_000), 0)
+        XCTAssertFalse(proactiveEstimatedGapLabel(dailyLimit: 8, quietHours: "22:30-08:30").isEmpty)
 
         let bubble = BotChatBubble(
             id: "ba_pr_test",

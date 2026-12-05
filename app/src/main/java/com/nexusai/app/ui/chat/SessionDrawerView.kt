@@ -15,7 +15,6 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
-import android.widget.Toast
 import androidx.core.graphics.ColorUtils
 import androidx.recyclerview.widget.DefaultItemAnimator
 import androidx.recyclerview.widget.DiffUtil
@@ -29,6 +28,9 @@ import com.nexusai.app.core.HostOsLogoDrawable
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ProviderLogoDrawable
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
@@ -239,25 +241,20 @@ class SessionDrawerView(
         newFreeSessionBtn.contentDescription = L("新对话", "New Chat")
 
         newFreeSessionBtn.setOnClickListener {
-            HapticsEngine.confirmAction(it)
             AppStore.openOrReuseBlankStandaloneSession()
             onCloseRequested()
         }
 
         searchTriggerBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             onOpenGlobalSearch()
         }
         devicesBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             showDevicesPopover(devicesBtn)
         }
         usageBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             showUsagePopover(usageBtn)
         }
         settingsBtn.setOnClickListener {
-            HapticsEngine.selectionTick(it)
             AppStore.openSettings()
             onCloseRequested()
         }
@@ -381,42 +378,52 @@ class SessionDrawerView(
         }
     }
 
+    private var lastDrawerChromeSig = Long.MIN_VALUE
+
     fun refresh() {
         val p = AppStore.palette
-        setBackgroundColor(Color.TRANSPARENT)
-        val frostedBase = if (p.isDark) 0xFF0C0E14.toInt() else 0xFFFAFBFE.toInt()
-        drawerTopScrimView.baseColor = frostedBase
-        drawerBottomScrimView.baseColor = frostedBase
-        drawerBottomScrimView.visibility = View.VISIBLE
+        val chromeSig = (if (p.isDark) 1L else 0L) or
+            ((if (MiloL10n.isEnglish) 1L else 0L) shl 1) or
+            ((p.accent.toLong() and 0xFFFFFFFFL) shl 2) or
+            ((p.textPrimary.toLong() and 0xFFFFFFFFL) shl 34)
+        if (chromeSig != lastDrawerChromeSig) {
+            lastDrawerChromeSig = chromeSig
+            setBackgroundColor(Color.TRANSPARENT)
+            val frostedBase = if (p.isDark) 0xFF171717.toInt() else 0xFFF9F9F9.toInt()
+            drawerTopScrimView.baseColor = frostedBase
+            drawerBottomScrimView.baseColor = frostedBase
+            drawerBottomScrimView.visibility = View.VISIBLE
+
+            val pillStroke = dp(0.75f).coerceAtLeast(1)
+            val glassPillFill = if (p.isDark) 0xE62C2C2C.toInt() else 0xF5FFFFFF.toInt()
+            val glassPillRim = if (p.isDark) 0x24FFFFFF else 0x10000000
+
+            newFreeSessionBtn.contentDescription = L("新对话", "New Chat")
+            searchTriggerBtn.contentDescription = L("搜索", "Search")
+            settingsBtn.contentDescription = L("设置", "Settings")
+            usageBtn.contentDescription = L("用量", "Usage")
+            devicesBtn.contentDescription = L("设备", "Devices")
+
+            floatingUtilityPill.background = roundedBg(
+                fillColor = glassPillFill,
+                radiusPx = dpF(24f),
+                strokeWidthPx = pillStroke,
+                strokeColor = glassPillRim,
+            )
+            applySoftShadow(floatingUtilityPill, 10f)
+            val iconStroke = dpF(1.9f)
+            searchTriggerIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, iconStroke))
+            devicesIcon.setImageDrawable(AppIconDrawable(AppIcon.DEVICES, p.textPrimary, iconStroke))
+            usageIcon.setImageDrawable(AppIconDrawable(AppIcon.USAGE, p.textPrimary, iconStroke))
+            settingsIcon.setImageDrawable(AppIconDrawable(AppIcon.SETTINGS, p.textPrimary, iconStroke))
+
+            rebuildActionButtons()
+        }
         syncTopScrimFade()
-
-        val pillStroke = dp(0.75f).coerceAtLeast(1)
-        val glassPillFill = if (p.isDark) 0xE62C2C2C.toInt() else 0xF5FFFFFF.toInt()
-        val glassPillRim = if (p.isDark) 0x24FFFFFF else 0x10000000
-
         floatingFooterRow.visibility = View.VISIBLE
         floatingFooterRow.alpha = lastFooterAlpha
         floatingFooterRow.translationY = lastFooterTy
-        newFreeSessionBtn.contentDescription = L("新对话", "New Chat")
-        searchTriggerBtn.contentDescription = L("搜索", "Search")
-        settingsBtn.contentDescription = L("设置", "Settings")
-        usageBtn.contentDescription = L("用量", "Usage")
-        devicesBtn.contentDescription = L("设备", "Devices")
 
-        floatingUtilityPill.background = roundedBg(
-            fillColor = glassPillFill,
-            radiusPx = dpF(24f),
-            strokeWidthPx = pillStroke,
-            strokeColor = glassPillRim,
-        )
-        applySoftShadow(floatingUtilityPill, 10f)
-        val iconStroke = dpF(1.9f)
-        searchTriggerIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, iconStroke))
-        devicesIcon.setImageDrawable(AppIconDrawable(AppIcon.DEVICES, p.textPrimary, iconStroke))
-        usageIcon.setImageDrawable(AppIconDrawable(AppIcon.USAGE, p.textPrimary, iconStroke))
-        settingsIcon.setImageDrawable(AppIconDrawable(AppIcon.SETTINGS, p.textPrimary, iconStroke))
-
-        rebuildActionButtons()
         val oldRows = rows
         val newRows = buildRows()
         val diffResult = DiffUtil.calculateDiff(DrawerDiffCallback(oldRows, newRows), true)
@@ -562,7 +569,7 @@ class SessionDrawerView(
                 subtitle = description,
                 fromProjectsHub = false,
             )
-            Toast.makeText(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""), Toast.LENGTH_SHORT).show()
+            MiloToast.show(context, L("已创建项目「${proj.name}」", "Created project \"${proj.name}\""))
         }
     }
 
@@ -609,13 +616,13 @@ class SessionDrawerView(
         return LinearLayout(context).apply {
             orientation = VERTICAL
             background = roundedBg(
-                fillColor = if (p.isDark) 0xFF23242D.toInt() else p.bgSurface,
-                radiusPx = dpF(20f),
+                fillColor = p.bgSurface,
+                radiusPx = dpF(MiloRadius.LG),
                 strokeWidthPx = dp(0.5f).coerceAtLeast(1),
                 strokeColor = p.borderStrong,
             )
             setPadding(dp(10f), dp(10f), dp(10f), dp(10f))
-            applySoftShadow(this, 18f)
+            applySoftShadow(this, 18f, p.isDark)
         }
     }
 
@@ -697,14 +704,25 @@ class SessionDrawerView(
 
                     val showWindowBars = sub.isEnabled && sub.hasQuotaWindow
                     if (!showWindowBars) {
+                        val summaryText = when {
+                            !sub.isEnabled -> L("已停用", "Disabled")
+                            sub.usageStats != null -> {
+                                val m = sub.usageStats.month
+                                val tok = "${QuotaDisplayFormatter.compactTokens(m.tokens)} Tokens"
+                                if (m.costUsd > 0.0 || sub.provider == "DeepSeek") {
+                                    "$tok · ${QuotaDisplayFormatter.compactCostUSD(m.costUsd)}"
+                                } else {
+                                    tok
+                                }
+                            }
+                            else -> L("按需", "On-Demand")
+                        }
                         topRow.addView(
                             TextView(context).apply {
-                                text = when {
-                                    !sub.isEnabled -> L("已停用", "Disabled")
-                                    else -> L("按需", "On-Demand")
-                                }
+                                text = summaryText
                                 textSize = 13f
                                 typeface = fontRegular
+                                fontFeatureSettings = "tnum"
                                 includeFontPadding = false
                                 setTextColor(p.textMuted)
                             },
@@ -800,11 +818,10 @@ class SessionDrawerView(
             val refreshBtn = FrameLayout(context).apply {
                 contentDescription = L("刷新用量", "Refresh usage")
                 setOnClickListener {
-                    HapticsEngine.confirmAction(it)
                     refreshIcon.animate().cancel()
                     refreshIcon.rotation = 0f
-                    refreshIcon.animate().rotationBy(360f).setDuration(360L).start()
-                    Toast.makeText(context, L("正在同步订阅用量…", "Syncing subscription usage…"), Toast.LENGTH_SHORT).show()
+                    refreshIcon.animate().rotationBy(360f).setDuration(360L).setInterpolator(MiloMotion.EASE_OUT).start()
+                    MiloToast.show(context, L("正在同步订阅用量…", "Syncing subscription usage…"))
                     AppStore.refreshHostSubscriptionsAsync { ok, count ->
                         post {
                             rebuildUsageRows()
@@ -813,13 +830,13 @@ class SessionDrawerView(
                             } else {
                                 L("未能连接宿主机，当前显示本地缓存", "Unable to reach host; showing local cache")
                             }
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                            MiloToast.show(context, msg)
                         }
                     }
                 }
             }
             refreshBtn.addView(refreshIcon)
-            headerRow.addView(refreshBtn, LayoutParams(dp(36f), dp(36f)))
+            headerRow.addView(refreshBtn, LayoutParams(dp(44f), dp(44f)))
             card.addView(headerRow)
 
             rebuildUsageRows()
@@ -851,7 +868,6 @@ class SessionDrawerView(
                 minimumHeight = dp(44f)
                 setPadding(dp(2f), dp(10f), dp(2f), dp(6f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     dismiss()
                     AppStore.openSettings(SettingsRoute.SUBSCRIPTIONS)
                     onCloseRequested()
@@ -925,14 +941,13 @@ class SessionDrawerView(
                     )
                     setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
                     setOnClickListener {
-                        HapticsEngine.selectionTick(it)
                         dismiss()
                         MonochromeDialog.showManualAddressDialog(context) { endpoint ->
                             MiloToast.show(context, L("正在连接…", "Connecting…"))
                             AppStore.connectHostOrOffer(
                                 hostOrUrl = endpoint,
                                 onPendingApproval = { hostName ->
-                                    MiloToast.show(context, L("请在电脑「$hostName」上点「允许」", "Tap \"Allow\" on \"$hostName\""))
+                                    MiloToast.show(context, L("请在电脑「$hostName」上点「允许」", "Click \"Allow\" on \"$hostName\""))
                                 },
                             ) { _, msg ->
                                 MiloToast.show(context, MiloL10n.localize(msg))
@@ -954,7 +969,6 @@ class SessionDrawerView(
                     } else {
                         setOnClickListener {
                             if (AppStore.selectHostDevice(dev.id)) {
-                                HapticsEngine.confirmAction(it)
                                 dismiss()
                             }
                         }
@@ -991,7 +1005,7 @@ class SessionDrawerView(
                         setTextColor(
                             when {
                                 dev.isCurrent -> p.accent
-                                dev.statusLabel.startsWith("秒切就绪") -> 0xFF10B981.toInt()
+                                dev.statusLabel.startsWith("秒切就绪") -> p.success
                                 else -> p.textMuted
                             },
                         )
@@ -1003,7 +1017,7 @@ class SessionDrawerView(
                 row.addView(
                     TextView(context).apply {
                         text = if (dev.isCurrent) L("当前", "Current") else L("切换", "Switch")
-                        textSize = 10.5f
+                        textSize = MiloTypography.BADGE
                         typeface = fontMedium
                         setTextColor(if (dev.isCurrent) p.accent else p.textMuted)
                         if (dev.isCurrent) {
@@ -1050,14 +1064,13 @@ class SessionDrawerView(
                             confirmLabel = L("移除", "Remove"),
                         ) {
                             val removed = AppStore.signOutOtherDevices()
-                            Toast.makeText(
+                            MiloToast.show(
                                 context,
                                 L(
                                     "已移除 $removed 台其他电脑",
                                     "Removed $removed other computer${if (removed == 1) "" else "s"}",
                                 ),
-                                Toast.LENGTH_SHORT,
-                            ).show()
+                            )
                         }
                     }
                 }
@@ -1084,7 +1097,6 @@ class SessionDrawerView(
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(8f), dp(9f), dp(8f), dp(6f))
                 setOnClickListener {
-                    HapticsEngine.selectionTick(it)
                     dismiss()
                     AppStore.openSettings(SettingsRoute.HOSTS)
                     onCloseRequested()
@@ -1172,8 +1184,7 @@ class SessionDrawerView(
     }
 
     private fun activeRowHighlightColor(): Int {
-        val p = AppStore.palette
-        return if (p.isDark) 0x1AFFFFFF else 0x110F172A
+        return AppStore.palette.bgHover
     }
 
     private fun activeRowBackground(): GradientDrawable {
@@ -1188,8 +1199,7 @@ class SessionDrawerView(
     }
 
     private fun pressedRowHighlightColor(): Int {
-        val p = AppStore.palette
-        return if (p.isDark) 0x28FFFFFF else 0x1C0F172A
+        return AppStore.palette.bgPressed
     }
 
     private inner class NavEntryHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
@@ -1269,7 +1279,6 @@ class SessionDrawerView(
                 )
                 quickCreateIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.9f)))
                 quickCreateBtn.setOnClickListener { btn ->
-                    HapticsEngine.selectionTick(btn)
                     showCreateProjectDialog()
                 }
             } else {
@@ -1278,7 +1287,6 @@ class SessionDrawerView(
             }
 
             root.setOnClickListener {
-                HapticsEngine.selectionTick(it)
                 if (row.id == "nav_projects") {
                     if (AppStore.activeDockId == "dock_feat_projects") {
                         onCloseRequested()
@@ -1374,7 +1382,7 @@ class SessionDrawerView(
             root.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(3f)
             }
-            root.setPadding(dp(10f), dp(11f), dp(4f), dp(11f))
+            root.setPadding(dp(10f), dp(4f), dp(2f), dp(4f))
 
             root.addView(folderView, LayoutParams(dp(19f), dp(19f)).apply { marginEnd = dp(12f) })
             root.addView(nameView, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
@@ -1397,7 +1405,7 @@ class SessionDrawerView(
                     marginEnd = dp(2f)
                 },
             )
-            root.addView(moreBtn, LayoutParams(dp(28f), dp(28f)))
+            root.addView(moreBtn, LayoutParams(dp(44f), dp(44f)))
         }
 
         fun bind(row: DrawerRow.ProjectRow) {
@@ -1469,7 +1477,6 @@ class SessionDrawerView(
             }
 
             moreBtn.setOnClickListener { btn ->
-                HapticsEngine.selectionTick(btn)
                 openMenu(anchor = btn, rawX = null, rawY = null, isLongPress = false)
             }
 
@@ -1531,7 +1538,7 @@ class SessionDrawerView(
             root.layoutParams = RecyclerView.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                 bottomMargin = dp(3f)
             }
-            root.setPadding(dp(10f), dp(10.5f), dp(4f), dp(10.5f))
+            root.setPadding(dp(10f), dp(4f), dp(2f), dp(4f))
 
             textCol.addView(titleView, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
             textCol.addView(
@@ -1559,7 +1566,7 @@ class SessionDrawerView(
             )
             actionsRow.addView(
                 moreBtn,
-                LayoutParams(dp(28f), dp(28f)),
+                LayoutParams(dp(44f), dp(44f)),
             )
 
             root.addView(textCol, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
@@ -1666,7 +1673,6 @@ class SessionDrawerView(
             }
 
             moreBtn.setOnClickListener { btn ->
-                HapticsEngine.selectionTick(btn)
                 openMenu(anchor = btn, rawX = null, rawY = null, isLongPress = false)
             }
 

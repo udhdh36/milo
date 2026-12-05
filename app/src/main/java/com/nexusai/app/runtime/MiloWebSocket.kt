@@ -76,11 +76,13 @@ class MiloWebSocket(
                     ssl.startHandshake()
                     ssl
                 } else {
-                    val bound = MiloHostDiscovery.openLanBoundTcpSocket(host, port, minOf(connectTimeoutMs, 2500))
-                    bound ?: (if (isLocalOrPrivateHost(host)) Socket(Proxy.NO_PROXY) else Socket()).apply {
-                        soTimeout = connectTimeoutMs
-                        connect(InetSocketAddress(host, port), connectTimeoutMs)
-                    }
+                    MiloHostDiscovery.openSmartTcpSocket(
+                        host = host,
+                        port = port,
+                        timeoutMs = connectTimeoutMs,
+                        fallbackToUnbound = true,
+                        useNoProxyForLocal = isLocalOrPrivateHost(host),
+                    ) ?: throw IOException("WebSocket TCP connect failed: $host:$port")
                 }
                 sock.tcpNoDelay = true
                 sock.keepAlive = true

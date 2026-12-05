@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import AVKit
 import CryptoKit
+import ImageIO
 import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
@@ -9,7 +10,7 @@ import UniformTypeIdentifiers
 public struct MiloInteractiveButtonStyle: ButtonStyle {
     public var scaleOnPress: CGFloat
 
-    public init(scaleOnPress: CGFloat = 0.98) {
+    public init(scaleOnPress: CGFloat = 0.97) {
         self.scaleOnPress = scaleOnPress
     }
 
@@ -18,12 +19,12 @@ public struct MiloInteractiveButtonStyle: ButtonStyle {
             .contentShape(Rectangle())
             .opacity(configuration.isPressed ? 0.74 : 1.0)
             .scaleEffect(configuration.isPressed ? scaleOnPress : 1.0)
-            .animation(.easeOut(duration: 0.06), value: configuration.isPressed)
+            .animation(MiloMotion.press, value: configuration.isPressed)
     }
 }
 
 public extension ButtonStyle where Self == MiloInteractiveButtonStyle {
-    static var miloPlain: MiloInteractiveButtonStyle { MiloInteractiveButtonStyle(scaleOnPress: 0.98) }
+    static var miloPlain: MiloInteractiveButtonStyle { MiloInteractiveButtonStyle(scaleOnPress: 0.97) }
     static var miloRow: MiloInteractiveButtonStyle { MiloInteractiveButtonStyle(scaleOnPress: 1.0) }
 }
 
@@ -38,24 +39,26 @@ public struct MiloSwitch: View {
     }
 
     public var body: some View {
+        let offTrackFill = palette.isDark ? Color.white.opacity(0.14) : Color.black.opacity(0.10)
+        let offThumbFill = palette.isDark ? Color(hex: "#D4D4D4") : Color.white
         Button(action: action) {
             ZStack(alignment: isOn ? .trailing : .leading) {
-                Capsule()
-                    .fill(isOn ? palette.accent : palette.bgElevated)
+                Capsule(style: .circular)
+                    .fill(isOn ? palette.accent : offTrackFill)
                     .overlay(
-                        Capsule()
-                            .strokeBorder(isOn ? palette.accent : palette.borderStrong, lineWidth: 1)
+                        Capsule(style: .circular)
+                            .strokeBorder(isOn ? palette.accent.opacity(0.85) : palette.borderStrong, lineWidth: 1)
                     )
                 Circle()
-                    .fill(isOn ? palette.onAccent : Color.white)
-                    .frame(width: 22, height: 22)
-                    .padding(2)
-                    .shadow(color: Color.black.opacity(0.22), radius: 2, y: 1)
+                    .fill(isOn ? palette.onAccent : offThumbFill)
+                    .frame(width: 18, height: 18)
+                    .padding(3)
+                    .miloShadow(.subtle, isDark: palette.isDark)
             }
-            .frame(width: 44, height: 26)
+            .frame(width: 42, height: 24)
             .padding(1)
-            .contentShape(Capsule())
-            .animation(.spring(response: 0.22, dampingFraction: 0.84), value: isOn)
+            .contentShape(Capsule(style: .circular))
+            .animation(MiloMotion.snappySpring, value: isOn)
         }
         .buttonStyle(.miloPlain)
         .accessibilityElement(children: .ignore)
@@ -71,7 +74,7 @@ public struct ActivityDotView: View {
     public let activity: ActivityIndicatorState
     public var size: CGFloat = 8
 
-    @State private var rotationDegrees: Double = 0
+    @State private var breathing = false
 
     public init(activity: ActivityIndicatorState, size: CGFloat = 8) {
         self.activity = activity
@@ -79,39 +82,44 @@ public struct ActivityDotView: View {
     }
 
     public var body: some View {
-        let color: Color = switch activity {
-        case .RUNNING, .COMPLETED_DOT: palette.accent
-        case .NEEDS_INPUT: palette.warning
-        case .FAILED: palette.danger
-        case .NONE: palette.textMuted.opacity(0.45)
-        }
-        Circle()
-            .fill(color)
-            .frame(width: size, height: size)
-            .overlay {
-                if activity == .RUNNING {
-                    ZStack {
-                        Circle()
-                            .stroke(palette.accentSoft, lineWidth: 3)
-                            .frame(width: size + 4, height: size + 4)
-                        Circle()
-                            .trim(from: 0, to: 0.62)
-                            .stroke(palette.accent, style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
-                            .frame(width: size + 4, height: size + 4)
-                            .rotationEffect(.degrees(rotationDegrees))
-                    }
-                    .onAppear {
-                        guard !reduceMotion else { return }
-                        rotationDegrees = 0
-                        withAnimation(.linear(duration: 1.05).repeatForever(autoreverses: false)) {
-                            rotationDegrees = 360
-                        }
-                    }
-                    .onDisappear {
-                        rotationDegrees = 0
-                    }
+        if activity == .RUNNING {
+            let haloSize = max(12, size + 4)
+            let dotSize = max(5.5, min(7.5, size * 0.85))
+            ZStack {
+                Circle()
+                    .fill(palette.accent.opacity(breathing ? 0.16 : 0.06))
+                    .frame(width: haloSize, height: haloSize)
+                    .scaleEffect(breathing ? 1.0 : 0.78)
+                Circle()
+                    .fill(palette.accent.opacity(breathing ? 0.90 : 0.42))
+                    .frame(width: dotSize, height: dotSize)
+                    .scaleEffect(breathing ? 1.0 : 0.88)
+            }
+            .frame(width: haloSize, height: haloSize)
+            .onAppear {
+                guard !reduceMotion else {
+                    breathing = true
+                    return
+                }
+                breathing = false
+                withAnimation(MiloMotion.ambientBreath) {
+                    breathing = true
                 }
             }
+            .onDisappear {
+                breathing = false
+            }
+        } else {
+            let color: Color = switch activity {
+            case .RUNNING, .COMPLETED_DOT: palette.textMuted.opacity(0.65)
+            case .NEEDS_INPUT: palette.warning
+            case .FAILED: palette.danger
+            case .NONE: palette.textMuted.opacity(0.45)
+            }
+            Circle()
+                .fill(color)
+                .frame(width: min(size, 6.5), height: min(size, 6.5))
+        }
     }
 }
 
@@ -121,33 +129,34 @@ public struct MiloLiveStreamingStatusView: View {
     public let label: String
     public var fontSize: CGFloat = MiloTypography.sm
 
+    @State private var pulse = false
+
     public init(label: String, fontSize: CGFloat = MiloTypography.sm) {
         self.label = label
         self.fontSize = fontSize
     }
 
     public var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
-            let textOpacity = reduceMotion ? 0.90 : (0.66 + 0.34 * (0.5 + 0.5 * sin(t * 2.4)))
-            HStack(spacing: 8) {
-                HStack(spacing: 3.5) {
-                    ForEach(0..<3, id: \.self) { idx in
-                        let phase = (t * 2.8) - Double(idx) * 0.65
-                        let wave = reduceMotion ? 0.5 : (0.5 + 0.5 * cos(phase))
-                        Circle()
-                            .fill(palette.accent.opacity(0.45 + 0.55 * wave))
-                            .frame(width: 4.5, height: 4.5)
-                            .offset(y: reduceMotion ? 0 : -1.8 * (wave - 0.4))
-                    }
-                }
-                .frame(width: 21, height: 14)
+        HStack(spacing: 8) {
+            ActivityDotView(activity: .RUNNING, size: 7)
 
-                Text(MiloL10n.localize(label))
-                    .font(.system(size: max(MiloTypography.xs, fontSize), weight: .medium))
-                    .foregroundStyle(palette.textSecondary.opacity(textOpacity))
-                    .lineLimit(1)
+            Text(MiloL10n.localize(label))
+                .font(.system(size: max(MiloTypography.xs, fontSize), weight: .medium))
+                .foregroundStyle(palette.textSecondary.opacity(reduceMotion ? 0.88 : (pulse ? 0.92 : 0.58)))
+                .lineLimit(1)
+        }
+        .onAppear {
+            guard !reduceMotion else {
+                pulse = true
+                return
             }
+            pulse = false
+            withAnimation(MiloMotion.ambientBreath) {
+                pulse = true
+            }
+        }
+        .onDisappear {
+            pulse = false
         }
     }
 }
@@ -256,14 +265,39 @@ public enum MiloProcessTraceHelper {
         if act.localizedCaseInsensitiveContains(clippedTarget) || clippedTarget.localizedCaseInsensitiveContains(act) {
             return act
         }
+        if let sepRange = act.range(of: " · ", options: .backwards) {
+            let prefix = String(act[..<sepRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            let suffix = String(act[sepRange.upperBound...]).trimmingCharacters(in: .whitespaces)
+            if !suffix.isEmpty, clippedTarget.localizedCaseInsensitiveContains(suffix) {
+                return prefix.isEmpty ? clippedTarget : "\(prefix) · \(clippedTarget)"
+            }
+        }
         return "\(act) · \(clippedTarget)"
+    }
+
+    public static func resolveEffectiveProcessExpanded(
+        isStreaming: Bool,
+        displayedText: String,
+        thinkingRaw: String,
+        steps: [BotProcessStep],
+        manuallyExpanded: Bool,
+        manuallyCollapsedLive: Bool
+    ) -> Bool {
+        let hasThinking = !thinkingRaw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasSteps = !steps.isEmpty
+        guard hasThinking || hasSteps else { return false }
+        if manuallyCollapsedLive && !manuallyExpanded { return false }
+        // Always collapsed by default (including while streaming/running tools);
+        // expand strictly on explicit user click.
+        return manuallyExpanded
     }
 
     public static func processHeaderPresentation(
         isStreaming: Bool,
         msgText: String,
         thinkingRaw: String,
-        steps: [BotProcessStep]
+        steps: [BotProcessStep],
+        isExpanded: Bool = false
     ) -> HeaderPresentation {
         let trimmedText = msgText.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasStepWarning = steps.contains { $0.isWarning }
@@ -290,10 +324,14 @@ public enum MiloProcessTraceHelper {
             } else if let last = steps.last {
                 title = formatStreamingStepSummary(last)
             } else if !trimmedThinking.isEmpty {
-                let snippet = extractLatestThinkingSnippet(trimmedThinking)
-                title = snippet.isEmpty ? L("正在深度思考…", "Thinking deeply…") : L("思考 · \(snippet)", "Thinking · \(snippet)")
+                if isExpanded {
+                    title = L("思考中", "Thinking")
+                } else {
+                    let snippet = extractLatestThinkingSnippet(trimmedThinking)
+                    title = snippet.isEmpty ? L("思考中", "Thinking") : L("思考 · \(snippet)", "Thinking · \(snippet)")
+                }
             } else {
-                title = L("正在分析上下文与规划…", "Analyzing context & planning…")
+                title = L("思考中", "Thinking")
             }
         } else {
             let stepSummary = steps.isEmpty
@@ -630,19 +668,19 @@ public enum MiloProcessTraceHelper {
         if trimmedText.isEmpty {
             if !cleanSteps.isEmpty {
                 return thinkingRaw.isEmpty
-                    ? L("正在整理工具结果并回复…", "Reviewing tool output & replying…")
-                    : L("正在整理工具结果并思考…", "Reviewing tool output & thinking…")
+                    ? L("正在整理结果…", "Synthesizing output…")
+                    : L("正在整理结果并思考…", "Reviewing output & thinking…")
             }
-            return thinkingRaw.isEmpty
-                ? L("正在推理中…", "Reasoning…")
-                : L("正在推进任务并整理回复…", "Working on task and drafting reply…")
+            // Top editorial status row already displays "思考中" / live thinking — avoid double-stacking.
+            return nil
         }
-        if !cleanSteps.isEmpty && !hasRunning {
+        if hasInlineTools && !cleanSteps.isEmpty && !hasRunning {
             return thinkingRaw.isEmpty
-                ? L("正在整理结果并继续回复…", "Processing results & continuing…")
+                ? L("正在整理结果…", "Synthesizing…")
                 : L("正在整理结果并继续思考…", "Processing results & thinking…")
         }
-        return L("正在继续生成…", "Continuing response…")
+        // Active prose streaming itself is the cleanest indicator — zero bouncing footer.
+        return nil
     }
 
     public enum TimelineSegment: Equatable, Identifiable, Sendable {
@@ -663,15 +701,8 @@ public enum MiloProcessTraceHelper {
         public let segments: [TimelineSegment]
     }
 
-    private static func sliceByScalars(_ text: String, start: Int, end: Int) -> String {
-        let scalars = text.unicodeScalars
-        let total = scalars.count
-        let s = max(0, min(start, total))
-        let e = max(s, min(end, total))
-        guard s < e else { return "" }
-        let startIdx = scalars.index(scalars.startIndex, offsetBy: s)
-        let endIdx = scalars.index(scalars.startIndex, offsetBy: e)
-        return String(scalars[startIdx..<endIdx])
+    private static func isWhitespaceOrNewlineScalar(_ scalar: UnicodeScalar) -> Bool {
+        CharacterSet.whitespacesAndNewlines.contains(scalar)
     }
 
     public static func buildTimelineSegments(
@@ -688,10 +719,13 @@ public enum MiloProcessTraceHelper {
             return TimelinePlan(hasInlineTools: false, legacyTopSteps: legacySteps, segments: segs)
         }
 
-        let leadTrimmed = String(text.drop(while: { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\n" }))
-        let totalScalars = leadTrimmed.unicodeScalars.count
+        // Single-cursor O(L) pass over the zero-copy leading-trimmed scalar slice (eliminates O(K*L) offset scans).
+        let leadTrimmedSlice = text.drop(while: { $0 == " " || $0 == "\t" || $0 == "\r" || $0 == "\n" })
+        let scalars = leadTrimmedSlice.unicodeScalars
         var segments: [TimelineSegment] = []
-        var cursor = 0
+        segments.reserveCapacity(inlineSteps.count + 2)
+        var cursorOffset = 0
+        var cursorIdx = scalars.startIndex
         var groupIdx = 0
         var chunkIdx = 0
         var pending: [BotProcessStep] = []
@@ -704,23 +738,36 @@ public enum MiloProcessTraceHelper {
         }
 
         for st in inlineSteps {
-            let off = max(cursor, min(st.afterTextOffset ?? 0, totalScalars))
-            let between = sliceByScalars(leadTrimmed, start: cursor, end: off)
-            if !between.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                flushGroup()
-                segments.append(.textChunk(id: "\(msgId)#md_\(chunkIdx)", text: between.trimmingCharacters(in: .whitespacesAndNewlines)))
-                chunkIdx += 1
-                cursor = off
-            } else if off > cursor {
-                cursor = off
+            let off = max(cursorOffset, st.afterTextOffset ?? 0)
+            let delta = off - cursorOffset
+            if delta > 0 && cursorIdx < scalars.endIndex {
+                let nextIdx = scalars.index(cursorIdx, offsetBy: delta, limitedBy: scalars.endIndex) ?? scalars.endIndex
+                let slice = scalars[cursorIdx..<nextIdx]
+                if slice.contains(where: { !isWhitespaceOrNewlineScalar($0) }) {
+                    let trimmedBetween = String(slice).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedBetween.isEmpty {
+                        flushGroup()
+                        segments.append(.textChunk(id: "\(msgId)#md_\(chunkIdx)", text: trimmedBetween))
+                        chunkIdx += 1
+                    }
+                }
+                cursorIdx = nextIdx
+                cursorOffset = off
+            } else if off > cursorOffset {
+                cursorOffset = off
             }
             pending.append(st)
         }
         flushGroup()
 
-        let tail = sliceByScalars(leadTrimmed, start: cursor, end: totalScalars)
-        if !tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            segments.append(.textChunk(id: "\(msgId)#md_\(chunkIdx)", text: tail.trimmingCharacters(in: .whitespacesAndNewlines)))
+        if cursorIdx < scalars.endIndex {
+            let tailSlice = scalars[cursorIdx..<scalars.endIndex]
+            if tailSlice.contains(where: { !isWhitespaceOrNewlineScalar($0) }) {
+                let trimmedTail = String(tailSlice).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmedTail.isEmpty {
+                    segments.append(.textChunk(id: "\(msgId)#md_\(chunkIdx)", text: trimmedTail))
+                }
+            }
         }
 
         // Absorb leading pre-text tool calls into the single unified top trace pill so two bars never stack.
@@ -809,7 +856,7 @@ public struct MiloToolTimelineStepRow: View {
                         .frame(width: 14, height: 14)
                 } else {
                     MiloIconView(.CHECK, size: 12)
-                        .foregroundStyle(Color(hex: palette.isDark ? "#4ADE80" : "#16A34A"))
+                        .foregroundStyle(palette.success)
                         .frame(width: 14, height: 14)
                 }
                 if !isLast {
@@ -865,7 +912,7 @@ public struct MiloToolTimelineStepRow: View {
                                 .padding(.horizontal, 8)
                                 .padding(.vertical, 5)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 7, style: .circular))
                         }
                     } else if !step.argsSummary.isEmpty {
                         ScrollView(.horizontal, showsIndicators: false) {
@@ -882,8 +929,8 @@ public struct MiloToolTimelineStepRow: View {
                                     }
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
-                                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
-                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(palette.border, lineWidth: 1))
+                                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .circular))
+                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .circular).stroke(palette.border, lineWidth: 1))
                                 }
                             }
                         }
@@ -952,7 +999,7 @@ public struct MiloInlineToolGroupCardView: View {
             let nowMs = Int64(context.date.timeIntervalSince1970 * 1000)
             let summary = MiloProcessTraceHelper.summarizeToolGroup(steps, parentIsStreaming: parentIsStreaming)
             let headerDur = headerDurationText(nowMs: nowMs)
-            let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+            let cardShape = RoundedRectangle(cornerRadius: 12, style: .circular)
 
             VStack(alignment: .leading, spacing: 0) {
                 Button(action: onToggle) {
@@ -1026,12 +1073,12 @@ public struct MiloInlineToolGroupCardView: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(palette.bgElevated.opacity(isExpanded ? 0.86 : 0.72), in: cardShape)
+            .background(isExpanded ? palette.bgElevated.opacity(0.45) : Color.clear, in: cardShape)
             .overlay(
                 cardShape.stroke(
                     hasIssue
-                        ? palette.warning.opacity(0.45)
-                        : (isLive ? palette.accent.opacity(0.32) : palette.border),
+                        ? palette.warning.opacity(0.36)
+                        : (isExpanded ? palette.border.opacity(0.72) : Color.clear),
                     lineWidth: 1
                 )
             )
@@ -1060,24 +1107,24 @@ public struct MiloInlineToolGroupCardView: View {
 public struct MiloSurfaceCard<Content: View>: View {
     @Environment(\.miloPalette) private var palette
     public var padding: CGFloat = 16
-    public var radius: CGFloat = 16
+    public var radius: CGFloat = MiloRadius.lg
     @ViewBuilder public let content: () -> Content
 
-    public init(padding: CGFloat = 16, radius: CGFloat = 16, @ViewBuilder content: @escaping () -> Content) {
+    public init(padding: CGFloat = 16, radius: CGFloat = MiloRadius.lg, @ViewBuilder content: @escaping () -> Content) {
         self.padding = padding
         self.radius = radius
         self.content = content
     }
 
     public var body: some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: radius, style: .circular)
         content()
             .padding(padding)
             .clipShape(shape)
             .background(
                 shape
                     .fill(palette.bgSurface)
-                    .shadow(color: Color.black.opacity(palette.isDark ? 0.22 : 0.04), radius: 8, y: 2)
+                    .miloShadow(.card, isDark: palette.isDark)
             )
             .overlay(
                 shape.stroke(palette.border, lineWidth: 1)
@@ -1123,9 +1170,10 @@ public struct MiloIconButton: View {
                 .frame(width: 34, height: 34)
                 .background(
                     (isActive ? palette.accentSoft : (!isDisabled && hovering ? palette.bgHover : Color.clear)),
-                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+                .contentShape(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                .animation(MiloMotion.hover, value: hovering)
         }
         .buttonStyle(.miloPlain)
         .disabled(isDisabled)
@@ -1165,19 +1213,20 @@ public struct MiloPillButton: View {
                     .font(.system(size: MiloTypography.sm, weight: .medium))
                     .lineLimit(1)
             }
-            .foregroundStyle(isActive ? palette.bgSurface : (hovering ? palette.textPrimary : palette.textSecondary))
+            .foregroundStyle(isActive ? palette.onAccent : (hovering ? palette.textPrimary : palette.textSecondary))
             .padding(.horizontal, 12)
             .frame(height: 32)
             .background(
-                (isActive ? palette.textPrimary : palette.bgElevated),
-                in: Capsule()
+                (isActive ? palette.accent : palette.bgElevated),
+                in: Capsule(style: .circular)
             )
             .overlay(
-                Capsule()
-                    .strokeBorder(isActive ? palette.textPrimary : (hovering ? palette.borderStrong : palette.border), lineWidth: 1)
+                Capsule(style: .circular)
+                    .strokeBorder(isActive ? palette.accent : (hovering ? palette.borderStrong : palette.border), lineWidth: 1)
             )
             .padding(0.5)
-            .contentShape(Capsule())
+            .contentShape(Capsule(style: .circular))
+            .animation(MiloMotion.hover, value: hovering)
         }
         .buttonStyle(.miloPlain)
         .onHover { hovering = $0 }
@@ -1191,7 +1240,9 @@ public struct MiloSheetChromeModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         content
+            .foregroundStyle(palette.textPrimary)
             .background(palette.bgSurface)
+            .presentationBackground(palette.bgSurface)
             .preferredColorScheme(palette.isDark ? .dark : .light)
     }
 }
@@ -1201,7 +1252,9 @@ public struct MiloPopoverChromeModifier: ViewModifier {
 
     public func body(content: Content) -> some View {
         content
+            .foregroundStyle(palette.textPrimary)
             .background(palette.bgSurface)
+            .presentationBackground(palette.bgSurface)
             .preferredColorScheme(palette.isDark ? .dark : .light)
     }
 }
@@ -1213,6 +1266,41 @@ public extension View {
 
     func miloPopoverChrome() -> some View {
         modifier(MiloPopoverChromeModifier())
+    }
+}
+
+/// Hairline separator using the active Milo palette border instead of system gray `Divider()`.
+public struct MiloDivider: View {
+    @Environment(\.miloPalette) private var palette
+    public var height: CGFloat = 1
+
+    public init(height: CGFloat = 1) {
+        self.height = height
+    }
+
+    public var body: some View {
+        Rectangle()
+            .fill(palette.border)
+            .frame(height: height)
+    }
+}
+
+/// Invisible AppKit drag handle placed behind custom 50pt page topbars so dragging any empty
+/// topbar area smoothly drags the window (buttons layered above still receive clicks normally).
+public struct MiloWindowDragArea: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> NSView {
+        MiloWindowDragNSView()
+    }
+
+    public func updateNSView(_ nsView: NSView, context: Context) {}
+
+    private final class MiloWindowDragNSView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+        override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
     }
 }
 
@@ -1612,10 +1700,15 @@ public final class MiloAttachmentResolver {
                   (200..<300).contains(http.statusCode) else {
                 return nil
             }
-            // Reject redirects to private/internal targets and oversized (>50 MiB) remote files.
-            if let finalHost = http.url?.host, Self.isBlockedPublicDownloadHostResolved(finalHost) {
-                try? fm.removeItem(at: tmp)
-                return nil
+            // Reject redirects to private/internal targets (off MainActor so DNS never stalls UI) and oversized (>50 MiB) remote files.
+            if let finalHost = http.url?.host {
+                let finalBlocked = await Task.detached(priority: .utility) {
+                    Self.isBlockedPublicDownloadHostResolved(finalHost)
+                }.value
+                if finalBlocked {
+                    try? fm.removeItem(at: tmp)
+                    return nil
+                }
             }
             let maxDownloadBytes: Int64 = 50 * 1024 * 1024
             if let attrs = try? fm.attributesOfItem(atPath: tmp.path),
@@ -1651,7 +1744,7 @@ public final class MiloAttachmentResolver {
                 guard let commaIdx = raw.firstIndex(of: ",") else { return nil }
                 let b64 = String(raw[raw.index(after: commaIdx)...])
                 guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
-                return NSImage(data: data)
+                return MiloImageCache.decodeDownsampledImage(from: data, maxPixelDimension: 1200)
             }.value
             if let decoded {
                 MiloImageCache.shared.storeImage(decoded, forKey: raw)
@@ -1669,14 +1762,18 @@ public final class MiloAttachmentResolver {
             if let hit = MiloImageCache.shared.cachedImage(forKey: thumbCacheKey) {
                 return (hit, videoDurationCache[thumbCacheKey], nil)
             }
-            if let fetched = await client.fetchAttachmentThumb(remotePathOrName: remoteCand, maxDim: 480),
-               let img = NSImage(data: fetched.imageData) {
-                MiloImageCache.shared.storeImage(img, forKey: thumbCacheKey)
-                let durStr = fetched.durationMs > 0 ? Self.formatDuration(Double(fetched.durationMs) / 1000.0) : nil
-                if let durStr {
-                    videoDurationCache[thumbCacheKey] = durStr
+            if let fetched = await client.fetchAttachmentThumb(remotePathOrName: remoteCand, maxDim: 480) {
+                let img = await Task.detached(priority: .userInitiated) {
+                    MiloImageCache.decodeDownsampledImage(from: fetched.imageData, maxPixelDimension: 960)
+                }.value
+                if let img {
+                    MiloImageCache.shared.storeImage(img, forKey: thumbCacheKey)
+                    let durStr = fetched.durationMs > 0 ? Self.formatDuration(Double(fetched.durationMs) / 1000.0) : nil
+                    if let durStr {
+                        videoDurationCache[thumbCacheKey] = durStr
+                    }
+                    return (img, durStr, nil)
                 }
-                return (img, durStr, nil)
             }
         }
         guard let url = await resolveOrDownload(attachment: attachment) else {
@@ -1691,7 +1788,7 @@ public final class MiloAttachmentResolver {
                 let (img, dur) = await inFlight.value
                 return (img, dur, url)
             }
-            let task = Task<(NSImage?, String?), Never> {
+            let task = Task.detached(priority: .userInitiated) { () -> (NSImage?, String?) in
                 let asset = AVURLAsset(url: url)
                 let durSec: Double = await {
                     if let d = try? await asset.load(.duration) {
@@ -1744,7 +1841,7 @@ public final class MiloAttachmentResolver {
                 return (hit, nil, url)
             }
             let img = await Task.detached(priority: .userInitiated) {
-                NSImage(contentsOf: url)
+                MiloImageCache.decodeDownsampledImage(from: url, maxPixelDimension: 1600)
             }.value
             if let img {
                 MiloImageCache.shared.storeImage(img, forKey: cacheKey)
@@ -1815,7 +1912,7 @@ public final class MiloAttachmentResolver {
         return (score, acceptable)
     }
 
-    private static func formatDuration(_ totalSeconds: Double) -> String {
+    private nonisolated static func formatDuration(_ totalSeconds: Double) -> String {
         let secs = max(0, Int(totalSeconds.rounded()))
         let h = secs / 3600
         let m = (secs % 3600) / 60
@@ -1833,17 +1930,81 @@ public final class MiloImageCache {
     private let cache: NSCache<NSString, NSImage> = {
         let c = NSCache<NSString, NSImage>()
         c.countLimit = 120
+        c.totalCostLimit = 96 * 1024 * 1024 // 96 MiB decoded pixel budget
         return c
     }()
 
     private init() {}
+
+    private static func estimatedCostBytes(for image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return max(1024, rep.pixelsWide * rep.pixelsHigh * 4)
+        }
+        let w = max(1, Int((image.size.width * 2).rounded()))
+        let h = max(1, Int((image.size.height * 2).rounded()))
+        return max(1024, w * h * 4)
+    }
+
+    /// Downsamples large raster images at decode time using ImageIO so multi-megapixel photos do not
+    /// bloat memory when rendered as thumbnails/chat cards; preserves animated GIFs and vector formats.
+    public nonisolated static func decodeDownsampledImage(
+        from url: URL,
+        maxPixelDimension: CGFloat = 1600
+    ) -> NSImage? {
+        let ext = url.pathExtension.lowercased()
+        if ext == "gif" || ext == "svg" || ext == "pdf" || ext == "icns" {
+            return NSImage(contentsOf: url)
+        }
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOpts as CFDictionary) else {
+            return NSImage(contentsOf: url)
+        }
+        if CGImageSourceGetCount(source) > 1 {
+            return NSImage(contentsOf: url)
+        }
+        let maxPx = max(64, Int(maxPixelDimension.rounded()))
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPx,
+        ]
+        guard let cgImg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return NSImage(contentsOf: url)
+        }
+        return NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+    }
+
+    public nonisolated static func decodeDownsampledImage(
+        from data: Data,
+        maxPixelDimension: CGFloat = 1600
+    ) -> NSImage? {
+        let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOpts as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        if CGImageSourceGetCount(source) > 1 {
+            return NSImage(data: data)
+        }
+        let maxPx = max(64, Int(maxPixelDimension.rounded()))
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPx,
+        ]
+        guard let cgImg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOpts as CFDictionary) else {
+            return NSImage(data: data)
+        }
+        return NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+    }
 
     public func cachedImage(forKey key: String) -> NSImage? {
         cache.object(forKey: key as NSString)
     }
 
     public func storeImage(_ image: NSImage, forKey key: String) {
-        cache.setObject(image, forKey: key as NSString)
+        cache.setObject(image, forKey: key as NSString, cost: Self.estimatedCostBytes(for: image))
     }
 
     public func clearAll() {
@@ -1884,10 +2045,11 @@ public final class MiloImageCache {
                 guard let commaIdx = clean.firstIndex(of: ",") else { return nil }
                 let b64 = String(clean[clean.index(after: commaIdx)...])
                 guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
-                return NSImage(data: data)
+                return Self.decodeDownsampledImage(from: data, maxPixelDimension: 1200)
             }.value
             if let decoded {
-                cache.setObject(decoded, forKey: clean as NSString)
+                let cost = Self.estimatedCostBytes(for: decoded)
+                cache.setObject(decoded, forKey: clean as NSString, cost: cost)
             }
             return decoded
         }
@@ -1903,11 +2065,12 @@ public final class MiloImageCache {
         }
         let path = url.path
         let decoded: NSImage? = await Task.detached(priority: .userInitiated) {
-            NSImage(contentsOfFile: path)
+            Self.decodeDownsampledImage(from: url, maxPixelDimension: 1600)
         }.value
         if let decoded {
-            cache.setObject(decoded, forKey: clean as NSString)
-            cache.setObject(decoded, forKey: path as NSString)
+            let cost = Self.estimatedCostBytes(for: decoded)
+            cache.setObject(decoded, forKey: clean as NSString, cost: cost)
+            cache.setObject(decoded, forKey: path as NSString, cost: cost)
         }
         return decoded
     }
@@ -1922,8 +2085,8 @@ public final class MiloImageCache {
            let commaIdx = clean.firstIndex(of: ",") {
             let b64 = String(clean[clean.index(after: commaIdx)...])
             if let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters),
-               let img = NSImage(data: data) {
-                cache.setObject(img, forKey: clean as NSString)
+               let img = Self.decodeDownsampledImage(from: data, maxPixelDimension: 1200) {
+                cache.setObject(img, forKey: clean as NSString, cost: Self.estimatedCostBytes(for: img))
                 return img
             }
             return nil
@@ -1938,11 +2101,12 @@ public final class MiloImageCache {
         if let hit = cache.object(forKey: url.path as NSString) {
             return hit
         }
-        guard let img = NSImage(contentsOfFile: url.path) else {
+        guard let img = Self.decodeDownsampledImage(from: url, maxPixelDimension: 1600) else {
             return nil
         }
-        cache.setObject(img, forKey: clean as NSString)
-        cache.setObject(img, forKey: url.path as NSString)
+        let cost = Self.estimatedCostBytes(for: img)
+        cache.setObject(img, forKey: clean as NSString, cost: cost)
+        cache.setObject(img, forKey: url.path as NSString, cost: cost)
         return img
     }
 }
@@ -1996,15 +2160,20 @@ public struct CachedAttachmentImageView: View {
         let card = Group {
             if let fastImage {
                 ZStack {
-                    Image(nsImage: fastImage)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(
-                            width: isCompactMode ? maxWidth : nil,
-                            height: isCompactMode ? maxHeight : nil
-                        )
-                        .frame(maxWidth: maxWidth, maxHeight: maxHeight)
-                        .clipped()
+                    Group {
+                        if isCompactMode {
+                            Image(nsImage: fastImage)
+                                .resizable()
+                                .scaledToFill()
+                                .frame(width: maxWidth, height: maxHeight)
+                                .clipped()
+                        } else {
+                            Image(nsImage: fastImage)
+                                .resizable()
+                                .scaledToFit()
+                                .frame(maxWidth: maxWidth, maxHeight: maxHeight)
+                        }
+                    }
 
                     if isVideo && !isCompactMode {
                         Circle()
@@ -2027,7 +2196,7 @@ public struct CachedAttachmentImageView: View {
                                     .foregroundStyle(Color.white)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
-                                    .background(Color.black.opacity(0.68), in: Capsule())
+                                    .background(Color.black.opacity(0.68), in: Capsule(style: .circular))
                                     .padding(7)
                             }
                         }
@@ -2038,14 +2207,14 @@ public struct CachedAttachmentImageView: View {
                     height: isCompactMode ? maxHeight : nil
                 )
                 .frame(maxWidth: maxWidth, maxHeight: maxHeight)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
                 .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
                         .strokeBorder(palette.border, lineWidth: isCompactMode ? 0.5 : 1)
                 )
             } else if isCompactMode {
                 ZStack {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
                         .fill(palette.accent.opacity(0.14))
                     MiloIconView(
                         isVideo ? .VIDEO : (isImage ? .IMAGE : .FILE),
@@ -2055,13 +2224,13 @@ public struct CachedAttachmentImageView: View {
                 }
                 .frame(width: maxWidth, height: maxHeight)
                 .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
                         .strokeBorder(palette.border, lineWidth: 0.5)
                 )
             } else {
                 HStack(spacing: 10) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        RoundedRectangle(cornerRadius: 8, style: .circular)
                             .fill(palette.accent.opacity(0.14))
                             .frame(width: 34, height: 34)
                         MiloIconView(
@@ -2113,9 +2282,9 @@ public struct CachedAttachmentImageView: View {
                 .padding(.horizontal, 11)
                 .padding(.vertical, 8)
                 .frame(minWidth: 160, maxWidth: max(maxWidth, 240))
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: cornerRadius, style: .circular))
                 .overlay(
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
                         .strokeBorder(loadFailed ? palette.danger.opacity(0.6) : palette.border, lineWidth: 1)
                 )
             }
@@ -2137,6 +2306,7 @@ public struct CachedAttachmentImageView: View {
             let res = await MiloAttachmentResolver.shared.loadMediaThumbnail(for: attachment)
             if let img = res.image {
                 loadedImage = img
+                NotificationCenter.default.post(name: .miloVirtualRowContentResized, object: nil)
             } else {
                 loadFailed = true
             }
@@ -2254,7 +2424,7 @@ public struct AttachmentLightboxSheet: View {
     }
 
     private func resetZoomAndPan() {
-        withAnimation(.easeOut(duration: 0.18)) {
+        withAnimation(MiloMotion.standard) {
             zoomScale = 1.0
             panOffset = .zero
         }
@@ -2262,7 +2432,7 @@ public struct AttachmentLightboxSheet: View {
 
     private func adjustZoom(by delta: CGFloat) {
         let next = min(max(zoomScale + delta, 0.5), 5.0)
-        withAnimation(.easeOut(duration: 0.16)) {
+        withAnimation(MiloMotion.quick) {
             zoomScale = next
             if next <= 1.02 {
                 panOffset = .zero
@@ -2317,7 +2487,7 @@ public struct AttachmentLightboxSheet: View {
                             MiloIconView(.BACK, size: 14)
                                 .foregroundStyle(currentIndex > 0 ? palette.textPrimary : palette.textMuted)
                                 .frame(width: 28, height: 28)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                         }
                         .buttonStyle(.miloPlain)
                         .disabled(currentIndex <= 0)
@@ -2332,7 +2502,7 @@ public struct AttachmentLightboxSheet: View {
                             MiloIconView(.CHEVRON_RIGHT, size: 14)
                                 .foregroundStyle(currentIndex + 1 < attachments.count ? palette.textPrimary : palette.textMuted)
                                 .frame(width: 28, height: 28)
-                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
                         }
                         .buttonStyle(.miloPlain)
                         .disabled(currentIndex + 1 >= attachments.count)
@@ -2412,17 +2582,17 @@ public struct AttachmentLightboxSheet: View {
                         }
                         VideoPlayer(player: player)
                             .frame(maxWidth: 880, minHeight: isAudio ? 92 : 420, maxHeight: isAudio ? 136 : 540)
-                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .circular))
                     }
-                    .background(Color.black.opacity(isAudio ? 0.08 : 0.92), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(Color.black.opacity(isAudio ? 0.08 : 0.92), in: RoundedRectangle(cornerRadius: 12, style: .circular))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .circular)
                             .stroke(palette.border, lineWidth: 1)
                     )
                 } else if let loadedImage, !isVideo {
                     GeometryReader { geo in
                         ZStack {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .circular)
                                 .fill(palette.bgElevated)
                             Image(nsImage: loadedImage)
                                 .resizable()
@@ -2460,7 +2630,7 @@ public struct AttachmentLightboxSheet: View {
                                         }
                                 )
                                 .onTapGesture(count: 2) {
-                                    withAnimation(.easeOut(duration: 0.2)) {
+                                    withAnimation(MiloMotion.standard) {
                                         if zoomScale > 1.15 {
                                             zoomScale = 1.0
                                             panOffset = .zero
@@ -2470,9 +2640,9 @@ public struct AttachmentLightboxSheet: View {
                                     }
                                 }
                         }
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .circular))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .circular)
                                 .stroke(palette.border, lineWidth: 1)
                         )
                     }
@@ -2480,9 +2650,9 @@ public struct AttachmentLightboxSheet: View {
                 } else if let pdfDocument {
                     MiloPDFPreviewView(document: pdfDocument)
                         .frame(maxWidth: 880, minHeight: 440, maxHeight: 540)
-                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .circular))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .circular)
                                 .stroke(palette.border, lineWidth: 1)
                         )
                 } else if let textPreview {
@@ -2512,9 +2682,9 @@ public struct AttachmentLightboxSheet: View {
                         }
                     }
                     .frame(maxWidth: 880, minHeight: 380, maxHeight: 540)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        RoundedRectangle(cornerRadius: 12, style: .circular)
                             .stroke(palette.border, lineWidth: 1)
                     )
                 } else {
@@ -2575,7 +2745,7 @@ public struct AttachmentLightboxSheet: View {
                         }
                     }
                     .frame(maxWidth: .infinity, minHeight: 280)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 12, style: .circular))
                 }
             }
 
@@ -2595,7 +2765,7 @@ public struct AttachmentLightboxSheet: View {
                                     compactThumbnail: true
                                 )
                                 .overlay(
-                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    RoundedRectangle(cornerRadius: 8, style: .circular)
                                         .strokeBorder(idx == currentIndex ? palette.accent : Color.clear, lineWidth: 2)
                                 )
                             }
@@ -2843,10 +3013,10 @@ public struct MiloStagedAttachmentPillView: View {
                 .frame(height: 2)
             }
         }
-        .background(isFailed ? palette.danger.opacity(0.08) : palette.bgElevated, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
-        .clipShape(RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .background(isFailed ? palette.danger.opacity(0.08) : palette.bgElevated, in: RoundedRectangle(cornerRadius: 15, style: .circular))
+        .clipShape(RoundedRectangle(cornerRadius: 15, style: .circular))
         .overlay(
-            RoundedRectangle(cornerRadius: 15, style: .continuous)
+            RoundedRectangle(cornerRadius: 15, style: .circular)
                 .strokeBorder(isFailed ? palette.danger.opacity(0.65) : palette.border, lineWidth: 1)
         )
     }

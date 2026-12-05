@@ -5,21 +5,47 @@ use crate::ui::{clear_box, make_scrolled_list, AppController};
 use gtk4::glib;
 use gtk4::pango;
 use gtk4::prelude::*;
-use gtk4::{Box as GtkBox, Button, Entry, Label, Orientation};
+use gtk4::{
+    Align, Box as GtkBox, Button, Entry, Label, Orientation, Revealer, RevealerTransitionType,
+};
 use serde_json::json;
+use std::cell::RefCell;
 use std::rc::Rc;
+
+struct InspectorSessionMeta {
+    id: String,
+    provider_name: String,
+    model_name: String,
+    reasoning_effort: String,
+    permission: String,
+    message_count: usize,
+    context_usage: (usize, usize, f64),
+}
+
+struct InspectorSubagentMeta {
+    id: String,
+    title: String,
+    subagent_status: String,
+    is_running: bool,
+    worktree_branch: String,
+    worktree_path: String,
+}
 
 pub struct RightInspectorView {
     pub root: GtkBox,
     header_slot: GtkBox,
     body_slot: GtkBox,
+    branch_draft: Rc<RefCell<String>>,
+    commit_draft: Rc<RefCell<String>>,
+    terminal_cmd: Rc<RefCell<String>>,
+    terminal_out: Rc<RefCell<String>>,
 }
 
 impl RightInspectorView {
     pub fn new(ctrl: &Rc<AppController>) -> Rc<Self> {
         let root = GtkBox::new(Orientation::Vertical, 0);
         root.add_css_class("milo-inspector");
-        root.set_width_request(360);
+        root.set_hexpand(true);
         root.set_vexpand(true);
 
         let header_slot = GtkBox::new(Orientation::Horizontal, 0);
@@ -36,6 +62,10 @@ impl RightInspectorView {
             root,
             header_slot,
             body_slot,
+            branch_draft: Rc::new(RefCell::new(String::new())),
+            commit_draft: Rc::new(RefCell::new(String::new())),
+            terminal_cmd: Rc::new(RefCell::new(String::new())),
+            terminal_out: Rc::new(RefCell::new(String::new())),
         });
         view.refresh(ctrl);
         view
@@ -47,17 +77,31 @@ impl RightInspectorView {
 
         let (tab, sess_opt, proj_opt, subagents, git_opt, scripts, pal) = {
             let st = ctrl.state.borrow();
-            let s = st.active_session().cloned();
-            let p = s
-                .as_ref()
+            let s_ref = st.active_session();
+            let s = s_ref.map(|x| InspectorSessionMeta {
+                id: x.id.clone(),
+                provider_name: x.provider_name.clone(),
+                model_name: x.model_name.clone(),
+                reasoning_effort: x.reasoning_effort.clone(),
+                permission: x.permission.clone(),
+                message_count: x.messages.len(),
+                context_usage: st.context_usage_fraction(x),
+            });
+            let p = s_ref
                 .and_then(|x| x.project_id.as_deref())
                 .and_then(|pid| st.project_by_id(pid).cloned());
-            let subs: Vec<ChatSession> = s
-                .as_ref()
+            let subs: Vec<InspectorSubagentMeta> = s_ref
                 .map(|x| {
                     st.subagents_for_parent(&x.id)
                         .into_iter()
-                        .cloned()
+                        .map(|sub| InspectorSubagentMeta {
+                            id: sub.id.clone(),
+                            title: sub.title.clone(),
+                            subagent_status: sub.subagent_status.clone(),
+                            is_running: sub.is_running,
+                            worktree_branch: sub.worktree_branch.clone(),
+                            worktree_path: sub.worktree_path.clone(),
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -69,21 +113,39 @@ impl RightInspectorView {
             (st.inspector_tab, s, p, subs, g, sc, ctrl.palette())
         };
 
-        // Header tabs
-        let bar = GtkBox::new(Orientation::Horizontal, 4);
+        // Header tabs (segmented track fits cleanly within 360px in both ZH and EN)
+        let bar = GtkBox::new(Orientation::Horizontal, 6);
         bar.add_css_class("milo-inspector-header");
         bar.set_hexpand(true);
+        bar.set_valign(Align::Center);
 
-        for (tab_item, label) in [
-            (InspectorTab::Diff, t("变更与终端", "Changes & Terminal").to_string()),
+        let seg_track = GtkBox::new(Orientation::Horizontal, 2);
+        seg_track.add_css_class("milo-segmented-track");
+        seg_track.set_hexpand(true);
+        seg_track.set_valign(Align::Center);
+        seg_track.set_homogeneous(true);
+
+        for (tab_item, label, tip) in [
+            (
+                InspectorTab::Diff,
+                t("变更", "Diff").to_string(),
+                t("变更与终端", "Changes & Terminal"),
+            ),
             (
                 InspectorTab::Agents,
-                format!("{} ({})", t("子代理", "Subagents"), subagents.len()),
+                format!("{} ({})", t("代理", "Agents"), subagents.len()),
+                t("子代理列表", "Subagents"),
             ),
-            (InspectorTab::Info, t("上下文", "Context").to_string()),
+            (
+                InspectorTab::Info,
+                t("上下文", "Context").to_string(),
+                t("上下文与会话信息", "Context & Session Info"),
+            ),
         ] {
             let b = Button::with_label(&label);
-            b.add_css_class("milo-chip-btn");
+            b.add_css_class("milo-seg-btn");
+            b.set_valign(Align::Center);
+            b.set_tooltip_text(Some(tip));
             if tab == tab_item {
                 b.add_css_class("active");
             }
@@ -92,15 +154,14 @@ impl RightInspectorView {
                 c.state.borrow_mut().inspector_tab = tab_item;
                 c.refresh_inspector();
             });
-            bar.append(&b);
+            seg_track.append(&b);
         }
-
-        let sp = GtkBox::new(Orientation::Horizontal, 0);
-        sp.set_hexpand(true);
-        bar.append(&sp);
+        bar.append(&seg_track);
 
         let close_btn = Button::new();
         close_btn.add_css_class("milo-icon-btn");
+        close_btn.set_valign(Align::Center);
+        close_btn.set_tooltip_text(Some(t("关闭检查器", "Close Inspector")));
         close_btn.set_child(Some(&icon_widget(MiloIcon::Close, 14, None, 2.0)));
         let c_cl = ctrl.clone();
         close_btn.connect_clicked(move |_| c_cl.toggle_inspector());
@@ -123,7 +184,7 @@ impl RightInspectorView {
     fn render_diff_and_terminal(
         &self,
         ctrl: &Rc<AppController>,
-        sess_opt: Option<&ChatSession>,
+        sess_opt: Option<&InspectorSessionMeta>,
         proj_opt: Option<&Project>,
         git_opt: Option<&GitStatusSummary>,
         scripts: &[WorkspaceScript],
@@ -134,6 +195,7 @@ impl RightInspectorView {
             git_card.add_css_class("milo-card-flat");
 
             let top = GtkBox::new(Orientation::Horizontal, 6);
+            top.set_valign(Align::Center);
             let br_name = git_opt
                 .map(|g| g.branch.as_str())
                 .filter(|s| !s.is_empty())
@@ -149,10 +211,12 @@ impl RightInspectorView {
             title_lbl.add_css_class("milo-title");
             title_lbl.set_xalign(0.0);
             title_lbl.set_hexpand(true);
+            title_lbl.set_ellipsize(pango::EllipsizeMode::End);
             top.append(&title_lbl);
 
             let ref_btn = Button::new();
             ref_btn.add_css_class("milo-icon-btn");
+            ref_btn.set_valign(Align::Center);
             ref_btn.set_tooltip_text(Some(t("刷新 Git 与 Diff", "Refresh Git & Diff")));
             ref_btn.set_child(Some(&icon_widget(MiloIcon::Refresh, 14, None, 1.9)));
             let c_r = ctrl.clone();
@@ -180,41 +244,59 @@ impl RightInspectorView {
                 let st_lbl = Label::new(Some(&st_text));
                 st_lbl.add_css_class("milo-muted");
                 st_lbl.set_xalign(0.0);
+                st_lbl.set_wrap(true);
                 git_card.append(&st_lbl);
             }
 
-            // Branch checkout input
+            // Branch checkout input (draft persisted across refreshes)
             let br_row = GtkBox::new(Orientation::Horizontal, 6);
+            br_row.set_valign(Align::Center);
             let br_e = Entry::new();
             br_e.add_css_class("milo-entry");
+            br_e.set_text(&self.branch_draft.borrow());
             br_e.set_placeholder_text(Some(t(
                 "切换或新建分支名…",
                 "Switch or create branch…",
             )));
             br_e.set_hexpand(true);
+            br_e.set_valign(Align::Center);
+            {
+                let bd = self.branch_draft.clone();
+                br_e.connect_changed(move |e| *bd.borrow_mut() = e.text().to_string());
+            }
             let br_btn = Button::with_label(t("切换", "Checkout"));
             br_btn.add_css_class("milo-chip-btn");
+            br_btn.set_valign(Align::Center);
             let c_br = ctrl.clone();
             let pid_br = proj.id.clone();
             let existing_branches: Vec<String> =
                 git_opt.map(|g| g.branches.clone()).unwrap_or_default();
             let br_e_c = br_e.clone();
-            br_btn.connect_clicked(move |_| {
+            let bd_clr = self.branch_draft.clone();
+            br_btn.connect_clicked(move |btn| {
                 let target = br_e_c.text().trim().to_string();
                 if target.is_empty() {
                     return;
                 }
-                let create = !existing_branches.contains(&target);
+                // Only create when we actually fetched the branch list and target is absent
+                let create = !existing_branches.is_empty() && !existing_branches.contains(&target);
+                btn.set_sensitive(false);
+                let btn_done = btn.clone();
                 let c2 = c_br.clone();
                 let pid2 = pid_br.clone();
+                let br_clr = br_e_c.clone();
+                let bd_c = bd_clr.clone();
                 let rx = c_br.daemon.call_rpc_future(
                     "git.checkout",
                     json!({ "projectId": pid_br, "branch": target, "create": create }),
                     10,
                 );
                 glib::MainContext::default().spawn_local(async move {
+                    btn_done.set_sensitive(true);
                     match rx.await {
                         Ok(Ok(_)) => {
+                            bd_c.borrow_mut().clear();
+                            br_clr.set_text("");
                             c2.show_toast(t("分支切换成功", "Branch switched"));
                             c2.refresh_project_git_and_scripts(&pid2);
                         }
@@ -229,10 +311,15 @@ impl RightInspectorView {
             br_row.append(&br_btn);
             git_card.append(&br_row);
 
-            // Commit & Push
+            // Commit & Push (draft persisted across refreshes; busy guards prevent double-commit)
             let cm_e = Entry::new();
             cm_e.add_css_class("milo-entry");
+            cm_e.set_text(&self.commit_draft.borrow());
             cm_e.set_placeholder_text(Some(t("Commit 提交说明…", "Commit message…")));
+            {
+                let cd = self.commit_draft.clone();
+                cm_e.connect_changed(move |e| *cd.borrow_mut() = e.text().to_string());
+            }
             git_card.append(&cm_e);
 
             let cm_row = GtkBox::new(Orientation::Horizontal, 6);
@@ -242,23 +329,29 @@ impl RightInspectorView {
             let c_cm = ctrl.clone();
             let pid_cm = proj.id.clone();
             let cme1 = cm_e.clone();
-            commit_btn.connect_clicked(move |_| {
+            let cd1 = self.commit_draft.clone();
+            commit_btn.connect_clicked(move |btn| {
                 let msg = cme1.text().trim().to_string();
                 if msg.is_empty() {
                     c_cm.show_toast(t("请先填写 Commit 说明", "Please enter a commit message"));
                     return;
                 }
+                btn.set_sensitive(false);
+                let btn_done = btn.clone();
                 let c2 = c_cm.clone();
                 let pid2 = pid_cm.clone();
                 let cme_clr = cme1.clone();
+                let cd_clr = cd1.clone();
                 let rx = c_cm.daemon.call_rpc_future(
                     "git.commit",
                     json!({ "projectId": pid_cm, "message": msg, "push": false }),
                     20,
                 );
                 glib::MainContext::default().spawn_local(async move {
+                    btn_done.set_sensitive(true);
                     match rx.await {
                         Ok(Ok(_)) => {
+                            cd_clr.borrow_mut().clear();
                             cme_clr.set_text("");
                             c2.show_toast(t("Commit 提交成功", "Committed changes"));
                             c2.refresh_project_git_and_scripts(&pid2);
@@ -271,13 +364,41 @@ impl RightInspectorView {
                 });
             });
 
+            let push_only_btn = Button::with_label("Push");
+            push_only_btn.add_css_class("milo-chip-btn");
+            let c_po = ctrl.clone();
+            let pid_po = proj.id.clone();
+            push_only_btn.connect_clicked(move |btn| {
+                btn.set_sensitive(false);
+                let btn_done = btn.clone();
+                let c2 = c_po.clone();
+                let pid2 = pid_po.clone();
+                let rx = c_po
+                    .daemon
+                    .call_rpc_future("git.push", json!({ "projectId": pid_po }), 25);
+                glib::MainContext::default().spawn_local(async move {
+                    btn_done.set_sensitive(true);
+                    match rx.await {
+                        Ok(Ok(_)) => {
+                            c2.show_toast(t("已推送至远端仓库", "Pushed to remote"));
+                            c2.refresh_project_git_and_scripts(&pid2);
+                        }
+                        Ok(Err(e)) => {
+                            c2.show_toast(&format!("{}{e}", t("推送失败：", "Push failed: ")))
+                        }
+                        Err(_) => {}
+                    }
+                });
+            });
+
             let push_btn = Button::with_label("Commit & Push");
             push_btn.add_css_class("milo-primary-btn");
             push_btn.set_hexpand(true);
             let c_pu = ctrl.clone();
             let pid_pu = proj.id.clone();
             let cme2 = cm_e.clone();
-            push_btn.connect_clicked(move |_| {
+            let cd2 = self.commit_draft.clone();
+            push_btn.connect_clicked(move |btn| {
                 let msg = cme2.text().trim().to_string();
                 if msg.is_empty() {
                     c_pu.show_toast(t(
@@ -286,17 +407,22 @@ impl RightInspectorView {
                     ));
                     return;
                 }
+                btn.set_sensitive(false);
+                let btn_done = btn.clone();
                 let c2 = c_pu.clone();
                 let pid2 = pid_pu.clone();
                 let cme_clr = cme2.clone();
+                let cd_clr = cd2.clone();
                 let rx = c_pu.daemon.call_rpc_future(
                     "git.commit",
                     json!({ "projectId": pid_pu, "message": msg, "push": true }),
                     25,
                 );
                 glib::MainContext::default().spawn_local(async move {
+                    btn_done.set_sensitive(true);
                     match rx.await {
                         Ok(Ok(_)) => {
+                            cd_clr.borrow_mut().clear();
                             cme_clr.set_text("");
                             c2.show_toast(t("已提交并推送远程", "Committed and pushed"));
                             c2.refresh_project_git_and_scripts(&pid2);
@@ -309,6 +435,7 @@ impl RightInspectorView {
                 });
             });
             cm_row.append(&commit_btn);
+            cm_row.append(&push_only_btn);
             cm_row.append(&push_btn);
             git_card.append(&cm_row);
             self.body_slot.append(&git_card);
@@ -323,9 +450,11 @@ impl RightInspectorView {
                 sc_card.append(&st);
                 for sc in scripts {
                     let row = GtkBox::new(Orientation::Horizontal, 6);
+                    row.set_valign(Align::Center);
                     let nl = Label::new(Some(&sc.name));
                     nl.set_xalign(0.0);
                     nl.set_hexpand(true);
+                    nl.set_ellipsize(pango::EllipsizeMode::End);
                     row.append(&nl);
                     let btn = Button::with_label(if sc.is_running {
                         t("停止", "Stop")
@@ -333,6 +462,7 @@ impl RightInspectorView {
                         t("运行", "Run")
                     });
                     btn.add_css_class("milo-chip-btn");
+                    btn.set_valign(Align::Center);
                     let c_sc = ctrl.clone();
                     let pid_sc = proj.id.clone();
                     let sc_id = sc.id.clone();
@@ -358,7 +488,7 @@ impl RightInspectorView {
                 self.body_slot.append(&sc_card);
             }
 
-            // Diff Files
+            // Diff Files (with expandable colorized diff hunk preview)
             if !proj.diff_files.is_empty() {
                 let d_lbl = Label::new(Some(&format!(
                     "{} ({})",
@@ -371,6 +501,8 @@ impl RightInspectorView {
                 for f in &proj.diff_files {
                     let fc = GtkBox::new(Orientation::Vertical, 4);
                     fc.add_css_class("milo-card-flat");
+                    let top_btn = Button::new();
+                    top_btn.add_css_class("milo-flat-btn");
                     let top = GtkBox::new(Orientation::Horizontal, 6);
                     let pl = Label::new(Some(&f.path));
                     pl.add_css_class("milo-mono");
@@ -384,13 +516,27 @@ impl RightInspectorView {
                     top.append(&pl);
                     top.append(&a);
                     top.append(&d);
-                    fc.append(&top);
+                    top_btn.set_child(Some(&top));
+                    fc.append(&top_btn);
+
+                    if !f.hunk.trim().is_empty() {
+                        let rev = Revealer::new();
+                        rev.set_transition_type(RevealerTransitionType::SlideDown);
+                        rev.set_transition_duration(180);
+                        rev.set_reveal_child(false);
+                        rev.set_child(Some(&build_colorized_diff_hunk(&f.hunk, 40)));
+                        let rev_c = rev.clone();
+                        top_btn.connect_clicked(move |_| {
+                            rev_c.set_reveal_child(!rev_c.reveals_child());
+                        });
+                        fc.append(&rev);
+                    }
                     self.body_slot.append(&fc);
                 }
             }
         }
 
-        // Quick Terminal (terminal.exec)
+        // Quick Terminal (terminal.exec; preserves command & output across refreshes + passes workdir)
         let term_card = GtkBox::new(Orientation::Vertical, 8);
         term_card.add_css_class("milo-card-flat");
         let tt = Label::new(Some(t("快捷终端", "Quick Terminal")));
@@ -399,49 +545,63 @@ impl RightInspectorView {
         term_card.append(&tt);
 
         let cmd_row = GtkBox::new(Orientation::Horizontal, 6);
+        cmd_row.set_valign(Align::Center);
         let cmd_e = Entry::new();
         cmd_e.add_css_class("milo-entry");
-        cmd_e.set_placeholder_text(Some(t(
-            "输入 shell 命令（如 git status）",
-            "Enter shell command (e.g. git status)",
-        )));
+        cmd_e.set_text(&self.terminal_cmd.borrow());
+        cmd_e.set_placeholder_text(Some(t("输入命令…", "Enter command…")));
         cmd_e.set_hexpand(true);
+        cmd_e.set_valign(Align::Center);
+        {
+            let tc = self.terminal_cmd.clone();
+            cmd_e.connect_changed(move |e| *tc.borrow_mut() = e.text().to_string());
+        }
         let run_btn = Button::with_label(t("执行", "Run"));
         run_btn.add_css_class("milo-primary-btn");
+        run_btn.set_valign(Align::Center);
         cmd_row.append(&cmd_e);
         cmd_row.append(&run_btn);
         term_card.append(&cmd_row);
 
-        let term_out = Label::new(Some(""));
+        let term_out = Label::new(Some(&self.terminal_out.borrow()));
         term_out.add_css_class("milo-mono");
         term_out.add_css_class("milo-secondary");
         term_out.set_xalign(0.0);
         term_out.set_wrap(true);
+        term_out.set_wrap_mode(pango::WrapMode::WordChar);
         term_out.set_selectable(true);
         term_card.append(&term_out);
 
         let c_tm = ctrl.clone();
         let pid_tm = proj_opt.map(|p| p.id.clone());
+        let workdir_tm = proj_opt
+            .map(|p| p.workspace_path.clone())
+            .filter(|s| !s.trim().is_empty());
         let sid_tm = sess_opt.map(|s| s.id.clone());
         let out_tm = term_out.clone();
+        let out_store = self.terminal_out.clone();
         let run_fn = Rc::new(move |entry: &Entry| {
             let cmd = entry.text().trim().to_string();
             if cmd.is_empty() {
                 return;
             }
-            out_tm.set_text(t("执行中…", "Running…"));
+            let running_msg = t("执行中…", "Running…").to_string();
+            *out_store.borrow_mut() = running_msg.clone();
+            out_tm.set_text(&running_msg);
             let o_c = out_tm.clone();
+            let os_c = out_store.clone();
             let rx = c_tm.daemon.call_rpc_future(
                 "terminal.exec",
                 json!({
                     "projectId": pid_tm,
+                    "workdir": workdir_tm,
                     "sessionId": sid_tm,
                     "command": cmd,
                 }),
                 30,
             );
             glib::MainContext::default().spawn_local(async move {
-                match rx.await {
+                let res_text = match rx.await {
                     Ok(Ok(v)) => {
                         let o = v.get("output").and_then(|x| x.as_str()).unwrap_or("");
                         let e = v.get("error").and_then(|x| x.as_str()).unwrap_or("");
@@ -454,12 +614,13 @@ impl RightInspectorView {
                         } else {
                             format!("Exit {code} ({ms}ms)")
                         };
-                        let trimmed: String = body.chars().take(1800).collect();
-                        o_c.set_text(&trimmed);
+                        body.chars().take(2400).collect::<String>()
                     }
-                    Ok(Err(e)) => o_c.set_text(&format!("{}{e}", t("失败：", "Failed: "))),
-                    Err(_) => o_c.set_text(t("请求取消", "Request cancelled")),
-                }
+                    Ok(Err(e)) => format!("{}{e}", t("失败：", "Failed: ")),
+                    Err(_) => t("请求取消", "Request cancelled").to_string(),
+                };
+                *os_c.borrow_mut() = res_text.clone();
+                o_c.set_text(&res_text);
             });
         });
 
@@ -472,12 +633,9 @@ impl RightInspectorView {
         self.body_slot.append(&term_card);
     }
 
-    fn render_subagents(&self, ctrl: &Rc<AppController>, subagents: &[ChatSession]) {
+    fn render_subagents(&self, ctrl: &Rc<AppController>, subagents: &[InspectorSubagentMeta]) {
         if subagents.is_empty() {
-            let em = Label::new(Some(t(
-                "当前对话尚未派生子代理。开启「多 Agent」后复杂任务将自动拆分并行。",
-                "No subagents spawned in this chat yet. Enable Multi-Agent to split complex tasks in parallel.",
-            )));
+            let em = Label::new(Some(t("暂无子代理", "No subagents")));
             em.add_css_class("milo-muted");
             em.set_wrap(true);
             em.set_xalign(0.0);
@@ -488,6 +646,7 @@ impl RightInspectorView {
             let card = GtkBox::new(Orientation::Vertical, 6);
             card.add_css_class("milo-card-flat");
             let top = GtkBox::new(Orientation::Horizontal, 6);
+            top.set_valign(Align::Center);
             let title_lbl = Label::new(Some(&localize_dynamic(&sub.title)));
             title_lbl.add_css_class("milo-title");
             title_lbl.set_xalign(0.0);
@@ -499,6 +658,7 @@ impl RightInspectorView {
             } else {
                 "milo-badge-success"
             });
+            st.set_valign(Align::Center);
             top.append(&title_lbl);
             top.append(&st);
             card.append(&top);
@@ -508,6 +668,7 @@ impl RightInspectorView {
                 wt.add_css_class("milo-mono");
                 wt.add_css_class("milo-muted");
                 wt.set_xalign(0.0);
+                wt.set_ellipsize(pango::EllipsizeMode::Middle);
                 card.append(&wt);
             }
 
@@ -519,12 +680,17 @@ impl RightInspectorView {
             open.connect_clicked(move |_| c1.select_session(&sid1));
             row.append(&open);
 
-            if !sub.worktree_path.is_empty() {
+            if !sub.worktree_path.is_empty()
+                && !sub.is_running
+                && !sub.subagent_status.eq_ignore_ascii_case("MERGED")
+            {
                 let merge = Button::with_label(t("合并改动", "Merge Changes"));
                 merge.add_css_class("milo-primary-btn");
                 let c2 = ctrl.clone();
                 let sid2 = sub.id.clone();
-                merge.connect_clicked(move |_| {
+                merge.connect_clicked(move |btn| {
+                    btn.set_sensitive(false);
+                    let btn_done = btn.clone();
                     let c3 = c2.clone();
                     let rx = c2.daemon.call_rpc_future(
                         "session.mergeSubagent",
@@ -532,6 +698,7 @@ impl RightInspectorView {
                         15,
                     );
                     glib::MainContext::default().spawn_local(async move {
+                        btn_done.set_sensitive(true);
                         match rx.await {
                             Ok(Ok(_)) => c3.show_toast(t(
                                 "子代理 Worktree 改动已合并",
@@ -554,14 +721,19 @@ impl RightInspectorView {
     fn render_context_info(
         &self,
         ctrl: &Rc<AppController>,
-        sess_opt: Option<&ChatSession>,
+        sess_opt: Option<&InspectorSessionMeta>,
         proj_opt: Option<&Project>,
         pal: &crate::theme::MiloPalette,
     ) {
         let Some(sess) = sess_opt else {
+            let em = Label::new(Some(t("未选择对话", "No chat selected")));
+            em.add_css_class("milo-muted");
+            em.set_wrap(true);
+            em.set_xalign(0.0);
+            self.body_slot.append(&em);
             return;
         };
-        let (toks, win, frac) = ctrl.state.borrow().context_usage_fraction(sess);
+        let (toks, win, frac) = sess.context_usage;
         let card = GtkBox::new(Orientation::Vertical, 10);
         card.add_css_class("milo-card-flat");
 
@@ -609,7 +781,7 @@ impl RightInspectorView {
                 t("执行权限：", "Permission: "),
                 permission_label(&sess.permission).0
             ),
-            format!("{}{}", t("消息条数：", "Messages: "), sess.messages.len()),
+            format!("{}{}", t("消息条数：", "Messages: "), sess.message_count),
             format!(
                 "{}{}",
                 t("绑定项目：", "Project: "),
@@ -622,10 +794,11 @@ impl RightInspectorView {
             let lbl = Label::new(Some(&l));
             lbl.add_css_class("milo-secondary");
             lbl.set_xalign(0.0);
+            lbl.set_wrap(true);
             card.append(&lbl);
         }
 
-        let compact_btn = Button::with_label(t("立即压缩上下文", "Compact Context Now"));
+        let compact_btn = Button::with_label(t("压缩上下文", "Compact Context"));
         compact_btn.add_css_class("milo-primary-btn");
         let c = ctrl.clone();
         let sid = sess.id.clone();
@@ -637,4 +810,26 @@ impl RightInspectorView {
         card.append(&compact_btn);
         self.body_slot.append(&card);
     }
+}
+
+pub fn build_colorized_diff_hunk(hunk: &str, max_lines: usize) -> GtkBox {
+    let box_el = GtkBox::new(Orientation::Vertical, 1);
+    box_el.add_css_class("milo-diff-hunk");
+    for line in hunk.lines().take(max_lines) {
+        let lbl = Label::new(Some(line));
+        lbl.add_css_class("milo-mono");
+        lbl.set_xalign(0.0);
+        lbl.set_wrap(true);
+        lbl.set_wrap_mode(pango::WrapMode::WordChar);
+        lbl.set_selectable(true);
+        if line.starts_with('+') && !line.starts_with("+++") {
+            lbl.add_css_class("milo-diff-add");
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            lbl.add_css_class("milo-diff-del");
+        } else {
+            lbl.add_css_class("milo-muted");
+        }
+        box_el.append(&lbl);
+    }
+    box_el
 }

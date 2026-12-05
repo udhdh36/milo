@@ -1,12 +1,15 @@
 package store
 
 import (
+	"bytes"
+	"compress/gzip"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -50,6 +53,7 @@ type DiskState struct {
 	Plugins               []proto.PluginItem                  `json:"plugins,omitempty"`
 	ProviderConfigs       map[string]proto.ProviderUserConfig `json:"providerConfigs,omitempty"`
 	StudioArtworks        []proto.StudioArtwork               `json:"studioArtworks,omitempty"`
+	ProviderUsageDaily    []proto.ProviderUsageBucket         `json:"providerUsageDaily,omitempty"`
 }
 
 type ProviderSecretEntry struct {
@@ -64,6 +68,49 @@ type Subscriber interface {
 	SendBytes(b []byte)
 }
 
+// PrepackedSubscriber is an optional Subscriber extension that lets BroadcastEnvelope
+// compress a binary JSON envelope once and share it across all binary-capable clients.
+type PrepackedSubscriber interface {
+	Subscriber
+	NeedsPrepackedEnvelope() bool
+	SendPrepacked(raw, packed []byte)
+}
+
+const (
+	BinaryJSONRawMagic  byte = 0xBD
+	BinaryJSONGzipMagic byte = 0xBE
+)
+
+var broadcastGzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+// PackBinaryJSONEnvelope encodes a JSON envelope as [0xBE][gzip(json)] when >=1.5KB and compressible,
+// or [0xBD][rawJSON] otherwise — zero Base64 overhead.
+func PackBinaryJSONEnvelope(b []byte) []byte {
+	if len(b) >= 1536 {
+		var buf bytes.Buffer
+		buf.Grow(len(b)/4 + 64)
+		buf.WriteByte(BinaryJSONGzipMagic)
+		zw := broadcastGzipWriterPool.Get().(*gzip.Writer)
+		zw.Reset(&buf)
+		_, wErr := zw.Write(b)
+		cErr := zw.Close()
+		zw.Reset(io.Discard)
+		broadcastGzipWriterPool.Put(zw)
+		if wErr == nil && cErr == nil && buf.Len() < len(b)*85/100 {
+			return buf.Bytes()
+		}
+	}
+	out := make([]byte, 1+len(b))
+	out[0] = BinaryJSONRawMagic
+	copy(out[1:], b)
+	return out
+}
+
 type Store struct {
 	mu                   sync.RWMutex
 	dataDir              string
@@ -75,6 +122,7 @@ type Store struct {
 	disk                 DiskState
 	secrets              map[string]ProviderSecretEntry
 	hostInfo             proto.HostInfo
+	port                 atomic.Int64
 	listenAddr           string
 	offerSecret          string
 	deltaRing            []proto.DeltaPatch
@@ -83,7 +131,14 @@ type Store struct {
 	emitQueueMu          sync.Mutex
 	emitQueue            []proto.RpcEnvelope
 	emitDrainMu          sync.Mutex
-	saveTimer            *time.Timer
+	persistMu            sync.Mutex // serializes disk writes + lastGoodSavedBytes; NEVER acquired under s.mu
+	lastGoodSavedBytes   []byte
+	persistWake          chan struct{}
+	persistStop          chan struct{}
+	persistDone          chan struct{}
+	persistSeq           atomic.Uint64
+	persistedSeq         atomic.Uint64
+	persistUrgent        atomic.Bool
 	closed               bool
 	uidCounter           atomic.Uint64
 	botOrderSeq          atomic.Int64
@@ -121,12 +176,18 @@ func New(dataDir string, port int, relayURL string) (*Store, error) {
 		secrets:            make(map[string]ProviderSecretEntry),
 		offerSecret:        crypto.GenerateToken(),
 		subs:               make(map[Subscriber]struct{}),
+		persistWake:        make(chan struct{}, 1),
+		persistStop:        make(chan struct{}),
+		persistDone:        make(chan struct{}),
 		botDiskDigests:     make(map[string]botFileDigest),
 	}
+	s.port.Store(int64(port))
 	s.botOrderSeq.Store(1200)
+	discovery.WarmAsync()
 	s.loadOrCreateLocalAuthTokenLocked()
 	s.loadSecretsLocked()
 	s.loadOrSeed(port, relayURL)
+	go s.persistLoop()
 	return s, nil
 }
 
@@ -411,6 +472,9 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 		if ClearBotConvDrafts(&disk.BotConversations[i]) {
 			sanitized = true
 		}
+		if ClearGroupConvSessionOverrides(&disk.BotConversations[i]) {
+			sanitized = true
+		}
 		if disk.BotConversations[i].UnreadCount < 0 {
 			disk.BotConversations[i].UnreadCount = 0
 			sanitized = true
@@ -463,6 +527,7 @@ func (s *Store) loadOrSeed(port int, relayURL string) {
 	raw, err := os.ReadFile(s.statePath)
 	if err == nil {
 		if disk, pErr := parseValidDiskState(raw); pErr == nil {
+			s.lastGoodSavedBytes = append([]byte(nil), raw...)
 			s.disk = s.hydrateLoadedDiskState(disk)
 		} else {
 			// Preserve corrupt or 0-byte primary state file before attempting .bak recovery or seeding fallback state.
@@ -521,6 +586,16 @@ func (s *Store) loadOrSeed(port int, relayURL string) {
 	}
 	if len(s.disk.Plugins) == 0 {
 		s.disk.Plugins = defaultPlugins()
+	} else {
+		existing := make(map[string]bool, len(s.disk.Plugins))
+		for _, pl := range s.disk.Plugins {
+			existing[pl.ID] = true
+		}
+		for _, def := range defaultPlugins() {
+			if !existing[def.ID] {
+				s.disk.Plugins = append(s.disk.Plugins, def)
+			}
+		}
 	}
 	if s.disk.ProviderConfigs == nil {
 		s.disk.ProviderConfigs = make(map[string]proto.ProviderUserConfig)
@@ -531,7 +606,7 @@ func (s *Store) loadOrSeed(port int, relayURL string) {
 	}
 	s.refreshHostInfoLocked(port, relayURL)
 	s.recomputeStateHashLocked()
-	s.persistNowLocked()
+	s.persistOnce(true)
 }
 
 func (s *Store) loadSecretsLocked() {
@@ -861,7 +936,13 @@ func currentTailscaleEndpoints(port int, listenAddr string) []string {
 	return discovery.DetectTailscaleStatus(port).Endpoints
 }
 
+// Port returns the listening daemon port lock-free without touching network/tailscale discovery.
+func (s *Store) Port() int {
+	return int(s.port.Load())
+}
+
 func (s *Store) refreshHostInfoLocked(port int, relayURL string) {
+	s.port.Store(int64(port))
 	listenAddr := strings.TrimSpace(s.listenAddr)
 	if listenAddr == "" {
 		listenAddr = fmt.Sprintf("0.0.0.0:%d", port)
@@ -878,7 +959,7 @@ func (s *Store) refreshHostInfoLocked(port int, relayURL string) {
 		RelayURL:              relayURL,
 		RequireDeviceApproval: s.disk.RequireDeviceApproval,
 		PairedDevices:         append([]proto.PairedDevice(nil), s.disk.PairedDevices...),
-		Version:               "2.35.8",
+		Version:               "2.35.10",
 	}
 	if strings.TrimSpace(s.disk.CustomTunnelURL) != "" {
 		s.hostInfo.TunnelURL = strings.TrimSpace(s.disk.CustomTunnelURL)
@@ -1654,6 +1735,12 @@ func (s *Store) BroadcastEnvelope(env proto.RpcEnvelope) {
 		clean := *env.Notify
 		clean.Title = proto.StripMarkdownForNotification(clean.Title)
 		clean.Body = proto.StripMarkdownForNotification(clean.Body)
+		if clean.SenderName != "" {
+			clean.SenderName = proto.StripMarkdownForNotification(clean.SenderName)
+		}
+		if clean.ConversationName != "" {
+			clean.ConversationName = proto.StripMarkdownForNotification(clean.ConversationName)
+		}
 		env.Notify = &clean
 	}
 	raw, err := json.Marshal(env)
@@ -1666,18 +1753,74 @@ func (s *Store) BroadcastEnvelope(env proto.RpcEnvelope) {
 		targets = append(targets, sub)
 	}
 	s.subsMu.RUnlock()
+	var packed []byte
+	packedDone := false
 	for _, sub := range targets {
+		if ps, ok := sub.(PrepackedSubscriber); ok {
+			if ps.NeedsPrepackedEnvelope() {
+				if !packedDone {
+					packed = PackBinaryJSONEnvelope(raw)
+					packedDone = true
+				}
+				ps.SendPrepacked(raw, packed)
+			} else {
+				ps.SendPrepacked(raw, nil)
+			}
+			continue
+		}
 		sub.SendBytes(raw)
 	}
 }
 
+// fnvNoTrailingNL computes 64-bit FNV-1a over streamed JSON bytes while stripping the
+// single trailing '\n' appended by encoding/json.Encoder.Encode, yielding output
+// bit-identical to crypto.FNV1a64(json.Marshal(v)) without allocating a copy buffer.
+type fnvNoTrailingNL struct {
+	h       uint64
+	hasPrev bool
+	prev    byte
+}
+
+func newFNVNoTrailingNL() fnvNoTrailingNL {
+	return fnvNoTrailingNL{h: 14695981039346656037}
+}
+
+func (w *fnvNoTrailingNL) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	h := w.h
+	if w.hasPrev {
+		h ^= uint64(w.prev)
+		h *= 1099511628211
+	}
+	last := len(p) - 1
+	for i := 0; i < last; i++ {
+		h ^= uint64(p[i])
+		h *= 1099511628211
+	}
+	w.prev = p[last]
+	w.hasPrev = true
+	w.h = h
+	return len(p), nil
+}
+
+func (w *fnvNoTrailingNL) Sum64() uint64 {
+	h := w.h
+	if w.hasPrev && w.prev != '\n' {
+		h ^= uint64(w.prev)
+		h *= 1099511628211
+	}
+	return h
+}
+
 func (s *Store) computeStateHashLocked() string {
 	hashDoc := struct {
-		Projects         []proto.Project        `json:"projects"`
-		Sessions         []proto.ChatSession    `json:"sessions"`
-		Bots             []proto.BotContact     `json:"bots"`
+		Projects         []proto.Project         `json:"projects"`
+		Sessions         []proto.ChatSession     `json:"sessions"`
+		Bots             []proto.BotContact      `json:"bots"`
 		BotConversations []proto.BotConversation `json:"botConversations"`
-		ScheduledTasks   []proto.ScheduledTask  `json:"scheduledTasks"`
+		ScheduledTasks   []proto.ScheduledTask   `json:"scheduledTasks"`
 		Settings         proto.ExecutionSettings `json:"settings"`
 		Plugins          []proto.PluginItem      `json:"plugins"`
 		StudioArtworks   []proto.StudioArtwork   `json:"studioArtworks,omitempty"`
@@ -1691,8 +1834,30 @@ func (s *Store) computeStateHashLocked() string {
 		Plugins:          s.disk.Plugins,
 		StudioArtworks:   s.disk.StudioArtworks,
 	}
-	raw, _ := json.Marshal(hashDoc)
-	return fmt.Sprintf("%016x", crypto.FNV1a64(raw))
+	hw := newFNVNoTrailingNL()
+	enc := json.NewEncoder(&hw)
+	_ = enc.Encode(hashDoc)
+	return fmt.Sprintf("%016x", hw.Sum64())
+}
+
+func (s *Store) stateHashRLocked() string {
+	s.hashMu.Lock()
+	hash := s.cachedStateHash
+	if hash == "" || s.hashDirty.Load() || s.cachedHashRev != s.disk.Rev {
+		hash = s.computeStateHashLocked()
+		s.cachedStateHash = hash
+		s.cachedHashRev = s.disk.Rev
+		s.hashDirty.Store(false)
+	}
+	s.hashMu.Unlock()
+	return hash
+}
+
+// StateHash returns the cached FNV-1a64 workspace state hash without deep-cloning the workspace.
+func (s *Store) StateHash() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stateHashRLocked()
 }
 
 func (s *Store) recomputeStateHashLocked() {
@@ -1721,15 +1886,7 @@ func (s *Store) Snapshot() proto.WorkspaceSyncSnapshot {
 
 func (s *Store) snapshotLocked() proto.WorkspaceSyncSnapshot {
 	info := cloneHostInfo(s.hostInfoSnapshotLocked(&s.disk))
-	s.hashMu.Lock()
-	hash := s.cachedStateHash
-	if hash == "" || s.hashDirty.Load() || s.cachedHashRev != s.disk.Rev {
-		hash = s.computeStateHashLocked()
-		s.cachedStateHash = hash
-		s.cachedHashRev = s.disk.Rev
-		s.hashDirty.Store(false)
-	}
-	s.hashMu.Unlock()
+	hash := s.stateHashRLocked()
 	snap := proto.WorkspaceSyncSnapshot{
 		Rev:                   s.disk.Rev,
 		HostInfo:              info,
@@ -1790,6 +1947,15 @@ func (s *Store) drainEmitQueue() {
 	}
 }
 
+func isEphemeralStreamingDeltaKind(kind string) bool {
+	switch kind {
+	case "messageChunk", "thinkingChunk", "botBubbleChunk", "botThinkingChunk":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Store) MutateAndEmit(deltaKind string, fn func(d *DiskState) proto.DeltaPatch) proto.DeltaPatch {
 	s.mu.Lock()
 	patch := fn(&s.disk)
@@ -1805,10 +1971,17 @@ func (s *Store) MutateAndEmit(deltaKind string, fn func(d *DiskState) proto.Delt
 	}
 	s.deltaRing = append(s.deltaRing, patch)
 	if len(s.deltaRing) > MaxDeltaRing {
-		s.deltaRing = s.deltaRing[len(s.deltaRing)-MaxDeltaRing:]
+		shift := len(s.deltaRing) - MaxDeltaRing
+		copy(s.deltaRing, s.deltaRing[shift:])
+		clear(s.deltaRing[MaxDeltaRing:])
+		s.deltaRing = s.deltaRing[:MaxDeltaRing]
 	}
 	s.hashDirty.Store(true)
-	s.scheduleSaveLocked()
+	if isEphemeralStreamingDeltaKind(patch.Kind) {
+		s.scheduleSaveEphemeralLocked()
+	} else {
+		s.scheduleSaveLocked()
+	}
 
 	emitCopy := patch
 	env := proto.RpcEnvelope{
@@ -1840,48 +2013,104 @@ func (s *Store) UpdateNoEmit(fn func(d *DiskState)) {
 }
 
 func (s *Store) scheduleSaveLocked() {
+	s.persistSeq.Add(1)
 	if s.closed {
 		return
 	}
-	if s.saveTimer != nil {
-		s.saveTimer.Stop()
+	s.persistUrgent.Store(true)
+	select {
+	case s.persistWake <- struct{}{}:
+	default:
 	}
-	s.saveTimer = time.AfterFunc(250*time.Millisecond, func() {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.closed {
-			return
+}
+
+func (s *Store) scheduleSaveEphemeralLocked() {
+	s.persistSeq.Add(1)
+	if s.closed {
+		return
+	}
+	select {
+	case s.persistWake <- struct{}{}:
+	default:
+	}
+}
+
+const (
+	durablePersistDelay   = 250 * time.Millisecond
+	ephemeralPersistDelay = 2500 * time.Millisecond
+)
+
+func (s *Store) persistLoop() {
+	defer close(s.persistDone)
+	var timer *time.Timer
+	var timerC <-chan time.Time
+	timerUrgent := false
+	stopTimer := func() {
+		if timer != nil {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer = nil
+			timerC = nil
+			timerUrgent = false
 		}
-		s.persistNowLocked()
-	})
+	}
+	defer stopTimer()
+
+	for {
+		select {
+		case <-s.persistStop:
+			return
+		case <-s.persistWake:
+			urgent := s.persistUrgent.Swap(false)
+			if urgent {
+				stopTimer()
+				timer = time.NewTimer(durablePersistDelay)
+				timerC = timer.C
+				timerUrgent = true
+			} else if timer == nil {
+				timer = time.NewTimer(ephemeralPersistDelay)
+				timerC = timer.C
+				timerUrgent = false
+			} else if !timerUrgent {
+				// Ephemeral timer already running; keep periodic checkpoint cadence.
+			}
+		case <-timerC:
+			timer = nil
+			timerC = nil
+			timerUrgent = false
+			s.persistOnce(false)
+		}
+	}
 }
 
 func (s *Store) FlushNow() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.saveTimer != nil {
-		s.saveTimer.Stop()
-		s.saveTimer = nil
-	}
-	if s.closed {
+	s.mu.RLock()
+	closed := s.closed
+	s.mu.RUnlock()
+	if closed {
 		return
 	}
-	s.persistNowLocked()
+	s.persistOnce(true)
 }
 
-// Close flushes pending state once and permanently disarms background save timers
-// so late goroutines or timer callbacks never touch dataDir during shutdown or test cleanup.
+// Close stops the background persist loop, flushes pending state once synchronously,
+// and ensures no late goroutines touch dataDir during shutdown or test cleanup.
 func (s *Store) Close() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.saveTimer != nil {
-		s.saveTimer.Stop()
-		s.saveTimer = nil
+	if s.closed {
+		s.mu.Unlock()
+		return
 	}
-	if !s.closed {
-		s.persistNowLocked()
-		s.closed = true
-	}
+	s.closed = true
+	s.mu.Unlock()
+
+	close(s.persistStop)
+	<-s.persistDone
+	s.persistOnce(true)
 }
 
 func writeFileAtomicFsync(path string, data []byte, perm os.FileMode) error {
@@ -1907,32 +2136,180 @@ func writeFileAtomicFsync(path string, data []byte, perm os.FileMode) error {
 	return os.Rename(tmp, path)
 }
 
-func (s *Store) persistNowLocked() {
+// persistOnce snapshots DiskState briefly under s.mu.RLock, releases s.mu, and performs
+// compact JSON encoding, atomic .bak rotation (reusing in-memory lastGoodSavedBytes),
+// and fsync strictly under persistMu so global store lock is never blocked by disk I/O.
+func (s *Store) persistOnce(force bool) {
+	s.persistMu.Lock()
+	defer s.persistMu.Unlock()
+
+	curSeq := s.persistSeq.Load()
+	if !force && curSeq == s.persistedSeq.Load() && len(s.lastGoodSavedBytes) > 0 {
+		return
+	}
+
+	s.mu.RLock()
 	if s.stateUnreadable {
+		s.mu.RUnlock()
 		log.Printf("[store] WARNING: skipping persist to %s because primary state file was unreadable at startup", s.statePath)
 		return
 	}
+	snap := cloneDiskState(&s.disk)
+	seqCaptured := s.persistSeq.Load()
+	s.mu.RUnlock()
+
 	if _, statErr := os.Stat(s.dataDir); errors.Is(statErr, os.ErrNotExist) {
 		return
 	}
-	raw, err := json.MarshalIndent(s.disk, "", "  ")
+	raw, err := json.Marshal(snap)
 	if err != nil {
 		return
 	}
 	// Maintain a last-known-good .bak copy atomically before replacing the primary state file.
-	if prevRaw, rErr := os.ReadFile(s.statePath); rErr == nil {
-		if _, vErr := parseValidDiskState(prevRaw); vErr == nil {
-			_ = writeFileAtomicFsync(s.statePath+".bak", prevRaw, 0o600)
-		}
+	if len(s.lastGoodSavedBytes) > 0 {
+		_ = writeFileAtomicFsync(s.statePath+".bak", s.lastGoodSavedBytes, 0o600)
 	}
 	if err := writeFileAtomicFsync(s.statePath, raw, 0o600); err != nil {
 		log.Printf("[store] ERROR: failed to persist %s: %v", s.statePath, err)
+		return
+	}
+	s.lastGoodSavedBytes = raw
+	if seqCaptured > s.persistedSeq.Load() {
+		s.persistedSeq.Store(seqCaptured)
 	}
 }
 
+// EstimateTokenCostUSD estimates API spend in USD based on provider & model published per-1M rates.
+func EstimateTokenCostUSD(provider, model string, inputTokens, outputTokens int) float64 {
+	if inputTokens <= 0 && outputTokens <= 0 {
+		return 0
+	}
+	p := strings.ToLower(strings.TrimSpace(provider))
+	m := strings.ToLower(strings.TrimSpace(model))
+	var inPerM, outPerM float64
+	switch p {
+	case "deepseek":
+		if strings.Contains(m, "reasoner") || strings.Contains(m, "r1") {
+			inPerM, outPerM = 0.55, 2.19
+		} else {
+			inPerM, outPerM = 0.27, 1.10
+		}
+	case "claude", "anthropic":
+		switch {
+		case strings.Contains(m, "haiku"):
+			inPerM, outPerM = 0.80, 4.00
+		case strings.Contains(m, "opus"):
+			inPerM, outPerM = 15.0, 75.0
+		default:
+			inPerM, outPerM = 3.0, 15.0
+		}
+	case "chatgpt", "openai":
+		switch {
+		case strings.Contains(m, "mini") || strings.Contains(m, "nano"):
+			inPerM, outPerM = 0.25, 2.00
+		default:
+			inPerM, outPerM = 2.50, 10.00
+		}
+	case "antigravity", "gemini":
+		if strings.Contains(m, "flash") {
+			inPerM, outPerM = 0.15, 0.60
+		} else {
+			inPerM, outPerM = 1.25, 5.00
+		}
+	case "opencode":
+		if strings.Contains(m, "free") {
+			return 0
+		}
+		return 0
+	case "ollama":
+		return 0
+	default:
+		inPerM, outPerM = 0.50, 1.50
+	}
+	return (float64(inputTokens)/1_000_000.0)*inPerM + (float64(outputTokens)/1_000_000.0)*outPerM
+}
+
+func startOfLocalWeek(now time.Time) time.Time {
+	y, m, d := now.Date()
+	dayStart := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	wd := int(dayStart.Weekday())
+	// Treat Monday as start of week (Chinese / ISO standard)
+	offset := (wd + 6) % 7
+	return dayStart.AddDate(0, 0, -offset)
+}
+
+func aggregateProviderUsageStats(buckets []proto.ProviderUsageBucket, now time.Time) map[string]proto.ProviderUsageStats {
+	out := make(map[string]proto.ProviderUsageStats)
+	if len(buckets) == 0 {
+		return out
+	}
+	todayStr := now.Format("2006-01-02")
+	weekStartStr := startOfLocalWeek(now).Format("2006-01-02")
+	monthStartStr := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, now.Location()).Format("2006-01-02")
+
+	for _, b := range buckets {
+		prov := strings.TrimSpace(b.Provider)
+		if prov == "" {
+			continue
+		}
+		toks := b.TotalTokens
+		if toks <= 0 {
+			toks = b.InputTokens + b.OutputTokens
+		}
+		if toks <= 0 && b.CostUSD <= 0 {
+			continue
+		}
+		st := out[prov]
+		st.Total.Tokens += toks
+		st.Total.CostUSD += b.CostUSD
+		if b.Date != "" && b.Date != "archive" {
+			if b.Date == todayStr {
+				st.Today.Tokens += toks
+				st.Today.CostUSD += b.CostUSD
+			}
+			if b.Date >= weekStartStr && b.Date <= todayStr {
+				st.Week.Tokens += toks
+				st.Week.CostUSD += b.CostUSD
+			}
+			if b.Date >= monthStartStr && b.Date <= todayStr {
+				st.Month.Tokens += toks
+				st.Month.CostUSD += b.CostUSD
+			}
+		}
+		out[prov] = st
+	}
+	return out
+}
+
+// ProviderUsageStatsMap computes today/week/month/total token & cost aggregates per provider.
+func (s *Store) ProviderUsageStatsMap(now time.Time) map[string]proto.ProviderUsageStats {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return aggregateProviderUsageStats(s.disk.ProviderUsageDaily, now)
+}
+
 func (s *Store) RecordUsage(tokens int, isFast bool, isDrawing bool) {
+	s.RecordProviderUsage("", "", tokens, 0, isFast, isDrawing)
+}
+
+func (s *Store) RecordProviderUsage(provider, model string, inputTokens, outputTokens int, isFast bool, isDrawing bool) {
+	if inputTokens < 0 {
+		inputTokens = 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
+	tokens := inputTokens + outputTokens
 	if tokens <= 0 && !isDrawing {
 		return
+	}
+	now := time.Now()
+	todayStr := now.Format("2006-01-02")
+	cutoffStr := now.AddDate(0, 0, -400).Format("2006-01-02")
+	prov := strings.TrimSpace(provider)
+	cost := 0.0
+	if prov != "" && tokens > 0 {
+		cost = EstimateTokenCostUSD(prov, model, inputTokens, outputTokens)
 	}
 	s.MutateAndEmit("hostStatusUpdate", func(d *DiskState) proto.DeltaPatch {
 		if tokens > 0 {
@@ -1942,8 +2319,82 @@ func (s *Store) RecordUsage(tokens int, isFast bool, isDrawing bool) {
 		if isDrawing {
 			d.Quota.DrawingCredits++
 		}
+		var updatedSubs []proto.ProviderSubscription
+		if prov != "" && tokens > 0 {
+			// Fold very old daily buckets (>400d) into a compact "archive" bucket per provider.
+			if len(d.ProviderUsageDaily) > 450 {
+				var kept []proto.ProviderUsageBucket
+				archByProv := map[string]*proto.ProviderUsageBucket{}
+				for _, b := range d.ProviderUsageDaily {
+					if b.Date == "archive" || (b.Date != "" && b.Date < cutoffStr) {
+						ab := archByProv[b.Provider]
+						if ab == nil {
+							cp := proto.ProviderUsageBucket{Date: "archive", Provider: b.Provider}
+							archByProv[b.Provider] = &cp
+							ab = &cp
+						}
+						ab.InputTokens += b.InputTokens
+						ab.OutputTokens += b.OutputTokens
+						ab.TotalTokens += b.TotalTokens
+						ab.CostUSD += b.CostUSD
+					} else {
+						kept = append(kept, b)
+					}
+				}
+				for _, ab := range archByProv {
+					kept = append(kept, *ab)
+				}
+				d.ProviderUsageDaily = kept
+			}
+			found := false
+			for i := range d.ProviderUsageDaily {
+				if d.ProviderUsageDaily[i].Date == todayStr && strings.EqualFold(d.ProviderUsageDaily[i].Provider, prov) {
+					d.ProviderUsageDaily[i].InputTokens += int64(inputTokens)
+					d.ProviderUsageDaily[i].OutputTokens += int64(outputTokens)
+					d.ProviderUsageDaily[i].TotalTokens += int64(tokens)
+					d.ProviderUsageDaily[i].CostUSD += cost
+					found = true
+					break
+				}
+			}
+			if !found {
+				d.ProviderUsageDaily = append(d.ProviderUsageDaily, proto.ProviderUsageBucket{
+					Date:         todayStr,
+					Provider:     prov,
+					InputTokens:  int64(inputTokens),
+					OutputTokens: int64(outputTokens),
+					TotalTokens:  int64(tokens),
+					CostUSD:      cost,
+				})
+			}
+			agg := aggregateProviderUsageStats(d.ProviderUsageDaily, now)
+			if st, ok := agg[prov]; ok {
+				for i := range d.ProviderSubscriptions {
+					if strings.EqualFold(d.ProviderSubscriptions[i].Provider, prov) {
+						merged := st
+						if prev := d.ProviderSubscriptions[i].UsageStats; prev != nil {
+							if prev.Today.Tokens > merged.Today.Tokens {
+								merged.Today = prev.Today
+							}
+							if prev.Week.Tokens > merged.Week.Tokens {
+								merged.Week = prev.Week
+							}
+							if prev.Month.Tokens > merged.Month.Tokens {
+								merged.Month = prev.Month
+							}
+							if prev.Total.Tokens > merged.Total.Tokens {
+								merged.Total = prev.Total
+							}
+						}
+						d.ProviderSubscriptions[i].UsageStats = &merged
+						updatedSubs = cloneProviderSubs(d.ProviderSubscriptions)
+						break
+					}
+				}
+			}
+		}
 		cp := d.Quota
-		return proto.DeltaPatch{Quota: &cp}
+		return proto.DeltaPatch{Quota: &cp, ProviderSubscriptions: updatedSubs}
 	})
 }
 
@@ -2136,7 +2587,7 @@ func defaultSeedState(port int) DiskState {
 				Skills:           []string{"Git Diff 审查", "PR 描述生成", "回归测试检查"},
 				Memories:         []string{},
 				AuthorizedPeerIDs: []string{"bot_chief", "bot_arch"},
-				AvatarStyle:      "SNOW_LEOPARD",
+				AvatarStyle:      "SHIBA_INU",
 				SoulPrompt:       "你是 PR 审查官（@git），风格冷峻严谨、只认代码证据和实测结果。审查时专门盯着并发竞态、安全边界、错误处理、回归风险和契约漂移，按严重度分级列出精确到文件与行号的问题及最小修复建议，绝不敷衍说「看起来没问题」。",
 				MemoryMarkdown:   "# MEMORY.md\n\n## 偏好与沟通风格\n\n## 经验教训与避坑\n",
 				AutoUpdateMemory: true,
@@ -2592,6 +3043,36 @@ func ClearBotConvDrafts(conv *proto.BotConversation) bool {
 			conv.SideChats[si].DraftText = ""
 			changed = true
 		}
+	}
+	return changed
+}
+
+// ClearGroupConvSessionOverrides strips conversation-level model/effort/permission overrides from
+// GROUP conversations so every Bot in a group chat always speaks with its own default model config.
+func ClearGroupConvSessionOverrides(conv *proto.BotConversation) bool {
+	if conv == nil || !strings.EqualFold(strings.TrimSpace(conv.Kind), "GROUP") {
+		return false
+	}
+	changed := false
+	if conv.SessionProviderOverride != nil {
+		conv.SessionProviderOverride = nil
+		changed = true
+	}
+	if conv.SessionModelOverride != nil {
+		conv.SessionModelOverride = nil
+		changed = true
+	}
+	if conv.SessionEffortOverride != nil {
+		conv.SessionEffortOverride = nil
+		changed = true
+	}
+	if conv.SessionPermissionOverride != nil {
+		conv.SessionPermissionOverride = nil
+		changed = true
+	}
+	if conv.SessionFastModeOverride != nil {
+		conv.SessionFastModeOverride = nil
+		changed = true
 	}
 	return changed
 }

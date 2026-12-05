@@ -210,18 +210,14 @@ fun View.applyLiquidGlass(
         }
     }
     clipToOutline = false
-    applySoftShadow(this, elevationDp)
+    applySoftShadow(this, elevationDp, isDark = isDark)
 }
 
 class LiquidGlassFrameLayout(context: Context) : FrameLayout(context) {
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                animate().scaleX(0.93f).scaleY(0.93f).setDuration(85L).start()
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
-            }
+            MotionEvent.ACTION_DOWN -> applyPressScaleFeedback(true, 0.94f)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> applyPressScaleFeedback(false)
         }
         return super.dispatchTouchEvent(ev)
     }
@@ -230,12 +226,8 @@ class LiquidGlassFrameLayout(context: Context) : FrameLayout(context) {
 class LiquidGlassLinearLayout(context: Context) : LinearLayout(context) {
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> {
-                animate().scaleX(0.95f).scaleY(0.95f).setDuration(85L).start()
-            }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
-            }
+            MotionEvent.ACTION_DOWN -> applyPressScaleFeedback(true, MiloMotion.PRESS_SCALE)
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> applyPressScaleFeedback(false)
         }
         return super.dispatchTouchEvent(ev)
     }

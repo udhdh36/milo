@@ -7,30 +7,108 @@ pub mod projects_tasks;
 pub mod rail;
 pub mod sidebar;
 
+use crate::avatars::bot_avatar_widget;
 use crate::crypto::PairingOffer;
 use crate::daemon::{ConnectionConfig, DaemonClient, DaemonEvent};
 use crate::i18n::{self, is_english, t};
 use crate::icons::{icon_widget, MiloIcon};
 use crate::models::*;
-use crate::state::{AppState, BotMarkReadRequest, DeltaChangeKind};
+use crate::state::{flush_private_file_writes, AppState, BotMarkReadRequest, DirtyFlags};
 use crate::theme::MiloPalette;
 use gtk4::gdk;
+use gtk4::gio;
 use gtk4::glib;
+use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Application, ApplicationWindow, Box as GtkBox, Button, ContentFit, CssProvider,
-    EventControllerKey, FileDialog, FileLauncher, Label, Orientation, Overlay, Picture,
-    ProgressBar, Revealer, RevealerTransitionType, ScrolledWindow, Stack, StackTransitionType,
-    TextView, UriLauncher, Video, Widget, Window, WrapMode,
+    Align, Allocation, Application, ApplicationWindow, AspectFrame, Box as GtkBox, Button,
+    ContentFit, CssProvider, EventControllerKey, FileDialog, FileLauncher, HeaderBar, Label,
+    LayoutManager, Orientation, Overlay, Picture, ProgressBar, Revealer, RevealerTransitionType,
+    ScrolledWindow, SizeRequestMode, Stack, StackTransitionType, TextView, UriLauncher, Video,
+    Widget, Window, WrapMode,
 };
 use serde_json::json;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ThumbTexKey {
+    path: PathBuf,
+    len: u64,
+    mtime_secs: u64,
+}
+
+struct BoundedThumbCache {
+    map: HashMap<ThumbTexKey, gdk::Texture>,
+    order: VecDeque<ThumbTexKey>,
+    cap: usize,
+}
+
+impl BoundedThumbCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::with_capacity(cap),
+            order: VecDeque::with_capacity(cap),
+            cap: cap.max(1),
+        }
+    }
+
+    fn get_or_load(&mut self, path: &Path) -> Option<gdk::Texture> {
+        let md = std::fs::metadata(path).ok()?;
+        if !md.is_file() || md.len() == 0 {
+            return None;
+        }
+        let mtime_secs = md
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let key = ThumbTexKey {
+            path: path.to_path_buf(),
+            len: md.len(),
+            mtime_secs,
+        };
+        if let Some(tex) = self.map.get(&key) {
+            return Some(tex.clone());
+        }
+        let tex = gdk::Texture::from_filename(path).ok()?;
+        if self.map.len() >= self.cap {
+            while let Some(oldest) = self.order.pop_front() {
+                if self.map.remove(&oldest).is_some() {
+                    break;
+                }
+            }
+        }
+        self.order.push_back(key.clone());
+        self.map.insert(key, tex.clone());
+        Some(tex)
+    }
+}
+
+thread_local! {
+    static THUMB_TEX_CACHE: RefCell<BoundedThumbCache> =
+        RefCell::new(BoundedThumbCache::new(96));
+}
+
+/// Decodes and caches a local image / thumbnail file as a reusable `gdk::Texture`
+/// so message refreshes and modals never re-decode PNG/JPEG bytes on every rebuild.
+pub fn load_cached_texture(path: &Path) -> Option<gdk::Texture> {
+    THUMB_TEX_CACHE.with(|c| c.borrow_mut().get_or_load(path))
+}
+
+pub fn set_picture_cached_file(pic: &Picture, path: &Path) {
+    if let Some(tex) = load_cached_texture(path) {
+        pic.set_paintable(Some(&tex));
+    } else {
+        pic.set_filename(Some(path));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StageKind {
@@ -65,8 +143,17 @@ fn choose_stage_transition(
     if prev_stage == next_stage {
         return StackTransitionType::None;
     }
-    if prev_stage == StageKind::Panel {
+    let is_panel_drill = |s: StageKind| {
+        matches!(
+            s,
+            StageKind::ProjectsHub | StageKind::ProjectOverview | StageKind::ScheduledTasks
+        )
+    };
+    if prev_stage == StageKind::Panel && is_panel_drill(next_stage) {
         return StackTransitionType::SlideLeft;
+    }
+    if is_panel_drill(prev_stage) && next_stage == StageKind::Panel {
+        return StackTransitionType::SlideRight;
     }
     if prev_stage == StageKind::ProjectsHub && next_stage == StageKind::ProjectOverview {
         return StackTransitionType::SlideLeft;
@@ -74,6 +161,7 @@ fn choose_stage_transition(
     if prev_stage == StageKind::ProjectOverview && next_stage == StageKind::ProjectsHub {
         return StackTransitionType::SlideRight;
     }
+    // Symmetric Crossfade for all peer top-level dock switches (Chat <-> Bot <-> Panel)
     StackTransitionType::Crossfade
 }
 
@@ -87,9 +175,15 @@ pub struct AppController {
     sidebar_revealer: Revealer,
     sidebar_slot: GtkBox,
     stage_stack: Stack,
+    inspector_revealer: Revealer,
     inspector_slot: GtkBox,
+    toast_revealer: Revealer,
     toast_slot: GtkBox,
+    approval_revealer: Revealer,
     approval_slot: GtkBox,
+    header_host_dot: GtkBox,
+    header_host_lbl: Label,
+    header_search_lbl: Label,
 
     current_stage: RefCell<StageKind>,
     current_panel_section: RefCell<PanelSection>,
@@ -97,19 +191,22 @@ pub struct AppController {
     chat_view: RefCell<Option<Rc<chat::ChatWorkspaceView>>>,
     bot_view: RefCell<Option<Rc<bot::BotWorkspaceView>>>,
     inspector_view: RefCell<Option<Rc<inspector::RightInspectorView>>>,
+    settings_refresh_hook: RefCell<Option<Rc<dyn Fn()>>>,
     toast_seq: RefCell<u64>,
     upload_cancels: RefCell<HashMap<String, (Arc<AtomicBool>, String)>>,
+    in_flight_thumbs: RefCell<HashSet<PathBuf>>,
     browser_listeners: RefCell<HashMap<u64, Rc<dyn Fn(&BrowserFrameEvent)>>>,
     browser_listener_seq: RefCell<u64>,
     follow_system_flag: Arc<std::sync::atomic::AtomicBool>,
     system_dark_latest: Arc<std::sync::atomic::AtomicBool>,
-    stop_theme_watcher: Arc<std::sync::atomic::AtomicBool>,
+    is_applying_gtk_theme: std::cell::Cell<bool>,
+    portal_theme_active: std::cell::Cell<bool>,
 }
 
 impl AppController {
     pub fn build(app: &Application, cli_daemon_url: Option<String>, cli_pair_uri: Option<String>) -> Rc<Self> {
-        let system_dark = detect_system_dark_mode();
-        let mut initial_state = AppState::new(system_dark);
+        let (system_dark, system_dark_authoritative) = detect_system_dark_mode_fast_probe();
+        let mut initial_state = AppState::new_with_system_dark(system_dark, system_dark_authoritative);
         if let Some(url) = cli_daemon_url {
             initial_state.prefs.daemon_ws_url = crate::daemon::normalize_ws_url(&url);
         }
@@ -130,24 +227,79 @@ impl AppController {
             .build();
         window.add_css_class("milo-window");
 
-        // Load CSS provider on default display
+        // Integrated functional Quiet Luxury HeaderBar (eliminates wasted empty double-decker chrome)
+        let headerbar = HeaderBar::new();
+        headerbar.add_css_class("milo-titlebar");
+        headerbar.set_show_title_buttons(true);
+
+        let hb_left = GtkBox::new(Orientation::Horizontal, 6);
+        hb_left.set_valign(Align::Center);
+        let hb_sidebar_btn = Button::new();
+        hb_sidebar_btn.add_css_class("milo-icon-btn");
+        hb_sidebar_btn.set_tooltip_text(Some(t("切换侧栏 (Ctrl+B)", "Toggle Sidebar (Ctrl+B)")));
+        hb_sidebar_btn.set_child(Some(&icon_widget(MiloIcon::Sidebar, 15, None, 1.8)));
+        hb_left.append(&hb_sidebar_btn);
+
+        let hb_host_btn = Button::new();
+        hb_host_btn.add_css_class("milo-header-host-pill");
+        hb_host_btn.set_tooltip_text(Some(t("宿主机与连接状态", "Host & Connection Status")));
+        let hb_host_row = GtkBox::new(Orientation::Horizontal, 6);
+        hb_host_row.set_valign(Align::Center);
+        let header_host_dot = GtkBox::new(Orientation::Horizontal, 0);
+        header_host_dot.set_valign(Align::Center);
+        header_host_dot.add_css_class("milo-conn-dot-connecting");
+        let header_host_lbl = Label::new(Some("Milo"));
+        header_host_lbl.add_css_class("milo-secondary");
+        header_host_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        header_host_lbl.set_max_width_chars(22);
+        hb_host_row.append(&header_host_dot);
+        hb_host_row.append(&header_host_lbl);
+        hb_host_btn.set_child(Some(&hb_host_row));
+        hb_left.append(&hb_host_btn);
+        headerbar.pack_start(&hb_left);
+
+        let hb_search_btn = Button::new();
+        hb_search_btn.add_css_class("milo-header-search-pill");
+        let hb_search_row = GtkBox::new(Orientation::Horizontal, 6);
+        hb_search_row.set_valign(Align::Center);
+        hb_search_row.append(&icon_widget(MiloIcon::Search, 13, None, 1.8));
+        let header_search_lbl = Label::new(Some(t("搜索…  Ctrl+K", "Search…  Ctrl+K")));
+        hb_search_row.append(&header_search_lbl);
+        hb_search_btn.set_child(Some(&hb_search_row));
+        headerbar.set_title_widget(Some(&hb_search_btn));
+
+        let hb_right = GtkBox::new(Orientation::Horizontal, 4);
+        hb_right.set_valign(Align::Center);
+        let hb_inspector_btn = Button::new();
+        hb_inspector_btn.add_css_class("milo-icon-btn");
+        hb_inspector_btn.set_tooltip_text(Some(t("切换检查器 (Ctrl+/)", "Toggle Inspector (Ctrl+/)")));
+        hb_inspector_btn.set_child(Some(&icon_widget(MiloIcon::PanelRight, 15, None, 1.8)));
+        hb_right.append(&hb_inspector_btn);
+        headerbar.pack_end(&hb_right);
+
+        window.set_titlebar(Some(&headerbar));
+
+        // Load CSS provider on default display at USER priority so Yaru/Adwaita gradients never bleed through
         let css_provider = CssProvider::new();
+        css_provider.connect_parsing_error(|_, section, err| {
+            eprintln!("milo css warning ({section}): {err}");
+        });
         if let Some(display) = gdk::Display::default() {
             gtk4::style_context_add_provider_for_display(
                 &display,
                 &css_provider,
-                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                gtk4::STYLE_PROVIDER_PRIORITY_USER,
             );
         }
 
         let (ev_tx, ev_rx) = mpsc::channel::<DaemonEvent>();
         let ev_rx = Rc::new(RefCell::new(ev_rx));
 
-        // Wake callback schedules zero-CPU idle drain on GTK main thread
-        let wake_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let wake_flag_c = wake_flag.clone();
+        // Zero-CPU event-driven wakeup via async channel (no 62.5Hz polling timer, no Rc leak!)
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        let wake_tx_for_daemon = wake_tx.clone();
         let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            wake_flag_c.store(true, std::sync::atomic::Ordering::Release);
+            let _ = wake_tx_for_daemon.send(());
         });
 
         let daemon = DaemonClient::start(initial_conn, ev_tx, wake_ui);
@@ -170,7 +322,7 @@ impl AppController {
 
         let sidebar_revealer = Revealer::new();
         sidebar_revealer.set_transition_type(RevealerTransitionType::SlideRight);
-        sidebar_revealer.set_transition_duration(240);
+        sidebar_revealer.set_transition_duration(220);
         sidebar_revealer.set_reveal_child(initial_state.prefs.sidebar_open);
         sidebar_revealer.set_hexpand(false);
         sidebar_revealer.set_vexpand(true);
@@ -179,31 +331,53 @@ impl AppController {
         let stage_stack = Stack::new();
         stage_stack.set_hexpand(true);
         stage_stack.set_vexpand(true);
+        stage_stack.set_hhomogeneous(false);
+        stage_stack.set_vhomogeneous(false);
         stage_stack.set_transition_duration(180);
         stage_stack.set_transition_type(StackTransitionType::None);
 
         let inspector_slot = GtkBox::new(Orientation::Vertical, 0);
-        inspector_slot.set_width_request(360);
+        inspector_slot.set_width_request(340);
         inspector_slot.set_hexpand(false);
         inspector_slot.set_vexpand(true);
+
+        let inspector_revealer = Revealer::new();
+        inspector_revealer.set_transition_type(RevealerTransitionType::SlideLeft);
+        inspector_revealer.set_transition_duration(220);
+        inspector_revealer.set_reveal_child(false);
+        inspector_revealer.set_hexpand(false);
+        inspector_revealer.set_vexpand(true);
+        inspector_revealer.set_child(Some(&inspector_slot));
 
         hbox.append(&rail_slot);
         hbox.append(&sidebar_revealer);
         hbox.append(&stage_stack);
-        hbox.append(&inspector_slot);
+        hbox.append(&inspector_revealer);
         overlay.set_child(Some(&hbox));
 
-        // Top-right overlay stack (Pending device approvals + Toast)
+        // Top-right overlay stack (positioned cleanly below the 50px stage topbar; smooth Revealer motion)
         let top_right = GtkBox::new(Orientation::Vertical, 8);
         top_right.set_halign(Align::End);
         top_right.set_valign(Align::Start);
-        top_right.set_margin_top(14);
+        top_right.set_margin_top(58);
         top_right.set_margin_end(16);
 
-        let approval_slot = GtkBox::new(Orientation::Vertical, 8);
         let toast_slot = GtkBox::new(Orientation::Vertical, 6);
-        top_right.append(&toast_slot);
-        top_right.append(&approval_slot);
+        let toast_revealer = Revealer::new();
+        toast_revealer.set_transition_type(RevealerTransitionType::SlideDown);
+        toast_revealer.set_transition_duration(180);
+        toast_revealer.set_reveal_child(false);
+        toast_revealer.set_child(Some(&toast_slot));
+
+        let approval_slot = GtkBox::new(Orientation::Vertical, 8);
+        let approval_revealer = Revealer::new();
+        approval_revealer.set_transition_type(RevealerTransitionType::SlideDown);
+        approval_revealer.set_transition_duration(180);
+        approval_revealer.set_reveal_child(false);
+        approval_revealer.set_child(Some(&approval_slot));
+
+        top_right.append(&toast_revealer);
+        top_right.append(&approval_revealer);
         overlay.add_overlay(&top_right);
         overlay.set_measure_overlay(&top_right, false);
 
@@ -213,8 +387,6 @@ impl AppController {
             initial_state.prefs.theme_mode == ThemeMode::SYSTEM,
         ));
         let system_dark_latest = Arc::new(std::sync::atomic::AtomicBool::new(system_dark));
-        let system_dark_dirty = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stop_theme_watcher = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let initial_panel_section = initial_state.panel_section;
         let ctrl = Rc::new(Self {
@@ -226,95 +398,112 @@ impl AppController {
             sidebar_revealer,
             sidebar_slot,
             stage_stack,
+            inspector_revealer,
             inspector_slot,
+            toast_revealer,
             toast_slot,
+            approval_revealer,
             approval_slot,
+            header_host_dot,
+            header_host_lbl,
+            header_search_lbl,
             current_stage: RefCell::new(StageKind::None),
             current_panel_section: RefCell::new(initial_panel_section),
             stage_page_seq: RefCell::new(0),
             chat_view: RefCell::new(None),
             bot_view: RefCell::new(None),
             inspector_view: RefCell::new(None),
+            settings_refresh_hook: RefCell::new(None),
             toast_seq: RefCell::new(0),
             upload_cancels: RefCell::new(HashMap::new()),
+            in_flight_thumbs: RefCell::new(HashSet::new()),
             browser_listeners: RefCell::new(HashMap::new()),
             browser_listener_seq: RefCell::new(0),
             follow_system_flag: follow_system_flag.clone(),
             system_dark_latest: system_dark_latest.clone(),
-            stop_theme_watcher: stop_theme_watcher.clone(),
+            is_applying_gtk_theme: std::cell::Cell::new(false),
+            portal_theme_active: std::cell::Cell::new(false),
         });
+
+        // Wire HeaderBar actions cleanly with weak controller references
+        {
+            let cw = Rc::downgrade(&ctrl);
+            hb_sidebar_btn.connect_clicked(move |_| {
+                if let Some(c) = cw.upgrade() {
+                    c.toggle_sidebar();
+                }
+            });
+            let cw = Rc::downgrade(&ctrl);
+            hb_host_btn.connect_clicked(move |_| {
+                if let Some(c) = cw.upgrade() {
+                    modals::open_settings_modal(&c, SettingsCategory::Hosts);
+                }
+            });
+            let cw = Rc::downgrade(&ctrl);
+            hb_search_btn.connect_clicked(move |_| {
+                if let Some(c) = cw.upgrade() {
+                    modals::open_search_modal(&c);
+                }
+            });
+            let cw = Rc::downgrade(&ctrl);
+            hb_inspector_btn.connect_clicked(move |_| {
+                if let Some(c) = cw.upgrade() {
+                    c.toggle_inspector();
+                }
+            });
+        }
 
         ctrl.apply_theme_css();
         ctrl.refresh_all();
         ctrl.install_shortcuts();
 
-        // Background system appearance watcher (only queries OS when ThemeMode::SYSTEM is active)
-        {
-            let follow_w = follow_system_flag.clone();
-            let latest_w = system_dark_latest.clone();
-            let dirty_w = system_dark_dirty.clone();
-            let stop_w = stop_theme_watcher.clone();
-            let wake_w = wake_flag.clone();
-            let _ = std::thread::Builder::new()
-                .name("milo-theme-watch".into())
-                .spawn(move || {
-                    let mut tick: u8 = 0;
-                    while !stop_w.load(std::sync::atomic::Ordering::Acquire) {
-                        std::thread::sleep(Duration::from_millis(150));
-                        tick = tick.wrapping_add(1);
-                        if tick % 10 != 0 {
-                            continue;
-                        }
-                        if !follow_w.load(std::sync::atomic::Ordering::Acquire) {
-                            continue;
-                        }
-                        let detected = detect_system_dark_mode();
-                        if detected != latest_w.load(std::sync::atomic::Ordering::Acquire) {
-                            latest_w.store(detected, std::sync::atomic::Ordering::Release);
-                            dirty_w.store(true, std::sync::atomic::Ordering::Release);
-                            wake_w.store(true, std::sync::atomic::Ordering::Release);
-                        }
-                    }
-                });
-        }
+        // Async XDG Desktop Portal D-Bus appearance monitor + GTK Settings fallback
+        ctrl.install_async_portal_theme_monitor();
+        ctrl.install_gtk_settings_theme_fallback_monitor();
 
-        // Poll daemon event channel smoothly on GTK main thread (16ms, zero work when wake_flag is false)
-        let ctrl_poll = ctrl.clone();
-        let ev_rx_poll = ev_rx.clone();
-        let wake_poll = wake_flag.clone();
-        let dirty_poll = system_dark_dirty.clone();
-        let latest_poll = system_dark_latest.clone();
-        glib::timeout_add_local(Duration::from_millis(16), move || {
-            if wake_poll.swap(false, std::sync::atomic::Ordering::Acquire) {
-                if dirty_poll.swap(false, std::sync::atomic::Ordering::Acquire) {
-                    let next_dark = latest_poll.load(std::sync::atomic::Ordering::Acquire);
-                    let needs_retheme = ctrl_poll.state.borrow_mut().sync_system_dark_mode(next_dark);
-                    if needs_retheme {
-                        ctrl_poll.apply_theme_css();
-                        ctrl_poll.refresh_all();
-                    }
-                }
+        // Event-driven daemon event pump on GTK main context (exits cleanly when window closes)
+        let ctrl_weak = Rc::downgrade(&ctrl);
+        let ev_rx_pump = ev_rx.clone();
+        glib::MainContext::default().spawn_local(async move {
+            while wake_rx.recv().await.is_some() {
+                while wake_rx.try_recv().is_ok() {}
+                let Some(c) = ctrl_weak.upgrade() else {
+                    break;
+                };
                 let mut events = Vec::new();
-                while let Ok(ev) = ev_rx_poll.borrow().try_recv() {
+                while let Ok(ev) = ev_rx_pump.borrow().try_recv() {
                     events.push(ev);
                 }
                 if !events.is_empty() {
-                    ctrl_poll.process_daemon_events(events);
+                    c.process_daemon_events(events);
                 }
             }
-            glib::ControlFlow::Continue
         });
+        // Trigger initial drain in case any event arrived before spawn_local ran
+        let _ = wake_tx.send(());
+
+        // Responsive 4-column breakpoint handler matching macOS layout ergonomics
+        {
+            let cw = Rc::downgrade(&ctrl);
+            window.connect_default_width_notify(move |_| {
+                if let Some(c) = cw.upgrade() {
+                    c.apply_responsive_pane_widths();
+                }
+            });
+        }
 
         // Refresh time-based poetic greeting when returning to the window from background
         {
-            let ctrl_act = ctrl.clone();
+            let ctrl_act = Rc::downgrade(&ctrl);
             let was_inactive = std::cell::Cell::new(false);
             window.connect_is_active_notify(move |win| {
                 if win.is_active() {
                     if was_inactive.replace(false) {
-                        let cv_opt = ctrl_act.chat_view.borrow().clone();
-                        if let Some(cv) = cv_opt {
-                            cv.roll_empty_greeting(&ctrl_act);
+                        if let Some(c) = ctrl_act.upgrade() {
+                            let cv_opt = c.chat_view.borrow().clone();
+                            if let Some(cv) = cv_opt {
+                                cv.roll_empty_greeting(&c);
+                            }
                         }
                     }
                 } else {
@@ -323,24 +512,161 @@ impl AppController {
             });
         }
 
-        // Clean daemon client disconnect & theme watcher shutdown on window close
-        let ctrl_close = ctrl.clone();
+        // Clean daemon client disconnect & flush debounced private file writes on window close
+        let ctrl_close = Rc::downgrade(&ctrl);
         window.connect_close_request(move |_| {
-            ctrl_close
-                .stop_theme_watcher
-                .store(true, std::sync::atomic::Ordering::Release);
-            ctrl_close.daemon.shutdown();
+            if let Some(c) = ctrl_close.upgrade() {
+                c.settings_refresh_hook.borrow_mut().take();
+                c.daemon.shutdown();
+            }
+            flush_private_file_writes();
             glib::Propagation::Proceed
         });
 
         if let Some(uri) = cli_pair_uri {
-            let ctrl_uri = ctrl.clone();
+            let ctrl_uri = Rc::downgrade(&ctrl);
             glib::idle_add_local_once(move || {
-                ctrl_uri.handle_deep_link(&uri);
+                if let Some(c) = ctrl_uri.upgrade() {
+                    c.handle_deep_link(&uri);
+                }
             });
         }
 
         ctrl
+    }
+
+    pub fn set_settings_refresh_hook(&self, hook: Option<Rc<dyn Fn()>>) {
+        *self.settings_refresh_hook.borrow_mut() = hook;
+    }
+
+    pub fn notify_settings_refresh(&self) {
+        let hook = self.settings_refresh_hook.borrow().clone();
+        if let Some(cb) = hook {
+            cb();
+        }
+    }
+
+    fn apply_responsive_pane_widths(&self) {
+        let w = self.window.width().max(self.window.default_width());
+        let (sb_w, insp_w) = if w < 1040 {
+            (224, 300)
+        } else {
+            (256, 340)
+        };
+        if self.sidebar_slot.width_request() != sb_w {
+            self.sidebar_slot.set_width_request(sb_w);
+        }
+        if self.inspector_slot.width_request() != insp_w {
+            self.inspector_slot.set_width_request(insp_w);
+        }
+    }
+
+    fn install_async_portal_theme_monitor(self: &Rc<Self>) {
+        // On Linux/XDG desktops, listen asynchronously to org.freedesktop.portal.Settings.SettingChanged
+        // without ever spawning periodic gdbus/gsettings subprocesses.
+        let cw = Rc::downgrade(self);
+        glib::MainContext::default().spawn_local(async move {
+            let Ok(proxy) = gio::DBusProxy::for_bus_future(
+                gio::BusType::Session,
+                gio::DBusProxyFlags::NONE,
+                None,
+                "org.freedesktop.portal.Desktop",
+                "/org/freedesktop/portal/desktop",
+                "org.freedesktop.portal.Settings",
+            )
+            .await
+            else {
+                return;
+            };
+            // Initial non-blocking read of color-scheme
+            if let Ok(val) = proxy
+                .call_future(
+                    "Read",
+                    Some(&("org.freedesktop.appearance", "color-scheme").to_variant()),
+                    gio::DBusCallFlags::NONE,
+                    2000,
+                )
+                .await
+            {
+                if let Some(is_dark) = parse_portal_variant_is_dark(&val) {
+                    if let Some(c) = cw.upgrade() {
+                        c.portal_theme_active.set(true);
+                        c.system_dark_latest.store(is_dark, Ordering::Release);
+                        let changed = c
+                            .state
+                            .borrow_mut()
+                            .reconcile_persisted_theme_with_system(is_dark);
+                        c.sync_follow_system_flag();
+                        if changed {
+                            c.apply_theme_css();
+                            c.refresh_all();
+                            c.notify_settings_refresh();
+                        }
+                    }
+                }
+            }
+            let cw_sig = cw.clone();
+            proxy.connect_local("g-signal", false, move |args| {
+                let Some(sig_name) = args.get(2).and_then(|v| v.get::<String>().ok()) else {
+                    return None;
+                };
+                if sig_name != "SettingChanged" {
+                    return None;
+                }
+                if let Some(params) = args.get(3).and_then(|v| v.get::<glib::Variant>().ok()) {
+                    let ns = params.try_child_get::<String>(0).ok().flatten().unwrap_or_default();
+                    let key = params.try_child_get::<String>(1).ok().flatten().unwrap_or_default();
+                    if ns == "org.freedesktop.appearance" && key == "color-scheme" {
+                        if let Some(inner) = params.try_child_value(2) {
+                            if let Some(is_dark) = parse_portal_variant_is_dark(&inner) {
+                                if let Some(c) = cw_sig.upgrade() {
+                                    c.portal_theme_active.set(true);
+                                    c.handle_live_system_dark_change(is_dark);
+                                }
+                            }
+                        }
+                    }
+                }
+                None
+            });
+            // Keep proxy alive while AppController exists
+            std::future::pending::<()>().await;
+        });
+    }
+
+    fn install_gtk_settings_theme_fallback_monitor(self: &Rc<Self>) {
+        let Some(settings) = gtk4::Settings::default() else {
+            return;
+        };
+        let cw = Rc::downgrade(self);
+        settings.connect_gtk_theme_name_notify(move |s| {
+            let Some(c) = cw.upgrade() else { return };
+            if c.is_applying_gtk_theme.get() || c.portal_theme_active.get() {
+                return;
+            }
+            if let Some(theme_name) = s.gtk_theme_name() {
+                if let Some(is_dark) = crate::theme::parse_gtk_theme_name_is_dark(theme_name.as_str()) {
+                    c.handle_live_system_dark_change(is_dark);
+                }
+            }
+        });
+    }
+
+    fn sync_follow_system_flag(&self) {
+        let is_system = self.state.borrow().prefs.theme_mode == ThemeMode::SYSTEM;
+        self.follow_system_flag
+            .store(is_system, std::sync::atomic::Ordering::Release);
+    }
+
+    fn handle_live_system_dark_change(self: &Rc<Self>, is_dark: bool) {
+        self.system_dark_latest.store(is_dark, Ordering::Release);
+        let changed = self.state.borrow_mut().sync_system_dark_mode(is_dark);
+        self.sync_follow_system_flag();
+        if changed {
+            self.apply_theme_css();
+            self.refresh_all();
+            self.notify_settings_refresh();
+        }
     }
 
     pub fn palette(&self) -> MiloPalette {
@@ -355,14 +681,7 @@ impl AppController {
     pub fn set_theme_mode(self: &Rc<Self>, mode: ThemeMode) {
         self.follow_system_flag
             .store(mode == ThemeMode::SYSTEM, std::sync::atomic::Ordering::Release);
-        let refreshed_sys = if mode == ThemeMode::SYSTEM {
-            let detected = detect_system_dark_mode();
-            self.system_dark_latest
-                .store(detected, std::sync::atomic::Ordering::Release);
-            Some(detected)
-        } else {
-            None
-        };
+        let refreshed_sys = Some(self.system_dark_latest.load(Ordering::Acquire));
         self.state.borrow_mut().set_theme_mode(mode, refreshed_sys);
         self.apply_theme_css();
         self.refresh_all();
@@ -407,7 +726,19 @@ impl AppController {
             )
         };
         if let Some(settings) = gtk4::Settings::default() {
-            settings.set_gtk_application_prefer_dark_theme(pal.is_dark);
+            self.is_applying_gtk_theme.set(true);
+            // GTK 4.20+ deprecates `gtk-application-prefer-dark-theme` in favor of `gtk-interface-color-scheme`.
+            if let Some(pspec) = settings.find_property("gtk-interface-color-scheme") {
+                if let Some(enum_cls) = glib::EnumClass::with_type(pspec.value_type()) {
+                    let nick = if pal.is_dark { "dark" } else { "light" };
+                    if let Some(gval) = enum_cls.to_value_by_nick(nick) {
+                        settings.set_property_from_value("gtk-interface-color-scheme", &gval);
+                    }
+                }
+            } else {
+                settings.set_gtk_application_prefer_dark_theme(pal.is_dark);
+            }
+            self.is_applying_gtk_theme.set(false);
         }
         let css = pal.build_css(scale);
         self.css_provider.load_from_string(&css);
@@ -449,11 +780,10 @@ impl AppController {
     }
 
     fn process_daemon_events(self: &Rc<Self>, events: Vec<DaemonEvent>) {
-        let mut needs_full = false;
-        let mut chat_updated = false;
-        let mut bot_updated = false;
-        let mut stream_chat: Option<(String, String)> = None;
-        let mut stream_bot: Option<(String, String)> = None;
+        let mut dirty = DirtyFlags::NONE;
+        let mut is_snapshot_or_conn = false;
+        let mut stream_chats: Vec<(String, String)> = Vec::new();
+        let mut stream_bots: Vec<(String, String)> = Vec::new();
 
         for ev in events {
             match ev {
@@ -463,83 +793,77 @@ impl AppController {
                     host_info,
                     status_message,
                 } => {
-                    {
+                    let (was_connected, status_changed, host_changed, safety_changed) = {
                         let mut st = self.state.borrow_mut();
+                        let prev_conn = st.connected;
+                        let s_changed = st.connection_status != status_message;
+                        let sc_changed = st.safety_code != safety_code;
+                        let h_changed = host_info
+                            .as_ref()
+                            .map(|hi| {
+                                hi.server_id != st.host_info.server_id
+                                    || hi.name != st.host_info.name
+                            })
+                            .unwrap_or(false);
                         st.connected = connected;
                         st.connection_status = status_message;
                         st.safety_code = safety_code;
                         if let Some(hi) = host_info {
                             st.host_info = hi;
                         }
-                    }
+                        (prev_conn, s_changed, h_changed, sc_changed)
+                    };
                     if connected {
                         self.flush_pending_bot_mark_reads();
                     }
-                    needs_full = true;
+                    // Never trigger full `refresh_all()` when `connected` stays `false -> false`!
+                    if was_connected != connected || connected {
+                        dirty.insert(DirtyFlags::FULL);
+                        is_snapshot_or_conn = true;
+                    } else {
+                        if host_changed || status_changed || safety_changed {
+                            dirty.insert(DirtyFlags::HEADER);
+                            dirty.insert(DirtyFlags::SETTINGS);
+                        }
+                        if status_changed {
+                            let showing_empty_chat = {
+                                let st = self.state.borrow();
+                                st.active_dock == ActiveDock::Chat
+                                    && st.chat_sub_page == ChatSubPage::Chat
+                                    && st
+                                        .active_session()
+                                        .map(|s| s.messages.is_empty())
+                                        .unwrap_or(true)
+                            };
+                            if showing_empty_chat {
+                                dirty.insert(DirtyFlags::ACTIVE_CHAT_LIST);
+                            }
+                        }
+                    }
                 }
                 DaemonEvent::Snapshot(snap) => {
                     self.state.borrow_mut().apply_snapshot(snap);
                     self.flush_pending_bot_mark_reads();
-                    needs_full = true;
+                    dirty.insert(DirtyFlags::FULL);
+                    is_snapshot_or_conn = true;
                 }
                 DaemonEvent::Delta(delta) => {
-                    let change = self.state.borrow_mut().apply_delta(delta);
+                    let outcome = self.state.borrow_mut().apply_delta(delta);
                     self.flush_pending_bot_mark_reads();
-                    match change {
-                        DeltaChangeKind::None => {}
-                        DeltaChangeKind::ChatStreamChunk {
-                            session_id,
-                            message_id,
-                        } => {
-                            stream_chat = Some((session_id, message_id));
+                    dirty.insert(outcome.dirty);
+                    if let Some(pair) = outcome.chat_stream {
+                        if !stream_chats.contains(&pair) {
+                            stream_chats.push(pair);
                         }
-                        DeltaChangeKind::ChatUpdated(_) => {
-                            chat_updated = true;
-                        }
-                        DeltaChangeKind::BotStreamChunk { conv_id, bubble_id } => {
-                            stream_bot = Some((conv_id, bubble_id));
-                        }
-                        DeltaChangeKind::BotUpdated(_) => {
-                            bot_updated = true;
-                        }
-                        DeltaChangeKind::Structural => {
-                            needs_full = true;
+                    }
+                    if let Some(pair) = outcome.bot_stream {
+                        if !stream_bots.contains(&pair) {
+                            stream_bots.push(pair);
                         }
                     }
                 }
                 DaemonEvent::Notify(note) => {
-                    let show = {
-                        let st = self.state.borrow();
-                        let suppress_bot = !note.target_id.is_empty()
-                            && (st
-                                .bot_conversations
-                                .iter()
-                                .find(|c| c.id == note.target_id)
-                                .map(|c| c.is_muted)
-                                .unwrap_or(false)
-                                || st.is_bot_conv_actively_viewed(&note.target_id));
-                        if suppress_bot && note.kind != "deviceApprovalRequired" {
-                            false
-                        } else {
-                            match note.kind.as_str() {
-                                "deviceApprovalRequired" => true,
-                                "approval_required" => st.prefs.notify_on_approval,
-                                "task_complete" | "subagent_complete" | "routine_alert"
-                                | "proactive_spark" => {
-                                    st.prefs.notify_on_complete
-                                }
-                                _ => true,
-                            }
-                        }
-                    };
-                    if show {
-                        let msg = crate::markdown::format_notification_toast(
-                            &note.title,
-                            &note.body,
-                            t("：", ": "),
-                        );
-                        self.show_toast(&msg);
-                    }
+                    self.handle_incoming_notify(note);
                 }
                 DaemonEvent::BrowserFrame(bf) => {
                     let cbs: Vec<Rc<dyn Fn(&BrowserFrameEvent)>> = self
@@ -555,35 +879,164 @@ impl AppController {
             }
         }
 
-        if needs_full {
-            self.refresh_all();
-        } else {
-            if chat_updated {
-                if let Some(cv) = self.chat_view.borrow().as_ref() {
-                    cv.refresh_messages(self, false);
-                }
-                self.refresh_sidebar();
-            } else if let Some((sid, mid)) = stream_chat {
-                if let Some(cv) = self.chat_view.borrow().as_ref() {
-                    cv.apply_stream_chunk(self, &sid, &mid);
-                }
+        if dirty.is_empty() {
+            self.try_fulfill_pending_notify_target();
+            return;
+        }
+
+        if dirty == DirtyFlags::FULL {
+            if !is_snapshot_or_conn && self.is_editing_non_chat_stage_input() {
+                self.refresh_header_chrome();
+                self.refresh_rail();
+                self.refresh_sidebar_if_not_searching();
+                self.refresh_pending_approvals();
+            } else {
+                self.refresh_all();
             }
-            if bot_updated {
-                if let Some(bv) = self.bot_view.borrow().as_ref() {
-                    bv.refresh_messages(self, false);
-                }
-                self.refresh_sidebar();
-            } else if let Some((cid, bid)) = stream_bot {
-                if let Some(bv) = self.bot_view.borrow().as_ref() {
-                    bv.apply_stream_chunk(self, &cid, &bid);
+            self.notify_settings_refresh();
+            self.try_fulfill_pending_notify_target();
+            return;
+        }
+
+        let stage_kind = *self.current_stage.borrow();
+
+        if dirty.intersects(DirtyFlags::HEADER.union(DirtyFlags::CONNECTION)) {
+            self.refresh_header_chrome();
+            if stage_kind == StageKind::Chat {
+                if let Some(cv) = self.chat_view.borrow().clone() {
+                    cv.refresh_header(self);
                 }
             }
         }
+        if dirty.intersects(DirtyFlags::RAIL.union(DirtyFlags::QUOTA)) {
+            self.refresh_rail();
+        }
+        if dirty.contains(DirtyFlags::SIDEBAR) {
+            self.refresh_sidebar_if_not_searching();
+        }
+
+        match stage_kind {
+            StageKind::Chat => {
+                if let Some(cv) = self.chat_view.borrow().clone() {
+                    if dirty.contains(DirtyFlags::ACTIVE_CHAT_LIST) {
+                        cv.refresh_messages(self, false);
+                    } else if dirty.contains(DirtyFlags::ACTIVE_CHAT_STREAM)
+                        && !stream_chats.is_empty()
+                    {
+                        for (sid, mid) in &stream_chats {
+                            cv.apply_stream_chunk(self, sid, mid);
+                        }
+                    }
+                    if dirty.contains(DirtyFlags::COMPOSER) {
+                        cv.refresh_composer_chrome(self);
+                    }
+                }
+            }
+            StageKind::Bot => {
+                if let Some(bv) = self.bot_view.borrow().clone() {
+                    if dirty.contains(DirtyFlags::ACTIVE_BOT_CHROME) {
+                        bv.refresh_chrome(self);
+                    }
+                    if dirty.contains(DirtyFlags::ACTIVE_BOT_LIST) {
+                        bv.refresh_messages(self, false);
+                    } else if dirty.contains(DirtyFlags::ACTIVE_BOT_STREAM)
+                        && !stream_bots.is_empty()
+                    {
+                        for (cid, bid) in &stream_bots {
+                            bv.apply_stream_chunk(self, cid, bid);
+                        }
+                    }
+                }
+            }
+            StageKind::ProjectsHub
+            | StageKind::ProjectOverview
+            | StageKind::ScheduledTasks
+            | StageKind::Panel => {
+                if dirty.contains(DirtyFlags::NON_CHAT_STAGE)
+                    && !self.is_editing_non_chat_stage_input()
+                {
+                    self.refresh_stage();
+                }
+            }
+            StageKind::None => {}
+        }
+
+        if dirty.contains(DirtyFlags::INSPECTOR) {
+            self.refresh_inspector();
+        }
+        if dirty.contains(DirtyFlags::APPROVALS) {
+            self.refresh_pending_approvals();
+        }
+        if dirty.contains(DirtyFlags::SETTINGS) {
+            self.notify_settings_refresh();
+        }
+        self.try_fulfill_pending_notify_target();
+    }
+
+    fn is_focus_inside_editable(&self, container: &impl IsA<Widget>) -> bool {
+        let Some(focus) = gtk4::prelude::GtkWindowExt::focus(&self.window) else {
+            return false;
+        };
+        if !focus.is_ancestor(container) {
+            return false;
+        }
+        focus.is::<gtk4::Text>()
+            || focus.is::<gtk4::Entry>()
+            || focus.is::<gtk4::SearchEntry>()
+            || focus.is::<gtk4::PasswordEntry>()
+            || focus.is::<gtk4::TextView>()
+    }
+
+    fn is_editing_non_chat_stage_input(&self) -> bool {
+        let stage_kind = *self.current_stage.borrow();
+        if stage_kind == StageKind::Chat {
+            return false;
+        }
+        if stage_kind == StageKind::Bot {
+            let mode = self.state.borrow().bot_view_mode;
+            if mode == BotViewMode::Chat {
+                return false;
+            }
+        }
+        self.is_focus_inside_editable(&self.stage_stack)
+    }
+
+    fn refresh_header_chrome(&self) {
+        let (connected, host_label) = {
+            let st = self.state.borrow();
+            let name = if !st.host_info.name.trim().is_empty() {
+                st.host_info.name.clone()
+            } else if let Some(ref rn) = st.prefs.remote_host_name {
+                rn.clone()
+            } else {
+                t("本机", "Local").to_string()
+            };
+            (st.connected, name)
+        };
+        self.header_host_dot.remove_css_class("milo-conn-dot-online");
+        self.header_host_dot.remove_css_class("milo-conn-dot-connecting");
+        if connected {
+            self.header_host_dot.add_css_class("milo-conn-dot-online");
+        } else {
+            self.header_host_dot.add_css_class("milo-conn-dot-connecting");
+        }
+        self.header_host_lbl.set_text(&host_label);
+        self.header_search_lbl
+            .set_text(t("搜索…  Ctrl+K", "Search…  Ctrl+K"));
+    }
+
+    pub fn refresh_sidebar_if_not_searching(self: &Rc<Self>) {
+        if self.is_focus_inside_editable(&self.sidebar_slot) {
+            return;
+        }
+        self.refresh_sidebar();
     }
 
     pub fn refresh_all(self: &Rc<Self>) {
+        self.refresh_header_chrome();
+        self.apply_responsive_pane_widths();
         self.refresh_rail();
-        self.refresh_sidebar();
+        self.refresh_sidebar_if_not_searching();
         self.refresh_stage();
         self.refresh_inspector();
         self.refresh_pending_approvals();
@@ -677,7 +1130,8 @@ impl AppController {
         match desired {
             StageKind::Chat => {
                 if prev == StageKind::Chat {
-                    if let Some(cv) = self.chat_view.borrow().as_ref() {
+                    let cv_opt = self.chat_view.borrow().clone();
+                    if let Some(cv) = cv_opt {
                         cv.refresh_full(self);
                         return;
                     }
@@ -691,7 +1145,8 @@ impl AppController {
             }
             StageKind::Bot => {
                 if prev == StageKind::Bot {
-                    if let Some(bv) = self.bot_view.borrow().as_ref() {
+                    let bv_opt = self.bot_view.borrow().clone();
+                    if let Some(bv) = bv_opt {
                         bv.refresh_full(self);
                         return;
                     }
@@ -746,11 +1201,15 @@ impl AppController {
                 && st.active_dock == ActiveDock::Chat
                 && st.chat_sub_page == ChatSubPage::Chat
         };
-        self.inspector_slot.set_visible(show);
+        self.inspector_revealer.set_reveal_child(show);
         if !show {
             return;
         }
-        if let Some(iv) = self.inspector_view.borrow().as_ref() {
+        if self.is_focus_inside_editable(&self.inspector_slot) {
+            return;
+        }
+        let iv_opt = self.inspector_view.borrow().clone();
+        if let Some(iv) = iv_opt {
             iv.refresh(self);
             return;
         }
@@ -761,18 +1220,35 @@ impl AppController {
     }
 
     pub fn refresh_pending_approvals(self: &Rc<Self>) {
-        clear_box(&self.approval_slot);
-        let pending: Vec<PairedDevice> = {
+        let (pending, pal) = {
             let st = self.state.borrow();
-            st.pending_devices().into_iter().cloned().collect()
+            (
+                st.pending_devices().into_iter().cloned().collect::<Vec<PairedDevice>>(),
+                self.palette(),
+            )
         };
+        if pending.is_empty() {
+            if self.approval_revealer.reveals_child() {
+                self.approval_revealer.set_reveal_child(false);
+                let c = self.clone();
+                glib::timeout_add_local_once(Duration::from_millis(190), move || {
+                    if !c.approval_revealer.reveals_child() {
+                        clear_box(&c.approval_slot);
+                    }
+                });
+            } else {
+                clear_box(&self.approval_slot);
+            }
+            return;
+        }
+        clear_box(&self.approval_slot);
         for dev in pending {
             let card = GtkBox::new(Orientation::Vertical, 8);
             card.add_css_class("milo-device-overlay");
             card.set_width_request(320);
 
             let top = GtkBox::new(Orientation::Horizontal, 8);
-            top.append(&icon_widget(MiloIcon::Devices, 16, Some("#F59E0B"), 1.9));
+            top.append(&icon_widget(MiloIcon::Devices, 16, Some(&pal.warning), 1.9));
             let title = Label::new(Some(t("新设备请求连接", "New Device Connection Request")));
             title.add_css_class("milo-title");
             title.set_halign(Align::Start);
@@ -833,6 +1309,20 @@ impl AppController {
             card.append(&btns);
             self.approval_slot.append(&card);
         }
+        self.approval_revealer.set_reveal_child(true);
+    }
+
+    fn dismiss_toast_if_current(self: &Rc<Self>, seq: u64) {
+        if *self.toast_seq.borrow() != seq {
+            return;
+        }
+        self.toast_revealer.set_reveal_child(false);
+        let c = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(190), move || {
+            if *c.toast_seq.borrow() == seq {
+                clear_box(&c.toast_slot);
+            }
+        });
     }
 
     pub fn show_toast(self: &Rc<Self>, msg: &str) {
@@ -844,18 +1334,408 @@ impl AppController {
         clear_box(&self.toast_slot);
         let box_el = GtkBox::new(Orientation::Horizontal, 8);
         box_el.add_css_class("milo-toast");
+        box_el.set_can_target(false);
         let lbl = Label::new(Some(msg));
         lbl.set_wrap(true);
         lbl.set_max_width_chars(46);
         box_el.append(&lbl);
         self.toast_slot.append(&box_el);
+        self.toast_revealer.set_reveal_child(true);
 
         let c = self.clone();
         glib::timeout_add_local_once(Duration::from_millis(2800), move || {
-            if *c.toast_seq.borrow() == seq {
-                clear_box(&c.toast_slot);
-            }
+            c.dismiss_toast_if_current(seq);
         });
+    }
+
+    pub fn show_notification_toast(
+        self: &Rc<Self>,
+        note: &NotifyEvent,
+        sender_title: &str,
+        detail_body: &str,
+        avatar_style: Option<&str>,
+        avatar_color: Option<&str>,
+        fallback_glyph: &str,
+    ) {
+        let seq = {
+            let mut s = self.toast_seq.borrow_mut();
+            *s += 1;
+            *s
+        };
+        let is_dark = self.state.borrow().effective_dark();
+        clear_box(&self.toast_slot);
+
+        let btn = Button::new();
+        btn.add_css_class("milo-toast-card");
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.set_valign(Align::Center);
+
+        if let Some(style) = avatar_style.filter(|s| !s.is_empty()) {
+            let color = avatar_color.filter(|c| !c.is_empty()).unwrap_or("#5B8DEF");
+            row.append(&bot_avatar_widget(style, color, 32, is_dark));
+        } else {
+            let badge = Label::new(Some(if fallback_glyph.is_empty() {
+                "M"
+            } else {
+                fallback_glyph
+            }));
+            badge.add_css_class("milo-toast-badge");
+            badge.set_halign(Align::Center);
+            badge.set_valign(Align::Center);
+            row.append(&badge);
+        }
+
+        let col = GtkBox::new(Orientation::Vertical, 2);
+        col.set_valign(Align::Center);
+        let title_lbl = Label::new(Some(sender_title));
+        title_lbl.add_css_class("milo-toast-title");
+        title_lbl.set_xalign(0.0);
+        title_lbl.set_ellipsize(pango::EllipsizeMode::End);
+        title_lbl.set_max_width_chars(32);
+        col.append(&title_lbl);
+
+        if !detail_body.is_empty() {
+            let body_lbl = Label::new(Some(detail_body));
+            body_lbl.add_css_class("milo-toast-body");
+            body_lbl.set_xalign(0.0);
+            body_lbl.set_wrap(true);
+            body_lbl.set_lines(2);
+            body_lbl.set_ellipsize(pango::EllipsizeMode::End);
+            body_lbl.set_max_width_chars(38);
+            col.append(&body_lbl);
+        }
+        row.append(&col);
+        row.append(&icon_widget(MiloIcon::ChevronRight, 14, None, 1.8));
+        btn.set_child(Some(&row));
+
+        let c_click = self.clone();
+        let note_click = note.clone();
+        btn.connect_clicked(move |_| {
+            c_click.dismiss_toast_if_current(seq);
+            c_click.open_notification_target(&note_click);
+        });
+        self.toast_slot.append(&btn);
+        self.toast_revealer.set_reveal_child(true);
+
+        let c = self.clone();
+        glib::timeout_add_local_once(Duration::from_millis(4200), move || {
+            c.dismiss_toast_if_current(seq);
+        });
+    }
+
+    fn handle_incoming_notify(self: &Rc<Self>, note: NotifyEvent) {
+        let is_window_active = self.window.is_active();
+        let is_immediate_system =
+            note.kind == "deviceApprovalRequired" || note.kind == "proactive_status";
+
+        let resolved = {
+            let st = self.state.borrow();
+            let target_type = st.infer_notify_target_type(&note);
+            let matched_conv = if target_type == "bot" {
+                st.bot_conversations
+                    .iter()
+                    .find(|c| c.id == note.target_id)
+                    .or_else(|| {
+                        if !note.sender_id.is_empty() {
+                            st.bot_conversations
+                                .iter()
+                                .find(|c| c.kind != "GROUP" && c.bot_id == note.sender_id)
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            let matched_session = if target_type == "session" && !note.target_id.is_empty() {
+                st.sessions.iter().find(|s| s.id == note.target_id)
+            } else {
+                None
+            };
+
+            if !is_immediate_system {
+                if matched_conv.is_some_and(|c| c.is_muted) {
+                    return;
+                }
+                if is_window_active {
+                    if target_type == "bot" {
+                        let cid = matched_conv
+                            .map(|c| c.id.as_str())
+                            .unwrap_or(note.target_id.as_str());
+                        if !cid.is_empty()
+                            && st.is_bot_conv_scope_actively_viewed(
+                                cid,
+                                &note.topic_id,
+                                &note.side_chat_id,
+                            )
+                        {
+                            return;
+                        }
+                    } else if target_type == "session"
+                        && st.is_session_actively_viewed(&note.target_id)
+                    {
+                        return;
+                    }
+                }
+                let allowed = match note.kind.as_str() {
+                    "approval_required" => st.prefs.notify_on_approval,
+                    "task_complete" | "subagent_complete" | "routine_alert"
+                    | "proactive_spark" => st.prefs.notify_on_complete,
+                    _ => true,
+                };
+                if !allowed {
+                    return;
+                }
+            }
+
+            let clean_title = crate::markdown::strip_markdown_for_notification(&note.title);
+            let clean_body = crate::markdown::strip_markdown_for_notification(&note.body);
+            let clean_wire_sender =
+                crate::markdown::strip_markdown_for_notification(&note.sender_name);
+            let clean_wire_conv =
+                crate::markdown::strip_markdown_for_notification(&note.conversation_name);
+
+            let is_group = note.is_group || matched_conv.is_some_and(|c| c.kind == "GROUP");
+            let speaker_bot = if !note.sender_id.is_empty() {
+                st.bots.iter().find(|b| b.id == note.sender_id)
+            } else if let Some(cv) = matched_conv.filter(|c| c.kind != "GROUP") {
+                st.bots.iter().find(|b| b.id == cv.bot_id)
+            } else {
+                None
+            };
+
+            let resolved_target_id = if target_type == "bot" {
+                matched_conv
+                    .map(|c| c.id.clone())
+                    .unwrap_or_else(|| note.target_id.clone())
+            } else {
+                note.target_id.clone()
+            };
+            let resolved_sender_id = if !note.sender_id.is_empty() {
+                note.sender_id.clone()
+            } else {
+                speaker_bot.map(|b| b.id.clone()).unwrap_or_default()
+            };
+
+            let avatar_style = if !note.sender_avatar_style.is_empty() {
+                Some(note.sender_avatar_style.clone())
+            } else {
+                speaker_bot.map(|b| b.avatar_style.clone())
+            };
+            let avatar_color = if !note.sender_avatar_color.is_empty() {
+                Some(note.sender_avatar_color.clone())
+            } else {
+                speaker_bot.map(|b| b.avatar_color.clone())
+            };
+
+            let (os_title, in_app_title, display_body, fallback_glyph) = match target_type {
+                "bot" => {
+                    let sender_name = if !clean_wire_sender.is_empty() {
+                        clean_wire_sender
+                    } else if let Some(b) = speaker_bot {
+                        b.name.clone()
+                    } else if !is_group {
+                        matched_conv.map(|c| c.title.clone()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let group_name = if !clean_wire_conv.is_empty() {
+                        clean_wire_conv
+                    } else if is_group {
+                        matched_conv.map(|c| c.title.clone()).unwrap_or_default()
+                    } else {
+                        String::new()
+                    };
+                    let (title_os, title_ui, body_out) = if is_group {
+                        let stripped =
+                            AppState::strip_redundant_sender_prefix(&clean_body, &sender_name);
+                        let body_text = if stripped.is_empty() {
+                            clean_title.clone()
+                        } else {
+                            stripped
+                        };
+                        let title_base = if !group_name.is_empty() {
+                            group_name.clone()
+                        } else if !sender_name.is_empty() {
+                            sender_name.clone()
+                        } else {
+                            clean_title.clone()
+                        };
+                        let combined = if !group_name.is_empty()
+                            && !sender_name.is_empty()
+                            && sender_name != group_name
+                        {
+                            format!("{group_name} · {sender_name}")
+                        } else {
+                            title_base
+                        };
+                        (combined.clone(), combined, body_text)
+                    } else {
+                        let base = if !sender_name.is_empty() {
+                            sender_name
+                        } else if !clean_title.is_empty() {
+                            clean_title.clone()
+                        } else {
+                            "Bot".to_string()
+                        };
+                        let tag = match note.kind.as_str() {
+                            "approval_required" => t("需要审批", "Approval required"),
+                            "routine_alert" => t("定时提醒", "Routine alert"),
+                            _ => "",
+                        };
+                        let combined = if tag.is_empty() {
+                            base.clone()
+                        } else {
+                            format!("{base} · {tag}")
+                        };
+                        let body_text = if clean_body.is_empty() {
+                            clean_title.clone()
+                        } else {
+                            clean_body.clone()
+                        };
+                        (combined.clone(), combined, body_text)
+                    };
+                    let glyph = title_os
+                        .chars()
+                        .next()
+                        .map(|ch| ch.to_uppercase().to_string())
+                        .unwrap_or_else(|| "B".to_string());
+                    (title_os, title_ui, body_out, glyph)
+                }
+                "session" => {
+                    let base = if !clean_wire_sender.is_empty() {
+                        clean_wire_sender
+                    } else if !clean_wire_conv.is_empty() {
+                        clean_wire_conv
+                    } else if let Some(s) = matched_session {
+                        s.title.clone()
+                    } else if !clean_title.is_empty() {
+                        clean_title.clone()
+                    } else {
+                        t("会话", "Chat").to_string()
+                    };
+                    let tag = match note.kind.as_str() {
+                        "approval_required" => t("需要审批", "Approval required"),
+                        "subagent_complete" => t("子代理已完成", "Subagent finished"),
+                        _ => "",
+                    };
+                    let combined = if tag.is_empty() {
+                        base.clone()
+                    } else {
+                        format!("{base} · {tag}")
+                    };
+                    let body_text = if clean_body.is_empty() {
+                        clean_title.clone()
+                    } else {
+                        clean_body.clone()
+                    };
+                    let glyph = base
+                        .chars()
+                        .next()
+                        .map(|ch| ch.to_uppercase().to_string())
+                        .unwrap_or_else(|| "C".to_string());
+                    (combined.clone(), combined, body_text, glyph)
+                }
+                "device" => {
+                    let base = if !clean_wire_sender.is_empty() {
+                        clean_wire_sender
+                    } else if !clean_title.is_empty() {
+                        clean_title.clone()
+                    } else {
+                        t("新设备请求连接", "New device request").to_string()
+                    };
+                    let body_text = if clean_body.is_empty() {
+                        t("设备连接审批", "Device pairing approval").to_string()
+                    } else {
+                        clean_body.clone()
+                    };
+                    (base.clone(), base, body_text, "⌘".to_string())
+                }
+                _ => {
+                    let base = if clean_title.is_empty() {
+                        "Milo".to_string()
+                    } else {
+                        clean_title.clone()
+                    };
+                    let body_text = if clean_body.is_empty() {
+                        base.clone()
+                    } else {
+                        clean_body.clone()
+                    };
+                    (base.clone(), base, body_text, "M".to_string())
+                }
+            };
+
+            let mut routed_note = note.clone();
+            routed_note.target_type = target_type.to_string();
+            routed_note.target_id = resolved_target_id.clone();
+            routed_note.sender_id = resolved_sender_id;
+            let notif_id = AppState::build_notify_id(
+                target_type,
+                &resolved_target_id,
+                &note.topic_id,
+                &note.side_chat_id,
+            );
+            (
+                routed_note,
+                notif_id,
+                os_title,
+                in_app_title,
+                display_body,
+                avatar_style,
+                avatar_color,
+                fallback_glyph,
+            )
+        };
+
+        let (
+            routed_note,
+            notif_id,
+            os_title,
+            in_app_title,
+            display_body,
+            avatar_style,
+            avatar_color,
+            fallback_glyph,
+        ) = resolved;
+
+        if is_window_active {
+            if routed_note.is_navigable() {
+                self.show_notification_toast(
+                    &routed_note,
+                    &in_app_title,
+                    &display_body,
+                    avatar_style.as_deref(),
+                    avatar_color.as_deref(),
+                    &fallback_glyph,
+                );
+            } else {
+                let msg = crate::markdown::format_notification_toast(
+                    &in_app_title,
+                    &display_body,
+                    t("：", ": "),
+                );
+                self.show_toast(&msg);
+            }
+        } else if let Some(app) = self.window.application() {
+            let notif = gio::Notification::new(if os_title.is_empty() {
+                "Milo"
+            } else {
+                &os_title
+            });
+            if !display_body.is_empty() {
+                notif.set_body(Some(&display_body));
+            }
+            if routed_note.is_navigable() {
+                if let Ok(payload_json) = serde_json::to_string(&routed_note) {
+                    notif.set_default_action_and_target_value(
+                        "app.open-notify",
+                        Some(&payload_json.to_variant()),
+                    );
+                }
+            }
+            app.send_notification(Some(&notif_id), &notif);
+        }
     }
 
     pub fn copy_to_clipboard(self: &Rc<Self>, text: &str, toast: &str) {
@@ -890,8 +1770,11 @@ impl AppController {
             }
             return;
         }
-        if normalized.starts_with("milo://") {
+        if PairingOffer::is_offer_uri(&normalized) {
             self.handle_deep_link(&normalized);
+            return;
+        }
+        if normalized.to_ascii_lowercase().starts_with("milo://") {
             return;
         }
         if normalized.starts_with("/v1/attachments/") {
@@ -1027,10 +1910,7 @@ impl AppController {
         let gfile = gtk4::gio::File::for_path(path);
         let launcher = FileLauncher::new(Some(&gfile));
         if is_executable_ext {
-            self.show_toast(t(
-                "为防止误执行脚本/可执行文件，已改为在文件管理器中定位",
-                "Revealed in file manager instead of running executable/script",
-            ));
+            self.show_toast(t("已在文件管理器中显示", "Shown in file manager"));
             launcher.open_containing_folder(
                 Some(&self.window),
                 gtk4::gio::Cancellable::NONE,
@@ -1439,16 +2319,29 @@ impl AppController {
                 if let Ok(file) = res {
                     if let Some(dest) = file.path() {
                         if let Some(local) = c.resolve_local_attachment_path(&att) {
-                            match std::fs::copy(&local, &dest) {
-                                Ok(_) => c.show_toast(&format!(
-                                    "{}{}",
-                                    t("已保存到 ", "Saved to "),
-                                    dest.display()
-                                )),
-                                Err(e) => {
-                                    c.show_toast(&format!("{}{e}", t("保存失败：", "Save failed: ")))
+                            let (tx, rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+                            let dest_copy = dest.clone();
+                            std::thread::spawn(move || {
+                                let r = std::fs::copy(&local, &dest_copy)
+                                    .map(|_| ())
+                                    .map_err(|e| e.to_string());
+                                let _ = tx.send(r);
+                            });
+                            let c2 = c.clone();
+                            glib::MainContext::default().spawn_local(async move {
+                                match rx.await {
+                                    Ok(Ok(())) => c2.show_toast(&format!(
+                                        "{}{}",
+                                        t("已保存到 ", "Saved to "),
+                                        dest.display()
+                                    )),
+                                    Ok(Err(e)) => c2.show_toast(&format!(
+                                        "{}{e}",
+                                        t("保存失败：", "Save failed: ")
+                                    )),
+                                    Err(_) => {}
                                 }
-                            }
+                            });
                             return;
                         }
                         let source_ref = att
@@ -1466,17 +2359,29 @@ impl AppController {
                         let c2 = c.clone();
                         glib::MainContext::default().spawn_local(async move {
                             match rx.await {
-                                Ok(Ok(downloaded)) => match std::fs::copy(&downloaded, &dest) {
-                                    Ok(_) => c2.show_toast(&format!(
-                                        "{}{}",
-                                        t("已保存到 ", "Saved to "),
-                                        dest.display()
-                                    )),
-                                    Err(e) => c2.show_toast(&format!(
-                                        "{}{e}",
-                                        t("保存失败：", "Save failed: ")
-                                    )),
-                                },
+                                Ok(Ok(downloaded)) => {
+                                    let (tx_cp, rx_cp) =
+                                        tokio::sync::oneshot::channel::<Result<(), String>>();
+                                    let dest_copy = dest.clone();
+                                    std::thread::spawn(move || {
+                                        let r = std::fs::copy(&downloaded, &dest_copy)
+                                            .map(|_| ())
+                                            .map_err(|e| e.to_string());
+                                        let _ = tx_cp.send(r);
+                                    });
+                                    match rx_cp.await {
+                                        Ok(Ok(())) => c2.show_toast(&format!(
+                                            "{}{}",
+                                            t("已保存到 ", "Saved to "),
+                                            dest.display()
+                                        )),
+                                        Ok(Err(e)) => c2.show_toast(&format!(
+                                            "{}{e}",
+                                            t("保存失败：", "Save failed: ")
+                                        )),
+                                        Err(_) => {}
+                                    }
+                                }
                                 Ok(Err(e)) => c2.show_toast(&format!(
                                     "{}{e}",
                                     t("下载失败：", "Download failed: ")
@@ -1512,6 +2417,7 @@ impl AppController {
         let wrap_lines = Rc::new(RefCell::new(true));
         let active_video: Rc<RefCell<Option<Video>>> = Rc::new(RefCell::new(None));
         let active_picture: Rc<RefCell<Option<Picture>>> = Rc::new(RefCell::new(None));
+        let active_image_scroll: Rc<RefCell<Option<ScrolledWindow>>> = Rc::new(RefCell::new(None));
         let active_text_view: Rc<RefCell<Option<TextView>>> = Rc::new(RefCell::new(None));
         let active_text_content: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
         let active_local_path: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
@@ -1523,6 +2429,11 @@ impl AppController {
             .default_width(940)
             .default_height(680)
             .build();
+        win.add_css_class("milo-window");
+        let modal_hb = HeaderBar::new();
+        modal_hb.add_css_class("milo-titlebar");
+        win.set_titlebar(Some(&modal_hb));
+        attach_escape_to_close(&win);
 
         let root = GtkBox::new(Orientation::Vertical, 10);
         root.set_margin_top(14);
@@ -1548,10 +2459,13 @@ impl AppController {
 
         let prev_btn = Button::with_label("‹");
         prev_btn.add_css_class("milo-pill-btn");
+        prev_btn.set_valign(Align::Center);
         let counter_lbl = Label::new(None);
         counter_lbl.add_css_class("milo-muted");
+        counter_lbl.set_valign(Align::Center);
         let next_btn = Button::with_label("›");
         next_btn.add_css_class("milo-pill-btn");
+        next_btn.set_valign(Align::Center);
         if items.len() > 1 {
             header.append(&prev_btn);
             header.append(&counter_lbl);
@@ -1560,8 +2474,13 @@ impl AppController {
 
         let close_btn = Button::with_label(t("关闭", "Close"));
         close_btn.add_css_class("milo-pill-btn");
-        let w_cl = win.clone();
-        close_btn.connect_clicked(move |_| w_cl.close());
+        close_btn.set_valign(Align::Center);
+        let w_cl = win.downgrade();
+        close_btn.connect_clicked(move |_| {
+            if let Some(w) = w_cl.upgrade() {
+                w.close();
+            }
+        });
         header.append(&close_btn);
         root.append(&header);
 
@@ -1621,24 +2540,39 @@ impl AppController {
         stage_box.set_vexpand(true);
         root.append(&stage_box);
 
-        // Helper to apply zoom scale to active Picture
+        // Helper to apply zoom scale to active Picture (using true intrinsic paintable size)
         let apply_zoom: Rc<dyn Fn()> = {
             let zoom_pct = zoom_pct.clone();
             let zoom_val_lbl = zoom_val_lbl.clone();
             let active_picture = active_picture.clone();
+            let active_image_scroll = active_image_scroll.clone();
             Rc::new(move || {
                 let pct = *zoom_pct.borrow();
                 if pct == 0 {
                     zoom_val_lbl.set_text(t("适应", "Fit"));
+                    if let Some(sc) = active_image_scroll.borrow().as_ref() {
+                        sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Never);
+                    }
                     if let Some(pic) = active_picture.borrow().as_ref() {
+                        pic.set_can_shrink(true);
                         pic.set_size_request(-1, -1);
                     }
                 } else {
                     zoom_val_lbl.set_text(&format!("{pct}%"));
+                    if let Some(sc) = active_image_scroll.borrow().as_ref() {
+                        sc.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Automatic);
+                    }
                     if let Some(pic) = active_picture.borrow().as_ref() {
-                        let base_w = 880.0 * (pct as f64 / 100.0);
-                        let base_h = 560.0 * (pct as f64 / 100.0);
-                        pic.set_size_request(base_w.round() as i32, base_h.round() as i32);
+                        let (nat_w, nat_h) = pic
+                            .paintable()
+                            .map(|p| (p.intrinsic_width(), p.intrinsic_height()))
+                            .filter(|(w, h)| *w > 0 && *h > 0)
+                            .unwrap_or((880, 560));
+                        let scale = pct as f64 / 100.0;
+                        let target_w = ((nat_w as f64) * scale).round().clamp(64.0, 8192.0) as i32;
+                        let target_h = ((nat_h as f64) * scale).round().clamp(64.0, 8192.0) as i32;
+                        pic.set_can_shrink(false);
+                        pic.set_size_request(target_w, target_h);
                     }
                 }
             })
@@ -1667,6 +2601,7 @@ impl AppController {
             let wrap_lines = wrap_lines.clone();
             let active_video = active_video.clone();
             let active_picture = active_picture.clone();
+            let active_image_scroll = active_image_scroll.clone();
             let active_text_view = active_text_view.clone();
             let active_text_content = active_text_content.clone();
             let active_local_path = active_local_path.clone();
@@ -1676,6 +2611,7 @@ impl AppController {
                 clear_box(&stage_box);
                 status_lbl.set_visible(false);
                 *active_picture.borrow_mut() = None;
+                *active_image_scroll.borrow_mut() = None;
                 *active_text_view.borrow_mut() = None;
                 *active_text_content.borrow_mut() = None;
 
@@ -1684,13 +2620,16 @@ impl AppController {
                     text_tools_box.set_visible(false);
                     let pic = Picture::for_filename(local);
                     pic.set_content_fit(ContentFit::Contain);
+                    pic.set_can_shrink(true);
                     pic.set_hexpand(true);
                     pic.set_vexpand(true);
                     let scroll = ScrolledWindow::new();
+                    scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Never);
                     scroll.set_hexpand(true);
                     scroll.set_vexpand(true);
                     scroll.set_child(Some(&pic));
                     stage_box.append(&scroll);
+                    *active_image_scroll.borrow_mut() = Some(scroll);
                     *active_picture.borrow_mut() = Some(pic);
                     apply_zoom();
                 } else if att.is_video() || att.is_audio() {
@@ -1720,18 +2659,20 @@ impl AppController {
                         .unwrap_or_default();
 
                     if truncated {
-                        let banner = Label::new(Some(t(
-                            "文件较大，当前仅预览前 256 KB，可另存为或系统打开查看完整内容",
-                            "Large file; showing first 256 KB. Save As or Open Externally to view all.",
-                        )));
+                        let banner = Label::new(Some(t("仅预览前 256 KB", "Previewing first 256 KB")));
                         banner.add_css_class("milo-muted");
                         banner.set_xalign(0.0);
                         stage_box.append(&banner);
                     }
                     let tv = TextView::new();
+                    tv.add_css_class("milo-text-preview");
                     tv.set_editable(false);
                     tv.set_cursor_visible(false);
                     tv.set_monospace(true);
+                    tv.set_left_margin(12);
+                    tv.set_right_margin(12);
+                    tv.set_top_margin(10);
+                    tv.set_bottom_margin(10);
                     tv.set_wrap_mode(if *wrap_lines.borrow() {
                         WrapMode::WordChar
                     } else {
@@ -1792,7 +2733,7 @@ impl AppController {
             let cur_idx = cur_idx.clone();
             let render_gen = render_gen.clone();
             let zoom_pct = zoom_pct.clone();
-            let win = win.clone();
+            let win_weak = win.downgrade();
             let title_lbl = title_lbl.clone();
             let meta_lbl = meta_lbl.clone();
             let prev_btn = prev_btn.clone();
@@ -1817,7 +2758,9 @@ impl AppController {
                 };
                 let idx = *cur_idx.borrow();
                 let att = items[idx].clone();
-                win.set_title(Some(&att.name));
+                if let Some(w) = win_weak.upgrade() {
+                    w.set_title(Some(&att.name));
+                }
                 title_lbl.set_text(&att.name);
                 let mut meta_parts = vec![att.inferred_extension()];
                 if let Some(sz) = att.formatted_size_label() {
@@ -2000,7 +2943,7 @@ impl AppController {
         // Keyboard shortcuts: Esc close, Left/Right navigate, Space play/pause video, +/-/0 zoom image
         let key_ctrl = EventControllerKey::new();
         {
-            let win_k = win.clone();
+            let win_k = win.downgrade();
             let cur_idx = cur_idx.clone();
             let total = items.len();
             let load_current = load_current.clone();
@@ -2010,7 +2953,9 @@ impl AppController {
             let apply_zoom = apply_zoom.clone();
             key_ctrl.connect_key_pressed(move |_, key, _, _| match key {
                 gdk::Key::Escape => {
-                    win_k.close();
+                    if let Some(w) = win_k.upgrade() {
+                        w.close();
+                    }
                     glib::Propagation::Stop
                 }
                 gdk::Key::Left if total > 1 => {
@@ -2072,10 +3017,12 @@ impl AppController {
         }
         win.add_controller(key_ctrl);
 
-        // Stop media playback cleanly when the preview window closes
+        // Stop media playback and cancel any in-flight downloads cleanly when preview closes
         {
             let stop_v = stop_active_video.clone();
+            let render_gen_cl = render_gen.clone();
             win.connect_close_request(move |_| {
+                *render_gen_cl.borrow_mut() += 1;
                 stop_v();
                 glib::Propagation::Proceed
             });
@@ -2087,6 +3034,9 @@ impl AppController {
     }
 
     pub fn handle_deep_link(self: &Rc<Self>, uri: &str) {
+        if !PairingOffer::is_offer_uri(uri) {
+            return;
+        }
         match PairingOffer::decode_uri(uri, true) {
             Ok(offer) => {
                 modals::open_pair_confirm_dialog(self, offer, uri.to_string());
@@ -2094,6 +3044,90 @@ impl AppController {
             Err(e) => {
                 self.show_toast(&format!("{}{e}", t("配对链接无效：", "Invalid pairing link: ")));
             }
+        }
+    }
+
+    pub fn withdraw_notification(&self, id: &str) {
+        if let Some(app) = self.window.application() {
+            app.withdraw_notification(id);
+        }
+    }
+
+    /// Deep-links from a clicked desktop `gio::Notification` or in-app banner directly to the
+    /// exact Bot DM / Group Topic / SideChat, Chat session, or Settings Hosts tab.
+    pub fn open_notification_target(self: &Rc<Self>, note: &NotifyEvent) -> bool {
+        if !note.is_navigable() {
+            self.window.present();
+            return false;
+        }
+        let target_type = self.state.borrow().infer_notify_target_type(note);
+        let nid = AppState::build_notify_id(
+            target_type,
+            &note.target_id,
+            &note.topic_id,
+            &note.side_chat_id,
+        );
+        self.withdraw_notification(&nid);
+        match target_type {
+            "device" => {
+                self.state.borrow_mut().pending_notify_target = None;
+                modals::open_settings_modal(self, SettingsCategory::Hosts);
+                true
+            }
+            "bot" => {
+                let conv_id = {
+                    let st = self.state.borrow();
+                    st.bot_conversations
+                        .iter()
+                        .find(|c| c.id == note.target_id.trim())
+                        .or_else(|| {
+                            if !note.sender_id.trim().is_empty() {
+                                st.bot_conversations
+                                    .iter()
+                                    .find(|c| c.kind != "GROUP" && c.bot_id == note.sender_id.trim())
+                            } else {
+                                None
+                            }
+                        })
+                        .map(|c| c.id.clone())
+                };
+                let Some(cid) = conv_id else {
+                    self.state.borrow_mut().pending_notify_target = Some(note.clone());
+                    return false;
+                };
+                self.state.borrow_mut().pending_notify_target = None;
+                let topic = (!note.topic_id.trim().is_empty()).then_some(note.topic_id.trim());
+                let side = (!note.side_chat_id.trim().is_empty()).then_some(note.side_chat_id.trim());
+                self.open_bot_conversation_with_scope_reset(&cid, topic, side, true);
+                true
+            }
+            "session" => {
+                let sid = note.target_id.trim();
+                let exists = self
+                    .state
+                    .borrow()
+                    .sessions
+                    .iter()
+                    .any(|s| s.id == sid);
+                if !exists {
+                    self.state.borrow_mut().pending_notify_target = Some(note.clone());
+                    return false;
+                }
+                self.state.borrow_mut().pending_notify_target = None;
+                self.select_session(sid);
+                true
+            }
+            _ => {
+                self.window.present();
+                false
+            }
+        }
+    }
+
+    fn try_fulfill_pending_notify_target(self: &Rc<Self>) {
+        let pending = self.state.borrow().pending_notify_target.clone();
+        if let Some(note) = pending {
+            self.open_notification_target(&note);
         }
     }
 
@@ -2150,7 +3184,17 @@ impl AppController {
         topic_id: Option<&str>,
         side_chat_id: Option<&str>,
     ) {
-        let mark_req = {
+        self.open_bot_conversation_with_scope_reset(conv_id, topic_id, side_chat_id, false);
+    }
+
+    pub fn open_bot_conversation_with_scope_reset(
+        self: &Rc<Self>,
+        conv_id: &str,
+        topic_id: Option<&str>,
+        side_chat_id: Option<&str>,
+        force_scope: bool,
+    ) {
+        let (mark_req, sync_conv, withdraw_id) = {
             let mut st = self.state.borrow_mut();
             st.active_dock = ActiveDock::Bot;
             st.active_bot_conv_id = Some(conv_id.to_string());
@@ -2158,16 +3202,29 @@ impl AppController {
             let mut snapshot_for_wm: Option<(BotConversation, Option<String>, Option<String>)> =
                 None;
             let mut changed = false;
+            let mut scope_changed = false;
+            let mut sync_conv_out: Option<BotConversation> = None;
+            let mut notif_id_out = AppState::build_notify_id("bot", conv_id, "", "");
             if let Some(cv) = st.bot_conversations.iter_mut().find(|x| x.id == conv_id) {
-                if let Some(tid) = topic_id {
-                    if cv.topics.iter().any(|tp| tp.id == tid) {
-                        cv.active_topic_id = Some(tid.to_string());
+                if cv.kind == "GROUP" {
+                    if let Some(tid) = topic_id {
+                        if cv.topics.iter().any(|tp| tp.id == tid) {
+                            if cv.active_topic_id.as_deref() != Some(tid) {
+                                scope_changed = true;
+                            }
+                            cv.active_topic_id = Some(tid.to_string());
+                            cv.active_side_chat_id = None;
+                        }
                     }
-                }
-                if let Some(sid) = side_chat_id {
-                    if cv.side_chats.iter().any(|sc| sc.id == sid) {
-                        cv.active_side_chat_id = Some(sid.to_string());
+                } else if force_scope || side_chat_id.is_some() {
+                    let next_side = side_chat_id
+                        .filter(|sid| cv.side_chats.iter().any(|sc| sc.id == *sid))
+                        .map(|s| s.to_string());
+                    if cv.active_side_chat_id != next_side {
+                        scope_changed = true;
                     }
+                    cv.active_side_chat_id = next_side;
+                    cv.active_topic_id = None;
                 }
                 if cv.unread_count > 0 {
                     cv.unread_count = 0;
@@ -2191,9 +3248,26 @@ impl AppController {
                         }
                     }
                 }
+                notif_id_out = AppState::build_notify_id(
+                    "bot",
+                    conv_id,
+                    if cv.kind == "GROUP" {
+                        active_tid.as_deref().unwrap_or("")
+                    } else {
+                        ""
+                    },
+                    if cv.kind != "GROUP" {
+                        active_sid.as_deref().unwrap_or("")
+                    } else {
+                        ""
+                    },
+                );
+                if scope_changed {
+                    sync_conv_out = Some(cv.without_drafts());
+                }
                 snapshot_for_wm = Some((cv.clone(), active_tid, active_sid));
             }
-            if let Some((cv_snap, tid, sid)) = snapshot_for_wm {
+            let req = if let Some((cv_snap, tid, sid)) = snapshot_for_wm {
                 st.record_bot_read_watermark(&cv_snap, tid.as_deref(), sid.as_deref(), false);
                 if changed {
                     Some(BotMarkReadRequest {
@@ -2207,12 +3281,23 @@ impl AppController {
                 }
             } else {
                 None
-            }
+            };
+            (req, sync_conv_out, notif_id_out)
         };
+        if let Some(next_cv) = sync_conv {
+            if let Ok(v) = serde_json::to_value(&next_cv) {
+                self.daemon.fire_rpc("botConv.upsert", v);
+            }
+        }
         if let Some(req) = mark_req {
             self.send_bot_conv_mark_read(req);
         }
+        self.withdraw_notification(&withdraw_id);
         self.refresh_all();
+        let bv_opt = self.bot_view.borrow().clone();
+        if let Some(bv) = bv_opt {
+            bv.scroll_to_bottom_for_entry();
+        }
     }
 
     pub fn select_dock(self: &Rc<Self>, dock: ActiveDock) {
@@ -2325,20 +3410,34 @@ impl AppController {
             st.prefs.sidebar_open = !st.prefs.sidebar_open;
             st.save_prefs();
         }
+        self.apply_responsive_pane_widths();
         self.refresh_sidebar();
     }
 
     pub fn toggle_inspector(self: &Rc<Self>) {
-        let proj_id = {
+        let win_w = self.window.width();
+        let (proj_id, collapsed_sidebar) = {
             let mut st = self.state.borrow_mut();
             st.prefs.right_pane_open = !st.prefs.right_pane_open;
-            st.save_prefs();
-            if st.prefs.right_pane_open {
-                st.active_session().and_then(|s| s.project_id.clone())
-            } else {
-                None
+            let mut collapsed = false;
+            if st.prefs.right_pane_open && win_w > 0 && win_w < 920 && st.prefs.sidebar_open {
+                st.prefs.sidebar_open = false;
+                collapsed = true;
             }
+            st.save_prefs();
+            (
+                if st.prefs.right_pane_open {
+                    st.active_session().and_then(|s| s.project_id.clone())
+                } else {
+                    None
+                },
+                collapsed,
+            )
         };
+        self.apply_responsive_pane_widths();
+        if collapsed_sidebar {
+            self.refresh_sidebar();
+        }
         self.refresh_inspector();
         if let Some(pid) = proj_id {
             self.refresh_project_git_and_scripts(&pid);
@@ -2371,10 +3470,12 @@ impl AppController {
             self.daemon
                 .fire_rpc("session.markRead", json!({ "sessionId": session_id }));
         }
+        self.withdraw_notification(&AppState::build_notify_id("session", session_id, "", ""));
         self.refresh_all();
-        if reselected_same_empty {
-            let cv_opt = self.chat_view.borrow().clone();
-            if let Some(cv) = cv_opt {
+        let cv_opt = self.chat_view.borrow().clone();
+        if let Some(cv) = cv_opt {
+            cv.scroll_to_bottom_for_entry();
+            if reselected_same_empty {
                 cv.roll_empty_greeting(self);
             }
         }
@@ -2445,6 +3546,7 @@ impl AppController {
     pub fn upsert_session(self: &Rc<Self>, sess: ChatSession) {
         {
             let mut st = self.state.borrow_mut();
+            st.invalidate_session_token_cache(&sess.id);
             if let Some(existing) = st.sessions.iter_mut().find(|s| s.id == sess.id) {
                 *existing = sess.clone();
             } else {
@@ -2514,65 +3616,74 @@ pub fn make_scrolled_list(child: &impl IsA<gtk4::Widget>) -> ScrolledWindow {
     sc
 }
 
-fn detect_system_dark_mode() -> bool {
-    // 1. XDG Desktop Portal standard (GNOME, KDE Plasma, Hyprland, Sway, Cosmic, Flatpak)
-    if let Ok(out) = std::process::Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.freedesktop.portal.Desktop",
-            "--object-path",
-            "/org/freedesktop/portal/desktop",
-            "--method",
-            "org.freedesktop.portal.Settings.Read",
-            "org.freedesktop.appearance",
-            "color-scheme",
-        ])
-        .output()
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(is_dark) = crate::theme::parse_dbus_portal_color_scheme_output(&s) {
-                return is_dark;
+/// Fast, non-blocking startup dark-mode probe (zero subprocess forks).
+/// Returns `(is_dark, is_authoritative)`: `is_authoritative` is true when GTK/env explicitly
+/// declares dark/light scheme; otherwise async XDG Desktop Portal Read resolves it authoritatively.
+fn detect_system_dark_mode_fast_probe() -> (bool, bool) {
+    if let Some(settings) = gtk4::Settings::default() {
+        if let Some(pspec) = settings.find_property("gtk-interface-color-scheme") {
+            let v = settings.property_value("gtk-interface-color-scheme");
+            if let Some(enum_cls) = glib::EnumClass::with_type(pspec.value_type()) {
+                if let Ok(raw) = v.get::<i32>() {
+                    if let Some(ev) = enum_cls.value(raw) {
+                        if ev.nick().eq_ignore_ascii_case("dark") {
+                            return (true, true);
+                        }
+                        if ev.nick().eq_ignore_ascii_case("light") {
+                            return (false, true);
+                        }
+                    }
+                }
+            }
+        }
+        if settings.is_gtk_application_prefer_dark_theme() {
+            return (true, true);
+        }
+        if let Some(theme_name) = settings.gtk_theme_name() {
+            if let Some(is_dark) = crate::theme::parse_gtk_theme_name_is_dark(theme_name.as_str()) {
+                return (is_dark, is_dark);
             }
         }
     }
-
-    // 2. GNOME GSettings color-scheme
-    if let Ok(out) = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "color-scheme"])
-        .output()
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(is_dark) = crate::theme::parse_gnome_color_scheme_output(&s) {
-                return is_dark;
-            }
-        }
-    }
-
-    // 3. Legacy GNOME / XFCE gtk-theme name fallback
-    if let Ok(out) = std::process::Command::new("gsettings")
-        .args(["get", "org.gnome.desktop.interface", "gtk-theme"])
-        .output()
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout);
-            if let Some(is_dark) = crate::theme::parse_gtk_theme_name_is_dark(&s) {
-                return is_dark;
-            }
-        }
-    }
-
-    // 4. GTK_THEME environment variable fallback
     if let Ok(env_theme) = std::env::var("GTK_THEME") {
         if let Some(is_dark) = crate::theme::parse_gtk_theme_name_is_dark(&env_theme) {
-            return is_dark;
+            return (is_dark, is_dark);
         }
     }
+    (false, false)
+}
 
-    false
+/// Unwraps XDG Desktop Portal `org.freedesktop.appearance` `color-scheme` D-Bus Variant
+/// (which may be nested `((<uint32 1>,),)`, `(<uint32 1>,)`, `<uint32 1>`, or `uint32 1`).
+/// Spec: 0 = no preference, 1 = prefer dark, 2 = prefer light.
+fn parse_portal_variant_is_dark(val: &glib::Variant) -> Option<bool> {
+    let mut cur = val.clone();
+    for _ in 0..6 {
+        if cur.is_type(glib::VariantTy::UINT32) {
+            if let Some(code) = cur.get::<u32>() {
+                return crate::theme::parse_xdg_color_scheme_u32(code);
+            }
+        }
+        if cur.is_type(glib::VariantTy::INT32) {
+            if let Some(code) = cur.get::<i32>() {
+                return u32::try_from(code)
+                    .ok()
+                    .and_then(crate::theme::parse_xdg_color_scheme_u32);
+            }
+        }
+        if cur.is_type(glib::VariantTy::VARIANT) {
+            if let Some(inner) = cur.as_variant() {
+                cur = inner;
+                continue;
+            }
+        }
+        if cur.is_container() && cur.n_children() > 0 {
+            cur = cur.child_value(0);
+            continue;
+        }
+        break;
+    }
+    None
 }
 
 pub fn open_multi_attachment_dialog(ctrl: &Rc<AppController>, is_bot: bool, scope_key: String) {
@@ -2726,6 +3837,7 @@ pub fn populate_staged_attachments_slot(
             AttachmentUploadStatus::Preparing | AttachmentUploadStatus::Uploading
         ) {
             let pb = ProgressBar::new();
+            pb.add_css_class("milo-progress");
             pb.set_fraction(a.upload_progress.clamp(0.02, 1.0));
             pb.set_hexpand(true);
             pill_outer.append(&pb);
@@ -2750,23 +3862,33 @@ pub fn build_message_attachments_widget(
             card.set_halign(Align::Start);
 
             let preview_btn = Button::new();
-            preview_btn.add_css_class("milo-sidebar-row");
+            preview_btn.add_css_class("milo-flat-btn");
 
             let pic = Picture::new();
             pic.set_content_fit(ContentFit::Contain);
-            pic.set_size_request(240, 156);
+            pic.set_can_shrink(true);
+            let frame = AspectFrame::new(0.5, 0.5, 240.0 / 156.0, false);
+            frame.set_size_request(240, 156);
+            frame.set_child(Some(&pic));
 
             let dur_lbl = Label::new(None);
-            dur_lbl.add_css_class("milo-muted");
+            dur_lbl.add_css_class("milo-media-dur-pill");
             dur_lbl.set_visible(false);
 
             if is_vid {
                 let ov = Overlay::new();
-                ov.set_child(Some(&pic));
-                let play_ic = icon_widget(MiloIcon::Play, 28, Some("#FFFFFF"), 2.0);
+                ov.set_child(Some(&frame));
+                let play_badge = GtkBox::new(Orientation::Horizontal, 0);
+                play_badge.add_css_class("milo-video-play-badge");
+                play_badge.set_halign(Align::Center);
+                play_badge.set_valign(Align::Center);
+                let play_ic = icon_widget(MiloIcon::Play, 18, Some("#FFFFFF"), 2.0);
+                play_ic.set_hexpand(true);
                 play_ic.set_halign(Align::Center);
                 play_ic.set_valign(Align::Center);
-                ov.add_overlay(&play_ic);
+                play_ic.set_margin_start(2);
+                play_badge.append(&play_ic);
+                ov.add_overlay(&play_badge);
                 dur_lbl.set_halign(Align::End);
                 dur_lbl.set_valign(Align::End);
                 dur_lbl.set_margin_end(6);
@@ -2774,7 +3896,7 @@ pub fn build_message_attachments_widget(
                 ov.add_overlay(&dur_lbl);
                 preview_btn.set_child(Some(&ov));
             } else {
-                preview_btn.set_child(Some(&pic));
+                preview_btn.set_child(Some(&frame));
             }
 
             let c_open = ctrl.clone();
@@ -2786,7 +3908,7 @@ pub fn build_message_attachments_widget(
 
             if !is_vid {
                 if let Some(local) = ctrl.resolve_local_attachment_path(att) {
-                    pic.set_filename(Some(&local));
+                    set_picture_cached_file(&pic, &local);
                 }
             }
             if (is_vid || ctrl.resolve_local_attachment_path(att).is_none())
@@ -2804,12 +3926,12 @@ pub fn build_message_attachments_widget(
                     .unwrap_or_default();
                 let thumb_dest = ctrl.attachment_thumb_cache_path(att, 480);
                 if thumb_dest.is_file() {
-                    pic.set_filename(Some(&thumb_dest));
+                    set_picture_cached_file(&pic, &thumb_dest);
                     if let Some(dur) = ctrl.read_cached_thumb_duration_label(&thumb_dest) {
                         dur_lbl.set_text(&dur);
                         dur_lbl.set_visible(true);
                     }
-                } else {
+                } else if ctrl.in_flight_thumbs.borrow_mut().insert(thumb_dest.clone()) {
                     let full_dest = ctrl.attachment_cache_path(att);
                     let rx_thumb = ctrl
                         .daemon
@@ -2817,9 +3939,12 @@ pub fn build_message_attachments_widget(
                     let pic_c = pic.clone();
                     let dur_c = dur_lbl.clone();
                     let c_dl = ctrl.clone();
+                    let td_key = thumb_dest.clone();
                     glib::MainContext::default().spawn_local(async move {
-                        if let Ok(Ok(tp)) = rx_thumb.await {
-                            pic_c.set_filename(Some(&tp));
+                        let got_thumb = rx_thumb.await;
+                        c_dl.in_flight_thumbs.borrow_mut().remove(&td_key);
+                        if let Ok(Ok(tp)) = got_thumb {
+                            set_picture_cached_file(&pic_c, &tp);
                             if let Some(dur) = c_dl.read_cached_thumb_duration_label(&tp) {
                                 dur_c.set_text(&dur);
                                 dur_c.set_visible(true);
@@ -2827,7 +3952,29 @@ pub fn build_message_attachments_widget(
                         } else if !is_vid {
                             let rx_full = c_dl.daemon.download_attachment_future(src, full_dest);
                             if let Ok(Ok(fp)) = rx_full.await {
-                                pic_c.set_filename(Some(&fp));
+                                set_picture_cached_file(&pic_c, &fp);
+                            }
+                        }
+                    });
+                } else {
+                    // Another identical widget already started fetching `thumb_dest`; wait briefly for cache file.
+                    let pic_c = pic.clone();
+                    let dur_c = dur_lbl.clone();
+                    let c_dl = ctrl.clone();
+                    let td_watch = thumb_dest.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        for _ in 0..20 {
+                            glib::timeout_future(Duration::from_millis(250)).await;
+                            if td_watch.is_file() {
+                                set_picture_cached_file(&pic_c, &td_watch);
+                                if let Some(dur) = c_dl.read_cached_thumb_duration_label(&td_watch) {
+                                    dur_c.set_text(&dur);
+                                    dur_c.set_visible(true);
+                                }
+                                break;
+                            }
+                            if !c_dl.in_flight_thumbs.borrow().contains(&td_watch) {
+                                break;
                             }
                         }
                     });
@@ -2845,6 +3992,7 @@ pub fn build_message_attachments_widget(
 
             let save_btn = Button::with_label(t("另存为", "Save As"));
             save_btn.add_css_class("milo-chip-btn");
+            save_btn.set_valign(Align::Center);
             let c_sv = ctrl.clone();
             let att_sv = att.clone();
             save_btn.connect_clicked(move |_| c_sv.save_attachment_as(att_sv.clone()));
@@ -2855,9 +4003,11 @@ pub fn build_message_attachments_widget(
             let row = GtkBox::new(Orientation::Horizontal, 8);
             row.add_css_class("milo-card-flat");
             row.set_halign(Align::Start);
+            row.set_valign(Align::Center);
 
             let open_btn = Button::new();
-            open_btn.add_css_class("milo-sidebar-row");
+            open_btn.add_css_class("milo-flat-btn");
+            open_btn.set_valign(Align::Center);
             let inner = GtkBox::new(Orientation::Horizontal, 8);
             let ic = if att.is_audio() {
                 MiloIcon::Voice
@@ -2894,6 +4044,7 @@ pub fn build_message_attachments_widget(
 
             let save_btn = Button::with_label(t("另存为", "Save As"));
             save_btn.add_css_class("milo-chip-btn");
+            save_btn.set_valign(Align::Center);
             let c_sv = ctrl.clone();
             let att_sv = att.clone();
             save_btn.connect_clicked(move |_| c_sv.save_attachment_as(att_sv.clone()));
@@ -2902,6 +4053,143 @@ pub fn build_message_attachments_widget(
         }
     }
     wrap
+}
+
+mod clamped_layout {
+    use super::*;
+    use gtk4::subclass::prelude::*;
+    use std::cell::Cell;
+
+    #[derive(Default)]
+    pub struct ClampedColumnLayoutInner {
+        pub max_width: Cell<i32>,
+        pub min_margin: Cell<i32>,
+        pub cached_child_min_w: Cell<i32>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for ClampedColumnLayoutInner {
+        const NAME: &'static str = "MiloClampedColumnLayout";
+        type Type = ClampedColumnLayout;
+        type ParentType = LayoutManager;
+    }
+
+    impl ObjectImpl for ClampedColumnLayoutInner {}
+
+    impl LayoutManagerImpl for ClampedColumnLayoutInner {
+        fn request_mode(&self, _widget: &Widget) -> SizeRequestMode {
+            SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(
+            &self,
+            widget: &Widget,
+            orientation: Orientation,
+            for_size: i32,
+        ) -> (i32, i32, i32, i32) {
+            let Some(child) = widget.first_child() else {
+                return (0, 0, -1, -1);
+            };
+            if !child.should_layout() {
+                return (0, 0, -1, -1);
+            }
+            let max_w = self.max_width.get().max(1);
+            let margin = self.min_margin.get().max(0);
+            match orientation {
+                Orientation::Horizontal => {
+                    let (c_min, c_nat, _, _) = child.measure(Orientation::Horizontal, for_size);
+                    self.cached_child_min_w.set(c_min);
+                    let min_w = c_min + margin * 2;
+                    let nat_w = c_nat.min(max_w).max(c_min) + margin * 2;
+                    (min_w, nat_w, -1, -1)
+                }
+                Orientation::Vertical => {
+                    let child_for_w = if for_size > 0 {
+                        let cached = self.cached_child_min_w.get();
+                        let c_min_w = if cached >= 0 {
+                            cached
+                        } else {
+                            let (m, _, _, _) = child.measure(Orientation::Horizontal, -1);
+                            self.cached_child_min_w.set(m);
+                            m
+                        };
+                        let avail = (for_size - margin * 2).max(0);
+                        avail.min(max_w).max(c_min_w.min(for_size)).max(1)
+                    } else {
+                        -1
+                    };
+                    child.measure(Orientation::Vertical, child_for_w)
+                }
+                _ => (0, 0, -1, -1),
+            }
+        }
+
+        fn allocate(&self, widget: &Widget, width: i32, height: i32, baseline: i32) {
+            let Some(child) = widget.first_child() else {
+                return;
+            };
+            if !child.should_layout() {
+                return;
+            }
+            let max_w = self.max_width.get().max(1);
+            let margin = self.min_margin.get().max(0);
+            // Reuse cached horizontal min width from the preceding `measure` pass (zero redundant measure inside allocate)
+            let c_min_w = self.cached_child_min_w.get().max(0);
+            let avail = (width - margin * 2).max(0);
+            let alloc_w = avail.min(max_w).max(c_min_w.min(width)).max(0);
+            let x = ((width - alloc_w) / 2).max(0);
+            child.size_allocate(&Allocation::new(x, 0, alloc_w, height), baseline);
+        }
+    }
+
+    glib::wrapper! {
+        pub struct ClampedColumnLayout(ObjectSubclass<ClampedColumnLayoutInner>)
+            @extends LayoutManager;
+    }
+
+    impl ClampedColumnLayout {
+        pub fn new(max_width: i32, min_margin: i32) -> Self {
+            let obj: Self = glib::Object::new();
+            obj.imp().max_width.set(max_width);
+            obj.imp().min_margin.set(min_margin);
+            obj.imp().cached_child_min_w.set(-1);
+            obj
+        }
+    }
+}
+
+/// Wraps `inner` in an adaptive centered column using a synchronous GTK4 `LayoutManager`:
+/// shrinks smoothly on narrow windows (zero shrink deadlock, zero dynamic-margin flicker)
+/// while capping symmetrically at `max_width` on wide displays.
+pub fn wrap_clamped_column(inner: &impl IsA<Widget>, max_width: i32, min_margin: i32) -> GtkBox {
+    let container = GtkBox::new(Orientation::Vertical, 0);
+    container.set_hexpand(true);
+
+    let child_w: Widget = inner.as_ref().clone();
+    child_w.set_hexpand(true);
+    child_w.set_halign(Align::Fill);
+    container.append(&child_w);
+
+    container.set_layout_manager(Some(clamped_layout::ClampedColumnLayout::new(
+        max_width, min_margin,
+    )));
+    container
+}
+
+/// Attaches Esc-to-close to any modal `Window` (bubble phase so focused inputs/IME handle Esc first).
+pub fn attach_escape_to_close(win: &Window) {
+    let key_ctrl = EventControllerKey::new();
+    let w_cl = win.downgrade();
+    key_ctrl.connect_key_pressed(move |_, key, _, _| {
+        if key == gdk::Key::Escape {
+            if let Some(w) = w_cl.upgrade() {
+                w.close();
+            }
+            return glib::Propagation::Stop;
+        }
+        glib::Propagation::Proceed
+    });
+    win.add_controller(key_ctrl);
 }
 
 #[cfg(test)]
@@ -2919,7 +4207,8 @@ mod tests {
             ),
             StackTransitionType::None
         );
-        // Entering any feature from Panel slides in from right (SlideLeft)
+        // Entering hierarchical sub-pages from Panel slides in from right (SlideLeft)
+        // and returning to Panel slides back symmetrically (SlideRight)
         assert_eq!(
             choose_stage_transition(
                 StageKind::Panel,
@@ -2931,12 +4220,12 @@ mod tests {
         );
         assert_eq!(
             choose_stage_transition(
+                StageKind::ProjectsHub,
+                PanelSection::Overview,
                 StageKind::Panel,
                 PanelSection::Overview,
-                StageKind::Bot,
-                PanelSection::Overview,
             ),
-            StackTransitionType::SlideLeft
+            StackTransitionType::SlideRight
         );
         assert_eq!(
             choose_stage_transition(
@@ -2946,6 +4235,15 @@ mod tests {
                 PanelSection::Overview,
             ),
             StackTransitionType::SlideLeft
+        );
+        assert_eq!(
+            choose_stage_transition(
+                StageKind::ScheduledTasks,
+                PanelSection::Overview,
+                StageKind::Panel,
+                PanelSection::Overview,
+            ),
+            StackTransitionType::SlideRight
         );
         // Navigating within Panel sections slides in for sub-sections and slides back for Overview
         assert_eq!(
@@ -2994,10 +4292,37 @@ mod tests {
             ),
             StackTransitionType::SlideRight
         );
-        // Top-level dock switching uses gentle crossfade
+        // Peer top-level dock switching uses symmetric crossfade in both directions
         assert_eq!(
             choose_stage_transition(
                 StageKind::Chat,
+                PanelSection::Overview,
+                StageKind::Panel,
+                PanelSection::Overview,
+            ),
+            StackTransitionType::Crossfade
+        );
+        assert_eq!(
+            choose_stage_transition(
+                StageKind::Panel,
+                PanelSection::Overview,
+                StageKind::Chat,
+                PanelSection::Overview,
+            ),
+            StackTransitionType::Crossfade
+        );
+        assert_eq!(
+            choose_stage_transition(
+                StageKind::Panel,
+                PanelSection::Overview,
+                StageKind::Bot,
+                PanelSection::Overview,
+            ),
+            StackTransitionType::Crossfade
+        );
+        assert_eq!(
+            choose_stage_transition(
+                StageKind::Bot,
                 PanelSection::Overview,
                 StageKind::Panel,
                 PanelSection::Overview,
