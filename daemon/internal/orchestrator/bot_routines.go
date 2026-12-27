@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -84,7 +85,7 @@ func validateRoutineSchedule(sched string) error {
 	if s == "" {
 		return fmt.Errorf("schedule 不能为空（支持 5 段 cron 如 '0 9 * * 1-5'，或 '每天 09:00' / '工作日 18:00' / '每4小时'）")
 	}
-	if len(strings.Fields(s)) == 5 {
+	if isFiveFieldCronExpr(s) {
 		return nil
 	}
 	if _, _, ok := extractHM(s); ok {
@@ -460,6 +461,59 @@ func isRoutineDueNow(r BotRoutine, prevTick, now time.Time) bool {
 	return false
 }
 
+func isBotReportTarget(c proto.BotConversation, botID string) bool {
+	return botID != "" && c.ID != "" && c.BotID == botID && !strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP")
+}
+
+const (
+	routinePromptPrefix = "⏱ [定时例程 · "
+	cronPromptPrefix    = "⏱ [定时主动汇报 · "
+)
+
+func isBotScheduledPrompt(text string) bool {
+	return strings.HasPrefix(text, routinePromptPrefix) || strings.HasPrefix(text, cronPromptPrefix)
+}
+
+// Only commit a background result to its original Bot's main chat. Check the
+// live owner under the store lock, since inference can outlive the conversation.
+func (e *Engine) appendBotReport(botID, convID string, bubble proto.BotChatBubble) bool {
+	bubble.SpeakerBotID = &botID
+	bubble.Timestamp = "刚刚"
+	bubble.DeliveryStatus = "REPLIED"
+	patch := e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
+		if !slices.ContainsFunc(d.Bots, func(b proto.BotContact) bool { return b.ID == botID }) {
+			return proto.DeltaPatch{}
+		}
+		for i := range d.BotConversations {
+			c := &d.BotConversations[i]
+			if c.ID != convID || !isBotReportTarget(*c, botID) {
+				continue
+			}
+			if floorMs := store.MaxBotConvBubbleCreatedAtMs(*c); floorMs > bubble.CreatedAtMs {
+				bubble.CreatedAtMs = floorMs
+			}
+			c.Messages = append(c.Messages, bubble)
+			if bubble.TakeoverCard != nil {
+				c.RunState = "TAKEOVER_REQUIRED"
+				setBotLiveExpression(c, "等待你接管", BotExpression{Emoji: "🤝", Action: "wait_peek"})
+			} else if bubble.QuestionCard != nil && bubble.ProactiveKind == "" {
+				c.RunState = "QUESTION_PENDING"
+				setBotLiveExpression(c, "等待你选择", BotExpression{Emoji: "❓", Action: "head_tilt_curious"})
+			}
+			c.LastTime = bubble.Timestamp
+			c.UpdatedAtMs = bubble.CreatedAtMs
+			c.OrderSeq = e.store.NextBotOrderSeq()
+			c.MessageSeq++
+			store.BumpBotConvUnread(c, nil, nil)
+			botDelta := syncBotContactsForConv(d, *c)
+			cp := store.CloneBotConv(*c)
+			return proto.DeltaPatch{Bot: botDelta, BotConv: &cp}
+		}
+		return proto.DeltaPatch{}
+	})
+	return patch.BotConv != nil
+}
+
 func isBotConvReadyForScheduledRun(runState string) bool {
 	return runState == "IDLE" || runState == "SCHEDULED_WATCH"
 }
@@ -485,7 +539,7 @@ func (e *Engine) tickBotRoutines(prevTick, now time.Time, snap proto.WorkspaceSy
 		handledBots[bot.ID] = true
 		var targetConv proto.BotConversation
 		for _, conv := range snap.BotConversations {
-			if conv.BotID == bot.ID && conv.Kind != "GROUP" && isBotConvReadyForScheduledRun(conv.RunState) {
+			if isBotReportTarget(conv, bot.ID) && isBotConvReadyForScheduledRun(conv.RunState) {
 				targetConv = conv
 				break
 			}
@@ -494,16 +548,19 @@ func (e *Engine) tickBotRoutines(prevTick, now time.Time, snap proto.WorkspaceSy
 			continue
 		}
 		for _, r := range routines {
-			if !isRoutineDueNow(r, prevTick, now) {
+			if (r.BotID != "" && r.BotID != bot.ID) || !isRoutineDueNow(r, prevTick, now) {
 				continue
 			}
 			e.markRoutineRunStart(bot.ID, r.ID, now.UnixMilli())
 			if r.NotifyOnlyIfChanged {
-				go e.executeSilentRoutine(bot, targetConv, r)
+				e.launchSilentRoutineAsync(bot, targetConv, r)
 			} else {
 				e.SendBotMessage(context.Background(), BotSendParams{
 					ConversationID: targetConv.ID,
-					Text:           fmt.Sprintf("⏱ [定时例程 · %s] %s", r.Title, r.Prompt),
+					pinnedScope:    true,
+					ForceMainScope: true,
+					expectedBotID:  bot.ID,
+					Text:           routinePromptPrefix + r.Title + "] " + r.Prompt,
 				})
 			}
 		}
@@ -518,15 +575,36 @@ func (e *Engine) tickBotRoutines(prevTick, now time.Time, snap proto.WorkspaceSy
 			continue
 		}
 		for _, conv := range snap.BotConversations {
-			if conv.BotID == bot.ID && conv.Kind != "GROUP" && isBotConvReadyForScheduledRun(conv.RunState) {
+			if isBotReportTarget(conv, bot.ID) && isBotConvReadyForScheduledRun(conv.RunState) {
 				e.SendBotMessage(context.Background(), BotSendParams{
 					ConversationID: conv.ID,
-					Text:           "⏱ [定时主动汇报 · " + *bot.CronLabel + "] 请基于当前工作区与长期记忆输出最新进展与风险检查。",
+					pinnedScope:    true,
+					ForceMainScope: true,
+					expectedBotID:  bot.ID,
+					Text:           cronPromptPrefix + *bot.CronLabel + "] 请基于当前工作区与长期记忆输出最新进展与风险检查。",
 				})
 				break
 			}
 		}
 	}
+}
+
+func (e *Engine) launchSilentRoutineAsync(bot proto.BotContact, conv proto.BotConversation, r BotRoutine) {
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		return
+	}
+	parentCtx := e.engineCtx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	e.bgWG.Add(1)
+	e.mu.Unlock()
+	go func() {
+		defer e.bgWG.Done()
+		e.executeSilentRoutine(parentCtx, bot, conv, r)
+	}()
 }
 
 func (e *Engine) markRoutineRunStart(botID, routineID string, nowMs int64) {
@@ -551,8 +629,11 @@ func routineDigestHash(text string) string {
 
 // executeSilentRoutine runs a notify_only_if_changed routine in the background without creating any
 // noisy chat bubble unless there is genuinely new actionable content.
-func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConversation, r BotRoutine) {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+func (e *Engine) executeSilentRoutine(parentCtx context.Context, bot proto.BotContact, conv proto.BotConversation, r BotRoutine) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parentCtx, 3*time.Minute)
 	defer cancel()
 
 	snap := e.store.Snapshot()
@@ -567,9 +648,15 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 		Depth:       0,
 	}
 	customSpecs, toolNames := e.BuildBotToolSpecs(toolCtx)
+	var teamBrief string
+	if isDispatcherBot(bot) {
+		teamBrief = e.BuildTeamIntelBrief(bot, snap, 1400)
+	}
 	sysPrompt := BuildBotSystemContext(BotPromptContext{
 		Bot:                 bot,
 		Conv:                conv,
+		BackgroundReport:    true,
+		TeamIntelBrief:      teamBrief,
 		Plugins:             snap.Plugins,
 		Workdir:             workdir,
 		GitBranch:           gitops.CurrentBranch(workdir),
@@ -588,6 +675,7 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 	)
 
 	res := providers.RunTurn(ctx, providers.TurnRequest{
+		BotID:              bot.ID,
 		Provider:           prov,
 		Model:              model,
 		ReasoningEffort:    eff,
@@ -606,81 +694,67 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 		},
 	}, providers.StreamCallbacks{})
 
-	cleanedRoutineOut, _, _ := StripMoodTags(res.FullText)
+	cleanedRoutineOut, qCard, tCard := extractInteractiveTags(res.FullText)
 	out := strings.TrimSpace(cleanedRoutineOut)
-	silent := res.Error != nil || out == "" || strings.Contains(out, "[SILENT_OK]")
+	failed := res.Error != nil && out == ""
+	silent := failed || out == "" || strings.Contains(out, "[SILENT_OK]")
 	digest := routineDigestHash(out)
 	if !silent && r.LastDigestHash != "" && digest == r.LastDigestHash {
 		silent = true
+	}
+
+	if failed {
+		e.routineMu.Lock()
+		list := e.loadBotRoutinesLocked(bot.ID)
+		for i := range list {
+			if list[i].ID == r.ID {
+				list[i].LastStatus = "执行失败：" + truncateOneLine(res.Error.Error(), 60)
+				break
+			}
+		}
+		e.saveBotRoutinesLocked(bot.ID, list)
+		e.routineMu.Unlock()
+		return
+	}
+	nowMs := time.Now().UnixMilli()
+	var bubbleID string
+	sent := false
+	if !silent {
+		if res.ModelUsed != "" {
+			model = res.ModelUsed
+		}
+		bubbleID = e.store.NextID("ba_rt")
+		sent = e.appendBotReport(bot.ID, conv.ID, proto.BotChatBubble{
+			ID:          bubbleID,
+			Text:        fmt.Sprintf("**⏱ 主动巡检提醒 · %s**\n\n%s", r.Title, out),
+			EngineBadge:  &model,
+			QuestionCard: qCard,
+			TakeoverCard: tCard,
+			CreatedAtMs:  nowMs,
+		})
 	}
 
 	e.routineMu.Lock()
 	list := e.loadBotRoutinesLocked(bot.ID)
 	for i := range list {
 		if list[i].ID == r.ID {
-			if silent {
+			switch {
+			case silent:
 				list[i].LastStatus = "无变化（静默）"
-			} else {
+			case sent:
 				list[i].LastDigestHash = digest
 				list[i].LastStatus = "已发现变化并推送"
+			default:
+				list[i].LastStatus = "原会话已失效，未推送"
 			}
-			break
 		}
+		_ = e.saveBotRoutinesLocked(bot.ID, list)
+		e.routineMu.Unlock()
 	}
-	_ = e.saveBotRoutinesLocked(bot.ID, list)
-	e.routineMu.Unlock()
 
-	if silent {
+	if !sent {
 		return
 	}
-
-	nowMs := time.Now().UnixMilli()
-	botIDCopy := bot.ID
-	modCopy := model
-	if res.ModelUsed != "" {
-		modCopy = res.ModelUsed
-	}
-	bubbleText := fmt.Sprintf("**⏱ 主动巡检提醒 · %s**\n\n%s", r.Title, out)
-	bubbleID := e.store.NextID("ba_rt")
-	var (
-		notifyTopicID string
-		notifySideID  string
-		notifyConv    = strings.TrimSpace(bot.Name)
-		notifyIsGroup bool
-	)
-	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
-		for i := range d.BotConversations {
-			if d.BotConversations[i].ID == conv.ID {
-				c := appendActiveBotBubble(d.BotConversations[i], proto.BotChatBubble{
-					ID:             bubbleID,
-					IsFromUser:     false,
-					Text:           bubbleText,
-					Timestamp:      "刚刚",
-					SpeakerBotID:   &botIDCopy,
-					EngineBadge:    &modCopy,
-					DeliveryStatus: "REPLIED",
-					CreatedAtMs:    nowMs,
-				})
-				c.LastTime = "刚刚"
-				c.UpdatedAtMs = nowMs
-				c.OrderSeq = e.store.NextBotOrderSeq()
-				store.BumpBotConvUnread(&c, c.ActiveTopicID, c.ActiveSideChatID)
-				notifyIsGroup = c.Kind == "GROUP"
-				if notifyIsGroup && strings.TrimSpace(c.Title) != "" {
-					notifyConv = strings.TrimSpace(c.Title)
-				}
-				if c.ActiveTopicID != nil {
-					notifyTopicID = strings.TrimSpace(*c.ActiveTopicID)
-				}
-				if c.ActiveSideChatID != nil {
-					notifySideID = strings.TrimSpace(*c.ActiveSideChatID)
-				}
-				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
-			}
-		}
-		return proto.DeltaPatch{}
-	})
 	e.store.BroadcastEnvelope(proto.RpcEnvelope{
 		Type: proto.EventNotify,
 		Notify: &proto.NotifyEvent{
@@ -693,11 +767,8 @@ func (e *Engine) executeSilentRoutine(bot proto.BotContact, conv proto.BotConver
 			SenderName:        proto.StripMarkdownForNotification(bot.Name),
 			SenderAvatarStyle: bot.AvatarStyle,
 			SenderAvatarColor: bot.AvatarColor,
-			ConversationName:  proto.StripMarkdownForNotification(notifyConv),
-			TopicID:           notifyTopicID,
-			SideChatID:        notifySideID,
+			ConversationName:  proto.StripMarkdownForNotification(bot.Name),
 			BubbleID:          bubbleID,
-			IsGroup:           notifyIsGroup,
 		},
 		TimestampMs: nowMs,
 	})

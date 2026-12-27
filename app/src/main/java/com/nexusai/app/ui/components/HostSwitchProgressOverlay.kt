@@ -118,7 +118,7 @@ internal class HostSwitchOverlayLifecycle<A : Any, V : Any> {
         val watchdogMs = when (state.phase) {
             HostSwitchPhase.DONE -> 1800L
             HostSwitchPhase.FAILED -> 2800L
-            HostSwitchPhase.CONNECTING, HostSwitchPhase.SYNCING -> 12_000L
+            HostSwitchPhase.CONNECTING, HostSwitchPhase.SYNCING -> 20_000L
             HostSwitchPhase.IDLE -> null
         }
 

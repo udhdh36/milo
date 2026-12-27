@@ -306,6 +306,16 @@ impl MiloPalette {
         } else {
             "rgba(0, 0, 0, 0.025)"
         };
+        let popover_seg_track = if self.is_dark {
+            self.bg_chat.as_str()
+        } else {
+            self.segmented_track.as_str()
+        };
+        let bg_press = if self.is_dark {
+            "rgba(255, 255, 255, 0.16)"
+        } else {
+            "rgba(13, 13, 13, 0.14)"
+        };
 
         format!(
             r#"
@@ -453,20 +463,25 @@ button.milo-header-search-pill:active {{
     min-height: 38px;
     padding: 0;
     color: {text_secondary};
-    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: none;
 }}
 .milo-rail-btn:hover {{
     background-color: {bg_hover};
     color: {text_primary};
 }}
 .milo-rail-btn:active {{
-    background-color: {bg_active};
+    background-color: {bg_press};
+    transition: none;
 }}
 .milo-rail-btn.active {{
     background-color: {rail_active_pill};
     border: none;
     box-shadow: none;
     color: {text_primary};
+}}
+.milo-rail-btn.active:active {{
+    background-color: {bg_press};
+    transition: none;
 }}
 .milo-rail-sep {{
     background-color: {border};
@@ -515,16 +530,21 @@ button.milo-header-search-pill:active {{
     border-radius: 10px;
     padding: 8px 10px;
     color: {text_primary};
-    transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }}
 .milo-sidebar-row:hover {{
     background-color: {bg_hover};
 }}
 .milo-sidebar-row:active {{
-    background-color: {bg_active};
+    background-color: {bg_press};
+    transition: none;
 }}
 .milo-sidebar-row.active {{
     background-color: {rail_active_pill};
+}}
+.milo-sidebar-row.active:active {{
+    background-color: {bg_press};
+    transition: none;
 }}
 button.milo-row-more-btn {{
     opacity: 0;
@@ -532,8 +552,12 @@ button.milo-row-more-btn {{
 }}
 button.milo-row-more-btn.revealed,
 button.milo-row-more-btn:hover,
-button.milo-row-more-btn:focus {{
+button.milo-row-more-btn:focus,
+button.milo-row-more-btn:active {{
     opacity: 1;
+}}
+button.milo-row-more-btn:active {{
+    background-color: {bg_active};
 }}
 button.milo-flat-btn {{
     background: transparent;
@@ -759,8 +783,20 @@ button.milo-flat-btn:active {{
     min-height: 0px;
     margin: 0;
 }}
+.milo-trace-chevron {{
+    transform: rotate(0deg);
+    transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+.milo-trace-chevron.milo-open {{
+    transform: rotate(180deg);
+}}
 .milo-trace-body {{
     padding: 4px 2px 6px 0px;
+    opacity: 0;
+    transition: opacity 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+.milo-trace-body.milo-open {{
+    opacity: 1;
 }}
 .milo-thinking-quote {{
     border-left: 1.5px solid {border};
@@ -782,25 +818,31 @@ button.milo-flat-btn:active {{
 /* Markdown Tables */
 .milo-table-card {{
     background-color: {bg_surface};
-    border: 1px solid {border};
+    border: 1px solid {border_strong};
     border-radius: 10px;
     padding: 0;
 }}
 .milo-table-header-cell {{
     background-color: {bg_elevated};
-    border-bottom: 1px solid {border};
-    padding: 7px 12px;
+    border-bottom: 1px solid {border_strong};
+    padding: 11px 14px;
     color: {text_primary};
     font-weight: 600;
 }}
 .milo-table-cell {{
-    padding: 7px 12px;
+    padding: 10px 14px;
     border-bottom: 1px solid {border};
 }}
 .milo-table-cell-alt {{
     background-color: {table_alt_bg};
-    padding: 7px 12px;
+    padding: 10px 14px;
     border-bottom: 1px solid {border};
+}}
+.milo-table-col-divider {{
+    border-right: 1px solid {border};
+}}
+.milo-table-row-last {{
+    border-bottom: none;
 }}
 
 /* Cards & Surfaces */
@@ -818,14 +860,15 @@ button.milo-flat-btn:active {{
     box-shadow: none;
     border-radius: 14px;
     padding: 12px 14px;
-    transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1), border-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }}
 button.milo-card-flat:hover {{
     background-color: {bg_hover};
     border-color: {border_strong};
 }}
 button.milo-card-flat:active {{
-    background-color: {bg_active};
+    background-color: {bg_press};
+    transition: none;
 }}
 .milo-hero-card {{
     background-color: {hero_bg};
@@ -939,15 +982,21 @@ button.milo-model-trigger:active {{
     border-radius: 10px;
     padding: 3px;
 }}
+popover .milo-segmented-track {{
+    background-color: {popover_seg_track};
+    border: 1px solid {border};
+    border-radius: 10px;
+    padding: 3px;
+}}
 button.milo-seg-btn {{
     background-color: transparent;
     background-image: none;
-    color: {text_secondary};
+    color: {text_muted};
     border: none;
     box-shadow: none;
     border-radius: 8px;
-    padding: 4px 10px;
-    min-height: 26px;
+    padding: 4px 6px;
+    min-height: 28px;
     font-size: 13px;
     font-weight: 500;
     transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
@@ -963,6 +1012,129 @@ button.milo-seg-btn.active {{
     color: {text_primary};
     font-weight: 600;
     box-shadow: {shadow_seg_active};
+}}
+button.milo-seg-btn.active:active {{
+    background-color: {bg_active};
+}}
+button.milo-provider-seg-btn {{
+    background-color: transparent;
+    background-image: none;
+    color: {text_muted};
+    border: none;
+    box-shadow: none;
+    border-radius: 8px;
+    padding: 6px 4px;
+    min-height: 44px;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.milo-provider-seg-btn:hover {{
+    background-color: {bg_hover};
+    color: {text_primary};
+}}
+button.milo-provider-seg-btn:active {{
+    background-color: {bg_active};
+    color: {text_primary};
+}}
+button.milo-provider-seg-btn.active {{
+    background-color: {segmented_active};
+    color: {text_primary};
+    font-weight: 600;
+    box-shadow: {shadow_seg_active};
+}}
+button.milo-provider-seg-btn.active:active {{
+    background-color: {bg_active};
+}}
+button.milo-provider-seg-btn.disabled-provider {{
+    opacity: 0.48;
+}}
+button.milo-fast-seg-btn {{
+    background-color: transparent;
+    background-image: none;
+    color: {text_muted};
+    border: 1px solid transparent;
+    box-shadow: none;
+    border-radius: 8px;
+    padding: 4px 10px;
+    min-height: 28px;
+    font-size: 13px;
+    font-weight: 500;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.milo-fast-seg-btn:hover {{
+    background-color: {bg_hover};
+    color: {text_primary};
+}}
+button.milo-fast-seg-btn:active {{
+    background-color: {bg_active};
+    color: {text_primary};
+}}
+button.milo-fast-seg-btn.active {{
+    background-color: {segmented_active};
+    color: {accent};
+    border-color: {accent};
+    font-weight: 600;
+    box-shadow: {shadow_seg_active};
+}}
+button.milo-fast-seg-btn.active:active {{
+    background-color: {bg_active};
+}}
+.milo-model-list-card {{
+    background-color: {bg_elevated};
+    border: 1px solid {border};
+    border-radius: 14px;
+    padding: 0;
+}}
+button.milo-model-list-card {{
+    background-color: {bg_elevated};
+    background-image: none;
+    border: 1px solid {border};
+    border-radius: 14px;
+    padding: 8px 12px;
+    min-height: 52px;
+    box-shadow: none;
+    color: {text_primary};
+    transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1), border-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.milo-model-list-card:hover {{
+    background-color: {bg_hover};
+}}
+button.milo-model-list-card:active {{
+    background-color: {bg_active};
+}}
+button.milo-model-list-card.active {{
+    border-color: {accent};
+}}
+button.milo-model-row {{
+    background-color: transparent;
+    background-image: none;
+    border: none;
+    box-shadow: none;
+    border-radius: 0;
+    padding: 8px 12px;
+    min-height: 54px;
+    color: {text_primary};
+    transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.milo-model-row:hover {{
+    background-color: {bg_hover};
+}}
+button.milo-model-row:active {{
+    background-color: {bg_active};
+}}
+.milo-model-row-title {{
+    color: {text_primary};
+    font-size: 14.5px;
+    font-weight: 500;
+}}
+.milo-model-row-title.selected {{
+    font-weight: 600;
+}}
+.milo-model-divider {{
+    background-color: {border};
+    min-height: 1px;
+    margin-left: 12px;
 }}
 button.milo-avatar-pick-btn {{
     background-color: {bg_elevated};
@@ -1429,6 +1601,18 @@ progressbar.milo-quota-pill.milo-quota-danger progress {{
     border-radius: 10px;
     min-height: 40px;
     padding: 0 14px;
+    transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.milo-usage-flat-row {{
+    border: none;
+    background-image: none;
+    box-shadow: none;
+}}
+button.milo-usage-flat-row:hover {{
+    background-color: {bg_hover};
+}}
+button.milo-usage-flat-row:active {{
+    background-color: {bg_active};
 }}
 .milo-provider-drawer {{
     background-color: {bg_surface};
@@ -1498,6 +1682,162 @@ scrolledwindow > overshoot.bottom {{
     background-image: none;
     background-color: transparent;
 }}
+
+/* Android-Parity Multi-Level Settings Primitives */
+.milo-settings-group-hdr {{
+    color: {text_muted};
+    font-size: 13px;
+    font-weight: 600;
+    padding: 8px 10px 3px 10px;
+}}
+.milo-settings-card {{
+    background-color: {bg_surface};
+    border: 1px solid {border};
+    border-radius: 14px;
+    padding: 0;
+}}
+.milo-settings-divider {{
+    background-color: {border};
+    min-height: 1px;
+    margin-left: 16px;
+    margin-right: 0;
+}}
+.milo-settings-row-static {{
+    padding: 12px 16px;
+}}
+button.milo-settings-row {{
+    background-color: transparent;
+    background-image: none;
+    color: {text_primary};
+    border: none;
+    box-shadow: none;
+    border-radius: 0;
+    padding: 12px 16px;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.milo-settings-row:hover {{
+    background-color: {bg_hover};
+}}
+button.milo-settings-row:active {{
+    background-color: {bg_press};
+    transition: none;
+}}
+.milo-settings-icon-box {{
+    background-color: {bg_elevated};
+    border-radius: 8px;
+    min-width: 28px;
+    min-height: 28px;
+}}
+.milo-settings-preview-canvas {{
+    background-color: {bg_chat};
+    border: 1px solid {border_strong};
+    border-radius: 14px;
+    padding: 12px;
+}}
+.milo-settings-preview-pill {{
+    background-color: {accent_soft};
+    color: {accent};
+    border: 1px solid {accent};
+    border-radius: 10px;
+    padding: 2px 8px;
+    font-size: 13px;
+    font-weight: 500;
+}}
+.milo-settings-preview-link {{
+    color: {accent};
+    font-size: 13px;
+    font-weight: 500;
+    text-decoration-line: underline;
+}}
+.milo-settings-preview-bubble {{
+    background-color: {user_bubble};
+    color: {user_bubble_text};
+    border-radius: 14px;
+    padding: 7px 13px;
+    font-size: 14px;
+    font-weight: 500;
+}}
+.milo-settings-typo-box {{
+    background-color: {bg_elevated};
+    border-radius: 14px;
+    padding: 12px;
+}}
+.milo-settings-swatch-btn {{
+    background-color: transparent;
+    background-image: none;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    padding: 8px 4px;
+    box-shadow: none;
+    transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+.milo-settings-swatch-btn:hover {{
+    background-color: {bg_hover};
+}}
+.milo-settings-swatch-btn:active {{
+    background-color: {bg_active};
+}}
+.milo-settings-swatch-btn.active {{
+    background-color: {bg_elevated};
+    border-color: {border_strong};
+}}
+.milo-settings-swatch-btn.active:active {{
+    background-color: {bg_active};
+}}
+.milo-danger-label {{
+    color: {danger};
+    font-size: 14px;
+    font-weight: 500;
+}}
+button.milo-danger-btn {{
+    background-color: {danger_soft};
+    background-image: none;
+    color: {danger};
+    border: none;
+    box-shadow: none;
+    border-radius: 8px;
+    padding: 5px 11px;
+    font-size: 13px;
+    font-weight: 600;
+    transition: background-color 120ms cubic-bezier(0.22, 1, 0.36, 1), opacity 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.milo-danger-btn:hover {{
+    background-color: {danger};
+    color: {on_danger};
+}}
+button.milo-danger-btn:active {{
+    background-color: {danger};
+    color: {on_danger};
+    opacity: 0.84;
+}}
+button.milo-danger-solid-btn {{
+    background-color: {danger};
+    background-image: none;
+    color: {on_danger};
+    border: none;
+    box-shadow: none;
+    border-radius: 10px;
+    padding: 8px 16px;
+    font-size: 14px;
+    font-weight: 600;
+    transition: opacity 120ms cubic-bezier(0.22, 1, 0.36, 1);
+}}
+button.milo-danger-solid-btn:hover {{
+    opacity: 0.92;
+}}
+button.milo-danger-solid-btn:active {{
+    opacity: 0.78;
+}}
+.milo-settings-subbar {{
+    background-color: {bg_primary};
+    border-bottom: 1px solid {border};
+    padding: 8px 20px;
+}}
+.milo-settings-footer {{
+    color: {text_muted};
+    font-size: 13px;
+    padding: 2px 4px;
+}}
 "#,
             bg_primary = self.bg_primary,
             bg_chat = self.bg_chat,
@@ -1507,6 +1847,7 @@ scrolledwindow > overshoot.bottom {{
             bg_elevated = self.bg_elevated,
             bg_hover = self.bg_hover,
             bg_active = self.bg_active,
+            bg_press = bg_press,
             composer_bg = self.composer_bg,
             text_primary = self.text_primary,
             text_secondary = self.text_secondary,
@@ -1552,6 +1893,7 @@ scrolledwindow > overshoot.bottom {{
             switch_off_bg = switch_off_bg,
             switch_off_knob = switch_off_knob,
             table_alt_bg = table_alt_bg,
+            popover_seg_track = popover_seg_track,
         )
     }
 }
@@ -1633,6 +1975,116 @@ pub fn parse_gtk_theme_name_is_dark(raw: &str) -> Option<bool> {
     }
 }
 
+/// Quiet-Luxury monochrome silk shimmer constants matching Android `ShimmerTextView`,
+/// iOS `MiloShimmerMath`, and macOS `MiloShimmerMath` (`2800ms` left-to-right sweep).
+pub const SHIMMER_PERIOD_SECS: f64 = 2.8;
+pub const SHIMMER_MIN_BASE_WIDTH: f64 = 160.0;
+pub const SHIMMER_SPAN_FACTOR: f64 = 0.85;
+pub const SHIMMER_TRAILING_OVERSHOOT: f64 = 0.35;
+
+/// Normalized left-to-right shimmer sweep phase in `[0.0, 1.0)`.
+pub fn shimmer_phase(elapsed_secs: f64) -> f64 {
+    if !elapsed_secs.is_finite() {
+        return 0.0;
+    }
+    let rem = elapsed_secs.rem_euclid(SHIMMER_PERIOD_SECS);
+    (rem / SHIMMER_PERIOD_SECS).clamp(0.0, 1.0)
+}
+
+/// Pure neutral `R = G = B` 5-stop silk shimmer gray values matching Android `ColorUtils.blendARGB`:
+/// - Light: `(0x74, 0x50, 0x23)` (`#747474` -> `#505050` -> `#232323`)
+/// - Dark:  `(0x9F, 0xBA, 0xDC)` (`#9F9F9F` -> `#BABABA` -> `#DCDCDC`)
+pub fn shimmer_gray_stops(is_dark: bool) -> (u8, u8, u8) {
+    if is_dark {
+        (0x9F, 0xBA, 0xDC)
+    } else {
+        (0x74, 0x50, 0x23)
+    }
+}
+
+/// Evaluates the 5-stop horizontal shimmer gradient `[0.00, 0.28, 0.50, 0.72, 1.00]`
+/// at normalized character position `u_fraction` in `[0.0, 1.0]` for a label of `width_px`.
+pub fn shimmer_sample_gray(u_fraction: f64, width_px: f64, phase: f64, is_dark: bool) -> u8 {
+    let (base, mid, highlight) = shimmer_gray_stops(is_dark);
+    let w = if width_px.is_finite() {
+        width_px.max(1.0)
+    } else {
+        1.0
+    };
+    let span = w.max(SHIMMER_MIN_BASE_WIDTH) * SHIMMER_SPAN_FACTOR;
+    let travel_start = -span;
+    let travel_end = w + span * SHIMMER_TRAILING_OVERSHOOT;
+    let p = if phase.is_finite() {
+        phase.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let tx = travel_start + (travel_end - travel_start) * p;
+    let x = u_fraction.clamp(0.0, 1.0) * w;
+    let g = ((x - tx) / span).clamp(0.0, 1.0);
+
+    let (a, b, t) = if g <= 0.28 {
+        (base as f64, mid as f64, g / 0.28)
+    } else if g <= 0.50 {
+        (mid as f64, highlight as f64, (g - 0.28) / 0.22)
+    } else if g <= 0.72 {
+        (highlight as f64, mid as f64, (g - 0.50) / 0.22)
+    } else {
+        (mid as f64, base as f64, (g - 0.72) / 0.28)
+    };
+    (a + (b - a) * t).round().clamp(0.0, 255.0) as u8
+}
+
+/// Builds a coalesced Pango `AttrList` encoding the smooth left-to-right silk shimmer wave
+/// across every UTF-8 character of a single-line reasoning/status header label.
+pub fn build_shimmer_pango_attrs(
+    text: &str,
+    width_px: f64,
+    phase: f64,
+    is_dark: bool,
+) -> gtk4::pango::AttrList {
+    let attrs = gtk4::pango::AttrList::new();
+    let total_chars = text.chars().count();
+    if total_chars == 0 {
+        return attrs;
+    }
+
+    let mut run_start: usize = 0;
+    let mut run_gray: Option<u8> = None;
+
+    for (char_idx, (byte_idx, ch)) in text.char_indices().enumerate() {
+        let u = (char_idx as f64 + 0.5) / (total_chars as f64);
+        let gray = shimmer_sample_gray(u, width_px, phase, is_dark);
+        match run_gray {
+            None => {
+                run_start = byte_idx;
+                run_gray = Some(gray);
+            }
+            Some(prev) if prev != gray => {
+                let c16 = (prev as u16) * 257;
+                let mut attr = gtk4::pango::AttrColor::new_foreground(c16, c16, c16);
+                attr.set_start_index(run_start as u32);
+                attr.set_end_index(byte_idx as u32);
+                attrs.insert(attr);
+                run_start = byte_idx;
+                run_gray = Some(gray);
+            }
+            _ => {}
+        }
+        let _ = ch;
+    }
+
+    if let Some(last_gray) = run_gray {
+        let c16 = (last_gray as u16) * 257;
+        let mut attr = gtk4::pango::AttrColor::new_foreground(c16, c16, c16);
+        attr.set_start_index(run_start as u32);
+        attr.set_end_index(text.len() as u32);
+        attrs.insert(attr);
+    }
+
+    attrs
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1706,7 +2158,10 @@ mod tests {
             assert!(css.contains(".milo-trace-card {"));
             assert!(css.contains(".milo-trace-header {"));
             assert!(css.contains(".milo-trace-header-sep {"));
+            assert!(css.contains(".milo-trace-chevron {"));
+            assert!(css.contains(".milo-trace-chevron.milo-open {"));
             assert!(css.contains(".milo-trace-body {"));
+            assert!(css.contains(".milo-trace-body.milo-open {"));
             assert!(!css.contains(".milo-trace-pill"));
             assert!(css.contains("progressbar.milo-quota-pill trough {"));
             assert!(css.contains(".milo-quota-pill-label {"));
@@ -1728,7 +2183,20 @@ mod tests {
             assert!(css.contains(".milo-conn-dot-online {"));
             assert!(css.contains(".milo-hero-card progressbar.milo-progress trough {"));
             assert!(css.contains(".milo-table-card {"));
+            assert!(css.contains(".milo-table-col-divider {"));
+            assert!(css.contains("padding: 10px 14px;"));
             assert!(css.contains(".milo-segmented-track {"));
+            assert!(css.contains("popover .milo-segmented-track {"));
+            assert!(css.contains(".milo-model-list-card {"));
+            assert!(css.contains("button.milo-provider-seg-btn {"));
+            assert!(css.contains("button.milo-fast-seg-btn {"));
+            assert!(css.contains("button.milo-model-row {"));
+            assert!(css.contains(".milo-model-divider {"));
+            if is_dark {
+                assert!(css.contains("popover .milo-segmented-track {\n    background-color: #212121;"));
+            } else {
+                assert!(css.contains("popover .milo-segmented-track {\n    background-color: #EDEDED;"));
+            }
             assert!(css.contains(".milo-avatar-pick-btn.active {"));
             assert!(css.contains(".milo-composer-placeholder {"));
             assert!(css.contains(".milo-trace-title-error {"));
@@ -1870,6 +2338,7 @@ mod tests {
             ("ui/inspector.rs", include_str!("ui/inspector.rs")),
             ("ui/projects_tasks.rs", include_str!("ui/projects_tasks.rs")),
             ("ui/modals.rs", include_str!("ui/modals.rs")),
+            ("ui/settings_modal.rs", include_str!("ui/settings_modal.rs")),
         ];
         let banned_copy = [
             "/home/fc/",
@@ -1972,5 +2441,120 @@ mod tests {
         // Responsive breakpoint hygiene: child panes must not override narrow-mode widths.
         assert!(!include_str!("ui/sidebar.rs").contains("set_width_request(256)"));
         assert!(!include_str!("ui/inspector.rs").contains("set_width_request(360)"));
+    }
+
+    #[test]
+    fn interactive_buttons_have_active_press_shading_gate() {
+        for is_dark in [false, true] {
+            let css = MiloPalette::resolve(is_dark, ThemeColorPreset::OBSIDIAN, "")
+                .build_css(ChatFontScale::STANDARD);
+            for selector in [
+                ".milo-rail-btn:active {",
+                ".milo-rail-btn.active:active {",
+                ".milo-sidebar-row:active {",
+                ".milo-sidebar-row.active:active {",
+                "button.milo-row-more-btn:active {",
+                "button.milo-card-flat:active {",
+                "button.milo-settings-row:active {",
+                "button.milo-seg-btn:active {",
+                "button.milo-seg-btn.active:active {",
+                "button.milo-provider-seg-btn:active {",
+                "button.milo-provider-seg-btn.active:active {",
+                "button.milo-fast-seg-btn:active {",
+                "button.milo-fast-seg-btn.active:active {",
+                "button.milo-model-list-card:active {",
+                "button.milo-usage-flat-row:active {",
+                ".milo-settings-swatch-btn:active {",
+                ".milo-settings-swatch-btn.active:active {",
+                "button.milo-danger-btn:active {",
+                "button.milo-danger-solid-btn:active {",
+            ] {
+                assert!(
+                    css.contains(selector),
+                    "Missing CSS pressed shading rule '{selector}' (is_dark={is_dark})"
+                );
+            }
+            let expected_press = if is_dark {
+                "rgba(255, 255, 255, 0.16)"
+            } else {
+                "rgba(13, 13, 13, 0.14)"
+            };
+            assert!(
+                css.contains(&format!(
+                    "button.milo-settings-row:active {{\n    background-color: {expected_press};\n    transition: none;"
+                )),
+                "Settings rows must snap instantaneously to deeper pure-neutral press shading on :active"
+            );
+            assert!(
+                css.contains(&format!(
+                    ".milo-sidebar-row:active {{\n    background-color: {expected_press};\n    transition: none;"
+                )),
+                "Sidebar rows must snap instantaneously to deeper pure-neutral press shading on :active"
+            );
+            assert!(
+                css.contains(".milo-rail-btn {\n    background: transparent;\n    background-image: none;\n    border: none;\n    box-shadow: none;\n    border-radius: 10px;\n    min-width: 38px;\n    min-height: 38px;\n    padding: 0;")
+                    && css.contains("color: ")
+                    && css.contains(".milo-rail-btn:hover {"),
+                "Rail navigation buttons must stay crisp"
+            );
+            let rail_block = css
+                .split(".milo-rail-btn {")
+                .nth(1)
+                .and_then(|s| s.split('}').next())
+                .expect(".milo-rail-btn rule must exist");
+            assert!(
+                rail_block.contains("transition: none;"),
+                "Rail navigation buttons must snap directly with transition: none (zero trailing fade)"
+            );
+            assert!(
+                css.contains("transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1);"),
+                "Desktop rows must dissolve pressed shading crisply over 160ms on release"
+            );
+        }
+    }
+
+    #[test]
+    fn shimmer_wave_sweeps_left_to_right_with_pure_neutral_stops() {
+        assert_eq!(shimmer_gray_stops(false), (0x74, 0x50, 0x23));
+        assert_eq!(shimmer_gray_stops(true), (0x9F, 0xBA, 0xDC));
+
+        // Phase wraps smoothly within [0, 1) for positive and negative timestamps
+        assert!((shimmer_phase(0.0) - 0.0).abs() < 1e-9);
+        assert!((shimmer_phase(1.4) - 0.5).abs() < 1e-9);
+        assert!((shimmer_phase(2.8) - 0.0).abs() < 1e-9);
+        assert!((shimmer_phase(-0.7) - 0.75).abs() < 1e-9);
+
+        // Light mode: darker ink wave moves left -> right as phase advances
+        let w = 240.0;
+        let left_early = shimmer_sample_gray(0.10, w, 0.25, false);
+        let right_early = shimmer_sample_gray(0.90, w, 0.25, false);
+        assert!(
+            left_early < right_early,
+            "Light shimmer wave should darken left side first (left={left_early}, right={right_early})"
+        );
+        let left_late = shimmer_sample_gray(0.10, w, 0.65, false);
+        let right_late = shimmer_sample_gray(0.90, w, 0.65, false);
+        assert!(
+            right_late < left_late,
+            "Light shimmer wave should darken right side later (left={left_late}, right={right_late})"
+        );
+
+        // Dark mode: brighter silver wave moves left -> right as phase advances
+        let d_left_early = shimmer_sample_gray(0.10, w, 0.25, true);
+        let d_right_early = shimmer_sample_gray(0.90, w, 0.25, true);
+        assert!(
+            d_left_early > d_right_early,
+            "Dark shimmer wave should brighten left side first (left={d_left_early}, right={d_right_early})"
+        );
+        let d_left_late = shimmer_sample_gray(0.10, w, 0.65, true);
+        let d_right_late = shimmer_sample_gray(0.90, w, 0.65, true);
+        assert!(
+            d_right_late > d_left_late,
+            "Dark shimmer wave should brighten right side later (left={d_left_late}, right={d_right_late})"
+        );
+
+        // Pango AttrList builder handles multi-byte CJK + ASCII cleanly without panicking
+        let attrs = build_shimmer_pango_attrs("正在整理结果并思考…", 180.0, 0.42, false);
+        assert!(!attrs.attributes().is_empty());
     }
 }

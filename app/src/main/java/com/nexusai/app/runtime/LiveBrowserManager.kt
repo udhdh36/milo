@@ -92,9 +92,12 @@ object LiveBrowserManager {
     }.getOrNull()
 
     private val decodeExecutor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "milo-browser-decode").apply {
+        Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+            r.run()
+        }, "milo-browser-decode").apply {
             isDaemon = true
-            priority = Thread.NORM_PRIORITY + 1
+            priority = Thread.MAX_PRIORITY - 1
         }
     }
 
@@ -132,6 +135,7 @@ object LiveBrowserManager {
 
     // --- Card Auto-Collapse / Fold State (Idle + New Message + Manual Toggle) ---
     const val IDLE_COLLAPSE_TIMEOUT_MS = 150_000L // 2.5 minutes idle auto-retract
+    const val IME_SENTINEL = "\u200B\u200B\u200B\u200B"
     private const val PREFS_BROWSER = "milo_live_browser_prefs"
     private const val KEY_RECENT_SITES = "recent_sites_v1"
     private const val MAX_RECENT_SITES = 8
@@ -164,14 +168,14 @@ object LiveBrowserManager {
 
     internal fun shouldDropOutOfOrderFrame(shouldAck: Boolean, nextSeq: Long, prevSeq: Long): Boolean {
         if (nextSeq <= 0L || prevSeq <= nextSeq) return false
+        val diff = prevSeq - nextSeq
         if (shouldAck) {
-            // Live stream frames arrive over a single ordered WebSocket: seq restarting at 1..3
-            // means the remote tab or milod daemon restarted its frame counter and MUST be accepted!
-            if (nextSeq == 1L || (nextSeq <= 3L && prevSeq >= 5L)) {
-                return false
-            }
+            // Live stream frames arrive over a single FIFO WebSocket: drop only tiny local reorderings
+            // (diff <= 6 with nextSeq > 3), while accepting any daemon/tab restart (e.g. 3 -> 1, 50 -> 1, or 850 -> 9).
+            if (nextSeq == 1L || (nextSeq <= 3L && prevSeq >= 5L)) return false
+            return diff <= 6L
         }
-        return (prevSeq - nextSeq) < 10_000L
+        return diff < 10_000L
     }
 
     fun touchBubbleInteraction(bubbleId: String, nowMs: Long = System.currentTimeMillis()) {
@@ -278,7 +282,7 @@ object LiveBrowserManager {
         }
         val deletedSlice = previous.substring(prefix)
         val backspaces = deletedSlice.codePointCount(0, deletedSlice.length)
-        val added = current.substring(prefix)
+        val added = current.substring(prefix).replace("\u200B", "")
         return backspaces to added
     }
 
@@ -554,55 +558,68 @@ object LiveBrowserManager {
     }
 
     private fun enqueueCoalescedDecode(raw: RawIncomingFrame) {
+        // Pipeline ACK immediately on the WebSocket reader thread (0.0ms wait, never delayed behind an
+        // in-progress BitmapFactory decode on decodeExecutor!).
+        if (raw.shouldAck && raw.seq > 0L) {
+            sendAck(raw.sessionId, raw.seq)
+        }
         val slot = pendingDecodeBySession.computeIfAbsent(raw.sessionId) { AtomicReference(null) }
-        val prev = slot.getAndSet(raw)
-        if (prev != null) {
-            // Stale frame replaced before decoding; ack it immediately so server credit never stalls.
-            if (prev.shouldAck && prev.seq > 0L) {
-                sendAck(prev.sessionId, prev.seq)
+        var wasEmpty = false
+        while (true) {
+            val prev = slot.get()
+            val merged = if (prev != null && (raw.pageUrl.isEmpty() || raw.pageTitle.isEmpty())) {
+                raw.copy(
+                    pageUrl = raw.pageUrl.ifEmpty { prev.pageUrl },
+                    pageTitle = raw.pageTitle.ifEmpty { prev.pageTitle },
+                )
+            } else {
+                raw
             }
+            if (slot.compareAndSet(prev, merged)) {
+                wasEmpty = (prev == null)
+                break
+            }
+        }
+        if (!wasEmpty) {
             return
         }
         decodeExecutor.execute {
-            val next = slot.getAndSet(null) ?: return@execute
-            // Pipeline ACK in parallel with BitmapFactory decode (shaves 10-18ms off every frame RTT
-            // while preserving exact single-slot decode backpressure).
-            if (next.shouldAck && next.seq > 0L) {
-                sendAck(next.sessionId, next.seq)
+            while (true) {
+                val next = slot.getAndSet(null) ?: break
+                val bmp = if (next.jpegBytes != null && next.jpegLength > 0) {
+                    decodeJpegBytesBitmap(next.sessionId, next.jpegBytes, next.jpegOffset, next.jpegLength)
+                } else {
+                    decodeBase64Bitmap(next.sessionId, next.dataB64)
+                }
+                val prevFrame = latestFrames[next.sessionId]
+                // Guard against late/out-of-order RPC state snapshots (shouldAck=false) overwriting a newer live binary frame,
+                // while NEVER dropping authoritative live stream frames (shouldAck=true) when a host tab/daemon restarts at seq=1.
+                if (prevFrame != null && shouldDropOutOfOrderFrame(next.shouldAck, next.seq, prevFrame.seq)) {
+                    continue
+                }
+                val frame = LiveBrowserFrame(
+                    sessionId = next.sessionId,
+                    seq = next.seq,
+                    bitmap = bmp ?: prevFrame?.bitmap,
+                    width = bmp?.width ?: next.width.coerceAtLeast(320),
+                    height = bmp?.height ?: next.height.coerceAtLeast(460),
+                    viewportWidth = next.viewportWidth.coerceIn(280, 1920),
+                    viewportHeight = next.viewportHeight.coerceIn(320, 2400),
+                    viewportMode = next.viewportMode,
+                    controlMode = next.controlMode.ifBlank { prevFrame?.controlMode ?: "USER" },
+                    pageUrl = next.pageUrl.ifEmpty { prevFrame?.pageUrl.orEmpty() },
+                    pageTitle = next.pageTitle.ifEmpty { prevFrame?.pageTitle.orEmpty() },
+                    focusedInputKind = next.focusedInputKind,
+                    focusedInputLabel = next.focusedInputLabel,
+                    hasPasswordField = next.hasPasswordField,
+                    canGoBack = next.canGoBack,
+                    canGoForward = next.canGoForward,
+                    isLoading = next.isLoading,
+                    timestampMs = next.timestampMs,
+                )
+                latestFrames[next.sessionId] = frame
+                notifyListeners(next.sessionId, frame)
             }
-            val bmp = if (next.jpegBytes != null && next.jpegLength > 0) {
-                decodeJpegBytesBitmap(next.sessionId, next.jpegBytes, next.jpegOffset, next.jpegLength)
-            } else {
-                decodeBase64Bitmap(next.sessionId, next.dataB64)
-            }
-            val prevFrame = latestFrames[next.sessionId]
-            // Guard against late/out-of-order RPC state snapshots (shouldAck=false) overwriting a newer live binary frame,
-            // while NEVER dropping authoritative live stream frames (shouldAck=true) when a host tab/daemon restarts at seq=1.
-            if (prevFrame != null && shouldDropOutOfOrderFrame(next.shouldAck, next.seq, prevFrame.seq)) {
-                return@execute
-            }
-            val frame = LiveBrowserFrame(
-                sessionId = next.sessionId,
-                seq = next.seq,
-                bitmap = bmp ?: prevFrame?.bitmap,
-                width = bmp?.width ?: next.width.coerceAtLeast(320),
-                height = bmp?.height ?: next.height.coerceAtLeast(460),
-                viewportWidth = next.viewportWidth.coerceIn(280, 1920),
-                viewportHeight = next.viewportHeight.coerceIn(320, 2400),
-                viewportMode = next.viewportMode,
-                controlMode = next.controlMode.ifBlank { prevFrame?.controlMode ?: "USER" },
-                pageUrl = next.pageUrl.ifEmpty { prevFrame?.pageUrl.orEmpty() },
-                pageTitle = next.pageTitle.ifEmpty { prevFrame?.pageTitle.orEmpty() },
-                focusedInputKind = next.focusedInputKind,
-                focusedInputLabel = next.focusedInputLabel,
-                hasPasswordField = next.hasPasswordField,
-                canGoBack = next.canGoBack,
-                canGoForward = next.canGoForward,
-                isLoading = next.isLoading,
-                timestampMs = next.timestampMs,
-            )
-            latestFrames[next.sessionId] = frame
-            notifyListeners(next.sessionId, frame)
         }
     }
 
@@ -715,6 +732,7 @@ object LiveBrowserManager {
             postMain { listener.onFrameUpdated(cached) }
         }
 
+        val attachStartedMs = System.currentTimeMillis()
         syncServerSubscription(
             sessionId = sid,
             url = url,
@@ -722,7 +740,28 @@ object LiveBrowserManager {
             width = width,
             height = height,
             controlMode = controlMode,
+            forceAttach = (normMode == "fullscreen"),
         )
+        if (normMode == "fullscreen") {
+            for (delayMs in longArrayOf(1400L, 3200L)) {
+                mainHandler?.postDelayed({
+                    if (!subscriptions.containsKey(token)) return@postDelayed
+                    val latest = latestFrames[sid]
+                    if (latest != null && latest.timestampMs >= attachStartedMs && latest.bitmap != null) {
+                        return@postDelayed
+                    }
+                    syncServerSubscription(
+                        sessionId = sid,
+                        url = latest?.pageUrl?.takeIf { !isBlankPageUrl(it) } ?: url,
+                        viewportMode = latest?.viewportMode?.ifBlank { viewportMode } ?: viewportMode,
+                        width = width,
+                        height = height,
+                        controlMode = controlMode,
+                        forceAttach = true,
+                    )
+                }, delayMs)
+            }
+        }
         return token
     }
 
@@ -770,6 +809,7 @@ object LiveBrowserManager {
         width: Int = 390,
         height: Int = 760,
         controlMode: String = "",
+        forceAttach: Boolean = false,
     ) {
         val activeForSession = subscriptions.values.filter { it.sessionId == sessionId }
         if (activeForSession.isEmpty()) {
@@ -782,7 +822,7 @@ object LiveBrowserManager {
         }
         val desiredMode = if (activeForSession.any { it.mode == "fullscreen" }) "fullscreen" else "inline"
         val prevMode = activeServerModeBySession.put(sessionId, desiredMode)
-        if (prevMode == desiredMode && url.isBlank() && latestFrames[sessionId]?.seq?.let { it > 0L } == true) {
+        if (!forceAttach && prevMode == desiredMode && url.isBlank() && latestFrames[sessionId]?.seq?.let { it > 0L } == true) {
             return
         }
         val resolvedCtrl = controlMode.ifBlank {
@@ -980,10 +1020,23 @@ object LiveBrowserManager {
             }
             return
         }
+        // Drop any queued coalesced move packet before discrete pointer boundaries so a stale
+        // touchMove/mouseMove can never flush AFTER touchEnd/tap and wedge an orphaned touch on milod.
+        when (action) {
+            "tap", "click", "touchStart", "touchEnd", "touchCancel", "mouseDown", "mouseUp" -> {
+                synchronized(scrollAccLock) {
+                    pendingMoveBySession.remove(sid)
+                }
+            }
+        }
+        val alwaysHasCoords = when (action) {
+            "tap", "click", "touchStart", "touchMove", "touchEnd", "touchCancel", "mouseDown", "mouseMove", "mouseUp", "drag" -> true
+            else -> false
+        }
         val params = JSONObject().apply {
             put("sessionId", sid)
             put("action", action)
-            if (x != 0.0 || y != 0.0) {
+            if (alwaysHasCoords || x != 0.0 || y != 0.0) {
                 put("x", x.coerceIn(0.0, 1.0))
                 put("y", y.coerceIn(0.0, 1.0))
             }
@@ -1038,15 +1091,18 @@ object LiveBrowserManager {
         controlMode: String,
         convId: String = "",
         bubbleId: String = "",
+        handoffValue: String = "",
         onDone: ((ok: Boolean, frame: LiveBrowserFrame?) -> Unit)? = null,
     ) {
         val sid = normalizeSessionId(sessionId)
         val normMode = if (controlMode.equals("BOT", ignoreCase = true)) "BOT" else "USER"
+        val cleanHandoff = handoffValue.trim()
         val params = JSONObject().apply {
             put("sessionId", sid)
             put("controlMode", normMode)
             if (convId.isNotBlank()) put("conversationId", convId)
             if (bubbleId.isNotBlank()) put("bubbleId", bubbleId)
+            if (cleanHandoff.isNotEmpty()) put("handoffValue", cleanHandoff)
         }
         MiloRemoteClient.callRPCOrderedAsync("browser.takeover.setControl", params, timeoutMs = 10_000L) { env ->
             val ok = env?.optBoolean("ok", false) == true
@@ -1217,7 +1273,7 @@ object LiveBrowserManager {
 
     fun isBlankPageUrl(url: String): Boolean {
         val t = url.trim()
-        return t.isEmpty() || t.equals("about:blank", ignoreCase = true)
+        return t.isEmpty() || t.equals("about:blank", ignoreCase = true) || t.startsWith("data:text/html,", ignoreCase = true)
     }
 
     /** Utility: extract concise host display label for top chrome pill (e.g. `github.com`). */
@@ -1282,6 +1338,14 @@ object LiveBrowserManager {
             onDone(ok)
         }
     }
+
+    /**
+     * Computes effective touch slop for remote browser taps, honoring Android's high-DPI digitizer
+     * calibration (`scaledTouchSlop`) with a sensible minimum floor so natural thumb contact area jitter
+     * is never prematurely hijacked as a 1px scroll or drag instead of a tap.
+     */
+    fun computeEffectiveTouchSlopPx(scaledTouchSlopPx: Float, minFloorPx: Float): Float =
+        maxOf(scaledTouchSlopPx, minFloorPx)
 
     /** Pure coordinate projection helper (unit-testable on JVM). */
     fun projectTouchToNormalized(

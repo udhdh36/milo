@@ -75,7 +75,7 @@ func setupTeamAndProactiveEngine(t *testing.T) (*store.Store, *Engine) {
 			{
 				ID:       "bconv_chief_main",
 				BotID:    "bot_chief",
-				Title:    "幕僚长总控",
+				Title:    "幕僚长",
 				Kind:     "DISPATCHER",
 				RunState: "IDLE",
 				Messages: []proto.BotChatBubble{
@@ -579,5 +579,646 @@ func TestProactiveDynamicPacingBackoffResetReadRecoveryAndJSONExtraction(t *test
 	}
 	if proactiveSchedulePluginEnabled([]proto.PluginItem{{ID: "pl_bot_schedule", IsEnabled: false}}) {
 		t.Fatalf("explicitly disabled pl_bot_schedule must still disable ticks")
+	}
+}
+
+func TestProactiveMutedDeliveryAutoConvCreateScheduleCamelCaseAndActionableSignals(t *testing.T) {
+	st, eng := setupTeamAndProactiveEngine(t)
+	defer eng.Stop()
+
+	// 1. Muted conversation MUST still receive proactive delivery (mute only suppresses notification popups).
+	st.MutateAndEmit("muteChief", func(d *store.DiskState) proto.DeltaPatch {
+		d.BotConversations[0].IsMuted = true
+		d.Bots[0].ProactiveQuietHours = "OFF"
+		return proto.DeltaPatch{}
+	})
+	eng.SyncBotProactiveFromContact(st.Snapshot().Bots[0])
+
+	// HydrateProactiveTelemetry heals obsolete legacy "跳过：会话已静音" persisted status.
+	eng.proactiveMu.Lock()
+	eng.saveProactiveStateLocked("bot_chief", ProactiveState{LastStatus: proactiveLegacyMutedStatusText, LastAutoCheckAtMs: time.Now().UnixMilli()})
+	eng.proactiveMu.Unlock()
+	eng.HydrateProactiveTelemetry()
+	if got := st.Snapshot().Bots[0].ProactiveLastStatus; got != proactiveReadyStatusText {
+		t.Fatalf("expected HydrateProactiveTelemetry to heal legacy muted skip status, got %q", got)
+	}
+
+	// Run proactive pulse on muted conversation: must deliver, sync BotContact preview, and attach fallback QuestionCard.
+	eng.SetProactiveRunnersForTest(
+		func(ctx context.Context, bot proto.BotContact, cfg ProactiveConfig, allowedBuckets []string, teamBrief string, history []ProactiveHistoryEntry, force bool) (ProactiveScoutProposal, string, error) {
+			for _, b := range allowedBuckets {
+				if b == proactiveBucketDelight {
+					t.Errorf("auto proactive buckets should focus on utility tracks without delight filler: %+v", allowedBuckets)
+				}
+			}
+			return ProactiveScoutProposal{
+				ShouldSend:       true,
+				Bucket:           proactiveBucketCeoRadar,
+				TopicKey:         "muted_silent_delivery_check",
+				UsefulnessScore:  9,
+				FunScore:         6,
+				Evidence:         []string{"@git MEMORY.md"},
+				Angle:            "发现未读完成编码会话与 SQLite 锁风险，建议直接合并验证",
+				SuggestedActions: []string{"帮我复查改动", "先记进待办"},
+			}, "Gemini 3.1 Flash", nil
+		},
+		func(ctx context.Context, bot proto.BotContact, conv proto.BotConversation, cfg ProactiveConfig, proposal ProactiveScoutProposal, teamBrief string) (string, string, error) {
+			if bot.ID == "bot_fresh" {
+				return "情报员跟进：刚抓取到最新的上游版本变更与接口兼容性摘要，已整理好要点待你审阅。", "Gemini 3.1 Flash", nil
+			}
+			// Deliberately omit <milo_question> to verify fallback actionable QuestionCard synthesis.
+			return "刚巡查发现 Android 流式帧率优化会话已跑完待验收，同时 @git 提醒过 SQLite 单写锁坑，我可以帮你顺手做一轮回归核对。", "Claude Sonnet 4.6", nil
+		},
+	)
+	resMuted, err := eng.RunBotProactivePulse(context.Background(), "bot_chief", false)
+	if err != nil || !resMuted.Sent || !strings.Contains(resMuted.Status, "免打扰静默送达") {
+		t.Fatalf("expected muted conv to receive silent proactive delivery, res=%+v err=%v", resMuted, err)
+	}
+	snapAfterMuted := st.Snapshot()
+	lastChiefMsg := snapAfterMuted.BotConversations[0].Messages[len(snapAfterMuted.BotConversations[0].Messages)-1]
+	if lastChiefMsg.QuestionCard == nil || len(lastChiefMsg.QuestionCard.Options) < 2 || lastChiefMsg.QuestionCard.Options[0] != "帮我复查改动" {
+		t.Fatalf("expected synthesized actionable QuestionCard on proactive bubble, got %+v", lastChiefMsg.QuestionCard)
+	}
+	if snapAfterMuted.Bots[0].ProactiveTodaySent != 1 || !strings.Contains(snapAfterMuted.Bots[0].ProactiveLastStatus, "免打扰静默送达") {
+		t.Fatalf("expected mirrored BotContact telemetry after muted delivery, got today=%d status=%q", snapAfterMuted.Bots[0].ProactiveTodaySent, snapAfterMuted.Bots[0].ProactiveLastStatus)
+	}
+
+	// 2. Specialist Bot without an existing BotConversation auto-creates its primary DIRECT conversation.
+	st.MutateAndEmit("addFreshBot", func(d *store.DiskState) proto.DeltaPatch {
+		d.Bots = append(d.Bots, proto.BotContact{
+			ID:                  "bot_fresh",
+			Name:                "情报员",
+			RoleKind:            "SPECIALIST",
+			ProactiveMode:       "SMART",
+			ProactiveDailyLimit: 3,
+			ProactiveQuietHours: "OFF",
+			ProviderName:        "Gemini",
+			Model:               "Gemini 3.1 Flash",
+		})
+		return proto.DeltaPatch{}
+	})
+	resFresh, err := eng.RunBotProactivePulse(context.Background(), "bot_fresh", false)
+	if err != nil || !resFresh.Sent {
+		t.Fatalf("expected fresh bot without prior conv to auto-create main conv and send, res=%+v err=%v", resFresh, err)
+	}
+	if c := eng.findMainConvForBot(st.Snapshot(), "bot_fresh"); c.ID == "" || len(c.Messages) != 1 {
+		t.Fatalf("expected auto-created primary conv with 1 proactive message, got %+v", c)
+	}
+
+	// 3. 24h auto-recovery prevents permanent backoff deadlock after 4 ignored pulses.
+	dayNow := time.Date(2026, 12, 9, 14, 0, 0, 0, time.Local)
+	old30h := dayNow.Add(-30 * time.Hour).UnixMilli()
+	fourOld := []ProactiveHistoryEntry{
+		{ID: "a1", ConvID: "bconv_chief_main", Kind: proactiveBucketCeoRadar, TopicKey: "k1", CreatedAtMs: old30h - 4000},
+		{ID: "a2", ConvID: "bconv_chief_main", Kind: proactiveBucketMemoryEcho, TopicKey: "k2", CreatedAtMs: old30h - 3000},
+		{ID: "a3", ConvID: "bconv_chief_main", Kind: proactiveBucketSerendipity, TopicKey: "k3", CreatedAtMs: old30h - 2000},
+		{ID: "a4", ConvID: "bconv_chief_main", Kind: proactiveBucketCeoRadar, TopicKey: "k4", CreatedAtMs: old30h - 1000},
+	}
+	allowRecover, reasonRecover := evaluateProactiveGate(
+		ProactiveConfig{Mode: proactiveModeSmart, DailyLimit: 3, QuietHours: "OFF"},
+		proto.BotConversation{ID: "bconv_chief_main", BotID: "bot_chief", RunState: "IDLE"},
+		fourOld,
+		ProactiveState{PausedByBackoff: true, ConsecutiveIgnored: 4, LastSentAtMs: old30h - 1000},
+		dayNow,
+		false,
+	)
+	if !allowRecover {
+		t.Fatalf("expected 24h auto-recovery probe after 30h cooldown, blocked by: %s", reasonRecover)
+	}
+
+	// 4. CamelCase JSON proposal parsing & web_fetch read-only scout tool exposure.
+	camelJSON := `{"shouldSend": true, "kind": "serendipity", "topicKey": "go_126_gc", "usefulnessScore": "9", "funScore": 7, "urls": ["https://go.dev/blog/gc"], "finding": "Go 新 GC 特性", "suggestedActions": ["评估升级收益"]}`
+	parsedCamel, ok := extractProactiveProposalJSON(camelJSON)
+	if !ok || !parsedCamel.ShouldSend || parsedCamel.Bucket != proactiveBucketSerendipity || parsedCamel.TopicKey != "go_126_gc" || parsedCamel.UsefulnessScore != 9 || len(parsedCamel.Evidence) != 1 || len(parsedCamel.SuggestedActions) != 1 {
+		t.Fatalf("camelCase proactive proposal extraction failed: ok=%v prop=%+v", ok, parsedCamel)
+	}
+
+	webSpecs := eng.buildProactiveScoutToolSpecs(BotToolContext{
+		Bot:        st.Snapshot().Bots[0],
+		Permission: "READ_ONLY",
+		Plugins:    st.Snapshot().Plugins,
+	}, []string{"web"})
+	hasWebSearch, hasWebFetch := false, false
+	for _, s := range webSpecs {
+		if s.Name == "web_search" {
+			hasWebSearch = true
+		}
+		if s.Name == "web_fetch" {
+			hasWebFetch = true
+		}
+	}
+	if !hasWebSearch || !hasWebFetch {
+		t.Fatalf("expected READ_ONLY web scout tools to include web_search & web_fetch, got %+v", webSpecs)
+	}
+
+	// 5. Actionable signals pack picks up unread completed coding sessions & pending approvals.
+	st.MutateAndEmit("seedActionable", func(d *store.DiskState) proto.DeltaPatch {
+		d.Sessions[0].HasUnreadCompletion = true
+		d.Sessions[0].UpdatedAtMs = time.Now().UnixMilli()
+		d.BotConversations[1].Messages = append(d.BotConversations[1].Messages, proto.BotChatBubble{
+			ID:           "ba_pending_ap",
+			IsFromUser:   false,
+			ApprovalCard: &proto.BotApprovalCard{ID: "ap_p1", Title: "合并数据库迁移", Decision: "PENDING"},
+			CreatedAtMs:  time.Now().UnixMilli(),
+		})
+		return proto.DeltaPatch{}
+	})
+	snapSig := st.Snapshot()
+	signals := eng.buildProactiveActionableSignals(snapSig.Bots[0], snapSig, time.Now())
+	if !strings.Contains(signals, "未读编码成果") || !strings.Contains(signals, "待审批") {
+		t.Fatalf("expected buildProactiveActionableSignals to include unread session & pending approval, got:\n%s", signals)
+	}
+	if !eng.hasProactiveHighSignal(snapSig.Bots[0], snapSig, time.Now().Add(-time.Hour).UnixMilli()) {
+		t.Fatalf("expected hasProactiveHighSignal=true for unread session & pending approval")
+	}
+
+	// 6. Off-boundary minute tick (e.g. 10:07) triggers proactive check when >= 15m elapsed since LastAutoCheckAtMs.
+	eng.mu.Lock()
+	eng.startedAt = time.Now().Add(-5 * time.Minute)
+	offBoundaryNow := time.Date(2026, 12, 9, 10, 7, 0, 0, time.Local)
+	eng.mu.Unlock()
+	eng.proactiveMu.Lock()
+	eng.saveProactiveStateLocked("bot_chief", ProactiveState{
+		LastAutoCheckAtMs: offBoundaryNow.Add(-20 * time.Minute).UnixMilli(),
+		LastSentAtMs:      offBoundaryNow.Add(-5 * time.Hour).UnixMilli(),
+	})
+	_ = eng.saveProactiveHistoryLocked("bot_chief", nil)
+	eng.proactiveMu.Unlock()
+
+	triggered := make(chan struct{}, 2)
+	eng.SetProactiveRunnersForTest(
+		func(ctx context.Context, bot proto.BotContact, cfg ProactiveConfig, allowedBuckets []string, teamBrief string, history []ProactiveHistoryEntry, force bool) (ProactiveScoutProposal, string, error) {
+			if bot.ID == "bot_chief" {
+				select {
+				case triggered <- struct{}{}:
+				default:
+				}
+			}
+			return ProactiveScoutProposal{ShouldSend: false, Reason: "test_only"}, "mock", nil
+		},
+		nil,
+	)
+	eng.tickBotProactivePulse(offBoundaryNow.Add(-time.Minute), offBoundaryNow, st.Snapshot())
+	select {
+	case <-triggered:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected off-boundary minute tick (10:07) to trigger proactive evaluation when >=15m elapsed")
+	}
+}
+
+func TestProactiveReliabilityFreshSignalsThematicDedupAndImmediateRecovery(t *testing.T) {
+	st, eng := setupTeamAndProactiveEngine(t)
+	defer eng.Stop()
+
+	// Use deterministic daytime (14:30 local) so running tests after 23:00 local never hits default quietHours (23:00-08:30),
+	// while now.Add(-2h) (12:30) and now.Add(-5h) (09:30) remain on the same calendar day.
+	baseDay := time.Now()
+	now := time.Date(baseDay.Year(), baseDay.Month(), baseDay.Day(), 14, 30, 0, 0, time.Local)
+
+	// 1. Resilient JSON parser handles trailing commas, curly quotes, literal newlines in strings & draft_message.
+	messyJSON := "{\n  “should_send”: true,\n  \"bucket\": \"serendipity\",\n  \"topic_key\": \"rust-mesh-release\",\n  \"usefulness_score\": 8,\n  \"angle\": \"第一行发现\n第二行结论\",\n  \"draft_message\": \"直接可用的草稿内容\",\n  \"evidence\": [\"https://example.com/release\",],\n}"
+	prop, ok := extractProactiveProposalJSON(messyJSON)
+	if !ok || !prop.ShouldSend || prop.Bucket != proactiveBucketSerendipity || prop.TopicKey != "rust-mesh-release" || prop.DraftMessage != "直接可用的草稿内容" || len(prop.Evidence) != 1 {
+		t.Fatalf("expected relaxed JSON parser to recover messy Scout output, ok=%v prop=%+v", ok, prop)
+	}
+
+	// 2. Same-day thematic deduplication blocks back-to-back rehashing of the same theme while allowing fresh dimensions.
+	hist := []ProactiveHistoryEntry{
+		{
+			ID:          "h1",
+			BotID:       "bot_chief",
+			ConvID:      "bconv_chief_main",
+			Kind:        proactiveBucketMemoryEcho,
+			TopicKey:    "tailscale-vps-custom-derp-mobile",
+			Summary:     "把你之前的 VPS 改造成 Tailscale 私有 DERP 中继解决手机 5G 打洞失败延迟高问题",
+			CreatedAtMs: now.Add(-2 * time.Hour).UnixMilli(),
+		},
+	}
+	rehash := ProactiveScoutProposal{
+		ShouldSend: true,
+		Bucket:     proactiveBucketSerendipity,
+		TopicKey:   "vps-tailscale-derp-mesh-mobile",
+		Angle:      "继续优化手机 5G 环境下 Tailscale VPS 私有 DERP 中继延迟高的问题",
+	}
+	if covered, _ := isProposalRecentlyCovered(hist, rehash, now, proactiveTopicCooldownDuration); !covered {
+		t.Fatalf("expected same-day thematic rehash to be deduplicated")
+	}
+	distinct := ProactiveScoutProposal{
+		ShouldSend: true,
+		Bucket:     proactiveBucketCeoRadar,
+		TopicKey:   "ios-refactor-phase4-perf",
+		Angle:      "刚提交的 iOS 第四阶段重构移除了所有 AnyView 与 O(N^2) 渲染，建议补一轮真机滚动帧率压测",
+	}
+	if covered, matched := isProposalRecentlyCovered(hist, distinct, now, proactiveTopicCooldownDuration); covered {
+		t.Fatalf("expected distinct fresh topic not to be deduplicated, matched=%q", matched)
+	}
+
+	// 3. Stale/superseded blockers (8-day-old TakeoverCard followed by newer user chat, 5-day-old session error)
+	// MUST NOT leak into buildProactiveActionableSignals or BuildTeamIntelBrief.
+	eightDaysAgo := now.Add(-8 * 24 * time.Hour).UnixMilli()
+	fiveDaysAgo := now.Add(-5 * 24 * time.Hour).UnixMilli()
+	st.MutateAndEmit("seedStaleSignals", func(d *store.DiskState) proto.DeltaPatch {
+		d.BotConversations[2].Messages = []proto.BotChatBubble{
+			{
+				ID:           "ba_old_takeover",
+				IsFromUser:   false,
+				Text:         "已为你打开登录网页",
+				TakeoverCard: &proto.BotTakeoverCard{ID: "tk_old", Title: "旧登录卡片", IsResolved: false},
+				CreatedAtMs:  eightDaysAgo,
+			},
+			{
+				ID:          "bu_newer_chat",
+				IsFromUser:  true,
+				Text:        "今天美股盘前为什么跌",
+				CreatedAtMs: fiveDaysAgo,
+			},
+		}
+		d.Sessions = append(d.Sessions, proto.ChatSession{
+			ID:          "sess_old_err",
+			Title:       "五天前报错会话",
+			UpdatedAtMs: fiveDaysAgo,
+			Messages: []proto.ChatMessage{
+				{ID: "m_u", IsUser: true, Text: "跑个命令"},
+				{ID: "m_a", IsUser: false, Text: "执行失败：agy exited: exit status 2"},
+			},
+		})
+		return proto.DeltaPatch{}
+	})
+	snapStale := st.Snapshot()
+	staleSignals := eng.buildProactiveActionableSignals(snapStale.Bots[0], snapStale, now)
+	if strings.Contains(staleSignals, "旧登录卡片") || strings.Contains(staleSignals, "五天前报错会话") {
+		t.Fatalf("stale/superseded cards and 5-day-old errors must be excluded from actionable signals, got:\n%s", staleSignals)
+	}
+	teamBrief := eng.BuildTeamIntelBrief(snapStale.Bots[0], snapStale, 2000)
+	if strings.Contains(teamBrief, "旧登录卡片") {
+		t.Fatalf("superseded 8-day-old TakeoverCard must not leak into BuildTeamIntelBrief, got:\n%s", teamBrief)
+	}
+
+	// 4. RecordProactiveConvRead clears stale "静默：侦察结果格式无法解析" status, resets check timers,
+	// and mirrors ready status back to BotContact immediately.
+	eng.proactiveMu.Lock()
+	eng.saveProactiveStateLocked("bot_chief", ProactiveState{
+		LastAutoCheckAtMs: now.Add(-2 * time.Minute).UnixMilli(),
+		LastScoutRunAtMs:  now.Add(-2 * time.Minute).UnixMilli(),
+		LastStatus:        "静默：侦察结果格式无法解析",
+		PausedByBackoff:   true,
+	})
+	eng.proactiveMu.Unlock()
+	eng.mirrorProactiveTelemetry("bot_chief", 0, 0, "静默：侦察结果格式无法解析")
+
+	eng.RecordProactiveConvRead("bconv_chief_main")
+	eng.proactiveMu.Lock()
+	stRead := eng.loadProactiveStateLocked("bot_chief")
+	eng.proactiveMu.Unlock()
+	if stRead.LastStatus != proactiveReadyStatusText || stRead.LastAutoCheckAtMs != 0 || stRead.LastScoutRunAtMs != 0 || stRead.PausedByBackoff {
+		t.Fatalf("expected RecordProactiveConvRead to clear parse-fail status and check timers, got %+v", stRead)
+	}
+	if got := st.Snapshot().Bots[0].ProactiveLastStatus; got != proactiveReadyStatusText {
+		t.Fatalf("expected RecordProactiveConvRead to mirror ready status onto BotContact, got %q", got)
+	}
+
+	// 5. Transient failure uses fast 10m retry window instead of 25m silence backoff.
+	qhOff := "OFF"
+	if _, err := eng.UpdateBotProactiveConfig("bot_chief", ProactiveUpdatePatch{QuietHours: &qhOff}); err != nil {
+		t.Fatalf("UpdateBotProactiveConfig(QuietHours=OFF): %v", err)
+	}
+	eng.mu.Lock()
+	eng.startedAt = now.Add(-1 * time.Hour)
+	eng.mu.Unlock()
+	eng.proactiveMu.Lock()
+	eng.saveProactiveStateLocked("bot_chief", ProactiveState{
+		LastAutoCheckAtMs: now.Add(-16 * time.Minute).UnixMilli(),
+		LastScoutRunAtMs:  now.Add(-12 * time.Minute).UnixMilli(),
+		LastSentAtMs:      now.Add(-5 * time.Hour).UnixMilli(),
+		LastStatus:        "静默：侦察结果格式无法解析",
+	})
+	_ = eng.saveProactiveHistoryLocked("bot_chief", nil)
+	eng.proactiveMu.Unlock()
+
+	retried := make(chan struct{}, 2)
+	eng.SetProactiveRunnersForTest(
+		func(ctx context.Context, bot proto.BotContact, cfg ProactiveConfig, allowedBuckets []string, teamBrief string, history []ProactiveHistoryEntry, force bool) (ProactiveScoutProposal, string, error) {
+			if bot.ID == "bot_chief" {
+				select {
+				case retried <- struct{}{}:
+				default:
+				}
+			}
+			return ProactiveScoutProposal{ShouldSend: false, Reason: "test_retry_ok"}, "mock", nil
+		},
+		nil,
+	)
+	eng.tickBotProactivePulse(now.Add(-time.Minute), now, st.Snapshot())
+	select {
+	case <-retried:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected transient parse failure to retry within 12m instead of waiting 25m")
+	}
+}
+
+func TestReplyQuoteAndProactiveOutOfBandContextPropagation(t *testing.T) {
+	st, eng := setupTeamAndProactiveEngine(t)
+	snap := st.Snapshot()
+	botByID := make(map[string]proto.BotContact, len(snap.Bots))
+	for _, b := range snap.Bots {
+		botByID[b.ID] = b
+	}
+	chief := botByID["bot_chief"]
+
+	longOriginal := "第一部分：鉴权网关在并发重放时会触发版本号断档；第二部分：需要在 `internal/server/http.go` 第 412 行补齐幂等锁与滑动窗口校验，否则移动端偶发收不到完整回执。"
+	proactiveBody := "我刚巡检仓库发现 `auth_refresh.go` 存在 token 提前 30 秒失效的竞态，建议顺手补一个原子续期锁。"
+	chiefID := "bot_chief"
+	conv := proto.BotConversation{
+		ID:                "bconv_chief_main",
+		BotID:             "bot_chief",
+		Title:             "幕僚长",
+		Kind:              "DISPATCHER",
+		ProviderSessionID: "deea75f2-a4c6-43c5-b48c-9d24378f41fd",
+		Messages: []proto.BotChatBubble{
+			{
+				ID:             "bu_1",
+				IsFromUser:     true,
+				Text:           "先帮我盘点下网关隐患",
+				DeliveryStatus: "READ",
+			},
+			{
+				ID:             "ba_long",
+				IsFromUser:     false,
+				SpeakerBotID:   &chiefID,
+				Text:           longOriginal,
+				DeliveryStatus: "REPLIED",
+			},
+			{
+				ID:             "ba_pr_101",
+				IsFromUser:     false,
+				SpeakerBotID:   &chiefID,
+				Text:           proactiveBody,
+				DeliveryStatus: "REPLIED",
+				ProactiveKind:  proactiveBucketCeoRadar,
+				QuestionCard: &proto.BotQuestionCard{
+					ID:       "qc_pr_101",
+					Question: "要怎么处理这条隐患？",
+					Options:  []string{"展开聊聊", "帮我推进", "以后少推这类"},
+				},
+			},
+			{
+				ID:             "bu_fw_1",
+				IsFromUser:     true,
+				Text:           "[聊天记录] 架构组讨论",
+				DeliveryStatus: "READ",
+				ForwardRecord: &proto.BotForwardRecord{
+					Title: "架构组讨论",
+					Lines: []string{"小狐狸：建议加上抖动退避", "老猫：同意，顺便补单测"},
+				},
+			},
+		},
+	}
+
+	// 1. Long-press quote-reply resolves full 90+ rune original text (not just 16-char UI excerpt),
+	//    and keeps turnPrompt == historyMsgs[last].Text so HTTP SSE drivers never duplicate user turn.
+	shortQuote := &proto.BotReplyQuote{
+		BubbleID:   "ba_long",
+		SenderName: "幕僚长",
+		Excerpt:    "第一部分：鉴权网关在并发…",
+	}
+	userQuoteBubble := proto.BotChatBubble{
+		ID:             "bu_quote",
+		IsFromUser:     true,
+		Text:           "第二部分具体该怎么加锁？",
+		DeliveryStatus: "SENT",
+		ReplyQuote:     shortQuote,
+	}
+	convWithQuote := conv
+	convWithQuote.Messages = append(append([]proto.BotChatBubble(nil), conv.Messages...), userQuoteBubble)
+
+	turnPrompt := formatPromptWithReplyQuote(userQuoteBubble.Text, shortQuote, convWithQuote, convWithQuote.Messages, botByID)
+	if !strings.Contains(turnPrompt, "[引用回复 幕僚长 的原文]") ||
+		!strings.Contains(turnPrompt, "第 412 行补齐幂等锁与滑动窗口校验") ||
+		!strings.HasSuffix(turnPrompt, "第二部分具体该怎么加锁？") {
+		t.Fatalf("expected full original quoted text in turnPrompt, got:\n%s", turnPrompt)
+	}
+	histMsgs := buildBotTurnHistoryMessagesInConv(convWithQuote, convWithQuote.Messages, botByID)
+	if len(histMsgs) == 0 || histMsgs[len(histMsgs)-1].Text != turnPrompt {
+		t.Fatalf("expected last history message to match turnPrompt verbatim (prevents SSE duplication), got:\nlast=%q\nprompt=%q",
+			histMsgs[len(histMsgs)-1].Text, turnPrompt)
+	}
+	// ForwardRecord and proactive QuestionCard must also be expanded in historyMsgs.
+	var joinedHist strings.Builder
+	for _, hm := range histMsgs {
+		joinedHist.WriteString(hm.Text)
+		joinedHist.WriteByte('\n')
+	}
+	if !strings.Contains(joinedHist.String(), "小狐狸：建议加上抖动退避") {
+		t.Fatalf("expected ForwardRecord lines in history, got:\n%s", joinedHist.String())
+	}
+	if !strings.Contains(joinedHist.String(), "要怎么处理这条隐患？") {
+		t.Fatalf("expected QuestionCard question in history, got:\n%s", joinedHist.String())
+	}
+
+	// 1b. Diff-file focus excerpt that isn't inside bubble.Text is preserved as [引用焦点：...].
+	diffQuote := &proto.BotReplyQuote{
+		BubbleID:   "ba_long",
+		SenderName: "幕僚长",
+		Excerpt:    "文件 internal/server/http.go (+14/-3)",
+	}
+	diffPrompt := formatPromptWithReplyQuote("这里删掉的 3 行是什么？", diffQuote, convWithQuote, convWithQuote.Messages, botByID)
+	if !strings.Contains(diffPrompt, "[引用焦点：文件 internal/server/http.go (+14/-3)]") {
+		t.Fatalf("expected diff focus tag in diffPrompt, got:\n%s", diffPrompt)
+	}
+
+	// 2. Direct reply after out-of-band proactive message + forwarded record on a resumed CLI session
+	//    (ProviderSessionID != "") injects trailing out-of-band originals into modelPrompt.
+	directUser := proto.BotChatBubble{
+		ID:             "bu_direct",
+		IsFromUser:     true,
+		Text:           "好，帮我补上这个原子续期锁",
+		DeliveryStatus: "SENT",
+	}
+	convDirect := conv
+	convDirect.Messages = append(append([]proto.BotChatBubble(nil), conv.Messages...), directUser)
+	resumedPrompt := formatResumedCLIOutOfBandContext(
+		directUser.Text,
+		nil,
+		convDirect,
+		convDirect.Messages,
+		directUser.ID,
+		"ba_next",
+		chief,
+		botByID,
+	)
+	if !strings.Contains(resumedPrompt, "auth_refresh.go") ||
+		!strings.Contains(resumedPrompt, "要怎么处理这条隐患？") ||
+		!strings.Contains(resumedPrompt, "小狐狸：建议加上抖动退避") ||
+		strings.Contains(resumedPrompt, "第 412 行补齐幂等锁") {
+		t.Fatalf("expected resumed CLI prompt to include only trailing out-of-band proactive/forwarded messages (not prior in-session ba_long), got:\n%s", resumedPrompt)
+	}
+
+	// 2b. Quoting the proactive message directly does not duplicate it twice in resumed CLI prompt.
+	prQuote := &proto.BotReplyQuote{
+		BubbleID:   "ba_pr_101",
+		SenderName: "幕僚长",
+		Excerpt:    "我刚巡检仓库发现…",
+	}
+	prTurnPrompt := formatPromptWithReplyQuote("展开聊聊具体竞态路径", prQuote, convDirect, convDirect.Messages, botByID)
+	if !strings.Contains(prTurnPrompt, "（主动消息 · 全局雷达）") || !strings.Contains(prTurnPrompt, "auth_refresh.go") {
+		t.Fatalf("expected proactive origin badge and full proactive body in prTurnPrompt, got:\n%s", prTurnPrompt)
+	}
+	prResumed := formatResumedCLIOutOfBandContext(prTurnPrompt, prQuote, convDirect, convDirect.Messages, directUser.ID, "ba_next", chief, botByID)
+	if strings.Count(prResumed, "auth_refresh.go") != 1 {
+		t.Fatalf("expected proactive body to appear exactly once when already quoted, count=%d:\n%s",
+			strings.Count(prResumed, "auth_refresh.go"), prResumed)
+	}
+
+	// 3. AnswerQuestion on an earlier proactive message attaches ReplyQuote pointing to that exact
+	//    proactive bubble, and targeted "以后少推这类" marks that specific proactive history entry negative.
+	st.MutateAndEmit("seedProactiveBubbles", func(d *store.DiskState) proto.DeltaPatch {
+		d.ProviderSubscriptions = nil // prevent external CLI spawn during unit test
+		for i := range d.BotConversations {
+			if d.BotConversations[i].ID == "bconv_chief_main" {
+				d.BotConversations[i].Messages = append(d.BotConversations[i].Messages,
+					proto.BotChatBubble{
+						ID:             "ba_pr_first",
+						IsFromUser:     false,
+						SpeakerBotID:   &chiefID,
+						Text:           "第一条主动消息：Rust 编译缓存优化建议",
+						DeliveryStatus: "REPLIED",
+						ProactiveKind:  proactiveBucketSerendipity,
+						QuestionCard: &proto.BotQuestionCard{
+							ID:       "qc_first",
+							Question: "感兴趣吗？",
+							Options:  []string{"展开聊聊", "以后少推这类"},
+						},
+					},
+					proto.BotChatBubble{
+						ID:             "ba_pr_second",
+						IsFromUser:     false,
+						SpeakerBotID:   &chiefID,
+						Text:           "第二条主动消息：Go 竞态检测报告",
+						DeliveryStatus: "REPLIED",
+						ProactiveKind:  proactiveBucketCeoRadar,
+					},
+				)
+				cp := d.BotConversations[i]
+				return proto.DeltaPatch{BotConv: &cp}
+			}
+		}
+		return proto.DeltaPatch{}
+	})
+	nowMs := time.Now().UnixMilli()
+	eng.proactiveMu.Lock()
+	_ = eng.saveProactiveHistoryLocked("bot_chief", []ProactiveHistoryEntry{
+		{ID: "h1", BubbleID: "ba_pr_first", BotID: "bot_chief", ConvID: "bconv_chief_main", Kind: proactiveBucketSerendipity, TopicKey: "rust_cache_opt", CreatedAtMs: nowMs - 2000},
+		{ID: "h2", BubbleID: "ba_pr_second", BotID: "bot_chief", ConvID: "bconv_chief_main", Kind: proactiveBucketCeoRadar, TopicKey: "go_race_report", CreatedAtMs: nowMs - 1000},
+	})
+	eng.proactiveMu.Unlock()
+
+	if !eng.AnswerQuestion("bconv_chief_main", "ba_pr_first", "以后少推这类") {
+		t.Fatalf("expected AnswerQuestion on ba_pr_first to succeed")
+	}
+	// Wait cleanly for the async turn (and RecordProactiveUserReply goroutine) to settle.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		eng.mu.Lock()
+		running := len(eng.activeBotRuns)
+		eng.mu.Unlock()
+		eng.proactiveMu.Lock()
+		h := eng.loadProactiveHistoryLocked("bot_chief")
+		fbDone := len(h) == 2 && h[0].Feedback == "negative"
+		eng.proactiveMu.Unlock()
+		if running == 0 && fbDone {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	eng.StopBotRun("bconv_chief_main")
+
+	var userAnswerBubble *proto.BotChatBubble
+	for _, c := range st.Snapshot().BotConversations {
+		if c.ID == "bconv_chief_main" {
+			for i := len(c.Messages) - 1; i >= 0; i-- {
+				if c.Messages[i].IsFromUser && c.Messages[i].ReplyQuote != nil {
+					cp := c.Messages[i]
+					userAnswerBubble = &cp
+					break
+				}
+			}
+		}
+	}
+	if userAnswerBubble == nil || userAnswerBubble.ReplyQuote.BubbleID != "ba_pr_first" {
+		t.Fatalf("expected AnswerQuestion user bubble to carry ReplyQuote->ba_pr_first, got %+v", userAnswerBubble)
+	}
+	eng.proactiveMu.Lock()
+	finalHist := eng.loadProactiveHistoryLocked("bot_chief")
+	eng.proactiveMu.Unlock()
+	if len(finalHist) != 2 || finalHist[0].Feedback != "negative" || finalHist[1].Feedback != "" {
+		t.Fatalf("expected quoted ba_pr_first (not ba_pr_second) marked negative, got %+v", finalHist)
+	}
+
+	// 4. Exact 510.jpg regression: proactive card -> user choice -> hung REPLYING / FAILED bubble -> "[引导当前任务] ?"
+	//    must NOT stop backward scan at hung/failed bubble, and stripMiloRefContext must clean client envelopes.
+	cleanSteer, emb := stripMiloRefContext("[引导当前任务] <milo_ref_context>\n[引用回复]\n> 原文\n</milo_ref_context>\n?")
+	if cleanSteer != "[引导当前任务] ?" || !strings.Contains(emb, "原文") {
+		t.Fatalf("stripMiloRefContext steer failed: clean=%q emb=%q", cleanSteer, emb)
+	}
+	hungConv := proto.BotConversation{
+		ID:                "bconv_mail_admin",
+		BotID:             "bot_chief",
+		Title:             "邮箱管理员",
+		Kind:              "DIRECT",
+		ProviderSessionID: "deea75f2-a4c6-43c5-b48c-9d24378f41fd",
+		Messages: []proto.BotChatBubble{
+			{ID: "ba_old_done", IsFromUser: false, Text: "ZA Bank：2026-12-19 01:11 资金记录", DeliveryStatus: "REPLIED"},
+			{
+				ID:             "ba_pr_mail",
+				IsFromUser:     false,
+				Text:           "检测到 3 条续费提醒账单配置异常，可一键修正。",
+				DeliveryStatus: "REPLIED",
+				ProactiveKind:  proactiveBucketCeoRadar,
+				QuestionCard: &proto.BotQuestionCard{
+					ID:       "qc_mail",
+					Question: "如何处理？",
+					Options:  []string{"直接帮我改", "直接全部改好"},
+				},
+			},
+			{
+				ID:             "bu_pick",
+				IsFromUser:     true,
+				Text:           "我确认选择：「直接全部改好」，请按此方案继续推进。",
+				DeliveryStatus: "READ",
+				ReplyQuote: &proto.BotReplyQuote{
+					BubbleID:   "ba_pr_mail",
+					SenderName: "邮箱管理员",
+					Excerpt:    "检测到 3 条续费提醒…",
+				},
+			},
+			{
+				ID:             "ba_hung",
+				IsFromUser:     false,
+				Text:           "",
+				ActivityLabel:  "正在梳理思路…",
+				DeliveryStatus: "REPLYING",
+			},
+			{
+				ID:             "bu_steer",
+				IsFromUser:     true,
+				Text:           "[引导当前任务] ?",
+				DeliveryStatus: "SENT",
+			},
+		},
+	}
+	bridged := formatResumedCLIOutOfBandContext(
+		"[引导当前任务] ?",
+		nil,
+		hungConv,
+		hungConv.Messages,
+		"bu_steer",
+		"ba_steer_reply",
+		chief,
+		botByID,
+	)
+	if !strings.Contains(bridged, "检测到 3 条续费提醒账单配置异常") ||
+		!strings.Contains(bridged, "直接全部改好") ||
+		strings.Contains(bridged, "ZA Bank") {
+		t.Fatalf("expected hung turn + proactive card bridged cleanly without replaying old REPLIED history, got:\n%s", bridged)
 	}
 }

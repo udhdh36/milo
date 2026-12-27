@@ -165,8 +165,13 @@ func newAgyACPWorker(bin, workdir, key string) (*agyACPWorker, error) {
 	}, nil
 }
 
-func (p *agyACPWorkerPool) acquire(bin, workdir string, allowWarm bool) (*agyACPWorker, bool, error) {
+func (p *agyACPWorkerPool) acquire(bin, workdir, botID string, allowWarm bool) (*agyACPWorker, bool, error) {
 	key := agyWorkerPoolKey(bin, workdir)
+	// Older ACP versions omit sessionId on some events. Keep their process
+	// and any cached MCP bindings isolated from other bots and regular chats.
+	if botID != "" {
+		key += "\x00bot:" + botID
+	}
 	if allowWarm {
 		var stale []*agyACPWorker
 		var picked *agyACPWorker
@@ -176,7 +181,9 @@ func (p *agyACPWorkerPool) acquire(bin, workdir string, allowWarm bool) (*agyACP
 		if ttl <= 0 {
 			ttl = agyACPPoolIdleTTL
 		}
-		kept := p.idle[:0]
+		// We scan backwards. Reusing the input slice here would overwrite
+		// workers we have not inspected yet when the newest key differs.
+		kept := make([]*agyACPWorker, 0, len(p.idle))
 		for i := len(p.idle) - 1; i >= 0; i-- {
 			w := p.idle[i]
 			if w == nil || w.closed.Load() || now.Sub(w.lastUsed) >= ttl {

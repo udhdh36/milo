@@ -51,3 +51,33 @@ func TestVirtualBridgeInterfaceFiltering(t *testing.T) {
 		}
 	}
 }
+
+func TestFormatTailscaleInfoIncludesIPv4MagicDNSAndIPv6(t *testing.T) {
+	info := formatTailscaleInfo(tailscaleRawState{
+		installed: true,
+		running:   true,
+		selfIP:    "100.88.12.34",
+		dnsName:   "macbook-pro.tail99.ts.net",
+		ips:       []string{"100.88.12.34"},
+		ipv6s:     []string{"fd7a:115c:a1e0::1234"},
+	}, 8787)
+	if !info.Running || len(info.Endpoints) != 3 {
+		t.Fatalf("expected 3 Tailscale endpoints (IPv4, MagicDNS, IPv6), got %+v", info)
+	}
+	want := []string{
+		"ws://100.88.12.34:8787/ws",
+		"ws://macbook-pro.tail99.ts.net:8787/ws",
+		"ws://[fd7a:115c:a1e0::1234]:8787/ws",
+	}
+	for i, w := range want {
+		if info.Endpoints[i] != w {
+			t.Fatalf("endpoint[%d] = %q, want %q", i, info.Endpoints[i], w)
+		}
+	}
+	if tailscaleULAIPv6 == nil || !tailscaleULAIPv6.Contains(net.ParseIP("fd7a:115c:a1e0::abcd")) {
+		t.Fatalf("expected tailscaleULAIPv6 to match fd7a:115c:a1e0::abcd")
+	}
+	if tailscaleULAIPv6.Contains(net.ParseIP("fd00::1")) {
+		t.Fatalf("expected tailscaleULAIPv6 NOT to match non-Tailscale ULA fd00::1")
+	}
+}

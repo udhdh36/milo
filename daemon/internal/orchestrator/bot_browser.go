@@ -151,30 +151,95 @@ func (e *Engine) WarmBrowser(ctx context.Context) {
 	mgr.mu.Unlock()
 }
 
+func pendingBrowserTakeoverScopeKey(botID, convID, bubbleID string) string {
+	sid := normalizeBrowserSessionID(botID)
+	cid := strings.TrimSpace(convID)
+	bid := strings.TrimSpace(bubbleID)
+	if cid != "" && bid != "" {
+		return sid + ":" + cid + ":" + bid
+	}
+	return sid
+}
+
 func (e *Engine) recordPendingBrowserTakeover(botID string, card *proto.BotTakeoverCard) {
+	e.recordPendingBrowserTakeoverForScope(botID, "", "", card)
+}
+
+func (e *Engine) recordPendingBrowserTakeoverForScope(botID, convID, bubbleID string, card *proto.BotTakeoverCard) {
 	if card == nil {
 		return
 	}
-	sid := normalizeBrowserSessionID(botID)
+	key := pendingBrowserTakeoverScopeKey(botID, convID, bubbleID)
 	cp := *card
 	e.browserMu.Lock()
 	if e.pendingBrowserTakeovers == nil {
 		e.pendingBrowserTakeovers = make(map[string]*proto.BotTakeoverCard)
 	}
-	e.pendingBrowserTakeovers[sid] = &cp
+	e.pendingBrowserTakeovers[key] = &cp
 	e.browserMu.Unlock()
 }
 
 func (e *Engine) consumePendingBrowserTakeover(botID string) *proto.BotTakeoverCard {
+	return e.consumePendingBrowserTakeoverForScope(botID, "", "")
+}
+
+func (e *Engine) consumePendingBrowserTakeoverForScope(botID, convID, bubbleID string) *proto.BotTakeoverCard {
 	sid := normalizeBrowserSessionID(botID)
+	cid := strings.TrimSpace(convID)
+	scopedKey := pendingBrowserTakeoverScopeKey(botID, convID, bubbleID)
 	e.browserMu.Lock()
 	defer e.browserMu.Unlock()
 	if e.pendingBrowserTakeovers == nil {
 		return nil
 	}
-	card := e.pendingBrowserTakeovers[sid]
-	delete(e.pendingBrowserTakeovers, sid)
-	return card
+	if card, ok := e.pendingBrowserTakeovers[scopedKey]; ok {
+		delete(e.pendingBrowserTakeovers, scopedKey)
+		return card
+	}
+	// Conversation-scoped fallback: if a persistent MCP subprocess submitted a stale bubbleID from an
+	// earlier resumed turn in the same (botID, convID), match and consume it instead of dropping the card.
+	if cid != "" {
+		convPrefix := sid + ":" + cid + ":"
+		var matchedKey string
+		for k := range e.pendingBrowserTakeovers {
+			if strings.HasPrefix(k, convPrefix) {
+				matchedKey = k
+				break
+			}
+		}
+		if matchedKey != "" {
+			card := e.pendingBrowserTakeovers[matchedKey]
+			delete(e.pendingBrowserTakeovers, matchedKey)
+			return card
+		}
+	}
+	if scopedKey != sid {
+		if card, ok := e.pendingBrowserTakeovers[sid]; ok {
+			delete(e.pendingBrowserTakeovers, sid)
+			return card
+		}
+	}
+	return nil
+}
+
+// CloseBrowserSession closes any live persistent CDP tab and clears in-memory browser session
+// and pending takeover cards associated with botID (called on bot deletion).
+func (e *Engine) CloseBrowserSession(botID string) {
+	sid := normalizeBrowserSessionID(botID)
+	if mgr := e.peekBrowserManager(); mgr != nil {
+		cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		mgr.closeSessionTab(cctx, sid)
+		cancel()
+	}
+	e.browserMu.Lock()
+	delete(e.browserSessions, sid)
+	prefix := sid + ":"
+	for k := range e.pendingBrowserTakeovers {
+		if k == sid || strings.HasPrefix(k, prefix) {
+			delete(e.pendingBrowserTakeovers, k)
+		}
+	}
+	e.browserMu.Unlock()
 }
 
 func registrableSiteKey(rawURL string) string {
@@ -272,7 +337,7 @@ func (e *Engine) enrichTakeoverCardWithBrowserMode(ctx context.Context, botID st
 		_ = tab.applyViewport(cctx, "MOBILE", defaultMobileViewportW, defaultMobileViewportH)
 	}
 	if targetURL != "" {
-		shouldNav := cur == "" || cur == "about:blank"
+		shouldNav := isBlankOrInitBrowserURL(cur)
 		if !shouldNav && explicitURL != "" && cur != targetURL {
 			// Preserve active same-site login redirects (e.g. mail.qq.com -> xui.ptlogin2.qq.com) unless forced.
 			if forceNavigate || !urlsShareSite(cur, targetURL) {
@@ -295,7 +360,7 @@ func (e *Engine) enrichTakeoverCardWithBrowserMode(ctx context.Context, botID st
 
 	card.Kind = "BROWSER"
 	card.SessionID = sid
-	if st.PageURL != "" && st.PageURL != "about:blank" {
+	if !isBlankOrInitBrowserURL(st.PageURL) {
 		card.PageURL = st.PageURL
 	} else if targetURL != "" {
 		card.PageURL = targetURL
@@ -315,6 +380,10 @@ func (e *Engine) enrichTakeoverCardWithBrowserMode(ctx context.Context, botID st
 // BotBrowserRequestTakeover prepares a live portrait (mobile viewport) browser card for the
 // current page (or navigates to rawURL first) and returns it so it pushes directly into the chat bubble.
 func (e *Engine) BotBrowserRequestTakeover(ctx context.Context, botID, title, detail, rawURL string) (string, error) {
+	return e.BotBrowserRequestTakeoverForScope(ctx, botID, "", "", title, detail, rawURL)
+}
+
+func (e *Engine) BotBrowserRequestTakeoverForScope(ctx context.Context, botID, convID, bubbleID, title, detail, rawURL string) (string, error) {
 	sid := normalizeBrowserSessionID(botID)
 	t := strings.TrimSpace(title)
 	if t == "" {
@@ -334,8 +403,12 @@ func (e *Engine) BotBrowserRequestTakeover(ctx context.Context, botID, title, de
 		}
 	}
 
+	cardID := fmt.Sprintf("tc_%d", time.Now().UnixMilli())
+	if e.store != nil {
+		cardID = e.store.NextID("tc")
+	}
 	card := &proto.BotTakeoverCard{
-		ID:             fmt.Sprintf("tc_%d", time.Now().UnixMilli()),
+		ID:             cardID,
 		Title:          t,
 		HostName:       discovery.DefaultHostName(),
 		Detail:         d,
@@ -347,7 +420,7 @@ func (e *Engine) BotBrowserRequestTakeover(ctx context.Context, botID, title, de
 		ViewportHeight: defaultMobileViewportH,
 	}
 	card = e.enrichTakeoverCardWithBrowser(ctx, sid, card)
-	e.recordPendingBrowserTakeover(sid, card)
+	e.recordPendingBrowserTakeoverForScope(sid, convID, bubbleID, card)
 
 	outObj := map[string]any{
 		"ok":           true,
@@ -380,6 +453,9 @@ func (e *Engine) BotBrowserOpen(ctx context.Context, botID, rawURL string, takeS
 	cctx, cancel := context.WithTimeout(ctx, 22*time.Second)
 	defer cancel()
 	if tab, tabErr := mgr.getOrCreateTab(cctx, sid); tabErr == nil {
+		if tab.hasActiveUserTakeover() {
+			return "", fmt.Errorf("用户正在实时网页卡片中手动操作/登录，请等待用户点击「登好了，交给 Bot 继续」交还控制权后再操作")
+		}
 		tab.mu.Lock()
 		tab.controlMode = "BOT"
 		tab.mu.Unlock()
@@ -459,7 +535,7 @@ func (e *Engine) BotBrowserSnapshot(ctx context.Context, botID, optionalURL stri
 	if existingTab != nil && !existingTab.cdp.IsClosed() {
 		cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 		defer cancel()
-		if snap, err := existingTab.extractDOMSnapshot(cctx); err == nil && snap.URL != "" && snap.URL != "about:blank" {
+		if snap, err := existingTab.extractDOMSnapshot(cctx); err == nil && !isBlankOrInitBrowserURL(snap.URL) {
 			var shotRel string
 			if screenshot {
 				if pngB64, pErr := existingTab.capturePNG(cctx); pErr == nil && pngB64 != "" {
@@ -564,7 +640,7 @@ func (e *Engine) BotBrowserAct(ctx context.Context, botID, action, selector, tex
 		tab.mu.Lock()
 		cur := tab.currentURL
 		tab.mu.Unlock()
-		if cur == "" || cur == "about:blank" {
+		if isBlankOrInitBrowserURL(cur) {
 			return "", fmt.Errorf("当前无活动页面，请先 browser_open(url)")
 		}
 	}
@@ -653,6 +729,8 @@ func (e *Engine) AttachBrowserTakeoverStream(
 	}
 	if curMode != vpMode || curW != vpW || curH != vpH {
 		_ = tab.applyViewport(cctx, vpMode, vpW, vpH)
+	} else if tab.x11Mode {
+		mgr.stageX11TabWindow(cctx, tab, vpW, vpH)
 	}
 
 	// Apply explicit controlMode or automatically grant USER control on fullscreen takeover
@@ -671,9 +749,15 @@ func (e *Engine) AttachBrowserTakeoverStream(
 	// (curURL == "" || curURL == "about:blank"). Never clobber/reload an already-open Bot login page,
 	// OAuth redirect (e.g. mail.qq.com -> xui.ptlogin2.qq.com), or user in-page state on attach/reconnect!
 	needInitialNav := ""
-	if target := strings.TrimSpace(params.URL); target != "" && (curURL == "" || curURL == "about:blank") {
+	if target := strings.TrimSpace(params.URL); target != "" && isBlankOrInitBrowserURL(curURL) {
 		if norm, vErr := e.validateBrowserNavigationURL(cctx, target); vErr == nil {
 			needInitialNav = norm
+			// Pre-populate currentURL & isLoading BEFORE attachSubscriber so the initial frame & snapshot
+			// never emit an empty pageUrl (which previously tricked mobile clients into showing Start Screen on first open!).
+			tab.mu.Lock()
+			tab.currentURL = needInitialNav
+			tab.isLoading = true
+			tab.mu.Unlock()
 		}
 	}
 
@@ -693,15 +777,31 @@ func (e *Engine) AttachBrowserTakeoverStream(
 
 	if sendBinaryFn != nil {
 		// Binary stream clients receive frames with zero Base64 overhead via OpBinary / relay.msg2;
-		// avoid blocking attach RPC or clogging slow WAN TCP cwnd with a duplicate Base64 Retina screenshot.
+		// replay latest raw JPEG immediately (as well as Base64 fallback) so static pages paint in <5ms on first open!
 		tab.mu.Lock()
 		lf := tab.latestFrame
+		lraw := tab.latestRawJPEG
+		tab.lastSentB64Len = 0
+		tab.lastSentCRC = 0
+		tab.lastSentMetaKey = ""
 		tab.mu.Unlock()
-		if lf != nil && lf.Data != "" && time.Now().UnixMilli()-lf.TimestampMs < 4000 {
-			go tab.publishFrameBytes(lf.Data, lf.Width, lf.Height)
+		if needInitialNav == "" && lf != nil && (len(lraw) > 0 || lf.Data != "") && time.Now().UnixMilli()-lf.TimestampMs < 4000 {
+			if len(lraw) > 0 {
+				rawCopy := append([]byte(nil), lraw...)
+				w, h := lf.Width, lf.Height
+				go tab.publishRawJPEGBytes(rawCopy, w, h)
+			} else {
+				go tab.publishFrameBytes(lf.Data, lf.Width, lf.Height)
+			}
 		} else {
-			tab.scheduleSettleFrame(80 * time.Millisecond)
+			go func() {
+				ictx, icancel := context.WithTimeout(context.Background(), 1200*time.Millisecond)
+				defer icancel()
+				tab.pushImmediateFrameIfSubscribed(ictx)
+			}()
+			tab.scheduleSettleFrame(120 * time.Millisecond)
 		}
+		tab.nudgeX11StreamFrames(80*time.Millisecond, 260*time.Millisecond)
 		return tab.snapshotState(false, nil), nil
 	}
 	st := tab.snapshotState(true, cctx)
@@ -762,9 +862,16 @@ func (e *Engine) ResizeBrowserTakeover(ctx context.Context, sessionID, viewportM
 	}
 	tab.mu.Lock()
 	nextMode := tab.viewportMode
+	isX11 := tab.x11Mode
+	vpW, vpH := tab.viewportW, tab.viewportH
 	tab.mu.Unlock()
-	// Reload cleanly when flipping MOBILE <-> DESKTOP so server-side UA responsive login pages switch layout.
-	if prevMode != nextMode && curURL != "" && curURL != "about:blank" {
+	if isX11 {
+		mgr.stageX11TabWindow(cctx, tab, vpW, vpH)
+		tab.nudgeX11StreamFrames(60*time.Millisecond, 200*time.Millisecond)
+	}
+	// Reload cleanly when flipping MOBILE <-> DESKTOP in headless emulation mode so responsive login pages switch layout.
+	// In X11 graphical window mode, resizing the live X11 window triggers native CSS media-query relayout in place without losing form inputs.
+	if !isX11 && prevMode != nextMode && !isBlankOrInitBrowserURL(curURL) {
 		_, _ = tab.cdp.Call(cctx, "Page.reload", map[string]any{"ignoreCache": false})
 		deadline := time.Now().Add(1500 * time.Millisecond)
 		select {
@@ -858,6 +965,17 @@ func (e *Engine) SetBrowserTakeoverControl(
 	convID string,
 	bubbleID string,
 ) (BrowserTakeoverState, error) {
+	return e.SetBrowserTakeoverControlWithHandoff(ctx, sessionID, controlMode, convID, bubbleID, "")
+}
+
+func (e *Engine) SetBrowserTakeoverControlWithHandoff(
+	ctx context.Context,
+	sessionID string,
+	controlMode string,
+	convID string,
+	bubbleID string,
+	handoffValue string,
+) (BrowserTakeoverState, error) {
 	sid := normalizeBrowserSessionID(sessionID)
 	mode := strings.ToUpper(strings.TrimSpace(controlMode))
 	if mode != "BOT" {
@@ -877,7 +995,7 @@ func (e *Engine) SetBrowserTakeoverControl(
 
 	if mode == "BOT" && strings.TrimSpace(convID) != "" && strings.TrimSpace(bubbleID) != "" {
 		// Hand control back to Bot while keeping live screencast alive so user can watch the Bot work!
-		e.ResolveTakeoverWithOptions(convID, bubbleID, true)
+		e.ResolveTakeoverWithHandoff(convID, bubbleID, true, handoffValue)
 	}
 	tab.publishMetadataOnlyIfSubscribed()
 	tab.triggerAsyncMetadataRefresh(120 * time.Millisecond)
@@ -934,6 +1052,9 @@ func (e *Engine) ActiveBrowserPageInfo(sessionID string) (pageURL, pageTitle str
 	pageURL = tab.currentURL
 	pageTitle = tab.currentTitle
 	tab.mu.Unlock()
+	if isBlankOrInitBrowserURL(pageURL) {
+		return "", ""
+	}
 	return pageURL, pageTitle
 }
 
@@ -971,7 +1092,7 @@ func (e *Engine) PushProactiveBrowserTakeoverCard(ctx context.Context, convID, r
 	}
 
 	card := &proto.BotTakeoverCard{
-		ID:             fmt.Sprintf("tc_%d", time.Now().UnixMilli()),
+		ID:             e.store.NextID("tc"),
 		Title:          t,
 		HostName:       discovery.DefaultHostName(),
 		Detail:         d,
@@ -987,7 +1108,7 @@ func (e *Engine) PushProactiveBrowserTakeoverCard(ctx context.Context, convID, r
 	nowMs := time.Now().UnixMilli()
 	speakerID := targetConv.BotID
 	bubble := proto.BotChatBubble{
-		ID:             fmt.Sprintf("bb_%d", nowMs),
+		ID:             e.store.NextID("bb"),
 		IsFromUser:     false,
 		Text:           "已为你打开竖屏实时网页，直接在下方卡片中登录即可，登录态会自动保存。",
 		Timestamp:      time.Now().Format("15:04"),
@@ -1001,12 +1122,21 @@ func (e *Engine) PushProactiveBrowserTakeoverCard(ctx context.Context, convID, r
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				c := d.BotConversations[i]
+				bubbleMs := nowMs
+				if floorMs := store.MaxBotConvBubbleCreatedAtMs(c); floorMs > bubbleMs {
+					bubbleMs = floorMs
+				}
+				bubble.CreatedAtMs = bubbleMs
 				c.Messages = append(c.Messages, bubble)
 				c.LastTime = "刚刚"
-				c.UpdatedAtMs = nowMs
+				c.UpdatedAtMs = bubbleMs
+				c.OrderSeq = e.store.NextBotOrderSeq()
+				c.MessageSeq++
 				c.RunState = "TAKEOVER_REQUIRED"
+				setBotLiveExpression(&c, "等待你接管", BotExpression{Emoji: "🤝", Action: "wait_peek"})
 				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
+				botDelta := syncBotContactsForConv(d, c)
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}

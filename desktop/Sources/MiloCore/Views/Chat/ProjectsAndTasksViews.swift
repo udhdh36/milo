@@ -347,18 +347,20 @@ public struct ProjectsHubView: View {
                 Text(L("项目", "Projects"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
-                Button(action: onCreateProject) {
-                    HStack(spacing: 6) {
-                        MiloIconView(.PLUS, size: 15)
-                        Text(L("新建项目", "New Project"))
+                if !store.state.projects.isEmpty {
+                    Button(action: onCreateProject) {
+                        HStack(spacing: 6) {
+                            MiloIconView(.PLUS, size: 15)
+                            Text(L("新建项目", "New Project"))
+                        }
+                        .font(.system(size: MiloTypography.base, weight: .semibold))
+                        .foregroundStyle(palette.onAccent)
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                     }
-                    .font(.system(size: MiloTypography.base, weight: .semibold))
-                    .foregroundStyle(palette.onAccent)
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                    .buttonStyle(.miloPlain)
                 }
-                .buttonStyle(.miloPlain)
             }
             .padding(.horizontal, 20)
             .frame(height: 50)
@@ -372,29 +374,30 @@ public struct ProjectsHubView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    HStack(spacing: 8) {
-                        MiloIconView(.SEARCH, size: 15)
-                            .foregroundStyle(palette.textMuted)
-                        TextField(L("筛选项目…", "Filter projects…"), text: $filterText)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: MiloTypography.base))
-                        if !filterText.isEmpty {
-                            Button {
-                                filterText = ""
-                            } label: {
-                                MiloIconView(.CLOSE, size: 13)
-                                    .foregroundStyle(palette.textMuted)
+                    if !store.state.projects.isEmpty {
+                        HStack(spacing: 8) {
+                            MiloIconView(.SEARCH, size: 15)
+                                .foregroundStyle(palette.textMuted)
+                            TextField(L("筛选项目…", "Filter projects…"), text: $filterText)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: MiloTypography.base))
+                            if !filterText.isEmpty {
+                                Button {
+                                    filterText = ""
+                                } label: {
+                                    MiloIconView(.CLOSE, size: 13)
+                                        .foregroundStyle(palette.textMuted)
+                                }
+                                .buttonStyle(.miloPlain)
+                                .help(L("清空筛选", "Clear filter"))
                             }
-                            .buttonStyle(.miloPlain)
-                            .help(L("清空筛选", "Clear filter"))
                         }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity)
+                        .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                        .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).strokeBorder(palette.border, lineWidth: 1))
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
-                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).strokeBorder(palette.border, lineWidth: 1))
-
                     if projects.isEmpty {
                         MiloSurfaceCard(padding: 36) {
                             VStack(spacing: 12) {
@@ -784,10 +787,10 @@ public struct ProjectOverviewView: View {
             store.showToast(L("附件正在上传中，请等待上传完成后再发送", "Attachments are still uploading; please wait before sending"))
             return
         }
-        draftFlushTask?.cancel()
-        draftText = ""
         if trimmed.hasPrefix("/"),
            let res = store.executeSlashCommand(trimmed, targetSessionId: nil, viewingProjectOverride: project.id, attachments: attachments) {
+            draftFlushTask?.cancel()
+            draftText = ""
             if res.openModelSheet { showModelPopover = true }
             if res.openScheduleDialog {
                 store.openScheduleSheet(task: nil, defaultSessionId: nil)
@@ -795,7 +798,10 @@ public struct ProjectOverviewView: View {
             if let fb = res.feedback { store.showToast(fb) }
             return
         }
-        store.startNewChatInProject(project.id, firstMessageText: draft, attachments: attachments)
+        if store.startNewChatInProject(project.id, firstMessageText: draft, attachments: attachments) != nil {
+            draftFlushTask?.cancel()
+            draftText = ""
+        }
     }
 }
 
@@ -822,18 +828,20 @@ public struct ScheduledTasksView: View {
                 Text(L("定时任务", "Scheduled Tasks"))
                     .font(.system(size: MiloTypography.lg, weight: .semibold))
                 Spacer()
-                Button(action: onOpenCreate) {
-                    HStack(spacing: 6) {
-                        MiloIconView(.PLUS, size: 15)
-                        Text(L("新建任务", "New Task"))
+                if !store.state.scheduledTasks.isEmpty {
+                    Button(action: onOpenCreate) {
+                        HStack(spacing: 6) {
+                            MiloIconView(.PLUS, size: 15)
+                            Text(L("新建任务", "New Task"))
+                        }
+                        .font(.system(size: MiloTypography.base, weight: .semibold))
+                        .foregroundStyle(palette.onAccent)
+                        .padding(.horizontal, 14)
+                        .frame(height: 36)
+                        .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                     }
-                    .font(.system(size: MiloTypography.base, weight: .semibold))
-                    .foregroundStyle(palette.onAccent)
-                    .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                    .buttonStyle(.miloPlain)
                 }
-                .buttonStyle(.miloPlain)
             }
             .padding(.horizontal, 20)
             .frame(height: 50)

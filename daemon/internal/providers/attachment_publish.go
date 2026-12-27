@@ -205,6 +205,33 @@ func isInsideUploadsDir(uploadsDir, candidate string) (string, bool) {
 	return candReal, true
 }
 
+// Check both the requested name and the resolved target. Only discount the
+// managed workspace prefix itself, never private directories within a project.
+func sensitiveWorkspaceFile(root, path string) bool {
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(root, path)
+	}
+	path = filepath.Clean(path)
+	rel, err := filepath.Rel(root, path)
+	if err != nil || !filepath.IsLocal(rel) {
+		return true
+	}
+	// Keep the leading separator so a first-level .ssh or .milo is checked too.
+	if strings.Contains("/"+strings.ToLower(filepath.ToSlash(rel)), "/.milo/") || IsSensitiveAttachmentPath(string(filepath.Separator)+rel) {
+		return true
+	}
+	parent := filepath.Dir(root)
+	container := filepath.Dir(parent)
+	if filepath.Base(container) == "worktrees" && filepath.Base(filepath.Dir(container)) == ".milo" {
+		// .milo/worktrees/<project>/<session>
+		return IsSensitiveAttachmentPath(filepath.Join(filepath.Dir(filepath.Dir(container)), filepath.Base(parent), filepath.Base(root), rel))
+	}
+	if filepath.Base(parent) == "standalone_workspaces" && filepath.Base(container) == ".milo" {
+		return IsSensitiveAttachmentPath(filepath.Join(filepath.Dir(container), filepath.Base(root), rel))
+	}
+	return IsSensitiveAttachmentPath(path)
+}
+
 // PublishAttachmentFromPath validates that rawPath resides inside workdir or uploadsDir,
 // rejects sensitive files / symlinks escaping root / oversized files, copies into uploadsDir
 // if needed, and returns a normalized proto.Attachment ready for client rendering & download.
@@ -236,11 +263,15 @@ func PublishAttachmentFromPath(workdir, uploadsDir, rawPath, displayName, explic
 		resolvedPath = upPath
 		alreadyInUploads = true
 	} else {
-		safePath, err := resolveSafeWorkdirPath(workdir, p)
+		base, real, err := resolveWorkspaceRoot(workdir)
+		if err != nil {
+			return proto.Attachment{}, "", err
+		}
+		safePath, err := resolveSafeWorkdirPathWithBase(base, real, p)
 		if err != nil {
 			return proto.Attachment{}, "", fmt.Errorf("仅允许发送当前工作区或附件目录内的文件：%w", err)
 		}
-		if IsSensitiveAttachmentPath(safePath) || IsSensitiveAttachmentPath(p) {
+		if sensitiveWorkspaceFile(real, safePath) || sensitiveWorkspaceFile(base, p) {
 			return proto.Attachment{}, "", fmt.Errorf("出于安全限制，禁止对外发送敏感凭证或密钥文件：%s", filepath.Base(safePath))
 		}
 		resolvedPath = safePath

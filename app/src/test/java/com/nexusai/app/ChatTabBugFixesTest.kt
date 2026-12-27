@@ -12,6 +12,7 @@ import com.nexusai.app.model.TaskRepeatCadence
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.state.ChatPersistence
 import com.nexusai.app.ui.chat.ChatMarkdownRenderer
+import com.nexusai.app.ui.chat.ChatScrollMath
 import com.nexusai.app.ui.chat.MdBlock
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -526,5 +527,201 @@ class ChatTabBugFixesTest {
             }
             AppStore.selectSession("sess_home")
         }
+    }
+
+    @Test
+    fun selectTextFormatterStripsAllMarkdownSymbolsAndPreservesCodeMathGlobsAndIdentifiers() {
+        val sample = """
+            ### 修复总结 ###
+
+            已完成 **核心修复**、***重点校验***、__下划线粗体__ 与 _斜体_，含 `BotSheets.kt` 与 ``a `b` c``。
+            保护数学 2**10 = 1024、2 * 3 = 6、通配符 *.go 与 **/*.tmp、标识符 foo_bar_baz 与 __init__，以及 \*转义星号\* 和 [步骤1](已完成)。
+            参见 [官方文档](https://example.com/docs)、[源码](app/src/main/java/BotSheets.kt) 与 ![架构图](/v1/attachments/arch.png)。
+
+            - [x] 已完成任务
+            + [ ] 待办任务
+            + 加号列表项
+            1. 第一步
+
+            > 引用提示<br/>第二行
+
+            - - -
+
+            | 端侧 | 表达式 | 状态 |
+            | - | :-: | - |
+            | Android | `a | b` | **已修复** |
+            | Linux | A \| B | 已同步 |
+
+            ````markdown
+            ```kotlin
+            val x = 1
+            ```
+            ````
+
+            ~~~sh
+            echo "hello"
+            ~~~
+        """.trimIndent()
+
+        // 1. Block tokenizer handles 4-backtick fences, tilde fences, spaced rules, trailing heading hashes, + lists & escaped pipes
+        val blocks = ChatMarkdownRenderer.tokenizeBlocks(sample)
+        assertTrue(blocks.any { it is MdBlock.Heading && it.level == 3 && it.text == "修复总结" })
+        assertTrue(blocks.any { it is MdBlock.DividerBlock })
+        assertTrue(blocks.any { it is MdBlock.ListItemBlock && it.isChecklist && !it.isChecked && it.text == "待办任务" })
+        assertTrue(blocks.any { it is MdBlock.ListItemBlock && !it.isChecklist && it.text == "加号列表项" })
+        assertTrue(blocks.any { it is MdBlock.CodeBlock && it.language == "markdown" && it.code.contains("```kotlin") })
+        assertTrue(blocks.any { it is MdBlock.CodeBlock && it.language == "sh" && it.code == """echo "hello"""" })
+        val table = blocks.filterIsInstance<MdBlock.TableBlock>().single()
+        assertEquals(listOf("Android", "`a | b`", "**已修复**"), table.rows[1])
+        assertEquals(listOf("Linux", "A | B", "已同步"), table.rows[2])
+
+        // 2. Select Text plain output contains zero raw Markdown syntax noise
+        val selectable = ChatMarkdownRenderer.formatSelectablePlainText(sample)
+        assertFalse("Heading hashes must not leak: $selectable", selectable.contains("###"))
+        assertFalse("Horizontal rule must not leak: $selectable", selectable.contains("- - -"))
+        assertFalse("Table separator must not leak: $selectable", selectable.contains("| - |"))
+        assertFalse("Tilde fence must not leak: $selectable", selectable.contains("~~~"))
+        assertFalse("4-backtick fence must not leak: $selectable", selectable.contains("````"))
+        assertFalse("Checklist syntax must not leak: $selectable", selectable.contains("- [x]"))
+        assertFalse("Checklist syntax must not leak: $selectable", selectable.contains("+ [ ]"))
+        assertFalse("HTML br must not leak: $selectable", selectable.contains("<br"))
+        assertFalse("Relative link markdown syntax must not leak: $selectable", selectable.contains("[源码]("))
+        assertFalse("Image markdown syntax must not leak: $selectable", selectable.contains("![架构图]"))
+        assertFalse("Bold/italic markers must not leak: $selectable", selectable.contains("**核心修复**"))
+        assertFalse("Bold-italic markers must not leak: $selectable", selectable.contains("***重点校验***"))
+        assertFalse("Underscore bold must not leak: $selectable", selectable.contains("__下划线粗体__"))
+        assertFalse("Underscore italic must not leak: $selectable", selectable.contains("_斜体_"))
+        assertFalse("Quote prefix must not leak: $selectable", selectable.contains("> 引用提示"))
+
+        // 3. Real readable content, code contents, math, globs, and identifiers are preserved accurately
+        assertTrue(selectable.contains("修复总结"))
+        assertTrue(selectable.contains("已完成 核心修复、重点校验、下划线粗体 与 斜体，含 BotSheets.kt 与 a `b` c。"))
+        assertTrue(selectable.contains("2**10 = 1024"))
+        assertTrue(selectable.contains("2 * 3 = 6"))
+        assertTrue(selectable.contains("*.go"))
+        assertTrue(selectable.contains("**/*.tmp"))
+        assertTrue(selectable.contains("foo_bar_baz"))
+        assertTrue(selectable.contains("__init__"))
+        assertTrue(selectable.contains("*转义星号*"))
+        assertTrue(selectable.contains("[步骤1](已完成)"))
+        assertTrue(selectable.contains("官方文档"))
+        assertTrue(selectable.contains("源码"))
+        assertTrue(selectable.contains("架构图"))
+        assertTrue(selectable.contains("引用提示\n第二行"))
+        assertTrue(selectable.contains("Android   a | b   已修复"))
+        assertTrue(selectable.contains("Linux   A | B   已同步"))
+        assertTrue(selectable.contains("val x = 1"))
+        assertTrue(selectable.contains("""echo "hello""""))
+
+        // 4. Bot bubble plain text & preview also strip block/inline markdown cleanly
+        val botBubble = com.nexusai.app.model.BotChatBubble(
+            id = "b_md_clean_1",
+            isFromUser = false,
+            text = "### 日报\n- **进展**：已完成 [详情](https://example.com)<br/>补充说明\n---\n| A | B |\n|---|---|\n| 1 | 2 |",
+            timestamp = "刚刚",
+        )
+        val plain = AppStore.botBubblePlainText(botBubble)
+        assertFalse(plain.contains("###"))
+        assertFalse(plain.contains("---"))
+        assertFalse(plain.contains("|"))
+        assertFalse(plain.contains("<br"))
+        assertFalse(plain.contains("https://example.com"))
+        assertTrue(plain.contains("日报"))
+        assertTrue(plain.contains("进展：已完成 详情"))
+    }
+
+    @Test
+    fun imeOpenLiftScaleAvoidsOcclusionAtBottomAndPreservesHistoryReadingOffset() {
+        // 1. Long list pinned at bottom (!canScrollDown, freeSpace = 0): full 1:1 lift so zero tail content is occluded
+        assertEquals(
+            1.0f,
+            ChatScrollMath.computeImeOpenLiftScale(
+                targetDeltaPx = 900,
+                itemCount = 12,
+                canScrollDown = false,
+                distanceFromBottomPx = 0,
+                nearBottomThresholdPx = 108,
+                freeSpaceAboveRestComposerPx = 0,
+            ),
+            0.0001f,
+        )
+
+        // 2. Long list within near-bottom tolerance (canScrollDown = true, dist = 60px <= 108px): full 1:1 lift
+        assertEquals(
+            1.0f,
+            ChatScrollMath.computeImeOpenLiftScale(
+                targetDeltaPx = 900,
+                itemCount = 12,
+                canScrollDown = true,
+                distanceFromBottomPx = 60,
+                nearBottomThresholdPx = 108,
+            ),
+            0.0001f,
+        )
+
+        // 3. Long list scrolled up reading history (canScrollDown = true, dist = 420px > 108px): 0f lift keeps top reading anchor stable
+        assertEquals(
+            0.0f,
+            ChatScrollMath.computeImeOpenLiftScale(
+                targetDeltaPx = 900,
+                itemCount = 12,
+                canScrollDown = true,
+                distanceFromBottomPx = 420,
+                nearBottomThresholdPx = 108,
+            ),
+            0.0001f,
+        )
+
+        // 4. Short list with ample blank space above composer: 0f lift so top messages stay put
+        assertEquals(
+            0.0f,
+            ChatScrollMath.computeImeOpenLiftScale(
+                targetDeltaPx = 900,
+                itemCount = 2,
+                canScrollDown = false,
+                distanceFromBottomPx = 0,
+                nearBottomThresholdPx = 108,
+                freeSpaceAboveRestComposerPx = 1200,
+            ),
+            0.0001f,
+        )
+
+        // 5. Medium list / send-stage turn with partial blank space: glides through free space and lifts exact overlap
+        assertEquals(
+            2f / 3f,
+            ChatScrollMath.computeImeOpenLiftScale(
+                targetDeltaPx = 900,
+                itemCount = 4,
+                canScrollDown = false,
+                distanceFromBottomPx = 0,
+                nearBottomThresholdPx = 108,
+                freeSpaceAboveRestComposerPx = 300,
+            ),
+            0.0001f,
+        )
+
+        // 6. Empty list or zero target delta returns 0f safely
+        assertEquals(
+            0.0f,
+            ChatScrollMath.computeImeOpenLiftScale(
+                targetDeltaPx = 0,
+                itemCount = 8,
+                canScrollDown = false,
+                distanceFromBottomPx = 0,
+                nearBottomThresholdPx = 108,
+            ),
+            0.0001f,
+        )
+        assertEquals(
+            0.0f,
+            ChatScrollMath.computeImeOpenLiftScale(
+                targetDeltaPx = 900,
+                itemCount = 0,
+                canScrollDown = false,
+                distanceFromBottomPx = 0,
+                nearBottomThresholdPx = 108,
+            ),
+            0.0001f,
+        )
     }
 }

@@ -29,6 +29,7 @@ import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.NativePhysicsEngine
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -37,7 +38,6 @@ import com.nexusai.app.core.fontRegular
 import com.nexusai.app.core.fontSemibold
 import com.nexusai.app.core.makeDivider
 import com.nexusai.app.core.roundedBg
-import com.nexusai.app.core.topRoundedBg
 import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.ComposerAttachment
 import com.nexusai.app.model.MiniProgramItem
@@ -100,7 +100,7 @@ internal fun MiniProgramItem.localizedSummary(): String {
 }
 
 /**
- * WeChat Mini-Program modal sheet with clean [ ··· | ⊙ ] capsule bar.
+ * Full-screen right-to-left pushed Mini-Program page with back button & [ ··· | ⊙ ] capsule bar.
  */
 class MiniProgramModalSheet(
     context: Context,
@@ -113,8 +113,8 @@ class MiniProgramModalSheet(
         stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
         dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
         onUpdate = { pos ->
-            sheetCard.translationY = pos
-            val maxShift = (context.resources.displayMetrics.heightPixels * 0.76f).coerceAtLeast(1f)
+            sheetCard.translationX = pos
+            val maxShift = context.resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(1f)
             scrim.alpha = (1f - (pos / maxShift)).coerceIn(0f, 1f)
         },
     )
@@ -141,9 +141,14 @@ class MiniProgramModalSheet(
     private val topBar = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(18f), dp(14f), dp(14f), dp(12f))
+        setPadding(dp(10f), dp(10f), dp(14f), dp(10f))
     }
 
+    private val backBtn = FrameLayout(context).apply {
+        contentDescription = L("返回", "Back")
+    }
+    private val backBtnCircle = FrameLayout(context)
+    private val backBtnIcon = ImageView(context)
     private val badgeContainer = FrameLayout(context)
     private val badgeIcon = ImageView(context)
     private val titleView = TextView(context).apply {
@@ -182,7 +187,11 @@ class MiniProgramModalSheet(
     init {
         addView(scrim, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
 
-        badgeContainer.addView(badgeIcon, LayoutParams(dp(18f), dp(18f), Gravity.CENTER))
+        backBtnCircle.addView(backBtnIcon, LayoutParams(dp(19f), dp(19f), Gravity.CENTER))
+        backBtn.addView(backBtnCircle, LayoutParams(dp(40f), dp(40f), Gravity.CENTER))
+        backBtn.setOnClickListener { onDismiss() }
+
+        badgeContainer.addView(badgeIcon, LayoutParams(dp(17f), dp(17f), Gravity.CENTER))
 
         moreDotsBtn.addView(moreDotsIcon, LayoutParams(dp(17f), dp(17f), Gravity.CENTER))
         moreDotsBtn.setOnClickListener { anchor ->
@@ -197,7 +206,8 @@ class MiniProgramModalSheet(
         capsuleBar.addView(capsuleSplit, LinearLayout.LayoutParams(dp(0.75f).coerceAtLeast(1), dp(13f)).apply { marginEnd = dp(4f) })
         capsuleBar.addView(closeCircleBtn)
 
-        topBar.addView(badgeContainer, LinearLayout.LayoutParams(dp(36f), dp(36f)).apply { marginEnd = dp(10f) })
+        topBar.addView(backBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginEnd = dp(6f) })
+        topBar.addView(badgeContainer, LinearLayout.LayoutParams(dp(32f), dp(32f)).apply { marginEnd = dp(9f) })
         topBar.addView(titleView, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
         topBar.addView(capsuleBar)
 
@@ -208,10 +218,9 @@ class MiniProgramModalSheet(
         sheetCard.addView(bodyScroll, LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
         applySoftShadow(sheetCard, 20f)
 
-        val maxHeight = (context.resources.displayMetrics.heightPixels * 0.76f).toInt()
         addView(
             sheetCard,
-            LayoutParams(LayoutParams.MATCH_PARENT, maxHeight, Gravity.BOTTOM),
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
         )
     }
 
@@ -229,6 +238,7 @@ class MiniProgramModalSheet(
                             typeface = fontMedium
                             setTextColor(if (isDanger) p.danger else p.textPrimary)
                             setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
+                            applyPressFeedback(p, cornerRadiusDp = 10f)
                             setOnClickListener {
                                 dismiss()
                                 onTap()
@@ -264,33 +274,7 @@ class MiniProgramModalSheet(
     fun updateSystemInsets(topInsetPx: Int, bottomInsetPx: Int) {
         lastTopInsetPx = topInsetPx
         lastBottomInsetPx = bottomInsetPx
-        val lp = sheetCard.layoutParams as LayoutParams
-        val screenH = context.resources.displayMetrics.heightPixels
-        val safeTop = topInsetPx + dp(20f)
-        val imeLikelyOpen = bottomInsetPx > dp(110f)
-        val availableH = (screenH - safeTop - bottomInsetPx).coerceAtLeast(dp(220f))
-        val desiredH = if (imeLikelyOpen) {
-            availableH
-        } else {
-            (screenH * 0.76f).toInt().coerceAtMost(availableH)
-        }
-        var changed = false
-        if (lp.height != desiredH) {
-            lp.height = desiredH
-            changed = true
-        }
-        if (lp.topMargin != safeTop) {
-            lp.topMargin = safeTop
-            changed = true
-        }
-        if (lp.bottomMargin != bottomInsetPx) {
-            lp.bottomMargin = bottomInsetPx
-            changed = true
-        }
-        if (changed) {
-            sheetCard.layoutParams = lp
-        }
-        sheetCard.setPadding(0, 0, 0, 0)
+        sheetCard.setPadding(0, topInsetPx, 0, bottomInsetPx)
     }
 
     fun show(item: MiniProgramItem) {
@@ -300,21 +284,27 @@ class MiniProgramModalSheet(
         isDismissing = false
         isSheetOpen = true
         currentItem = item
-        sheetCard.background = topRoundedBg(p.bgSurface, dpF(MiloRadius.SHEET))
+        sheetCard.setBackgroundColor(p.bgChat)
         headerDivider.setBackgroundColor(p.border)
+        backBtn.contentDescription = L("返回", "Back")
+        backBtn.applyPressFeedback(p, isCircle = true)
+        backBtnCircle.background = roundedBg(p.bgSurface, dpF(20f), dp(0.6f).coerceAtLeast(1), p.borderStrong)
+        backBtnIcon.setImageDrawable(AppIconDrawable(AppIcon.ARROW_LEFT, p.textPrimary, dpF(1.9f)))
 
         val readableAccent = ensureReadableAccentArgb(item.accentColor, p.isDark)
         val softTint = (readableAccent and 0x00FFFFFF) or if (p.isDark) 0x26000000 else 0x16000000
-        badgeContainer.background = roundedBg(softTint, dpF(12f))
+        badgeContainer.background = roundedBg(softTint, dpF(11f))
         badgeIcon.setImageDrawable(AppIconDrawable(item.icon, readableAccent, dpF(1.85f)))
         titleView.text = item.localizedName()
         titleView.setTextColor(p.textPrimary)
 
         capsuleBar.background = roundedBg(p.bgElevated, dpF(16f))
         moreDotsBtn.contentDescription = L("更多选项", "More options")
+        moreDotsBtn.applyPressFeedback(p, isCircle = true)
         moreDotsIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_DOTS, p.textPrimary, dpF(1.8f)))
         capsuleSplit.setBackgroundColor(p.borderStrong)
         closeCircleBtn.contentDescription = L("关闭小程序", "Close mini app")
+        closeCircleBtn.applyPressFeedback(p, isCircle = true)
         closeCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.CLOSE_CIRCLE, p.textPrimary, dpF(1.85f)))
 
         val curEnglish = MiloL10n.isEnglish
@@ -328,12 +318,14 @@ class MiniProgramModalSheet(
         }
         if (isNewModal) {
             if (ValueAnimator.areAnimatorsEnabled()) {
-                val startY = context.resources.displayMetrics.heightPixels * 0.48f
-                sheetCard.translationY = startY
+                val startX = context.resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(dpF(360f))
+                sheetCard.translationY = 0f
+                sheetCard.translationX = startX
                 scrim.alpha = 0f
-                slideSpring.animateTo(startY, 0f)
+                slideSpring.animateTo(startX, 0f)
             } else {
                 sheetCard.translationY = 0f
+                sheetCard.translationX = 0f
                 scrim.alpha = 1f
             }
         }
@@ -349,22 +341,22 @@ class MiniProgramModalSheet(
         isDismissing = true
         slideSpring.stop()
         exitAnimator?.cancel()
-        val maxShift = (sheetCard.height.takeIf { it > 0 }?.toFloat()
-            ?: (context.resources.displayMetrics.heightPixels * 0.76f)).coerceAtLeast(dpF(240f))
+        val maxShift = (sheetCard.width.takeIf { it > 0 }?.toFloat()
+            ?: context.resources.displayMetrics.widthPixels.toFloat()).coerceAtLeast(dpF(320f))
         if (!ValueAnimator.areAnimatorsEnabled() || !isAttachedToWindow) {
             resetClosedState()
             visibility = View.GONE
             onHidden?.invoke()
             return
         }
-        val startY = sheetCard.translationY
+        val startX = sheetCard.translationX
         val startAlpha = scrim.alpha
         exitAnimator = ValueAnimator.ofFloat(0f, 1f).apply {
             duration = MiloMotion.SHEET_EXIT_MS
             interpolator = MiloMotion.EASE_OUT
             addUpdateListener { va ->
                 val f = va.animatedValue as Float
-                sheetCard.translationY = startY + (maxShift - startY) * f
+                sheetCard.translationX = startX + (maxShift - startX) * f
                 scrim.alpha = startAlpha * (1f - f)
             }
             addListener(
@@ -850,18 +842,21 @@ class MiniProgramModalSheet(
             }
             try {
                 val deadlineNs = System.nanoTime() + 180_000_000L
-                val guardedSample = object : CharSequence {
-                    override val length: Int get() = sample.length
+                val stepCounter = intArrayOf(0)
+                fun wrapGuarded(seq: CharSequence): CharSequence = object : CharSequence {
+                    override val length: Int get() = seq.length
                     override fun get(index: Int): Char {
-                        if ((index and 63) == 0 && System.nanoTime() > deadlineNs) {
+                        val step = ++stepCounter[0]
+                        if ((step and 255) == 0 && System.nanoTime() > deadlineNs) {
                             throw java.util.concurrent.TimeoutException(L("正则匹配超时（可能存在灾难性回溯）", "Regex match timed out (possible catastrophic backtracking)"))
                         }
-                        return sample[index]
+                        return seq[index]
                     }
                     override fun subSequence(startIndex: Int, endIndex: Int): CharSequence =
-                        sample.subSequence(startIndex, endIndex)
-                    override fun toString(): String = sample
+                        wrapGuarded(seq.subSequence(startIndex, endIndex))
+                    override fun toString(): String = seq.toString()
                 }
+                val guardedSample = wrapGuarded(sample)
                 val matches = Regex(pat).findAll(guardedSample).take(32).toList()
                 if (matches.isEmpty()) {
                     resultView.text = L("0 处匹配", "0 matches")

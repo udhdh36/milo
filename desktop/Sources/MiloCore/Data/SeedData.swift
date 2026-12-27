@@ -10,14 +10,14 @@ public enum SeedData {
 
     public static func effortMeta(_ effort: ReasoningEffort) -> (levelIndex: Int, label: String, hint: String) {
         switch effort {
-        case .NONE: return (0, L("无思考", "Off"), L("关闭推理，极速直出", "Skip reasoning"))
-        case .MINIMAL: return (1, L("极简", "Minimal"), L("轻量一步确认", "Lightest check"))
-        case .LOW: return (2, L("低", "Low"), L("快速浅层推理", "Quick shallow reasoning"))
-        case .MEDIUM: return (3, L("中", "Medium"), L("均衡工程思考", "Balanced reasoning"))
-        case .HIGH: return (4, L("高", "High"), L("深入推演细节", "Deep reasoning"))
-        case .XHIGH: return (5, L("超高", "Extra High"), L("系统级长程推演", "Extended reasoning"))
-        case .MAX: return (6, L("最高", "Max"), L("最大推理预算", "Maximum budget"))
-        case .ULTRA: return (7, L("极限", "Ultra"), L("极致攻坚预算", "Extreme budget"))
+        case .NONE: return (0, L("无思考", "Off"), L("关闭扩展思考，直出即时响应", "Skip extended thinking for instant answers"))
+        case .MINIMAL: return (1, L("极简", "Minimal"), L("极轻量思考预算，优先毫秒级首字延迟", "Minimal budget prioritizing fastest first token"))
+        case .LOW: return (2, L("低", "Low"), L("轻量思考链，适合日常问答与快速修改", "Light reasoning for quick Q&A and small edits"))
+        case .MEDIUM: return (3, L("中", "Medium"), L("均衡思考深度，兼顾响应速度与推理质量", "Balanced speed and reasoning quality"))
+        case .HIGH: return (4, L("高", "High"), L("深度多步思考，适合复杂工程分析与调试", "Deep multi-step reasoning for complex engineering"))
+        case .XHIGH: return (5, L("超高", "Extra High"), L("超深推理预算，系统级架构推演与多步长程验证", "Extra-deep reasoning for system architecture & verification"))
+        case .MAX: return (6, L("最高", "Max"), L("最大思考预算，全面审查复杂依赖与并发路径", "Maximum budget for complex dependencies & concurrency"))
+        case .ULTRA: return (7, L("极限", "Ultra"), L("突破常规限制的极致思考预算，全力攻克高难度推理", "Extreme thinking budget for the toughest problems"))
         }
     }
 
@@ -28,10 +28,10 @@ public enum SeedData {
 
     public static func permissionMeta(_ perm: ModelPermission) -> (label: String, hint: String) {
         switch perm {
-        case .READ_ONLY: return (L("只读", "Read-Only"), L("仅读取，不改动", "Read-only access"))
-        case .APPROVAL: return (L("需审批", "Ask Approval"), L("改动和命令前确认", "Ask before edits or shell"))
+        case .READ_ONLY: return (L("只读", "Read-Only"), L("仅阅读，不改文件或执行命令", "Read only; no edits or shell"))
+        case .APPROVAL: return (L("需审批", "Ask Approval"), L("改文件或执行命令前先确认", "Ask before editing files or running shell"))
         case .AUTO_EDIT: return (L("自动编辑", "Auto Edit"), L("仅读改文件，不执行命令", "Edit files only; no shell"))
-        case .FULL_ACCESS: return (L("完全访问", "Full Access"), L("自动读写与执行命令", "Auto-run edits & shell"))
+        case .FULL_ACCESS: return (L("完全访问", "Full Access"), L("允许读写文件与执行命令", "Allow file edits and shell commands"))
         }
     }
 
@@ -47,11 +47,11 @@ public enum SeedData {
     public static func worktreeLocationMeta(_ mode: WorktreeLocationMode) -> (label: String, pathHint: String, description: String) {
         switch mode {
         case .CENTRAL_CACHE:
-            return (L("集中托管", "Central Cache"), "~/.milo/worktrees/<project>", L("统一管理，不污染源码树（推荐）", "Managed centrally; keeps repos clean"))
+            return (L("独立缓存目录", "Central Cache"), "~/.milo/worktrees/<project>", L("集中存放在用户隐藏缓存目录，保持主工作区目录整洁", "Store centrally in a hidden cache directory to keep your workspace clean"))
         case .SIBLING_DIR:
-            return (L("同级目录", "Sibling Folder"), "<workspace>/<project>--<branch>", L("紧邻主仓库生成，便于并排对比", "Next to main repo for side-by-side diff"))
+            return (L("项目同级目录", "Sibling Directory"), "../<project>-worktrees", L("在项目文件夹旁创建同级目录，便于宿主机终端就近切换", "Create sibling directories next to your project for easy IDE comparison"))
         case .REPO_HIDDEN:
-            return (L("仓库隐藏目录", "Hidden Subdir"), "<project>/.worktrees", L("置于仓库隐藏目录并自动忽略", "Inside hidden repo folder, auto-ignored"))
+            return (L("仓库内子目录", "Hidden Repo Subdir"), "<project>/.worktrees", L("收纳在仓库内部隐藏子目录并自动写入本地忽略规则", "Keep inside a hidden repo subfolder with automatic gitignore rules"))
         }
     }
 
@@ -84,11 +84,11 @@ public enum SeedData {
     public static func miniProgramSchemeMeta(_ scheme: MiniProgramScheme) -> (label: String, description: String) {
         switch scheme {
         case .DUAL_ACTIVE:
-            return (L("双入口", "Dual Entry"), L("Bot 消息顶部入口与面板小程序卡片均可唤起", "Launch from both Bot top drawer and Panel mini-app cards"))
+            return (L("双入口", "Dual Entry"), L("Bot 消息下拉与面板小程序卡片均可唤起", "Launch from both Bot pull-down shelf and Panel cards"))
         case .SCHEME_1_BOT_PULL:
-            return (L("Bot 优先", "Bot First"), L("在 Bot 消息顶部唤出小程序，面板保持极简", "Open mini-apps from Bot header; keep Panel minimal"))
+            return (L("Bot 下拉", "Bot Pull-Down"), L("在 Bot 消息页下拉唤出小程序，面板保持极简", "Open mini-apps via Bot pull-down; keep Panel minimal"))
         case .SCHEME_2_PANEL_FIXED:
-            return (L("面板常驻", "Panel Pinned"), L("面板小程序卡片常驻，关闭 Bot 顶部入口", "Keep mini-apps pinned in Panel; hide Bot header entry"))
+            return (L("面板常驻", "Panel Pinned"), L("面板小程序卡片常驻，关闭 Bot 下拉入口", "Pin mini-apps in Panel; disable Bot pull-down"))
         }
     }
 
@@ -882,7 +882,7 @@ public enum SeedData {
         let bots: [BotContact] = [
             BotContact(
                 id: "bot_chief",
-                name: "幕僚长 · 总控",
+                name: "幕僚长",
                 roleTag: "目标拆解与调度",
                 category: "星标助手",
                 model: "Claude 4.6 Opus",

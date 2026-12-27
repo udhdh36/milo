@@ -211,7 +211,7 @@ func probeVideoDurationMs(ctx context.Context, path string) int64 {
 		return 0
 	}
 	secs, pErr := strconv.ParseFloat(strings.TrimSpace(string(out)), 64)
-	if pErr != nil || secs <= 0 {
+	if pErr != nil || math.IsNaN(secs) || math.IsInf(secs, 0) || secs <= 0 || secs > 86_400_000 {
 		return 0
 	}
 	return int64(secs * 1000.0)
@@ -611,21 +611,25 @@ func (s *Server) buildOrLoadAttachmentThumb(ctx context.Context, fullReal string
 	defer func() { _ = os.Remove(tmpPath) }()
 
 	generated := false
+	var memRaw []byte
 	if isImg {
-		// Fast stdlib path for PNG/JPEG/GIF (zero subprocess overhead) with EXIF orientation auto-correction.
+		// Fast stdlib path for PNG/JPEG/GIF (zero subprocess overhead): downscale BEFORE applying EXIF
+		// orientation so 12MP phone photos rotate a <=320px bitmap (~100x faster, identical dimensions).
 		if f, oErr := os.Open(fullReal); oErr == nil {
 			img, format, dErr := image.Decode(f)
 			_ = f.Close()
 			if dErr == nil && img != nil {
-				if format == "jpeg" {
-					img = applyExifOrientation(img, readJPEGExifOrientation(fullReal))
-				}
 				scaled := downscaleImageBilinear(img, maxDim)
+				if format == "jpeg" {
+					scaled = applyExifOrientation(scaled, readJPEGExifOrientation(fullReal))
+				}
 				meta.Width = scaled.Bounds().Dx()
 				meta.Height = scaled.Bounds().Dy()
 				var buf bytes.Buffer
 				if eErr := jpeg.Encode(&buf, scaled, &jpeg.Options{Quality: 80}); eErr == nil && buf.Len() > 0 {
-					if wErr := os.WriteFile(tmpPath, buf.Bytes(), 0o600); wErr == nil {
+					encoded := bytes.Clone(buf.Bytes())
+					if wErr := os.WriteFile(tmpPath, encoded, 0o600); wErr == nil {
+						memRaw = encoded
 						generated = true
 					}
 				}
@@ -658,14 +662,20 @@ func (s *Server) buildOrLoadAttachmentThumb(ctx context.Context, fullReal string
 		fl.err = fmt.Errorf("failed to generate thumbnail")
 		return nil, meta, fl.err
 	}
-	raw, err := os.ReadFile(tmpPath)
-	if err != nil || len(raw) == 0 {
-		fl.err = fmt.Errorf("failed to read thumbnail")
-		return nil, meta, fl.err
-	}
-	if cfg, _, cErr := image.DecodeConfig(bytes.NewReader(raw)); cErr == nil {
-		meta.Width = cfg.Width
-		meta.Height = cfg.Height
+	var raw []byte
+	if len(memRaw) > 0 {
+		raw = memRaw
+	} else {
+		var err error
+		raw, err = os.ReadFile(tmpPath)
+		if err != nil || len(raw) == 0 {
+			fl.err = fmt.Errorf("failed to read thumbnail")
+			return nil, meta, fl.err
+		}
+		if cfg, _, cErr := image.DecodeConfig(bytes.NewReader(raw)); cErr == nil {
+			meta.Width = cfg.Width
+			meta.Height = cfg.Height
+		}
 	}
 	_ = os.Chmod(tmpPath, 0o600)
 	_ = os.Rename(tmpPath, cachePath)

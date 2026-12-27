@@ -2,5 +2,7 @@
 build/
 .swiftpm/
 *.xcuserdata
+xcuserdata/
+*.xcuserstate
 .DS_Store
 DerivedData/

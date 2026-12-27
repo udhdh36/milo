@@ -22,6 +22,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.MiloL10n
@@ -29,6 +30,7 @@ import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloSpeechController
 import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.applyLiquidGlass
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -137,6 +139,7 @@ class PinnedFeatureWorkspaceView(
     private val contentContainer = FrameLayout(context)
     private val scrollView = ScrollView(context).apply {
         clipToPadding = false
+        DisplayRefreshRateHelper.applyHighFrameRate(this)
     }
     private val body = LinearLayout(context).apply {
         orientation = VERTICAL
@@ -220,6 +223,7 @@ class PinnedFeatureWorkspaceView(
         contentContainer.addView(embeddedProjectOverviewView, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
         addView(headerBar)
         addView(contentContainer, LayoutParams(LayoutParams.MATCH_PARENT, 0, 1f))
+        DisplayRefreshRateHelper.applyHighFrameRate(this)
     }
 
     fun setTopSafeInset(topPx: Int) {
@@ -314,7 +318,11 @@ class PinnedFeatureWorkspaceView(
             backIcon.setImageDrawable(AppIconDrawable(AppIcon.SIDEBAR, p.textPrimary, dpF(1.9f)))
         }
 
-        val showAddAction = targetId == "feat_projects" || targetId == "feat_scheduled_tasks" || boundProject != null
+        val showAddAction = when (targetId) {
+            "feat_projects" -> AppStore.projects.isNotEmpty()
+            "feat_scheduled_tasks" -> AppStore.scheduledTasks.isNotEmpty()
+            else -> boundProject != null
+        }
         addActionBtn.visibility = if (showAddAction) View.VISIBLE else View.GONE
         if (showAddAction) {
             addActionBtn.contentDescription = when {
@@ -323,6 +331,7 @@ class PinnedFeatureWorkspaceView(
                 else -> L("新建项目对话", "New project chat")
             }
             addActionBtn.background = roundedBg(p.bgSurface, dpF(20f))
+            addActionBtn.applyPressFeedback(p, isCircle = true)
             addActionIcon.setImageDrawable(AppIconDrawable(AppIcon.PLUS, p.textPrimary, dpF(1.95f)))
         }
 
@@ -332,11 +341,13 @@ class PinnedFeatureWorkspaceView(
             unpinChip.text = L("固定到底栏", "Pin to Dock")
             unpinChip.setTextColor(p.bgSurface)
             unpinChip.background = roundedBg(p.textPrimary, dpF(14f))
+            unpinChip.applyPressFeedback(p, cornerRadiusDp = 14f, onDarkSurface = !p.isDark)
         } else {
             unpinChip.visibility = if (isPinned) View.VISIBLE else View.GONE
             unpinChip.text = L("移出底栏", "Unpin")
             unpinChip.setTextColor(p.textSecondary)
             unpinChip.background = roundedBg(p.bgSurface, dpF(14f))
+            unpinChip.applyPressFeedback(p, cornerRadiusDp = 14f)
         }
 
         scrollView.visibility = if (isEmbeddedList) View.GONE else View.VISIBLE
@@ -937,15 +948,38 @@ class PinnedFeatureWorkspaceView(
             setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
             background = roundedBg(p.codeBg, dpF(16f))
         }
+        val outCard = LinearLayout(context).apply {
+            orientation = VERTICAL
+            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+            background = roundedBg(p.bgSurface, dpF(16f))
+        }
+        val elapsedTv = TextView(context).apply {
+            textSize = 11.5f
+            typeface = android.graphics.Typeface.MONOSPACE
+            setTextColor(p.textMuted)
+        }
+        val elapsedRow = LinearLayout(context).apply {
+            orientation = HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            addView(
+                ImageView(context).apply {
+                    setImageDrawable(AppIconDrawable(AppIcon.CLOCK, p.textMuted, dpF(1.7f)))
+                },
+                LayoutParams(dp(12f), dp(12f)).apply { marginEnd = dp(5f) },
+            )
+            addView(elapsedTv, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
         val outBox = TextView(context).apply {
             text = L("点击「运行代码」将在宿主机安全沙盒真实执行并返回 stdout/stderr", "Tap \"Run Code\" to execute in the host sandbox and view stdout/stderr")
             textSize = 12f
             typeface = android.graphics.Typeface.MONOSPACE
             setTextColor(p.textSecondary)
-            setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
-            background = roundedBg(p.bgSurface, dpF(16f))
             setTextIsSelectable(true)
         }
+        outCard.addView(elapsedRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(4f) })
+        outCard.addView(outBox, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        var lastElapsedMs: Long? = null
         val btnRow = LinearLayout(context).apply { orientation = HORIZONTAL }
         val runBtn = TextView(context).apply {
             text = L("运行代码", "Run Code")
@@ -970,10 +1004,15 @@ class PinnedFeatureWorkspaceView(
                         isEvaluatingSandbox = false
                         btn.text = L("运行代码", "Run Code")
                         if (res == null) {
+                            lastElapsedMs = null
+                            elapsedRow.visibility = View.GONE
                             outBox.text = L("沙盒无响应，请确认宿主机在线", "Sandbox did not respond. Check that the host is online")
                             outBox.setTextColor(p.danger)
                         } else {
-                            outBox.text = "⏱ ${res.second} ms\n${res.first.ifBlank { L("(无标准输出)", "(no stdout)") }}"
+                            lastElapsedMs = res.second
+                            elapsedTv.text = "${res.second} ms"
+                            elapsedRow.visibility = View.VISIBLE
+                            outBox.text = res.first.ifBlank { L("(无标准输出)", "(no stdout)") }
                             outBox.setTextColor(p.textPrimary)
                         }
                     }
@@ -989,10 +1028,11 @@ class PinnedFeatureWorkspaceView(
             setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
             background = roundedBg(p.bgSurface, dpF(16f))
             setOnClickListener {
+                val elapsedPrefix = lastElapsedMs?.let { "(${it} ms)\n" }.orEmpty()
                 onSendToChat(
                     L(
-                        "【沙盒执行 · $selectedSandboxLang】\n```$selectedSandboxLang\n${codeInput.text}\n```\n输出：\n${outBox.text}",
-                        "[Sandbox · $selectedSandboxLang]\n```$selectedSandboxLang\n${codeInput.text}\n```\nOutput:\n${outBox.text}",
+                        "【沙盒执行 · $selectedSandboxLang】\n```$selectedSandboxLang\n${codeInput.text}\n```\n输出：\n$elapsedPrefix${outBox.text}",
+                        "[Sandbox · $selectedSandboxLang]\n```$selectedSandboxLang\n${codeInput.text}\n```\nOutput:\n$elapsedPrefix${outBox.text}",
                     ),
                 )
             }
@@ -1002,7 +1042,7 @@ class PinnedFeatureWorkspaceView(
         body.addView(langRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10f) })
         body.addView(codeInput, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10f) })
         body.addView(btnRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply { bottomMargin = dp(10f) })
-        body.addView(outBox, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        body.addView(outCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
     }
 
     private fun buildResearchStudio(title: String) {

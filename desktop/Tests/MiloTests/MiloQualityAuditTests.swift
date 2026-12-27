@@ -655,6 +655,7 @@ final class MiloQualityAuditTests: XCTestCase {
             }
         }
         host.layoutSubtreeIfNeeded()
+        CATransaction.flush()
 
         let docView = try XCTUnwrap(findVirtualDoc(in: host))
         let scrollView = try XCTUnwrap(docView.enclosingScrollView)
@@ -1053,6 +1054,18 @@ final class MiloQualityAuditTests: XCTestCase {
         XCTAssertEqual(frameEnv.browserFrame?.controlMode, "USER")
         XCTAssertEqual(frameEnv.browserFrame?.focusedInputKind, "password")
         XCTAssertEqual(frameEnv.browserFrame?.hasPasswordField, true)
+
+        // 4. Verify macOS browser takeover canvas serializes pointer/tap gestures FIFO via transient RPC
+        let botViewPath = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore/Views/Bot/BotWorkspaceView.swift")
+        let botViewSrc = try String(contentsOf: botViewPath, encoding: .utf8)
+        XCTAssertTrue(
+            botViewSrc.contains("sendBrowserTakeoverInputTransient(") && botViewSrc.contains("action: \"touchCancel\""),
+            "LiveBrowserTakeoverModalView must serialize canvas tap/drag FIFO via sendBrowserTakeoverInputTransient and cancel dangling drags on disappear"
+        )
     }
 
     private func pickFreeTCPPort() -> Int {

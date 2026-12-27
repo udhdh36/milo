@@ -249,6 +249,19 @@ final class BotPresenceTests: XCTestCase {
         let decodedBubble = try JSONDecoder().decode(WireBotChatBubble.self, from: rawBubble).toDomain()
         XCTAssertEqual(decodedBubble.proactiveKind, "ceo_radar")
         XCTAssertNotNil(localizedProactiveKindBadge(decodedBubble.proactiveKind))
+
+        // Positive proactive update clears stale legacy muted-skip & silent parse-failure statuses.
+        if let idx = store.state.bots.firstIndex(where: { $0.id == chief.id }) {
+            store.state.bots[idx].proactiveLastStatus = "跳过：会话已静音"
+        }
+        XCTAssertTrue(store.updateBotProactiveConfig(chief.id, focus: "AI 开源与项目进展"))
+        XCTAssertEqual(store.botById(chief.id)?.proactiveLastStatus, "已就绪 · 等待下次检查")
+
+        if let idx = store.state.bots.firstIndex(where: { $0.id == chief.id }) {
+            store.state.bots[idx].proactiveLastStatus = "静默：侦察结果格式无法解析"
+        }
+        XCTAssertTrue(store.updateBotProactiveConfig(chief.id, dailyLimit: 5))
+        XCTAssertEqual(store.botById(chief.id)?.proactiveLastStatus, "已就绪 · 等待下次检查")
     }
 
     func testLocalizedBotCronPresetHumanizesFiveFieldCronWithoutAsterisks() {
@@ -264,5 +277,61 @@ final class BotPresenceTests: XCTestCase {
         XCTAssertEqual(localizedBotCronPreset("30 9 * * 1-5", isEnglish: true), "Weekdays 09:30")
         XCTAssertEqual(localizedBotCronPreset("0 */4 * * *", isEnglish: false), "每 4 小时")
         XCTAssertEqual(localizedBotCronPreset("每天 09:30 晨间简报", isEnglish: false), "每天 09:30 晨间简报")
+    }
+
+    @MainActor
+    func testReplyQuoteResolvesFullProactiveAndGroupBubbleOriginalText() {
+        let store = AppStore(inMemory: true)
+        guard let chiefIdx = store.state.botConversations.firstIndex(where: { $0.id == "bconv_chief_main" }) else {
+            XCTFail("Expected seeded bconv_chief_main")
+            return
+        }
+        let proactiveBubble = BotChatBubble(
+            id: "ba_pr_long_1",
+            isFromUser: false,
+            text: "主动巡检发现：网关鉴权模块在并发令牌刷新时缺少互斥保护，建议在 `TokenLimiter` 中增加单飞合并。",
+            timestamp: "刚刚",
+            speakerBotId: "bot_chief",
+            proactiveKind: "ceo_radar"
+        )
+        var seededConv = store.state.botConversations[chiefIdx]
+        seededConv.messages.append(proactiveBubble)
+        seededConv.messageSeq += 1
+        store.applyRemoteDelta(
+            WireDeltaPatch(
+                rev: 900,
+                kind: "botConvUpsert",
+                botConv: WireBotConversation(domain: seededConv)
+            )
+        )
+        let convNow = store.state.botConversations[chiefIdx]
+        XCTAssertEqual(store.findBotBubble(in: convNow, bubbleId: "ba_pr_long_1")?.text, proactiveBubble.text)
+
+        store.sendBotConversationMessage(
+            "bconv_chief_main",
+            text: "按你说的单飞合并推进",
+            replyQuote: BotReplyQuote(
+                bubbleId: "ba_pr_long_1",
+                senderName: "幕僚长",
+                excerpt: "主动巡检发现…"
+            )
+        )
+        let afterMsgs = store.state.botConversations.first { $0.id == "bconv_chief_main" }?.messages ?? []
+        let lastBotReply = afterMsgs.last { !$0.isFromUser }
+        XCTAssertTrue(
+            lastBotReply?.text.contains("TokenLimiter") == true,
+            "Expected resolved full proactive original text beyond truncated excerpt, got: \(lastBotReply?.text ?? "")"
+        )
+
+        XCTAssertFalse(isMiloVersionAtLeast("2.35.12", 2, 35, 14))
+        XCTAssertTrue(isMiloVersionAtLeast("2.35.14", 2, 35, 14))
+        let legacyEnvelope = store.buildLegacyRemoteRefContextEnvelope(
+            userText: "直接全部改好",
+            conv: store.state.botConversations.first { $0.id == "bconv_chief_main" }!,
+            scopeMsgs: store.state.botConversations.first { $0.id == "bconv_chief_main" }!.messages,
+            replyQuote: BotReplyQuote(bubbleId: "ba_pr_long_1", senderName: "幕僚长", excerpt: "主动巡检…")
+        )
+        XCTAssertTrue(legacyEnvelope.contains("TokenLimiter"))
+        XCTAssertEqual(stripMiloRefContext(legacyEnvelope), "直接全部改好")
     }
 }

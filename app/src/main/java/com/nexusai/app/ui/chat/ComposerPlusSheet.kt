@@ -11,6 +11,7 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -73,6 +74,7 @@ object ComposerPlusSheet {
                     if (isActive) {
                         background = roundedBg(p.accentSoft, context.dpF(12f))
                     }
+                    applyPressFeedback(p, cornerRadiusDp = 12f)
                     setOnClickListener(onClick)
                 }
                 row.addView(

@@ -82,29 +82,38 @@ private func groupBlocksIntoRenderUnits(_ blocks: [MarkdownBlock]) -> [MarkdownR
     var units: [MarkdownRenderUnit] = []
     var currentProse: [ProseItem] = []
     var currentProseId: Int? = nil
+    var currentProseBytes = 0
     let maxItemsPerProseRun = 16
+    let maxBytesPerProseRun = 3_200
 
     func flushProse() {
         guard !currentProse.isEmpty, let pid = currentProseId else { return }
         units.append(.proseRun(id: pid, items: currentProse))
         currentProse.removeAll(keepingCapacity: true)
         currentProseId = nil
+        currentProseBytes = 0
     }
 
     for block in blocks {
         switch block {
         case .heading(let id, let level, let text):
-            if currentProse.count >= maxItemsPerProseRun { flushProse() }
+            let bCount = text.utf8.count
+            if currentProse.count >= maxItemsPerProseRun || (!currentProse.isEmpty && currentProseBytes + bCount > maxBytesPerProseRun) { flushProse() }
             if currentProseId == nil { currentProseId = id }
             currentProse.append(.heading(level: level, text: text))
+            currentProseBytes += bCount
         case .paragraph(let id, let text):
-            if currentProse.count >= maxItemsPerProseRun { flushProse() }
+            let bCount = text.utf8.count
+            if currentProse.count >= maxItemsPerProseRun || (!currentProse.isEmpty && currentProseBytes + bCount > maxBytesPerProseRun) { flushProse() }
             if currentProseId == nil { currentProseId = id }
             currentProse.append(.paragraph(text: text))
+            currentProseBytes += bCount
         case .listItem(let id, let bullet, let text, let indent):
-            if currentProse.count >= maxItemsPerProseRun { flushProse() }
+            let bCount = text.utf8.count
+            if currentProse.count >= maxItemsPerProseRun || (!currentProse.isEmpty && currentProseBytes + bCount > maxBytesPerProseRun) { flushProse() }
             if currentProseId == nil { currentProseId = id }
             currentProse.append(.listItem(bullet: bullet, text: text, indent: indent))
+            currentProseBytes += bCount
         case .checklist(let id, let checked, let text, let indent):
             flushProse()
             units.append(.checklist(id: id, checked: checked, text: text, indent: indent))
@@ -289,10 +298,7 @@ public enum MiloMarkdownInspector {
             }
             guard containsPotentialLinkUTF8(textToCheck) else { continue }
             let prepared = autolinkBareURLs(textToCheck)
-            if let parsed = try? AttributedString(
-                markdown: prepared,
-                options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
-            ) {
+            if let parsed = parseInlineMarkdownPreservingCjkEmphasis(prepared) {
                 for run in parsed.runs {
                     if let rawLink = run.link,
                        MiloSafeURLRouter.normalizeLinkURL(rawLink.absoluteString) != nil {
@@ -348,7 +354,7 @@ public enum MiloMarkdownInspector {
             return cached
         }
 
-        let normalized = source
+        let normalized = sanitizeRunawayMarkdownURLs(source)
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.components(separatedBy: "\n")
@@ -358,12 +364,12 @@ public enum MiloMarkdownInspector {
         var i = 0
         while i < lines.count {
             let trimmed = lines[i].trimmingCharacters(in: .whitespaces)
-            if trimmed.hasPrefix("```") {
+            if let fence = parseMarkdownCodeFenceOpen(trimmed) {
                 var block = [lines[i]]
                 i += 1
                 while i < lines.count {
                     block.append(lines[i])
-                    if lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+                    if isMarkdownCodeFenceClose(lines[i].trimmingCharacters(in: .whitespaces), fenceChar: fence.ch, minLen: fence.len) {
                         i += 1
                         break
                     }
@@ -393,7 +399,13 @@ public enum MiloMarkdownInspector {
                 atomicBlocks.append(block)
                 continue
             }
-            atomicBlocks.append([lines[i]])
+            if lines[i].count > maxCharsPerChunk {
+                for piece in splitOversizedProsePieces(lines[i], maxChars: maxCharsPerChunk) {
+                    atomicBlocks.append([piece])
+                }
+            } else {
+                atomicBlocks.append([lines[i]])
+            }
             i += 1
         }
 
@@ -484,8 +496,7 @@ public enum MiloMarkdownInspector {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return 0 }
         let normalized = source.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        let attr = (try? AttributedString(markdown: normalized, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
-            ?? AttributedString(normalized)
+        let attr = parseInlineMarkdownPreservingCjkEmphasis(normalized) ?? AttributedString(normalized)
         var count = 0
         var searchStart = attr.startIndex
         while searchStart < attr.endIndex,
@@ -495,6 +506,188 @@ public enum MiloMarkdownInspector {
         }
         return count
     }
+
+    public static func parseInlineMarkdownForTest(_ raw: String) -> AttributedString? {
+        parseInlineMarkdownPreservingCjkEmphasis(raw)
+    }
+}
+
+/// Parses inline Markdown with CommonMark CJK punctuation flanking repair so Chinese/CJK emphasis
+/// adjacent to quotes, brackets, colons, percentages, or currency symbols (e.g. `核心是**“上面...”**`,
+/// `**标题：**正文`, `跌了**5%**后`) renders styled text instead of leaking raw `**` / `*` / `~~`.
+private func parseInlineMarkdownPreservingCjkEmphasis(_ raw: String) -> AttributedString? {
+    let (prepared, sentinel) = normalizeCjkEmphasisForCommonMark(raw)
+    guard var parsed = try? AttributedString(
+        markdown: prepared,
+        options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+    ) else {
+        return nil
+    }
+    if let sentinel {
+        let needle = String(sentinel)
+        while let range = parsed.range(of: needle) {
+            parsed.removeSubrange(range)
+        }
+    }
+    return parsed
+}
+
+private func isCommonMarkPunctuation(_ s: UnicodeScalar) -> Bool {
+    let v = s.value
+    if v < 0x80 {
+        return (v >= 0x21 && v <= 0x2F)
+            || (v >= 0x3A && v <= 0x40)
+            || (v >= 0x5B && v <= 0x60)
+            || (v >= 0x7B && v <= 0x7E)
+    }
+    switch s.properties.generalCategory {
+    case .connectorPunctuation, .dashPunctuation, .openPunctuation, .closePunctuation,
+         .initialPunctuation, .finalPunctuation, .otherPunctuation:
+        return true
+    default:
+        return false
+    }
+}
+
+private func isCommonMarkWordLike(_ s: UnicodeScalar) -> Bool {
+    !s.properties.isWhitespace && !isCommonMarkPunctuation(s)
+}
+
+private func normalizeCjkEmphasisForCommonMark(_ input: String) -> (String, UnicodeScalar?) {
+    guard input.utf8.contains(0x2A) || input.utf8.contains(0x7E) else {
+        return (input, nil)
+    }
+    let candidates: [UnicodeScalar] = ["\u{2E31}", "\u{2E30}", "\u{2E2E}", "\u{2E3A}", "\u{2E3B}"]
+    guard let sentinel = candidates.first(where: { !input.unicodeScalars.contains($0) }) else {
+        return (input, nil)
+    }
+
+    let scalars = Array(input.unicodeScalars)
+    let n = scalars.count
+    var out: [UnicodeScalar] = []
+    out.reserveCapacity(n + 16)
+    var inserted = false
+    var i = 0
+
+    while i < n {
+        let s = scalars[i]
+
+        if s == "\\" && i + 1 < n {
+            out.append(s)
+            out.append(scalars[i + 1])
+            i += 2
+            continue
+        }
+
+        if s == "`" {
+            var tickEnd = i
+            while tickEnd < n && scalars[tickEnd] == "`" { tickEnd += 1 }
+            let tickLen = tickEnd - i
+            var j = tickEnd
+            var closeStart = -1
+            while j < n {
+                if scalars[j] == "`" {
+                    var k = j
+                    while k < n && scalars[k] == "`" { k += 1 }
+                    if k - j == tickLen {
+                        closeStart = j
+                        break
+                    }
+                    j = k
+                } else {
+                    j += 1
+                }
+            }
+            if closeStart >= 0 {
+                let endIdx = closeStart + tickLen
+                out.append(contentsOf: scalars[i..<endIdx])
+                i = endIdx
+            } else {
+                out.append(contentsOf: scalars[i..<tickEnd])
+                i = tickEnd
+            }
+            continue
+        }
+
+        if s == "<" {
+            var j = i + 1
+            var hasScheme = false
+            while j < n && scalars[j] != ">" && !scalars[j].properties.isWhitespace {
+                if scalars[j] == ":" { hasScheme = true }
+                j += 1
+            }
+            if hasScheme && j < n && scalars[j] == ">" {
+                out.append(contentsOf: scalars[i...j])
+                i = j + 1
+                continue
+            }
+        }
+
+        if s == "]" && i + 1 < n && scalars[i + 1] == "(" {
+            out.append("]")
+            out.append("(")
+            i += 2
+            var depth = 1
+            while i < n && depth > 0 {
+                let c = scalars[i]
+                if c == "\\" && i + 1 < n {
+                    out.append(c)
+                    out.append(scalars[i + 1])
+                    i += 2
+                    continue
+                }
+                if c == "(" { depth += 1 }
+                else if c == ")" { depth -= 1 }
+                out.append(c)
+                i += 1
+            }
+            continue
+        }
+
+        if s == "*" || s == "~" {
+            var runEnd = i
+            while runEnd < n && scalars[runEnd] == s { runEnd += 1 }
+            let runLen = runEnd - i
+            let validRun = (s == "*" && (1...3).contains(runLen)) || (s == "~" && runLen == 2)
+            if validRun {
+                let prev: UnicodeScalar? = i > 0 ? scalars[i - 1] : nil
+                let next: UnicodeScalar? = runEnd < n ? scalars[runEnd] : nil
+                let isSlashGlob = (s == "*" && runLen == 2) && (prev == "/" || prev == "\\" || next == "/" || next == "\\")
+                let isDotGlob = (s == "*" && runLen == 1) && (next == ".")
+
+                if !isSlashGlob && !isDotGlob, let p = prev, let nx = next {
+                    let hasNonAscii = p.value >= 0x80 || nx.value >= 0x80
+                    if hasNonAscii {
+                        if isCommonMarkWordLike(p) && isCommonMarkPunctuation(nx) {
+                            out.append(sentinel)
+                            out.append(contentsOf: scalars[i..<runEnd])
+                            inserted = true
+                            i = runEnd
+                            continue
+                        }
+                        if isCommonMarkPunctuation(p) && isCommonMarkWordLike(nx) {
+                            out.append(contentsOf: scalars[i..<runEnd])
+                            out.append(sentinel)
+                            inserted = true
+                            i = runEnd
+                            continue
+                        }
+                    }
+                }
+            }
+            out.append(contentsOf: scalars[i..<runEnd])
+            i = runEnd
+            continue
+        }
+
+        out.append(s)
+        i += 1
+    }
+
+    if !inserted { return (input, nil) }
+    var str = String()
+    str.unicodeScalars.append(contentsOf: out)
+    return (str, sentinel)
 }
 
 private enum MarkdownLineSegment {
@@ -580,6 +773,41 @@ private func splitMarkdownMediaSegments(_ line: String) -> [MarkdownLineSegment]
     return segments
 }
 
+private func parseMarkdownCodeFenceOpen(_ trimmed: String) -> (ch: Character, len: Int, lang: String)? {
+    guard let first = trimmed.first, first == "`" || first == "~" else { return nil }
+    let run = trimmed.prefix { $0 == first }
+    guard run.count >= 3 else { return nil }
+    let rest = String(trimmed.dropFirst(run.count)).trimmingCharacters(in: .whitespaces)
+    if first == "`" && rest.contains("`") { return nil }
+    return (first, run.count, rest)
+}
+
+private func isMarkdownCodeFenceClose(_ trimmed: String, fenceChar: Character, minLen: Int) -> Bool {
+    guard trimmed.first == fenceChar else { return false }
+    let run = trimmed.prefix { $0 == fenceChar }
+    return run.count >= minLen && trimmed.dropFirst(run.count).trimmingCharacters(in: .whitespaces).isEmpty
+}
+
+private func stripMarkdownTrailingHeadingHashes(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespaces)
+    var end = trimmed.endIndex
+    while end > trimmed.startIndex {
+        let prev = trimmed.index(before: end)
+        if trimmed[prev] == "#" {
+            end = prev
+        } else {
+            break
+        }
+    }
+    if end < trimmed.endIndex && end > trimmed.startIndex {
+        let prev = trimmed.index(before: end)
+        if trimmed[prev] == " " || trimmed[prev] == "\t" {
+            return String(trimmed[..<end]).trimmingCharacters(in: .whitespaces)
+        }
+    }
+    return trimmed
+}
+
 private func isHorizontalRuleLine(_ trimmed: String) -> Bool {
     let compact = trimmed.replacingOccurrences(of: " ", with: "")
     guard compact.count >= 3 else { return false }
@@ -591,15 +819,46 @@ private func isHorizontalRuleLine(_ trimmed: String) -> Bool {
 private func splitMarkdownTableRow(_ rawLine: String) -> [String] {
     var trimmed = rawLine.trimmingCharacters(in: .whitespaces)
     if trimmed.hasPrefix("|") { trimmed.removeFirst() }
-    if trimmed.hasSuffix("|") { trimmed.removeLast() }
-    return trimmed.components(separatedBy: "|").map {
-        $0.trimmingCharacters(in: .whitespaces)
+    if trimmed.hasSuffix("|") && !trimmed.hasSuffix("\\|") { trimmed.removeLast() }
+    var cells: [String] = []
+    var current = ""
+    var inInlineCode = false
+    var escaped = false
+    for ch in trimmed {
+        if escaped {
+            if ch == "|" {
+                current.append("|")
+            } else {
+                current.append("\\")
+                current.append(ch)
+            }
+            escaped = false
+            continue
+        }
+        if ch == "\\" && !inInlineCode {
+            escaped = true
+            continue
+        }
+        if ch == "`" {
+            inInlineCode.toggle()
+            current.append(ch)
+            continue
+        }
+        if ch == "|" && !inInlineCode {
+            cells.append(current.trimmingCharacters(in: .whitespaces))
+            current.removeAll(keepingCapacity: true)
+        } else {
+            current.append(ch)
+        }
     }
+    if escaped { current.append("\\") }
+    cells.append(current.trimmingCharacters(in: .whitespaces))
+    return cells
 }
 
 private func isMarkdownTableSeparator(_ rawLine: String) -> Bool {
     let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-    guard trimmed.contains("|") || trimmed.contains("-") else { return false }
+    guard trimmed.contains("|") && trimmed.contains("-") else { return false }
     let cells = splitMarkdownTableRow(trimmed)
     guard !cells.isEmpty else { return false }
     return cells.allSatisfy { cell in
@@ -627,16 +886,17 @@ private func leadingIndentLevel(for line: String) -> Int {
 private func isBlockBoundaryLine(_ line: String, nextLine: String?) -> Bool {
     let trimmed = line.trimmingCharacters(in: .whitespaces)
     if trimmed.isEmpty { return true }
-    if trimmed.hasPrefix("```") { return true }
+    if parseMarkdownCodeFenceOpen(trimmed) != nil { return true }
     if isHorizontalRuleLine(trimmed) { return true }
     let hashCount = trimmed.prefix { $0 == "#" }.count
     if (1...6).contains(hashCount), trimmed.dropFirst(hashCount).first == " " { return true }
     if trimmed.contains("|"), let nextLine, isMarkdownTableSeparator(nextLine) { return true }
     if trimmed.hasPrefix(">") { return true }
-    if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ")
+    if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ") || trimmed.hasPrefix("+ [ ] ")
         || trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ")
-        || trimmed.hasPrefix("* [x] ") || trimmed.hasPrefix("* [X] ") { return true }
-    if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") { return true }
+        || trimmed.hasPrefix("* [x] ") || trimmed.hasPrefix("* [X] ")
+        || trimmed.hasPrefix("+ [x] ") || trimmed.hasPrefix("+ [X] ") { return true }
+    if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") { return true }
     if let dotRange = trimmed.range(of: ". "),
        dotRange.lowerBound > trimmed.startIndex,
        trimmed[..<dotRange.lowerBound].allSatisfy(\.isNumber) { return true }
@@ -659,16 +919,15 @@ private func parseMarkdownBlocks(_ source: String) -> [MarkdownBlock] {
         let indent = leadingIndentLevel(for: line)
         idSeq += 1
 
-        if trimmed.hasPrefix("```") {
-            let lang = String(trimmed.dropFirst(3)).trimmingCharacters(in: .whitespaces)
+        if let fence = parseMarkdownCodeFenceOpen(trimmed) {
             var codeLines: [String] = []
             i += 1
-            while i < lines.count && !lines[i].trimmingCharacters(in: .whitespaces).hasPrefix("```") {
+            while i < lines.count && !isMarkdownCodeFenceClose(lines[i].trimmingCharacters(in: .whitespaces), fenceChar: fence.ch, minLen: fence.len) {
                 codeLines.append(lines[i])
                 i += 1
             }
             if i < lines.count { i += 1 }
-            blocks.append(.code(id: idSeq, language: lang.isEmpty ? nil : lang, code: codeLines.joined(separator: "\n")))
+            blocks.append(.code(id: idSeq, language: fence.lang.isEmpty ? nil : fence.lang, code: codeLines.joined(separator: "\n")))
             continue
         }
 
@@ -687,8 +946,10 @@ private func parseMarkdownBlocks(_ source: String) -> [MarkdownBlock] {
         let hashCount = trimmed.prefix { $0 == "#" }.count
         if (1...6).contains(hashCount),
            trimmed.dropFirst(hashCount).first == " " {
-            let clean = String(trimmed.dropFirst(hashCount + 1)).trimmingCharacters(in: .whitespaces)
-            blocks.append(.heading(id: idSeq, level: hashCount, text: clean))
+            let clean = stripMarkdownTrailingHeadingHashes(String(trimmed.dropFirst(hashCount + 1)))
+            if !clean.isEmpty {
+                blocks.append(.heading(id: idSeq, level: hashCount, text: clean))
+            }
             i += 1
             continue
         }
@@ -727,9 +988,9 @@ private func parseMarkdownBlocks(_ source: String) -> [MarkdownBlock] {
             continue
         }
 
-        // Checklist item: - [ ] / - [x] / - [X] / * [ ] / * [x]
+        // Checklist item: - [ ] / - [x] / - [X] / * [ ] / * [x] / + [ ] / + [x]
         if let bodyAfterPrefix: String = {
-            if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ") { return String(trimmed.dropFirst(6)) }
+            if trimmed.hasPrefix("- [ ] ") || trimmed.hasPrefix("* [ ] ") || trimmed.hasPrefix("+ [ ] ") { return String(trimmed.dropFirst(6)) }
             return nil
         }() {
             blocks.append(.checklist(id: idSeq, checked: false, text: bodyAfterPrefix, indent: indent))
@@ -738,7 +999,8 @@ private func parseMarkdownBlocks(_ source: String) -> [MarkdownBlock] {
         }
         if let bodyAfterPrefix: String = {
             if trimmed.hasPrefix("- [x] ") || trimmed.hasPrefix("- [X] ")
-                || trimmed.hasPrefix("* [x] ") || trimmed.hasPrefix("* [X] ") {
+                || trimmed.hasPrefix("* [x] ") || trimmed.hasPrefix("* [X] ")
+                || trimmed.hasPrefix("+ [x] ") || trimmed.hasPrefix("+ [X] ") {
                 return String(trimmed.dropFirst(6))
             }
             return nil
@@ -748,7 +1010,7 @@ private func parseMarkdownBlocks(_ source: String) -> [MarkdownBlock] {
             continue
         }
 
-        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+        if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") || trimmed.hasPrefix("+ ") {
             let itemBody = String(trimmed.dropFirst(2))
             if itemBody.contains("![") && itemBody.contains("](") {
                 let segs = splitMarkdownMediaSegments(itemBody)
@@ -813,7 +1075,12 @@ private func parseMarkdownBlocks(_ source: String) -> [MarkdownBlock] {
                 paraLines.append(lines[i])
                 i += 1
             }
-            blocks.append(.paragraph(id: idSeq, text: paraLines.joined(separator: "\n")))
+            let paraJoined = sanitizeRunawayInlineURLsInProse(paraLines.joined(separator: "\n"))
+            let pieces = splitOversizedProsePieces(paraJoined, maxChars: 2_400)
+            for (pIdx, piece) in pieces.enumerated() {
+                if pIdx > 0 { idSeq += 1 }
+                blocks.append(.paragraph(id: idSeq, text: piece))
+            }
         }
     }
 
@@ -1174,6 +1441,19 @@ private func autolinkBareURLsUTF8(_ buf: UnsafeBufferPointer<UInt8>, original: S
                     break
                 }
             }
+            if end - i > 2_048 {
+                flushRangeToOut(i)
+                var cut = min(end, i + 120)
+                while cut > i && (buf[cut] & 0xC0) == 0x80 {
+                    cut -= 1
+                }
+                if cut <= i { cut = min(end, i + 120) }
+                out.append(contentsOf: buf[i..<cut])
+                out.append(contentsOf: [0xE2, 0x80, 0xA6]) // "…"
+                copiedUpTo = end
+                i = end
+                continue
+            }
             if end - i > 4 {
                 flushRangeToOut(i)
                 out.append(0x5B)
@@ -1201,13 +1481,251 @@ private func autolinkBareURLsUTF8(_ buf: UnsafeBufferPointer<UInt8>, original: S
     return String(decoding: out, as: UTF8.self)
 }
 
-internal func autolinkBareURLs(_ raw: String) -> String {
-    guard !raw.isEmpty else { return raw }
-    if let fast = raw.utf8.withContiguousStorageIfAvailable({ autolinkBareURLsUTF8($0, original: raw) }) {
+private let maxInlineProseURLBytes = 2_048
+private let truncatedRunawayURLPrefixBytes = 120
+
+private func sanitizeRunawayInlineURLsUTF8(_ buf: UnsafeBufferPointer<UInt8>, original: String) -> String {
+    let n = buf.count
+    guard n > maxInlineProseURLBytes else { return original }
+    guard containsBareURLCandidateUTF8(buf) else { return original }
+
+    var out: [UInt8] = []
+    var copiedUpTo = 0
+    var didRewrite = false
+    var i = 0
+
+    @inline(__always)
+    func matchHTTP(_ idx: Int) -> Int {
+        guard idx + 7 <= n else { return 0 }
+        guard (buf[idx] | 0x20) == 0x68,
+              (buf[idx + 1] | 0x20) == 0x74,
+              (buf[idx + 2] | 0x20) == 0x74,
+              (buf[idx + 3] | 0x20) == 0x70 else {
+            return 0
+        }
+        if buf[idx + 4] == 0x3A, buf[idx + 5] == 0x2F, buf[idx + 6] == 0x2F {
+            return 7
+        }
+        if idx + 8 <= n,
+           (buf[idx + 4] | 0x20) == 0x73,
+           buf[idx + 5] == 0x3A, buf[idx + 6] == 0x2F, buf[idx + 7] == 0x2F {
+            return 8
+        }
+        return 0
+    }
+
+    @inline(__always)
+    func flushTo(_ upto: Int) {
+        if !didRewrite {
+            out.reserveCapacity(max(64, n / 4))
+            didRewrite = true
+        }
+        if copiedUpTo < upto {
+            out.append(contentsOf: buf[copiedUpTo..<upto])
+        }
+    }
+
+    @inline(__always)
+    func appendTruncatedPrefix(_ start: Int, _ end: Int) {
+        var cut = min(end, start + truncatedRunawayURLPrefixBytes)
+        while cut > start && (buf[cut] & 0xC0) == 0x80 {
+            cut -= 1
+        }
+        if cut <= start { cut = min(end, start + truncatedRunawayURLPrefixBytes) }
+        out.append(contentsOf: buf[start..<cut])
+        out.append(contentsOf: [0xE2, 0x80, 0xA6]) // "…"
+    }
+
+    func scanURLToken(_ start: Int, inMarkdownParens: Bool) -> (urlEnd: Int, afterTok: Int) {
+        var k = start
+        var parenDepth = 0
+        while k < n {
+            let c = buf[k]
+            if c <= 0x20 || c == 0x3C || c == 0x3E || c == 0x22 || c == 0x27 || c == 0x60 {
+                break
+            }
+            if c >= 0xE3 {
+                break
+            }
+            if c == 0x28 {
+                parenDepth += 1
+            } else if c == 0x29 {
+                if parenDepth == 0 {
+                    return inMarkdownParens ? (k, k + 1) : (k, k)
+                }
+                parenDepth -= 1
+            }
+            k += 1
+        }
+        return (k, k)
+    }
+
+    while i < n {
+        let b = buf[i]
+        if b == 0x5B || (b == 0x21 && i + 1 < n && buf[i + 1] == 0x5B) {
+            let bStart = (b == 0x21) ? i + 1 : i
+            let maxLblEnd = min(n, bStart + 1 + 240)
+            var closeBracket = -1
+            var j = bStart + 1
+            while j < maxLblEnd {
+                let cj = buf[j]
+                if cj == 0x0A || cj == 0x0D { break }
+                if cj == 0x5C && j + 1 < maxLblEnd { j += 2; continue }
+                if cj == 0x5D { closeBracket = j; break }
+                j += 1
+            }
+            if closeBracket > bStart && closeBracket + 1 < n && buf[closeBracket + 1] == 0x28 {
+                var uStart = closeBracket + 2
+                while uStart < n && (buf[uStart] == 0x20 || buf[uStart] == 0x09) { uStart += 1 }
+                var angleWrapped = false
+                if uStart < n && buf[uStart] == 0x3C {
+                    angleWrapped = true
+                    uStart += 1
+                }
+                if matchHTTP(uStart) > 0 {
+                    var (urlEnd, afterTok) = scanURLToken(uStart, inMarkdownParens: !angleWrapped)
+                    if angleWrapped && afterTok < n && buf[afterTok] == 0x3E {
+                        afterTok += 1
+                        while afterTok < n && (buf[afterTok] == 0x20 || buf[afterTok] == 0x09) { afterTok += 1 }
+                        if afterTok < n && buf[afterTok] == 0x29 { afterTok += 1 }
+                    }
+                    if urlEnd - uStart > maxInlineProseURLBytes {
+                        flushTo(i)
+                        var ls = bStart + 1
+                        var le = closeBracket
+                        while ls < le && (buf[ls] == 0x20 || buf[ls] == 0x09) { ls += 1 }
+                        while le > ls && (buf[le - 1] == 0x20 || buf[le - 1] == 0x09) { le -= 1 }
+                        if ls < le {
+                            out.append(contentsOf: buf[ls..<le])
+                        } else {
+                            appendTruncatedPrefix(uStart, urlEnd)
+                        }
+                        copiedUpTo = afterTok
+                        i = afterTok
+                        continue
+                    }
+                    _ = urlEnd
+                }
+            }
+        }
+
+        let angleOpen = (b == 0x3C && i + 1 < n && matchHTTP(i + 1) > 0)
+        let directHTTP = !angleOpen && matchHTTP(i) > 0 && (
+            i == 0 || !(
+                (buf[i - 1] >= 0x41 && buf[i - 1] <= 0x5A)
+                    || (buf[i - 1] >= 0x61 && buf[i - 1] <= 0x7A)
+                    || (buf[i - 1] >= 0x30 && buf[i - 1] <= 0x39)
+                    || buf[i - 1] == 0x5F || buf[i - 1] == 0x2F || buf[i - 1] == 0x40
+            )
+        )
+        if angleOpen || directHTTP {
+            let uStart = angleOpen ? (i + 1) : i
+            let (urlEnd, _) = scanURLToken(uStart, inMarkdownParens: false)
+            var afterTok = urlEnd
+            if angleOpen && afterTok < n && buf[afterTok] == 0x3E { afterTok += 1 }
+            if urlEnd - uStart > maxInlineProseURLBytes {
+                flushTo(i)
+                appendTruncatedPrefix(uStart, urlEnd)
+                copiedUpTo = afterTok
+                i = afterTok
+                continue
+            }
+        }
+        i += 1
+    }
+
+    guard didRewrite else { return original }
+    if copiedUpTo < n {
+        out.append(contentsOf: buf[copiedUpTo..<n])
+    }
+    return String(decoding: out, as: UTF8.self)
+}
+
+internal func sanitizeRunawayInlineURLsInProse(_ raw: String) -> String {
+    guard raw.utf8.count > maxInlineProseURLBytes else { return raw }
+    if let fast = raw.utf8.withContiguousStorageIfAvailable({ sanitizeRunawayInlineURLsUTF8($0, original: raw) }) {
         return fast
     }
     var copy = raw
-    return copy.withUTF8 { autolinkBareURLsUTF8($0, original: raw) }
+    return copy.withUTF8 { sanitizeRunawayInlineURLsUTF8($0, original: raw) }
+}
+
+internal func sanitizeRunawayMarkdownURLs(_ raw: String) -> String {
+    guard raw.utf8.count > maxInlineProseURLBytes else { return raw }
+    guard raw.contains("://") || raw.contains("HTTP") || raw.contains("http") else { return raw }
+    var lines = raw.components(separatedBy: "\n")
+    var inFence = false
+    var changed = false
+    for idx in lines.indices {
+        let trimmed = lines[idx].trimmingCharacters(in: .whitespaces)
+        if trimmed.hasPrefix("```") || trimmed.hasPrefix("~~~") {
+            inFence.toggle()
+            continue
+        }
+        if inFence || lines[idx].utf8.count <= maxInlineProseURLBytes {
+            continue
+        }
+        let cleaned = sanitizeRunawayInlineURLsInProse(lines[idx])
+        if cleaned != lines[idx] {
+            lines[idx] = cleaned
+            changed = true
+        }
+    }
+    return changed ? lines.joined(separator: "\n") : raw
+}
+
+private func splitOversizedProsePieces(_ raw: String, maxChars: Int) -> [String] {
+    guard maxChars > 0, raw.count > maxChars else { return [raw] }
+    var out: [String] = []
+    var cursor = raw.startIndex
+    let end = raw.endIndex
+    while cursor < end {
+        guard let hardLimit = raw.index(cursor, offsetBy: maxChars, limitedBy: end) else {
+            let tail = String(raw[cursor...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !tail.isEmpty { out.append(tail) }
+            break
+        }
+        let minBreak = raw.index(cursor, offsetBy: (maxChars * 2) / 3, limitedBy: hardLimit) ?? cursor
+        var splitAt: String.Index? = nil
+        var probe = hardLimit
+        while probe > minBreak {
+            let prev = raw.index(before: probe)
+            if raw[prev] == "\n" {
+                splitAt = prev
+                break
+            }
+            probe = prev
+        }
+        if splitAt == nil {
+            probe = hardLimit
+            while probe > minBreak {
+                let prev = raw.index(before: probe)
+                if raw[prev].isWhitespace {
+                    splitAt = prev
+                    break
+                }
+                probe = prev
+            }
+        }
+        let cut = splitAt ?? hardLimit
+        let piece = String(raw[cursor..<cut]).trimmingCharacters(in: .whitespacesAndNewlines)
+        if !piece.isEmpty { out.append(piece) }
+        cursor = cut
+        while cursor < end && (raw[cursor] == " " || raw[cursor] == "\n" || raw[cursor] == "\t") {
+            cursor = raw.index(after: cursor)
+        }
+    }
+    return out.isEmpty ? [raw] : out
+}
+
+internal func autolinkBareURLs(_ raw: String) -> String {
+    guard !raw.isEmpty else { return raw }
+    let sanitized = sanitizeRunawayInlineURLsInProse(raw)
+    if let fast = sanitized.utf8.withContiguousStorageIfAvailable({ autolinkBareURLsUTF8($0, original: sanitized) }) {
+        return fast
+    }
+    var copy = sanitized
+    return copy.withUTF8 { autolinkBareURLsUTF8($0, original: sanitized) }
 }
 
 private func buildAppKitInlineFromParsed(
@@ -1218,13 +1736,15 @@ private func buildAppKitInlineFromParsed(
     accent: Color,
     isDark: Bool,
     defaultWeight: NSFont.Weight = .regular,
-    lineSpacing: CGFloat = 6,
+    lineSpacing: CGFloat = 5,
     strikethroughAll: Bool = false,
     highlightQuery: String = ""
 ) -> NSAttributedString {
     let nsBaseColor = NSColor(baseColor)
     let nsAccent = NSColor(accent)
+    let baseFont = NSFont.systemFont(ofSize: fontSize, weight: defaultWeight)
     let para = NSMutableParagraphStyle()
+    para.minimumLineHeight = baseFont.ascender - baseFont.descender + max(0, baseFont.leading)
     para.lineSpacing = lineSpacing
     para.lineBreakMode = .byWordWrapping
 
@@ -1320,8 +1840,9 @@ private func cachedBuildStyledEntry(
         return hit
     }
 
-    let prepared = autolinkBareURLs(raw)
-    let parsed = (try? AttributedString(markdown: prepared, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace)))
+    let withBreaks = NotificationTextSanitizer.replaceInlineHtmlBreaksOutsideCode(raw)
+    let prepared = autolinkBareURLs(withBreaks)
+    let parsed = parseInlineMarkdownPreservingCjkEmphasis(prepared)
 
     var finalAttr = parsed ?? AttributedString(raw)
     var hasLinks = false
@@ -1449,17 +1970,24 @@ private func cachedBuildProseRunEntry(
     var totalChars = 0
     var anyLinks = false
     var prevWasList = false
+    var prevSwiftFontSize = bodySize
+    var prevSwiftWeight: Font.Weight = .regular
     let lastItemIndex = items.count - 1
     for (idx, item) in items.enumerated() {
         let itemAllowWrite = allowCacheWrite || idx < lastItemIndex
         let curIsList: Bool
         if case .listItem = item { curIsList = true } else { curIsList = false }
         if idx > 0 {
-            let sepStr = (prevWasList && curIsList) ? "\n" : "\n\n"
-            var sep = AttributedString(sepStr)
-            sep.font = .system(size: max(13, bodySize - 1))
-            combined.append(sep)
-            totalChars += sepStr.utf8.count
+            var termNl = AttributedString("\n")
+            termNl.font = .system(size: prevSwiftFontSize, weight: prevSwiftWeight)
+            combined.append(termNl)
+            totalChars += 1
+            if !(prevWasList && curIsList) {
+                var gapNl = AttributedString("\n")
+                gapNl.font = .system(size: max(13, bodySize - 1))
+                combined.append(gapNl)
+                totalChars += 1
+            }
         }
         switch item {
         case .heading(let level, let text):
@@ -1480,6 +2008,8 @@ private func cachedBuildProseRunEntry(
             if e.hasLinks { anyLinks = true }
             itemEntries.append(e)
             combined.append(e.swiftAttr)
+            prevSwiftFontSize = hFont
+            prevSwiftWeight = hWeight
         case .paragraph(let text):
             totalChars += text.utf8.count
             let e = cachedBuildStyledEntry(
@@ -1496,6 +2026,8 @@ private func cachedBuildProseRunEntry(
             if e.hasLinks { anyLinks = true }
             itemEntries.append(e)
             combined.append(e.swiftAttr)
+            prevSwiftFontSize = bodySize
+            prevSwiftWeight = .regular
         case .listItem(let bullet, let text, let indent):
             let indentPad = indent > 0 ? String(repeating: "    ", count: indent) : ""
             totalChars += indentPad.utf8.count + bullet.utf8.count + text.utf8.count + 2
@@ -1517,6 +2049,8 @@ private func cachedBuildProseRunEntry(
             if e.hasLinks { anyLinks = true }
             itemEntries.append(e)
             combined.append(e.swiftAttr)
+            prevSwiftFontSize = bodySize
+            prevSwiftWeight = .regular
         }
         prevWasList = curIsList
     }
@@ -1524,28 +2058,47 @@ private func cachedBuildProseRunEntry(
     let appKitCombined: NSAttributedString?
     if anyLinks {
         let nsCombined = NSMutableAttributedString()
+        let bodyNSFont = NSFont.systemFont(ofSize: bodySize, weight: .regular)
         let para = NSMutableParagraphStyle()
+        para.minimumLineHeight = bodyNSFont.ascender - bodyNSFont.descender + max(0, bodyNSFont.leading)
         para.lineSpacing = 6
         para.lineBreakMode = .byWordWrapping
+        let gapFont = NSFont.systemFont(ofSize: max(13, bodySize - 1))
+        let gapPara = NSMutableParagraphStyle()
+        gapPara.minimumLineHeight = gapFont.ascender - gapFont.descender + max(0, gapFont.leading)
+        gapPara.lineSpacing = 6
+        gapPara.lineBreakMode = .byWordWrapping
         var nsPrevWasList = false
+        var nsPrevFont = bodyNSFont
+        var nsPrevPara: NSParagraphStyle = para
         for (idx, item) in items.enumerated() {
             let curIsList: Bool
             if case .listItem = item { curIsList = true } else { curIsList = false }
             if idx > 0 {
-                let sepStr = (nsPrevWasList && curIsList) ? "\n" : "\n\n"
-                nsCombined.append(NSAttributedString(string: sepStr, attributes: [
-                    .font: NSFont.systemFont(ofSize: max(13, bodySize - 1)),
-                    .paragraphStyle: para
+                nsCombined.append(NSAttributedString(string: "\n", attributes: [
+                    .font: nsPrevFont,
+                    .paragraphStyle: nsPrevPara
                 ]))
+                if !(nsPrevWasList && curIsList) {
+                    nsCombined.append(NSAttributedString(string: "\n", attributes: [
+                        .font: gapFont,
+                        .paragraphStyle: gapPara
+                    ]))
+                }
             }
             let cachedItemNS = itemEntries[idx].appKitAttr
             switch item {
             case .heading(let level, let text):
+                let hFont = markdownHeadingFontSize(level: level, bodySize: bodySize)
+                let hWeight: NSFont.Weight = level <= 2 ? .bold : .semibold
+                let headingNSFont = NSFont.systemFont(ofSize: hFont, weight: hWeight)
+                let headingPara = NSMutableParagraphStyle()
+                headingPara.minimumLineHeight = headingNSFont.ascender - headingNSFont.descender + max(0, headingNSFont.leading)
+                headingPara.lineSpacing = 5
+                headingPara.lineBreakMode = .byWordWrapping
                 if let cachedItemNS {
                     nsCombined.append(cachedItemNS)
                 } else {
-                    let hFont = markdownHeadingFontSize(level: level, bodySize: bodySize)
-                    let hWeight: NSFont.Weight = level <= 2 ? .bold : .semibold
                     nsCombined.append(buildAppKitInlineFromParsed(
                         parsed: itemEntries[idx].swiftAttr,
                         raw: text,
@@ -1557,6 +2110,8 @@ private func cachedBuildProseRunEntry(
                         highlightQuery: normalizedQuery
                     ))
                 }
+                nsPrevFont = headingNSFont
+                nsPrevPara = headingPara
             case .paragraph(let text):
                 if let cachedItemNS {
                     nsCombined.append(cachedItemNS)
@@ -1572,6 +2127,8 @@ private func cachedBuildProseRunEntry(
                         highlightQuery: normalizedQuery
                     ))
                 }
+                nsPrevFont = bodyNSFont
+                nsPrevPara = para
             case .listItem(let bullet, let text, let indent):
                 let indentPad = indent > 0 ? String(repeating: "    ", count: indent) : ""
                 nsCombined.append(NSAttributedString(string: "\(indentPad)\(bullet)  ", attributes: [
@@ -1593,6 +2150,8 @@ private func cachedBuildProseRunEntry(
                         highlightQuery: normalizedQuery
                     ))
                 }
+                nsPrevFont = bodyNSFont
+                nsPrevPara = para
             }
             nsPrevWasList = curIsList
         }
@@ -1670,16 +2229,20 @@ private final class MarkdownBlockCache: @unchecked Sendable {
 
 private func findLastStableBlockSplit(_ raw: String) -> String.Index? {
     guard raw.utf8.count > 360 else { return nil }
-    var inFence = false
+    var openFence: (ch: Character, len: Int)? = nil
     var lastSplit: String.Index? = nil
     var idx = raw.startIndex
     while idx < raw.endIndex {
         let lineEnd = raw[idx...].firstIndex(of: "\n") ?? raw.endIndex
         let line = raw[idx..<lineEnd]
         let trimmed = line.trimmingCharacters(in: .whitespaces)
-        if trimmed.hasPrefix("```") {
-            inFence.toggle()
-        } else if !inFence && trimmed.isEmpty && lineEnd < raw.endIndex {
+        if let cur = openFence {
+            if isMarkdownCodeFenceClose(trimmed, fenceChar: cur.ch, minLen: cur.len) {
+                openFence = nil
+            }
+        } else if let opened = parseMarkdownCodeFenceOpen(trimmed) {
+            openFence = (opened.ch, opened.len)
+        } else if trimmed.isEmpty && lineEnd < raw.endIndex {
             lastSplit = raw.index(after: lineEnd)
         }
         if lineEnd == raw.endIndex { break }
@@ -1991,7 +2554,7 @@ private struct MiloSelectableLinkTextView: NSViewRepresentable {
         tv.importsGraphics = false
         tv.isAutomaticLinkDetectionEnabled = false
         tv.isAutomaticDataDetectionEnabled = false
-        tv.textContainerInset = .zero
+        tv.textContainerInset = NSSize(width: 0, height: 1.5)
         tv.textContainer?.lineFragmentPadding = 0
         tv.textContainer?.widthTracksTextView = true
         tv.isVerticallyResizable = false
@@ -2022,7 +2585,15 @@ private struct MiloSelectableLinkTextView: NSViewRepresentable {
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: MiloLinkNSTextView, context: Context) -> CGSize? {
-        let targetWidth = max(40, proposal.width ?? 560)
+        // Synchronize textStorage before measuring because SwiftUI queries sizeThatFits before updateNSView
+        // during streaming mutations; measuring stale textStorage collapses/clips multi-line link paragraphs.
+        if context.coordinator.lastRendered !== attributed && context.coordinator.lastRendered?.isEqual(to: attributed) != true {
+            nsView.textStorage?.setAttributedString(attributed)
+            context.coordinator.lastRendered = attributed
+            nsView.window?.invalidateCursorRects(for: nsView)
+        }
+        let hasExplicitWidth = (proposal.width != nil)
+        let targetWidth = max(40, proposal.width ?? 10_000)
         guard let tc = nsView.textContainer, let lm = nsView.layoutManager else { return nil }
         let prevTracks = tc.widthTracksTextView
         tc.widthTracksTextView = false
@@ -2038,14 +2609,15 @@ private struct MiloSelectableLinkTextView: NSViewRepresentable {
                 maxLineWidth = lineUsedRect.maxX
             }
         }
-        let fittedWidth = min(targetWidth, max(18, ceil(maxLineWidth > 0 ? maxLineWidth : used.width) + 1))
+        let tightWidth = max(18, ceil(maxLineWidth > 0 ? maxLineWidth : used.width) + 1)
+        let fittedWidth = hasExplicitWidth ? min(targetWidth, tightWidth) : tightWidth
         tc.containerSize = NSSize(width: fittedWidth, height: .greatestFiniteMagnitude)
         tc.widthTracksTextView = prevTracks
-        return CGSize(width: fittedWidth, height: max(18, ceil(used.height)))
+        return CGSize(width: fittedWidth, height: max(18, ceil(used.height + nsView.textContainerInset.height * 2)))
     }
 }
 
-private extension View {
+extension View {
     @ViewBuilder
     func miloSelectable(_ enabled: Bool) -> some View {
         if enabled {
@@ -2065,10 +2637,36 @@ private struct CodeBlockView: View {
     let isDark: Bool
     let selectionEnabled: Bool
     let allowCacheWrite: Bool
+    let isStreaming: Bool
+    let streamKey: String?
     let onCopy: ((String) -> Void)?
 
     @State private var copied = false
     @State private var resetTask: Task<Void, Never>?
+
+    init(
+        code: String,
+        language: String?,
+        wrap: Bool,
+        fontScale: ChatFontScale,
+        isDark: Bool,
+        selectionEnabled: Bool,
+        allowCacheWrite: Bool,
+        isStreaming: Bool = false,
+        streamKey: String? = nil,
+        onCopy: ((String) -> Void)?
+    ) {
+        self.code = code
+        self.language = language
+        self.wrap = wrap
+        self.fontScale = fontScale
+        self.isDark = isDark
+        self.selectionEnabled = selectionEnabled
+        self.allowCacheWrite = allowCacheWrite
+        self.isStreaming = isStreaming
+        self.streamKey = streamKey
+        self.onCopy = onCopy
+    }
 
     private var codeFontSize: CGFloat {
         switch fontScale {
@@ -2123,19 +2721,46 @@ private struct CodeBlockView: View {
                 Rectangle().fill(Color.white.opacity(0.08)).frame(height: 1)
             }
 
+            let useInkDissolve = isStreaming || (streamKey.map { MiloStreamingInkRegistry.shared.hasActiveWaves(for: $0) } ?? false)
             Group {
                 if wrap {
-                    Text(codeEntry.highlighted)
-                        .lineSpacing(3)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .fixedSize(horizontal: false, vertical: true)
-                        .miloSelectable(selectionEnabled)
-                } else {
-                    ScrollView(.horizontal, showsIndicators: true) {
+                    if useInkDissolve {
+                        MiloStreamingInkTextView(
+                            attributed: codeEntry.highlighted,
+                            plainText: code,
+                            baseColor: palette.codeText,
+                            lineSpacing: 3,
+                            fixedHorizontal: false,
+                            fillMaxWidth: true,
+                            selectionEnabled: selectionEnabled,
+                            streamKey: streamKey
+                        )
+                    } else {
                         Text(codeEntry.highlighted)
                             .lineSpacing(3)
-                            .fixedSize(horizontal: true, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
                             .miloSelectable(selectionEnabled)
+                    }
+                } else {
+                    ScrollView(.horizontal, showsIndicators: true) {
+                        if useInkDissolve {
+                            MiloStreamingInkTextView(
+                                attributed: codeEntry.highlighted,
+                                plainText: code,
+                                baseColor: palette.codeText,
+                                lineSpacing: 3,
+                                fixedHorizontal: true,
+                                fillMaxWidth: false,
+                                selectionEnabled: selectionEnabled,
+                                streamKey: streamKey
+                            )
+                        } else {
+                            Text(codeEntry.highlighted)
+                                .lineSpacing(3)
+                                .fixedSize(horizontal: true, vertical: true)
+                                .miloSelectable(selectionEnabled)
+                        }
                     }
                 }
             }
@@ -2146,6 +2771,7 @@ private struct CodeBlockView: View {
             RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
                 .stroke(Color.white.opacity(0.08), lineWidth: 1)
         )
+        .modifier(MiloStreamingBlockRevealModifier(isDynamicallyStreaming: isStreaming))
         .onDisappear {
             resetTask?.cancel()
             resetTask = nil
@@ -2168,6 +2794,7 @@ public struct MarkdownContentView: View, Equatable {
     public let isDark: Bool?
     public let selectionEnabled: Bool
     public let isStreaming: Bool
+    public let streamId: String?
     public let onCopyCode: ((String) -> Void)?
 
     public init(
@@ -2183,6 +2810,7 @@ public struct MarkdownContentView: View, Equatable {
         isDark: Bool? = nil,
         selectionEnabled: Bool = true,
         isStreaming: Bool = false,
+        streamId: String? = nil,
         onCopyCode: ((String) -> Void)? = nil
     ) {
         self.text = text
@@ -2197,6 +2825,7 @@ public struct MarkdownContentView: View, Equatable {
         self.isDark = isDark
         self.selectionEnabled = selectionEnabled
         self.isStreaming = isStreaming
+        self.streamId = streamId
         self.onCopyCode = onCopyCode
     }
 
@@ -2213,6 +2842,17 @@ public struct MarkdownContentView: View, Equatable {
             && lhs.isDark == rhs.isDark
             && lhs.selectionEnabled == rhs.selectionEnabled
             && lhs.isStreaming == rhs.isStreaming
+            && lhs.streamId == rhs.streamId
+    }
+
+    private func tableRowBackground(rowIndex: Int, isDark: Bool) -> Color {
+        if rowIndex == 0 {
+            return palette.bgElevated.opacity(isDark ? 0.82 : 0.76)
+        }
+        if rowIndex % 2 == 0 {
+            return palette.bgElevated.opacity(isDark ? 0.28 : 0.36)
+        }
+        return Color.clear
     }
 
     @ViewBuilder
@@ -2228,10 +2868,26 @@ public struct MarkdownContentView: View, Equatable {
         let surfaceAccentHex = palette.accentHex
         let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
         let compactFit = colCount <= 3
-        let cellFontSize = max(MiloTypography.sm, bodySize - 1)
+        let cellFontSize = max(MiloTypography.sm, bodySize - 0.5)
+        let totalRows = 1 + rows.count
+        let fingerprint = DesktopMarkdownTableLayout.fingerprint(
+            headers: headers,
+            rows: rows,
+            bodySize: bodySize,
+            highlightQuery: highlightQuery
+        )
 
-        Grid(alignment: .topLeading, horizontalSpacing: 0, verticalSpacing: 0) {
-            GridRow {
+        if colCount > 0 {
+            DesktopMarkdownTableLayout(
+                rowCount: totalRows,
+                colCount: colCount,
+                fitContainerWidth: compactFit,
+                contentFingerprint: fingerprint
+            ) {
+                ForEach(0..<totalRows, id: \.self) { rIdx in
+                    Rectangle()
+                        .fill(tableRowBackground(rowIndex: rIdx, isDark: effectiveDark))
+                }
                 ForEach(0..<colCount, id: \.self) { cIdx in
                     let h = cIdx < headers.count ? headers[cIdx] : ""
                     buildStyledText(
@@ -2244,64 +2900,56 @@ public struct MarkdownContentView: View, Equatable {
                         highlightQuery: highlightQuery
                     )
                     .fontWeight(.semibold)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .frame(
-                        minWidth: compactFit ? 72 : 112,
-                        maxWidth: compactFit ? .infinity : 260,
-                        alignment: .leading
+                    .lineSpacing(4)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .miloSelectable(selectionEnabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 11)
+                }
+                ForEach(0..<(rows.count * colCount), id: \.self) { flatIdx in
+                    let rIdx = flatIdx / colCount
+                    let cIdx = flatIdx % colCount
+                    let row = rows[rIdx]
+                    let cell = cIdx < row.count ? row[cIdx] : ""
+                    buildStyledText(
+                        cell,
+                        baseColor: palette.textPrimary.opacity(0.92),
+                        fontSize: cellFontSize,
+                        accent: surfaceAccent,
+                        accentHex: surfaceAccentHex,
+                        isDark: effectiveDark,
+                        highlightQuery: highlightQuery
                     )
-                    if cIdx < colCount - 1 {
+                    .lineSpacing(4)
+                    .multilineTextAlignment(.leading)
+                    .lineLimit(nil)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .miloSelectable(selectionEnabled)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10.5)
+                }
+                if totalRows > 1 {
+                    ForEach(1..<totalRows, id: \.self) { rIdx in
+                        Rectangle()
+                            .fill(rIdx == 1 ? palette.borderStrong : palette.border)
+                    }
+                }
+                if colCount > 1 {
+                    ForEach(1..<colCount, id: \.self) { _ in
                         Rectangle()
                             .fill(palette.border)
-                            .frame(width: 1)
-                            .gridCellUnsizedAxes([.vertical])
                     }
                 }
             }
-            .background(palette.bgElevated)
-
-            ForEach(Array(rows.enumerated()), id: \.offset) { rIdx, row in
-                Rectangle()
-                    .fill(palette.border)
-                    .frame(height: 1)
-                    .gridCellUnsizedAxes([.horizontal])
-                GridRow {
-                    ForEach(0..<colCount, id: \.self) { cIdx in
-                        let cell = cIdx < row.count ? row[cIdx] : ""
-                        buildStyledText(
-                            cell,
-                            baseColor: palette.textSecondary,
-                            fontSize: cellFontSize,
-                            accent: surfaceAccent,
-                            accentHex: surfaceAccentHex,
-                            isDark: effectiveDark,
-                            highlightQuery: highlightQuery
-                        )
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .frame(
-                            minWidth: compactFit ? 72 : 112,
-                            maxWidth: compactFit ? .infinity : 260,
-                            alignment: .leading
-                        )
-                        if cIdx < colCount - 1 {
-                            Rectangle()
-                                .fill(palette.border)
-                                .frame(width: 1)
-                                .gridCellUnsizedAxes([.vertical])
-                        }
-                    }
-                }
-                .background(rIdx % 2 == 1 ? palette.bgElevated.opacity(0.45) : palette.bgSurface.opacity(0.55))
-            }
+            .background(palette.bgSurface)
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .circular)
+                    .stroke(palette.borderStrong, lineWidth: 1)
+            )
         }
-        .frame(maxWidth: compactFit ? .infinity : nil, alignment: .leading)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .circular)
-                .stroke(palette.border, lineWidth: 1)
-        )
     }
 
     public var body: some View {
@@ -2310,7 +2958,8 @@ public struct MarkdownContentView: View, Equatable {
         let effectiveAccent = accentOverride ?? palette.accent
         let effectiveAccentHex = accentHex ?? palette.accentHex
         let bodySize = MiloTypography.chat(fontScale)
-        let parsedEntry = cachedParseMarkdownEntry(text, allowCacheWrite: !isStreaming)
+        let displaySource = isStreaming ? MiloStreamingMarkdownStabilizer.stabilize(text) : text
+        let parsedEntry = cachedParseMarkdownEntry(displaySource, allowCacheWrite: !isStreaming)
         let units = parsedEntry.units
         let lastUnitId = units.last?.id
         let siblingMediaAttachments: [ComposerAttachment] = parsedEntry.hasInlineMedia ? units.compactMap { unit in
@@ -2320,7 +2969,13 @@ public struct MarkdownContentView: View, Equatable {
 
         VStack(alignment: .leading, spacing: 10) {
             ForEach(units) { unit in
-                let allowUnitCacheWrite = !(isStreaming && unit.id == lastUnitId)
+                let isTailUnit = unit.id == lastUnitId
+                let allowUnitCacheWrite = !(isStreaming && isTailUnit)
+                let unitStreamKey: String? = streamId.map { "\($0)#u\(unit.id)" }
+                let hasUnitActiveWaves = unitStreamKey.map { MiloStreamingInkRegistry.shared.hasActiveWaves(for: $0) } ?? false
+                // Keep ANY preceding unit whose ink waves are still dissolving on the ink path
+                // so multi-block responses waterfall smoothly without snapping previous blocks to 100%!
+                let useInkDissolve: Bool = (isStreaming && isTailUnit) || hasUnitActiveWaves
                 switch unit {
                 case .proseRun(_, let items):
                     let proseEntry = cachedBuildProseRunEntry(
@@ -2333,7 +2988,17 @@ public struct MarkdownContentView: View, Equatable {
                         highlightQuery: highlightQuery,
                         allowCacheWrite: allowUnitCacheWrite
                     )
-                    if proseEntry.hasLinks, let nsAttr = proseEntry.appKitAttr {
+                    if useInkDissolve {
+                        MiloStreamingInkTextView(
+                            attributed: proseEntry.swiftAttr,
+                            plainText: String(proseEntry.swiftAttr.characters),
+                            baseColor: baseColor,
+                            lineSpacing: 5,
+                            selectionEnabled: !isStreaming && selectionEnabled,
+                            accentColor: proseEntry.hasLinks ? effectiveAccent : nil,
+                            streamKey: unitStreamKey
+                        )
+                    } else if proseEntry.hasLinks, let nsAttr = proseEntry.appKitAttr {
                         MiloSelectableLinkTextView(
                             attributed: nsAttr,
                             accent: effectiveAccent,
@@ -2342,6 +3007,8 @@ public struct MarkdownContentView: View, Equatable {
                     } else {
                         Text(proseEntry.swiftAttr)
                             .lineSpacing(5)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
                             .miloSelectable(selectionEnabled)
                     }
 
@@ -2361,7 +3028,18 @@ public struct MarkdownContentView: View, Equatable {
                             .font(.system(size: bodySize, weight: .medium))
                             .foregroundStyle(textColorOverride?.opacity(0.82) ?? palette.textSecondary)
                             .frame(minWidth: 20, alignment: .leading)
-                        if entry.hasLinks, let nsAttr = entry.appKitAttr {
+                            .modifier(MiloStreamingBlockRevealModifier(isDynamicallyStreaming: useInkDissolve))
+                        if useInkDissolve {
+                            MiloStreamingInkTextView(
+                                attributed: entry.swiftAttr,
+                                plainText: String(entry.swiftAttr.characters),
+                                baseColor: baseColor,
+                                lineSpacing: 5,
+                                selectionEnabled: !isStreaming && selectionEnabled,
+                                accentColor: entry.hasLinks ? effectiveAccent : nil,
+                                streamKey: unitStreamKey
+                            )
+                        } else if entry.hasLinks, let nsAttr = entry.appKitAttr {
                             MiloSelectableLinkTextView(
                                 attributed: nsAttr,
                                 accent: effectiveAccent,
@@ -2370,6 +3048,8 @@ public struct MarkdownContentView: View, Equatable {
                         } else {
                             Text(entry.swiftAttr)
                                 .lineSpacing(5)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .miloSelectable(selectionEnabled)
                         }
                     }
@@ -2407,7 +3087,18 @@ public struct MarkdownContentView: View, Equatable {
                                 }
                             }
                             .padding(.top, 2)
-                        if entry.hasLinks, let nsAttr = entry.appKitAttr {
+                            .modifier(MiloStreamingBlockRevealModifier(isDynamicallyStreaming: useInkDissolve))
+                        if useInkDissolve {
+                            MiloStreamingInkTextView(
+                                attributed: entry.swiftAttr,
+                                plainText: String(entry.swiftAttr.characters),
+                                baseColor: itemBaseColor,
+                                lineSpacing: 5,
+                                selectionEnabled: !isStreaming && selectionEnabled,
+                                accentColor: entry.hasLinks ? effectiveAccent : nil,
+                                streamKey: unitStreamKey
+                            )
+                        } else if entry.hasLinks, let nsAttr = entry.appKitAttr {
                             MiloSelectableLinkTextView(
                                 attributed: nsAttr,
                                 accent: effectiveAccent,
@@ -2417,6 +3108,8 @@ public struct MarkdownContentView: View, Equatable {
                             Text(entry.swiftAttr)
                                 .strikethrough(checked, color: checkedTextColor)
                                 .lineSpacing(5)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
                                 .miloSelectable(selectionEnabled)
                         }
                     }
@@ -2438,34 +3131,50 @@ public struct MarkdownContentView: View, Equatable {
                         highlightQuery: highlightQuery,
                         allowCacheWrite: allowUnitCacheWrite
                     )
-                    HStack(spacing: 0) {
+                    Group {
+                        if useInkDissolve {
+                            MiloStreamingInkTextView(
+                                attributed: entry.swiftAttr,
+                                plainText: String(entry.swiftAttr.characters),
+                                baseColor: quoteTextColor,
+                                lineSpacing: 5,
+                                selectionEnabled: !isStreaming && selectionEnabled,
+                                accentColor: entry.hasLinks ? quoteAccent : nil,
+                                streamKey: unitStreamKey
+                            )
+                        } else if entry.hasLinks, let nsAttr = entry.appKitAttr {
+                            MiloSelectableLinkTextView(
+                                attributed: nsAttr,
+                                accent: quoteAccent,
+                                onOpenURL: { url in openURL(url) }
+                            )
+                        } else {
+                            Text(entry.swiftAttr)
+                                .lineSpacing(5)
+                                .lineLimit(nil)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .miloSelectable(selectionEnabled)
+                        }
+                    }
+                    .padding(.leading, 15)
+                    .padding(.trailing, 12)
+                    .padding(.vertical, 8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .overlay(alignment: .leading) {
                         Rectangle()
                             .fill(quoteAccent)
                             .frame(width: 3)
-                        Group {
-                            if entry.hasLinks, let nsAttr = entry.appKitAttr {
-                                MiloSelectableLinkTextView(
-                                    attributed: nsAttr,
-                                    accent: quoteAccent,
-                                    onOpenURL: { url in openURL(url) }
-                                )
-                            } else {
-                                Text(entry.swiftAttr)
-                                    .lineSpacing(5)
-                                    .miloSelectable(selectionEnabled)
-                            }
-                        }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
                     .background(quoteBg, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                     .clipShape(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                    .modifier(MiloStreamingBlockRevealModifier(isDynamicallyStreaming: isStreaming && isTailUnit))
 
                 case .divider, .media:
                     MarkdownAuxUnitView(unit: unit, siblingMedia: siblingMediaAttachments)
+                        .modifier(MiloStreamingBlockRevealModifier(isDynamicallyStreaming: isStreaming && isTailUnit))
 
                 case .table(_, let headers, let rows):
+                    let colCount = max(headers.count, rows.map(\.count).max() ?? 0)
                     let grid = markdownTableGrid(
                         headers: headers,
                         rows: rows,
@@ -2474,13 +3183,18 @@ public struct MarkdownContentView: View, Equatable {
                         effectiveAccentHex: effectiveAccentHex,
                         effectiveDark: effectiveDark
                     )
-                    if headers.count <= 3 {
-                        grid
-                    } else {
-                        ScrollView(.horizontal, showsIndicators: true) {
+                    Group {
+                        if colCount <= 3 {
                             grid
+                        } else {
+                            ScrollView(.horizontal, showsIndicators: true) {
+                                grid
+                            }
+                            .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
                         }
                     }
+                    .padding(.vertical, 2)
+                    .modifier(MiloStreamingBlockRevealModifier(isDynamicallyStreaming: isStreaming && isTailUnit))
 
                 case .code(_, let lang, let code):
                     CodeBlockView(
@@ -2491,6 +3205,8 @@ public struct MarkdownContentView: View, Equatable {
                         isDark: effectiveDark,
                         selectionEnabled: selectionEnabled,
                         allowCacheWrite: allowUnitCacheWrite,
+                        isStreaming: isStreaming && isTailUnit,
+                        streamKey: unitStreamKey,
                         onCopy: onCopyCode
                     )
                 }
@@ -2505,6 +3221,8 @@ public struct MarkdownContentView: View, Equatable {
                     isDark: effectiveDark,
                     selectionEnabled: selectionEnabled,
                     allowCacheWrite: !isStreaming,
+                    isStreaming: isStreaming,
+                    streamKey: streamId.map { "\($0)#extraCode" },
                     onCopy: onCopyCode
                 )
             }
@@ -2596,6 +3314,338 @@ private struct MarkdownInlineMediaBlockView: View {
             }
             .environment(\.miloPalette, palette)
             .environment(\.miloLanguage, language)
+        }
+    }
+}
+
+// MARK: - Responsive Multi-Line Desktop Markdown Table Layout (Exact Wrapped Row Heights + Water-Filling Widths)
+
+public struct DesktopMarkdownTableLayout: Layout, Sendable {
+    public let rowCount: Int
+    public let colCount: Int
+    public let fitContainerWidth: Bool
+    public let contentFingerprint: Int
+
+    public init(
+        rowCount: Int,
+        colCount: Int,
+        fitContainerWidth: Bool,
+        contentFingerprint: Int = 0
+    ) {
+        self.rowCount = rowCount
+        self.colCount = colCount
+        self.fitContainerWidth = fitContainerWidth
+        self.contentFingerprint = contentFingerprint
+    }
+
+    public struct ResolvedGeometry: Sendable, Equatable {
+        public let colWidths: [CGFloat]
+        public let colOffsets: [CGFloat]
+        public let rowHeights: [CGFloat]
+        public let rowOffsets: [CGFloat]
+        public let totalSize: CGSize
+    }
+
+    public struct Cache {
+        var contentFingerprint: Int = Int.min
+        var naturalColWidths: [CGFloat] = []
+        var naturalReady: Bool = false
+        var lastWidthKey: Int = Int.min
+        var geometry: ResolvedGeometry?
+    }
+
+    public func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    public func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        cache.naturalReady = false
+        cache.lastWidthKey = Int.min
+        cache.geometry = nil
+    }
+
+    public static func fingerprint(
+        headers: [String],
+        rows: [[String]],
+        bodySize: CGFloat,
+        highlightQuery: String?
+    ) -> Int {
+        var hasher = Hasher()
+        hasher.combine(headers.count)
+        for h in headers { hasher.combine(h) }
+        hasher.combine(rows.count)
+        for r in rows {
+            hasher.combine(r.count)
+            for c in r { hasher.combine(c) }
+        }
+        hasher.combine(Int((bodySize * 1000).rounded()))
+        hasher.combine(highlightQuery ?? "")
+        return hasher.finalize()
+    }
+
+    public static func resolveColumnWidths(
+        naturalWidths: [CGFloat],
+        availableWidth: CGFloat?,
+        fitContainerWidth: Bool,
+        minFittedColWidth: CGFloat = 84,
+        minScrollColWidth: CGFloat = 116,
+        maxScrollColWidth: CGFloat = 280
+    ) -> [CGFloat] {
+        let colCount = naturalWidths.count
+        guard colCount > 0 else { return [] }
+
+        guard fitContainerWidth, let avail = availableWidth, avail.isFinite, avail > 0 else {
+            return naturalWidths.map { w in
+                min(maxScrollColWidth, max(minScrollColWidth, ceil(w)))
+            }
+        }
+
+        let safeAvail = max(CGFloat(colCount), floor(avail))
+        if colCount == 1 {
+            return [safeAvail]
+        }
+
+        let cleanNatural = naturalWidths.map { max(1, ceil($0)) }
+        let sumNatural = cleanNatural.reduce(0, +)
+
+        if colCount == 2 {
+            let minCol = min(minFittedColWidth, floor(safeAvail * 0.34))
+            if sumNatural <= safeAvail {
+                let extra = safeAvail - sumNatural
+                let add0 = floor(extra * (cleanNatural[0] <= cleanNatural[1] ? 0.30 : 0.50))
+                let c0 = cleanNatural[0] + add0
+                return [c0, max(1, safeAvail - c0)]
+            }
+            let compactCap = floor(safeAvail * 0.40)
+            if cleanNatural[0] <= compactCap {
+                let c0 = max(minCol, cleanNatural[0])
+                return [c0, max(1, safeAvail - c0)]
+            }
+            if cleanNatural[1] <= compactCap {
+                let c1 = max(minCol, cleanNatural[1])
+                return [max(1, safeAvail - c1), c1]
+            }
+            let share0 = min(0.62, max(0.38, cleanNatural[0] / max(1, sumNatural)))
+            let c0 = round(safeAvail * share0)
+            return [c0, max(1, safeAvail - c0)]
+        }
+
+        if sumNatural <= safeAvail {
+            let extra = safeAvail - sumNatural
+            var out = [CGFloat](repeating: 0, count: colCount)
+            var used: CGFloat = 0
+            for c in 0..<colCount {
+                if c == colCount - 1 {
+                    out[c] = max(1, safeAvail - used)
+                } else {
+                    let share = cleanNatural[c] / max(1, sumNatural)
+                    let w = cleanNatural[c] + floor(extra * share)
+                    out[c] = w
+                    used += w
+                }
+            }
+            return out
+        }
+
+        let minColN = min(minFittedColWidth, floor(safeAvail / CGFloat(colCount) * 0.72))
+        let fairShare = floor(safeAvail / CGFloat(colCount))
+        var locked = [Bool](repeating: false, count: colCount)
+        var out = [CGFloat](repeating: 0, count: colCount)
+        var remainingWidth = safeAvail
+        var unlockedNaturalSum: CGFloat = 0
+
+        for c in 0..<colCount {
+            if cleanNatural[c] <= fairShare {
+                let w = max(minColN, cleanNatural[c])
+                out[c] = w
+                locked[c] = true
+                remainingWidth -= w
+            } else {
+                unlockedNaturalSum += cleanNatural[c]
+            }
+        }
+
+        let unlockedIndices = (0..<colCount).filter { !locked[$0] }
+        if unlockedIndices.isEmpty {
+            out[colCount - 1] = max(1, out[colCount - 1] + remainingWidth)
+            return out
+        }
+
+        let safeRemaining = max(CGFloat(unlockedIndices.count), remainingWidth)
+        var allocatedUnlocked: CGFloat = 0
+        for (idxPos, c) in unlockedIndices.enumerated() {
+            if idxPos == unlockedIndices.count - 1 {
+                out[c] = max(minColN, safeRemaining - allocatedUnlocked)
+            } else {
+                let share = cleanNatural[c] / max(1, unlockedNaturalSum)
+                let w = max(minColN, round(safeRemaining * share))
+                out[c] = w
+                allocatedUnlocked += w
+            }
+        }
+        let diff = safeAvail - out.reduce(0, +)
+        if abs(diff) >= 0.5, let widestIdx = out.indices.max(by: { out[$0] < out[$1] }) {
+            out[widestIdx] = max(1, out[widestIdx] + diff)
+        }
+        return out
+    }
+
+    private func resolveGeometry(
+        proposalWidth: CGFloat?,
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> ResolvedGeometry {
+        let cellCount = rowCount * colCount
+        guard rowCount > 0, colCount > 0, subviews.count >= rowCount + cellCount else {
+            return ResolvedGeometry(colWidths: [], colOffsets: [], rowHeights: [], rowOffsets: [], totalSize: .zero)
+        }
+
+        if cache.contentFingerprint != contentFingerprint {
+            cache.contentFingerprint = contentFingerprint
+            cache.naturalReady = false
+            cache.lastWidthKey = Int.min
+            cache.geometry = nil
+        }
+
+        let cellStart = rowCount
+        if !cache.naturalReady || cache.naturalColWidths.count != colCount {
+            var naturals = [CGFloat](repeating: 0, count: colCount)
+            for r in 0..<rowCount {
+                for c in 0..<colCount {
+                    let ideal = subviews[cellStart + r * colCount + c].sizeThatFits(.unspecified)
+                    let w = ideal.width.isFinite ? max(0, ceil(ideal.width)) : 0
+                    if w > naturals[c] {
+                        naturals[c] = w
+                    }
+                }
+            }
+            cache.naturalColWidths = naturals
+            cache.naturalReady = true
+            cache.lastWidthKey = Int.min
+            cache.geometry = nil
+        }
+
+        let effectiveAvail: CGFloat? = (fitContainerWidth && (proposalWidth?.isFinite == true) && (proposalWidth ?? 0) > 0)
+            ? floor(proposalWidth!)
+            : nil
+        let widthKey = effectiveAvail.map { Int(($0 * 10).rounded()) } ?? -1
+        if widthKey == cache.lastWidthKey, let cached = cache.geometry {
+            return cached
+        }
+
+        let colWidths = Self.resolveColumnWidths(
+            naturalWidths: cache.naturalColWidths,
+            availableWidth: effectiveAvail,
+            fitContainerWidth: fitContainerWidth
+        )
+        var colOffsets = [CGFloat](repeating: 0, count: colCount)
+        var runningX: CGFloat = 0
+        for c in 0..<colCount {
+            colOffsets[c] = runningX
+            runningX += colWidths[c]
+        }
+
+        var rowHeights = [CGFloat](repeating: 0, count: rowCount)
+        var rowOffsets = [CGFloat](repeating: 0, count: rowCount)
+        var runningY: CGFloat = 0
+        for r in 0..<rowCount {
+            var maxH: CGFloat = 0
+            for c in 0..<colCount {
+                let measured = subviews[cellStart + r * colCount + c].sizeThatFits(
+                    ProposedViewSize(width: colWidths[c], height: nil)
+                )
+                let h = measured.height.isFinite ? max(0, ceil(measured.height)) : 0
+                if h > maxH {
+                    maxH = h
+                }
+            }
+            rowOffsets[r] = runningY
+            rowHeights[r] = maxH
+            runningY += maxH
+        }
+
+        let geo = ResolvedGeometry(
+            colWidths: colWidths,
+            colOffsets: colOffsets,
+            rowHeights: rowHeights,
+            rowOffsets: rowOffsets,
+            totalSize: CGSize(width: runningX, height: runningY)
+        )
+        cache.lastWidthKey = widthKey
+        cache.geometry = geo
+        return geo
+    }
+
+    public func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> CGSize {
+        resolveGeometry(
+            proposalWidth: fitContainerWidth ? proposal.width : nil,
+            subviews: subviews,
+            cache: &cache
+        ).totalSize
+    }
+
+    public func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) {
+        let targetWidth: CGFloat? = fitContainerWidth
+            ? (bounds.width > 0 ? bounds.width : proposal.width)
+            : nil
+        let geo = resolveGeometry(proposalWidth: targetWidth, subviews: subviews, cache: &cache)
+        guard !geo.colWidths.isEmpty, !geo.rowHeights.isEmpty else { return }
+
+        let totalWidth = geo.totalSize.width
+        let totalHeight = geo.totalSize.height
+        let cellStart = rowCount
+        let hDivCount = max(0, rowCount - 1)
+        let hDivStart = cellStart + rowCount * colCount
+        let vDivCount = max(0, colCount - 1)
+        let vDivStart = hDivStart + hDivCount
+
+        for r in 0..<rowCount where r < subviews.count {
+            subviews[r].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + geo.rowOffsets[r]),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: totalWidth, height: geo.rowHeights[r])
+            )
+        }
+
+        for r in 0..<rowCount {
+            for c in 0..<colCount {
+                let idx = cellStart + r * colCount + c
+                guard idx < subviews.count else { continue }
+                subviews[idx].place(
+                    at: CGPoint(x: bounds.minX + geo.colOffsets[c], y: bounds.minY + geo.rowOffsets[r]),
+                    anchor: .topLeading,
+                    proposal: ProposedViewSize(width: geo.colWidths[c], height: nil)
+                )
+            }
+        }
+
+        for d in 0..<hDivCount {
+            let idx = hDivStart + d
+            guard idx < subviews.count else { continue }
+            subviews[idx].place(
+                at: CGPoint(x: bounds.minX, y: bounds.minY + geo.rowOffsets[d + 1]),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: totalWidth, height: 1)
+            )
+        }
+
+        for c in 0..<vDivCount {
+            let idx = vDivStart + c
+            guard idx < subviews.count else { continue }
+            subviews[idx].place(
+                at: CGPoint(x: bounds.minX + geo.colOffsets[c + 1], y: bounds.minY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: 1, height: totalHeight)
+            )
         }
     }
 }

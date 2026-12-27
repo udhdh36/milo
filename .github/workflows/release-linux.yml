@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing GitHub Release tag to attach Linux packages to (e.g. v2.35.10)"
+        description: "Existing GitHub Release tag to attach Linux packages to (e.g. v2.35.11)"
         required: true
-        default: "v2.35.10"
+        default: "v2.35.11"
         type: string
 
 permissions:
@@ -41,7 +41,7 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.24"
+          go-version-file: "daemon/go.mod"
 
       - uses: dtolnay/rust-toolchain@stable
 

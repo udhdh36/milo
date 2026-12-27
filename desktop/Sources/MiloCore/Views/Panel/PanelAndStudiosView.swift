@@ -1438,17 +1438,17 @@ private struct PanelFeatureTileCard: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                isHovered ? palette.bgElevated : palette.bgSurface,
-                in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
-            )
-            .overlay(
                 RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
-                    .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
+                    .fill(isHovered ? palette.bgElevated : palette.bgSurface)
+                    .miloShadow(.card, isDark: palette.isDark)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
+                            .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
+                    )
             )
-            .miloShadow(.card, isDark: palette.isDark)
             .contentShape(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloCard(cornerRadius: MiloRadius.lg))
         .overlay(alignment: .topTrailing) {
             TilePinBadgeButton(isPinned: isPinned, action: onTogglePin)
                 .padding(14)
@@ -1471,55 +1471,64 @@ private struct PanelWorkspaceTileCard: View {
 
     var body: some View {
         let tint = Color(hex: tile.accentColor)
-        HStack(alignment: .center, spacing: 12) {
-            Button(action: onOpen) {
-                HStack(alignment: .center, spacing: 14) {
-                    if let chiefAvatar {
-                        BotAvatarView(
-                            style: chiefAvatar.style,
-                            color: chiefAvatar.color,
-                            size: 42,
-                            compactReadabilityBoost: true
-                        )
+        Button(action: onOpen) {
+            HStack(alignment: .center, spacing: 14) {
+                if let chiefAvatar {
+                    BotAvatarView(
+                        style: chiefAvatar.style,
+                        color: chiefAvatar.color,
+                        size: 42,
+                        compactReadabilityBoost: true
+                    )
+                    .frame(width: 44, height: 44)
+                } else {
+                    RoundedRectangle(cornerRadius: 12, style: .circular)
+                        .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
                         .frame(width: 44, height: 44)
-                    } else {
-                        RoundedRectangle(cornerRadius: 12, style: .circular)
-                            .fill(tint.opacity(palette.isDark ? 0.18 : 0.11))
-                            .frame(width: 44, height: 44)
-                            .overlay {
-                                AppIconView(name: tile.icon, size: 20, color: tint)
-                            }
-                    }
-
-                    HStack(spacing: 6) {
-                        Text(localizedPanelTileTitle(tile))
-                            .font(.system(size: MiloTypography.base, weight: .semibold))
-                            .foregroundStyle(palette.textPrimary)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                            .layoutPriority(1)
-                        if let branchLabel {
-                            HStack(spacing: 3) {
-                                MiloIconView(.FORK, size: 13)
-                                Text(branchLabel)
-                                    .font(.system(size: MiloTypography.xs))
-                                    .lineLimit(1)
-                            }
-                            .foregroundStyle(palette.textSecondary)
-                            .padding(.horizontal, 7)
-                            .frame(height: 22)
-                            .background(palette.bgElevated, in: Capsule(style: .circular))
-                            .fixedSize(horizontal: true, vertical: false)
+                        .overlay {
+                            AppIconView(name: tile.icon, size: 20, color: tint)
                         }
-                    }
-
-                    Spacer(minLength: 0)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.miloPlain)
 
+                HStack(spacing: 6) {
+                    Text(localizedPanelTileTitle(tile))
+                        .font(.system(size: MiloTypography.base, weight: .semibold))
+                        .foregroundStyle(palette.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                    if let branchLabel {
+                        HStack(spacing: 3) {
+                            MiloIconView(.FORK, size: 13)
+                            Text(branchLabel)
+                                .font(.system(size: MiloTypography.xs))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(palette.textSecondary)
+                        .padding(.horizontal, 7)
+                        .frame(height: 22)
+                        .background(palette.bgElevated, in: Capsule(style: .circular))
+                        .fixedSize(horizontal: true, vertical: false)
+                    }
+                }
+
+                Spacer(minLength: 92)
+            }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
+                    .fill(isHovered ? palette.bgElevated : palette.bgSurface)
+                    .miloShadow(.card, isDark: palette.isDark)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
+                            .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
+                    )
+            )
+            .contentShape(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
+        }
+        .buttonStyle(.miloCard(cornerRadius: MiloRadius.lg))
+        .overlay(alignment: .trailing) {
             MiloPillButton(
                 title: isPinned ? L("取消固定", "Unpin") : L("固定", "Pin"),
                 icon: isPinned ? .UNPIN : .PIN,
@@ -1527,19 +1536,8 @@ private struct PanelWorkspaceTileCard: View {
                 action: onTogglePin
             )
             .fixedSize(horizontal: true, vertical: false)
+            .padding(.trailing, 16)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            isHovered ? palette.bgElevated : palette.bgSurface,
-            in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
-                .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
-        )
-        .miloShadow(.card, isDark: palette.isDark)
-        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
         .onHover { isHovered = $0 }
         .onDrag {
             let prefix = tile.kind == .PROJECT ? "project:\(tile.targetId)" : "tile:\(tile.id)"
@@ -1576,7 +1574,7 @@ private struct TilePinBadgeButton: View {
                     .contentShape(Circle())
             }
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloPlain(shape: .capsule, onDarkSurface: isPinned && !palette.isDark))
         .onHover { isHovered = $0 }
         .help(isPinned ? L("从导航栏取消固定", "Unpin from dock") : L("固定到左侧导航栏", "Pin to left dock"))
     }
@@ -1617,7 +1615,7 @@ private struct DockCapacitySlotView: View {
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.miloPlain)
+                .buttonStyle(.miloIcon)
                 .help(L("取消固定「\(item.title)」", "Unpin \"\(localizedDockItemTitle(item))\""))
             }
         }
@@ -1678,17 +1676,17 @@ private struct MiniProgramCatalogCard: View {
             .padding(16)
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(
-                isHovered ? palette.bgElevated : palette.bgSurface,
-                in: RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
-            )
-            .overlay(
                 RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
-                    .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
+                    .fill(isHovered ? palette.bgElevated : palette.bgSurface)
+                    .miloShadow(.card, isDark: palette.isDark)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular)
+                            .stroke(isHovered ? palette.borderStrong : palette.border, lineWidth: 1)
+                    )
             )
-            .miloShadow(.card, isDark: palette.isDark)
             .contentShape(RoundedRectangle(cornerRadius: MiloRadius.lg, style: .circular))
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloCard(cornerRadius: MiloRadius.lg))
         .onHover { isHovered = $0 }
     }
 }
@@ -1721,7 +1719,7 @@ private struct SchemeTriggerPill: View {
             )
             .contentShape(Capsule(style: .circular))
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloPlain(shape: .capsule))
         .onHover { isHovered = $0 }
         .help(L("切换小程序入口方案", "Switch mini-app entry layout"))
     }
@@ -2137,6 +2135,7 @@ public struct PinnedFeatureStudioView: View {
                 .padding(.horizontal, 28)
                 .padding(.vertical, 24)
             }
+            .miloSmoothScroll()
         }
         .background(canvasBackground)
     }
@@ -2916,6 +2915,7 @@ public struct PinnedFeatureStudioView: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .textSelection(.enabled)
                     }
+                    .miloSmoothScroll()
                     .padding(12)
                     .frame(maxHeight: 200)
                     .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 10, style: .circular))
@@ -2941,6 +2941,7 @@ public struct MiniProgramModalView: View {
     @State private var isRunningAsync = false
     @State private var apiMethod = "GET"
     @State private var apiBody = ""
+    @State private var regexEvalTask: Task<Void, Never>? = nil
 
     private var promptTemplates: [(title: String, body: String)] {
         [
@@ -3055,27 +3056,64 @@ public struct MiniProgramModalView: View {
             resetForItem()
         }
         .onChange(of: inputText) { _, _ in
-            if item.id == "mp_json" || item.id == "mp_regex" {
+            if item.id == "mp_json" {
                 outputText = computeOutput()
+            } else if item.id == "mp_regex" {
+                scheduleSafeRegexEval()
             }
         }
         .onChange(of: regexPattern) { _, _ in
-            if item.id == "mp_regex" { outputText = computeOutput() }
+            if item.id == "mp_regex" { scheduleSafeRegexEval() }
         }
         .onChange(of: regexCaseInsensitive) { _, _ in
-            if item.id == "mp_regex" { outputText = computeOutput() }
+            if item.id == "mp_regex" { scheduleSafeRegexEval() }
         }
         .onChange(of: jsonMinify) { _, _ in
             if item.id == "mp_json" { outputText = computeOutput() }
         }
+        .onDisappear {
+            regexEvalTask?.cancel()
+            regexEvalTask = nil
+        }
     }
 
     private func resetForItem() {
+        regexEvalTask?.cancel()
+        regexEvalTask = nil
         inputText = defaultStarterInput()
         if item.id == "mp_translate" {
             outputText = ""
+        } else if item.id == "mp_regex" {
+            scheduleSafeRegexEval()
         } else {
             outputText = computeOutput()
+        }
+    }
+
+    private func scheduleSafeRegexEval() {
+        regexEvalTask?.cancel()
+        let pattern = regexPattern
+        let sample = inputText
+        let ignoreCase = regexCaseInsensitive
+        guard !pattern.isEmpty else {
+            outputText = L("匹配结果：0 处命中", "Matches: 0 found")
+            return
+        }
+        if sample.utf16.count > 24_000 || pattern.count > 512 {
+            outputText = L("输入过长，已跳过实时匹配以防卡顿", "Input too large for live regex evaluation")
+            return
+        }
+        regexEvalTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(50))
+            guard !Task.isCancelled else { return }
+            let result = await MacMiniProgramSafety.evaluateRegex(
+                pattern: pattern,
+                sample: sample,
+                ignoreCase: ignoreCase,
+                timeoutMs: 900
+            )
+            guard !Task.isCancelled else { return }
+            outputText = result
         }
     }
 
@@ -3125,6 +3163,10 @@ public struct MiniProgramModalView: View {
                     outputText = L("请求执行失败", "Request failed")
                 }
             }
+            return
+        }
+        if item.id == "mp_regex" {
+            scheduleSafeRegexEval()
             return
         }
         outputText = computeOutput()
@@ -3230,6 +3272,7 @@ public struct MiniProgramModalView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .textSelection(.enabled)
             }
+            .miloSmoothScroll()
             .frame(height: height)
         }
         .padding(12)
@@ -3333,27 +3376,12 @@ public struct MiniProgramModalView: View {
             let raw = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let data = raw.data(using: .utf8) else { return L("错误：无效 UTF-8 输入", "Error: Invalid UTF-8 input") }
             do {
-                let obj = try JSONSerialization.jsonObject(with: data)
-                let opts: JSONSerialization.WritingOptions = jsonMinify ? [.sortedKeys] : [.prettyPrinted, .sortedKeys]
-                let formatted = try JSONSerialization.data(withJSONObject: obj, options: opts)
-                return String(data: formatted, encoding: .utf8) ?? L("校验通过", "Valid JSON")
+                return try MacMiniProgramSafety.formatJSONData(data, minify: jsonMinify)
             } catch {
                 return L("JSON 解析失败：\(error.localizedDescription)", "JSON parse error: \(error.localizedDescription)")
             }
         case "mp_regex":
-            do {
-                let opts: NSRegularExpression.Options = regexCaseInsensitive ? [.caseInsensitive] : []
-                let regex = try NSRegularExpression(pattern: regexPattern, options: opts)
-                let ns = inputText as NSString
-                let matches = regex.matches(in: inputText, range: NSRange(location: 0, length: ns.length))
-                if matches.isEmpty { return L("匹配结果：0 处命中", "Matches: 0 found") }
-                let preview = matches.prefix(12).enumerated().map { idx, m in
-                    "#\(idx + 1) [\(m.range.location)..<\(m.range.location + m.range.length)]: \(ns.substring(with: m.range))"
-                }
-                return L("共匹配 \(matches.count) 处：\n", "Found \(matches.count) matches:\n") + preview.joined(separator: "\n")
-            } catch {
-                return L("正则表达式语法错误：\(error.localizedDescription)", "Regex syntax error: \(error.localizedDescription)")
-            }
+            return outputText.isEmpty ? L("匹配中…", "Matching…") : outputText
         case "mp_translate":
             let clean = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
             return "[\(L(translateTarget, localizedTranslateTarget(translateTarget)))]\n\(clean)"
@@ -3365,6 +3393,138 @@ public struct MiniProgramModalView: View {
             return inputText
         default:
             return L("[\(item.name) 已整理]\n\(inputText)", "[\(localizedMiniProgramName(item)) Prepared]\n\(inputText)")
+        }
+    }
+}
+
+public enum MacMiniProgramSafety {
+    private static let regexQueue = DispatchQueue(label: "com.milo.desktop.miniprogram.regex", qos: .utility)
+
+    public static func containsOnlyFiniteJSONValues(_ obj: Any) -> Bool {
+        if let num = obj as? NSNumber {
+            if CFGetTypeID(num) == CFBooleanGetTypeID() { return true }
+            return num.doubleValue.isFinite
+        }
+        if let arr = obj as? [Any] {
+            return arr.allSatisfy(containsOnlyFiniteJSONValues)
+        }
+        if let dict = obj as? [String: Any] {
+            return dict.values.allSatisfy(containsOnlyFiniteJSONValues)
+        }
+        return true
+    }
+
+    public static func formatJSONData(_ data: Data, minify: Bool) throws -> String {
+        let obj = try JSONSerialization.jsonObject(with: data)
+        guard JSONSerialization.isValidJSONObject(obj), containsOnlyFiniteJSONValues(obj) else {
+            throw NSError(
+                domain: "MiloMiniProgramJSON",
+                code: -1,
+                userInfo: [NSLocalizedDescriptionKey: L("包含非有限数值（NaN/Infinity）或非法顶层结构", "Contains non-finite number (NaN/Infinity) or invalid JSON root")]
+            )
+        }
+        let opts: JSONSerialization.WritingOptions = minify ? [.sortedKeys] : [.prettyPrinted, .sortedKeys]
+        let formatted = try JSONSerialization.data(withJSONObject: obj, options: opts)
+        return String(data: formatted, encoding: .utf8) ?? L("校验通过", "Valid JSON")
+    }
+
+    public static func evaluateRegex(
+        pattern: String,
+        sample: String,
+        ignoreCase: Bool,
+        timeoutMs: Int = 900
+    ) async -> String {
+        let timeoutSec = max(0.05, Double(timeoutMs) / 1000.0)
+        final class State: @unchecked Sendable {
+            private let lock = NSLock()
+            var cancelled = false
+            var resumed = false
+            var timerWork: DispatchWorkItem?
+            func markCancelled() { lock.withLock { cancelled = true } }
+            func isCancelled() -> Bool { lock.withLock { cancelled } }
+            func setTimer(_ work: DispatchWorkItem) { lock.withLock { timerWork = work } }
+            func cancelTimer() {
+                let w = lock.withLock { () -> DispatchWorkItem? in
+                    let cur = timerWork
+                    timerWork = nil
+                    return cur
+                }
+                w?.cancel()
+            }
+            func claimResume() -> Bool {
+                lock.withLock {
+                    if resumed { return false }
+                    resumed = true
+                    return true
+                }
+            }
+        }
+        let state = State()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { cont in
+                let timerWork = DispatchWorkItem {
+                    state.markCancelled()
+                    if state.claimResume() {
+                        cont.resume(returning: L("正则匹配超时（可能存在回溯爆炸），已中止", "Regex timed out (possible catastrophic backtracking)"))
+                    }
+                }
+                state.setTimer(timerWork)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeoutSec, execute: timerWork)
+                regexQueue.async {
+                    if state.isCancelled() {
+                        state.cancelTimer()
+                        if state.claimResume() { cont.resume(returning: L("已取消匹配", "Regex evaluation cancelled")) }
+                        return
+                    }
+                    let opts: NSRegularExpression.Options = ignoreCase ? [.caseInsensitive] : []
+                    let regex: NSRegularExpression
+                    do {
+                        regex = try NSRegularExpression(pattern: pattern, options: opts)
+                    } catch {
+                        state.cancelTimer()
+                        if state.claimResume() {
+                            cont.resume(returning: L("正则表达式语法错误：\(error.localizedDescription)", "Regex syntax error: \(error.localizedDescription)"))
+                        }
+                        return
+                    }
+                    let deadline = CFAbsoluteTimeGetCurrent() + timeoutSec
+                    let ns = sample as NSString
+                    var preview: [String] = []
+                    var totalMatches = 0
+                    var hitTimeout = false
+                    var hitCap = false
+                    let maxScanMatches = 500
+                    regex.enumerateMatches(in: sample, options: [], range: NSRange(location: 0, length: ns.length)) { match, _, stop in
+                        if state.isCancelled() || CFAbsoluteTimeGetCurrent() > deadline {
+                            hitTimeout = true
+                            stop.pointee = true
+                            return
+                        }
+                        guard let match else { return }
+                        totalMatches += 1
+                        if preview.count < 12 {
+                            preview.append("#\(totalMatches) [\(match.range.location)..<\(match.range.location + match.range.length)]: \(ns.substring(with: match.range))")
+                        }
+                        if totalMatches >= maxScanMatches {
+                            hitCap = true
+                            stop.pointee = true
+                        }
+                    }
+                    state.cancelTimer()
+                    if state.claimResume() {
+                        if hitTimeout {
+                            cont.resume(returning: L("正则匹配超时（可能存在回溯爆炸），已中止", "Regex timed out (possible catastrophic backtracking)"))
+                        } else if totalMatches == 0 {
+                            cont.resume(returning: L("匹配结果：0 处命中", "Matches: 0 found"))
+                        } else {
+                            let label = hitCap ? "\(maxScanMatches)+" : "\(totalMatches)"
+                            cont.resume(returning: L("共匹配 \(label) 处：\n", "Found \(label) matches:\n") + preview.joined(separator: "\n"))
+                        }
+                    }
+                }
+            }
+        } onCancel: {
+            state.markCancelled()
         }
     }
 }

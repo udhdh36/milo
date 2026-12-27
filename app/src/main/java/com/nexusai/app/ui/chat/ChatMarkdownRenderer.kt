@@ -1,5 +1,6 @@
 package com.nexusai.app.ui.chat
 
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -12,6 +13,7 @@ import java.io.File
 import java.util.Collections
 import java.util.Locale
 import android.graphics.Canvas
+import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -57,6 +59,8 @@ import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.AttachmentMediaPreview
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
+import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.core.applyReadableBodyStyle
@@ -100,15 +104,24 @@ internal sealed class MdRenderUnit {
 
 /**
  * TextView subclass that repairs native selection handles / cursor registration
- * after RecyclerView ViewHolder detach + re-attach cycles.
+ * after RecyclerView ViewHolder detach + re-attach cycles, and hosts a zero-layout-thrash
+ * 120Hz [StreamingInkTextAnimator] for silky 0% -> 100% ink-dissolve streaming reveals.
  */
 internal class SelectableProseTextView(context: Context) : AppCompatTextView(context) {
+    internal val streamingInkAnimator = StreamingInkTextAnimator()
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
         if (isTextSelectable) {
             isEnabled = false
             isEnabled = true
         }
+        streamingInkAnimator.onAttachedToWindow(this)
+    }
+
+    override fun onDetachedFromWindow() {
+        streamingInkAnimator.detach()
+        super.onDetachedFromWindow()
     }
 }
 
@@ -118,12 +131,13 @@ internal class SelectableProseTextView(context: Context) : AppCompatTextView(con
  */
 object ChatMarkdownRenderer {
 
+    private const val MAX_INLINE_SCAN_SPAN = 4096
+
     private val headingRegex = Regex("""^(#{1,6})\s+(.+)$""")
-    private val checklistRegex = Regex("""^[-*•]\s+\[([ xX])\]\s+(.+)$""")
-    private val bulletRegex = Regex("""^[-*•]\s+(.+)$""")
+    private val checklistRegex = Regex("""^[-*+•]\s+\[([ xX])\]\s+(.+)$""")
+    private val bulletRegex = Regex("""^[-*+•]\s+(.+)$""")
     private val orderedRegex = Regex("""^(\d{1,3})\.\s+(.+)$""")
-    private val dividerRegex = Regex("""^(?:---+|\*\*\*+|___+)$""")
-    private val tableSepCellRegex = Regex("""^:?-{2,}:?$""")
+    private val tableSepCellRegex = Regex("""^:?-{1,}:?$""")
     private val inlineTokenRegex = Regex(
         """(`[^`\n]+`|\[[^\]\n]+\]\((?:<[^>\n]+>|(?:https?://|file:///|conversation://|/v1/attachments/|/(?:Users|home|var|tmp|opt|etc|Volumes)/)[^\s)]+)\)|\*\*[^\n]+?\*\*|~~[^\n]+?~~|\*[^*\s][^*\n]*?\*)""",
     )
@@ -131,6 +145,55 @@ object ChatMarkdownRenderer {
         """^\[([^\]\n]+)\]\((?:<([^>\n]+)>|((?:https?://|file:///|conversation://|/v1/attachments/|/(?:Users|home|var|tmp|opt|etc|Volumes)/)[^\s)]+))\)$""",
     )
     private val markdownMediaRegex = Regex("""!\[([^\]]*)\]\(([^)\n]+)\)""")
+
+    private data class FenceOpen(val ch: Char, val len: Int, val lang: String)
+
+    private fun parseCodeFenceOpen(trimmed: String): FenceOpen? {
+        if (trimmed.length < 3) return null
+        val first = trimmed[0]
+        if (first != '`' && first != '~') return null
+        var count = 0
+        while (count < trimmed.length && trimmed[count] == first) count++
+        if (count < 3) return null
+        val rest = trimmed.substring(count).trim()
+        // CommonMark: backtick fence info strings cannot contain backticks (otherwise it's inline code).
+        if (first == '`' && rest.contains('`')) return null
+        return FenceOpen(ch = first, len = count, lang = rest)
+    }
+
+    private fun isCodeFenceClose(trimmed: String, fenceCh: Char, minLen: Int): Boolean {
+        if (trimmed.length < minLen || trimmed[0] != fenceCh) return false
+        var count = 0
+        while (count < trimmed.length && trimmed[count] == fenceCh) count++
+        return count >= minLen && trimmed.substring(count).isBlank()
+    }
+
+    private fun isHorizontalRule(trimmed: String): Boolean {
+        if (trimmed.length < 3) return false
+        var marker = '\u0000'
+        var count = 0
+        for (ch in trimmed) {
+            if (ch == ' ' || ch == '\t') continue
+            if (ch != '-' && ch != '*' && ch != '_') return false
+            if (marker == '\u0000') {
+                marker = ch
+            } else if (ch != marker) {
+                return false
+            }
+            count++
+        }
+        return count >= 3
+    }
+
+    private fun stripTrailingHeadingHashes(s: String): String {
+        val trimmed = s.trimEnd(' ', '\t')
+        var end = trimmed.length
+        while (end > 0 && trimmed[end - 1] == '#') end--
+        if (end < trimmed.length && end > 0 && (trimmed[end - 1] == ' ' || trimmed[end - 1] == '\t')) {
+            return trimmed.substring(0, end).trim()
+        }
+        return s.trim()
+    }
 
     private val commentOrStringRegex = Regex(
         """//[^\n]*|/\*[\s\S]*?\*/|#[^\n]*|"(?:\\.|[^"\\\n])*+"|'(?:\\.|[^'\\\n])*+'""",
@@ -150,6 +213,10 @@ object ChatMarkdownRenderer {
     private const val PROSE_LINE_SPACING_EXTRA_DP = 6.2f
     private const val MAX_PILL_INLINE_CODE_LEN = 26
     private const val STREAM_CODE_HIGHLIGHT_THROTTLE_MS = 150L
+    internal const val MAX_PROSE_URL_CHARS = 2_048
+    private const val TRUNCATED_RUNAWAY_URL_PREFIX_CHARS = 120
+    internal const val MAX_SINGLE_PROSE_BLOCK_CHARS = 2_400
+    internal const val MAX_PROSE_RUN_CHARS = 3_200
 
     internal fun countLines(text: String): Int {
         if (text.isEmpty()) return 1
@@ -182,44 +249,39 @@ object ChatMarkdownRenderer {
         },
     )
 
-    private fun countCodeFences(text: String): Int {
-        var count = 0
-        var idx = 0
-        val len = text.length
-        while (idx < len) {
-            var lineStart = idx
-            while (lineStart < len && (text[lineStart] == ' ' || text[lineStart] == '\t')) lineStart++
-            if (lineStart + 2 < len && text[lineStart] == '`' && text[lineStart + 1] == '`' && text[lineStart + 2] == '`') {
-                count++
-            }
-            val nextNl = text.indexOf('\n', lineStart)
-            if (nextNl < 0) break
-            idx = nextNl + 1
-        }
-        return count
-    }
-
-    /** Returns the start offset of the final code fence line in [text], or -1 if none exists. */
-    private fun findLastCodeFenceLineStart(text: String): Int {
-        var lastFenceLineStart = -1
+    /**
+     * Scans line-by-line fence state supporting both backtick (` ``` ` / ` ```` `) and tilde (`~~~`) fences
+     * with CommonMark matching close-length rules. Returns `(isInsideOpenFence, openFenceLineStart)`.
+     */
+    private fun scanCodeFenceState(text: String): Pair<Boolean, Int> {
+        var openFence: FenceOpen? = null
+        var openLineStart = -1
         var idx = 0
         val len = text.length
         while (idx < len) {
             val rawLineStart = idx
-            var s = idx
-            while (s < len && (text[s] == ' ' || text[s] == '\t')) s++
-            if (s + 2 < len && text[s] == '`' && text[s + 1] == '`' && text[s + 2] == '`') {
-                lastFenceLineStart = rawLineStart
+            val nextNl = text.indexOf('\n', idx)
+            val lineEnd = if (nextNl < 0) len else nextNl
+            val trimmed = text.substring(rawLineStart, lineEnd).trim()
+            val curOpen = openFence
+            if (curOpen == null) {
+                val opened = parseCodeFenceOpen(trimmed)
+                if (opened != null) {
+                    openFence = opened
+                    openLineStart = rawLineStart
+                }
+            } else if (isCodeFenceClose(trimmed, curOpen.ch, curOpen.len)) {
+                openFence = null
+                openLineStart = -1
             }
-            val nextNl = text.indexOf('\n', s)
             if (nextNl < 0) break
             idx = nextNl + 1
         }
-        return lastFenceLineStart
+        return (openFence != null) to openLineStart
     }
 
     fun tokenizeBlocks(markdown: String): List<MdBlock> {
-        val normalized = if (markdown.indexOf('\r') >= 0) markdown.replace("\r\n", "\n").trim() else markdown.trim()
+        val normalized = if (markdown.indexOf('\r') >= 0) markdown.replace("\r\n", "\n").replace('\r', '\n').trim() else markdown.trim()
         if (normalized.isEmpty()) return emptyList()
         blockCache[normalized]?.let { return it }
 
@@ -228,7 +290,8 @@ object ChatMarkdownRenderer {
         val splitIdx = normalized.lastIndexOf("\n\n")
         if (splitIdx > 120) {
             val prefix = normalized.substring(0, splitIdx)
-            if (countCodeFences(prefix) % 2 == 0) {
+            val (inOpenFence, openFenceStart) = scanCodeFenceState(prefix)
+            if (!inOpenFence) {
                 val tail = normalized.substring(splitIdx + 2)
                 val prefixBlocks = blockCache[prefix] ?: parseBlocksUncached(prefix).also {
                     blockCache[prefix] = it
@@ -239,24 +302,21 @@ object ChatMarkdownRenderer {
                 }
                 blockCache[normalized] = combined
                 return combined
-            } else {
-                // Unclosed code fence during active streaming: split right BEFORE the opening ```
+            } else if (openFenceStart > 120) {
+                // Unclosed code fence during active streaming: split right BEFORE the opening fence
                 // line so all earlier completed blocks stay cached while only the growing fence parses!
-                val openFenceStart = findLastCodeFenceLineStart(prefix)
-                if (openFenceStart > 120) {
-                    val beforeFence = normalized.substring(0, openFenceStart).trimEnd('\n')
-                    if (beforeFence.isNotEmpty() && countCodeFences(beforeFence) % 2 == 0) {
-                        val fenceTail = normalized.substring(openFenceStart)
-                        val prefixBlocks = blockCache[beforeFence] ?: parseBlocksUncached(beforeFence).also {
-                            blockCache[beforeFence] = it
-                        }
-                        val combined = ArrayList<MdBlock>(prefixBlocks.size + 2).apply {
-                            addAll(prefixBlocks)
-                            addAll(parseBlocksUncached(fenceTail))
-                        }
-                        blockCache[normalized] = combined
-                        return combined
+                val beforeFence = normalized.substring(0, openFenceStart).trimEnd('\n')
+                if (beforeFence.isNotEmpty() && !scanCodeFenceState(beforeFence).first) {
+                    val fenceTail = normalized.substring(openFenceStart)
+                    val prefixBlocks = blockCache[beforeFence] ?: parseBlocksUncached(beforeFence).also {
+                        blockCache[beforeFence] = it
                     }
+                    val combined = ArrayList<MdBlock>(prefixBlocks.size + 2).apply {
+                        addAll(prefixBlocks)
+                        addAll(parseBlocksUncached(fenceTail))
+                    }
+                    blockCache[normalized] = combined
+                    return combined
                 }
             }
         }
@@ -278,20 +338,21 @@ object ChatMarkdownRenderer {
                 continue
             }
 
-            if (trimmed.startsWith("```")) {
-                val lang = trimmed.removePrefix("```").trim().ifEmpty { "Code" }
+            val fence = parseCodeFenceOpen(trimmed)
+            if (fence != null) {
+                val lang = fence.lang.ifEmpty { "Code" }
                 val codeLines = mutableListOf<String>()
                 i++
-                while (i < lines.size && !lines[i].trim().startsWith("```")) {
+                while (i < lines.size && !isCodeFenceClose(lines[i].trim(), fence.ch, fence.len)) {
                     codeLines.add(lines[i])
                     i++
                 }
-                if (i < lines.size && lines[i].trim().startsWith("```")) i++
+                if (i < lines.size && isCodeFenceClose(lines[i].trim(), fence.ch, fence.len)) i++
                 blocks.add(MdBlock.CodeBlock(language = lang, code = codeLines.joinToString("\n")))
                 continue
             }
 
-            if (dividerRegex.matches(trimmed)) {
+            if (isHorizontalRule(trimmed)) {
                 blocks.add(MdBlock.DividerBlock)
                 i++
                 continue
@@ -299,12 +360,15 @@ object ChatMarkdownRenderer {
 
             val headingMatch = headingRegex.find(trimmed)
             if (headingMatch != null) {
-                blocks.add(
-                    MdBlock.Heading(
-                        level = headingMatch.groupValues[1].length,
-                        text = headingMatch.groupValues[2].trim(),
-                    ),
-                )
+                val cleanHeading = stripTrailingHeadingHashes(headingMatch.groupValues[2].trim())
+                if (cleanHeading.isNotEmpty()) {
+                    blocks.add(
+                        MdBlock.Heading(
+                            level = headingMatch.groupValues[1].length,
+                            text = cleanHeading,
+                        ),
+                    )
+                }
                 i++
                 continue
             }
@@ -322,7 +386,9 @@ object ChatMarkdownRenderer {
                     .dropWhile { it.isBlank() }
                     .dropLastWhile { it.isBlank() }
                 if (cleanedQuoteLines.isNotEmpty()) {
-                    blocks.add(MdBlock.QuoteBlock(cleanedQuoteLines.joinToString("\n"), indentLevel = quoteIndent))
+                    for (chunk in splitOversizedProseText(cleanedQuoteLines.joinToString("\n"))) {
+                        blocks.add(MdBlock.QuoteBlock(chunk, indentLevel = quoteIndent))
+                    }
                 }
                 continue
             }
@@ -441,13 +507,17 @@ object ChatMarkdownRenderer {
                 i++
             }
             if (paraLines.isNotEmpty()) {
-                val paraText = paraLines.joinToString("\n")
+                val paraText = sanitizeRunawayInlineUrlsInProse(paraLines.joinToString("\n"))
                 if (paraText.contains("![") && paraText.contains("](")) {
                     var cursor = 0
                     for (m in markdownMediaRegex.findAll(paraText)) {
                         if (m.range.first > cursor) {
                             val prefix = paraText.substring(cursor, m.range.first).trim()
-                            if (prefix.isNotEmpty()) blocks.add(MdBlock.ParagraphBlock(prefix))
+                            if (prefix.isNotEmpty()) {
+                                for (chunk in splitOversizedProseText(prefix)) {
+                                    blocks.add(MdBlock.ParagraphBlock(chunk))
+                                }
+                            }
                         }
                         val cleanUrl = cleanMediaTarget(m.groupValues[2])
                         if (cleanUrl.isNotEmpty()) {
@@ -457,10 +527,16 @@ object ChatMarkdownRenderer {
                     }
                     if (cursor < paraText.length) {
                         val tail = paraText.substring(cursor).trim()
-                        if (tail.isNotEmpty()) blocks.add(MdBlock.ParagraphBlock(tail))
+                        if (tail.isNotEmpty()) {
+                            for (chunk in splitOversizedProseText(tail)) {
+                                blocks.add(MdBlock.ParagraphBlock(chunk))
+                            }
+                        }
                     }
                 } else {
-                    blocks.add(MdBlock.ParagraphBlock(paraText))
+                    for (chunk in splitOversizedProseText(paraText)) {
+                        blocks.add(MdBlock.ParagraphBlock(chunk))
+                    }
                 }
             }
         }
@@ -481,7 +557,7 @@ object ChatMarkdownRenderer {
 
     private fun startsSpecialBlock(lines: List<String>, index: Int): Boolean {
         val t = lines[index].trim()
-        if (t.startsWith("```") || t.startsWith(">") || dividerRegex.matches(t)) return true
+        if (parseCodeFenceOpen(t) != null || t.startsWith(">") || isHorizontalRule(t)) return true
         if (headingRegex.matches(t) || checklistRegex.matches(t) || bulletRegex.matches(t) || orderedRegex.matches(t)) {
             return true
         }
@@ -489,17 +565,49 @@ object ChatMarkdownRenderer {
     }
 
     private fun isTableSeparator(line: String): Boolean {
-        if (!line.contains('-')) return false
+        if (!line.contains('-') || !line.contains('|')) return false
         val cells = parseTableCells(line)
         return cells.isNotEmpty() && cells.all { tableSepCellRegex.matches(it) }
     }
 
-    private fun parseTableCells(line: String): List<String> =
-        line.trim()
-            .removePrefix("|")
-            .removeSuffix("|")
-            .split('|')
-            .map { it.trim() }
+    private fun parseTableCells(line: String): List<String> {
+        var s = line.trim()
+        if (s.startsWith("|")) s = s.substring(1)
+        if (s.endsWith("|") && !s.endsWith("\\|")) s = s.substring(0, s.length - 1)
+        val cells = mutableListOf<String>()
+        val cur = StringBuilder()
+        var inInlineCode = false
+        var escaped = false
+        for (ch in s) {
+            if (escaped) {
+                if (ch == '|') {
+                    cur.append('|')
+                } else {
+                    cur.append('\\').append(ch)
+                }
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && !inInlineCode) {
+                escaped = true
+                continue
+            }
+            if (ch == '`') {
+                inInlineCode = !inInlineCode
+                cur.append(ch)
+                continue
+            }
+            if (ch == '|' && !inInlineCode) {
+                cells.add(cur.toString().trim())
+                cur.setLength(0)
+            } else {
+                cur.append(ch)
+            }
+        }
+        if (escaped) cur.append('\\')
+        cells.add(cur.toString().trim())
+        return cells
+    }
 
     fun stripMarkdownForSearch(raw: String): String =
         (if (raw.indexOf('\r') >= 0) raw.replace("\r\n", "\n") else raw)
@@ -681,11 +789,247 @@ object ChatMarkdownRenderer {
         return end
     }
 
+    private fun indexOfCharInSameLine(text: String, target: Char, startIndex: Int): Int {
+        val n = text.length
+        var k = startIndex
+        while (k < n) {
+            val c = text[k]
+            if (c == '\n' || c == '\r') return -1
+            if (c == target) return k
+            k++
+        }
+        return -1
+    }
+
+    private fun indexOfTwoCharsInSameLine(text: String, first: Char, second: Char, startIndex: Int): Int {
+        val n = text.length
+        var k = startIndex
+        while (k + 1 < n) {
+            val c = text[k]
+            if (c == '\n' || c == '\r') return -1
+            if (c == first && text[k + 1] == second) return k
+            k++
+        }
+        return -1
+    }
+
+    private fun truncateSurrogateSafe(s: String, start: Int, maxChars: Int): String {
+        val rawEnd = (start + maxChars).coerceAtMost(s.length)
+        val safeEnd = if (rawEnd < s.length && rawEnd > start && Character.isLowSurrogate(s[rawEnd])) {
+            rawEnd - 1
+        } else {
+            rawEnd
+        }
+        return s.substring(start, safeEnd)
+    }
+
+    /**
+     * Collapses pathological >2,048-char single-line URL hallucinations (such as unclosed 391KB
+     * grounding-api-redirect repetition loops) inside prose while keeping normal links intact.
+     */
+    internal fun sanitizeRunawayInlineUrlsInProse(segment: String): String {
+        if (segment.length <= MAX_PROSE_URL_CHARS ||
+            (!segment.contains("://") && !segment.contains("HTTP", ignoreCase = true))
+        ) {
+            return segment
+        }
+        val n = segment.length
+        var out: StringBuilder? = null
+        var copied = 0
+        var i = 0
+
+        fun hasHttpAt(idx: Int): Boolean =
+            segment.regionMatches(idx, "https://", 0, 8, ignoreCase = true) ||
+                segment.regionMatches(idx, "http://", 0, 7, ignoreCase = true)
+
+        fun scanUrlToken(start: Int, inMarkdownParens: Boolean): Pair<Int, Int> {
+            var k = start
+            var parenDepth = 0
+            while (k < n) {
+                val c = segment[k]
+                if (c.isWhitespace() || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`') break
+                if (c in "，。；：！？）》】」』、") break
+                if (c == '(') {
+                    parenDepth++
+                } else if (c == ')') {
+                    if (parenDepth == 0) {
+                        return if (inMarkdownParens) k to (k + 1) else k to k
+                    }
+                    parenDepth--
+                }
+                k++
+            }
+            return k to k
+        }
+
+        while (i < n) {
+            val ch = segment[i]
+            if (ch == '[' || (ch == '!' && i + 1 < n && segment[i + 1] == '[')) {
+                val bStart = if (ch == '!') i + 1 else i
+                var closeBracket = -1
+                val maxLabelEnd = minOf(n, bStart + 1 + 240)
+                var j = bStart + 1
+                while (j < maxLabelEnd) {
+                    val cj = segment[j]
+                    if (cj == '\n' || cj == '\r') break
+                    if (cj == '\\' && j + 1 < maxLabelEnd) {
+                        j += 2
+                        continue
+                    }
+                    if (cj == ']') {
+                        closeBracket = j
+                        break
+                    }
+                    j++
+                }
+                if (closeBracket > bStart && closeBracket + 1 < n && segment[closeBracket + 1] == '(') {
+                    var uStart = closeBracket + 2
+                    while (uStart < n && (segment[uStart] == ' ' || segment[uStart] == '\t')) uStart++
+                    var angleWrapped = false
+                    if (uStart < n && segment[uStart] == '<') {
+                        angleWrapped = true
+                        uStart++
+                    }
+                    if (hasHttpAt(uStart)) {
+                        val (urlEnd, rawAfter) = scanUrlToken(uStart, !angleWrapped)
+                        var afterTok = rawAfter
+                        if (angleWrapped && afterTok < n && segment[afterTok] == '>') {
+                            afterTok++
+                            while (afterTok < n && (segment[afterTok] == ' ' || segment[afterTok] == '\t')) afterTok++
+                            if (afterTok < n && segment[afterTok] == ')') afterTok++
+                        }
+                        if (urlEnd - uStart > MAX_PROSE_URL_CHARS) {
+                            val sb = out ?: StringBuilder(n - (urlEnd - uStart) + 64).also { out = it }
+                            sb.append(segment, copied, i)
+                            val label = segment.substring(bStart + 1, closeBracket).trim()
+                            if (label.isNotEmpty()) {
+                                sb.append(label)
+                            } else {
+                                sb.append(truncateSurrogateSafe(segment, uStart, TRUNCATED_RUNAWAY_URL_PREFIX_CHARS))
+                                sb.append('…')
+                            }
+                            copied = afterTok
+                            i = afterTok
+                            continue
+                        }
+                    }
+                }
+            }
+
+            val angleOpen = ch == '<' && i + 1 < n && hasHttpAt(i + 1)
+            val directHttp = !angleOpen && hasHttpAt(i) &&
+                (i == 0 || !segment[i - 1].let { it.isLetterOrDigit() || it == '_' || it == '/' || it == '@' })
+            if (angleOpen || directHttp) {
+                val uStart = if (angleOpen) i + 1 else i
+                val (urlEnd, _) = scanUrlToken(uStart, false)
+                var afterTok = urlEnd
+                if (angleOpen && afterTok < n && segment[afterTok] == '>') afterTok++
+                if (urlEnd - uStart > MAX_PROSE_URL_CHARS) {
+                    val sb = out ?: StringBuilder(n - (urlEnd - uStart) + 64).also { out = it }
+                    sb.append(segment, copied, i)
+                    sb.append(truncateSurrogateSafe(segment, uStart, TRUNCATED_RUNAWAY_URL_PREFIX_CHARS))
+                    sb.append('…')
+                    copied = afterTok
+                    i = afterTok
+                    continue
+                }
+            }
+            i++
+        }
+        val sb = out ?: return segment
+        if (copied < n) sb.append(segment, copied, n)
+        return sb.toString()
+    }
+
+    /**
+     * Sanitizes runaway >2KB URL hallucinations across a full Markdown document while preserving
+     * fenced code blocks (` ``` ` / ` ~~~ `) verbatim.
+     */
+    internal fun sanitizeRunawayMarkdownUrls(markdown: String): String {
+        if (markdown.length <= MAX_PROSE_URL_CHARS ||
+            (!markdown.contains("://") && !markdown.contains("HTTP", ignoreCase = true))
+        ) {
+            return markdown
+        }
+        val lines = markdown.split('\n')
+        var inFence = false
+        var changed = false
+        val updated = ArrayList<String>(lines.size)
+        for (rawLine in lines) {
+            val trimmed = rawLine.trim()
+            if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+                inFence = !inFence
+                updated.add(rawLine)
+                continue
+            }
+            if (inFence || rawLine.length <= MAX_PROSE_URL_CHARS) {
+                updated.add(rawLine)
+                continue
+            }
+            val clean = sanitizeRunawayInlineUrlsInProse(rawLine)
+            if (clean !== rawLine && clean != rawLine) {
+                changed = true
+            }
+            updated.add(clean)
+        }
+        return if (changed) updated.joinToString("\n") else markdown
+    }
+
+    internal fun splitOversizedProseText(
+        raw: String,
+        maxChars: Int = MAX_SINGLE_PROSE_BLOCK_CHARS,
+    ): List<String> {
+        val text = sanitizeRunawayInlineUrlsInProse(raw)
+        if (text.length <= maxChars) return listOf(text)
+        val out = ArrayList<String>((text.length / maxChars) + 2)
+        var cursor = 0
+        val n = text.length
+        while (cursor < n) {
+            if (n - cursor <= maxChars) {
+                val tail = text.substring(cursor).trim()
+                if (tail.isNotEmpty()) out.add(tail)
+                break
+            }
+            val hardLimit = cursor + maxChars
+            val minBreak = cursor + (maxChars * 2 / 3)
+            var splitAt = -1
+            var k = hardLimit
+            while (k >= minBreak) {
+                if (text[k] == '\n') {
+                    splitAt = k
+                    break
+                }
+                k--
+            }
+            if (splitAt < 0) {
+                k = hardLimit
+                while (k >= minBreak) {
+                    if (text[k].isWhitespace()) {
+                        splitAt = k
+                        break
+                    }
+                    k--
+                }
+            }
+            if (splitAt < 0) {
+                splitAt = if (Character.isLowSurrogate(text[hardLimit])) hardLimit - 1 else hardLimit
+            }
+            val piece = text.substring(cursor, splitAt).trim()
+            if (piece.isNotEmpty()) out.add(piece)
+            cursor = splitAt
+            while (cursor < n && (text[cursor] == ' ' || text[cursor] == '\n' || text[cursor] == '\t')) {
+                cursor++
+            }
+        }
+        return if (out.isEmpty()) listOf(text) else out
+    }
+
     /**
      * Converts bare https://, http://, www. URLs and <https://...> autolinks outside inline code
      * and existing markdown links into standard [display](normalizedUrl) markdown links.
      */
-    internal fun autolinkBareUrls(segment: String): String {
+    internal fun autolinkBareUrls(rawSegment: String): String {
+        val segment = sanitizeRunawayInlineUrlsInProse(rawSegment)
         if (!segment.contains("://") && !segment.contains("www.", ignoreCase = true) && !segment.contains("mailto:", ignoreCase = true)) {
             return segment
         }
@@ -694,19 +1038,21 @@ object ChatMarkdownRenderer {
         var i = 0
         while (i < n) {
             val ch = segment[i]
-            // Preserve inline code verbatim
+            // Preserve inline code verbatim (supports single or multi-backtick spans)
             if (ch == '`') {
-                val close = segment.indexOf('`', i + 1)
-                if (close > i) {
-                    out.append(segment, i, close + 1)
-                    i = close + 1
+                var tickLen = 1
+                while (i + tickLen < n && segment[i + tickLen] == '`') tickLen++
+                val close = findClosingBackticks(segment, i + tickLen, tickLen)
+                if (close >= 0) {
+                    out.append(segment, i, close + tickLen)
+                    i = close + tickLen
                     continue
                 }
             }
             // Preserve existing markdown links [label](target) and images ![alt](target) verbatim
             if (ch == '[' || (ch == '!' && i + 1 < n && segment[i + 1] == '[')) {
                 val bracketStart = if (ch == '!') i + 1 else i
-                val closeBracket = segment.indexOf(']', bracketStart + 1)
+                val closeBracket = findBalancedBracketClose(segment, bracketStart)
                 if (closeBracket > bracketStart && closeBracket + 1 < n && segment[closeBracket + 1] == '(') {
                     val target = extractMarkdownLinkTarget(segment, closeBracket + 1)
                     if (target != null) {
@@ -742,6 +1088,12 @@ object ChatMarkdownRenderer {
                 val isWww = !isHttp && segment.regionMatches(i, "www.", 0, 4, ignoreCase = true)
                 if (isHttp || isWww) {
                     val end = scanBalancedBareUrlEnd(segment, i)
+                    val len = end - i
+                    if (len > MAX_PROSE_URL_CHARS) {
+                        out.append(truncateSurrogateSafe(segment, i, TRUNCATED_RUNAWAY_URL_PREFIX_CHARS)).append('…')
+                        i = end
+                        continue
+                    }
                     val candidate = segment.substring(i, end)
                     val normalized = normalizeLinkUrl(candidate)
                     if (normalized != null && candidate.length >= (if (isWww) 6 else 10)) {
@@ -765,14 +1117,16 @@ object ChatMarkdownRenderer {
         var i = 0
         while (i < n) {
             if (text[i] == '`') {
-                val close = text.indexOf('`', i + 1)
-                if (close > i) {
-                    i = close + 1
+                var tickLen = 1
+                while (i + tickLen < n && text[i + tickLen] == '`') tickLen++
+                val close = findClosingBackticks(text, i + tickLen, tickLen)
+                if (close >= 0) {
+                    i = close + tickLen
                     continue
                 }
             }
             if (text[i] == '[') {
-                val closeBracket = text.indexOf(']', i + 1)
+                val closeBracket = findBalancedBracketClose(text, i)
                 if (closeBracket > i && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
                     val target = extractMarkdownLinkTarget(text, closeBracket + 1)
                     if (target != null) {
@@ -961,17 +1315,29 @@ object ChatMarkdownRenderer {
 
     private class CodeCardHolder(
         val headerTv: TextView,
-        val codeTv: TextView,
+        val codeTv: SelectableProseTextView,
         var currentCode: String,
         var lastLineCount: Int = 0,
         var lastHighlightUptimeMs: Long = 0L,
         var isHighlightedFinal: Boolean = false,
     )
 
+    internal class TableColumnSpec(
+        val fitViewport: Boolean,
+        val colMaxWidthsPx: IntArray,
+        val shrinkCols: BooleanArray,
+        val stretchCols: BooleanArray,
+    )
+
     private class TableCardHolder(
         val tableLayout: TableLayout,
         val colCount: Int,
+        val fitViewport: Boolean,
+        val approxAvailWidthPx: Int,
+        val scrollMaxColPx: Int,
+        var columnSpec: TableColumnSpec,
         val headerBg: Int,
+        val altRowBg: Int,
         val rowViews: MutableList<TableRow>,
         val dividerViews: MutableList<View>,
         var renderedRows: List<List<String>>,
@@ -1057,14 +1423,30 @@ object ChatMarkdownRenderer {
         }
         val result = ArrayList<MdRenderUnit>(blocks.size)
         var currentProse: ArrayList<MdBlock>? = null
+        var currentProseChars = 0
         for (block in blocks) {
             if (isProseMergeable(block)) {
+                val blockChars = when (block) {
+                    is MdBlock.Heading -> block.text.length
+                    is MdBlock.ParagraphBlock -> block.text.length
+                    is MdBlock.QuoteBlock -> block.text.length
+                    is MdBlock.ListItemBlock -> block.text.length
+                    else -> 0
+                }
+                val existing = currentProse
+                if (existing != null && existing.isNotEmpty() && currentProseChars + blockChars > MAX_PROSE_RUN_CHARS) {
+                    result.add(MdRenderUnit.ProseRun(existing))
+                    currentProse = null
+                    currentProseChars = 0
+                }
                 val run = currentProse ?: ArrayList<MdBlock>(4).also { currentProse = it }
                 run.add(block)
+                currentProseChars += blockChars + 1
             } else {
                 currentProse?.let {
                     result.add(MdRenderUnit.ProseRun(it))
                     currentProse = null
+                    currentProseChars = 0
                 }
                 result.add(MdRenderUnit.SingleBlock(block))
             }
@@ -1156,7 +1538,11 @@ object ChatMarkdownRenderer {
             tv.isFocusable = false
             tv.isFocusableInTouchMode = false
             tv.isLongClickable = false
-            tv.text = content
+            if (content is Spannable) {
+                tv.setText(content, TextView.BufferType.SPANNABLE)
+            } else {
+                tv.text = content
+            }
         }
     }
 
@@ -1195,41 +1581,68 @@ object ChatMarkdownRenderer {
     }
 
     /**
-     * Applies a subtle ink-in opacity ramp across the newest trailing characters of an actively
-     * streaming prose block so emerging text glides onto the canvas softly instead of popping abruptly.
+     * Extracts active streaming ink waves from a container's tail child (if any) so that when
+     * streaming completes and blocks merge into selectable prose runs, the final ~200ms dissolve
+     * glides smoothly to 100% opacity with zero abrupt pop.
      */
-    private fun applyStreamingTailFade(text: CharSequence, baseColor: Int): CharSequence {
-        val len = text.length
-        if (len < 3) return text
-        val ssb = if (text is SpannableStringBuilder) text else SpannableStringBuilder(text)
-        // Taper the final ~10 non-whitespace characters gently from 92% down to 44% alpha.
-        val maxFadeChars = minOf(10, len)
-        var end = len
-        while (end > 0 && ssb[end - 1].isWhitespace()) {
-            end--
+    private fun extractTailWaveSnapshot(container: LinearLayout): StreamingTailWaveSnapshot? {
+        if (container.childCount <= 0) return null
+        val tail = container.getChildAt(container.childCount - 1)
+        val tv: SelectableProseTextView? = when (tail) {
+            is SelectableProseTextView -> tail
+            is LinearLayout -> (tail.tag as? RenderedUnitTag)?.codeHolder?.codeTv
+                ?: (if (tail.childCount >= 2) tail.getChildAt(tail.childCount - 1) as? SelectableProseTextView else null)
+            else -> null
         }
-        if (end <= 1) return ssb
-        var start = (end - maxFadeChars).coerceAtLeast(0)
-        if (start > 0 && Character.isLowSurrogate(ssb[start])) {
-            start = (start - 1).coerceAtLeast(0)
+        return tv?.streamingInkAnimator?.snapshotTailWaves()
+    }
+
+    /**
+     * Binds single-paragraph assistant/Bot streaming text directly onto a [SelectableProseTextView]
+     * with mid-stream Markdown stabilization and 120Hz 0% -> 100% ink-dissolve animation.
+     */
+    internal fun bindStreamingInlineText(
+        tv: SelectableProseTextView,
+        text: String,
+        highlightQuery: String?,
+        textColor: Int,
+        scaleFactor: Float,
+        isStreaming: Boolean,
+    ) {
+        val effectiveText = if (isStreaming) StreamingMarkdownStabilizer.stabilize(text) else text
+        val formatted = formatAssistantInlineText(
+            context = tv.context,
+            text = effectiveText,
+            highlightQuery = highlightQuery,
+            textColor = textColor,
+            scaleFactor = scaleFactor,
+        )
+        val content = tv.streamingInkAnimator.prepareContent(
+            tv = tv,
+            content = formatted,
+            isStreaming = isStreaming,
+        )
+        if (content is Spannable) {
+            tv.setText(content, TextView.BufferType.SPANNABLE)
+        } else {
+            tv.text = content
         }
-        val spanLen = end - start
-        if (spanLen <= 1) return ssb
-        var idx = start
-        while (idx < end) {
-            val charCount = Character.charCount(Character.codePointAt(ssb, idx))
-            val nextIdx = (idx + charCount).coerceAtMost(end)
-            val progress = (idx - start).toFloat() / (spanLen - 1).coerceAtLeast(1).toFloat()
-            val alpha = (242f - 102f * progress).toInt().coerceIn(140, 244)
-            ssb.setSpan(
-                ForegroundColorSpan(ColorUtils.setAlphaComponent(baseColor, alpha)),
-                idx,
-                nextIdx,
-                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-            )
-            idx = nextIdx
+    }
+
+    private fun animateDynamicStreamingBlockReveal(view: View) {
+        val enabled = try {
+            ValueAnimator.areAnimatorsEnabled()
+        } catch (_: Throwable) {
+            false
         }
-        return ssb
+        if (!enabled) return
+        view.animate().cancel()
+        view.alpha = 0f
+        view.animate()
+            .alpha(1f)
+            .setDuration(380L)
+            .setInterpolator(MiloMotion.EASE_OUT)
+            .start()
     }
 
     fun renderInto(
@@ -1249,8 +1662,15 @@ object ChatMarkdownRenderer {
         val p = AppStore.palette
         val scale = AppStore.chatFontScale.scaleFactor
         val wrapCode = AppStore.codeWordWrap
+        val prevChildCount = container.childCount
+        val carryTailWaves = if (!streamingTailFade) extractTailWaveSnapshot(container) else null
 
-        val baseBlocks = pretokenizedBlocks ?: tokenizeBlocks(text)
+        val effectiveText = if (streamingTailFade && pretokenizedBlocks == null) {
+            StreamingMarkdownStabilizer.stabilize(text)
+        } else {
+            text
+        }
+        val baseBlocks = pretokenizedBlocks ?: tokenizeBlocks(effectiveText)
         val blocks: List<MdBlock> = if (!extraCodeSnippet.isNullOrBlank()) {
             ArrayList<MdBlock>(baseBlocks.size + 1).apply {
                 addAll(baseBlocks)
@@ -1265,9 +1685,12 @@ object ChatMarkdownRenderer {
             baseBlocks
         }
 
+        // Keep the EXACT same unified ProseRun layout during streaming and settled states (unless
+        // an ultra-long >48-block turn needs split chunking) so completing streaming causes 0.0px
+        // relayout jitter and allows multi-paragraph/multi-bullet Claude waterfall dissolve!
         val units = groupBlocksIntoRenderUnits(
             blocks = blocks,
-            splitProseForStreaming = streamingTailFade && !selectableText,
+            splitProseForStreaming = streamingTailFade && !selectableText && blocks.size > 48,
         )
         val hasMedia = blocks.any { it is MdBlock.MediaBlock }
         val siblingMediaAttachments = if (hasMedia) {
@@ -1323,10 +1746,33 @@ object ChatMarkdownRenderer {
             if (existing != null && oldTag != null && oldTag.sameFullRender(desiredTag)) {
                 return@forEachIndexed
             }
+            // When a non-tail streaming unit's content is identical and it simply stops being the
+            // tail because a newer block appended below it, keep its live Choreographer ink waves
+            // gliding undisturbed instead of rebuilding/snapping it!
+            if (existing != null && oldTag != null &&
+                oldTag.unit == desiredTag.unit &&
+                oldTag.topSpaceDp == desiredTag.topSpaceDp &&
+                oldTag.sameVisualConfig(desiredTag) &&
+                oldTag.selectableText == desiredTag.selectableText &&
+                oldTag.streamingTailFade && !desiredTag.streamingTailFade
+            ) {
+                desiredTag.codeHolder = oldTag.codeHolder
+                desiredTag.tableHolder = oldTag.tableHolder
+                existing.tag = desiredTag
+                return@forEachIndexed
+            }
 
             val targetMarginPx = if (topSpaceDp > 0f) context.dp(topSpaceDp) else 0
             if (existing != null && oldTag != null && oldTag.sameVisualConfig(desiredTag) &&
-                tryUpdateUnitInPlace(existing, oldTag, desiredTag, p, targetMarginPx, onAskAboutSelection)
+                tryUpdateUnitInPlace(
+                    existing = existing,
+                    oldTag = oldTag,
+                    desiredTag = desiredTag,
+                    p = p,
+                    targetMarginPx = targetMarginPx,
+                    onAskAboutSelection = onAskAboutSelection,
+                    carryTailWaves = if (isLastUnit) carryTailWaves else null,
+                )
             ) {
                 desiredTag.codeHolder = oldTag.codeHolder
                 desiredTag.tableHolder = oldTag.tableHolder
@@ -1336,13 +1782,24 @@ object ChatMarkdownRenderer {
 
             val createdCodeHolder: CodeCardHolder?
             val createdTableHolder: TableCardHolder?
+            val unitCarry = if (isLastUnit) carryTailWaves else null
             val view: View = when (unit) {
                 is MdRenderUnit.ProseRun -> {
                     createdCodeHolder = null
                     createdTableHolder = null
                     buildProseRunView(context, unit.blocks, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection).also { tv ->
-                        if (applyTailFade && tv is SelectableProseTextView) {
-                            tv.text = applyStreamingTailFade(tv.text, p.textPrimary)
+                        if (tv is SelectableProseTextView && (applyTailFade || unitCarry != null)) {
+                            val prepared = tv.streamingInkAnimator.prepareContent(
+                                tv = tv,
+                                content = tv.text,
+                                isStreaming = applyTailFade,
+                                carrySnapshot = unitCarry,
+                            )
+                            if (prepared is Spannable) {
+                                tv.setText(prepared, TextView.BufferType.SPANNABLE)
+                            } else {
+                                tv.text = prepared
+                            }
                         }
                     }
                 }
@@ -1351,10 +1808,20 @@ object ChatMarkdownRenderer {
                         createdCodeHolder = null
                         createdTableHolder = null
                         buildChecklistView(context, block, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection).also { row ->
-                            if (applyTailFade && row is LinearLayout && row.childCount >= 2) {
+                            if ((applyTailFade || unitCarry != null) && row is LinearLayout && row.childCount >= 2) {
                                 val bodyTv = row.getChildAt(row.childCount - 1) as? SelectableProseTextView
                                 if (bodyTv != null) {
-                                    bodyTv.text = applyStreamingTailFade(bodyTv.text, p.textPrimary)
+                                    val prepared = bodyTv.streamingInkAnimator.prepareContent(
+                                        tv = bodyTv,
+                                        content = bodyTv.text,
+                                        isStreaming = applyTailFade,
+                                        carrySnapshot = unitCarry,
+                                    )
+                                    if (prepared is Spannable) {
+                                        bodyTv.setText(prepared, TextView.BufferType.SPANNABLE)
+                                    } else {
+                                        bodyTv.text = prepared
+                                    }
                                 }
                             }
                         }
@@ -1386,6 +1853,19 @@ object ChatMarkdownRenderer {
                             onAskAboutSelection = onAskAboutSelection,
                             onCopyCode = onCopyCode,
                         )
+                        if (applyTailFade || unitCarry != null) {
+                            val prepared = holder.codeTv.streamingInkAnimator.prepareContent(
+                                tv = holder.codeTv,
+                                content = holder.codeTv.text,
+                                isStreaming = applyTailFade,
+                                carrySnapshot = unitCarry,
+                            )
+                            if (prepared is Spannable) {
+                                holder.codeTv.setText(prepared, TextView.BufferType.SPANNABLE)
+                            } else {
+                                holder.codeTv.text = prepared
+                            }
+                        }
                         createdCodeHolder = holder
                         createdTableHolder = null
                         card
@@ -1396,8 +1876,18 @@ object ChatMarkdownRenderer {
                         createdCodeHolder = null
                         createdTableHolder = null
                         buildProseRunView(context, listOf(block), p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection).also { tv ->
-                            if (applyTailFade && tv is SelectableProseTextView) {
-                                tv.text = applyStreamingTailFade(tv.text, p.textPrimary)
+                            if (tv is SelectableProseTextView && (applyTailFade || unitCarry != null)) {
+                                val prepared = tv.streamingInkAnimator.prepareContent(
+                                    tv = tv,
+                                    content = tv.text,
+                                    isStreaming = applyTailFade,
+                                    carrySnapshot = unitCarry,
+                                )
+                                if (prepared is Spannable) {
+                                    tv.setText(prepared, TextView.BufferType.SPANNABLE)
+                                } else {
+                                    tv.text = prepared
+                                }
                             }
                         }
                     }
@@ -1431,6 +1921,17 @@ object ChatMarkdownRenderer {
                 container.addView(view, idx, lp)
             } else {
                 container.addView(view, lp)
+                val isStructuralNewBlock = applyTailFade &&
+                    idx >= prevChildCount &&
+                    prevChildCount > 0 &&
+                    (firstBlock is MdBlock.CodeBlock ||
+                        firstBlock is MdBlock.TableBlock ||
+                        firstBlock is MdBlock.QuoteBlock ||
+                        firstBlock is MdBlock.DividerBlock ||
+                        firstBlock is MdBlock.MediaBlock)
+                if (isStructuralNewBlock) {
+                    animateDynamicStreamingBlockReveal(view)
+                }
             }
         }
     }
@@ -1442,6 +1943,7 @@ object ChatMarkdownRenderer {
         p: ThemePalette,
         targetMarginPx: Int,
         onAskAboutSelection: ((String) -> Unit)?,
+        carryTailWaves: StreamingTailWaveSnapshot? = null,
     ): Boolean {
         val oldUnit = oldTag.unit
         val newUnit = desiredTag.unit
@@ -1455,8 +1957,13 @@ object ChatMarkdownRenderer {
                     scale = desiredTag.scale,
                     highlightQuery = desiredTag.highlightQuery,
                 )
-                val rendered = if (desiredTag.streamingTailFade) {
-                    applyStreamingTailFade(baseRendered, p.textPrimary)
+                val rendered = if (desiredTag.streamingTailFade || existing.streamingInkAnimator.hasActiveWaves() || carryTailWaves != null) {
+                    existing.streamingInkAnimator.prepareContent(
+                        tv = existing,
+                        content = baseRendered,
+                        isStreaming = desiredTag.streamingTailFade,
+                        carrySnapshot = carryTailWaves,
+                    )
                 } else {
                     baseRendered
                 }
@@ -1495,8 +2002,13 @@ object ChatMarkdownRenderer {
                             scaleFactor = desiredTag.scale,
                             highlightQuery = desiredTag.highlightQuery,
                         )
-                        val rendered = if (desiredTag.streamingTailFade) {
-                            applyStreamingTailFade(baseRendered, p.textPrimary)
+                        val rendered = if (desiredTag.streamingTailFade || bodyTv.streamingInkAnimator.hasActiveWaves() || carryTailWaves != null) {
+                            bodyTv.streamingInkAnimator.prepareContent(
+                                tv = bodyTv,
+                                content = baseRendered,
+                                isStreaming = desiredTag.streamingTailFade,
+                                carrySnapshot = carryTailWaves,
+                            )
                         } else {
                             baseRendered
                         }
@@ -1531,13 +2043,23 @@ object ChatMarkdownRenderer {
                         val shouldRunFullHighlight = !desiredTag.streamingTailFade ||
                             newBlock.code.length <= 320 ||
                             (nowMs - holder.lastHighlightUptimeMs >= STREAM_CODE_HIGHLIGHT_THROTTLE_MS)
-                        val content: CharSequence = if (shouldRunFullHighlight) {
+                        val baseContent: CharSequence = if (shouldRunFullHighlight) {
                             holder.lastHighlightUptimeMs = nowMs
                             holder.isHighlightedFinal = !desiredTag.streamingTailFade
                             highlightCode(newBlock.code, desiredTag.highlightQuery, p.isDark, p.accent)
                         } else {
                             holder.isHighlightedFinal = false
                             newBlock.code
+                        }
+                        val content = if (desiredTag.streamingTailFade || holder.codeTv.streamingInkAnimator.hasActiveWaves() || carryTailWaves != null) {
+                            holder.codeTv.streamingInkAnimator.prepareContent(
+                                tv = holder.codeTv,
+                                content = baseContent,
+                                isStreaming = desiredTag.streamingTailFade,
+                                carrySnapshot = carryTailWaves,
+                            )
+                        } else {
+                            baseContent
                         }
                         configureTextViewSelection(
                             tv = holder.codeTv,
@@ -1552,7 +2074,8 @@ object ChatMarkdownRenderer {
                     oldBlock is MdBlock.TableBlock && newBlock is MdBlock.TableBlock -> {
                         val holder = oldTag.tableHolder ?: return false
                         val newColCount = newBlock.rows.maxOfOrNull { it.size } ?: 1
-                        if (newColCount != holder.colCount || newBlock.rows.isEmpty()) return false
+                        val newFitViewport = shouldFitTableToViewport(newBlock.rows)
+                        if (newColCount != holder.colCount || newFitViewport != holder.fitViewport || newBlock.rows.isEmpty()) return false
                         updateTableInPlace(
                             context = context,
                             holder = holder,
@@ -1635,6 +2158,14 @@ object ChatMarkdownRenderer {
         )
     }
 
+    private fun resolveLeadingMarginInkAlpha(sp: Spanned?, start: Int, textLen: Int): Float {
+        if (sp == null || textLen <= 0) return 1f
+        val safeStart = start.coerceIn(0, textLen - 1)
+        val probeEnd = (safeStart + 1).coerceAtMost(textLen)
+        val spans = sp.getSpans(safeStart, probeEnd, StreamingInkAlphaSpan::class.java)
+        return spans.firstOrNull()?.alphaFraction?.coerceIn(0f, 1f) ?: 1f
+    }
+
     private class MarkdownBulletSpan(
         private val baseIndentPx: Int,
         private val markerSlotPx: Int,
@@ -1670,7 +2201,11 @@ object ChatMarkdownRenderer {
             if (hollow) {
                 p.strokeWidth = strokeWidthPx
             }
-            p.color = dotColor
+            val inkAlpha = resolveLeadingMarginInkAlpha(sp, start, text.length)
+            p.color = ColorUtils.setAlphaComponent(
+                dotColor,
+                (Color.alpha(dotColor) * inkAlpha).roundToInt().coerceIn(0, 255),
+            )
             p.isAntiAlias = true
             val cx = x + dir * (baseIndentPx + markerSlotPx * 0.34f)
             val cy = baseline + p.ascent() * 0.38f
@@ -1713,8 +2248,12 @@ object ChatMarkdownRenderer {
             val oldColor = p.color
             val oldSize = p.textSize
             val oldTf = p.typeface
+            val inkAlpha = resolveLeadingMarginInkAlpha(sp, start, text.length)
             p.style = Paint.Style.FILL
-            p.color = textColor
+            p.color = ColorUtils.setAlphaComponent(
+                textColor,
+                (Color.alpha(textColor) * inkAlpha).roundToInt().coerceIn(0, 255),
+            )
             p.textSize = textSizePx
             p.typeface = tf
             val drawX = if (dir >= 0) (x + baseIndentPx).toFloat() else (x - baseIndentPx - p.measureText(marker))
@@ -1753,14 +2292,18 @@ object ChatMarkdownRenderer {
             val oldStyle = p.style
             val oldColor = p.color
             val oldAa = p.isAntiAlias
+            val sp = text as? Spanned
+            val inkAlpha = resolveLeadingMarginInkAlpha(sp, start, text.length)
             p.style = Paint.Style.FILL
-            p.color = stripeColor
+            p.color = ColorUtils.setAlphaComponent(
+                stripeColor,
+                (Color.alpha(stripeColor) * inkAlpha).roundToInt().coerceIn(0, 255),
+            )
             p.isAntiAlias = true
             val left = if (dir >= 0) (x + baseIndentPx).toFloat() else (x - baseIndentPx - stripeWidthPx).toFloat()
             val right = left + stripeWidthPx
             val r = stripeWidthPx * 0.5f
 
-            val sp = text as? Spanned
             if (layout != null && sp != null && text.isNotEmpty() && layout.lineCount > 0) {
                 val spanStart = sp.getSpanStart(this)
                 val spanEnd = sp.getSpanEnd(this)
@@ -1813,6 +2356,508 @@ object ChatMarkdownRenderer {
             p.color = oldColor
             p.isAntiAlias = oldAa
         }
+    }
+
+    private class MarkdownChecklistSpan(
+        private val baseIndentPx: Int,
+        private val markerSlotPx: Int,
+        private val boxSizePx: Float,
+        private val cornerRadiusPx: Float,
+        private val strokeWidthPx: Float,
+        private val isChecked: Boolean,
+        private val fillColor: Int,
+        private val borderColor: Int,
+        private val checkColor: Int,
+    ) : LeadingMarginSpan {
+        override fun getLeadingMargin(first: Boolean): Int = baseIndentPx + markerSlotPx
+
+        override fun drawLeadingMargin(
+            c: Canvas,
+            p: Paint,
+            x: Int,
+            dir: Int,
+            top: Int,
+            baseline: Int,
+            bottom: Int,
+            text: CharSequence,
+            start: Int,
+            end: Int,
+            first: Boolean,
+            layout: Layout?,
+        ) {
+            val sp = text as? Spanned
+            val isSpanFirstLine = if (sp != null) start == sp.getSpanStart(this) else first
+            if (!isSpanFirstLine) return
+            val oldStyle = p.style
+            val oldColor = p.color
+            val oldStroke = p.strokeWidth
+            val oldCap = p.strokeCap
+            val oldAa = p.isAntiAlias
+            p.isAntiAlias = true
+            val left = if (dir >= 0) (x + baseIndentPx).toFloat() else (x - baseIndentPx - boxSizePx).toFloat()
+            val cy = baseline + p.ascent() * 0.36f
+            val boxTop = cy - boxSizePx * 0.5f
+            val rect = RectF(left, boxTop, left + boxSizePx, boxTop + boxSizePx)
+            if (isChecked) {
+                p.style = Paint.Style.FILL
+                p.color = fillColor
+                c.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, p)
+                p.style = Paint.Style.STROKE
+                p.color = checkColor
+                p.strokeWidth = strokeWidthPx * 1.35f
+                p.strokeCap = Paint.Cap.ROUND
+                val x1 = left + boxSizePx * 0.25f
+                val y1 = boxTop + boxSizePx * 0.53f
+                val x2 = left + boxSizePx * 0.44f
+                val y2 = boxTop + boxSizePx * 0.72f
+                val x3 = left + boxSizePx * 0.76f
+                val y3 = boxTop + boxSizePx * 0.31f
+                c.drawLine(x1, y1, x2, y2, p)
+                c.drawLine(x2, y2, x3, y3, p)
+            } else {
+                p.style = Paint.Style.STROKE
+                p.color = borderColor
+                p.strokeWidth = strokeWidthPx
+                c.drawRoundRect(rect, cornerRadiusPx, cornerRadiusPx, p)
+            }
+            p.style = oldStyle
+            p.color = oldColor
+            p.strokeWidth = oldStroke
+            p.strokeCap = oldCap
+            p.isAntiAlias = oldAa
+        }
+    }
+
+    /**
+     * Converts raw Markdown into clean, multi-line plain text for the Select Text reader
+     * and clipboard copy, stripping all block/inline Markdown syntax (`###`, `**`, `---`,
+     * `| --- |`, ```` ``` ````, `>`, `- [x]`, `[label](url)`, `![alt](url)`, `<br>`, `\*`, etc.)
+     * while preserving code contents, math (`2**10`), globs (`*.go`), and identifiers (`__init__`).
+     */
+    fun formatSelectablePlainText(rawText: String): String {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return ""
+        val blocks = tokenizeBlocks(trimmed)
+        if (blocks.isEmpty()) return trimmed
+
+        val out = StringBuilder(trimmed.length)
+        var lastEmittedBlock: MdBlock? = null
+
+        fun appendSeparator(nextBlock: MdBlock) {
+            val prev = lastEmittedBlock ?: return
+            if (prev is MdBlock.ListItemBlock && nextBlock is MdBlock.ListItemBlock) {
+                out.append('\n')
+            } else {
+                out.append("\n\n")
+            }
+        }
+
+        for (block in blocks) {
+            when (block) {
+                is MdBlock.DividerBlock -> Unit
+                is MdBlock.Heading -> {
+                    val clean = stripInlineMarkdownForSelection(block.text).trim()
+                    if (clean.isNotEmpty()) {
+                        appendSeparator(block)
+                        out.append(clean)
+                        lastEmittedBlock = block
+                    }
+                }
+                is MdBlock.ParagraphBlock -> {
+                    val clean = stripInlineMarkdownForSelection(block.text).trim()
+                    if (clean.isNotEmpty()) {
+                        appendSeparator(block)
+                        out.append(clean)
+                        lastEmittedBlock = block
+                    }
+                }
+                is MdBlock.QuoteBlock -> {
+                    val clean = stripInlineMarkdownForSelection(block.text).trim()
+                    if (clean.isNotEmpty()) {
+                        appendSeparator(block)
+                        out.append(clean)
+                        lastEmittedBlock = block
+                    }
+                }
+                is MdBlock.ListItemBlock -> {
+                    val clean = stripInlineMarkdownForSelection(block.text).trim()
+                    if (clean.isNotEmpty()) {
+                        appendSeparator(block)
+                        out.append(clean)
+                        lastEmittedBlock = block
+                    }
+                }
+                is MdBlock.TableBlock -> {
+                    val rowStrings = block.rows.mapNotNull { row ->
+                        val cells = row.map { stripInlineMarkdownForSelection(it).trim() }.filter { it.isNotEmpty() }
+                        if (cells.isEmpty()) null else cells.joinToString("   ")
+                    }
+                    if (rowStrings.isNotEmpty()) {
+                        appendSeparator(block)
+                        out.append(rowStrings.joinToString("\n"))
+                        lastEmittedBlock = block
+                    }
+                }
+                is MdBlock.CodeBlock -> {
+                    val code = block.code.trimEnd('\n')
+                    if (code.isNotEmpty()) {
+                        appendSeparator(block)
+                        out.append(code)
+                        lastEmittedBlock = block
+                    }
+                }
+                is MdBlock.MediaBlock -> {
+                    val alt = stripInlineMarkdownForSelection(block.alt).trim()
+                    if (alt.isNotEmpty()) {
+                        appendSeparator(block)
+                        out.append(alt)
+                        lastEmittedBlock = block
+                    }
+                }
+            }
+        }
+        return out.toString().ifBlank { trimmed }
+    }
+
+    /**
+     * Renders an entire Markdown message into a single continuous, rich, character-selectable
+     * [SpannableStringBuilder] for the Select Text page so users can drag selection handles across
+     * headings, paragraphs, lists, checklists, blockquotes, tables, and code blocks with zero
+     * raw Markdown syntax symbols and full selection highlight visibility.
+     */
+    fun formatSelectableDocument(
+        context: Context,
+        rawText: String,
+        palette: ThemePalette,
+        scaleFactor: Float = AppStore.chatFontScale.scaleFactor,
+    ): SpannableStringBuilder {
+        val trimmed = rawText.trim()
+        if (trimmed.isEmpty()) return SpannableStringBuilder()
+        val blocks = tokenizeBlocks(trimmed)
+        if (blocks.isEmpty()) return SpannableStringBuilder(trimmed)
+
+        val builder = SpannableStringBuilder()
+        val dm = context.resources.displayMetrics
+        val blankGapPx = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_SP,
+            7.5f * scaleFactor,
+            dm,
+        ).roundToInt()
+        var lastEmittedBlock: MdBlock? = null
+
+        fun appendBlockBreak(nextBlock: MdBlock) {
+            val prev = lastEmittedBlock ?: return
+            if (prev is MdBlock.ListItemBlock && nextBlock is MdBlock.ListItemBlock) {
+                builder.append('\n')
+            } else {
+                builder.append('\n')
+                val gapStart = builder.length
+                builder.append('\n')
+                builder.setSpan(
+                    AbsoluteSizeSpan(blankGapPx, false),
+                    gapStart,
+                    builder.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            }
+        }
+
+        for (block in blocks) {
+            when (block) {
+                is MdBlock.DividerBlock -> Unit
+                is MdBlock.Heading -> {
+                    val inline = buildInlineSpannable(
+                        context = context,
+                        rawText = block.text,
+                        palette = palette,
+                        baseTextColor = palette.textPrimary,
+                        scaleFactor = scaleFactor,
+                        highlightQuery = null,
+                        onBubbleSurface = false,
+                        useReplacementSpanForInlineCode = false,
+                    )
+                    if (inline.toString().isBlank()) continue
+                    appendBlockBreak(block)
+                    val start = builder.length
+                    builder.append(inline)
+                    val end = builder.length
+                    val headingSp = when (block.level) {
+                        1 -> 20.5f
+                        2 -> 18.5f
+                        3 -> 17.0f
+                        else -> 16.2f
+                    }
+                    val headingPx = TypedValue.applyDimension(
+                        TypedValue.COMPLEX_UNIT_SP,
+                        headingSp * scaleFactor,
+                        dm,
+                    ).roundToInt()
+                    builder.setSpan(
+                        AbsoluteSizeSpan(headingPx, false),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    builder.setSpan(
+                        CustomTypefaceSpan(if (block.level <= 2) fontBold else fontSemibold),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    lastEmittedBlock = block
+                }
+                is MdBlock.ParagraphBlock -> {
+                    val inline = buildInlineSpannable(
+                        context = context,
+                        rawText = block.text,
+                        palette = palette,
+                        baseTextColor = palette.textPrimary,
+                        scaleFactor = scaleFactor,
+                        highlightQuery = null,
+                        onBubbleSurface = false,
+                        useReplacementSpanForInlineCode = false,
+                    )
+                    if (inline.toString().isBlank()) continue
+                    appendBlockBreak(block)
+                    builder.append(inline)
+                    lastEmittedBlock = block
+                }
+                is MdBlock.QuoteBlock -> {
+                    val inline = buildInlineSpannable(
+                        context = context,
+                        rawText = block.text,
+                        palette = palette,
+                        baseTextColor = palette.textSecondary,
+                        scaleFactor = scaleFactor,
+                        highlightQuery = null,
+                        onBubbleSurface = false,
+                        useReplacementSpanForInlineCode = false,
+                    )
+                    if (inline.toString().isBlank()) continue
+                    appendBlockBreak(block)
+                    val start = builder.length
+                    builder.append(inline)
+                    val end = builder.length
+                    val quotePx = TypedValue.applyDimension(
+                        TypedValue.COMPLEX_UNIT_SP,
+                        15.0f * scaleFactor,
+                        dm,
+                    ).roundToInt()
+                    builder.setSpan(
+                        AbsoluteSizeSpan(quotePx, false),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    builder.setSpan(
+                        ForegroundColorSpan(palette.textSecondary),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    val baseIndentPx = if (block.indentLevel > 0) context.dp(12f * scaleFactor * block.indentLevel) else 0
+                    builder.setSpan(
+                        MarkdownQuoteSpan(
+                            baseIndentPx = baseIndentPx,
+                            stripeWidthPx = context.dpF(3f),
+                            indentPx = context.dp(14f),
+                            stripeColor = palette.accent,
+                            firstLineTopOffsetPx = 0,
+                            lineSpacingExtraPx = context.dpF(PROSE_LINE_SPACING_EXTRA_DP),
+                        ),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    lastEmittedBlock = block
+                }
+                is MdBlock.ListItemBlock -> {
+                    val inline = buildInlineSpannable(
+                        context = context,
+                        rawText = block.text,
+                        palette = palette,
+                        baseTextColor = if (block.isChecklist && block.isChecked) palette.textSecondary else palette.textPrimary,
+                        scaleFactor = scaleFactor,
+                        highlightQuery = null,
+                        onBubbleSurface = false,
+                        useReplacementSpanForInlineCode = false,
+                    )
+                    if (inline.toString().isBlank()) continue
+                    appendBlockBreak(block)
+                    val start = builder.length
+                    builder.append(inline)
+                    val end = builder.length
+                    val baseIndentPx = if (block.indentLevel > 0) context.dp(14f * scaleFactor * block.indentLevel) else 0
+                    when {
+                        block.isChecklist -> {
+                            builder.setSpan(
+                                MarkdownChecklistSpan(
+                                    baseIndentPx = baseIndentPx,
+                                    markerSlotPx = context.dp(22f * scaleFactor),
+                                    boxSizePx = context.dpF(14.5f * scaleFactor),
+                                    cornerRadiusPx = context.dpF(4f),
+                                    strokeWidthPx = context.dpF(1.3f),
+                                    isChecked = block.isChecked,
+                                    fillColor = palette.accent,
+                                    borderColor = palette.textMuted,
+                                    checkColor = palette.onAccent,
+                                ),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                            if (block.isChecked) {
+                                builder.setSpan(
+                                    ForegroundColorSpan(palette.textSecondary),
+                                    start,
+                                    end,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                                )
+                            }
+                        }
+                        block.isOrdered -> {
+                            val markerPx = TypedValue.applyDimension(
+                                TypedValue.COMPLEX_UNIT_SP,
+                                15.2f * scaleFactor,
+                                dm,
+                            )
+                            orderedMarkerMeasurePaint.textSize = markerPx
+                            orderedMarkerMeasurePaint.typeface = fontSemibold
+                            val measuredMarkerW = orderedMarkerMeasurePaint.measureText(block.marker)
+                            val markerSlotPx = maxOf(
+                                context.dp(24f * scaleFactor),
+                                (measuredMarkerW + context.dpF(7f * scaleFactor)).roundToInt(),
+                            )
+                            builder.setSpan(
+                                MarkdownOrderedMarkerSpan(
+                                    baseIndentPx = baseIndentPx,
+                                    markerSlotPx = markerSlotPx,
+                                    marker = block.marker,
+                                    textSizePx = markerPx,
+                                    textColor = palette.textPrimary,
+                                    tf = fontSemibold,
+                                ),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                        else -> {
+                            val hollow = block.indentLevel > 0
+                            builder.setSpan(
+                                MarkdownBulletSpan(
+                                    baseIndentPx = baseIndentPx,
+                                    markerSlotPx = context.dp(20f * scaleFactor),
+                                    dotRadiusPx = context.dpF((if (hollow) 2.2f else 2.5f) * scaleFactor),
+                                    dotColor = if (hollow) palette.textSecondary else palette.textPrimary,
+                                    hollow = hollow,
+                                    strokeWidthPx = context.dpF(1.3f),
+                                ),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                    }
+                    lastEmittedBlock = block
+                }
+                is MdBlock.TableBlock -> {
+                    val renderedRows = block.rows.mapNotNull { row ->
+                        val renderedCells = row.map { cell ->
+                            buildInlineSpannable(
+                                context = context,
+                                rawText = cell,
+                                palette = palette,
+                                baseTextColor = palette.textPrimary,
+                                scaleFactor = scaleFactor * 0.94f,
+                                highlightQuery = null,
+                                onBubbleSurface = false,
+                                useReplacementSpanForInlineCode = false,
+                            )
+                        }.filter { it.toString().isNotBlank() }
+                        renderedCells.ifEmpty { null }
+                    }
+                    if (renderedRows.isEmpty()) continue
+                    appendBlockBreak(block)
+                    val tableTextPx = TypedValue.applyDimension(
+                        TypedValue.COMPLEX_UNIT_SP,
+                        14.5f * scaleFactor,
+                        dm,
+                    ).roundToInt()
+                    renderedRows.forEachIndexed { rIdx, cells ->
+                        if (rIdx > 0) builder.append('\n')
+                        val rowStart = builder.length
+                        cells.forEachIndexed { cIdx, cellSpan ->
+                            if (cIdx > 0) builder.append("   ")
+                            builder.append(cellSpan)
+                        }
+                        val rowEnd = builder.length
+                        builder.setSpan(
+                            AbsoluteSizeSpan(tableTextPx, false),
+                            rowStart,
+                            rowEnd,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                        if (rIdx == 0) {
+                            builder.setSpan(
+                                CustomTypefaceSpan(fontSemibold),
+                                rowStart,
+                                rowEnd,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                        }
+                    }
+                    lastEmittedBlock = block
+                }
+                is MdBlock.CodeBlock -> {
+                    val code = block.code.trimEnd('\n')
+                    if (code.isEmpty()) continue
+                    appendBlockBreak(block)
+                    val start = builder.length
+                    builder.append(code)
+                    val end = builder.length
+                    val codePx = TypedValue.applyDimension(
+                        TypedValue.COMPLEX_UNIT_SP,
+                        13.2f * scaleFactor,
+                        dm,
+                    ).roundToInt()
+                    builder.setSpan(
+                        CustomTypefaceSpan(Typeface.MONOSPACE),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    builder.setSpan(
+                        AbsoluteSizeSpan(codePx, false),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    builder.setSpan(
+                        LeadingMarginSpan.Standard(context.dp(10f)),
+                        start,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    lastEmittedBlock = block
+                }
+                is MdBlock.MediaBlock -> {
+                    val alt = stripInlineMarkdownForSelection(block.alt).trim()
+                    if (alt.isEmpty()) continue
+                    appendBlockBreak(block)
+                    val start = builder.length
+                    builder.append(alt)
+                    builder.setSpan(
+                        ForegroundColorSpan(palette.textSecondary),
+                        start,
+                        builder.length,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                    lastEmittedBlock = block
+                }
+            }
+        }
+        return if (builder.toString().isBlank()) SpannableStringBuilder(trimmed) else builder
     }
 
     private fun buildProseRunSpannable(
@@ -1880,13 +2925,13 @@ object ChatMarkdownRenderer {
                         builder.setSpan(
                             AbsoluteSizeSpan(headingPx, false),
                             blockStart,
-                            textEnd,
+                            paraSpanEnd,
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                         )
                         builder.setSpan(
                             CustomTypefaceSpan(if (block.level <= 2) fontBold else fontSemibold),
                             blockStart,
-                            textEnd,
+                            paraSpanEnd,
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                         )
                     }
@@ -1899,7 +2944,7 @@ object ChatMarkdownRenderer {
                         builder.setSpan(
                             AbsoluteSizeSpan(quotePx, false),
                             blockStart,
-                            textEnd,
+                            paraSpanEnd,
                             Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                         )
                     }
@@ -2230,10 +3275,119 @@ object ChatMarkdownRenderer {
         return wrapper
     }
 
+    internal fun estimatedTableCellVisualUnits(raw: String): Int {
+        val cleaned = stripInlineMarkdownForSelection(raw)
+        var maxLineUnits = 0
+        var currentUnits = 0
+        var i = 0
+        while (i < cleaned.length) {
+            val cp = cleaned.codePointAt(i)
+            i += Character.charCount(cp)
+            if (cp == 0x0A || cp == 0x0D) {
+                if (currentUnits > maxLineUnits) maxLineUnits = currentUnits
+                currentUnits = 0
+            } else if (cp >= 0x2E80) {
+                currentUnits += 2
+            } else {
+                currentUnits += 1
+            }
+        }
+        return maxOf(maxLineUnits, currentUnits)
+    }
+
+    /**
+     * 1–2 column tables (key/value summaries) and compact 3-column tables fit 100% inside the
+     * chat viewport width without horizontal cutoff or overlaid scroll badges (1:1 iOS parity).
+     */
+    internal fun shouldFitTableToViewport(rows: List<List<String>>): Boolean {
+        val colCount = rows.maxOfOrNull { it.size } ?: 0
+        if (colCount <= 2) return true
+        if (colCount == 3) {
+            val maxColUnits = IntArray(3)
+            for (row in rows) {
+                for (c in 0 until minOf(3, row.size)) {
+                    val u = estimatedTableCellVisualUnits(row[c])
+                    if (u > maxColUnits[c]) maxColUnits[c] = u
+                }
+            }
+            val totalUnits = maxColUnits.sum()
+            val widestCol = maxColUnits.maxOrNull() ?: 0
+            return totalUnits <= 38 && widestCol <= 18
+        }
+        return false
+    }
+
+    internal fun computeTableColumnLayout(
+        rows: List<List<String>>,
+        availWidthPx: Int,
+        fitViewport: Boolean,
+        scrollMaxColPx: Int,
+    ): TableColumnSpec {
+        val colCount = (rows.maxOfOrNull { it.size } ?: 1).coerceAtLeast(1)
+        val safeAvail = availWidthPx.coerceAtLeast(scrollMaxColPx)
+        if (!fitViewport) {
+            return TableColumnSpec(
+                fitViewport = false,
+                colMaxWidthsPx = IntArray(colCount) { scrollMaxColPx },
+                shrinkCols = BooleanArray(colCount) { false },
+                stretchCols = BooleanArray(colCount) { true },
+            )
+        }
+        if (colCount == 1) {
+            return TableColumnSpec(
+                fitViewport = true,
+                colMaxWidthsPx = intArrayOf(safeAvail),
+                shrinkCols = booleanArrayOf(true),
+                stretchCols = booleanArrayOf(true),
+            )
+        }
+        if (colCount == 2) {
+            var u0 = 0
+            var u1 = 0
+            for (row in rows) {
+                if (row.isNotEmpty()) u0 = maxOf(u0, estimatedTableCellVisualUnits(row[0]))
+                if (row.size >= 2) u1 = maxOf(u1, estimatedTableCellVisualUnits(row[1]))
+            }
+            return if (u1 in 1..12 && u0 > u1 * 2) {
+                TableColumnSpec(
+                    fitViewport = true,
+                    colMaxWidthsPx = intArrayOf(Int.MAX_VALUE, (safeAvail * 0.40f).roundToInt()),
+                    shrinkCols = booleanArrayOf(true, false),
+                    stretchCols = booleanArrayOf(true, false),
+                )
+            } else {
+                val cap0Ratio = if (u0 > 18 && u1 > 18) 0.44f else 0.40f
+                TableColumnSpec(
+                    fitViewport = true,
+                    colMaxWidthsPx = intArrayOf((safeAvail * cap0Ratio).roundToInt(), Int.MAX_VALUE),
+                    shrinkCols = booleanArrayOf(false, true),
+                    stretchCols = booleanArrayOf(false, true),
+                )
+            }
+        }
+        val perColCap = (safeAvail * 0.46f).roundToInt()
+        return TableColumnSpec(
+            fitViewport = true,
+            colMaxWidthsPx = IntArray(colCount) { perColCap },
+            shrinkCols = BooleanArray(colCount) { true },
+            stretchCols = BooleanArray(colCount) { true },
+        )
+    }
+
+    private fun applyTableLayoutColumnFlags(tableLayout: TableLayout, spec: TableColumnSpec) {
+        tableLayout.isStretchAllColumns = false
+        tableLayout.isShrinkAllColumns = false
+        for (c in spec.shrinkCols.indices) {
+            tableLayout.setColumnShrinkable(c, spec.shrinkCols[c])
+            tableLayout.setColumnStretchable(c, spec.stretchCols[c])
+        }
+    }
+
     private fun buildTableCellView(
         context: Context,
         cellText: String,
         isHeader: Boolean,
+        maxColWidthPx: Int,
         p: ThemePalette,
         scale: Float,
         highlightQuery: String?,
@@ -2241,20 +3395,17 @@ object ChatMarkdownRenderer {
         askLabel: String,
         onAskAboutSelection: ((String) -> Unit)?,
     ): SelectableProseTextView = SelectableProseTextView(context).apply {
-        val rendered = buildInlineSpannable(context, cellText, p, p.textPrimary, scale * 0.94f, highlightQuery)
+        val rendered = buildInlineSpannable(context, cellText, p, p.textPrimary, scale * 0.96f, highlightQuery)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.2f * scale)
         typeface = if (isHeader) fontSemibold else fontRegular
         applyReadableBodyStyle()
         setTextColor(p.textPrimary)
-        setPadding(
-            context.dp(11f),
-            context.dp(if (isHeader) 9.5f else 9f),
-            context.dp(11f),
-            context.dp(if (isHeader) 9.5f else 9f),
-        )
-        minWidth = context.dp(72f)
-        maxWidth = context.dp(220f)
-        setLineSpacing(context.dpF(3.8f), 1f)
+        val hPad = context.dp(14f)
+        val vPad = context.dp(if (isHeader) 11.5f else 11f)
+        setPadding(hPad, vPad, hPad, vPad)
+        minWidth = context.dp(76f)
+        maxWidth = maxColWidthPx
+        setLineSpacing(context.dpF(4.5f), 1f)
         configureTextViewSelection(
             tv = this,
             content = rendered,
@@ -2270,10 +3421,12 @@ object ChatMarkdownRenderer {
 
     private fun buildTableRowView(
         context: Context,
+        rowIdx: Int,
         cells: List<String>,
         colCount: Int,
-        isHeader: Boolean,
+        colMaxWidthsPx: IntArray,
         headerBg: Int,
+        altRowBg: Int,
         p: ThemePalette,
         scale: Float,
         highlightQuery: String?,
@@ -2281,15 +3434,26 @@ object ChatMarkdownRenderer {
         askLabel: String,
         onAskAboutSelection: ((String) -> Unit)?,
     ): TableRow {
+        val isHeader = rowIdx == 0
         val tableRow = TableRow(context).apply {
-            if (isHeader) {
-                setBackgroundColor(headerBg)
+            when {
+                isHeader -> setBackgroundColor(headerBg)
+                rowIdx % 2 == 0 -> setBackgroundColor(altRowBg)
+            }
+            if (colCount > 1) {
+                dividerDrawable = android.graphics.drawable.GradientDrawable().apply {
+                    shape = android.graphics.drawable.GradientDrawable.RECTANGLE
+                    setColor(p.border)
+                    setSize(context.dp(0.6f).coerceAtLeast(1), 1)
+                }
+                showDividers = LinearLayout.SHOW_DIVIDER_MIDDLE
             }
         }
         for (c in 0 until colCount) {
             val cellText = cells.getOrElse(c) { "" }
+            val maxW = colMaxWidthsPx.getOrElse(c) { context.dp(248f) }
             tableRow.addView(
-                buildTableCellView(context, cellText, isHeader, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection),
+                buildTableCellView(context, cellText, isHeader, maxW, p, scale, highlightQuery, selectableText, askLabel, onAskAboutSelection),
                 TableRow.LayoutParams(
                     TableRow.LayoutParams.WRAP_CONTENT,
                     TableRow.LayoutParams.WRAP_CONTENT,
@@ -2315,6 +3479,19 @@ object ChatMarkdownRenderer {
     ) {
         val oldRows = holder.renderedRows
         val tableLayout = holder.tableLayout
+        val newSpec = computeTableColumnLayout(
+            rows = newRows,
+            availWidthPx = holder.approxAvailWidthPx,
+            fitViewport = holder.fitViewport,
+            scrollMaxColPx = holder.scrollMaxColPx,
+        )
+        val specChanged = !newSpec.colMaxWidthsPx.contentEquals(holder.columnSpec.colMaxWidthsPx) ||
+            !newSpec.shrinkCols.contentEquals(holder.columnSpec.shrinkCols)
+        if (specChanged) {
+            holder.columnSpec = newSpec
+            applyTableLayoutColumnFlags(tableLayout, newSpec)
+        }
+
         // Remove any excess trailing rows & their preceding dividers if table shrank
         while (holder.rowViews.size > newRows.size) {
             val lastRow = holder.rowViews.removeAt(holder.rowViews.lastIndex)
@@ -2328,14 +3505,20 @@ object ChatMarkdownRenderer {
             val newCells = newRows[r]
             if (r < holder.rowViews.size) {
                 val prevCells = oldRows.getOrNull(r)
-                if (!selectionChanged && prevCells == newCells) continue
                 val rowView = holder.rowViews[r]
+                if (specChanged) {
+                    for (c in 0 until holder.colCount) {
+                        val cellTv = rowView.getChildAt(c) as? SelectableProseTextView ?: continue
+                        cellTv.maxWidth = newSpec.colMaxWidthsPx.getOrElse(c) { holder.scrollMaxColPx }
+                    }
+                }
+                if (!selectionChanged && prevCells == newCells) continue
                 for (c in 0 until holder.colCount) {
                     val newText = newCells.getOrElse(c) { "" }
                     val prevText = prevCells?.getOrElse(c) { "" }
                     if (!selectionChanged && prevText == newText) continue
                     val cellTv = rowView.getChildAt(c) as? SelectableProseTextView ?: continue
-                    val rendered = buildInlineSpannable(context, newText, p, p.textPrimary, scale * 0.94f, highlightQuery)
+                    val rendered = buildInlineSpannable(context, newText, p, p.textPrimary, scale * 0.96f, highlightQuery)
                     configureTextViewSelection(
                         tv = cellTv,
                         content = rendered,
@@ -2365,10 +3548,12 @@ object ChatMarkdownRenderer {
                 }
                 val newRow = buildTableRowView(
                     context = context,
+                    rowIdx = r,
                     cells = newCells,
                     colCount = holder.colCount,
-                    isHeader = r == 0,
+                    colMaxWidthsPx = newSpec.colMaxWidthsPx,
                     headerBg = holder.headerBg,
+                    altRowBg = holder.altRowBg,
                     p = p,
                     scale = scale,
                     highlightQuery = highlightQuery,
@@ -2400,21 +3585,33 @@ object ChatMarkdownRenderer {
         onAskAboutSelection: ((String) -> Unit)?,
     ): Pair<View, TableCardHolder> {
         val colCount = rows.maxOfOrNull { it.size } ?: 1
+        val fitViewport = shouldFitTableToViewport(rows)
+        val screenWidthPx = context.resources.displayMetrics.widthPixels
+        val approxAvailWidthPx = (screenWidthPx - context.dp(36f)).coerceAtLeast(context.dp(248f))
+        val scrollMaxColPx = context.dp(248f)
+        val columnSpec = computeTableColumnLayout(
+            rows = rows,
+            availWidthPx = approxAvailWidthPx,
+            fitViewport = fitViewport,
+            scrollMaxColPx = scrollMaxColPx,
+        )
         val tableLayout = TableLayout(context).apply {
-            isStretchAllColumns = true
-            isShrinkAllColumns = false
+            applyTableLayoutColumnFlags(this, columnSpec)
         }
-        val headerBg = ColorUtils.blendARGB(p.bgChat, p.bgElevated, if (p.isDark) 0.78f else 0.92f)
+        val headerBg = ColorUtils.blendARGB(p.bgSurface, p.bgElevated, if (p.isDark) 0.82f else 0.76f)
+        val altRowBg = ColorUtils.blendARGB(p.bgSurface, p.bgElevated, if (p.isDark) 0.28f else 0.36f)
         val rowViews = ArrayList<TableRow>(rows.size)
         val dividerViews = ArrayList<View>(maxOf(0, rows.size - 1))
         rows.forEachIndexed { rowIdx, cells ->
             val isHeader = rowIdx == 0
             val tableRow = buildTableRowView(
                 context = context,
+                rowIdx = rowIdx,
                 cells = cells,
                 colCount = colCount,
-                isHeader = isHeader,
+                colMaxWidthsPx = columnSpec.colMaxWidthsPx,
                 headerBg = headerBg,
+                altRowBg = altRowBg,
                 p = p,
                 scale = scale,
                 highlightQuery = highlightQuery,
@@ -2441,45 +3638,8 @@ object ChatMarkdownRenderer {
                 )
             }
         }
-        val radiusPx = context.dpF(12f)
-        val strokePx = context.dp(0.65f).coerceAtLeast(1)
-        val hScroll = HorizontalScrollView(context).apply {
-            isHorizontalScrollBarEnabled = true
-            isHorizontalFadingEdgeEnabled = true
-            setFadingEdgeLength(context.dp(20f))
-            isFillViewport = true
-            overScrollMode = View.OVER_SCROLL_NEVER
-            addView(
-                tableLayout,
-                FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT),
-            )
-        }
-        val swipeHintPill = TextView(context).apply {
-            text = L("滑动 →", "Scroll →")
-            textSize = MiloTypography.BADGE
-            typeface = fontMedium
-            setTextColor(p.textSecondary)
-            background = roundedBg(
-                fillColor = if (p.isDark) 0xE62A2A2A.toInt() else 0xEBFFFFFF.toInt(),
-                radiusPx = context.dpF(9f),
-                strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
-                strokeColor = p.borderStrong,
-            )
-            setPadding(context.dp(7f), context.dp(2f), context.dp(7f), context.dp(2f))
-            visibility = View.GONE
-            isClickable = false
-            isFocusable = false
-        }
-        val updateSwipeHint = {
-            val canScrollRight = hScroll.canScrollHorizontally(1)
-            swipeHintPill.visibility = if (canScrollRight) View.VISIBLE else View.GONE
-        }
-        hScroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            hScroll.post(updateSwipeHint)
-        }
-        hScroll.setOnScrollChangeListener { _, _, _, _, _ ->
-            updateSwipeHint()
-        }
+        val radiusPx = context.dpF(MiloRadius.MD)
+        val strokePx = context.dp(0.75f).coerceAtLeast(1)
         val card = FrameLayout(context).apply {
             background = roundedBg(
                 fillColor = p.bgSurface,
@@ -2497,26 +3657,75 @@ object ChatMarkdownRenderer {
                     outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
                 }
             }
-            addView(
-                hScroll,
-                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT),
-            )
-            addView(
-                swipeHintPill,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.TOP or Gravity.END,
-                ).apply {
-                    topMargin = context.dp(6f)
-                    marginEnd = context.dp(6f)
-                },
-            )
+            if (fitViewport) {
+                addView(
+                    tableLayout,
+                    FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT),
+                )
+            } else {
+                val hScroll = HorizontalScrollView(context).apply {
+                    isHorizontalScrollBarEnabled = true
+                    isHorizontalFadingEdgeEnabled = true
+                    setFadingEdgeLength(context.dp(20f))
+                    isFillViewport = true
+                    overScrollMode = View.OVER_SCROLL_NEVER
+                    addView(
+                        tableLayout,
+                        FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT),
+                    )
+                }
+                val swipeHintPill = TextView(context).apply {
+                    text = L("滑动 →", "Scroll →")
+                    textSize = MiloTypography.BADGE
+                    typeface = fontMedium
+                    setTextColor(p.textSecondary)
+                    background = roundedBg(
+                        fillColor = if (p.isDark) 0xE62A2A2A.toInt() else 0xEBFFFFFF.toInt(),
+                        radiusPx = context.dpF(9f),
+                        strokeWidthPx = context.dp(0.5f).coerceAtLeast(1),
+                        strokeColor = p.borderStrong,
+                    )
+                    setPadding(context.dp(7f), context.dp(2f), context.dp(7f), context.dp(2f))
+                    visibility = View.GONE
+                    isClickable = false
+                    isFocusable = false
+                }
+                val updateSwipeHint = {
+                    val canScrollRight = hScroll.canScrollHorizontally(1)
+                    swipeHintPill.visibility = if (canScrollRight) View.VISIBLE else View.GONE
+                }
+                hScroll.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+                    hScroll.post(updateSwipeHint)
+                }
+                hScroll.setOnScrollChangeListener { _, _, _, _, _ ->
+                    updateSwipeHint()
+                }
+                addView(
+                    hScroll,
+                    FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT),
+                )
+                addView(
+                    swipeHintPill,
+                    FrameLayout.LayoutParams(
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        FrameLayout.LayoutParams.WRAP_CONTENT,
+                        Gravity.TOP or Gravity.END,
+                    ).apply {
+                        topMargin = context.dp(6f)
+                        marginEnd = context.dp(6f)
+                    },
+                )
+            }
         }
         val holder = TableCardHolder(
             tableLayout = tableLayout,
             colCount = colCount,
+            fitViewport = fitViewport,
+            approxAvailWidthPx = approxAvailWidthPx,
+            scrollMaxColPx = scrollMaxColPx,
+            columnSpec = columnSpec,
             headerBg = headerBg,
+            altRowBg = altRowBg,
             rowViews = rowViews,
             dividerViews = dividerViews,
             renderedRows = rows,
@@ -2656,6 +3865,414 @@ object ChatMarkdownRenderer {
         return codeCard to holder
     }
 
+    private val PYTHON_DUNDERS = setOf(
+        "init", "main", "name", "file", "str", "repr", "len", "eq",
+        "hash", "call", "dict", "class", "doc", "all", "enter", "exit",
+        "iter", "next", "getitem", "setitem", "getattr", "setattr",
+        "del", "new", "post_init", "slots", "version", "future", "path",
+        "package", "spec", "annotations", "bases", "mro", "bool", "int",
+        "float", "bytes", "format", "contains", "aenter", "aexit", "await",
+    )
+
+    private fun isEscapableMarkdownPunct(c: Char): Boolean =
+        c == '\\' || c == '*' || c == '_' || c == '`' || c == '~' || c == '#' ||
+            c == '[' || c == ']' || c == '(' || c == ')' || c == '>' || c == '-' || c == '!' || c == '|'
+
+    private fun isAsciiAlnum(c: Char): Boolean =
+        c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9'
+
+    private fun isStarDotGlob(s: String, idx: Int): Boolean =
+        idx + 2 < s.length && s[idx] == '*' && s[idx + 1] == '.' && isAsciiAlnum(s[idx + 2])
+
+    private fun isRawUrlLabel(label: String): Boolean {
+        val low = label.trim().lowercase(Locale.US)
+        return low.startsWith("http://") ||
+            low.startsWith("https://") ||
+            low.startsWith("www.") ||
+            low.startsWith("mailto:")
+    }
+
+    private fun matchHtmlBreakTag(s: String, start: Int): Int {
+        val n = s.length
+        if (start + 3 >= n || s[start] != '<') return -1
+        if ((s[start + 1] != 'b' && s[start + 1] != 'B') || (s[start + 2] != 'r' && s[start + 2] != 'R')) {
+            return -1
+        }
+        var j = start + 3
+        while (j < n && (s[j] == ' ' || s[j] == '\t')) j++
+        if (j < n && s[j] == '/') {
+            j++
+            while (j < n && (s[j] == ' ' || s[j] == '\t')) j++
+        }
+        return if (j < n && s[j] == '>') j + 1 else -1
+    }
+
+    private fun findClosingBackticks(s: String, start: Int, tickLen: Int): Int {
+        val n = minOf(s.length, start + MAX_INLINE_SCAN_SPAN)
+        var j = start
+        while (j < n) {
+            if (s[j] == '\n') return -1
+            if (s[j] == '`') {
+                var k = j
+                while (k < n && s[k] == '`') k++
+                if (k - j == tickLen) return j
+                j = k
+                continue
+            }
+            j++
+        }
+        return -1
+    }
+
+    private fun findBalancedBracketClose(s: String, openBracket: Int): Int {
+        val n = minOf(s.length, openBracket + MAX_INLINE_SCAN_SPAN)
+        var depth = 0
+        var j = openBracket + 1
+        while (j < n) {
+            val c = s[j]
+            if (c == '\n') return -1
+            if (c == '\\' && j + 1 < n) {
+                j += 2
+                continue
+            }
+            if (c == '`') {
+                var t = 1
+                while (j + t < n && s[j + t] == '`') t++
+                val closeTick = findClosingBackticks(s, j + t, t)
+                j = if (closeTick >= 0) closeTick + t else j + t
+                continue
+            }
+            if (c == '[') {
+                depth++
+            } else if (c == ']') {
+                if (depth == 0) return j
+                depth--
+            }
+            j++
+        }
+        return -1
+    }
+
+    private fun looksLikeLinkOrFileTarget(raw: String): Boolean {
+        val s = raw.trim()
+        if (s.isEmpty()) return false
+        if (s.startsWith("<")) return true
+        val first = s.substringBefore(' ').substringBefore('\t')
+        val lower = first.lowercase(Locale.US)
+        if (lower.startsWith("http://") ||
+            lower.startsWith("https://") ||
+            lower.startsWith("file://") ||
+            lower.startsWith("conversation://") ||
+            lower.startsWith("milo://") ||
+            lower.startsWith("mailto:") ||
+            lower.startsWith("tel:") ||
+            lower.startsWith("ftp://") ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("vbscript:") ||
+            lower.startsWith("data:") ||
+            lower.startsWith("www.") ||
+            lower.startsWith("/") ||
+            lower.startsWith("./") ||
+            lower.startsWith("../") ||
+            lower.startsWith("#") ||
+            lower.contains("://")
+        ) {
+            return true
+        }
+        return first.contains('.') || first.contains('/')
+    }
+
+    private fun findClosingStarRun(s: String, start: Int, runLen: Int): Int {
+        val n = minOf(s.length, start + MAX_INLINE_SCAN_SPAN)
+        var j = start
+        var crossedNewline = false
+        while (j + runLen <= n) {
+            if (s[j] == '\n') {
+                if (j + 1 < s.length && s[j + 1] == '\n') return -1
+                crossedNewline = true
+                j++
+                continue
+            }
+            if (s[j] == '\\' && j + 1 < n) {
+                j += 2
+                continue
+            }
+            if (s[j] == '`') {
+                var t = 1
+                while (j + t < n && s[j + t] == '`') t++
+                val closeTick = findClosingBackticks(s, j + t, t)
+                j = if (closeTick >= 0) closeTick + t else j + t
+                continue
+            }
+            if (s[j] == '*') {
+                var k = j
+                while (k < n && s[k] == '*') k++
+                if (k - j >= runLen) {
+                    val leftIsSlash = j > 0 && (s[j - 1] == '/' || s[j - 1] == '\\')
+                    val rightIsSlash = k < n && (s[k] == '/' || s[k] == '\\')
+                    if ((leftIsSlash && rightIsSlash) || (j > start && s[j - 1].isWhitespace() && rightIsSlash)) {
+                        j = k
+                        continue
+                    }
+                    if (runLen == 2 && k - j == 3 && j > start && !s[j - 1].isWhitespace()) {
+                        return k - runLen
+                    }
+                    if (j > start && !s[j - 1].isWhitespace()) {
+                        return j
+                    }
+                    if (crossedNewline && j > start && s[j - 1].isWhitespace() && k < s.length && !s[k].isWhitespace()) {
+                        return -1
+                    }
+                }
+                j = k
+                continue
+            }
+            j++
+        }
+        return -1
+    }
+
+    private fun findClosingUnderscoreRun(s: String, start: Int, runLen: Int): Int {
+        val n = minOf(s.length, start + MAX_INLINE_SCAN_SPAN)
+        if (start >= n || s[start].isWhitespace()) return -1
+        var j = start
+        var crossedNewline = false
+        while (j + runLen <= n) {
+            if (s[j] == '\n') {
+                if (j + 1 < s.length && s[j + 1] == '\n') return -1
+                crossedNewline = true
+                j++
+                continue
+            }
+            if (s[j] == '\\' && j + 1 < n) {
+                j += 2
+                continue
+            }
+            if (s[j] == '`') {
+                var t = 1
+                while (j + t < n && s[j + t] == '`') t++
+                val closeTick = findClosingBackticks(s, j + t, t)
+                j = if (closeTick >= 0) closeTick + t else j + t
+                continue
+            }
+            if (s[j] == '_') {
+                var k = j
+                while (k < n && s[k] == '_') k++
+                if (k - j == runLen && j > start && !s[j - 1].isWhitespace()) {
+                    val rightOk = k == s.length || !isAsciiAlnum(s[k])
+                    if (rightOk) return j
+                }
+                if (crossedNewline && k - j >= runLen && j > start && s[j - 1].isWhitespace() && k < s.length && !s[k].isWhitespace()) {
+                    return -1
+                }
+                j = k
+                continue
+            }
+            j++
+        }
+        return -1
+    }
+
+    private fun findClosingSingleEmphasis(s: String, start: Int, marker: Char): Int {
+        val n = minOf(s.length, start + MAX_INLINE_SCAN_SPAN)
+        var j = start
+        while (j < n) {
+            if (s[j] == '\n' && j + 1 < n && s[j + 1] == '\n') return -1
+            if (s[j] == '\\' && j + 1 < n) {
+                j += 2
+                continue
+            }
+            if (s[j] == '`') {
+                var t = 1
+                while (j + t < n && s[j + t] == '`') t++
+                val closeTick = findClosingBackticks(s, j + t, t)
+                j = if (closeTick >= 0) closeTick + t else j + t
+                continue
+            }
+            if (s[j] == marker) {
+                var k = j
+                while (k < n && s[k] == marker) k++
+                val run = k - j
+                if (run == 1) {
+                    if (marker == '*' && isStarDotGlob(s, j)) {
+                        j = k
+                        continue
+                    }
+                    if (j > start && !s[j - 1].isWhitespace()) {
+                        val rightOk = k == n || (!isAsciiAlnum(s[k]) && (marker != '_' || s[k] != '_'))
+                        if (rightOk) return j
+                    }
+                } else if (run == 3 && marker == '*' && j > start && !s[j - 1].isWhitespace()) {
+                    val rightOk = k == n || !isAsciiAlnum(s[k])
+                    if (rightOk) return k - 1
+                }
+                j = k
+                continue
+            }
+            j++
+        }
+        return -1
+    }
+
+    internal fun stripInlineMarkdownForSelection(rawText: String): String {
+        val out = StringBuilder(rawText.length)
+        fun walk(segment: String) {
+            val n = segment.length
+            var i = 0
+            while (i < n) {
+                val ch = segment[i]
+                // 0. Backslash-escaped Markdown punctuation
+                if (ch == '\\' && i + 1 < n && isEscapableMarkdownPunct(segment[i + 1])) {
+                    out.append(segment[i + 1])
+                    i += 2
+                    continue
+                }
+                // 0b. HTML <br>, <br/>, <br />
+                if (ch == '<') {
+                    val nextIdx = matchHtmlBreakTag(segment, i)
+                    if (nextIdx >= 0) {
+                        out.append('\n')
+                        i = nextIdx
+                        continue
+                    }
+                }
+                // 1. Inline code: `...` or ``...``
+                if (ch == '`') {
+                    var tickLen = 1
+                    while (i + tickLen < n && segment[i + tickLen] == '`') tickLen++
+                    val close = findClosingBackticks(segment, i + tickLen, tickLen)
+                    if (close >= 0) {
+                        var inner = segment.substring(i + tickLen, close)
+                        if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && inner.isNotBlank()) {
+                            inner = inner.substring(1, inner.length - 1)
+                        }
+                        if (inner.isNotEmpty()) {
+                            out.append(inner)
+                            i = close + tickLen
+                            continue
+                        }
+                    }
+                }
+                // 2a. Inline image: ![alt](target)
+                if (ch == '!' && i + 1 < n && segment[i + 1] == '[') {
+                    val closeBracket = findBalancedBracketClose(segment, i + 1)
+                    if (closeBracket > i + 1 && closeBracket + 1 < n && segment[closeBracket + 1] == '(') {
+                        val target = extractMarkdownLinkTarget(segment, closeBracket + 1)
+                        if (target != null) {
+                            val alt = segment.substring(i + 2, closeBracket)
+                            if (alt.isNotEmpty()) walk(alt)
+                            i = target.second
+                            continue
+                        }
+                    }
+                }
+                // 2b. Markdown link: [label](target)
+                if (ch == '[') {
+                    val closeBracket = findBalancedBracketClose(segment, i)
+                    if (closeBracket > i + 1 && closeBracket + 1 < n && segment[closeBracket + 1] == '(') {
+                        val target = extractMarkdownLinkTarget(segment, closeBracket + 1)
+                        if (target != null) {
+                            val normalized = normalizeLinkUrl(target.first)
+                            if (normalized != null || looksLikeLinkOrFileTarget(target.first)) {
+                                val label = segment.substring(i + 1, closeBracket)
+                                if (isRawUrlLabel(label)) out.append(label) else walk(label)
+                                i = target.second
+                                continue
+                            }
+                        }
+                    }
+                }
+                // 3a. Bold + Italic: ***...***
+                if (ch == '*' && i + 2 < n && segment[i + 1] == '*' && segment[i + 2] == '*') {
+                    val prevAlnum = i > 0 && isAsciiAlnum(segment[i - 1])
+                    val nextOk = i + 3 < n && !segment[i + 3].isWhitespace() && segment[i + 3] != '*'
+                    if (!prevAlnum && nextOk) {
+                        val close = findClosingStarRun(segment, i + 3, 3)
+                        if (close > i + 3) {
+                            walk(segment.substring(i + 3, close))
+                            i = close + 3
+                            continue
+                        }
+                    }
+                }
+                // 3b. Bold: **...**
+                if (ch == '*' && i + 1 < n && segment[i + 1] == '*') {
+                    val prevAlnum = i > 0 && isAsciiAlnum(segment[i - 1])
+                    val prevSlash = i > 0 && (segment[i - 1] == '/' || segment[i - 1] == '\\')
+                    val nextSlash = i + 2 < n && (segment[i + 2] == '/' || segment[i + 2] == '\\')
+                    val nextOk = i + 2 < n &&
+                        !segment[i + 2].isWhitespace() &&
+                        segment[i + 2] != '*' &&
+                        !(prevAlnum && isAsciiAlnum(segment[i + 2])) &&
+                        !(prevSlash && nextSlash) &&
+                        !((i == 0 || segment[i - 1].isWhitespace()) && nextSlash)
+                    if (nextOk) {
+                        val close = findClosingStarRun(segment, i + 2, 2)
+                        if (close > i + 2) {
+                            walk(segment.substring(i + 2, close))
+                            i = close + 2
+                            continue
+                        }
+                    }
+                }
+                // 3c. Underscore bold / bold+italic: ___...___ or __...__
+                if (ch == '_' && i + 1 < n && segment[i + 1] == '_') {
+                    val runLen = if (i + 2 < n && segment[i + 2] == '_') 3 else 2
+                    val leftOk = i == 0 || (!isAsciiAlnum(segment[i - 1]) && segment[i - 1] != '_')
+                    if (leftOk && i + runLen < n && !segment[i + runLen].isWhitespace() && segment[i + runLen] != '_') {
+                        val close = findClosingUnderscoreRun(segment, i + runLen, runLen)
+                        if (close > i + runLen) {
+                            val inner = segment.substring(i + runLen, close)
+                            if (runLen == 2 && inner in PYTHON_DUNDERS) {
+                                out.append(segment, i, close + 2)
+                                i = close + 2
+                                continue
+                            }
+                            walk(inner)
+                            i = close + runLen
+                            continue
+                        }
+                    }
+                }
+                // 4. Strikethrough: ~~...~~
+                if (ch == '~' && i + 1 < n && segment[i + 1] == '~') {
+                    val tildeLimit = minOf(n, i + 2 + MAX_INLINE_SCAN_SPAN)
+                    val close = segment.substring(0, tildeLimit).indexOf("~~", i + 2)
+                    if (close > i + 2 && !segment.substring(i + 2, close).contains("\n\n")) {
+                        walk(segment.substring(i + 2, close))
+                        i = close + 2
+                        continue
+                    }
+                }
+                // 5a. Italic: *...*
+                if (ch == '*' && i + 1 < n && segment[i + 1] != '*' && !segment[i + 1].isWhitespace() && !isStarDotGlob(segment, i)) {
+                    val close = findClosingSingleEmphasis(segment, i + 1, '*')
+                    if (close > i + 1) {
+                        walk(segment.substring(i + 1, close))
+                        i = close + 1
+                        continue
+                    }
+                }
+                // 5b. Italic: _..._
+                if (ch == '_' &&
+                    (i == 0 || (!isAsciiAlnum(segment[i - 1]) && segment[i - 1] != '_')) &&
+                    i + 1 < n && !segment[i + 1].isWhitespace() && segment[i + 1] != '_'
+                ) {
+                    val close = findClosingSingleEmphasis(segment, i + 1, '_')
+                    if (close > i + 1) {
+                        walk(segment.substring(i + 1, close))
+                        i = close + 1
+                        continue
+                    }
+                }
+                out.append(ch)
+                i++
+            }
+        }
+        walk(rawText)
+        return out.toString()
+    }
+
     private fun buildInlineSpannable(
         context: Context,
         rawText: String,
@@ -2664,6 +4281,7 @@ object ChatMarkdownRenderer {
         scaleFactor: Float,
         highlightQuery: String?,
         onBubbleSurface: Boolean = false,
+        useReplacementSpanForInlineCode: Boolean = true,
     ): CharSequence {
         val builder = SpannableStringBuilder()
         val r = (baseTextColor shr 16) and 0xFF
@@ -2778,162 +4396,277 @@ object ChatMarkdownRenderer {
             }
         }
 
+        fun applyBoldColorPreservingLinks(start: Int, end: Int) {
+            val boldColor = if (onBubbleSurface || lightInkOnDark) baseTextColor else palette.textPrimary
+            val linksInRange = builder.getSpans(start, end, ClickableSpan::class.java)
+                .map { builder.getSpanStart(it) to builder.getSpanEnd(it) }
+                .sortedBy { it.first }
+            if (linksInRange.isEmpty()) {
+                builder.setSpan(
+                    ForegroundColorSpan(boldColor),
+                    start,
+                    end,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                )
+            } else {
+                var segStart = start
+                for ((ls, le) in linksInRange) {
+                    if (ls > segStart) {
+                        builder.setSpan(
+                            ForegroundColorSpan(boldColor),
+                            segStart,
+                            ls.coerceAtMost(end),
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                    }
+                    segStart = maxOf(segStart, le)
+                }
+                if (segStart < end) {
+                    builder.setSpan(
+                        ForegroundColorSpan(boldColor),
+                        segStart,
+                        end,
+                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                    )
+                }
+            }
+        }
+
         fun appendInlineTokens(segment: String) {
             val n = segment.length
             var i = 0
             while (i < n) {
                 val ch = segment[i]
-                // 1. Inline code: `...`
-                if (ch == '`') {
-                    val close = segment.indexOf('`', i + 1)
-                    if (close > i + 1 && !segment.substring(i + 1, close).contains('\n')) {
-                        val inner = segment.substring(i + 1, close)
-                        val start = builder.length
-                        val codeSizePx = TypedValue.applyDimension(
-                            TypedValue.COMPLEX_UNIT_SP,
-                            13.2f * scaleFactor,
-                            context.resources.displayMetrics,
-                        )
-                        builder.append(inner)
-                        if (inner.length > MAX_PILL_INLINE_CODE_LEN) {
-                            builder.setSpan(
-                                BackgroundColorSpan(inlineFill),
-                                start,
-                                builder.length,
-                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                            )
-                            builder.setSpan(
-                                ForegroundColorSpan(inlineTextColor),
-                                start,
-                                builder.length,
-                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                            )
-                            builder.setSpan(
-                                CustomTypefaceSpan(Typeface.MONOSPACE),
-                                start,
-                                builder.length,
-                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                            )
-                            builder.setSpan(
-                                AbsoluteSizeSpan(codeSizePx.roundToInt(), false),
-                                start,
-                                builder.length,
-                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                            )
-                        } else {
-                            val codeHighlightBg = resolveSearchHighlightBg(
-                                accentColor = palette.accent,
-                                onDarkSurface = palette.isDark || lightInkOnDark,
-                            )
-                            builder.setSpan(
-                                InlineCodeSpan(
-                                    fillColor = inlineFill,
-                                    borderColor = inlineBorder,
-                                    textColor = inlineTextColor,
-                                    textSizePx = codeSizePx,
-                                    radiusPx = context.dpF(5.5f),
-                                    hPadPx = context.dpF(5.5f),
-                                    highlightQuery = highlightQuery?.trim()?.takeIf { it.isNotEmpty() },
-                                    highlightColor = codeHighlightBg,
-                                ),
-                                start,
-                                builder.length,
-                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                            )
-                        }
-                        i = close + 1
+                // 0. Backslash-escaped Markdown punctuation
+                if (ch == '\\' && i + 1 < n && isEscapableMarkdownPunct(segment[i + 1])) {
+                    builder.append(segment[i + 1])
+                    i += 2
+                    continue
+                }
+                // 0b. Inline HTML <br>, <br/>, <br />
+                if (ch == '<') {
+                    val nextIdx = matchHtmlBreakTag(segment, i)
+                    if (nextIdx >= 0) {
+                        builder.append('\n')
+                        i = nextIdx
                         continue
                     }
                 }
-                // 2. Markdown link: [label](target) with balanced parentheses & optional title
-                if (ch == '[') {
-                    val closeBracket = segment.indexOf(']', i + 1)
-                    if (closeBracket > i + 1 && closeBracket + 1 < n && segment[closeBracket + 1] == '(' &&
-                        !segment.substring(i + 1, closeBracket).contains('\n')
-                    ) {
-                        val target = extractMarkdownLinkTarget(segment, closeBracket + 1)
-                        val normalized = target?.first?.let { normalizeLinkUrl(it) }
-                        if (target != null && normalized != null) {
-                            val label = segment.substring(i + 1, closeBracket)
+                // 1. Inline code: `...` or ``...``
+                if (ch == '`') {
+                    var tickLen = 1
+                    while (i + tickLen < n && segment[i + tickLen] == '`') tickLen++
+                    val close = findClosingBackticks(segment, i + tickLen, tickLen)
+                    if (close >= 0) {
+                        var inner = segment.substring(i + tickLen, close)
+                        if (inner.length >= 2 && inner.startsWith(' ') && inner.endsWith(' ') && inner.isNotBlank()) {
+                            inner = inner.substring(1, inner.length - 1)
+                        }
+                        if (inner.isNotEmpty()) {
                             val start = builder.length
-                            appendInlineTokens(label)
-                            val linkColor = if (onBubbleSurface || lightInkOnDark) baseTextColor else palette.accent
-                            builder.setSpan(
-                                object : ClickableSpan() {
-                                    override fun onClick(widget: View) {
-                                        openLink(widget.context, label, normalized)
-                                    }
-
-                                    override fun updateDrawState(ds: TextPaint) {
-                                        ds.color = linkColor
-                                        ds.isUnderlineText = true
-                                    }
-                                },
-                                start,
-                                builder.length,
-                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            val codeSizePx = TypedValue.applyDimension(
+                                TypedValue.COMPLEX_UNIT_SP,
+                                13.2f * scaleFactor,
+                                context.resources.displayMetrics,
                             )
+                            builder.append(inner)
+                            if (!useReplacementSpanForInlineCode || inner.length > MAX_PILL_INLINE_CODE_LEN) {
+                                builder.setSpan(
+                                    BackgroundColorSpan(inlineFill),
+                                    start,
+                                    builder.length,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                                )
+                                builder.setSpan(
+                                    ForegroundColorSpan(inlineTextColor),
+                                    start,
+                                    builder.length,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                                )
+                                builder.setSpan(
+                                    CustomTypefaceSpan(Typeface.MONOSPACE),
+                                    start,
+                                    builder.length,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                                )
+                                builder.setSpan(
+                                    AbsoluteSizeSpan(codeSizePx.roundToInt(), false),
+                                    start,
+                                    builder.length,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                                )
+                            } else {
+                                val codeHighlightBg = resolveSearchHighlightBg(
+                                    accentColor = palette.accent,
+                                    onDarkSurface = palette.isDark || lightInkOnDark,
+                                )
+                                builder.setSpan(
+                                    InlineCodeSpan(
+                                        fillColor = inlineFill,
+                                        borderColor = inlineBorder,
+                                        textColor = inlineTextColor,
+                                        textSizePx = codeSizePx,
+                                        radiusPx = context.dpF(5.5f),
+                                        hPadPx = context.dpF(5.5f),
+                                        highlightQuery = highlightQuery?.trim()?.takeIf { it.isNotEmpty() },
+                                        highlightColor = codeHighlightBg,
+                                    ),
+                                    start,
+                                    builder.length,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                                )
+                            }
+                            i = close + tickLen
+                            continue
+                        }
+                    }
+                }
+                // 2a. Inline image: ![alt](target) — avoid leaking stray '!'
+                if (ch == '!' && i + 1 < n && segment[i + 1] == '[') {
+                    val closeBracket = findBalancedBracketClose(segment, i + 1)
+                    if (closeBracket > i + 1 && closeBracket + 1 < n && segment[closeBracket + 1] == '(') {
+                        val target = extractMarkdownLinkTarget(segment, closeBracket + 1)
+                        if (target != null) {
+                            val alt = segment.substring(i + 2, closeBracket)
+                            if (alt.isNotEmpty()) appendInlineTokens(alt)
                             i = target.second
                             continue
                         }
                     }
                 }
-                // 3. Bold: **...**
-                if (ch == '*' && i + 1 < n && segment[i + 1] == '*') {
-                    val close = segment.indexOf("**", i + 2)
-                    if (close > i + 2 && !segment.substring(i + 2, close).contains('\n')) {
-                        val inner = segment.substring(i + 2, close)
-                        val start = builder.length
-                        appendInlineTokens(inner)
-                        val end = builder.length
-                        builder.setSpan(
-                            CustomTypefaceSpan(fontBold),
-                            start,
-                            end,
-                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                        )
-                        // Apply bold color only to non-link ranges so **[link](https://...)** keeps its accent color.
-                        val boldColor = if (onBubbleSurface || lightInkOnDark) baseTextColor else palette.textPrimary
-                        val linksInRange = builder.getSpans(start, end, ClickableSpan::class.java)
-                            .map { builder.getSpanStart(it) to builder.getSpanEnd(it) }
-                            .sortedBy { it.first }
-                        if (linksInRange.isEmpty()) {
+                // 2b. Markdown link: [label](target) with balanced brackets, balanced parentheses & optional title
+                if (ch == '[') {
+                    val closeBracket = findBalancedBracketClose(segment, i)
+                    if (closeBracket > i + 1 && closeBracket + 1 < n && segment[closeBracket + 1] == '(') {
+                        val target = extractMarkdownLinkTarget(segment, closeBracket + 1)
+                        if (target != null) {
+                            val normalized = normalizeLinkUrl(target.first)
+                            val label = segment.substring(i + 1, closeBracket)
+                            if (normalized != null) {
+                                val start = builder.length
+                                if (isRawUrlLabel(label)) builder.append(label) else appendInlineTokens(label)
+                                val linkColor = if (onBubbleSurface || lightInkOnDark) baseTextColor else palette.accent
+                                builder.setSpan(
+                                    object : ClickableSpan() {
+                                        override fun onClick(widget: View) {
+                                            openLink(widget.context, label, normalized)
+                                        }
+
+                                        override fun updateDrawState(ds: TextPaint) {
+                                            ds.color = linkColor
+                                            ds.isUnderlineText = true
+                                        }
+                                    },
+                                    start,
+                                    builder.length,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                                )
+                                i = target.second
+                                continue
+                            } else if (looksLikeLinkOrFileTarget(target.first)) {
+                                // Relative file/anchor link or blocked unsafe scheme: render clean non-clickable label
+                                if (isRawUrlLabel(label)) builder.append(label) else appendInlineTokens(label)
+                                i = target.second
+                                continue
+                            }
+                        }
+                    }
+                }
+                // 3a. Bold + Italic: ***...***
+                if (ch == '*' && i + 2 < n && segment[i + 1] == '*' && segment[i + 2] == '*') {
+                    val prevAlnum = i > 0 && isAsciiAlnum(segment[i - 1])
+                    val nextOk = i + 3 < n && !segment[i + 3].isWhitespace() && segment[i + 3] != '*'
+                    if (!prevAlnum && nextOk) {
+                        val close = findClosingStarRun(segment, i + 3, 3)
+                        if (close > i + 3) {
+                            val inner = segment.substring(i + 3, close)
+                            val start = builder.length
+                            appendInlineTokens(inner)
+                            val end = builder.length
                             builder.setSpan(
-                                ForegroundColorSpan(boldColor),
+                                StyleSpan(Typeface.BOLD_ITALIC),
                                 start,
                                 end,
                                 Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                             )
-                        } else {
-                            var segStart = start
-                            for ((ls, le) in linksInRange) {
-                                if (ls > segStart) {
-                                    builder.setSpan(
-                                        ForegroundColorSpan(boldColor),
-                                        segStart,
-                                        ls.coerceAtMost(end),
-                                        Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
-                                    )
-                                }
-                                segStart = maxOf(segStart, le)
+                            applyBoldColorPreservingLinks(start, end)
+                            i = close + 3
+                            continue
+                        }
+                    }
+                }
+                // 3b. Bold: **...** (protects math `2**10` and globs `**/*.tmp`)
+                if (ch == '*' && i + 1 < n && segment[i + 1] == '*') {
+                    val prevAlnum = i > 0 && isAsciiAlnum(segment[i - 1])
+                    val prevSlash = i > 0 && (segment[i - 1] == '/' || segment[i - 1] == '\\')
+                    val nextSlash = i + 2 < n && (segment[i + 2] == '/' || segment[i + 2] == '\\')
+                    val nextOk = i + 2 < n &&
+                        !segment[i + 2].isWhitespace() &&
+                        segment[i + 2] != '*' &&
+                        !(prevAlnum && isAsciiAlnum(segment[i + 2])) &&
+                        !(prevSlash && nextSlash) &&
+                        !((i == 0 || segment[i - 1].isWhitespace()) && nextSlash)
+                    if (nextOk) {
+                        val close = findClosingStarRun(segment, i + 2, 2)
+                        if (close > i + 2) {
+                            val inner = segment.substring(i + 2, close)
+                            val start = builder.length
+                            appendInlineTokens(inner)
+                            val end = builder.length
+                            builder.setSpan(
+                                CustomTypefaceSpan(fontBold),
+                                start,
+                                end,
+                                Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                            )
+                            applyBoldColorPreservingLinks(start, end)
+                            i = close + 2
+                            continue
+                        }
+                    }
+                }
+                // 3c. Underscore bold / bold+italic: ___...___ or __...__ (protects Python dunders like `__init__`)
+                if (ch == '_' && i + 1 < n && segment[i + 1] == '_') {
+                    val runLen = if (i + 2 < n && segment[i + 2] == '_') 3 else 2
+                    val leftOk = i == 0 || (!isAsciiAlnum(segment[i - 1]) && segment[i - 1] != '_')
+                    if (leftOk && i + runLen < n && !segment[i + runLen].isWhitespace() && segment[i + runLen] != '_') {
+                        val close = findClosingUnderscoreRun(segment, i + runLen, runLen)
+                        if (close > i + runLen) {
+                            val inner = segment.substring(i + runLen, close)
+                            if (runLen == 2 && inner in PYTHON_DUNDERS) {
+                                builder.append(segment, i, close + 2)
+                                i = close + 2
+                                continue
                             }
-                            if (segStart < end) {
+                            val start = builder.length
+                            appendInlineTokens(inner)
+                            val end = builder.length
+                            if (runLen == 3) {
                                 builder.setSpan(
-                                    ForegroundColorSpan(boldColor),
-                                    segStart,
+                                    StyleSpan(Typeface.BOLD_ITALIC),
+                                    start,
+                                    end,
+                                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                                )
+                            } else {
+                                builder.setSpan(
+                                    CustomTypefaceSpan(fontBold),
+                                    start,
                                     end,
                                     Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
                                 )
                             }
+                            applyBoldColorPreservingLinks(start, end)
+                            i = close + runLen
+                            continue
                         }
-                        i = close + 2
-                        continue
                     }
                 }
                 // 4. Strikethrough: ~~...~~
                 if (ch == '~' && i + 1 < n && segment[i + 1] == '~') {
-                    val close = segment.indexOf("~~", i + 2)
-                    if (close > i + 2 && !segment.substring(i + 2, close).contains('\n')) {
+                    val tildeLimit = minOf(n, i + 2 + MAX_INLINE_SCAN_SPAN)
+                    val close = segment.substring(0, tildeLimit).indexOf("~~", i + 2)
+                    if (close > i + 2 && !segment.substring(i + 2, close).contains("\n\n")) {
                         val inner = segment.substring(i + 2, close)
                         val start = builder.length
                         appendInlineTokens(inner)
@@ -2947,10 +4680,30 @@ object ChatMarkdownRenderer {
                         continue
                     }
                 }
-                // 5. Italic: *...*
-                if (ch == '*' && i + 1 < n && segment[i + 1] != '*' && !segment[i + 1].isWhitespace()) {
-                    val close = segment.indexOf('*', i + 1)
-                    if (close > i + 1 && !segment.substring(i + 1, close).contains('\n')) {
+                // 5a. Italic: *...* (protects file globs like `*.go`)
+                if (ch == '*' && i + 1 < n && segment[i + 1] != '*' && !segment[i + 1].isWhitespace() && !isStarDotGlob(segment, i)) {
+                    val close = findClosingSingleEmphasis(segment, i + 1, '*')
+                    if (close > i + 1) {
+                        val inner = segment.substring(i + 1, close)
+                        val start = builder.length
+                        appendInlineTokens(inner)
+                        builder.setSpan(
+                            StyleSpan(Typeface.ITALIC),
+                            start,
+                            builder.length,
+                            Spanned.SPAN_EXCLUSIVE_EXCLUSIVE,
+                        )
+                        i = close + 1
+                        continue
+                    }
+                }
+                // 5b. Italic: _..._ (word-bounded so `foo_bar_baz` stays untouched)
+                if (ch == '_' &&
+                    (i == 0 || (!isAsciiAlnum(segment[i - 1]) && segment[i - 1] != '_')) &&
+                    i + 1 < n && !segment[i + 1].isWhitespace() && segment[i + 1] != '_'
+                ) {
+                    val close = findClosingSingleEmphasis(segment, i + 1, '_')
+                    if (close > i + 1) {
                         val inner = segment.substring(i + 1, close)
                         val start = builder.length
                         appendInlineTokens(inner)

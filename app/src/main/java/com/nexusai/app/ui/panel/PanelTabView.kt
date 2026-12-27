@@ -15,7 +15,9 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.AppTheme
 import com.nexusai.app.core.BotAvatarDrawable
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.setMiloLongClickListener
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.MiloL10n
@@ -26,10 +28,15 @@ import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ProviderLogoDrawable
 import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.core.applyLiquidGlass
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applyPressScaleFeedback
 import com.nexusai.app.core.applySoftShadow
+import com.nexusai.app.core.clearPressSelectionImmediate
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
+import com.nexusai.app.core.fadeOutPressSelection
+import com.nexusai.app.core.latchPressSelection
+import com.nexusai.app.core.setPressSelectionFraction
 import com.nexusai.app.core.fontMedium
 import com.nexusai.app.core.fontRegular
 import com.nexusai.app.core.fontSemibold
@@ -78,6 +85,31 @@ class PanelTabView(
     private var pendingMainRebuild = false
     private var lastMainPanelSig = ""
     private var lastPluginVaultSig = ""
+    private var latchedTileId: String? = null
+    private var editingPins = false
+    private var latchedHeroQuota: Boolean = false
+    private var latchedSelectionView: View? = null
+
+    fun setLatchedSelectionProgress(fraction: Float) {
+        latchedSelectionView?.setPressSelectionFraction(fraction)
+    }
+
+    fun clearLatchedSelection() {
+        latchedTileId = null
+        latchedHeroQuota = false
+        latchedSelectionView?.clearPressSelectionImmediate()
+        latchedSelectionView = null
+    }
+
+    fun fadeOutLatchedSelection(
+        durationMs: Long = MiloMotion.SELECTION_FADE_OUT_MS,
+        startDelayMs: Long = 0L,
+    ) {
+        latchedTileId = null
+        latchedHeroQuota = false
+        latchedSelectionView?.fadeOutPressSelection(durationMs, startDelayMs)
+        latchedSelectionView = null
+    }
 
     private val pullRevealLayout = PullDownRevealLayout(context)
     private val pluginVaultView = LinearLayout(context).apply {
@@ -93,6 +125,7 @@ class PanelTabView(
         isFillViewport = true
         clipToPadding = false
         isVerticalScrollBarEnabled = false
+        DisplayRefreshRateHelper.applyHighFrameRate(this)
     }
     private val mainCol = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -104,7 +137,7 @@ class PanelTabView(
         isClickable = false
         isFocusable = false
         featherHeightDp = 36f
-        maxAlpha = 0.98f
+        maxAlpha = 1f
     }
     private val panelSearchIcon = ImageView(context)
     private val panelSearchLabel = TextView(context).apply {
@@ -145,7 +178,7 @@ class PanelTabView(
     private val topScrim = TopFadeScrimView(context).apply {
         isClickable = false
         isFocusable = false
-        topSolidPx = dpF(50f)
+        topSolidPx = 0f
         alpha = 0f
     }
     private val floatingTopBar = FrameLayout(context).apply {
@@ -183,7 +216,7 @@ class PanelTabView(
         setOnClickListener {
             AppStore.toggleDarkMode()
         }
-        setOnLongClickListener {
+        setMiloLongClickListener {
             HapticsEngine.longPressActivate(it)
             AppStore.syncSystemDarkMode(
                 AppStore.isNightModeConfig(context.resources.configuration.uiMode),
@@ -253,6 +286,8 @@ class PanelTabView(
         pullRevealLayout.setContent(contentContainer) { scrollView }
 
         addView(pullRevealLayout, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+        DisplayRefreshRateHelper.applyHighFrameRate(this)
+        DisplayRefreshRateHelper.applyHighFrameRate(pullRevealLayout)
         render()
     }
 
@@ -261,7 +296,7 @@ class PanelTabView(
             topSafeInsetPx = topPx
             pullRevealLayout.topSafeInsetPx = topPx
             floatingTopBar.setPadding(dp(14f), topPx + dp(8f), dp(14f), dp(6f))
-            topScrim.topSolidPx = (topPx + dp(50f)).toFloat()
+            topScrim.topSolidPx = 0f
             (topScrim.layoutParams as? LayoutParams)?.let { lp ->
                 val targetH = topPx + dp(116f)
                 if (lp.height != targetH) {
@@ -347,6 +382,13 @@ class PanelTabView(
         themeIcon.setImageDrawable(AppIconDrawable(AppIcon.THEME_TOGGLE, p.textPrimary, dpF(1.85f)))
     }
 
+    fun finishPinEditing(): Boolean {
+        if (!editingPins) return false
+        editingPins = false
+        if (isShown) rebuildMainPanel()
+        return true
+    }
+
     fun closePluginPullIfOpen(): Boolean {
         if (pullRevealLayout.isOpen) {
             pullRevealLayout.close(true)
@@ -380,11 +422,12 @@ class PanelTabView(
                 strokeWidthPx = pillStroke,
                 strokeColor = p.border,
             )
+            panelSearchPill.applyPressFeedback(p, cornerRadiusDp = BorderlessDockMath.COMPOSER_COLLAPSED_RADIUS_DP)
             applySoftShadow(panelSearchPill, 8f)
             panelSearchPill.contentDescription = L("搜索", "Search")
             panelSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textPrimary, dpF(1.9f)))
             panelSearchLabel.text = L("搜索", "Search")
-            panelSearchLabel.setTextColor(p.textMuted)
+            panelSearchLabel.setTextColor(p.textSecondary)
             updateTopBarAppearance(p)
         }
         syncBottomSearchPillPosition()
@@ -438,6 +481,7 @@ class PanelTabView(
                 typeface = fontMedium
                 setTextColor(AppTheme.Dark.textSecondary)
                 setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+                applyPressFeedback(p, cornerRadiusDp = 10f, onDarkSurface = true)
                 setOnClickListener { pullRevealLayout.close(true) }
             },
         )
@@ -458,6 +502,7 @@ class PanelTabView(
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(12f), dp(9f), dp(12f), dp(9f))
                 background = roundedBg(0x14FFFFFF, dpF(14f))
+                applyPressFeedback(p, cornerRadiusDp = 14f, onDarkSurface = true)
             }
             val textCol = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -497,6 +542,7 @@ class PanelTabView(
             }
             row.addView(textCol, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
             row.addView(toggle)
+            row.setOnClickListener { toggle.performClick() }
             pluginRowsCol.addView(
                 row,
                 LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
@@ -514,6 +560,7 @@ class PanelTabView(
             isVerticalFadingEdgeEnabled = true
             setFadingEdgeLength(dp(16f))
             overScrollMode = View.OVER_SCROLL_NEVER
+            DisplayRefreshRateHelper.applyHighFrameRate(this)
             addView(pluginRowsCol, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         }
         pluginVaultView.addView(
@@ -526,6 +573,7 @@ class PanelTabView(
         val p = AppStore.palette
         val (chiefAvatarStyle, chiefAvatarColor) = AppStore.chiefAvatarStyleAndColor()
         return buildString {
+            append(editingPins).append('|')
             append(MiloL10n.isEnglish).append('|')
             append(p.isDark).append('|').append(p.accent).append('|')
             append(AppStore.quota).append('|')
@@ -555,36 +603,46 @@ class PanelTabView(
         val p = AppStore.palette
         mainCol.removeAllViews()
 
-        // 1. Streamlined Obsidian Weekly Model Quota Card
         mainCol.addView(
             buildHeroQuotaCard(),
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(18f)
+                bottomMargin = dp(6f)
             },
         )
 
-        // 3. Draggable Bento Section Header
         val gridHead = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
         gridHead.addView(
             TextView(context).apply {
-                text = L("固定到底栏", "Pin to Dock")
+                text = if (editingPins) L("固定到底栏", "Pin to Dock") else L("工具", "Tools")
                 textSize = 14f
                 typeface = fontMedium
                 setTextColor(p.textPrimary)
             },
             LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
         )
+        gridHead.addView(TextView(context).apply {
+            text = if (editingPins) L("完成", "Done") else L("编辑", "Edit")
+            textSize = 14f
+            typeface = fontMedium
+            setTextColor(p.textSecondary)
+            minimumWidth = dp(44f)
+            minimumHeight = dp(44f)
+            gravity = Gravity.CENTER
+            setOnClickListener {
+                editingPins = !editingPins
+                rebuildMainPanel()
+            }
+        })
         mainCol.addView(
             gridHead,
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                bottomMargin = dp(10f)
+                bottomMargin = dp(4f)
             },
         )
 
-        // 5. 2-Column Bento Cards
         val rows = AppStore.pinnableTiles.chunked(2)
         rows.forEach { pair ->
             val rowLayout = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
@@ -638,12 +696,23 @@ class PanelTabView(
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16f), dp(14f), dp(16f), dp(14f))
-            background = heroSurface
-            applySoftShadow(this, 6f)
+            minimumHeight = dp(48f)
+            val hasQuota = pres.providerRows.isNotEmpty()
+            background = if (hasQuota) heroSurface else roundedBg(p.bgSurface, dpF(16f), dp(0.5f).coerceAtLeast(1), p.border)
+            if (hasQuota) applySoftShadow(this, 6f)
+            applyPressFeedback(p, cornerRadiusDp = if (hasQuota) 20f else 16f, onDarkSurface = hasQuota)
             isClickable = true
             isFocusable = true
             contentDescription = a11ySummary
+            if (latchedHeroQuota) {
+                latchPressSelection()
+                latchedSelectionView = this
+            }
             setOnClickListener {
+                latchedHeroQuota = true
+                latchedTileId = null
+                latchedSelectionView = this
+                latchPressSelection()
                 AppStore.openSettings(SettingsRoute.SUBSCRIPTIONS)
             }
         }
@@ -747,14 +816,14 @@ class PanelTabView(
                     textSize = 13.5f
                     typeface = fontMedium
                     includeFontPadding = false
-                    setTextColor(0xDEFFFFFF.toInt())
+                    setTextColor(p.textPrimary)
                 },
                 LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
             )
             emptyRow.addView(
                 ImageView(context).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(13f), dp(13f))
-                    setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, 0x88FFFFFF.toInt(), dpF(1.8f)))
+                    setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_RIGHT, p.textSecondary, dpF(1.8f)))
                 },
             )
             card.addView(emptyRow)
@@ -782,6 +851,7 @@ class PanelTabView(
             setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
             background = roundedBg(p.bgSurface, dpF(20f), dp(0.5f).coerceAtLeast(1), p.border)
             applySoftShadow(this, 3f)
+            applyPressFeedback(p, cornerRadiusDp = 20f)
         }
 
         val topRow = LinearLayout(context).apply {
@@ -817,8 +887,9 @@ class PanelTabView(
 
         val pinAction = FrameLayout(context).apply {
             contentDescription = if (isPinned) L("已固定「$tileTitle」，点击移出", "Pinned \"$tileTitle\", tap to unpin") else L("固定「$tileTitle」到底栏", "Pin \"$tileTitle\" to dock")
-            minimumWidth = dp(40f)
-            minimumHeight = dp(34f)
+            minimumWidth = dp(44f)
+            minimumHeight = if (editingPins) dp(44f) else dp(34f)
+            applyPressFeedback(p, cornerRadiusDp = 12f)
             if (isPinned) {
                 addView(
                     TextView(context).apply {
@@ -836,7 +907,7 @@ class PanelTabView(
                 addView(
                     ImageView(context).apply {
                         layoutParams = LayoutParams(dp(15f), dp(15f), Gravity.CENTER)
-                        setImageDrawable(AppIconDrawable(AppIcon.PIN, p.textMuted, dpF(1.75f)))
+                        setImageDrawable(AppIconDrawable(AppIcon.PIN, p.textSecondary, dpF(1.75f)))
                     },
                 )
             }
@@ -858,8 +929,20 @@ class PanelTabView(
 
         topRow.addView(iconHolder, LinearLayout.LayoutParams(dp(38f), dp(38f)))
         topRow.addView(View(context), LinearLayout.LayoutParams(0, 1, 1f))
-        topRow.addView(pinAction)
+        if (editingPins || isPinned) {
+            if (!editingPins) {
+                pinAction.setOnClickListener(null)
+                pinAction.isClickable = false
+                pinAction.isFocusable = false
+                pinAction.contentDescription = null
+            }
+            topRow.addView(pinAction)
+        }
 
+        if (editingPins) {
+            card.contentDescription = pinAction.contentDescription
+            pinAction.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
         card.addView(topRow)
         card.addView(
             TextView(context).apply {
@@ -871,14 +954,30 @@ class PanelTabView(
                 ellipsize = TextUtils.TruncateAt.END
             },
             LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                topMargin = dp(14f)
+                topMargin = dp(10f)
             },
         )
 
-        card.setOnClickListener {
-            onTileClick(tile)
+        if (tile.id == latchedTileId) {
+            card.latchPressSelection()
+            latchedSelectionView = card
         }
-        card.setOnLongClickListener {
+        card.setOnClickListener {
+            if (editingPins) {
+                pinAction.performClick()
+                return@setOnClickListener
+            }
+            latchedTileId = tile.id
+            latchedHeroQuota = false
+            latchedSelectionView = card
+            card.latchPressSelection()
+            onTileClick(tile)
+            if (AppStore.previewFeatureTile == null && !AppStore.isBotPushedActive && !AppStore.isPushedWorkspaceDockActive()) {
+                card.postDelayed({ fadeOutLatchedSelection(durationMs = 160L, startDelayMs = 0L) }, 50L)
+            }
+        }
+        card.setMiloLongClickListener {
+            card.clearPressSelectionImmediate()
             card.releaseTouchIfHeld()
             onStartTileDrag(tile, card, card.lastRawX, card.lastRawY)
             true
@@ -896,6 +995,14 @@ class PanelTabView(
         var lastRawY = 0f
             private set
         private var touchDown = false
+
+        override fun setPressed(pressed: Boolean) {
+            val wasPressed = isPressed
+            super.setPressed(pressed)
+            if (wasPressed != pressed) {
+                applyPressScaleFeedback(pressed, 0.975f)
+            }
+        }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             when (ev.actionMasked) {

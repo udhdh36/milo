@@ -57,6 +57,7 @@ public struct ChatWorkspaceView: View {
     @State private var isFileDropTargeted = false
 
     @State private var userSendScrollTrigger: Int = 0
+    @State private var stagedSendUserMsgId: String? = nil
     @State private var starterPromptInjectSeq: Int = 0
     @State private var starterPromptInjectText: String = ""
     @FocusState private var searchFocused: Bool
@@ -170,7 +171,9 @@ public struct ChatWorkspaceView: View {
                     emptyGreetingRefreshSeq: store.emptyGreetingRefreshSeq,
                     editingMsgId: editingMsgId,
                     editDraft: $editDraft,
-                    scrollToBottomTrigger: userSendScrollTrigger &+ store.chatEntryScrollSeq,
+                    scrollToBottomTrigger: store.chatEntryScrollSeq,
+                    chatSendStageUserRowId: stagedSendUserMsgId,
+                    chatSendStageTrigger: userSendScrollTrigger,
                     onPickStarterPrompt: { prompt in
                         starterPromptInjectText = prompt
                         starterPromptInjectSeq &+= 1
@@ -228,7 +231,13 @@ public struct ChatWorkspaceView: View {
                     onOpenScheduleCreate: onOpenScheduleCreate,
                     onOpenLightbox: { req in lightboxRequest = req },
                     onOpenForkSheet: { sess, msgId in forkRequest = (sess, msgId) },
-                    onUserSentMessage: { userSendScrollTrigger += 1 }
+                    onUserSentMessage: {
+                        if let latestUserId = store.state.sessions.first(where: { $0.id == currentSessionId })?
+                            .messages.last(where: { $0.isUser })?.id {
+                            stagedSendUserMsgId = latestUserId
+                            userSendScrollTrigger &+= 1
+                        }
+                    }
                 )
             } else {
                 VStack(spacing: 14) {
@@ -255,15 +264,19 @@ public struct ChatWorkspaceView: View {
                 searchOpen = true
             }
         }
-        .onChange(of: session?.id) { _, _ in
+        .onChange(of: session?.id) { _, newId in
             editingMsgId = nil
-            if let q = store.consumePendingInChatSearchQuery() {
+            stagedSendUserMsgId = nil
+            if let sid = newId, let q = store.consumePendingInChatSearchQuery(forSessionId: sid) {
                 searchQuery = q
                 searchOpen = true
             }
         }
+        .onChange(of: store.chatEntryScrollSeq) { _, _ in
+            stagedSendUserMsgId = nil
+        }
         .onChange(of: store.pendingInChatSearchQuery) { _, _ in
-            if let q = store.consumePendingInChatSearchQuery() {
+            if let sid = session?.id, let q = store.consumePendingInChatSearchQuery(forSessionId: sid) {
                 searchQuery = q
                 searchOpen = true
             }
@@ -889,6 +902,7 @@ private struct ChatComposerDockView: View {
                                     .buttonStyle(.miloPlain)
                                     .help(L("从队列移除", "Remove from queue"))
                                 }
+                                .disabled(session.isLocked || session.isArchived)
                                 .padding(.horizontal, 10)
                                 .padding(.vertical, 5)
                                 .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: 8, style: .circular))
@@ -1300,16 +1314,21 @@ private struct ChatComposerDockView: View {
                 }
             }
         }
-        draftFlushTask?.cancel()
-        draftFlushTask = nil
-        draftText = ""
-        onUserSentMessage()
-        store.sendChatMessage(
+        let shouldStageSendToTop = !session.isRunning
+        let sent = store.sendChatMessage(
             currentDraft,
             attachments: session.stagedAttachments,
             targetSessionId: session.id,
             behavior: behaviorOverride ?? "auto"
         )
+        if sent {
+            draftFlushTask?.cancel()
+            draftFlushTask = nil
+            draftText = ""
+            if shouldStageSendToTop {
+                onUserSentMessage()
+            }
+        }
     }
 
     private func handlePickSlash(_ cmd: SlashCommandMeta, session: ChatSession) {
@@ -1343,19 +1362,19 @@ private func contextualStarterCards(for project: ProjectItem?) -> [StarterCardIt
         StarterCardItem(
             id: "p1",
             icon: .CODE,
-            title: L("审查「\(project.name)」改动", "Review \"\(project.name)\" changes"),
+            title: L("审查改动", "Review changes"),
             prompt: L("请梳理项目 \(project.name)（分支 \(project.branch)）的近期 Diff 与关键边界。", "Please summarize recent diffs and key boundaries in \(project.name) (branch \(project.branch)).")
         ),
         StarterCardItem(
             id: "p2",
             icon: .PLAN,
-            title: L("为「\(project.name)」制定计划", "Plan \"\(project.name)\""),
+            title: L("制定计划", "Plan next steps"),
             prompt: L("/plan 针对 \(project.name) 制定下一阶段研发计划与测试验证清单", "/plan Draft the next engineering milestone and verification checklist for \(project.name)")
         ),
         StarterCardItem(
             id: "p3",
             icon: .USERS,
-            title: L("多 Agent 排查「\(project.name)」", "Audit \"\(project.name)\""),
+            title: L("多代理排查", "Multi-agent review"),
             prompt: L("/agents 针对 \(project.name) 开启只读调研与交叉审查子代理", "/agents Launch read-only research and cross-review subagents for \(project.name)")
         )
     ]
@@ -1444,6 +1463,7 @@ private final class ChatRowItemMemoCache {
         let defaultProvider: String
         let defaultModel: String
         let isReadOnly: Bool
+        let canRegenerate: Bool
         let isLastAsst: Bool
         let isMsgStreaming: Bool
         let isMatch: Bool
@@ -1509,6 +1529,8 @@ private struct ChatMessageStreamView: View, Equatable {
     let editingMsgId: String?
     @Binding var editDraft: String
     let scrollToBottomTrigger: Int
+    let chatSendStageUserRowId: String?
+    let chatSendStageTrigger: Int
 
     let onPickStarterPrompt: (String) -> Void
     let onStartEdit: (ChatMessage) -> Void
@@ -1530,6 +1552,7 @@ private struct ChatMessageStreamView: View, Equatable {
     @State private var searchJump: MiloVirtualScrollJump? = nil
     @State private var emptyGreeting: EmptyChatGreeting = MiloEmptyGreetingCatalog.pickForNow()
     @State private var rowMemoCache = ChatRowItemMemoCache()
+    @State private var liveUnchunkedAssistantId: String? = nil
 
     nonisolated static func == (lhs: ChatMessageStreamView, rhs: ChatMessageStreamView) -> Bool {
         if lhs.editingMsgId != nil || rhs.editingMsgId != nil { return false }
@@ -1552,6 +1575,8 @@ private struct ChatMessageStreamView: View, Equatable {
             && lhs.effectiveLanguage == rhs.effectiveLanguage
             && lhs.emptyGreetingRefreshSeq == rhs.emptyGreetingRefreshSeq
             && lhs.scrollToBottomTrigger == rhs.scrollToBottomTrigger
+            && lhs.chatSendStageUserRowId == rhs.chatSendStageUserRowId
+            && lhs.chatSendStageTrigger == rhs.chatSendStageTrigger
     }
 
     private var matchedIds: [String] {
@@ -1607,12 +1632,13 @@ private struct ChatMessageStreamView: View, Equatable {
         var result: [MiloVirtualRowItem] = []
         result.reserveCapacity(messages.count + 16)
 
-        for msg in messages {
+        for (msgIdx, msg) in messages.enumerated() {
             let msgId = msg.id
             let isMatch = !query.isEmpty && matchIdSet.contains(msgId)
             let isFocusedMatch = activeMatchId == msgId
             let isMsgStreaming = msgId == streamingAssistantId
             let isLastAsst = msgId == lastAssistantId && !isMsgStreaming
+            let canRegenerate = !isReadOnly && AppStore.hasValidPrecedingUserPrompt(in: messages, forAssistantAt: msgIdx)
             let isEditing = editingMsgId == msgId
             let visibleTopSteps = msg.processSteps.isEmpty ? [] : MiloProcessTraceHelper.visibleSteps(msg.processSteps).filter {
                 $0.afterTextOffset == nil || ($0.afterTextOffset ?? 0) <= 0
@@ -1639,6 +1665,7 @@ private struct ChatMessageStreamView: View, Equatable {
                 defaultProvider: defaultProvider,
                 defaultModel: defaultModel,
                 isReadOnly: isReadOnly,
+                canRegenerate: canRegenerate,
                 isLastAsst: isLastAsst,
                 isMsgStreaming: isMsgStreaming,
                 isMatch: isMatch,
@@ -1674,6 +1701,7 @@ private struct ChatMessageStreamView: View, Equatable {
             hasher.combine(defaultProvider)
             hasher.combine(defaultModel)
             hasher.combine(isReadOnly)
+            hasher.combine(canRegenerate)
             hasher.combine(isLastAsst)
             hasher.combine(isMsgStreaming)
             hasher.combine(isMatch)
@@ -1701,7 +1729,8 @@ private struct ChatMessageStreamView: View, Equatable {
                     text: msg.text,
                     steps: msg.processSteps
                 ).hasInlineTools
-            let canChunkAssistant = !msg.isUser && !isMsgStreaming && !isEditing && !isMatch
+            let canChunkAssistant = !msg.isUser && !isMsgStreaming && msgId != liveUnchunkedAssistantId
+                && !isEditing && !isMatch
                 && msg.approvalCard == nil && msg.runDiffCard == nil && !hasInlineTools
             let chunks = canChunkAssistant
                 ? MiloMarkdownInspector.splitLongMarkdownForVirtualization(msg.text)
@@ -1717,6 +1746,7 @@ private struct ChatMessageStreamView: View, Equatable {
                     defaultProvider: defaultProvider,
                     defaultModel: defaultModel,
                     isReadOnly: isReadOnly,
+                    canRegenerate: canRegenerate,
                     isLastAssistant: isLastAsst,
                     isStreaming: isMsgStreaming,
                     highlighted: isMatch,
@@ -1736,41 +1766,33 @@ private struct ChatMessageStreamView: View, Equatable {
                     showBottomActions: true,
                     editDraft: rowBinding,
                     onToggleProcess: {
-                        withAnimation(MiloMotion.quick) {
-                            if isProcExpanded {
-                                expandedProcessIds.remove(msgId)
-                                if isMsgStreaming {
-                                    manuallyCollapsedProcessIds.insert(msgId)
-                                }
-                            } else {
-                                expandedProcessIds.insert(msgId)
-                                manuallyCollapsedProcessIds.remove(msgId)
+                        if isProcExpanded {
+                            expandedProcessIds.remove(msgId)
+                            if isMsgStreaming {
+                                manuallyCollapsedProcessIds.insert(msgId)
                             }
+                        } else {
+                            expandedProcessIds.insert(msgId)
+                            manuallyCollapsedProcessIds.remove(msgId)
                         }
                     },
                     onToggleToolGroup: { groupKey, _ in
-                        withAnimation(MiloMotion.quick) {
-                            if expandedToolGroupKeys.contains(groupKey) {
-                                expandedToolGroupKeys.remove(groupKey)
-                            } else {
-                                expandedToolGroupKeys.insert(groupKey)
-                            }
-                            collapsedLiveToolGroupKeys.remove(groupKey)
+                        if expandedToolGroupKeys.contains(groupKey) {
+                            expandedToolGroupKeys.remove(groupKey)
+                        } else {
+                            expandedToolGroupKeys.insert(groupKey)
                         }
+                        collapsedLiveToolGroupKeys.remove(groupKey)
                     },
                     onToggleFullThinking: {
-                        withAnimation(MiloMotion.quick) {
-                            if fullThinkingIds.contains(msgId) {
-                                fullThinkingIds.remove(msgId)
-                            } else {
-                                fullThinkingIds.insert(msgId)
-                            }
+                        if fullThinkingIds.contains(msgId) {
+                            fullThinkingIds.remove(msgId)
+                        } else {
+                            fullThinkingIds.insert(msgId)
                         }
                     },
                     onShowAllSteps: {
-                        _ = withAnimation(MiloMotion.quick) {
-                            allStepsIds.insert(msgId)
-                        }
+                        allStepsIds.insert(msgId)
                     },
                     onStartEdit: { onStartEdit(msg) },
                     onCancelEdit: onCancelEdit,
@@ -1832,6 +1854,7 @@ private struct ChatMessageStreamView: View, Equatable {
                             defaultProvider: defaultProvider,
                             defaultModel: defaultModel,
                             isReadOnly: isReadOnly,
+                            canRegenerate: false,
                             isLastAssistant: false,
                             isStreaming: false,
                             highlighted: false,
@@ -1851,28 +1874,22 @@ private struct ChatMessageStreamView: View, Equatable {
                             showBottomActions: false,
                             editDraft: rowBinding,
                             onToggleProcess: {
-                                withAnimation(MiloMotion.quick) {
-                                    if expandedProcessIds.contains(msgId) {
-                                        expandedProcessIds.remove(msgId)
-                                    } else {
-                                        expandedProcessIds.insert(msgId)
-                                    }
+                                if expandedProcessIds.contains(msgId) {
+                                    expandedProcessIds.remove(msgId)
+                                } else {
+                                    expandedProcessIds.insert(msgId)
                                 }
                             },
                             onToggleToolGroup: { _, _ in },
                             onToggleFullThinking: {
-                                withAnimation(MiloMotion.quick) {
-                                    if fullThinkingIds.contains(msgId) {
-                                        fullThinkingIds.remove(msgId)
-                                    } else {
-                                        fullThinkingIds.insert(msgId)
-                                    }
+                                if fullThinkingIds.contains(msgId) {
+                                    fullThinkingIds.remove(msgId)
+                                } else {
+                                    fullThinkingIds.insert(msgId)
                                 }
                             },
                             onShowAllSteps: {
-                                _ = withAnimation(MiloMotion.quick) {
-                                    allStepsIds.insert(msgId)
-                                }
+                                allStepsIds.insert(msgId)
                             },
                             onStartEdit: { onStartEdit(msg) },
                             onCancelEdit: onCancelEdit,
@@ -1907,12 +1924,13 @@ private struct ChatMessageStreamView: View, Equatable {
                     } else {
                         let contRow = ChatMessageContinuationChunkView(
                             chunkText: chunkText,
-                            fullMessageText: msg.text,
+                            fullMessageText: AppStore.fullCopyText(for: msg),
                             extraCodeSnippet: isLast ? msg.codeSnippet : nil,
                             extraCodeLanguage: isLast ? msg.codeLanguage : nil,
                             isLastChunk: isLast,
                             isLastAssistant: isLastAsst,
                             isReadOnly: isReadOnly,
+                            canRegenerate: canRegenerate,
                             codeWordWrap: codeWordWrap,
                             fontScale: fontScale,
                             isDark: palette.isDark,
@@ -2055,6 +2073,11 @@ private struct ChatMessageStreamView: View, Equatable {
             AnyView(emptyStarterHero(greeting: resolvedEmptyGreeting))
         }
 
+        let turnAnchors = MiloAnchoredStreamScrollMath.resolveTurnAnchorCandidates(
+            items: messages.map { MiloAnchoredStreamScrollMath.TimelineDescriptor(id: $0.id, isUser: $0.isUser) },
+            mode: .chat
+        )
+
         MiloVirtualizedScrollView(
             scopeKey: sessionId,
             items: rowItems,
@@ -2070,6 +2093,10 @@ private struct ChatMessageStreamView: View, Equatable {
             newMessageScrollToken: messages.count,
             streamPinToken: streamToken,
             isStreamingPinEnabled: isRunning && !searchOpen,
+            streamAnchorUserRowId: turnAnchors.userId,
+            streamAnchorReplyRowId: turnAnchors.replyId,
+            chatSendStageUserRowId: searchOpen ? nil : chatSendStageUserRowId,
+            chatSendStageTrigger: chatSendStageTrigger,
             scrollToBottomTrigger: scrollToBottomTrigger,
             showsScrollToBottomButton: true,
             jumpRequest: searchJump,
@@ -2086,9 +2113,23 @@ private struct ChatMessageStreamView: View, Equatable {
         .onChange(of: sessionId) { _, _ in
             expandedProcessIds.removeAll()
             manuallyCollapsedProcessIds.removeAll()
+            liveUnchunkedAssistantId = nil
             searchJump = nil
             if messages.isEmpty {
                 rollEmptyGreeting()
+            }
+        }
+        .onChange(of: isRunning) { _, runningNow in
+            if runningNow {
+                let targetId = activeMessageId ?? messages.last(where: { !$0.isUser })?.id
+                if let targetId {
+                    liveUnchunkedAssistantId = targetId
+                }
+            }
+        }
+        .onChange(of: activeMessageId) { _, nextActiveId in
+            if isRunning, let nextActiveId {
+                liveUnchunkedAssistantId = nextActiveId
             }
         }
         .onChange(of: messages.isEmpty) { _, isEmptyNow in
@@ -2135,18 +2176,17 @@ private struct ChatMessageStreamView: View, Equatable {
             VStack(spacing: 12) {
                 MiloBrandEmblemView(size: 50, framed: true)
                     .padding(.bottom, 2)
-                if let project {
-                    Text(project.name)
-                        .font(.system(size: MiloTypography.xs, weight: .medium))
-                        .foregroundStyle(palette.textMuted)
-                }
                 ChatPoeticGreetingTextView(greeting: greeting)
                     .id(greeting.text)
                 if let project {
-                    Text(L("\(project.workspacePath) · 分支 \(project.branch)", "\(project.workspacePath) · Branch \(project.branch)"))
-                        .font(.system(size: MiloTypography.sm, design: .monospaced))
-                        .foregroundStyle(palette.textMuted)
-                        .padding(.top, 2)
+                    let label = [project.name, project.branch].filter { !$0.isEmpty }.joined(separator: " · ")
+                    Text(label)
+                        .font(.system(size: MiloTypography.sm, weight: .medium))
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(project.workspacePath)
+                        .accessibilityHint(Text(project.workspacePath))
                 }
             }
 
@@ -2159,7 +2199,19 @@ private struct ChatMessageStreamView: View, Equatable {
                 }
                 VStack(spacing: 10) {
                     ForEach(cards) { card in
-                        starterCardButton(card: card, fill: cardFill)
+                        Button { onPickStarterPrompt(card.prompt) } label: {
+                            HStack(spacing: 10) {
+                                AppIconView(name: card.icon, size: 15, color: palette.textSecondary)
+                                Text(card.title)
+                                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                                    .foregroundStyle(palette.textPrimary)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .padding(.horizontal, 14)
+                            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                            .background(cardFill, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                        }
+                        .buttonStyle(.miloPlain)
                     }
                 }
             }
@@ -2273,6 +2325,7 @@ private struct ChatMessageRowView: View, Equatable {
     let defaultProvider: String
     let defaultModel: String
     let isReadOnly: Bool
+    let canRegenerate: Bool
     let isLastAssistant: Bool
     let isStreaming: Bool
     let highlighted: Bool
@@ -2310,6 +2363,7 @@ private struct ChatMessageRowView: View, Equatable {
             && lhs.defaultProvider == rhs.defaultProvider
             && lhs.defaultModel == rhs.defaultModel
             && lhs.isReadOnly == rhs.isReadOnly
+            && lhs.canRegenerate == rhs.canRegenerate
             && lhs.isLastAssistant == rhs.isLastAssistant
             && lhs.isStreaming == rhs.isStreaming
             && lhs.highlighted == rhs.highlighted
@@ -2424,13 +2478,13 @@ private struct ChatMessageRowView: View, Equatable {
                     )
                     .equatable()
                 } actions: { isHovered in
-                    if !isStreaming && showBottomActions {
-                        if isHovered || isLastAssistant {
+                    if showBottomActions {
+                        if isHovered || isLastAssistant || isStreaming {
                             HStack(spacing: 2) {
                                 GhostMsgIconButton(icon: .COPY, helpText: L("复制回复", "Copy Reply")) {
-                                    onCopy(msg.text, L("已复制回复", "Reply copied"))
+                                    onCopy(AppStore.fullCopyText(for: msg), L("已复制回复", "Reply copied"))
                                 }
-                                if !isReadOnly {
+                                if !isReadOnly && canRegenerate {
                                     GhostMsgIconButton(icon: .REFRESH, helpText: L("重新生成", "Regenerate"), action: onRegenerate)
                                 }
                                 GhostMsgIconButton(icon: .FORK, helpText: L("从此处分叉", "Fork From Here"), action: onFork)
@@ -2439,6 +2493,7 @@ private struct ChatMessageRowView: View, Equatable {
                                 }
                             }
                             .opacity(isHovered ? 1 : 0.52)
+                            .modifier(MiloPostStreamRevealModifier(isStreaming: isStreaming))
                         } else {
                             Color.clear.frame(height: 28)
                         }
@@ -2458,6 +2513,7 @@ private struct ChatMessageContinuationChunkView: View, Equatable {
     let isLastChunk: Bool
     let isLastAssistant: Bool
     let isReadOnly: Bool
+    let canRegenerate: Bool
     let codeWordWrap: Bool
     let fontScale: ChatFontScale
     let isDark: Bool
@@ -2474,6 +2530,7 @@ private struct ChatMessageContinuationChunkView: View, Equatable {
             && lhs.isLastChunk == rhs.isLastChunk
             && lhs.isLastAssistant == rhs.isLastAssistant
             && lhs.isReadOnly == rhs.isReadOnly
+            && lhs.canRegenerate == rhs.canRegenerate
             && lhs.codeWordWrap == rhs.codeWordWrap
             && lhs.fontScale == rhs.fontScale
             && lhs.isDark == rhs.isDark
@@ -2506,7 +2563,7 @@ private struct ChatMessageContinuationChunkView: View, Equatable {
                     GhostMsgIconButton(icon: .COPY, helpText: L("复制回复", "Copy Reply")) {
                         onCopy(fullMessageText, L("已复制回复", "Reply copied"))
                     }
-                    if !isReadOnly {
+                    if !isReadOnly && canRegenerate {
                         GhostMsgIconButton(icon: .REFRESH, helpText: L("重新生成", "Regenerate"), action: onRegenerate)
                     }
                     GhostMsgIconButton(icon: .FORK, helpText: L("从此处分叉", "Fork From Here"), action: onFork)
@@ -2666,6 +2723,7 @@ private struct ChatMessageDisplayView: View, Equatable {
 
                 if showProcessTrace {
                     ChatProcessTraceCardView(
+                        msgId: msg.id,
                         isStreaming: topTraceStreaming,
                         msgText: msg.text,
                         trimmedThinking: trimmedThinking,
@@ -2708,7 +2766,8 @@ private struct ChatMessageDisplayView: View, Equatable {
                                 accentHex: palette.accentHex,
                                 isDark: palette.isDark,
                                 selectionEnabled: selectionEnabled,
-                                isStreaming: isStreaming && attachSnippet
+                                isStreaming: isStreaming && attachSnippet,
+                                streamId: attachSnippet ? "chat:\(msg.id):\(chunkId)" : nil
                             ) { copiedCode in
                                 onCopy(copiedCode, L("已复制代码", "Code copied"))
                             }
@@ -2774,7 +2833,8 @@ private struct ChatMessageDisplayView: View, Equatable {
                         accentHex: palette.accentHex,
                         isDark: palette.isDark,
                         selectionEnabled: selectionEnabled,
-                        isStreaming: isStreaming
+                        isStreaming: isStreaming,
+                        streamId: "chat:\(msg.id)"
                     ) { copiedCode in
                         onCopy(copiedCode, L("已复制代码", "Code copied"))
                     }
@@ -2934,6 +2994,8 @@ private struct ChatInlineMessageEditorView: View {
 
 private struct ChatProcessTraceCardView: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let msgId: String
     let isStreaming: Bool
     let msgText: String
     let trimmedThinking: String
@@ -2988,22 +3050,23 @@ private struct ChatProcessTraceCardView: View {
                     HStack(spacing: 8) {
                         if traceHeader.isFatalError {
                             ActivityDotView(activity: .FAILED, size: 7)
+                                .frame(width: 12, height: 12)
                         } else if isStreaming {
                             ActivityDotView(activity: .RUNNING, size: 7)
+                                .frame(width: 12, height: 12)
                         } else {
                             MiloIconView(.CHECK, size: 11)
                                 .foregroundStyle(palette.textMuted)
                                 .frame(width: 12, height: 12)
                         }
-                        Text(traceHeader.title)
-                            .font(.system(size: MiloTypography.sm, weight: .medium))
-                            .foregroundStyle(
-                                traceHeader.isFatalError
-                                    ? palette.danger
-                                    : (effectiveExpanded ? palette.textPrimary : palette.textSecondary)
-                            )
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        MiloShimmerTitle(
+                            text: traceHeader.title,
+                            isShimmering: isStreaming,
+                            isFatalError: traceHeader.isFatalError,
+                            isExpanded: effectiveExpanded,
+                            fontSize: MiloTypography.sm,
+                            fontWeight: .medium
+                        )
                         Spacer(minLength: 8)
                         if hasContent && !displayMeta.isEmpty && (!effectiveExpanded || isLiveSteps) {
                             Text(displayMeta)
@@ -3016,6 +3079,7 @@ private struct ChatProcessTraceCardView: View {
                             MiloIconView(.CHEVRON_DOWN, size: 11)
                                 .foregroundStyle(palette.textMuted.opacity(0.75))
                                 .rotationEffect(.degrees(effectiveExpanded ? 180 : 0))
+                                .animation(reduceMotion ? nil : MiloMotion.accordionSpring, value: effectiveExpanded)
                         }
                     }
                     .padding(.vertical, 4)
@@ -3026,9 +3090,19 @@ private struct ChatProcessTraceCardView: View {
                 .buttonStyle(.miloPlain)
                 .disabled(!hasContent)
 
-                if effectiveExpanded {
-                    let hiddenEarlyLiveCount = (isLiveSteps && steps.count > 3) ? (steps.count - 3) : 0
-                    let collapsedMidCount = (!isLiveSteps && !showAllSteps && steps.count > 8) ? (steps.count - 7) : 0
+                let traceRev = MiloProcessTraceHelper.accordionContentRevision(
+                    steps: steps,
+                    thinkingCharCount: trimmedThinking.utf8.count,
+                    showFullThinking: showFullThinking,
+                    showAllSteps: showAllSteps,
+                    isLive: isLiveSteps
+                )
+                MiloAccordionReveal(isExpanded: effectiveExpanded, contentRevision: traceRev) {
+                    let hideEarly = isLiveSteps && steps.count > 3 && MiloProcessTraceHelper.canFoldSteps(steps.dropLast(3))
+                    let hiddenEarlyLiveCount = hideEarly ? steps.count - 3 : 0
+                    let foldMiddle = !isLiveSteps && !showAllSteps && steps.count > 8 &&
+                        MiloProcessTraceHelper.canFoldSteps(steps.dropFirst(2).dropLast(5))
+                    let collapsedMidCount = foldMiddle ? steps.count - 7 : 0
                     let visibleSteps: [BotProcessStep] = {
                         if hiddenEarlyLiveCount > 0 {
                             return Array(steps.suffix(3))
@@ -3048,37 +3122,57 @@ private struct ChatProcessTraceCardView: View {
                                         .foregroundStyle(palette.textMuted)
                                         .padding(.leading, 18)
                                 }
-                                HStack(alignment: .top, spacing: 11) {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    let thinkStreamKey = "chat-think:\(msgId)"
+                                    let useThinkInk = isStreaming || MiloStreamingInkRegistry.shared.hasActiveWaves(for: thinkStreamKey)
+                                    let thinkingLineLimit: Int? = showFullThinking ? nil : 8
+                                    if useThinkInk {
+                                        let thinkAttr: AttributedString = {
+                                            var a = AttributedString(trimmedThinking)
+                                            a.font = .system(size: MiloTypography.sm)
+                                            a.foregroundColor = palette.textSecondary
+                                            return a
+                                        }()
+                                        MiloStreamingInkTextView(
+                                            attributed: thinkAttr,
+                                            plainText: trimmedThinking,
+                                            baseColor: palette.textSecondary,
+                                            lineSpacing: 3,
+                                            lineLimit: thinkingLineLimit,
+                                            selectionEnabled: !isStreaming && selectionEnabled,
+                                            streamKey: thinkStreamKey
+                                        )
+                                    } else if selectionEnabled {
+                                        Text(trimmedThinking)
+                                            .font(.system(size: MiloTypography.sm))
+                                            .foregroundStyle(palette.textSecondary)
+                                            .lineSpacing(3)
+                                            .lineLimit(thinkingLineLimit)
+                                            .textSelection(.enabled)
+                                    } else {
+                                        Text(trimmedThinking)
+                                            .font(.system(size: MiloTypography.sm))
+                                            .foregroundStyle(palette.textSecondary)
+                                            .lineSpacing(3)
+                                            .lineLimit(thinkingLineLimit)
+                                    }
+                                    if isThinkingLong {
+                                        Button(showFullThinking ? L("收起思考", "Collapse") : L("展开全部", "Show All")) {
+                                            onToggleFullThinking()
+                                        }
+                                        .buttonStyle(.miloPlain)
+                                        .font(.system(size: MiloTypography.xs, weight: .medium))
+                                        .foregroundStyle(palette.textMuted)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .padding(.leading, 17.5)
+                                .overlay(alignment: .leading) {
                                     RoundedRectangle(cornerRadius: 1, style: .circular)
                                         .fill(palette.borderStrong.opacity(palette.isDark ? 0.55 : 0.65))
                                         .frame(width: 1.5)
                                         .padding(.leading, 5)
                                         .padding(.vertical, 2)
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        if selectionEnabled {
-                                            Text(trimmedThinking)
-                                                .font(.system(size: MiloTypography.sm))
-                                                .foregroundStyle(palette.textSecondary)
-                                                .lineSpacing(3)
-                                                .lineLimit(showFullThinking ? nil : (isStreaming ? 7 : 10))
-                                                .textSelection(.enabled)
-                                        } else {
-                                            Text(trimmedThinking)
-                                                .font(.system(size: MiloTypography.sm))
-                                                .foregroundStyle(palette.textSecondary)
-                                                .lineSpacing(3)
-                                                .lineLimit(showFullThinking ? nil : (isStreaming ? 7 : 10))
-                                        }
-                                        if isThinkingLong && !isStreaming {
-                                            Button(showFullThinking ? L("收起思考", "Collapse") : L("展开全部", "Show All")) {
-                                                onToggleFullThinking()
-                                            }
-                                            .buttonStyle(.miloPlain)
-                                            .font(.system(size: MiloTypography.xs, weight: .medium))
-                                            .foregroundStyle(palette.textMuted)
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
                                 }
                             }
                         }
@@ -3091,30 +3185,39 @@ private struct ChatProcessTraceCardView: View {
                                         .foregroundStyle(palette.textMuted)
                                         .padding(.leading, 20)
                                 }
-                                ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, st in
-                                    if collapsedMidCount > 0 && idx == 2 {
-                                        Button {
-                                            onShowAllSteps()
-                                        } label: {
-                                            Text(L("… 已折叠中间 \(collapsedMidCount) 步（点击展开全部）…", "… \(collapsedMidCount) hidden steps (click to expand) …"))
-                                                .font(.system(size: MiloTypography.xs, weight: .medium))
-                                                .foregroundStyle(palette.textMuted)
-                                                .padding(.leading, 20)
-                                                .padding(.vertical, 2)
+                                if !showAllSteps && MiloProcessTraceHelper.previewsReads(steps, streaming: isStreaming) {
+                                    MiloReadPreview(steps: steps, expand: onShowAllSteps)
+                                } else {
+                                    ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, st in
+                                        if collapsedMidCount > 0 && idx == 2 {
+                                            Button {
+                                                onShowAllSteps()
+                                            } label: {
+                                                Text(L("展开中间 \(collapsedMidCount) 步", "… \(collapsedMidCount) hidden steps (click to expand) …"))
+                                                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                                                    .foregroundStyle(palette.textSecondary)
+                                                    .padding(.leading, 20)
+                                                    .padding(.vertical, 2)
+                                            }
+                                            .buttonStyle(.miloPlain)
                                         }
-                                        .buttonStyle(.miloPlain)
+                                        MiloToolTimelineStepRow(
+                                            step: st,
+                                            isLast: idx == visibleSteps.count - 1,
+                                            isLiveGroup: isLiveSteps,
+                                            parentIsStreaming: isStreaming,
+                                            isFatalError: traceHeader.isFatalError,
+                                            nowMs: nowMs,
+                                            selectionEnabled: selectionEnabled
+                                        )
                                     }
-                                    MiloToolTimelineStepRow(
-                                        step: st,
-                                        isLast: idx == visibleSteps.count - 1,
-                                        isLiveGroup: isLiveSteps,
-                                        parentIsStreaming: isStreaming,
-                                        isFatalError: traceHeader.isFatalError,
-                                        nowMs: nowMs,
-                                        selectionEnabled: selectionEnabled
-                                    )
                                 }
                             }
+                        }
+
+                        if hasSteps || hasThinking {
+                            MiloExecutionLogPopoverButton(steps: steps, thinkingText: trimmedThinking)
+                                .padding(.leading, hasSteps ? 22 : 18)
                         }
                     }
                     .padding(.top, 4)

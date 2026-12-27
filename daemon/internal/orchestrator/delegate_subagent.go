@@ -602,6 +602,9 @@ func (e *Engine) DelegateSubagent(ctx context.Context, req DelegateSubagentReque
 	if !foundParent {
 		return DelegateSubagentResult{}, fmt.Errorf("parent session %q not found", parentID)
 	}
+	if parentSess.IsLocked || parentSess.IsArchived {
+		return DelegateSubagentResult{}, errors.New("parent session is not editable")
+	}
 	if parentSess.ParentSessionID != nil {
 		return DelegateSubagentResult{}, errors.New("nested subagent delegation is not allowed")
 	}
@@ -873,7 +876,7 @@ func (e *Engine) executeDelegatedSubagent(
 			finalResult.Error = fmt.Sprintf("子代理异常恢复：%v", r)
 			e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 				for i := range d.Sessions {
-					if d.Sessions[i].ID == childID {
+					if currentChatTurn(&d.Sessions[i], childID, asstMsgID) {
 						d.Sessions[i].IsRunning = false
 						d.Sessions[i].ActiveMessageID = nil
 						d.Sessions[i].HasUnreadCompletion = true
@@ -925,7 +928,7 @@ func (e *Engine) executeDelegatedSubagent(
 	if wtBranch != "" || workdir != "" {
 		e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.Sessions {
-				if d.Sessions[i].ID == childID {
+				if currentChatTurn(&d.Sessions[i], childID, asstMsgID) {
 					if wtBranch != "" || req.WorkspacePathOverride != "" {
 						d.Sessions[i].WorktreePath = workdir
 						d.Sessions[i].WorktreeBranch = wtBranch
@@ -1002,7 +1005,7 @@ func (e *Engine) executeDelegatedSubagent(
 			OnSessionBound: func(boundID string) {
 				e.store.UpdateNoEmit(func(d *store.DiskState) {
 					for i := range d.Sessions {
-						if d.Sessions[i].ID == childID {
+						if currentChatTurn(&d.Sessions[i], childID, asstMsgID) {
 							d.Sessions[i].ProviderSessionID = boundID
 						}
 					}
@@ -1098,10 +1101,10 @@ func (e *Engine) executeDelegatedSubagent(
 			finalText = "_（子代理已停止）_"
 		}
 		errStr = "cancelled"
-	} else if res.Error != nil && finalText == "" {
+	} else if res.Error != nil {
 		subStatus = "FAILED"
 		errStr = res.Error.Error()
-		finalText = fmt.Sprintf("子代理执行失败：%v", res.Error)
+		finalText = formatTurnStreamFailure(finalText, res.Error, "子代理执行失败：")
 	}
 
 	recordRunTokenUsage(e.store, res, activeTarget.Provider, activeTarget.Name, prompt, finalText, false)
@@ -1120,7 +1123,7 @@ func (e *Engine) executeDelegatedSubagent(
 
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {
-			if d.Sessions[i].ID != childID {
+			if !currentChatTurn(&d.Sessions[i], childID, asstMsgID) {
 				continue
 			}
 			d.Sessions[i].IsRunning = false

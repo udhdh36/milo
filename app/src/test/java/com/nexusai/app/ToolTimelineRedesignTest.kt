@@ -519,5 +519,437 @@ class ToolTimelineRedesignTest {
         // Title slot takes weighted remaining width so duration & chevron stay right-pinned at constant full width
         assertTrue(reasoningSrc.contains("LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)"))
         assertTrue(timelineSrc.contains("LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)"))
+        // Settled thinking body supports native text selection without dropping active user selection on rebind
+        assertTrue(reasoningSrc.contains("thinkingBodyTv.setTextIsSelectable(shouldSelectThinking)"))
+        assertTrue(reasoningSrc.contains("thinkingBodyTv.hasSelection()"))
+    }
+
+    @Test
+    fun allLiveReasoningAndPresenceTitlesUseSilkShimmerTextView() {
+        fun readSrc(rel: String): String {
+            val direct = java.io.File("src/main/java/com/nexusai/app/$rel")
+            val fromRoot = java.io.File("app/src/main/java/com/nexusai/app/$rel")
+            val file = listOf(direct, fromRoot).firstOrNull { it.isFile }
+                ?: error("Android source not found: $rel")
+            return file.readText()
+        }
+
+        val uiKitSrc = readSrc("core/UiKit.kt")
+        val reasoningSrc = readSrc("ui/chat/ReasoningTraceCardView.kt")
+        val timelineSrc = readSrc("ui/chat/ToolTimelineComponents.kt")
+        val botPresenceSrc = readSrc("ui/bot/BotPresenceComponents.kt")
+
+        assertTrue(uiKitSrc.contains("open class ShimmerTextView"))
+        assertTrue(uiKitSrc.contains("DisplayRefreshRateHelper.applyHighFrameRate(this)"))
+        assertTrue(reasoningSrc.contains("ShimmerTextView(context)"))
+        assertTrue(timelineSrc.contains("headerTitleTv = ShimmerTextView(context)"))
+        assertTrue(timelineSrc.contains("headerTitleTv.setShimmerState(isLive && !hasError"))
+        assertTrue(botPresenceSrc.contains("statusTv = ShimmerTextView(context)"))
+        assertTrue(botPresenceSrc.contains("statusTv.setShimmerState(!isReduceMotionEnabled(context)"))
+    }
+
+    @Test
+    fun corruptedToolKindRecoveryAndClaudeBashCommandCleaning() {
+        assertEquals("", com.nexusai.app.ui.chat.cleanProcessCommandPreview("Bash"))
+        assertEquals("timeout 20 ssh macbook-pro", com.nexusai.app.ui.chat.cleanProcessCommandPreview("Bash timeout 20 ssh macbook-pro"))
+        assertEquals("bash qa/scripts/run_qa_suite.sh", com.nexusai.app.ui.chat.cleanProcessCommandPreview("bash qa/scripts/run_qa_suite.sh"))
+
+        val legacyCorruptedRead = BotProcessStep(
+            title = "调用工具 · Read",
+            command = "",
+            durationLabel = "已完成",
+            outputLog = "",
+            uid = "rd_1",
+            status = "completed",
+            toolKind = "tool",
+        )
+        assertEquals("read", resolveEffectiveToolKind(legacyCorruptedRead))
+
+        val merged = com.nexusai.app.state.AppStore.upsertProcessStep(
+            listOf(
+                BotProcessStep(
+                    title = "调用工具 · Bash",
+                    command = "ls -la",
+                    durationLabel = "运行中",
+                    outputLog = "",
+                    isWarning = true,
+                    uid = "sh_1",
+                    status = "running",
+                    toolKind = "shell",
+                    toolName = "Bash",
+                ),
+            ),
+            BotProcessStep(
+                title = "",
+                command = "",
+                durationLabel = "已完成",
+                outputLog = "ok",
+                isWarning = false,
+                uid = "sh_1",
+                status = "completed",
+                toolKind = "tool",
+            ),
+        )
+        assertEquals("shell", merged[0].toolKind)
+        assertTrue(merged[0].isWarning)
+
+        val heredoc = (listOf("python3 << 'EOF'") + (1..20).map { "print($it)" } + listOf("EOF")).joinToString("\n")
+        val heredocStep = BotProcessStep(
+            title = heredoc,
+            command = heredoc,
+            durationLabel = "运行中",
+            outputLog = "",
+            uid = "hd_1",
+            status = "running",
+            toolKind = "shell",
+        )
+        val resolvedTitle = resolveStepActionTitle(heredocStep)
+        assertEquals("python3 << 'EOF'", resolvedTitle)
+        assertTrue(!resolvedTitle.contains("\n"))
+    }
+
+    @Test
+    fun accordionMotionCurvesAreContinuousWithoutThresholdJump() {
+        // Critically-calm disclosure spring constants (zero rubber-band bounce)
+        assertTrue(com.nexusai.app.core.MiloMotion.SPRING_ACCORDION_STIFFNESS in 300f..420f)
+        assertTrue(com.nexusai.app.core.MiloMotion.SPRING_ACCORDION_DAMPING >= 0.95f)
+
+        // Exact endpoints and continuous zero-jump ramp near 0 (eliminates legacy 0.18f pop)
+        assertEquals(0f, com.nexusai.app.core.MiloMotion.accordionContentAlpha(0f, expanding = true), 1e-4f)
+        assertEquals(1f, com.nexusai.app.core.MiloMotion.accordionContentAlpha(1f, expanding = true), 1e-4f)
+        val tinyExpandAlpha = com.nexusai.app.core.MiloMotion.accordionContentAlpha(0.01f, expanding = true)
+        assertTrue("Expected smooth near-zero alpha, got $tinyExpandAlpha", tinyExpandAlpha < 0.05f)
+
+        var prevExp = 0f
+        var prevCol = 0f
+        for (i in 0..100) {
+            val f = i / 100f
+            val expA = com.nexusai.app.core.MiloMotion.accordionContentAlpha(f, expanding = true)
+            val colA = com.nexusai.app.core.MiloMotion.accordionContentAlpha(f, expanding = false)
+            assertTrue(expA >= prevExp - 1e-5f)
+            assertTrue(colA >= prevCol - 1e-5f)
+            prevExp = expA
+            prevCol = colA
+        }
+        // Expanding blooms earlier than collapsing dissolves
+        assertTrue(
+            com.nexusai.app.core.MiloMotion.accordionContentAlpha(0.45f, expanding = true) >
+                com.nexusai.app.core.MiloMotion.accordionContentAlpha(0.45f, expanding = false),
+        )
+
+        // Quadratic unfurl glide settles cleanly to 0 at endpoints
+        assertEquals(0f, com.nexusai.app.core.MiloMotion.accordionContentTranslationY(0f, 18f), 1e-4f)
+        assertEquals(0f, com.nexusai.app.core.MiloMotion.accordionContentTranslationY(1f, 18f), 1e-4f)
+        assertTrue(com.nexusai.app.core.MiloMotion.accordionContentTranslationY(0.1f, 18f) < -12f)
+        assertTrue(
+            com.nexusai.app.core.MiloMotion.accordionContentTranslationY(0.8f, 18f) >
+                com.nexusai.app.core.MiloMotion.accordionContentTranslationY(0.2f, 18f),
+        )
+    }
+
+    @Test
+    fun accordionRevealCacheNeverBreaksAndroidForceLayoutInvariantOrBlanksSteps() {
+        // 1. Direct gate checks on shouldReuseAccordionChildMeasureCache
+        assertTrue(
+            com.nexusai.app.ui.chat.shouldReuseAccordionChildMeasureCache(
+                hasCachedSize = true,
+                cachedWidthSpec = 1080,
+                widthMeasureSpec = 1080,
+                cachedTargetH = 600,
+                childLayoutRequested = false,
+            ),
+        )
+        // CRITICAL: when any descendant requested layout (e.g. live clock tick / step update),
+        // cache MUST NOT skip child.measure(), or FrameLayout.onLayout clears child's PFLAG_FORCE_LAYOUT
+        // while leaving nested stepsCard/stepsContainer permanently stuck with PFLAG_FORCE_LAYOUT!
+        assertEquals(
+            false,
+            com.nexusai.app.ui.chat.shouldReuseAccordionChildMeasureCache(
+                hasCachedSize = true,
+                cachedWidthSpec = 1080,
+                widthMeasureSpec = 1080,
+                cachedTargetH = 600,
+                childLayoutRequested = true,
+            ),
+        )
+        assertEquals(
+            false,
+            com.nexusai.app.ui.chat.shouldReuseAccordionChildMeasureCache(
+                hasCachedSize = false,
+                cachedWidthSpec = 1080,
+                widthMeasureSpec = 1080,
+                cachedTargetH = 600,
+                childLayoutRequested = false,
+            ),
+        )
+        assertEquals(
+            false,
+            com.nexusai.app.ui.chat.shouldReuseAccordionChildMeasureCache(
+                hasCachedSize = true,
+                cachedWidthSpec = 1080,
+                widthMeasureSpec = 1440,
+                cachedTargetH = 600,
+                childLayoutRequested = false,
+            ),
+        )
+        assertEquals(
+            false,
+            com.nexusai.app.ui.chat.shouldReuseAccordionChildMeasureCache(
+                hasCachedSize = true,
+                cachedWidthSpec = 1080,
+                widthMeasureSpec = 1080,
+                cachedTargetH = 0,
+                childLayoutRequested = false,
+            ),
+        )
+
+        // 2. Faithful AOSP View PFLAG_FORCE_LAYOUT / PFLAG_LAYOUT_REQUIRED state-machine simulation:
+        //    proves mid-flight durTv.setText() + post-settle stepsContainer.removeAllViews()/addView()
+        //    leaves all newly added step rows laid out with non-zero bounds when guarded by the helper.
+        class SimNode(val name: String, var rowHeight: Int = 0) {
+            var parent: SimNode? = null
+            val children = mutableListOf<SimNode>()
+            var forceLayout = true
+            var layoutRequired = false
+            var oldW = Int.MIN_VALUE
+            var oldH = Int.MIN_VALUE
+            var measuredW = 0
+            var measuredH = 0
+            var laidOutTop = 0
+            var laidOutBottom = 0
+
+            fun add(child: SimNode) {
+                child.parent = this
+                children.add(child)
+                requestLayout()
+            }
+
+            fun removeAll() {
+                children.forEach { it.parent = null }
+                children.clear()
+                requestLayout()
+            }
+
+            fun requestLayout() {
+                forceLayout = true
+                val p = parent
+                if (p != null && !p.forceLayout) {
+                    p.requestLayout()
+                }
+            }
+
+            fun measure(wSpec: Int, hSpec: Int) {
+                val specChanged = wSpec != oldW || hSpec != oldH
+                if (forceLayout || specChanged) {
+                    var sumH = rowHeight
+                    for (c in children) {
+                        c.measure(wSpec, hSpec)
+                        sumH += c.measuredH
+                    }
+                    measuredW = wSpec
+                    measuredH = sumH
+                    layoutRequired = true
+                }
+                oldW = wSpec
+                oldH = hSpec
+            }
+
+            fun layout(top: Int, bottom: Int) {
+                val changed = top != laidOutTop || bottom != laidOutBottom
+                laidOutTop = top
+                laidOutBottom = bottom
+                if (changed || layoutRequired) {
+                    var y = top
+                    for (c in children) {
+                        c.layout(y, y + c.measuredH)
+                        y += c.measuredH
+                    }
+                    layoutRequired = false
+                }
+                // AOSP View.layout() ALWAYS clears PFLAG_FORCE_LAYOUT even when onLayout was skipped!
+                forceLayout = false
+            }
+        }
+
+        val bodyWrap = SimNode("bodyWrap")
+        val stepsCard = SimNode("stepsCard")
+        val stepsContainer = SimNode("stepsContainer")
+        val logLink = SimNode("logLink", rowHeight = 40)
+        val initialRow = SimNode("step_0", rowHeight = 300)
+        stepsContainer.add(initialRow)
+        stepsCard.add(stepsContainer)
+        stepsCard.add(logLink)
+        bodyWrap.add(stepsCard)
+
+        var hasCache = false
+        var cachedW = Int.MIN_VALUE
+        var cachedH = 0
+        fun traverseAccordion(fraction: Float, widthSpec: Int) {
+            if (fraction >= 0.9995f) {
+                bodyWrap.measure(widthSpec, 0)
+                cachedW = widthSpec
+                cachedH = bodyWrap.measuredH
+                hasCache = true
+            } else if (!com.nexusai.app.ui.chat.shouldReuseAccordionChildMeasureCache(
+                    hasCachedSize = hasCache,
+                    cachedWidthSpec = cachedW,
+                    widthMeasureSpec = widthSpec,
+                    cachedTargetH = cachedH,
+                    childLayoutRequested = bodyWrap.forceLayout,
+                )
+            ) {
+                bodyWrap.measure(widthSpec, 0)
+                cachedW = widthSpec
+                cachedH = bodyWrap.measuredH
+                hasCache = true
+            }
+            bodyWrap.layout(0, bodyWrap.measuredH)
+        }
+
+        // Frame 1: start expanding (0.05)
+        traverseAccordion(fraction = 0.05f, widthSpec = 1000)
+        assertEquals(300, initialRow.laidOutBottom - initialRow.laidOutTop)
+        assertEquals(340, logLink.laidOutBottom)
+
+        // Frame 2: live clock tick requests layout from a nested leaf mid-flight!
+        initialRow.requestLayout()
+        traverseAccordion(fraction = 0.45f, widthSpec = 1000)
+        assertEquals(false, bodyWrap.forceLayout)
+        assertEquals(false, stepsCard.forceLayout)
+        assertEquals(false, stepsContainer.forceLayout)
+
+        // Settle at 1.0
+        traverseAccordion(fraction = 1.0f, widthSpec = 1000)
+
+        // Steps finish: populateTimelineStepsInto replaces all rows in stepsContainer
+        stepsContainer.removeAll()
+        val finalRows = (1..6).map { SimNode("final_$it", rowHeight = 55) }
+        finalRows.forEach { stepsContainer.add(it) }
+        assertTrue("bodyWrap must receive requestLayout after steps replacement", bodyWrap.forceLayout)
+
+        traverseAccordion(fraction = 1.0f, widthSpec = 1000)
+        for (row in finalRows) {
+            assertEquals("Each settled step row must be laid out (never blank 0px)", 55, row.laidOutBottom - row.laidOutTop)
+        }
+        assertEquals(330 + 40, logLink.laidOutBottom)
+
+        // 3. Structural source gates ensuring the guard stays wired in Android chat views
+        fun readSrc(rel: String): String {
+            val direct = java.io.File("src/main/java/com/nexusai/app/$rel")
+            val fromRoot = java.io.File("app/src/main/java/com/nexusai/app/$rel")
+            val file = listOf(direct, fromRoot).firstOrNull { it.isFile }
+                ?: error("Android source not found: $rel")
+            return file.readText()
+        }
+        val reasoningSrc = readSrc("ui/chat/ReasoningTraceCardView.kt")
+        val timelineSrc = readSrc("ui/chat/ToolTimelineComponents.kt")
+        val sessionSrc = readSrc("ui/chat/SessionTabView.kt")
+
+        assertTrue(reasoningSrc.contains("childLayoutRequested = child.isLayoutRequested"))
+        assertTrue(reasoningSrc.contains("override fun onLayout("))
+        assertTrue(reasoningSrc.contains("getChildAt(0)?.forceLayout()"))
+        assertTrue(timelineSrc.contains("stepsContainer.childCount == 0"))
+        assertTrue(timelineSrc.contains("applyAccordionFraction(if (boundIsExpanded) 1f else 0f)"))
+        assertTrue(sessionSrc.contains("isPurePrefixAppend"))
+    }
+
+    @Test
+    fun expandedBodyCompletenessBrokenLayoutChainAndPostLayoutGuards() {
+        // 1. Expanded body completeness must require BOTH thinking and steps sections (never `||`),
+        // so visible thinkingBox never causes bindExpandedBody() to skip populating an empty/GONE stepsCol.
+        assertEquals(
+            false,
+            com.nexusai.app.ui.chat.isExpandedBodyPopulated(
+                hasThinking = true,
+                thinkingBoxVisible = true,
+                hasSteps = true,
+                stepsColVisible = true,
+                stepsChildCount = 0,
+            ),
+        )
+        assertEquals(
+            false,
+            com.nexusai.app.ui.chat.isExpandedBodyPopulated(
+                hasThinking = true,
+                thinkingBoxVisible = true,
+                hasSteps = true,
+                stepsColVisible = false,
+                stepsChildCount = 3,
+            ),
+        )
+        assertEquals(
+            false,
+            com.nexusai.app.ui.chat.isExpandedBodyPopulated(
+                hasThinking = true,
+                thinkingBoxVisible = false,
+                hasSteps = true,
+                stepsColVisible = true,
+                stepsChildCount = 3,
+            ),
+        )
+        assertEquals(
+            true,
+            com.nexusai.app.ui.chat.isExpandedBodyPopulated(
+                hasThinking = true,
+                thinkingBoxVisible = true,
+                hasSteps = true,
+                stepsColVisible = true,
+                stepsChildCount = 3,
+            ),
+        )
+        assertEquals(
+            true,
+            com.nexusai.app.ui.chat.isExpandedBodyPopulated(
+                hasThinking = false,
+                thinkingBoxVisible = false,
+                hasSteps = false,
+                stepsColVisible = false,
+                stepsChildCount = 0,
+            ),
+        )
+
+        // 2. Broken PFLAG_FORCE_LAYOUT chain detection: any dirty view beneath a clean ancestor is a trap.
+        assertEquals(false, com.nexusai.app.ui.chat.hasBrokenLayoutRequestChain(listOf(false, false, false)))
+        assertEquals(false, com.nexusai.app.ui.chat.hasBrokenLayoutRequestChain(listOf(true, true, true)))
+        assertEquals(false, com.nexusai.app.ui.chat.hasBrokenLayoutRequestChain(listOf(false, true, true)))
+        assertEquals(true, com.nexusai.app.ui.chat.hasBrokenLayoutRequestChain(listOf(true, false)))
+        assertEquals(true, com.nexusai.app.ui.chat.hasBrokenLayoutRequestChain(listOf(true, true, false, false)))
+        assertEquals(true, com.nexusai.app.ui.chat.hasBrokenLayoutRequestChain(listOf(false, true, false, true)))
+
+        // 3. Accordion measure cache must NEVER reuse cached height when any visible descendant is unsettled.
+        assertEquals(
+            false,
+            com.nexusai.app.ui.chat.shouldReuseAccordionChildMeasureCache(
+                hasCachedSize = true,
+                cachedWidthSpec = 1080,
+                widthMeasureSpec = 1080,
+                cachedTargetH = 520,
+                childLayoutRequested = false,
+                hasUnsettledDescendant = true,
+            ),
+        )
+
+        // 4. Source regression gates across Chat & Bot views locking layout-chain healing,
+        // draw-time fail-safe, and non-reentrant post-layout RecyclerView decoration sync.
+        fun readSrc(rel: String): String {
+            val direct = java.io.File("src/main/java/com/nexusai/app/$rel")
+            val fromRoot = java.io.File("app/src/main/java/com/nexusai/app/$rel")
+            val file = listOf(direct, fromRoot).firstOrNull { it.isFile }
+                ?: error("Android source not found: $rel")
+            return file.readText()
+        }
+        val reasoningSrc = readSrc("ui/chat/ReasoningTraceCardView.kt")
+        val timelineSrc = readSrc("ui/chat/ToolTimelineComponents.kt")
+        val sessionSrc = readSrc("ui/chat/SessionTabView.kt")
+        val botSrc = readSrc("ui/bot/BotChatDetailView.kt")
+
+        assertTrue(reasoningSrc.contains("healUnlaidOutSubtreeBeforeDraw("))
+        assertTrue(reasoningSrc.contains("override fun dispatchDraw("))
+        assertTrue(reasoningSrc.contains("ensureLayoutChainReachesRoot("))
+        assertTrue(timelineSrc.contains("ensureLayoutChainReachesRoot(stepsContainer"))
+        assertTrue(sessionSrc.contains("schedulePostLayoutChatUiSync("))
+        assertTrue(sessionSrc.contains("invalidateSendStageDecorationsSafely()"))
+        assertTrue(botSrc.contains("schedulePostLayoutScrollBtnSync()"))
+        assertTrue(botSrc.contains("ensureLayoutChainReachesRoot(stepsCol"))
     }
 }

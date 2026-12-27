@@ -22,15 +22,15 @@ class DrawerMorphAndBorderlessDockTest {
     }
 
     @Test
-    fun borderlessDockPillCentersCleanlyAndStretchesInFlight() {
+    fun borderlessDockPillSnapsDirectlyToSlotWithoutStretch() {
         val trackW = 1080f
         val maxPillW = 245f // 70dp @ 3.5x
         val inset = 17.5f
 
-        // 3 core tabs: pill is capped at maxPillW and centered within each slot
+        // 3 core tabs: pill is capped at maxPillW and centered directly within each slot
         for (idx in 0 until 3) {
             val g = BorderlessDockMath.computeActivePillGeometry(
-                progress = idx.toFloat(),
+                activeIndex = idx,
                 trackWidthPx = trackW,
                 itemCount = 3,
                 maxPillWidthPx = maxPillW,
@@ -39,24 +39,14 @@ class DrawerMorphAndBorderlessDockTest {
             assertEquals(maxPillW, g.widthPx, 0.5f)
             val expectedCenter = (idx + 0.5f) * (trackW / 3f)
             assertEquals(expectedCenter, g.leftPx + g.widthPx * 0.5f, 0.5f)
+            assertTrue(g.leftPx >= 0f)
+            assertTrue(g.leftPx + g.widthPx <= trackW + 0.01f)
         }
-
-        // Mid-flight between slot 0 and slot 1: pill stretches smoothly and remains inside bounds
-        val mid = BorderlessDockMath.computeActivePillGeometry(
-            progress = 0.5f,
-            trackWidthPx = trackW,
-            itemCount = 3,
-            maxPillWidthPx = maxPillW,
-            slotInsetPx = inset,
-        )
-        assertTrue("Mid-flight pill should stretch beyond rest width", mid.widthPx > maxPillW + 10f)
-        assertTrue(mid.leftPx >= 0f)
-        assertTrue(mid.leftPx + mid.widthPx <= trackW + 0.01f)
 
         // Dense 6-tab dock: pill shrinks cleanly to fit slot without overflowing track
         for (idx in 0 until 6) {
             val dense = BorderlessDockMath.computeActivePillGeometry(
-                progress = idx.toFloat(),
+                activeIndex = idx,
                 trackWidthPx = trackW,
                 itemCount = 6,
                 maxPillWidthPx = maxPillW,
@@ -67,11 +57,13 @@ class DrawerMorphAndBorderlessDockTest {
             assertTrue(dense.leftPx + dense.widthPx <= trackW + 0.01f)
         }
 
-        // Out-of-bounds progress clamps safely
-        val clampedNeg = BorderlessDockMath.computeActivePillGeometry(-3f, trackW, 4, maxPillW, inset)
-        val clampedHigh = BorderlessDockMath.computeActivePillGeometry(99f, trackW, 4, maxPillW, inset)
-        assertTrue(clampedNeg.leftPx >= 0f && clampedNeg.widthPx.isFinite())
-        assertTrue(clampedHigh.leftPx + clampedHigh.widthPx <= trackW + 0.01f)
+        // Out-of-bounds indices clamp safely to first / last slot
+        val clampedNeg = BorderlessDockMath.computeActivePillGeometry(-3, trackW, 4, maxPillW, inset)
+        val clampedFirst = BorderlessDockMath.computeActivePillGeometry(0, trackW, 4, maxPillW, inset)
+        val clampedHigh = BorderlessDockMath.computeActivePillGeometry(99, trackW, 4, maxPillW, inset)
+        val clampedLast = BorderlessDockMath.computeActivePillGeometry(3, trackW, 4, maxPillW, inset)
+        assertEquals(clampedFirst, clampedNeg)
+        assertEquals(clampedLast, clampedHigh)
     }
 
     @Test
@@ -221,23 +213,41 @@ class DrawerMorphAndBorderlessDockTest {
         assertEquals(1f, open.footerAlpha, 0.001f)
         assertEquals(0f, open.footerTranslationY, 0.001f)
 
-        // Monotonic progression across 100 steps: main ALWAYS stays stationary (scale=1, tx=0),
-        // drawer ALWAYS stays full scale (scale=1) and sweeps smoothly in over top from left,
-        // footer ALWAYS stays at ty=0 (fades in place, never pulling up from underneath).
+        // Monotonic, C^2-continuous progression across 100 steps:
+        // - Main ALWAYS stays stationary (scale=1, tx=0)
+        // - Drawer ALWAYS stays full scale (scale=1) and glides smoothly in over top from left
+        // - Footer ALWAYS stays at ty=0 (blooms cleanly in place, never sliding up)
+        // - Zero double-text mixing: frosted glass reaches near-opacity BEFORE sidebar text becomes legible
+        // - Zero animation break/snap: per-step alpha jumps remain smooth and bounded across all 100 steps
         var prev = closed
+        var maxTextOverlap = 0f
+        var maxBackdropStep = 0f
         for (step in 1..100) {
             val cur = DrawerMorphMath.evaluate(step / 100f, density, isDark = true, viewportWidthPx = viewportW)
             assertEquals(1f, cur.mainScale, 0.001f)
             assertEquals(0f, cur.mainTranslationX, 0.001f)
             assertEquals(1f, cur.drawerScale, 0.001f)
             assertEquals(0f, cur.footerTranslationY, 0.001f)
+            assertEquals("Blur and backdrop alpha stay lockstep-unified", cur.blurOverlayAlpha, cur.backdropAlpha, 1e-5f)
             assertTrue(cur.blurOverlayAlpha >= prev.blurOverlayAlpha - 1e-5f)
             assertTrue(cur.backdropAlpha >= prev.backdropAlpha - 1e-5f)
             assertTrue(cur.drawerAlpha >= prev.drawerAlpha - 1e-5f)
             assertTrue(cur.drawerTranslationX >= prev.drawerTranslationX - 1e-3f)
             assertTrue(cur.footerAlpha >= prev.footerAlpha - 1e-5f)
+            val overlap = minOf(1f - cur.backdropAlpha, cur.drawerAlpha)
+            if (overlap > maxTextOverlap) maxTextOverlap = overlap
+            val backdropStep = cur.backdropAlpha - prev.backdropAlpha
+            if (backdropStep > maxBackdropStep) maxBackdropStep = backdropStep
             prev = cur
         }
+        assertTrue(
+            "Frosted backdrop must veil underlying chat text BEFORE drawer text materializes (max overlap=$maxTextOverlap)",
+            maxTextOverlap < 0.04f,
+        )
+        assertTrue(
+            "Frosted backdrop transition must remain smooth with zero mid-transition snap (max 1%-step delta=$maxBackdropStep)",
+            maxBackdropStep < 0.08f,
+        )
 
         // Fast 3-pass box blur smooths a sharp high-contrast step without altering uniform images
         val w = 24
@@ -281,6 +291,27 @@ class DrawerMorphAndBorderlessDockTest {
         assertTrue("Dark glass must tame pure white cards into smoked obsidian mist (<= 110)", ((darkPixels[1] shr 16) and 0xFF) <= 110)
         assertTrue("Dark glass must keep black background deep obsidian (<= 24)", ((darkPixels[0] shr 16) and 0xFF) <= 24)
 
+        // Staged choreography invariants:
+        // - Immediate frosted glass response at early drag (zero dead zone)
+        // - Glass reaches full opacity before floating footer blooms in place
+        val early = DrawerMorphMath.evaluate(0.15f, density, isDark = true, viewportWidthPx = viewportW)
+        assertTrue("Frosted glass should respond immediately on initial drag", early.backdropAlpha > 0.25f)
+        assertEquals("Drawer text stays hidden while glass is still dissolving background", 0f, early.drawerAlpha, 0.001f)
+        val mid = DrawerMorphMath.evaluate(0.45f, density, isDark = true, viewportWidthPx = viewportW)
+        assertEquals("Frosted glass must be 100% opaque before main drawer reveal & footer bloom", 1f, mid.backdropAlpha, 0.001f)
+        assertTrue("Drawer text smoothly emerges once frosted glass is solid", mid.drawerAlpha in 0.15f..0.45f)
+
+        // Rounded box blur preserves pure uniform white with zero truncation darkening
+        val whitePixels = IntArray(16 * 16) { 0xFFFFFFFF.toInt() }
+        DrawerMorphMath.boxBlurInPlace(whitePixels, 16, 16, radius = 6, passes = 3)
+        assertEquals("Rounded box blur must keep pure porcelain white at 0xFFFFFFFF", 0xFFFFFFFF.toInt(), whitePixels[8 * 16 + 8])
+
+        // Elastic over-pull past 1.0 stays subtle and monotonically bounded
+        assertEquals(0f, DrawerMorphMath.elasticOverpullPx(1f, density), 0.001f)
+        val overA = DrawerMorphMath.elasticOverpullPx(1.4f, density)
+        val overB = DrawerMorphMath.elasticOverpullPx(2.0f, density)
+        assertTrue(overA > 0f && overB > overA && overB < 8f * density)
+
         // Predictive back maps 0 -> 1.0 and 1 -> partial overlay preview monotonically
         assertEquals(1f, DrawerMorphMath.predictiveBackProgress(0f), 0.001f)
         val backHalf = DrawerMorphMath.predictiveBackProgress(0.5f)
@@ -294,7 +325,10 @@ class DrawerMorphAndBorderlessDockTest {
         assertFalse("Borderless dock must not draw outer dockBorder stroke", dockSrc.contains("p.dockBorder"))
         assertFalse("Borderless dock must not cast an outer container shadow", dockSrc.contains("applySoftShadow(dockContainer"))
         assertTrue("Borderless dock must use BorderlessDockMath", dockSrc.contains("BorderlessDockMath.computeActivePillGeometry"))
-        assertTrue("Borderless dock must animate active pill with ChoreographerSpringAnimator", dockSrc.contains("ChoreographerSpringAnimator"))
+        assertFalse("Borderless dock must snap active pill directly without spring trailing", dockSrc.contains("ChoreographerSpringAnimator"))
+        assertFalse("Borderless dock icons must not press-scale or jitter", dockSrc.contains("applyPressScaleFeedback"))
+        assertFalse("Borderless dock tabs must not install lingering foreground ripple smear", dockSrc.contains("applyPressFeedback("))
+        assertFalse("Borderless dock icons must keep constant dimensions without 1dp selection resize jitter", dockSrc.contains("dp(21.5f)"))
 
         val drawerLayoutSrc = readAndroidSrc("ui/components/FullScreenPushDrawerLayout.kt")
         assertFalse("Full-screen frosted drawer must not render hard vertical right seam", drawerLayoutSrc.contains("drawerRightSeam"))
@@ -303,6 +337,19 @@ class DrawerMorphAndBorderlessDockTest {
             drawerLayoutSrc.contains("RenderEffect.createBlurEffect"),
         )
         assertTrue("Drawer must use GPU PixelCopy + downsampled cached snapshot blur", drawerLayoutSrc.contains("PixelCopy.request"))
+        assertFalse(
+            "Drawer backdrop must not use broken ComposeShader curtain mask that hides glass mid-drag and snaps at 0.72",
+            drawerLayoutSrc.contains("ComposeShader"),
+        )
+        assertFalse("Drawer must not overlay low-res untoned lightBlurredMainSnapshotView over crisp text", drawerLayoutSrc.contains("lightBlurredMainSnapshotView"))
+        assertTrue(
+            "Drawer must guard Window PixelCopy so it only captures unobstructed mainHost (currentProgress <= 0.005f)",
+            drawerLayoutSrc.contains("canUseWindowPixelCopy") && drawerLayoutSrc.contains("currentProgress <= 0.005f"),
+        )
+        assertTrue(
+            "Open spring settle must check currentVelocity so fast flings never snap mid-motion",
+            drawerLayoutSrc.contains("abs(springAnimator.currentVelocity) <= 80f"),
+        )
         assertTrue("Drawer must gate veil opacity via resolveFrostedVeilColors", drawerLayoutSrc.contains("resolveFrostedVeilColors"))
         assertTrue("Drawer must apply vibrancy frosted tone-mapping", drawerLayoutSrc.contains("applyFrostedGlassToneInPlace"))
         assertTrue("Drawer must pre-warm PixelCopy before touchSlop for zero-pop opening", drawerLayoutSrc.contains("prewarmTriggeredForGesture"))
@@ -318,6 +365,10 @@ class DrawerMorphAndBorderlessDockTest {
         val drawerViewSrc = readAndroidSrc("ui/chat/SessionDrawerView.kt")
         assertTrue("SessionDrawerView must keep transparent canvas over frosted backdrop", drawerViewSrc.contains("setBackgroundColor(Color.TRANSPARENT)"))
         assertTrue("SessionDrawerView must fade scrolled rows cleanly below status bar via TopFadeScrimView", drawerViewSrc.contains("drawerTopScrimView"))
+        assertTrue(
+            "SessionDrawerView must sync drawerBottomScrimView alpha with footerAlpha to avoid sliding bottom vertical cutoff seam",
+            drawerViewSrc.contains("drawerBottomScrimView.alpha = state.footerAlpha"),
+        )
         assertTrue("SessionDrawerView must style utility controls in a floating frosted pill", drawerViewSrc.contains("floatingUtilityPill.background = roundedBg("))
         assertTrue("SessionDrawerView must keep accessible 新对话 primary pill", drawerViewSrc.contains("L(\"新对话\", \"New Chat\")"))
         assertTrue("SessionDrawerView must keep accessible 新建项目 quick action", drawerViewSrc.contains("L(\"新建项目\", \"New Project\")"))
@@ -327,11 +378,11 @@ class DrawerMorphAndBorderlessDockTest {
     @Test
     fun panelFeaturePushAndDockTabTransitionsAreSmoothAndDeterministic() {
         val density = 3.0f
-        val expectedShift = PanelNavigationTransitionMath.DOCK_TAB_SHIFT_DP * density
 
-        // Moving right along dock glides new page in from right; moving left glides from left
-        assertEquals(expectedShift, PanelNavigationTransitionMath.computeDockTabEntryShiftPx(2, 3, density), 0.01f)
-        assertEquals(-expectedShift, PanelNavigationTransitionMath.computeDockTabEntryShiftPx(4, 2, density), 0.01f)
+        // Primary bottom-dock tab switches are instant and direct (zero horizontal shift or ghost fade)
+        assertEquals(0f, PanelNavigationTransitionMath.DOCK_TAB_SHIFT_DP, 0.001f)
+        assertEquals(0f, PanelNavigationTransitionMath.computeDockTabEntryShiftPx(2, 3, density), 0.01f)
+        assertEquals(0f, PanelNavigationTransitionMath.computeDockTabEntryShiftPx(4, 2, density), 0.01f)
         assertEquals(0f, PanelNavigationTransitionMath.computeDockTabEntryShiftPx(2, 2, density), 0.01f)
         assertEquals(0f, PanelNavigationTransitionMath.computeDockTabEntryShiftPx(-1, 2, density), 0.01f)
         assertEquals(0f, PanelNavigationTransitionMath.computeDockTabEntryShiftPx(2, -1, density), 0.01f)
@@ -342,8 +393,8 @@ class DrawerMorphAndBorderlessDockTest {
         assertFalse(PanelNavigationTransitionMath.shouldAnimatePanelPreviewExit(true, 0, true))
         assertFalse(PanelNavigationTransitionMath.shouldAnimatePanelPreviewExit(true, 1080, false))
 
-        // Dock tab micro-glide runs on genuine dock switches, never on streaming ticks or overlay exits
-        assertTrue(
+        // Bottom dock tab switches never trigger horizontal micro-glide or alpha fade ghosting
+        assertFalse(
             PanelNavigationTransitionMath.shouldAnimateDockTabSwitch(
                 hasRenderedMainOnce = true,
                 dockChanged = true,
@@ -370,42 +421,15 @@ class DrawerMorphAndBorderlessDockTest {
                 isStreamingTick = false,
             ),
         )
-        assertFalse(
-            PanelNavigationTransitionMath.shouldAnimateDockTabSwitch(
-                hasRenderedMainOnce = true,
-                dockChanged = true,
-                anyPushedOverlayActive = true,
-                anyOverlayJustExited = false,
-                isStreamingTick = false,
-            ),
-        )
-        assertFalse(
-            PanelNavigationTransitionMath.shouldAnimateDockTabSwitch(
-                hasRenderedMainOnce = true,
-                dockChanged = true,
-                anyPushedOverlayActive = false,
-                anyOverlayJustExited = true,
-                isStreamingTick = false,
-            ),
-        )
-        assertFalse(
-            PanelNavigationTransitionMath.shouldAnimateDockTabSwitch(
-                hasRenderedMainOnce = true,
-                dockChanged = true,
-                anyPushedOverlayActive = false,
-                anyOverlayJustExited = false,
-                isStreamingTick = true,
-            ),
-        )
 
-        // Source contracts: unpinned panel features use dedicated 120Hz parallax push layer with predictive back,
-        // and bottom dock tab transitions run synchronized directional micro-glides.
+        // Source contracts: unpinned panel features keep dedicated 120Hz parallax push layer with predictive back,
+        // while bottom dock tab switches land directly without horizontal drift or alpha ghosting.
         val mainSrc = readAndroidSrc("MainActivity.kt")
         assertTrue("MainActivity must mount dedicated panelPreviewWorkspaceView overlay", mainSrc.contains("overlayRoot.addView(panelPreviewWorkspaceView"))
         assertTrue("MainActivity must animate panel feature previews with ChoreographerSpringAnimator", mainSrc.contains("private val panelPreviewSpring = ChoreographerSpringAnimator("))
         assertTrue("MainActivity must support predictive back for panel feature previews", mainSrc.contains("PredictiveMode.PANEL_PREVIEW_EXIT"))
         assertTrue("MainActivity must apply C++20 parallax stack math for panel feature previews", mainSrc.contains("private fun applyPanelPreviewProgress("))
-        assertTrue("MainActivity must animate bottom dock tab transitions smoothly", mainSrc.contains("private fun animateDockTabEntry("))
+        assertFalse("MainActivity must switch bottom dock tabs directly without horizontal micro-glide", mainSrc.contains("private fun animateDockTabEntry("))
 
         val workspaceSrc = readAndroidSrc("ui/panel/PinnedFeatureWorkspaceView.kt")
         assertTrue("PinnedFeatureWorkspaceView must freeze updates during exit animation", workspaceSrc.contains("var isFrozenForExit: Boolean = false"))
@@ -626,6 +650,44 @@ class DrawerMorphAndBorderlessDockTest {
         assertFalse(
             "MainActivity back handler must close drawer from ANY bottom-dock tab, not only CORE_CHAT_ID",
             mainSrc.contains("AppStore.activeDockId == AppStore.CORE_CHAT_ID && pushDrawerLayout.isOpen"),
+        )
+
+        val uiKitSrc = readAndroidSrc("core/UiKit.kt")
+        val drawerViewSrc = readAndroidSrc("ui/chat/SessionDrawerView.kt")
+        assertTrue(
+            "ActivityStatusView running ring must use calm 1100ms monotonic period in lockstep with iOS",
+            uiKitSrc.contains("(SystemClock.uptimeMillis() % 1100L) / 1100f"),
+        )
+        assertTrue(
+            "NEW_CHAT vector icon must use crisp tapered pencil geometry matching iOS/macOS/Linux",
+            uiKitSrc.contains("M 17.6,3.2 A 2.2627,2.2627 0 0,1 20.8,6.4 L 12.3,14.9 L 8.0,16.0 L 9.1,11.7 Z"),
+        )
+        assertTrue(
+            "KEY vector icon must stay unclipped inside 24x24 viewport",
+            uiKitSrc.contains("M 2.5,15.5 a 5,5 0 1,0 10,0 a 5,5 0 1,0 -10,0"),
+        )
+        assertTrue(
+            "Drawer New Chat button must use balanced 17dp / 1.75dp optical stroke matching right-side icons",
+            drawerViewSrc.contains("AppIconDrawable(AppIcon.NEW_CHAT, p.onAccent, dpF(1.75f))"),
+        )
+    }
+
+    @Test
+    fun drawerThemeSwitchAndMidFlightCatchNeverLeaveStalePalette() {
+        val mainSrc = readAndroidSrc("MainActivity.kt")
+        val pushDrawerSrc = readAndroidSrc("ui/components/FullScreenPushDrawerLayout.kt")
+
+        assertTrue(
+            "FullScreenPushDrawerLayout must expose isDrawerVisibleOrAnimating across mid-spring and drag states",
+            pushDrawerSrc.contains("val isDrawerVisibleOrAnimating: Boolean"),
+        )
+        assertTrue(
+            "Catching a closing drawer spring mid-flight (!isOpen) must fire onBeginOpenDrag so dirty drawer views refresh before Frame 0",
+            pushDrawerSrc.contains("if (!isOpen) {\n                                onBeginOpenDrag?.invoke()\n                            }"),
+        )
+        assertTrue(
+            "MainActivity must refresh sessionDrawerView immediately on themeChanged or while drawer is visible/animating",
+            mainSrc.contains("if (pushDrawerLayout.isDrawerVisibleOrAnimating || themeChanged)"),
         )
     }
 }

@@ -86,6 +86,35 @@ pub struct HostInfo {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
+pub struct EmbeddedTailscaleStatus {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub running: bool,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub backend_state: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub self_ip: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub dns_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub tailnet_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub login_name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub hostname: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub control_url: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub auth_url: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub endpoints: Vec<String>,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
 pub struct ConnectedHost {
     #[serde(default, deserialize_with = "de_null_default")]
     pub id: String,
@@ -1424,6 +1453,8 @@ pub struct BrowserFrameEvent {
     pub is_loading: bool,
     #[serde(default, deserialize_with = "de_null_default")]
     pub timestamp_ms: i64,
+    #[serde(skip)]
+    pub raw_jpeg: Option<std::sync::Arc<Vec<u8>>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -1600,6 +1631,18 @@ pub struct ChatSession {
     pub queued_prompts: Vec<BotQueuedPrompt>,
     #[serde(default, deserialize_with = "de_null_default")]
     pub diff_files: Vec<ProjectDiffFile>,
+}
+
+impl ChatSession {
+    pub fn can_regenerate_at(&self, index: usize) -> bool {
+        if self.is_locked || self.is_archived || index == 0 || index >= self.messages.len() {
+            return false;
+        }
+        let prompt = &self.messages[index - 1];
+        !self.messages[index].is_user
+            && prompt.is_user
+            && (!prompt.text.trim().is_empty() || !prompt.attachments.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -2447,12 +2490,187 @@ pub enum InspectorTab {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsCategory {
+    Language,
     Appearance,
-    Execution,
+    Notifications,
+    Interaction,
     Hosts,
     Subscriptions,
     ProjectManagement,
+    Execution,
+    DataStorage,
     About,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SettingsSubRoute {
+    None,
+    WorktreeLocation,
+    ProjectDetail(String),
+    DefaultModel,
+    DefaultPermission,
+    ArchivedSessions,
+}
+
+impl Default for SettingsSubRoute {
+    fn default() -> Self {
+        Self::None
+    }
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HapticConnectStyle {
+    MAGNETIC,
+    WARM_PULSE,
+    CHARGE_LOCK,
+}
+
+impl Default for HapticConnectStyle {
+    fn default() -> Self {
+        Self::MAGNETIC
+    }
+}
+
+impl HapticConnectStyle {
+    pub const ALL: &'static [Self] = &[Self::MAGNETIC, Self::WARM_PULSE, Self::CHARGE_LOCK];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MAGNETIC => t("磁吸", "Magnetic"),
+            Self::WARM_PULSE => t("温润", "Warm"),
+            Self::CHARGE_LOCK => t("蓄力", "Surge"),
+        }
+    }
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MiniProgramScheme {
+    DUAL_ACTIVE,
+    SCHEME_1_BOT_PULL,
+    SCHEME_2_PANEL_FIXED,
+}
+
+impl Default for MiniProgramScheme {
+    fn default() -> Self {
+        Self::DUAL_ACTIVE
+    }
+}
+
+impl MiniProgramScheme {
+    pub const ALL: &'static [Self] = &[
+        Self::DUAL_ACTIVE,
+        Self::SCHEME_1_BOT_PULL,
+        Self::SCHEME_2_PANEL_FIXED,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::DUAL_ACTIVE => t("双入口", "Dual Entry"),
+            Self::SCHEME_1_BOT_PULL => t("Bot 下拉", "Bot Pull-Down"),
+            Self::SCHEME_2_PANEL_FIXED => t("面板常驻", "Panel Pinned"),
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::DUAL_ACTIVE => t(
+                "Bot 消息下拉与面板小程序卡片均可唤起",
+                "Launch from both Bot pull-down shelf and Panel cards",
+            ),
+            Self::SCHEME_1_BOT_PULL => t(
+                "在 Bot 消息页下拉唤出小程序，面板保持极简",
+                "Open mini-apps via Bot pull-down; keep Panel minimal",
+            ),
+            Self::SCHEME_2_PANEL_FIXED => t(
+                "面板小程序卡片常驻，关闭 Bot 下拉入口",
+                "Pin mini-apps in Panel; disable Bot pull-down",
+            ),
+        }
+    }
+}
+
+#[allow(non_camel_case_types)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WorktreeLocationMode {
+    CENTRAL_CACHE,
+    SIBLING_DIR,
+    REPO_HIDDEN,
+}
+
+impl Default for WorktreeLocationMode {
+    fn default() -> Self {
+        Self::CENTRAL_CACHE
+    }
+}
+
+impl WorktreeLocationMode {
+    pub const ALL: &'static [Self] = &[Self::CENTRAL_CACHE, Self::SIBLING_DIR, Self::REPO_HIDDEN];
+
+    pub fn from_wire(raw: &str) -> Self {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "SIBLING_DIR" => Self::SIBLING_DIR,
+            "REPO_HIDDEN" => Self::REPO_HIDDEN,
+            _ => Self::CENTRAL_CACHE,
+        }
+    }
+
+    pub fn wire_code(self) -> &'static str {
+        match self {
+            Self::CENTRAL_CACHE => "CENTRAL_CACHE",
+            Self::SIBLING_DIR => "SIBLING_DIR",
+            Self::REPO_HIDDEN => "REPO_HIDDEN",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::CENTRAL_CACHE => t("独立缓存目录", "Central Cache"),
+            Self::SIBLING_DIR => t("项目同级目录", "Sibling Directory"),
+            Self::REPO_HIDDEN => t("仓库内子目录", "Hidden Repo Subdir"),
+        }
+    }
+
+    pub fn path_hint(self) -> &'static str {
+        match self {
+            Self::CENTRAL_CACHE => "~/.milo/worktrees/<project>",
+            Self::SIBLING_DIR => "../<project>-worktrees",
+            Self::REPO_HIDDEN => "<project>/.worktrees",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::CENTRAL_CACHE => t(
+                "集中存放在用户隐藏缓存目录，保持主工作区目录整洁",
+                "Store centrally in a hidden cache directory to keep your workspace clean",
+            ),
+            Self::SIBLING_DIR => t(
+                "在项目文件夹旁创建同级目录，便于宿主机终端就近切换",
+                "Create sibling directories next to your project for easy IDE comparison",
+            ),
+            Self::REPO_HIDDEN => t(
+                "收纳在仓库内部隐藏子目录并自动写入本地忽略规则",
+                "Keep inside a hidden repo subfolder with automatic gitignore rules",
+            ),
+        }
+    }
+}
+
+pub fn build_default_project_path(root_path: &str, project_name: &str) -> String {
+    let base = root_path.trim().trim_end_matches('/');
+    let effective_base = if base.is_empty() { "~/Workspace" } else { base };
+    let slug: String = project_name
+        .trim()
+        .chars()
+        .map(|c| if c == '/' || c == '\\' { '-' } else { c })
+        .collect();
+    if slug.is_empty() {
+        effective_base.to_string()
+    } else {
+        format!("{effective_base}/{slug}")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2468,6 +2686,8 @@ pub struct DesktopPrefs {
     pub theme_color_preset: ThemeColorPreset,
     pub custom_theme_color_hex: String,
     pub chat_font_scale: ChatFontScale,
+    #[serde(default = "default_true_pref")]
+    pub code_word_wrap: bool,
     pub sidebar_open: bool,
     pub right_pane_open: bool,
     pub daemon_ws_url: String,
@@ -2477,8 +2697,22 @@ pub struct DesktopPrefs {
     pub show_archived: bool,
     pub notify_on_approval: bool,
     pub notify_on_complete: bool,
+    #[serde(default = "default_true_pref")]
+    pub keep_background_stream_alive: bool,
+    #[serde(default = "default_true_pref")]
+    pub haptics_enabled: bool,
+    #[serde(default)]
+    pub haptic_connect_style: HapticConnectStyle,
+    #[serde(default)]
+    pub mini_program_scheme: MiniProgramScheme,
+    #[serde(default)]
+    pub show_other_devices: bool,
     #[serde(default)]
     pub recent_searches: Vec<String>,
+}
+
+fn default_true_pref() -> bool {
+    true
 }
 
 impl Default for DesktopPrefs {
@@ -2490,6 +2724,7 @@ impl Default for DesktopPrefs {
             theme_color_preset: ThemeColorPreset::OBSIDIAN,
             custom_theme_color_hex: "#2563EB".to_string(),
             chat_font_scale: ChatFontScale::STANDARD,
+            code_word_wrap: true,
             sidebar_open: true,
             right_pane_open: false,
             daemon_ws_url: "ws://127.0.0.1:8787/ws".to_string(),
@@ -2499,6 +2734,11 @@ impl Default for DesktopPrefs {
             show_archived: false,
             notify_on_approval: true,
             notify_on_complete: true,
+            keep_background_stream_alive: true,
+            haptics_enabled: true,
+            haptic_connect_style: HapticConnectStyle::MAGNETIC,
+            mini_program_scheme: MiniProgramScheme::DUAL_ACTIVE,
+            show_other_devices: false,
             recent_searches: Vec::new(),
         }
     }
@@ -2718,7 +2958,7 @@ impl WorkspaceSearchResult {
 
 pub fn effort_label(effort: &str) -> &'static str {
     match effort.to_uppercase().as_str() {
-        "NONE" => t("无思考", "None"),
+        "NONE" => t("无思考", "Off"),
         "MINIMAL" => t("极简", "Minimal"),
         "LOW" => t("低", "Low"),
         "MEDIUM" => t("中", "Medium"),
@@ -2730,27 +2970,77 @@ pub fn effort_label(effort: &str) -> &'static str {
     }
 }
 
+pub fn effort_hint(effort: &str) -> &'static str {
+    match effort.to_uppercase().as_str() {
+        "NONE" => t(
+            "关闭扩展思考，直出即时响应",
+            "Skip extended thinking for instant answers",
+        ),
+        "MINIMAL" => t(
+            "极轻量思考预算，优先毫秒级首字延迟",
+            "Minimal budget prioritizing fastest first token",
+        ),
+        "LOW" => t(
+            "轻量思考链，适合日常问答与快速修改",
+            "Light reasoning for quick Q&A and small edits",
+        ),
+        "MEDIUM" => t(
+            "均衡思考深度，兼顾响应速度与推理质量",
+            "Balanced speed and reasoning quality",
+        ),
+        "HIGH" => t(
+            "深度多步思考，适合复杂工程分析与调试",
+            "Deep multi-step reasoning for complex engineering",
+        ),
+        "XHIGH" => t(
+            "超深推理预算，系统级架构推演与多步长程验证",
+            "Extra-deep reasoning for system architecture & verification",
+        ),
+        "MAX" => t(
+            "最大思考预算，全面审查复杂依赖与并发路径",
+            "Maximum budget for complex dependencies & concurrency",
+        ),
+        "ULTRA" => t(
+            "突破常规限制的极致思考预算，全力攻克高难度推理",
+            "Extreme thinking budget for the toughest problems",
+        ),
+        _ => t(
+            "均衡思考深度，兼顾响应速度与推理质量",
+            "Balanced speed and reasoning quality",
+        ),
+    }
+}
+
 pub fn permission_label(perm: &str) -> (&'static str, &'static str) {
     match perm.to_uppercase().as_str() {
-        "READ_ONLY" => (t("只读", "Read-Only"), t("只读查看", "Read-only access")),
+        "READ_ONLY" => (
+            t("只读", "Read-Only"),
+            t("仅阅读，不改文件或执行命令", "Read only; no edits or shell"),
+        ),
         "APPROVAL" => (
             t("需审批", "Ask Approval"),
-            t("执行前询问", "Ask before edits or commands"),
+            t(
+                "改文件或执行命令前先确认",
+                "Ask before editing files or running shell",
+            ),
         ),
         "AUTO_EDIT" => (
             t("自动编辑", "Auto Edit"),
-            t(
-                "仅读改文件，不执行命令",
-                "Edit files automatically; no shell commands",
-            ),
+            t("仅读改文件，不执行命令", "Edit files only; no shell"),
         ),
         "FULL_ACCESS" => (
             t("完全访问", "Full Access"),
-            t("自动执行命令", "Full file & shell access"),
+            t(
+                "允许读写文件与执行命令",
+                "Allow file edits and shell commands",
+            ),
         ),
         _ => (
             t("需审批", "Ask Approval"),
-            t("执行前询问", "Ask before edits or commands"),
+            t(
+                "改文件或执行命令前先确认",
+                "Ask before editing files or running shell",
+            ),
         ),
     }
 }
@@ -3215,6 +3505,402 @@ pub fn proactive_estimated_gap_label(daily_limit: i32, quiet_hours: &str, englis
     }
 }
 
+/// Builds a concise single-line quote excerpt (<= 56 chars) from any BotChatBubble,
+/// falling back across ForwardRecord, QuestionCard, ApprovalCard, TakeoverCard, RunDiffCard,
+/// and Attachments so quote-replies always carry meaningful preview metadata.
+pub const MILO_REF_CONTEXT_OPEN: &str = "<milo_ref_context>";
+pub const MILO_REF_CONTEXT_CLOSE: &str = "</milo_ref_context>";
+
+pub fn strip_milo_ref_context(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let steer_prefix = "[引导当前任务] ";
+    let has_steer = trimmed.starts_with(steer_prefix);
+    let rest = if has_steer {
+        trimmed.trim_start_matches(steer_prefix).trim()
+    } else {
+        trimmed
+    };
+    if !rest.starts_with(MILO_REF_CONTEXT_OPEN) {
+        return raw.to_string();
+    }
+    let Some(end_idx) = rest.find(MILO_REF_CONTEXT_CLOSE) else {
+        return raw.to_string();
+    };
+    let after = rest[end_idx + MILO_REF_CONTEXT_CLOSE.len()..].trim();
+    if has_steer && !after.is_empty() && !after.starts_with(steer_prefix) {
+        format!("{steer_prefix}{after}")
+    } else {
+        after.to_string()
+    }
+}
+
+pub fn is_milo_version_at_least(raw: &str, min_major: u32, min_minor: u32, min_patch: u32) -> bool {
+    let clean = raw
+        .trim()
+        .trim_start_matches('v')
+        .trim_start_matches('V');
+    if clean.is_empty() {
+        return false;
+    }
+    let nums: Vec<u32> = clean
+        .split(['.', '-'])
+        .take(3)
+        .filter_map(|p| p.parse::<u32>().ok())
+        .collect();
+    if nums.len() < 3 {
+        return false;
+    }
+    if nums[0] != min_major {
+        return nums[0] > min_major;
+    }
+    if nums[1] != min_minor {
+        return nums[1] > min_minor;
+    }
+    nums[2] >= min_patch
+}
+
+pub fn format_bot_bubble_body_for_model(b: &BotChatBubble) -> String {
+    let mut body = strip_milo_ref_context(&b.text).trim().to_string();
+    if let Some(ref fw) = b.forward_record {
+        if !fw.lines.is_empty() {
+            let title = if fw.title.trim().is_empty() {
+                "聊天记录"
+            } else {
+                fw.title.trim()
+            };
+            let lines_txt: Vec<String> = fw
+                .lines
+                .iter()
+                .take(30)
+                .map(|l| l.trim())
+                .filter(|l| !l.is_empty())
+                .map(|l| format!("- {l}"))
+                .collect();
+            let suffix = if fw.lines.len() > 30 {
+                format!("\n…（共 {} 条）", fw.lines.len())
+            } else {
+                String::new()
+            };
+            let block: String = format!("[转发聊天记录 · {title}]\n{}{suffix}", lines_txt.join("\n"))
+                .chars()
+                .take(1800)
+                .collect();
+            let placeholder = format!("[聊天记录] {title}");
+            body = if body.is_empty() || body == placeholder {
+                block
+            } else {
+                format!("{body}\n\n{block}")
+            };
+        }
+    }
+    if !b.is_from_user {
+        if let Some(ref qc) = b.question_card {
+            if !qc.question.trim().is_empty() {
+                let opts = if qc.options.is_empty() {
+                    String::new()
+                } else {
+                    format!("（选项：{}）", qc.options.join(" / "))
+                };
+                let chosen = qc
+                    .selected_option
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| format!("，用户已选：{s}"))
+                    .unwrap_or_default();
+                let qline = format!("[附确认问题：{}{opts}{chosen}]", qc.question.trim());
+                body = if body.is_empty() {
+                    qline
+                } else {
+                    format!("{body}\n{qline}")
+                };
+            }
+        }
+    }
+    if body.is_empty() && !b.attachments.is_empty() {
+        let names: Vec<&str> = b
+            .attachments
+            .iter()
+            .map(|a| a.name.trim())
+            .filter(|n| !n.is_empty())
+            .collect();
+        if !names.is_empty() {
+            body = format!("[附件：{}]", names.join("、"));
+        }
+    }
+    body
+}
+
+pub fn build_legacy_remote_ref_context_envelope(
+    user_text: &str,
+    conv: &BotConversation,
+    bots: &[BotContact],
+    reply_quote: Option<&BotReplyQuote>,
+) -> String {
+    let clean_user = strip_milo_ref_context(user_text).trim().to_string();
+    let scope_msgs: &[BotChatBubble] = if let Some(ref tid) = conv.active_topic_id {
+        conv.topics
+            .iter()
+            .find(|t| &t.id == tid)
+            .map(|t| t.messages.as_slice())
+            .unwrap_or(conv.messages.as_slice())
+    } else if let Some(ref sid) = conv.active_side_chat_id {
+        conv.side_chats
+            .iter()
+            .find(|s| &s.id == sid)
+            .map(|s| s.messages.as_slice())
+            .unwrap_or(conv.messages.as_slice())
+    } else {
+        conv.messages.as_slice()
+    };
+
+    let find_bubble = |bid: &str| -> Option<&BotChatBubble> {
+        let target_id = bid.trim();
+        if target_id.is_empty() {
+            return None;
+        }
+        scope_msgs
+            .iter()
+            .rev()
+            .find(|m| m.id == target_id)
+            .or_else(|| conv.messages.iter().rev().find(|m| m.id == target_id))
+            .or_else(|| {
+                conv.topics
+                    .iter()
+                    .flat_map(|t| t.messages.iter().rev())
+                    .find(|m| m.id == target_id)
+            })
+            .or_else(|| {
+                conv.side_chats
+                    .iter()
+                    .flat_map(|s| s.messages.iter().rev())
+                    .find(|m| m.id == target_id)
+            })
+    };
+
+    let is_oob = |b: &BotChatBubble| -> bool {
+        if !b.proactive_kind.trim().is_empty() {
+            return true;
+        }
+        let id = b.id.trim();
+        id.starts_with("ba_pr")
+            || id.starts_with("ba_rt")
+            || id.starts_with("ba_tk")
+            || id.starts_with("ba_btk")
+            || id.starts_with("bu_fw")
+            || b.forward_record.is_some()
+    };
+
+    let mut blocks: Vec<String> = Vec::new();
+    let quoted_id = reply_quote.map(|r| r.bubble_id.trim()).unwrap_or("");
+    let mut oob: Vec<&BotChatBubble> = Vec::new();
+    for b in scope_msgs.iter().rev() {
+        if b.is_context_reset_marker {
+            break;
+        }
+        if !b.is_from_user && !is_oob(b) && b.delivery_status == "REPLIED" {
+            break;
+        }
+        if is_oob(b) || b.is_from_user {
+            if !quoted_id.is_empty() && b.id == quoted_id {
+                continue;
+            }
+            oob.push(b);
+            if oob.len() >= 8 {
+                break;
+            }
+        }
+    }
+    if !oob.is_empty() {
+        oob.reverse();
+        let bot_name = bots
+            .iter()
+            .find(|bt| bt.id == conv.bot_id)
+            .map(|bt| bt.name.as_str())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or(if conv.title.trim().is_empty() {
+                "助手"
+            } else {
+                conv.title.as_str()
+            });
+        let mut lines = vec![
+            "[会话增量上下文同步：以下消息是在上一轮已完成会话之后新增的主动消息、转发记录或尚未完成的提问，当前会话历史尚未包含其原文，请结合这些原文回应用户]".to_string(),
+        ];
+        let mut has_entry = false;
+        for b in oob {
+            let body: String = format_bot_bubble_body_for_model(b).chars().take(2000).collect();
+            if body.trim().is_empty() {
+                continue;
+            }
+            has_entry = true;
+            if b.is_from_user && (b.forward_record.is_some() || b.id.starts_with("bu_fw")) {
+                lines.push("- 用户刚才转发进对话的记录：".to_string());
+            } else if b.is_from_user {
+                lines.push("- 用户上一条尚未执行完的消息：".to_string());
+            } else if !b.proactive_kind.trim().is_empty() || b.id.starts_with("ba_pr") {
+                lines.push(format!("- 你（{bot_name}）刚才主动发给用户的消息："));
+            } else if b.id.starts_with("ba_rt") {
+                lines.push(format!("- 你（{bot_name}）刚才发送给用户的定时巡检提醒："));
+            } else {
+                lines.push(format!("- 你（{bot_name}）刚才发送的系统消息："));
+            }
+            for l in body.replace("\r\n", "\n").split('\n') {
+                lines.push(format!("  > {l}"));
+            }
+        }
+        if has_entry {
+            blocks.push(lines.join("\n"));
+        }
+    }
+
+    if let Some(rq) = reply_quote {
+        let target = find_bubble(&rq.bubble_id);
+        let raw_sender = rq.sender_name.trim();
+        let sender = if raw_sender == "我" || raw_sender.eq_ignore_ascii_case("me") {
+            "用户".to_string()
+        } else if !raw_sender.is_empty() {
+            raw_sender.to_string()
+        } else if let Some(t) = target {
+            if t.is_from_user {
+                "用户".to_string()
+            } else {
+                let spk = t.speaker_bot_id.as_deref().unwrap_or(&conv.bot_id);
+                bots.iter()
+                    .find(|bt| bt.id == spk)
+                    .map(|bt| bt.name.clone())
+                    .unwrap_or_else(|| "助手".to_string())
+            }
+        } else {
+            String::new()
+        };
+        let origin_tag = if let Some(t) = target {
+            if !t.proactive_kind.trim().is_empty() || t.id.starts_with("ba_pr") {
+                "（主动消息）"
+            } else if t.id.starts_with("ba_rt") {
+                "（定时巡检消息）"
+            } else {
+                ""
+            }
+        } else {
+            ""
+        };
+        let quoted_txt = if let Some(t) = target {
+            let full: String = format_bot_bubble_body_for_model(t).chars().take(2400).collect();
+            let exc = rq.excerpt.trim();
+            if !exc.is_empty() && !full.contains(exc.trim_end_matches('…')) {
+                if full.is_empty() {
+                    exc.to_string()
+                } else {
+                    format!("{full}\n[引用焦点：{exc}]")
+                }
+            } else {
+                full
+            }
+        } else {
+            rq.excerpt.trim().to_string()
+        };
+        if !quoted_txt.is_empty() || !sender.is_empty() {
+            let mut qlines = Vec::new();
+            if sender.is_empty() {
+                qlines.push(format!("[引用回复原文{origin_tag}]"));
+            } else {
+                qlines.push(format!("[引用回复 {sender}{origin_tag} 的原文]"));
+            }
+            for l in quoted_txt.replace("\r\n", "\n").split('\n') {
+                qlines.push(format!("> {l}"));
+            }
+            blocks.push(qlines.join("\n"));
+        }
+    }
+
+    if blocks.is_empty() {
+        return clean_user;
+    }
+    let header = format!(
+        "{MILO_REF_CONTEXT_OPEN}\n{}\n{MILO_REF_CONTEXT_CLOSE}",
+        blocks.join("\n\n")
+    );
+    if clean_user.is_empty() {
+        header
+    } else {
+        format!("{header}\n{clean_user}")
+    }
+}
+
+pub fn bot_bubble_quote_excerpt(b: &BotChatBubble, english: bool) -> String {
+    let raw = if let Some(ref fw) = b.forward_record {
+        if !fw.title.trim().is_empty() {
+            if english {
+                format!("[Chat History] {}", fw.title.trim())
+            } else {
+                format!("[聊天记录] {}", fw.title.trim())
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let candidate = if !raw.is_empty() {
+        raw
+    } else {
+        let peeled = strip_milo_ref_context(&b.text);
+        let bounded = crate::markdown::truncate_preview_chars(&peeled, 4_096);
+        let plain = crate::markdown::sanitize_runaway_inline_urls_in_prose(bounded)
+            .replace("**", "")
+            .replace('`', "")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let plain = crate::markdown::truncate_preview_chars(&plain, 320).to_string();
+        if !plain.is_empty() {
+            plain
+        } else if let Some(ref q) = b.question_card {
+            if english {
+                format!("[Question] {}", q.question.trim())
+            } else {
+                format!("[待确认] {}", q.question.trim())
+            }
+        } else if let Some(ref ap) = b.approval_card {
+            if english {
+                format!("[Approval] {}", ap.title.trim())
+            } else {
+                format!("[审批] {}", ap.title.trim())
+            }
+        } else if let Some(ref tk) = b.takeover_card {
+            if english {
+                format!("[Takeover] {}", tk.title.trim())
+            } else {
+                format!("[需接管] {}", tk.title.trim())
+            }
+        } else if let Some(ref rd) = b.run_diff_card {
+            if english {
+                format!("[Changes] {}", rd.summary.trim())
+            } else {
+                format!("[代码变更] {}", rd.summary.trim())
+            }
+        } else if let Some(att) = b.attachments.first() {
+            if english {
+                format!("[Attachment] {}", att.name.trim())
+            } else {
+                format!("[附件] {}", att.name.trim())
+            }
+        } else if english {
+            "Message".to_string()
+        } else {
+            "消息".to_string()
+        }
+    };
+    let chars: Vec<char> = candidate.chars().collect();
+    if chars.len() <= 56 {
+        candidate
+    } else {
+        let mut s: String = chars.into_iter().take(56).collect();
+        s.push('…');
+        s
+    }
+}
+
 #[cfg(test)]
 mod proactive_model_tests {
     use super::*;
@@ -3274,6 +3960,68 @@ mod proactive_model_tests {
         }"#;
         let bub: BotChatBubble = serde_json::from_str(bubble_json).expect("decode BotChatBubble");
         assert_eq!(bub.proactive_kind, "ceo_radar");
+        assert_eq!(bot_bubble_quote_excerpt(&bub, false), "跨线发现");
+
+        let q_only = BotChatBubble {
+            id: "ba_pr_q".into(),
+            question_card: Some(BotQuestionCard {
+                id: "qc_1".into(),
+                question: "要怎么处理这条隐患？".into(),
+                options: vec!["展开聊聊".into(), "帮我推进".into()],
+                selected_option: None,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            bot_bubble_quote_excerpt(&q_only, false),
+            "[待确认] 要怎么处理这条隐患？"
+        );
+
+        let fw_only = BotChatBubble {
+            id: "bu_fw_1".into(),
+            is_from_user: true,
+            forward_record: Some(BotForwardRecord {
+                title: "架构评审纪要".into(),
+                lines: vec!["A: ok".into()],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            bot_bubble_quote_excerpt(&fw_only, false),
+            "[聊天记录] 架构评审纪要"
+        );
+
+        let quote = BotReplyQuote {
+            bubble_id: "ba_pr_1".into(),
+            sender_name: "幕僚长".into(),
+            excerpt: "跨线发现".into(),
+        };
+        let wire_q = serde_json::to_value(&quote).expect("encode BotReplyQuote");
+        assert_eq!(wire_q["bubbleId"], "ba_pr_1");
+        assert_eq!(wire_q["senderName"], "幕僚长");
+        assert_eq!(wire_q["excerpt"], "跨线发现");
+
+        assert!(!is_milo_version_at_least("2.35.12", 2, 35, 14));
+        assert!(is_milo_version_at_least("2.35.14", 2, 35, 14));
+        let conv = BotConversation {
+            id: "bconv_mail".into(),
+            bot_id: "bot_chief".into(),
+            title: "邮箱管理员".into(),
+            messages: vec![q_only.clone()],
+            ..Default::default()
+        };
+        let env = build_legacy_remote_ref_context_envelope(
+            "直接全部改好",
+            &conv,
+            &[bot],
+            Some(&BotReplyQuote {
+                bubble_id: "ba_pr_q".into(),
+                sender_name: "邮箱管理员".into(),
+                excerpt: "[待确认]".into(),
+            }),
+        );
+        assert!(env.contains("要怎么处理这条隐患？"));
+        assert_eq!(strip_milo_ref_context(&env), "直接全部改好");
     }
 
     #[test]
@@ -3379,6 +4127,9 @@ mod proactive_model_tests {
 
     #[test]
     fn quota_display_formatters_strip_prefixes_and_never_emit_resetting_soon() {
+        let _guard = crate::i18n::TEST_I18N_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         crate::i18n::sync_from_pref(AppLanguage::ZH_CN);
         assert_eq!(compact_plan_tier("Claude", "Claude Pro"), "Pro");
         assert_eq!(compact_plan_tier("Claude", "Claude Max 20x"), "Max 20x");
@@ -3891,4 +4642,28 @@ pub fn format_message_time(timestamp: &str, created_at_ms: i64, id: &str, now_ms
         return format_epoch_for_sidebar(resolved, now_ms);
     }
     localize_dynamic(timestamp.trim())
+}
+
+#[cfg(test)]
+mod embedded_tailscale_tests {
+    use super::EmbeddedTailscaleStatus;
+
+    #[test]
+    fn parses_embedded_tailscale_status_with_null_and_optional_fields() {
+        let raw = r#"{
+            "enabled": true,
+            "running": true,
+            "backendState": "Running",
+            "selfIp": "100.64.9.18",
+            "dnsName": "milo-linux.tail99.ts.net",
+            "endpoints": ["ws://100.64.9.18:8787/ws"],
+            "authUrl": null
+        }"#;
+        let parsed: EmbeddedTailscaleStatus = serde_json::from_str(raw).expect("valid embedded ts json");
+        assert!(parsed.enabled);
+        assert!(parsed.running);
+        assert_eq!(parsed.self_ip, "100.64.9.18");
+        assert_eq!(parsed.endpoints, vec!["ws://100.64.9.18:8787/ws"]);
+        assert!(parsed.auth_url.is_empty());
+    }
 }

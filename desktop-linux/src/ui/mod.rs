@@ -5,6 +5,7 @@ pub mod modals;
 pub mod panel;
 pub mod projects_tasks;
 pub mod rail;
+pub mod settings_modal;
 pub mod sidebar;
 
 use crate::avatars::bot_avatar_widget;
@@ -35,6 +36,10 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, UNIX_EPOCH};
+
+fn current_upload(entry: Option<&(Arc<AtomicBool>, String)>, id: &str) -> bool {
+    entry.is_some_and(|(_, active)| active == id)
+}
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct ThumbTexKey {
@@ -193,6 +198,8 @@ pub struct AppController {
     inspector_view: RefCell<Option<Rc<inspector::RightInspectorView>>>,
     settings_refresh_hook: RefCell<Option<Rc<dyn Fn()>>>,
     toast_seq: RefCell<u64>,
+    conn_fail_notice_seq: std::cell::Cell<u64>,
+    conn_fail_notice_armed: std::cell::Cell<bool>,
     upload_cancels: RefCell<HashMap<String, (Arc<AtomicBool>, String)>>,
     in_flight_thumbs: RefCell<HashSet<PathBuf>>,
     browser_listeners: RefCell<HashMap<u64, Rc<dyn Fn(&BrowserFrameEvent)>>>,
@@ -415,6 +422,8 @@ impl AppController {
             inspector_view: RefCell::new(None),
             settings_refresh_hook: RefCell::new(None),
             toast_seq: RefCell::new(0),
+            conn_fail_notice_seq: std::cell::Cell::new(0),
+            conn_fail_notice_armed: std::cell::Cell::new(false),
             upload_cancels: RefCell::new(HashMap::new()),
             in_flight_thumbs: RefCell::new(HashSet::new()),
             browser_listeners: RefCell::new(HashMap::new()),
@@ -492,21 +501,29 @@ impl AppController {
             });
         }
 
-        // Refresh time-based poetic greeting when returning to the window from background
+        // Track window focus & mark visible conversations read when returning from background
         {
             let ctrl_act = Rc::downgrade(&ctrl);
             let was_inactive = std::cell::Cell::new(false);
             window.connect_is_active_notify(move |win| {
-                if win.is_active() {
-                    if was_inactive.replace(false) {
-                        if let Some(c) = ctrl_act.upgrade() {
+                let active = win.is_active();
+                if let Some(c) = ctrl_act.upgrade() {
+                    c.state.borrow_mut().is_window_active = active;
+                    if active {
+                        let cleared = c.mark_active_visible_targets_read();
+                        if was_inactive.replace(false) {
                             let cv_opt = c.chat_view.borrow().clone();
                             if let Some(cv) = cv_opt {
                                 cv.roll_empty_greeting(&c);
                             }
                         }
+                        if cleared {
+                            c.refresh_all();
+                        }
+                    } else {
+                        was_inactive.set(true);
                     }
-                } else {
+                } else if !active {
                     was_inactive.set(true);
                 }
             });
@@ -814,7 +831,35 @@ impl AppController {
                         (prev_conn, s_changed, h_changed, sc_changed)
                     };
                     if connected {
+                        self.conn_fail_notice_seq
+                            .set(self.conn_fail_notice_seq.get().wrapping_add(1));
+                        self.conn_fail_notice_armed.set(false);
+                        self.state.borrow_mut().reset_connection_failure_notice();
                         self.flush_pending_bot_mark_reads();
+                    } else {
+                        let should_arm = {
+                            let st = self.state.borrow();
+                            !st.connection_failure_notified && !self.conn_fail_notice_armed.get()
+                        };
+                        if should_arm {
+                            let seq = self.conn_fail_notice_seq.get().wrapping_add(1);
+                            self.conn_fail_notice_seq.set(seq);
+                            self.conn_fail_notice_armed.set(true);
+                            let c = self.clone();
+                            glib::timeout_add_local_once(Duration::from_millis(3500), move || {
+                                if c.conn_fail_notice_seq.get() != seq {
+                                    return;
+                                }
+                                c.conn_fail_notice_armed.set(false);
+                                let msg = c
+                                    .state
+                                    .borrow_mut()
+                                    .take_connection_failure_toast(c.daemon.is_loopback_connection());
+                                if let Some(m) = msg {
+                                    c.show_toast(&m);
+                                }
+                            });
+                        }
                     }
                     // Never trigger full `refresh_all()` when `connected` stays `false -> false`!
                     if was_connected != connected || connected {
@@ -842,7 +887,14 @@ impl AppController {
                     }
                 }
                 DaemonEvent::Snapshot(snap) => {
-                    self.state.borrow_mut().apply_snapshot(snap);
+                    self.conn_fail_notice_seq
+                        .set(self.conn_fail_notice_seq.get().wrapping_add(1));
+                    self.conn_fail_notice_armed.set(false);
+                    {
+                        let mut st = self.state.borrow_mut();
+                        st.reset_connection_failure_notice();
+                        st.apply_snapshot(snap);
+                    }
                     self.flush_pending_bot_mark_reads();
                     dirty.insert(DirtyFlags::FULL);
                     is_snapshot_or_conn = true;
@@ -1432,18 +1484,10 @@ impl AppController {
             let st = self.state.borrow();
             let target_type = st.infer_notify_target_type(&note);
             let matched_conv = if target_type == "bot" {
-                st.bot_conversations
-                    .iter()
-                    .find(|c| c.id == note.target_id)
-                    .or_else(|| {
-                        if !note.sender_id.is_empty() {
-                            st.bot_conversations
-                                .iter()
-                                .find(|c| c.kind != "GROUP" && c.bot_id == note.sender_id)
-                        } else {
-                            None
-                        }
-                    })
+                let Ok(target) = st.bot_notify_target(&note) else {
+                    return;
+                };
+                target
             } else {
                 None
             };
@@ -1579,9 +1623,21 @@ impl AppController {
                             "Bot".to_string()
                         };
                         let tag = match note.kind.as_str() {
-                            "approval_required" => t("需要审批", "Approval required"),
-                            "routine_alert" => t("定时提醒", "Routine alert"),
-                            _ => "",
+                            "approval_required" => t("需要审批", "Approval required").to_string(),
+                            "routine_alert" => t("定时提醒", "Routine alert").to_string(),
+                            "proactive_spark" => {
+                                if let Some((_, tail)) = clean_title.split_once(" · ") {
+                                    let trimmed = tail.trim();
+                                    if trimmed.is_empty() {
+                                        t("主动消息", "Proactive").to_string()
+                                    } else {
+                                        crate::i18n::localize_dynamic(trimmed)
+                                    }
+                                } else {
+                                    t("主动消息", "Proactive").to_string()
+                                }
+                            }
+                            _ => String::new(),
                         };
                         let combined = if tag.is_empty() {
                             base.clone()
@@ -2203,9 +2259,12 @@ impl AppController {
         upload_id: String,
     ) {
         let cancel = Arc::new(AtomicBool::new(false));
-        self.upload_cancels
-            .borrow_mut()
+        let previous = self.upload_cancels.borrow_mut()
             .insert(att_id.clone(), (cancel.clone(), upload_id.clone()));
+        if let Some((flag, old_id)) = previous {
+            flag.store(true, Ordering::Relaxed);
+            self.daemon.abort_attachment_upload(old_id);
+        }
 
         let (prog_tx, mut prog_rx) = tokio::sync::mpsc::unbounded_channel::<(i64, i64)>();
         let on_progress: Arc<dyn Fn(i64, i64) + Send + Sync> = Arc::new(move |sent, total| {
@@ -2217,8 +2276,12 @@ impl AppController {
 
         let c_prog = self.clone();
         let aid_prog = att_id.clone();
+        let progress_id = upload_id.clone();
         glib::MainContext::default().spawn_local(async move {
             while let Some((sent, total)) = prog_rx.recv().await {
+                if !current_upload(c_prog.upload_cancels.borrow().get(&aid_prog), &progress_id) {
+                    return;
+                }
                 let mut latest = (sent, total);
                 while let Ok(next) = prog_rx.try_recv() {
                     latest = next;
@@ -2253,6 +2316,9 @@ impl AppController {
         let aid_done = att_id;
         glib::MainContext::default().spawn_local(async move {
             let outcome = rx.await;
+            if !current_upload(c_done.upload_cancels.borrow().get(&aid_done), &upload_id) {
+                return;
+            }
             c_done.upload_cancels.borrow_mut().remove(&aid_done);
             match outcome {
                 Ok(Ok(up)) => {
@@ -3075,25 +3141,17 @@ impl AppController {
                 true
             }
             "bot" => {
-                let conv_id = {
-                    let st = self.state.borrow();
-                    st.bot_conversations
-                        .iter()
-                        .find(|c| c.id == note.target_id.trim())
-                        .or_else(|| {
-                            if !note.sender_id.trim().is_empty() {
-                                st.bot_conversations
-                                    .iter()
-                                    .find(|c| c.kind != "GROUP" && c.bot_id == note.sender_id.trim())
-                            } else {
-                                None
-                            }
-                        })
-                        .map(|c| c.id.clone())
-                };
-                let Some(cid) = conv_id else {
-                    self.state.borrow_mut().pending_notify_target = Some(note.clone());
-                    return false;
+                let target = self.state.borrow().bot_notify_target(note).map(|c| c.map(|c| c.id.clone()));
+                let cid = match target {
+                    Ok(Some(cid)) => cid,
+                    Ok(None) => {
+                        self.state.borrow_mut().pending_notify_target = Some(note.clone());
+                        return false;
+                    }
+                    Err(()) => {
+                        self.state.borrow_mut().pending_notify_target = None;
+                        return false;
+                    }
                 };
                 self.state.borrow_mut().pending_notify_target = None;
                 let topic = (!note.topic_id.trim().is_empty()).then_some(note.topic_id.trim());
@@ -3174,6 +3232,29 @@ impl AppController {
         }
     }
 
+    pub fn mark_active_visible_targets_read(&self) -> bool {
+        let (changed, mark_read_sess, withdraw_ids) =
+            self.state.borrow_mut().mark_active_visible_targets_read();
+        self.flush_pending_bot_mark_reads();
+        if let Some(sid) = mark_read_sess {
+            self.daemon
+                .fire_rpc("session.markRead", json!({ "sessionId": sid }));
+        }
+        for nid in withdraw_ids {
+            self.withdraw_notification(&nid);
+        }
+        changed
+    }
+
+    pub fn return_to_bot_chat(self: &Rc<Self>) {
+        {
+            let mut st = self.state.borrow_mut();
+            st.bot_view_mode = BotViewMode::Chat;
+        }
+        self.mark_active_visible_targets_read();
+        self.refresh_all();
+    }
+
     pub fn open_bot_conversation(self: &Rc<Self>, conv_id: &str) {
         self.open_bot_conversation_in_scope(conv_id, None, None);
     }
@@ -3194,14 +3275,31 @@ impl AppController {
         side_chat_id: Option<&str>,
         force_scope: bool,
     ) {
+        let leaving_other_bot = {
+            let st = self.state.borrow();
+            st.active_bot_conv_id
+                .as_deref()
+                .map(|cur| cur != conv_id && st.is_bot_conv_actively_viewed(cur))
+                .unwrap_or(false)
+        };
+        if leaving_other_bot {
+            self.mark_active_visible_targets_read();
+        }
         let (mark_req, sync_conv, withdraw_id) = {
             let mut st = self.state.borrow_mut();
             st.active_dock = ActiveDock::Bot;
             st.active_bot_conv_id = Some(conv_id.to_string());
             st.bot_view_mode = BotViewMode::Chat;
+            let existing_wm_bubble = st
+                .bot_read_watermarks
+                .get(&st.watermark_storage_key(conv_id))
+                .or_else(|| st.bot_read_watermarks.get(conv_id))
+                .map(|w| w.last_read_bubble_id.clone())
+                .unwrap_or_default();
             let mut snapshot_for_wm: Option<(BotConversation, Option<String>, Option<String>)> =
                 None;
             let mut changed = false;
+            let mut watermark_advanced = false;
             let mut scope_changed = false;
             let mut sync_conv_out: Option<BotConversation> = None;
             let mut notif_id_out = AppState::build_notify_id("bot", conv_id, "", "");
@@ -3230,10 +3328,16 @@ impl AppController {
                     cv.unread_count = 0;
                     changed = true;
                 }
-                let active_tid = cv.active_topic_id.clone();
+                let mut active_tid = cv.active_topic_id.clone();
                 let active_sid = cv.active_side_chat_id.clone();
-                if let Some(ref tid) = active_tid {
-                    if let Some(tp) = cv.topics.iter_mut().find(|t| &t.id == tid) {
+                if cv.kind.eq_ignore_ascii_case("GROUP") {
+                    let target_tp = if let Some(ref tid) = active_tid {
+                        cv.topics.iter_mut().find(|t| &t.id == tid)
+                    } else {
+                        cv.topics.first_mut()
+                    };
+                    if let Some(tp) = target_tp {
+                        active_tid = Some(tp.id.clone());
                         if tp.has_unread {
                             tp.has_unread = false;
                             changed = true;
@@ -3247,6 +3351,13 @@ impl AppController {
                             changed = true;
                         }
                     }
+                }
+                let latest_id = crate::state::latest_bot_conv_bubble_id(cv);
+                if !latest_id.is_empty() {
+                    if cv.last_read_bubble_id != latest_id || existing_wm_bubble != latest_id {
+                        watermark_advanced = true;
+                    }
+                    cv.last_read_bubble_id = latest_id;
                 }
                 notif_id_out = AppState::build_notify_id(
                     "bot",
@@ -3268,8 +3379,14 @@ impl AppController {
                 snapshot_for_wm = Some((cv.clone(), active_tid, active_sid));
             }
             let req = if let Some((cv_snap, tid, sid)) = snapshot_for_wm {
-                st.record_bot_read_watermark(&cv_snap, tid.as_deref(), sid.as_deref(), false);
-                if changed {
+                st.record_bot_read_watermark_with_pending(
+                    &cv_snap,
+                    tid.as_deref(),
+                    sid.as_deref(),
+                    false,
+                    changed || watermark_advanced,
+                );
+                if changed || watermark_advanced {
                     Some(BotMarkReadRequest {
                         conversation_id: conv_id.to_string(),
                         topic_id: tid,
@@ -3301,67 +3418,15 @@ impl AppController {
     }
 
     pub fn select_dock(self: &Rc<Self>, dock: ActiveDock) {
-        let mut mark_req: Option<BotMarkReadRequest> = None;
+        self.mark_active_visible_targets_read();
         {
             let mut st = self.state.borrow_mut();
             st.active_dock = dock;
             if dock == ActiveDock::Chat {
                 st.chat_sub_page = ChatSubPage::Chat;
-            } else if dock == ActiveDock::Bot && st.bot_view_mode == BotViewMode::Chat {
-                if let Some(cid) = st.active_bot_conv_id.clone() {
-                    let mut snapshot_for_wm: Option<(
-                        BotConversation,
-                        Option<String>,
-                        Option<String>,
-                    )> = None;
-                    let mut changed = false;
-                    if let Some(cv) = st.bot_conversations.iter_mut().find(|x| x.id == cid) {
-                        if cv.unread_count > 0 {
-                            cv.unread_count = 0;
-                            changed = true;
-                        }
-                        let active_tid = cv.active_topic_id.clone();
-                        let active_sid = cv.active_side_chat_id.clone();
-                        if let Some(ref tid) = active_tid {
-                            if let Some(tp) = cv.topics.iter_mut().find(|t| &t.id == tid) {
-                                if tp.has_unread {
-                                    tp.has_unread = false;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        if let Some(ref sid) = active_sid {
-                            if let Some(sc) = cv.side_chats.iter_mut().find(|s| &s.id == sid) {
-                                if sc.has_unread {
-                                    sc.has_unread = false;
-                                    changed = true;
-                                }
-                            }
-                        }
-                        snapshot_for_wm = Some((cv.clone(), active_tid, active_sid));
-                    }
-                    if let Some((cv_snap, tid, sid)) = snapshot_for_wm {
-                        st.record_bot_read_watermark(
-                            &cv_snap,
-                            tid.as_deref(),
-                            sid.as_deref(),
-                            false,
-                        );
-                        if changed {
-                            mark_req = Some(BotMarkReadRequest {
-                                conversation_id: cid,
-                                topic_id: tid,
-                                side_chat_id: sid,
-                                clear_all_scopes: false,
-                            });
-                        }
-                    }
-                }
             }
         }
-        if let Some(req) = mark_req {
-            self.send_bot_conv_mark_read(req);
-        }
+        self.mark_active_visible_targets_read();
         self.refresh_all();
     }
 
@@ -3611,6 +3676,7 @@ pub fn make_scrolled_list(child: &impl IsA<gtk4::Widget>) -> ScrolledWindow {
     let sc = ScrolledWindow::new();
     sc.set_vexpand(true);
     sc.set_hexpand(true);
+    sc.set_kinetic_scrolling(true);
     sc.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     sc.set_child(Some(child));
     sc
@@ -3838,7 +3904,12 @@ pub fn populate_staged_attachments_slot(
         ) {
             let pb = ProgressBar::new();
             pb.add_css_class("milo-progress");
-            pb.set_fraction(a.upload_progress.clamp(0.02, 1.0));
+            let safe_progress = if a.upload_progress.is_finite() {
+                a.upload_progress.clamp(0.02, 1.0)
+            } else {
+                0.02
+            };
+            pb.set_fraction(safe_progress);
             pb.set_hexpand(true);
             pill_outer.append(&pb);
         }
@@ -4197,6 +4268,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn cancelled_or_replaced_uploads_cannot_finish_a_retry() {
+        let entry = (Arc::new(AtomicBool::new(false)), "retry".to_string());
+        assert!(!current_upload(None, "old"));
+        assert!(!current_upload(Some(&entry), "old"));
+        assert!(current_upload(Some(&entry), "retry"));
+    }
+
+    #[test]
     fn stage_transition_animates_panel_feature_entries_and_returns() {
         assert_eq!(
             choose_stage_transition(
@@ -4328,6 +4407,34 @@ mod tests {
                 PanelSection::Overview,
             ),
             StackTransitionType::Crossfade
+        );
+    }
+
+    #[test]
+    fn panel_and_scroll_lists_keep_native_frame_clock_and_kinetic_scrolling() {
+        let mod_full = include_str!("mod.rs");
+        let mod_src = mod_full.split("#[cfg(test)]").next().unwrap_or(mod_full);
+        assert!(
+            mod_src.contains("sc.set_kinetic_scrolling(true);"),
+            "make_scrolled_list must explicitly enable native GdkFrameClock kinetic scrolling"
+        );
+        let panel_src = include_str!("panel.rs");
+        for banned in ["from_millis(16)", "from_millis(17)", "from_millis(33)"] {
+            assert!(
+                !panel_src.contains(banned) && !mod_src.contains(banned),
+                "desktop-linux UI must never throttle animations to 30Hz/60Hz via {}",
+                banned
+            );
+        }
+        let chat_src = include_str!("chat.rs");
+        let bot_src = include_str!("bot.rs");
+        assert!(
+            chat_src.contains("self.scrolled.set_kinetic_scrolling(false);\n        self.scrolled.set_kinetic_scrolling(true);"),
+            "Chat scroll_to_bottom_soon must cancel active GTK4 kinetic deceleration so bottom jump outranks scrolling"
+        );
+        assert!(
+            bot_src.contains("self.scrolled.set_kinetic_scrolling(false);\n        self.scrolled.set_kinetic_scrolling(true);"),
+            "Bot scroll_to_bottom_soon must cancel active GTK4 kinetic deceleration so bottom jump outranks scrolling"
         );
     }
 }

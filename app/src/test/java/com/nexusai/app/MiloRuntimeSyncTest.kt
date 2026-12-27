@@ -2,10 +2,13 @@ package com.nexusai.app
 
 import com.nexusai.app.core.CounterReplayWindow
 import com.nexusai.app.core.NativePhysicsEngine
+import com.nexusai.app.model.ConnectedDevice
+import com.nexusai.app.model.HostOsKind
 import com.nexusai.app.runtime.DiscoveredHostEndpoint
 import com.nexusai.app.runtime.MiloHostDiscovery
 import com.nexusai.app.runtime.MiloOfferCodec
 import com.nexusai.app.runtime.MiloRemoteClient
+import com.nexusai.app.runtime.MiloStreamService
 import com.nexusai.app.runtime.MiloWireCodec
 import com.nexusai.app.runtime.QrCodeDecoder
 import com.nexusai.app.runtime.TransportKind
@@ -26,6 +29,14 @@ import java.nio.file.Files
 import java.util.concurrent.TimeUnit
 
 class MiloRuntimeSyncTest {
+
+    private val originalConnection = AppStore.isRemoteConnected
+
+    @org.junit.After
+    fun clearRemoteWorkspace() {
+        AppStore.clearHostWorkspaceCacheForTests()
+        AppStore.isRemoteConnected = originalConnection
+    }
 
     private fun stopTempDaemonAndDeleteDir(proc: Process, dataDir: File) {
         runCatching { proc.destroy() }
@@ -1117,8 +1128,11 @@ class MiloRuntimeSyncTest {
                     osKind = com.nexusai.app.model.HostOsKind.LINUX,
                 ),
             )
-            assertTrue(AppStore.selectHostDevice(pairA.serverId))
-            val swHot = AppStore.hostSwitchProgress
+            // Like a UI tap, capture the initial frame before the live daemon's reply is delivered.
+            val swHot = MiloRemoteClient.runOnInlineMainForTests {
+                assertTrue(AppStore.selectHostDevice(pairA.serverId))
+                AppStore.hostSwitchProgress
+            }
             assertTrue("Hot-swap must activate switch progress bar", swHot.active)
             assertTrue("Hot-swap flag must be true", swHot.isInstantHotSwap)
             assertEquals(com.nexusai.app.state.HostSwitchPhase.SYNCING, swHot.phase)
@@ -1371,5 +1385,129 @@ class MiloRuntimeSyncTest {
             AppStore.providerConfigs = origConfigs
             AppStore.studioArtworks.apply { clear(); addAll(origArtworks) }
         }
+    }
+
+    @Test
+    fun connectionToastsSilentOnConnectSingleFailureNoticeAndStreamNotifDedup() {
+        val origConnected = AppStore.isRemoteConnected
+        val origDevices = AppStore.connectedDevices.toList()
+        val origForeground = AppStore.isAppInForeground
+        try {
+            AppStore.resetConnectionFailureNoticeStateForTests()
+            AppStore.disconnectToastGraceMs = 0L
+            AppStore.setAppForeground(true)
+            AppStore.connectedDevices.apply {
+                clear()
+                add(
+                    ConnectedDevice(
+                        id = "srv_mac_test",
+                        name = "Studio Mac",
+                        platform = "macOS",
+                        statusLabel = "离线",
+                        isCurrent = true,
+                        osKind = HostOsKind.MACOS,
+                    ),
+                )
+            }
+
+            // 1. Connecting & repeated route upgrades must emit ZERO "已连接" toasts
+            AppStore.handleRemoteConnectionStateChange(true, "ws://relay/ws", "srv_mac_test", 120L, hasPairedHostsOverride = true)
+            AppStore.handleRemoteConnectionStateChange(true, "ws://192.168.1.9:8787/ws", "srv_mac_test", 3L, hasPairedHostsOverride = true)
+            assertNull("Connected transitions must stay silent without '已连接' toast", AppStore.consumeLastToastMessage())
+
+            // 2. Auto-connect failure with paired host emits ONE concise failure toast, no retry spam
+            AppStore.isRemoteConnected = false
+            AppStore.handleAutoConnectFailure("Studio Mac", hasPairedHostsOverride = true)
+            val firstFail = AppStore.consumeLastToastMessage()
+            assertNotNull("Failed auto-connect with paired host must show a warning toast", firstFail)
+            assertTrue(
+                "Unexpected failure toast: $firstFail",
+                firstFail!!.contains("未连接到「Studio Mac」") || firstFail.contains("Not connected to \"Studio Mac\""),
+            )
+
+            AppStore.handleAutoConnectFailure("Studio Mac", hasPairedHostsOverride = true)
+            assertNull("Repeated retry failures in the same disconnect episode must not spam", AppStore.consumeLastToastMessage())
+
+            // 3. Reopening from background resets latch so one new failure notice can appear if still offline
+            AppStore.setAppForeground(false)
+            AppStore.setAppForeground(true)
+            AppStore.handleAutoConnectFailure("Studio Mac", hasPairedHostsOverride = true)
+            assertNotNull("Returning to foreground while still offline should notify once", AppStore.consumeLastToastMessage())
+
+            // 4. Reconnecting resets latch silently
+            AppStore.handleRemoteConnectionStateChange(true, "ws://192.168.1.9:8787/ws", "srv_mac_test", 2L, hasPairedHostsOverride = true)
+            assertNull("Reconnecting must stay silent", AppStore.consumeLastToastMessage())
+
+            // 5. Unpaired clients stay silent on failure
+            AppStore.isRemoteConnected = false
+            AppStore.handleAutoConnectFailure("Studio Mac", hasPairedHostsOverride = false)
+            assertNull("Unpaired clients must never show disconnect failure toast", AppStore.consumeLastToastMessage())
+
+            // 6. MiloStreamService notification dedup suppresses redundant updates with identical state/host
+            assertTrue(
+                MiloStreamService.shouldDispatchStreamNotificationUpdate(
+                    isActive = false,
+                    lastConnected = null,
+                    lastHostLabel = null,
+                    nextConnected = true,
+                    nextHostLabel = "Studio Mac",
+                ),
+            )
+            assertFalse(
+                "Unchanged active stream notification state must be deduplicated",
+                MiloStreamService.shouldDispatchStreamNotificationUpdate(
+                    isActive = true,
+                    lastConnected = true,
+                    lastHostLabel = "Studio Mac",
+                    nextConnected = true,
+                    nextHostLabel = " Studio Mac ",
+                ),
+            )
+            assertTrue(
+                "Host rename or disconnect change must still update stream notification",
+                MiloStreamService.shouldDispatchStreamNotificationUpdate(
+                    isActive = true,
+                    lastConnected = true,
+                    lastHostLabel = "Studio Mac",
+                    nextConnected = true,
+                    nextHostLabel = "Linux Box",
+                ),
+            )
+        } finally {
+            AppStore.resetConnectionFailureNoticeStateForTests()
+            AppStore.setAppForeground(origForeground)
+            AppStore.isRemoteConnected = origConnected
+            AppStore.connectedDevices.apply {
+                clear()
+                addAll(origDevices)
+            }
+        }
+    }
+
+    @Test
+    fun tailscaleIpv6MagicDnsShortNameAndFullWidthAddressNormalization() {
+        assertEquals("ws://100.88.1.2:8787/ws", MiloHostDiscovery.normalizeWSUrl("100.88.1.2：8787"))
+        assertEquals("ws://macbook.tail99.ts.net:8787/ws", MiloHostDiscovery.normalizeWSUrl("macbook。tail99。ts。net"))
+        assertEquals("ws://[fd7a:115c:a1e0::1234]:8787/ws", MiloHostDiscovery.normalizeWSUrl("fd7a:115c:a1e0::1234"))
+        assertEquals("ws://[fd7a:115c:a1e0::1234]:8787/ws", MiloHostDiscovery.normalizeWSUrl("［fd7a:115c:a1e0::1234］：8787"))
+        assertEquals("ws://macbook-pro:8787/ws", MiloHostDiscovery.normalizeWSUrl("macbook-pro"))
+        assertEquals("ws://100.88.1.2:8787/ws", MiloHostDiscovery.normalizeWSUrl("http://100.88.1.2"))
+        assertEquals("wss://demo.trycloudflare.com/ws", MiloHostDiscovery.normalizeWSUrl("https://demo.trycloudflare.com"))
+        assertNull(MiloHostDiscovery.normalizeWSUrl("9787111213826"))
+
+        assertTrue(MiloHostDiscovery.isTailscaleHost("100.64.1.1"))
+        assertTrue(MiloHostDiscovery.isTailscaleHost("[fd7a:115c:a1e0::55]"))
+        assertFalse(MiloHostDiscovery.isTailscaleHost("100.63.255.1"))
+        assertFalse(MiloHostDiscovery.isTailscaleHost("100.128.0.1"))
+
+        assertTrue(MiloHostDiscovery.isPrivateOrLocalHost("macbook-pro"))
+        assertTrue(MiloHostDiscovery.isPrivateOrLocalHost("fd7a:115c:a1e0::55"))
+        assertFalse("DNS hostnames starting with fd/fc must NOT match IPv6 ULA prefix", MiloHostDiscovery.isPrivateOrLocalHost("fdroid.org"))
+        assertFalse("DNS hostnames starting with fd/fc must NOT match IPv6 ULA prefix", MiloHostDiscovery.isPrivateOrLocalHost("fc2.com"))
+
+        assertEquals(TransportKind.TAILSCALE, MiloHostDiscovery.classifyTransport("ws://[fd7a:115c:a1e0::55]:8787/ws"))
+        assertEquals(TransportKind.TAILSCALE, MiloHostDiscovery.classifyTransport("ws://100.100.2.3:8787/ws"))
+        assertEquals(TransportKind.TAILSCALE, MiloHostDiscovery.classifyTransport("100.124.216.68:8787"))
+        assertEquals(TransportKind.TAILSCALE, MiloHostDiscovery.classifyTransport("ws://macbook-pro:8787/ws"))
     }
 }

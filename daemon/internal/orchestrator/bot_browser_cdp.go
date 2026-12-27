@@ -35,8 +35,6 @@ const (
 	defaultDesktopViewportH = 840
 	maxPreviewBase64Chars   = 88 * 1024 // ~66 KB raw JPEG cap for instant chat card poster
 	binaryBrowserFrameMagic = byte(0xBF)
-	mobileUserAgent         = "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
-	desktopUserAgent        = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
 // BrowserTakeoverAttachParams configures a live interactive screencast subscription.
@@ -304,6 +302,7 @@ type browserStreamSub struct {
 	lastSentTitle string
 	urlKeyCount   int
 	pendingEv     *proto.BrowserFrameEvent
+	pendingRaw    []byte
 	paceTimer     *time.Timer
 }
 
@@ -311,6 +310,7 @@ func (s *browserStreamSub) stop() {
 	s.flowMu.Lock()
 	s.closed = true
 	s.pendingEv = nil
+	s.pendingRaw = nil
 	if s.paceTimer != nil {
 		s.paceTimer.Stop()
 		s.paceTimer = nil
@@ -386,22 +386,26 @@ func (s *browserStreamSub) observeAckLocked(seq uint64, nowMs int64) int64 {
 }
 
 // windowBudgetLocked computes the exact unacknowledged frame cap and minimum inter-frame spacing:
-// - High-RTT (>=145ms) or congested links: strictly 1 frame in flight (zero TCP bufferbloat; next frame launches on ACK).
-// - Medium-RTT (42..144ms): 2 frames paced by rtt/2 so frames never burst back-to-back into slow-start cwnd.
-// - Low-RTT (<42ms LAN/USB): 2 unpaced frames in flight for 60fps fluidity with minimal socket queue.
+// - High-RTT (>=175ms) or congested links: strictly 1 frame in flight (zero TCP bufferbloat; next frame launches on ACK).
+// - WAN / Relay (85..174ms): 2 frames paced by max(16ms, rtt/3) (~25-35fps smoothness over cross-region WAN/Relay).
+// - Tailscale / 5G / Wi-Fi (28..84ms): 3 frames paced by 10ms (~48-60fps with <50KB total in flight).
+// - LAN / USB / Direct Fast (<28ms): 4 unpaced frames in flight for locked 60fps fluidity.
 func (s *browserStreamSub) windowBudgetLocked(nowMs int64) (budget int, minPaceMs int64) {
 	rtt := s.ewmaRttMs.Load()
-	if nowMs < s.congestedUntilMs.Load() || rtt >= 145 {
+	if nowMs < s.congestedUntilMs.Load() || rtt >= 175 {
 		return 1, 0
 	}
-	if rtt >= 42 {
-		pace := rtt / 2
-		if pace < 20 {
-			pace = 20
+	if rtt >= 85 {
+		pace := rtt / 3
+		if pace < 16 {
+			pace = 16
 		}
 		return 2, pace
 	}
-	return 2, 0
+	if rtt >= 28 {
+		return 3, 10
+	}
+	return 4, 0
 }
 
 func staleRecoverWindowMs(rttMs int64) int64 {
@@ -449,9 +453,18 @@ func packBinaryBrowserFrameCompact(ev *proto.BrowserFrameEvent, jpegBytes []byte
 }
 
 type liveBrowserTab struct {
-	sessionID string
-	targetID  string
-	cdp       *cdpConn
+	sessionID        string
+	targetID         string
+	hostMgr          *browserHostManager
+	cdp              *cdpConn
+	x11Mode          bool
+	x11Host          *x11DisplayHost
+	x11WindowID      string
+	x11Stream        *x11MJPEGStream
+	x11PopupCDP      *cdpConn
+	x11PopupTargetID string
+	scrollRemX       float64
+	scrollRemY       float64
 
 	mu                sync.Mutex
 	opMu              sync.Mutex // serializes navigation/action steps cleanly
@@ -463,6 +476,10 @@ type liveBrowserTab struct {
 	controlMode       string           // USER | BOT
 	viewportW         int
 	viewportH         int
+	cssOffsetX        float64
+	cssOffsetY        float64
+	cssVisualW        float64
+	cssVisualH        float64
 	currentURL        string
 	currentTitle      string
 	canGoBack         bool
@@ -472,6 +489,7 @@ type liveBrowserTab struct {
 	focusedInputLabel string
 	hasPasswordField  bool
 	latestFrame       *proto.BrowserFrameEvent
+	latestRawJPEG     []byte
 	screencastOn      bool
 	screencastMode    string
 	qualityTier       string // "lan" | "fast" | "wan" | "low_bw"
@@ -521,9 +539,14 @@ type browserHostManager struct {
 	cmd            *exec.Cmd
 	cmdCancel      context.CancelFunc
 	cmdExited      *atomic.Bool
-	httpBase       string // e.g. http://127.0.0.1:41234
-	externalMode   bool
-	browserWS      string
+	httpBase         string // e.g. http://127.0.0.1:41234
+	externalMode     bool
+	x11Mode          bool
+	x11Host          *x11DisplayHost
+	chromeBin        string
+	effectiveProfile string
+	nativeChromeVer  string
+	browserWS        string
 	tabs           map[string]*liveBrowserTab
 	inflightTabs   map[string]*inflightTabCreate
 	claimedTargets map[string]bool
@@ -554,11 +577,14 @@ func (m *browserHostManager) Stop() {
 	cmdExited := m.cmdExited
 	browserWS := m.browserWS
 	external := m.externalMode
+	x11Host := m.x11Host
 	m.cmd = nil
 	m.cmdCancel = nil
 	m.cmdExited = nil
 	m.httpBase = ""
 	m.browserWS = ""
+	m.x11Mode = false
+	m.x11Host = nil
 	m.mu.Unlock()
 
 	// Ask Chromium to close gracefully via CDP Browser.close so SQLite Cookies & LocalStorage flush to disk!
@@ -589,6 +615,9 @@ func (m *browserHostManager) Stop() {
 	if cmdCancel != nil {
 		cmdCancel()
 	}
+	if x11Host != nil {
+		x11Host.stop()
+	}
 }
 
 func (m *browserHostManager) DetachClientEverywhere(clientID string) {
@@ -610,6 +639,9 @@ func (m *browserHostManager) isAliveLocked() bool {
 	if m.httpBase == "" {
 		return false
 	}
+	if m.x11Mode && (m.x11Host == nil || !m.x11Host.isAlive()) {
+		return false
+	}
 	if !m.externalMode && m.cmdExited != nil && m.cmdExited.Load() {
 		return false
 	}
@@ -623,7 +655,16 @@ func (m *browserHostManager) isAliveLocked() bool {
 	if err != nil {
 		return false
 	}
+	var ver struct {
+		Browser string `json:"Browser"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&ver)
 	_ = resp.Body.Close()
+	if ver.Browser != "" && m.nativeChromeVer == "" {
+		if idx := strings.Index(ver.Browser, "/"); idx >= 0 {
+			m.nativeChromeVer = strings.TrimSpace(ver.Browser[idx+1:])
+		}
+	}
 	return resp.StatusCode == http.StatusOK
 }
 
@@ -685,14 +726,35 @@ func (m *browserHostManager) ensureBrowserLocked(ctx context.Context) error {
 	}
 
 	forceNoSandbox := runtime.GOOS == "linux" && os.Geteuid() == 0
+	if canUseLinuxX11GraphicalBrowser(m.allowLoopbackForTest) {
+		xErr := m.launchX11GraphicalChromeProcessLocked(ctx, chromeBin, effectiveProfileDir, forceNoSandbox)
+		if xErr != nil && !forceNoSandbox && ctx.Err() == nil {
+			xErr = m.launchX11GraphicalChromeProcessLocked(ctx, chromeBin, effectiveProfileDir, true)
+		}
+		if xErr == nil {
+			m.x11Mode = true
+			_ = m.isAliveLocked()
+			return nil
+		}
+		if m.x11Host != nil {
+			m.x11Host.stop()
+			m.x11Host = nil
+		}
+	}
+	m.x11Mode = false
 	if err := m.launchHeadlessChromeProcessLocked(ctx, chromeBin, effectiveProfileDir, forceNoSandbox); err != nil {
 		// Ubuntu 23.10/24.04+ AppArmor unprivileged userns restriction or container environments can cause
 		// sandboxed Chromium to exit immediately; automatically retry once with --no-sandbox on Linux.
 		if runtime.GOOS == "linux" && !forceNoSandbox && ctx.Err() == nil {
-			return m.launchHeadlessChromeProcessLocked(ctx, chromeBin, effectiveProfileDir, true)
+			if rErr := m.launchHeadlessChromeProcessLocked(ctx, chromeBin, effectiveProfileDir, true); rErr != nil {
+				return rErr
+			}
+			_ = m.isAliveLocked()
+			return nil
 		}
 		return err
 	}
+	_ = m.isAliveLocked()
 	return nil
 }
 
@@ -777,6 +839,7 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 	for _, lockName := range []string{"SingletonLock", "SingletonCookie", "SingletonSocket", "DevToolsActivePort"} {
 		_ = os.Remove(filepath.Join(effectiveProfileDir, lockName))
 	}
+	sanitizeChromeProfileCleanExit(effectiveProfileDir)
 
 	// On Linux headless Chrome (software CPU compositing without Metal GPU),
 	// 1x native DSF cuts per-frame software rasterization & downscaling load by 75% (4x fewer pixels)
@@ -792,6 +855,8 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 		"--user-data-dir=" + effectiveProfileDir,
 		"--no-first-run",
 		"--no-default-browser-check",
+		"--no-session-restore",
+		"--disable-session-crashed-bubble",
 		"--disable-background-networking",
 		"--disable-background-timer-throttling",
 		"--disable-backgrounding-occluded-windows",
@@ -809,6 +874,7 @@ func (m *browserHostManager) launchHeadlessChromeProcessLocked(
 		"--overscroll-history-navigation=0",
 		"--disable-pull-to-refresh-effect",
 		"--disable-ipc-flooding-protection",
+		"--touch-events=enabled",
 		"--password-store=basic",
 		"--use-mock-keychain",
 		"--disable-blink-features=AutomationControlled",
@@ -1031,7 +1097,27 @@ func (m *browserHostManager) getOrCreateTab(ctx context.Context, sessionID strin
 }
 
 func (m *browserHostManager) createTabInstance(ctx context.Context, sid, httpBase string) (*liveBrowserTab, error) {
-	targetID, pageWS, err := m.openNewTabTarget(ctx, httpBase)
+	m.mu.Lock()
+	useX11 := m.x11Mode && m.x11Host != nil && m.x11Host.isAlive()
+	x11Host := m.x11Host
+	chromeVer := m.nativeChromeVer
+	m.mu.Unlock()
+
+	var (
+		targetID string
+		pageWS   string
+		x11WID   string
+		err      error
+	)
+	openTarget := func(base string) (string, string, string, error) {
+		if useX11 {
+			return m.openNewX11AppWindowTarget(ctx, sid, base)
+		}
+		tid, wsURL, oErr := m.openNewTabTarget(ctx, base)
+		return tid, wsURL, "", oErr
+	}
+
+	targetID, pageWS, x11WID, err = openTarget(httpBase)
 	if err != nil {
 		// One retry after browser liveness check in case Chromium crashed right before target creation.
 		m.mu.Lock()
@@ -1040,8 +1126,11 @@ func (m *browserHostManager) createTabInstance(ctx context.Context, sid, httpBas
 			return nil, err
 		}
 		httpBase = m.httpBase
+		useX11 = m.x11Mode && m.x11Host != nil && m.x11Host.isAlive()
+		x11Host = m.x11Host
+		chromeVer = m.nativeChromeVer
 		m.mu.Unlock()
-		targetID, pageWS, err = m.openNewTabTarget(ctx, httpBase)
+		targetID, pageWS, x11WID, err = openTarget(httpBase)
 		if err != nil {
 			return nil, err
 		}
@@ -1055,6 +1144,10 @@ func (m *browserHostManager) createTabInstance(ctx context.Context, sid, httpBas
 	tab := &liveBrowserTab{
 		sessionID:     sid,
 		targetID:      targetID,
+		hostMgr:       m,
+		x11Mode:       useX11,
+		x11Host:       x11Host,
+		x11WindowID:   x11WID,
 		mainFrameID:   targetID,
 		frameContexts: make(map[int64]string),
 		viewportMode:  "MOBILE",
@@ -1066,6 +1159,7 @@ func (m *browserHostManager) createTabInstance(ctx context.Context, sid, httpBas
 		eventCh:       make(chan cdpRawEvent, 128),
 		stopEvCh:      make(chan struct{}),
 	}
+	_ = chromeVer
 	cdp, err := dialCDP(pageWS, 5*time.Second, func(method string, params json.RawMessage) {
 		select {
 		case tab.eventCh <- cdpRawEvent{method: method, params: params}:
@@ -1102,34 +1196,50 @@ func (m *browserHostManager) createTabInstance(ctx context.Context, sid, httpBas
 	_, _ = cdp.Call(initCtx, "Network.enable", nil)
 	_, _ = cdp.Call(initCtx, "Page.bringToFront", nil)
 	_, _ = cdp.Call(initCtx, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
-	// Strip automation indicator AND route target="_blank" / window.open links into the SAME active tab
-	// so tapping Google search results, OAuth popups, or external links behaves like a native mobile browser!
-	_, _ = cdp.Call(initCtx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
-		"source": `(() => {
-			try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch (_) {}
-			const _lockOverscroll = () => {
-				try {
-					if (document.documentElement) document.documentElement.style.overscrollBehaviorX = 'none';
-					if (document.body) document.body.style.overscrollBehaviorX = 'none';
-				} catch (_) {}
-			};
-			_lockOverscroll();
-			document.addEventListener('DOMContentLoaded', _lockOverscroll, { once: true });
-			const _origOpen = window.open;
-			window.open = function(u) {
-				if (typeof u === 'string' && /^https?:/i.test(u)) {
-					try { location.href = u; return window; } catch (_) {}
+	if !useX11 {
+		// Route target="_blank" / window.open links into the SAME active tab in headless single-tab mode,
+		// and track capture-phase click + TouchEvent.preventDefault counters so headless Linux/Ozone
+		// touch-to-click synthesis drops can fall back cleanly without ever double-clicking.
+		// (In X11 graphical mode, Page.windowOpen handles target="_blank" and OAuth popups in the browser process without mutating JS globals.)
+		_, _ = cdp.Call(initCtx, "Page.addScriptToEvaluateOnNewDocument", map[string]any{
+			"source": `(() => {
+				window.__miloClickSeq = 0;
+				window.__miloTouchPDSeq = 0;
+				document.addEventListener('click', function() {
+					window.__miloClickSeq = (window.__miloClickSeq || 0) + 1;
+				}, true);
+				if (typeof TouchEvent !== 'undefined' && TouchEvent.prototype && !TouchEvent.prototype.__miloPDWrapped) {
+					const _origPD = TouchEvent.prototype.preventDefault;
+					Object.defineProperty(TouchEvent.prototype, '__miloPDWrapped', { value: true });
+					TouchEvent.prototype.preventDefault = function() {
+						window.__miloTouchPDSeq = (window.__miloTouchPDSeq || 0) + 1;
+						return _origPD.apply(this, arguments);
+					};
 				}
-				return _origOpen ? _origOpen.apply(this, arguments) : null;
-			};
-			document.addEventListener('click', function(e) {
-				const a = e.target && e.target.closest ? e.target.closest('a[target]') : null;
-				if (a && a.target && a.target !== '_self' && a.href && /^https?:/i.test(a.href)) {
-					a.setAttribute('target', '_self');
-				}
-			}, true);
-		})();`,
-	})
+				const _lockOverscroll = () => {
+					try {
+						if (document.documentElement) document.documentElement.style.overscrollBehaviorX = 'none';
+						if (document.body) document.body.style.overscrollBehaviorX = 'none';
+					} catch (_) {}
+				};
+				_lockOverscroll();
+				document.addEventListener('DOMContentLoaded', _lockOverscroll, { once: true });
+				const _origOpen = window.open;
+				window.open = function(u) {
+					if (typeof u === 'string' && /^https?:/i.test(u)) {
+						try { location.href = u; return window; } catch (_) {}
+					}
+					return _origOpen ? _origOpen.apply(this, arguments) : null;
+				};
+				document.addEventListener('click', function(e) {
+					const a = e.target && e.target.closest ? e.target.closest('a[target]') : null;
+					if (a && a.target && a.target !== '_self' && a.href && /^https?:/i.test(a.href)) {
+						a.setAttribute('target', '_self');
+					}
+				}, true);
+			})();`,
+		})
+	}
 	_ = tab.applyViewport(initCtx, "MOBILE", defaultMobileViewportW, defaultMobileViewportH)
 	return tab, nil
 }
@@ -1231,6 +1341,12 @@ func (t *liveBrowserTab) close() {
 			t.settleTimer = nil
 		}
 		t.settleMu.Unlock()
+		t.screencastMu.Lock()
+		if t.x11Stream != nil {
+			t.x11Stream.stop()
+			t.x11Stream = nil
+		}
+		t.screencastMu.Unlock()
 		t.subMu.Lock()
 		for _, s := range t.subscribers {
 			s.stop()
@@ -1238,10 +1354,20 @@ func (t *liveBrowserTab) close() {
 		t.subscribers = make(map[string]*browserStreamSub)
 		t.subMu.Unlock()
 		close(t.stopEvCh)
+		t.mu.Lock()
+		pCDP := t.x11PopupCDP
+		t.x11PopupCDP = nil
+		t.x11PopupTargetID = ""
+		t.mu.Unlock()
+		if pCDP != nil {
+			_ = pCDP.Close()
+		}
 		if t.cdp != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
-			_, _ = t.cdp.Call(ctx, "Page.stopScreencast", nil)
-			cancel()
+			if !t.x11Mode {
+				ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+				_, _ = t.cdp.Call(ctx, "Page.stopScreencast", nil)
+				cancel()
+			}
 			_ = t.cdp.Close()
 		}
 	})
@@ -1309,7 +1435,7 @@ func (t *liveBrowserTab) eventLoop() {
 						URL      string `json:"url"`
 					} `json:"frame"`
 				}
-				if json.Unmarshal(ev.params, &p) == nil && p.Frame.ParentID == "" && p.Frame.URL != "" {
+				if json.Unmarshal(ev.params, &p) == nil && p.Frame.ParentID == "" && p.Frame.URL != "" && !strings.HasPrefix(p.Frame.URL, "data:text/html,") {
 					t.mu.Lock()
 					if p.Frame.ID != "" {
 						t.mainFrameID = p.Frame.ID
@@ -1348,6 +1474,39 @@ func (t *liveBrowserTab) eventLoop() {
 					t.isLoading = false
 					t.mu.Unlock()
 					t.triggerAsyncMetadataRefresh(260 * time.Millisecond)
+					t.nudgeX11StreamFrames(40*time.Millisecond, 220*time.Millisecond)
+				}
+			case "Page.windowOpen":
+				var p struct {
+					URL            string   `json:"url"`
+					WindowName     string   `json:"windowName"`
+					WindowFeatures []string `json:"windowFeatures"`
+				}
+				if json.Unmarshal(ev.params, &p) == nil && (strings.HasPrefix(p.URL, "http://") || strings.HasPrefix(p.URL, "https://")) {
+					isPopup := false
+					for _, f := range p.WindowFeatures {
+						fl := strings.ToLower(strings.TrimSpace(f))
+						if strings.HasPrefix(fl, "width") || strings.HasPrefix(fl, "height") || strings.HasPrefix(fl, "popup") {
+							isPopup = true
+							break
+						}
+					}
+					if t.x11Mode && !isPopup {
+						go t.adoptX11BlankTargetNavigation(p.URL)
+					} else if t.x11Mode && isPopup && t.x11Host != nil {
+						go func() {
+							for _, d := range []time.Duration{140 * time.Millisecond, 420 * time.Millisecond} {
+								time.Sleep(d)
+								t.mu.Lock()
+								vw, vh, wid := t.viewportW, t.viewportH, t.x11WindowID
+								t.mu.Unlock()
+								cctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+								t.x11Host.clampPopupWindows(cctx, wid, nil, vw, vh)
+								t.attachX11PopupTarget(cctx)
+								cancel()
+							}
+						}()
+					}
 				}
 			case "Runtime.executionContextCreated":
 				var ec struct {
@@ -1390,8 +1549,10 @@ func (t *liveBrowserTab) handleScreencastFrame(raw json.RawMessage) {
 		Data      string `json:"data"`
 		SessionID int    `json:"sessionId"`
 		Metadata  struct {
-			DeviceWidth  float64 `json:"deviceWidth"`
-			DeviceHeight float64 `json:"deviceHeight"`
+			OffsetTop       float64 `json:"offsetTop"`
+			PageScaleFactor float64 `json:"pageScaleFactor"`
+			DeviceWidth     float64 `json:"deviceWidth"`
+			DeviceHeight    float64 `json:"deviceHeight"`
 		} `json:"metadata"`
 	}
 	if json.Unmarshal(raw, &p) != nil || p.Data == "" {
@@ -1403,6 +1564,17 @@ func (t *liveBrowserTab) handleScreencastFrame(raw json.RawMessage) {
 		defer cancel()
 		_, _ = t.cdp.Call(ctx, "Page.screencastFrameAck", map[string]any{"sessionId": sid})
 	}(p.SessionID)
+
+	if p.Metadata.DeviceWidth > 0 && p.Metadata.DeviceHeight > 0 {
+		scale := p.Metadata.PageScaleFactor
+		if scale <= 0 {
+			scale = 1.0
+		}
+		t.mu.Lock()
+		t.cssVisualW = p.Metadata.DeviceWidth / scale
+		t.cssVisualH = p.Metadata.DeviceHeight / scale
+		t.mu.Unlock()
+	}
 
 	w := int(math.Round(p.Metadata.DeviceWidth))
 	h := int(math.Round(p.Metadata.DeviceHeight))
@@ -1484,7 +1656,9 @@ func (t *liveBrowserTab) armSubPaceTimerLocked(sub *browserStreamSub, delayMs in
 			return
 		}
 		ev := sub.pendingEv
+		raw := sub.pendingRaw
 		sub.pendingEv = nil
+		sub.pendingRaw = nil
 		omitNav := sub.highestAckSeq > 0 && sub.urlKeyCount < 24 && sub.lastSentURL == ev.PageURL && sub.lastSentTitle == ev.PageTitle
 		if omitNav {
 			sub.urlKeyCount++
@@ -1496,11 +1670,12 @@ func (t *liveBrowserTab) armSubPaceTimerLocked(sub *browserStreamSub, delayMs in
 		sub.recordSentLocked(ev.Seq, nowMs)
 		sub.flowMu.Unlock()
 
-		if !t.sendEventToSubscriber(sub, ev, nil, omitNav, nil) {
+		if !t.sendEventToSubscriber(sub, ev, raw, omitNav, nil) {
 			sub.flowMu.Lock()
 			sub.rollbackSentLocked(ev.Seq)
 			if !sub.closed && sub.pendingEv == nil {
 				sub.pendingEv = ev
+				sub.pendingRaw = raw
 			}
 			sub.flowMu.Unlock()
 		}
@@ -1508,9 +1683,28 @@ func (t *liveBrowserTab) armSubPaceTimerLocked(sub *browserStreamSub, delayMs in
 }
 
 func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
+	t.publishFrameInternal(nil, b64Data, imgW, imgH)
+}
+
+func (t *liveBrowserTab) publishRawJPEGBytes(rawJPEG []byte, imgW, imgH int) {
+	if len(rawJPEG) == 0 {
+		return
+	}
+	t.publishFrameInternal(rawJPEG, "", imgW, imgH)
+}
+
+func (t *liveBrowserTab) publishFrameInternal(rawJPEG []byte, b64Data string, imgW, imgH int) {
 	nowMs := time.Now().UnixMilli()
 	t.lastFramePubMs.Store(nowMs)
-	frameCRC := crc64.Checksum([]byte(b64Data), browserFrameCRC64Table)
+	var frameCRC uint64
+	var frameKeyLen int
+	if len(rawJPEG) > 0 {
+		frameCRC = crc64.Checksum(rawJPEG, browserFrameCRC64Table)
+		frameKeyLen = len(rawJPEG)
+	} else {
+		frameCRC = crc64.Checksum([]byte(b64Data), browserFrameCRC64Table)
+		frameKeyLen = len(b64Data)
+	}
 	t.mu.Lock()
 	if imgW <= 0 {
 		imgW = t.viewportW
@@ -1523,7 +1717,7 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 		ctrlMode = "USER"
 	}
 	metaKey := fmt.Sprintf("%s|%s|%s|%d|%d|%t", t.currentURL, t.focusedInputKind, ctrlMode, imgW, imgH, t.isLoading)
-	if len(b64Data) == t.lastSentB64Len &&
+	if frameKeyLen == t.lastSentB64Len &&
 		frameCRC == t.lastSentCRC &&
 		metaKey == t.lastSentMetaKey &&
 		nowMs-t.lastDedupPassMs < 1500 {
@@ -1531,7 +1725,7 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 		t.mu.Unlock()
 		return
 	}
-	t.lastSentB64Len = len(b64Data)
+	t.lastSentB64Len = frameKeyLen
 	t.lastSentCRC = frameCRC
 	t.lastSentMetaKey = metaKey
 	t.lastDedupPassMs = nowMs
@@ -1547,8 +1741,8 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 		ViewportHeight:    t.viewportH,
 		ViewportMode:      t.viewportMode,
 		ControlMode:       ctrlMode,
-		PageURL:           t.currentURL,
-		PageTitle:         t.currentTitle,
+		PageURL:           sanitizeWireBrowserURL(t.currentURL),
+		PageTitle:         sanitizeWireBrowserTitle(t.currentTitle),
 		FocusedInputKind:  t.focusedInputKind,
 		FocusedInputLabel: t.focusedInputLabel,
 		HasPasswordField:  t.hasPasswordField,
@@ -1558,21 +1752,30 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 		TimestampMs:       nowMs,
 	}
 	t.latestFrame = ev
+	t.latestRawJPEG = rawJPEG
 	t.lastUsedAt = time.Now()
 	t.mu.Unlock()
 
 	t.subMu.RLock()
 	subs := make([]*browserStreamSub, 0, len(t.subscribers))
+	needTextB64 := false
 	for _, s := range t.subscribers {
 		subs = append(subs, s)
+		if s.sendBinaryFn == nil {
+			needTextB64 = true
+		}
 	}
 	t.subMu.RUnlock()
 	if len(subs) == 0 {
 		return
 	}
+	if needTextB64 && ev.Data == "" && len(rawJPEG) > 0 {
+		enc := base64.StdEncoding.EncodeToString(rawJPEG)
+		ev.Data = enc
+	}
 
-	var decodedJPEG []byte
-	var jpegDecoded bool
+	decodedJPEG := rawJPEG
+	jpegDecoded := len(rawJPEG) > 0
 	var cachedTextWire []byte
 	recoveredCongestion := false
 
@@ -1602,7 +1805,14 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 		budget, minPace := sub.windowBudgetLocked(nowMs)
 		canSend := len(sub.inFlight) == 0 || (len(sub.inFlight) < budget && nowMs-sub.lastSentMs >= minPace)
 		if !canSend {
+			if sub.sendBinaryFn != nil && !jpegDecoded && ev.Data != "" {
+				jpegDecoded = true
+				if raw, err := base64.StdEncoding.DecodeString(ev.Data); err == nil {
+					decodedJPEG = raw
+				}
+			}
 			sub.pendingEv = ev
+			sub.pendingRaw = decodedJPEG
 			if len(sub.inFlight) < budget && minPace > 0 {
 				t.armSubPaceTimerLocked(sub, minPace-(nowMs-sub.lastSentMs))
 			}
@@ -1611,6 +1821,7 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 		}
 
 		sub.pendingEv = nil
+		sub.pendingRaw = nil
 		if sub.paceTimer != nil {
 			sub.paceTimer.Stop()
 		}
@@ -1627,7 +1838,7 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 
 		if sub.sendBinaryFn != nil && !jpegDecoded {
 			jpegDecoded = true
-			if raw, err := base64.StdEncoding.DecodeString(b64Data); err == nil {
+			if raw, err := base64.StdEncoding.DecodeString(ev.Data); err == nil {
 				decodedJPEG = raw
 			}
 		}
@@ -1636,6 +1847,7 @@ func (t *liveBrowserTab) publishFrameBytes(b64Data string, imgW, imgH int) {
 			sub.rollbackSentLocked(seq)
 			if !sub.closed && sub.pendingEv == nil {
 				sub.pendingEv = ev
+				sub.pendingRaw = decodedJPEG
 			}
 			sub.flowMu.Unlock()
 		}
@@ -1663,11 +1875,14 @@ func (t *liveBrowserTab) ackFrame(clientID string, seq uint64) {
 	_ = sub.observeAckLocked(seq, nowMs)
 	budget, minPace := sub.windowBudgetLocked(nowMs)
 	var flushEv *proto.BrowserFrameEvent
+	var flushRaw []byte
 	var omitNav bool
 	if sub.pendingEv != nil && len(sub.inFlight) < budget {
 		if len(sub.inFlight) == 0 || nowMs-sub.lastSentMs >= minPace {
 			flushEv = sub.pendingEv
+			flushRaw = sub.pendingRaw
 			sub.pendingEv = nil
+			sub.pendingRaw = nil
 			if sub.paceTimer != nil {
 				sub.paceTimer.Stop()
 			}
@@ -1687,11 +1902,12 @@ func (t *liveBrowserTab) ackFrame(clientID string, seq uint64) {
 	sub.flowMu.Unlock()
 
 	if flushEv != nil {
-		if !t.sendEventToSubscriber(sub, flushEv, nil, omitNav, nil) {
+		if !t.sendEventToSubscriber(sub, flushEv, flushRaw, omitNav, nil) {
 			sub.flowMu.Lock()
 			sub.rollbackSentLocked(flushEv.Seq)
 			if !sub.closed && sub.pendingEv == nil {
 				sub.pendingEv = flushEv
+				sub.pendingRaw = flushRaw
 			}
 			sub.flowMu.Unlock()
 		}
@@ -1772,10 +1988,10 @@ func (t *liveBrowserTab) maybeAdaptQualityTier(nowMs int64) {
 		t.mu.Unlock()
 		return
 	}
-	// Downshift fast (450ms) when RTT rises or congestion strikes; upshift cautiously (3200ms).
-	cooldownMs := int64(3200)
+	// Downshift fast (400ms) when RTT rises or congestion strikes; upshift briskly (900ms) once RTT drops.
+	cooldownMs := int64(900)
 	if qualityTierRank(nextTier) > qualityTierRank(curTier) {
-		cooldownMs = 450
+		cooldownMs = 400
 	}
 	if nowMs-t.lastTierSwitchMs < cooldownMs {
 		t.mu.Unlock()
@@ -1854,11 +2070,34 @@ func (t *liveBrowserTab) applyViewport(ctx context.Context, mode string, w, h in
 	w = clampInt(w, 320, 1920)
 	h = clampInt(h, 460, 2200)
 
-	isMobile := mode == "MOBILE"
-	ua := desktopUserAgent
-	if isMobile {
-		ua = mobileUserAgent
+	if t.x11Mode && t.x11Host != nil && t.x11Host.isAlive() {
+		w = clampInt(w, 320, x11ScreenMaxW)
+		h = clampInt(h, 460, x11ScreenMaxH)
+		if t.cdp != nil && !t.cdp.IsClosed() {
+			_, _ = t.cdp.Call(ctx, "Page.bringToFront", nil)
+		}
+		if t.x11WindowID != "" {
+			t.x11Host.focusAndFitWindow(t.x11WindowID, w, h)
+		}
+		t.mu.Lock()
+		prevW, prevH := t.viewportW, t.viewportH
+		prevMode := t.viewportMode
+		wasScreencast := t.screencastOn
+		t.viewportMode = mode
+		t.viewportW = w
+		t.viewportH = h
+		t.cssOffsetX = 0
+		t.cssOffsetY = 0
+		t.cssVisualW = float64(w)
+		t.cssVisualH = float64(h)
+		t.mu.Unlock()
+		if (prevMode != mode || prevW != w || prevH != h) && wasScreencast {
+			t.syncScreencast(ctx)
+		}
+		return nil
 	}
+
+	isMobile := mode == "MOBILE"
 	// CRITICAL: pass deviceScaleFactor=0 so Chromium inherits its native display scale factor
 	// (--force-device-scale-factor=2 on milod-managed Chrome, or host native DPR on external CDP).
 	// Overriding deviceScaleFactor to a value != Chrome's native DSF triggers a Chromium 158 headless
@@ -1878,10 +2117,7 @@ func (t *liveBrowserTab) applyViewport(ctx context.Context, mode string, w, h in
 		"enabled":        isMobile,
 		"maxTouchPoints": 5,
 	})
-	_, _ = t.cdp.Call(ctx, "Emulation.setUserAgentOverride", map[string]any{
-		"userAgent": ua,
-		"platform":  map[bool]string{true: "Linux armv8l", false: "Linux x86_64"}[isMobile],
-	})
+	// Preserve Chrome's genuine major/full version & Client Hints; never spoof outdated fake Chrome/131 UAs.
 
 	t.mu.Lock()
 	prevMode := t.viewportMode
@@ -1918,14 +2154,23 @@ func (t *liveBrowserTab) syncScreencast(ctx context.Context) {
 
 	t.mu.Lock()
 	vpMode := t.viewportMode
+	vpW, vpH := t.viewportW, t.viewportH
 	tier := t.qualityTier
 	wasOn := t.screencastOn
 	curModeKey := t.screencastMode
+	useX11 := t.x11Mode && t.x11Host != nil && t.x11Host.isAlive()
+	x11WID := t.x11WindowID
 	t.mu.Unlock()
 
 	if desired == "" {
+		if t.x11Stream != nil {
+			t.x11Stream.stop()
+			t.x11Stream = nil
+		}
 		if wasOn {
-			_, _ = t.cdp.Call(ctx, "Page.stopScreencast", nil)
+			if !useX11 {
+				_, _ = t.cdp.Call(ctx, "Page.stopScreencast", nil)
+			}
 			t.mu.Lock()
 			t.screencastOn = false
 			t.screencastMode = ""
@@ -1941,8 +2186,84 @@ func (t *liveBrowserTab) syncScreencast(ctx context.Context) {
 	default:
 		tier = "fast"
 	}
-	desiredKey := desired + ":" + vpMode + ":" + tier
-	if wasOn && curModeKey == desiredKey {
+	desiredKey := fmt.Sprintf("%s:%s:%s:%dx%d", desired, vpMode, tier, vpW, vpH)
+	if wasOn && curModeKey == desiredKey && (!useX11 || t.x11Stream != nil) {
+		if useX11 && t.x11Stream != nil {
+			if x11WID != "" {
+				_ = t.x11Stream.nativeBindWindow(x11WID, vpW, vpH)
+			}
+			_ = t.x11Stream.requestImmediateFrame()
+		}
+		return
+	}
+	if useX11 {
+		if x11WID != "" {
+			t.x11Host.focusAndFitWindow(x11WID, vpW, vpH)
+		}
+		fps, qscale, maxW, maxH := 48, 6, vpW, vpH
+		if desired == "inline" {
+			switch tier {
+			case "lan":
+				fps, qscale, maxW, maxH = 30, 6, 360, 740
+			case "fast":
+				fps, qscale, maxW, maxH = 24, 8, 340, 700
+			case "wan":
+				fps, qscale, maxW, maxH = 15, 11, 310, 640
+			case "low_bw":
+				fps, qscale, maxW, maxH = 10, 14, 280, 580
+			}
+		} else {
+			switch tier {
+			case "lan":
+				fps, qscale = 60, 5
+			case "fast":
+				fps, qscale = 48, 6
+			case "wan":
+				fps, qscale = 30, 9
+			case "low_bw":
+				fps, qscale = 18, 13
+			}
+			if vpMode == "DESKTOP" {
+				switch tier {
+				case "lan":
+					maxW, maxH = 1200, 840
+				case "fast":
+					maxW, maxH = 1024, 760
+				case "wan":
+					maxW, maxH = 820, 600
+				case "low_bw":
+					maxW, maxH = 680, 500
+				}
+			}
+		}
+		// Zero-restart live reconfiguration when the native XDamage+XShm+TurboJPEG bridge is running!
+		if t.x11Stream != nil && t.x11Stream.reconfigure(desiredKey, vpW, vpH, maxW, maxH, fps, qscale) {
+			if x11WID != "" {
+				_ = t.x11Stream.nativeBindWindow(x11WID, vpW, vpH)
+			}
+			_ = t.x11Stream.requestImmediateFrame()
+			t.mu.Lock()
+			t.screencastOn = true
+			t.screencastMode = desiredKey
+			t.mu.Unlock()
+			return
+		}
+		if t.x11Stream != nil {
+			t.x11Stream.stop()
+			t.x11Stream = nil
+		}
+		if st, err := startX11MJPEGStream(t.x11Host, desiredKey, vpW, vpH, maxW, maxH, fps, qscale, func(rawJPG []byte, fw, fh int) {
+			t.publishRawJPEGBytes(rawJPG, fw, fh)
+		}); err == nil {
+			if x11WID != "" {
+				_ = st.nativeBindWindow(x11WID, vpW, vpH)
+			}
+			t.mu.Lock()
+			t.x11Stream = st
+			t.screencastOn = true
+			t.screencastMode = desiredKey
+			t.mu.Unlock()
+		}
 		return
 	}
 	if wasOn {
@@ -1986,47 +2307,47 @@ func (t *liveBrowserTab) syncScreencast(ctx context.Context) {
 	} else if vpMode == "DESKTOP" {
 		switch tier {
 		case "lan":
-			params["quality"] = 52
+			params["quality"] = 66
+			params["maxWidth"] = 1120
+			params["maxHeight"] = 840
+			params["everyNthFrame"] = 1
+		case "fast":
+			params["quality"] = 56
 			params["maxWidth"] = 960
 			params["maxHeight"] = 720
 			params["everyNthFrame"] = 1
-		case "fast":
-			params["quality"] = 42
-			params["maxWidth"] = 820
-			params["maxHeight"] = 620
-			params["everyNthFrame"] = 1
 		case "wan":
-			params["quality"] = 34
-			params["maxWidth"] = 700
-			params["maxHeight"] = 520
+			params["quality"] = 42
+			params["maxWidth"] = 780
+			params["maxHeight"] = 580
 			params["everyNthFrame"] = 1
 		case "low_bw":
-			params["quality"] = 28
-			params["maxWidth"] = 620
-			params["maxHeight"] = 460
+			params["quality"] = 32
+			params["maxWidth"] = 640
+			params["maxHeight"] = 480
 			params["everyNthFrame"] = 1
 		}
 	} else {
 		switch tier {
 		case "lan":
-			params["quality"] = 52
-			params["maxWidth"] = 480
-			params["maxHeight"] = 1000
+			params["quality"] = 68
+			params["maxWidth"] = 520
+			params["maxHeight"] = 1080
 			params["everyNthFrame"] = 1
 		case "fast":
-			params["quality"] = 42
-			params["maxWidth"] = 400
-			params["maxHeight"] = 840
+			params["quality"] = 56
+			params["maxWidth"] = 440
+			params["maxHeight"] = 920
 			params["everyNthFrame"] = 1
 		case "wan":
-			params["quality"] = 34
-			params["maxWidth"] = 350
-			params["maxHeight"] = 740
+			params["quality"] = 42
+			params["maxWidth"] = 370
+			params["maxHeight"] = 780
 			params["everyNthFrame"] = 1
 		case "low_bw":
-			params["quality"] = 28
-			params["maxWidth"] = 320
-			params["maxHeight"] = 680
+			params["quality"] = 32
+			params["maxWidth"] = 330
+			params["maxHeight"] = 700
 			params["everyNthFrame"] = 1
 		}
 	}
@@ -2054,19 +2375,19 @@ func (t *liveBrowserTab) attachSubscriber(ctx context.Context, clientID, mode, t
 	initTier := ""
 	switch hint {
 	case "lan":
-		sub.ewmaRttMs.Store(14)
+		sub.ewmaRttMs.Store(12)
 		initTier = "lan"
 	case "fast":
-		sub.ewmaRttMs.Store(65)
+		sub.ewmaRttMs.Store(45)
 		initTier = "fast"
 	case "wan":
-		sub.ewmaRttMs.Store(160)
+		sub.ewmaRttMs.Store(115)
 		initTier = "wan"
 	case "low_bw":
-		sub.ewmaRttMs.Store(290)
+		sub.ewmaRttMs.Store(260)
 		initTier = "low_bw"
 	default:
-		sub.ewmaRttMs.Store(55)
+		sub.ewmaRttMs.Store(45)
 	}
 	t.subMu.Lock()
 	if prev := t.subscribers[clientID]; prev != nil {
@@ -2088,14 +2409,123 @@ func (t *liveBrowserTab) attachSubscriber(ctx context.Context, clientID, mode, t
 	}
 	// Reset dedup cache when a subscriber attaches so its first live compositor frame is never skipped.
 	t.lastSentB64Len = 0
+	t.lastSentCRC = 0
+	t.lastSentMetaKey = ""
 	t.mu.Unlock()
 
-	if mode == "fullscreen" && t.cdp != nil && !t.cdp.IsClosed() {
+	if t.cdp != nil && !t.cdp.IsClosed() {
 		_, _ = t.cdp.Call(ctx, "Page.bringToFront", nil)
-		_, _ = t.cdp.Call(ctx, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
+		if t.x11Mode && t.x11Host != nil {
+			t.mu.Lock()
+			w, h := t.viewportW, t.viewportH
+			wid := t.x11WindowID
+			mgr := t.hostMgr
+			t.mu.Unlock()
+			if mgr != nil {
+				mgr.stageX11TabWindow(ctx, t, w, h)
+			} else if wid != "" {
+				t.x11Host.focusAndFitWindow(wid, w, h)
+			}
+		} else if mode == "fullscreen" {
+			_, _ = t.cdp.Call(ctx, "Emulation.setFocusEmulationEnabled", map[string]any{"enabled": true})
+		}
 	}
 
 	t.syncScreencast(ctx)
+	t.nudgeX11StreamFrames(90*time.Millisecond, 260*time.Millisecond, 650*time.Millisecond)
+}
+
+func (t *liveBrowserTab) nudgeX11StreamFrames(delays ...time.Duration) {
+	if t == nil || !t.x11Mode {
+		return
+	}
+	t.mu.Lock()
+	xst := t.x11Stream
+	t.mu.Unlock()
+	if xst != nil {
+		_ = xst.requestImmediateFrame()
+	}
+	for _, d := range delays {
+		delay := d
+		go func() {
+			time.Sleep(delay)
+			t.mu.Lock()
+			cur := t.x11Stream
+			t.mu.Unlock()
+			if cur != nil {
+				_ = cur.requestImmediateFrame()
+			}
+		}()
+	}
+}
+
+// adoptX11BlankTargetNavigation intercepts target="_blank" / new-tab window.open navigations in X11 --app mode,
+// navigates the active chromeless --app window directly to targetURL, closes the redundant background tab,
+// and keeps the chromeless --app window staged at (0,0) with zero 85px omnibox chrome.
+func (t *liveBrowserTab) adoptX11BlankTargetNavigation(targetURL string) {
+	if t == nil || strings.TrimSpace(targetURL) == "" {
+		return
+	}
+	t.startAsyncNavigate(targetURL)
+	mgr := t.hostMgr
+	if mgr == nil {
+		return
+	}
+	for _, d := range []time.Duration{60 * time.Millisecond, 220 * time.Millisecond, 520 * time.Millisecond} {
+		time.Sleep(d)
+		if t.cdp == nil || t.cdp.IsClosed() {
+			return
+		}
+		mgr.mu.Lock()
+		httpBase := mgr.httpBase
+		claimed := make(map[string]bool, len(mgr.tabs)+len(mgr.claimedTargets))
+		for _, ot := range mgr.tabs {
+			if ot != nil && ot.targetID != "" {
+				claimed[ot.targetID] = true
+			}
+		}
+		for cid := range mgr.claimedTargets {
+			claimed[cid] = true
+		}
+		mgr.mu.Unlock()
+		if httpBase != "" {
+			lctx, lcancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+			if req, err := http.NewRequestWithContext(lctx, http.MethodGet, httpBase+"/json/list", nil); err == nil {
+				if resp, dErr := mgr.httpClient.Do(req); dErr == nil {
+					var list []struct {
+						ID    string `json:"id"`
+						Type  string `json:"type"`
+						Title string `json:"title"`
+						URL   string `json:"url"`
+					}
+					_ = json.NewDecoder(resp.Body).Decode(&list)
+					_ = resp.Body.Close()
+					for _, item := range list {
+						if item.Type != "page" || item.ID == "" || item.ID == t.targetID || claimed[item.ID] {
+							continue
+						}
+						if isInitBrowserTitle(item.Title) || strings.HasPrefix(item.URL, "data:text/html,") {
+							continue
+						}
+						if item.URL == targetURL || strings.HasPrefix(item.URL, targetURL) {
+							if creq, cErr := http.NewRequestWithContext(lctx, http.MethodGet, httpBase+"/json/close/"+item.ID, nil); cErr == nil {
+								if cresp, rErr := mgr.httpClient.Do(creq); rErr == nil {
+									_ = cresp.Body.Close()
+								}
+							}
+						}
+					}
+				}
+			}
+			lcancel()
+		}
+		t.mu.Lock()
+		vw, vh := t.viewportW, t.viewportH
+		t.mu.Unlock()
+		sctx, scancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+		mgr.stageX11TabWindow(sctx, t, vw, vh)
+		scancel()
+	}
 }
 
 func (t *liveBrowserTab) detachSubscriber(clientID string) {
@@ -2141,6 +2571,18 @@ func (t *liveBrowserTab) hasBinarySubscribers() bool {
 }
 
 func (t *liveBrowserTab) captureJPEG(ctx context.Context, quality int) (string, error) {
+	if t.x11Mode && t.x11Host != nil && t.x11Host.isAlive() {
+		t.mu.Lock()
+		w, h := t.viewportW, t.viewportH
+		wid := t.x11WindowID
+		t.mu.Unlock()
+		if wid != "" && !t.hasSubscribers() {
+			t.x11Host.focusAndFitWindow(wid, w, h)
+		}
+		if raw, err := t.x11Host.grabSingleFrame(ctx, w, h, "jpeg", quality); err == nil && len(raw) > 0 {
+			return base64.StdEncoding.EncodeToString(raw), nil
+		}
+	}
 	res, err := t.cdp.Call(ctx, "Page.captureScreenshot", map[string]any{
 		"format":           "jpeg",
 		"quality":          clampInt(quality, 24, 90),
@@ -2160,6 +2602,14 @@ func (t *liveBrowserTab) captureJPEG(ctx context.Context, quality int) (string, 
 }
 
 func (t *liveBrowserTab) capturePNG(ctx context.Context) (string, error) {
+	if t.x11Mode && t.x11Host != nil && t.x11Host.isAlive() {
+		t.mu.Lock()
+		w, h := t.viewportW, t.viewportH
+		t.mu.Unlock()
+		if raw, err := t.x11Host.grabSingleFrame(ctx, w, h, "png", 90); err == nil && len(raw) > 0 {
+			return base64.StdEncoding.EncodeToString(raw), nil
+		}
+	}
 	res, err := t.cdp.Call(ctx, "Page.captureScreenshot", map[string]any{
 		"format":      "png",
 		"fromSurface": true,
@@ -2227,8 +2677,8 @@ func (t *liveBrowserTab) publishMetadataOnlyIfSubscribed() {
 		ViewportHeight:    t.viewportH,
 		ViewportMode:      t.viewportMode,
 		ControlMode:       ctrlMode,
-		PageURL:           t.currentURL,
-		PageTitle:         t.currentTitle,
+		PageURL:           sanitizeWireBrowserURL(t.currentURL),
+		PageTitle:         sanitizeWireBrowserTitle(t.currentTitle),
 		FocusedInputKind:  t.focusedInputKind,
 		FocusedInputLabel: t.focusedInputLabel,
 		HasPasswordField:  t.hasPasswordField,
@@ -2354,11 +2804,77 @@ func (t *liveBrowserTab) refreshFocusedInputFast(ctx context.Context) string {
 	return fKind
 }
 
-func (t *liveBrowserTab) refreshFocusedInputAfterTap(ctx context.Context) {
-	// On software-rendered Linux headless Chrome (or under heavy CPU/-race load), Blink's main thread
-	// can take 15-90ms after Input.dispatchTouchEvent(touchEnd) returns to commit GestureTap focus.
-	// Return immediately on the first hit (~10ms on fast hosts) while allowing brief settle retries.
-	for _, d := range []time.Duration{10 * time.Millisecond, 22 * time.Millisecond, 35 * time.Millisecond, 50 * time.Millisecond} {
+// tapTargetMayFocusInput reports whether the DOM element at CSS coordinates (x, y) is an <input>,
+// <textarea>, contentEditable, <label>, or <iframe> that could receive text focus from a tap.
+func (t *liveBrowserTab) tapTargetMayFocusInput(ctx context.Context, x, y float64) bool {
+	if t.cdp == nil || t.cdp.IsClosed() || x < 0 || y < 0 {
+		return false
+	}
+	expr := fmt.Sprintf(`(() => {
+		let el = document.elementFromPoint(%.1f, %.1f);
+		while (el && el.shadowRoot && el.shadowRoot.elementFromPoint) {
+			const inner = el.shadowRoot.elementFromPoint(%.1f, %.1f);
+			if (!inner || inner === el) break;
+			el = inner;
+		}
+		if (!el) return false;
+		const tag = (el.tagName || "").toUpperCase();
+		if (tag === "IFRAME" || tag === "FRAME" || tag === "TEXTAREA" || tag === "LABEL") return true;
+		if (tag === "INPUT") {
+			const tp = (el.type || "text").toLowerCase();
+			return !["hidden","checkbox","radio","submit","button","reset","file","image","range"].includes(tp);
+		}
+		if (el.isContentEditable) return true;
+		if (el.closest && el.closest("label,input,textarea,[contenteditable='true'],[contenteditable='']")) return true;
+		return false;
+	})()`, x, y, x, y)
+	pctx, cancel := context.WithTimeout(ctx, 35*time.Millisecond)
+	raw, err := t.cdp.Call(pctx, "Runtime.evaluate", map[string]any{
+		"expression":    expr,
+		"returnByValue": true,
+	})
+	cancel()
+	if err != nil {
+		return false
+	}
+	var resp struct {
+		Result struct {
+			Value bool `json:"value"`
+		} `json:"result"`
+	}
+	return json.Unmarshal(raw, &resp) == nil && resp.Result.Value
+}
+
+// refreshFocusedInputAfterTapAt performs an immediate (~1.5ms) activeElement probe.
+// - If an input is already focused, returns immediately.
+// - If the tapped point (x, y) is NOT an input/label/iframe (e.g. a button, link, or checkbox), returns
+//   immediately in ~2ms instead of sleeping 117ms, and schedules a non-blocking +45ms background check
+//   in case a JS click handler opens a modal input asynchronously.
+// - Only when (x, y) actually hit an input/label/iframe does it wait brief settle ticks for Blink focus.
+func (t *liveBrowserTab) refreshFocusedInputAfterTapAt(ctx context.Context, x, y float64) {
+	fctx, cancel := context.WithTimeout(ctx, 45*time.Millisecond)
+	fk := t.refreshFocusedInputFast(fctx)
+	cancel()
+	if fk != "" {
+		t.publishMetadataOnlyIfSubscribed()
+		return
+	}
+	if !t.tapTargetMayFocusInput(ctx, x, y) {
+		go func() {
+			time.Sleep(45 * time.Millisecond)
+			if t.cdp == nil || t.cdp.IsClosed() {
+				return
+			}
+			bctx, bcancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+			got := t.refreshFocusedInputFast(bctx)
+			bcancel()
+			if got != "" {
+				t.publishMetadataOnlyIfSubscribed()
+			}
+		}()
+		return
+	}
+	for _, d := range []time.Duration{8 * time.Millisecond, 18 * time.Millisecond, 32 * time.Millisecond} {
 		select {
 		case <-ctx.Done():
 			return
@@ -2369,6 +2885,10 @@ func (t *liveBrowserTab) refreshFocusedInputAfterTap(ctx context.Context) {
 			return
 		}
 	}
+}
+
+func (t *liveBrowserTab) refreshFocusedInputAfterTap(ctx context.Context) {
+	t.refreshFocusedInputAfterTapAt(ctx, -1, -1)
 }
 
 func (t *liveBrowserTab) refreshPageMetadata(ctx context.Context) {
@@ -2487,10 +3007,10 @@ func (t *liveBrowserTab) refreshPageMetadata(ctx context.Context) {
 					}
 				}
 				t.mu.Lock()
-				if meta.URL != "" && meta.URL != "about:blank" {
+				if meta.URL != "" && meta.URL != "about:blank" && !strings.HasPrefix(meta.URL, "data:text/html,") {
 					t.currentURL = meta.URL
 				}
-				if meta.Title != "" {
+				if meta.Title != "" && !strings.HasPrefix(meta.Title, "milo-init-boot") && !strings.HasPrefix(meta.Title, "milo-win-") {
 					t.currentTitle = meta.Title
 				}
 				t.focusedInputKind = meta.FocusedInputKind
@@ -2523,8 +3043,8 @@ func (t *liveBrowserTab) snapshotState(includeFrame bool, ctx context.Context) B
 	}
 	st := BrowserTakeoverState{
 		SessionID:         t.sessionID,
-		PageURL:           t.currentURL,
-		PageTitle:         t.currentTitle,
+		PageURL:           sanitizeWireBrowserURL(t.currentURL),
+		PageTitle:         sanitizeWireBrowserTitle(t.currentTitle),
 		ViewportMode:      t.viewportMode,
 		ControlMode:       ctrlMode,
 		ViewportWidth:     t.viewportW,
@@ -2537,11 +3057,16 @@ func (t *liveBrowserTab) snapshotState(includeFrame bool, ctx context.Context) B
 		IsLoading:         t.isLoading,
 	}
 	lf := t.latestFrame
+	lraw := t.latestRawJPEG
 	t.mu.Unlock()
 
 	if includeFrame {
-		if lf != nil && lf.Data != "" && time.Now().UnixMilli()-lf.TimestampMs < 1500 {
-			st.FrameBase64 = lf.Data
+		if lf != nil && (lf.Data != "" || len(lraw) > 0) && time.Now().UnixMilli()-lf.TimestampMs < 1500 {
+			b64 := lf.Data
+			if b64 == "" && len(lraw) > 0 {
+				b64 = base64.StdEncoding.EncodeToString(lraw)
+			}
+			st.FrameBase64 = b64
 			st.FrameWidth = lf.Width
 			st.FrameHeight = lf.Height
 			st.Seq = lf.Seq
@@ -2606,6 +3131,7 @@ func (t *liveBrowserTab) startAsyncNavigate(normURL string) {
 			t.publishMetadataOnlyIfSubscribed()
 			return
 		}
+		t.nudgeX11StreamFrames(60*time.Millisecond, 220*time.Millisecond, 550*time.Millisecond)
 		t.triggerAsyncMetadataRefresh(260 * time.Millisecond)
 	}()
 }
@@ -2770,14 +3296,189 @@ func (t *liveBrowserTab) extractDOMSnapshot(ctx context.Context) (pageDOMSnapsho
 		return pageDOMSnapshot{}, err
 	}
 	t.mu.Lock()
-	if snap.URL != "" {
+	if !isBlankOrInitBrowserURL(snap.URL) {
 		t.currentURL = snap.URL
 	}
-	if snap.Title != "" {
+	if snap.Title != "" && !isInitBrowserTitle(snap.Title) {
 		t.currentTitle = snap.Title
 	}
 	t.mu.Unlock()
 	return snap, nil
+}
+
+func (t *liveBrowserTab) refreshVisualViewportFast(ctx context.Context) {
+	if t.cdp == nil || t.cdp.IsClosed() {
+		return
+	}
+	mctx, cancel := context.WithTimeout(ctx, 45*time.Millisecond)
+	raw, err := t.cdp.Call(mctx, "Page.getLayoutMetrics", nil)
+	cancel()
+	if err != nil {
+		return
+	}
+	var lm struct {
+		CSSVisualViewport struct {
+			OffsetX     float64 `json:"offsetX"`
+			OffsetY     float64 `json:"offsetY"`
+			ClientWidth float64 `json:"clientWidth"`
+			ClientHeight float64 `json:"clientHeight"`
+		} `json:"cssVisualViewport"`
+	}
+	if json.Unmarshal(raw, &lm) == nil && lm.CSSVisualViewport.ClientWidth > 0 && lm.CSSVisualViewport.ClientHeight > 0 {
+		t.mu.Lock()
+		t.cssOffsetX = lm.CSSVisualViewport.OffsetX
+		t.cssOffsetY = lm.CSSVisualViewport.OffsetY
+		t.cssVisualW = lm.CSSVisualViewport.ClientWidth
+		t.cssVisualH = lm.CSSVisualViewport.ClientHeight
+		t.mu.Unlock()
+	}
+}
+
+func (t *liveBrowserTab) mapNormalizedToCSS(nx, ny float64) (float64, float64) {
+	if nx < 0 {
+		nx = 0
+	} else if nx > 1 {
+		nx = 1
+	}
+	if ny < 0 {
+		ny = 0
+	} else if ny > 1 {
+		ny = 1
+	}
+	t.mu.Lock()
+	ox, oy := t.cssOffsetX, t.cssOffsetY
+	cw, ch := t.cssVisualW, t.cssVisualH
+	if cw <= 0 {
+		cw = float64(t.viewportW)
+	}
+	if ch <= 0 {
+		ch = float64(t.viewportH)
+	}
+	t.mu.Unlock()
+	return ox + nx*cw, oy + ny*ch
+}
+
+// resetDanglingPointerLocked clears any wedged active touch point or pressed mouse button on Chromium
+// before starting a discrete tap/drag, preventing a single dropped touchEnd packet from poisoning all future taps.
+func (t *liveBrowserTab) resetDanglingPointerLocked(ctx context.Context, mode string) {
+	if !t.touchActive {
+		return
+	}
+	t.touchActive = false
+	rctx, cancel := context.WithTimeout(ctx, 60*time.Millisecond)
+	defer cancel()
+	if mode == "MOBILE" {
+		_, _ = t.cdp.Call(rctx, "Input.dispatchTouchEvent", map[string]any{
+			"type":        "touchCancel",
+			"touchPoints": []map[string]any{},
+		})
+	} else {
+		_, _ = t.cdp.Call(rctx, "Input.dispatchMouseEvent", map[string]any{
+			"type":       "mouseReleased",
+			"x":          t.touchStartX,
+			"y":          t.touchStartY,
+			"button":     "left",
+			"buttons":    0,
+			"clickCount": 1,
+		})
+	}
+}
+
+type tapClickProbeState struct {
+	valid      bool
+	clickSeq   int64
+	touchPDSeq int64
+	url        string
+	skipMouse  bool
+}
+
+func (t *liveBrowserTab) preTapClickProbe(ctx context.Context, x, y float64) tapClickProbeState {
+	if t.cdp == nil || t.cdp.IsClosed() {
+		return tapClickProbeState{}
+	}
+	pctx, cancel := context.WithTimeout(ctx, 40*time.Millisecond)
+	defer cancel()
+	expr := fmt.Sprintf(`(() => {
+		const el = document.elementFromPoint(%f, %f);
+		const tag = el && el.tagName ? el.tagName.toUpperCase() : "";
+		let disabled = false;
+		try { disabled = !!(el && (el.matches(':disabled') || (el.closest && el.closest(':disabled')))); } catch (_) {}
+		return {
+			c: window.__miloClickSeq || 0,
+			pd: window.__miloTouchPDSeq || 0,
+			u: location.href || "",
+			skip: tag === "IFRAME" || tag === "FRAME" || disabled
+		};
+	})()`, x, y)
+	raw, err := t.cdp.Call(pctx, "Runtime.evaluate", map[string]any{
+		"expression":    expr,
+		"returnByValue": true,
+	})
+	if err != nil {
+		return tapClickProbeState{}
+	}
+	var resp struct {
+		Result struct {
+			Value struct {
+				C    int64  `json:"c"`
+				PD   int64  `json:"pd"`
+				U    string `json:"u"`
+				Skip bool   `json:"skip"`
+			} `json:"value"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &resp) != nil {
+		return tapClickProbeState{}
+	}
+	return tapClickProbeState{
+		valid:      true,
+		clickSeq:   resp.Result.Value.C,
+		touchPDSeq: resp.Result.Value.PD,
+		url:        resp.Result.Value.U,
+		skipMouse:  resp.Result.Value.Skip,
+	}
+}
+
+// ensureTapClickSynthesized verifies that a MOBILE touchStart+touchEnd tap actually synthesized a DOM click
+// (unless touchstart/touchend called preventDefault(), navigated the document, or targeted an iframe/disabled control).
+// On headless Linux/Ozone builds where GestureTap -> click synthesis is occasionally dropped, this dispatches
+// a single hardware-equivalent mouse click at (x, y) with zero double-click risk.
+func (t *liveBrowserTab) ensureTapClickSynthesized(ctx context.Context, pre tapClickProbeState, x, y float64) {
+	if !pre.valid || pre.skipMouse || t.cdp == nil || t.cdp.IsClosed() {
+		return
+	}
+	pctx, cancel := context.WithTimeout(ctx, 45*time.Millisecond)
+	raw, err := t.cdp.Call(pctx, "Runtime.evaluate", map[string]any{
+		"expression":    `({ c: window.__miloClickSeq || 0, pd: window.__miloTouchPDSeq || 0, u: location.href || "" })`,
+		"returnByValue": true,
+	})
+	cancel()
+	if err != nil {
+		return
+	}
+	var post struct {
+		Result struct {
+			Value struct {
+				C  int64  `json:"c"`
+				PD int64  `json:"pd"`
+				U  string `json:"u"`
+			} `json:"value"`
+		} `json:"result"`
+	}
+	if json.Unmarshal(raw, &post) != nil {
+		return
+	}
+	if post.Result.Value.C > pre.clickSeq || post.Result.Value.PD > pre.touchPDSeq || post.Result.Value.U != pre.url {
+		return
+	}
+	t.touchMu.Lock()
+	_, _ = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseMoved", "x": x, "y": y})
+	_, err = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1})
+	if err == nil {
+		time.Sleep(2 * time.Millisecond)
+		_, _ = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1})
+	}
+	t.touchMu.Unlock()
 }
 
 func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInputParams, validateNavURL func(string) (string, error)) (BrowserTakeoverState, error) {
@@ -2785,27 +3486,31 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 	mode := t.viewportMode
 	vw := float64(t.viewportW)
 	vh := float64(t.viewportH)
+	useX11 := t.x11Mode && t.x11Host != nil && t.x11Host.isAlive()
 	t.mu.Unlock()
 
-	clamp01 := func(v float64) float64 {
-		if v < 0 {
-			return 0
+	if useX11 {
+		if st, handled, err := t.handleX11Input(ctx, p, vw, vh); handled {
+			return st, err
 		}
-		if v > 1 {
-			return 1
-		}
-		return v
 	}
 
 	act := strings.ToLower(strings.TrimSpace(p.Action))
+
+	// Refresh live CSS visual viewport on discrete pointer starts/taps so non-mobile-meta (980px)
+	// and custom-width (e.g. width=750) pages map [0..1] taps 1:1 onto the exact rendered pixel.
+	switch act {
+	case "tap", "click", "touchstart", "mousedown", "drag":
+		t.refreshVisualViewportFast(ctx)
+	}
 
 	// Fast-path: live native touch streaming (1:1 finger tracking, native Chrome momentum fling,
 	// inner scroll containers, live sliders, and zero-lag taps) serialized by touchMu without blocking on nav/screenshots.
 	switch act {
 	case "touchstart":
-		x := clamp01(p.X) * vw
-		y := clamp01(p.Y) * vh
+		x, y := t.mapNormalizedToCSS(p.X, p.Y)
 		t.touchMu.Lock()
+		t.resetDanglingPointerLocked(ctx, mode)
 		t.touchActive = true
 		t.touchStartX = x
 		t.touchStartY = y
@@ -2820,7 +3525,7 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 			})
 		} else {
 			_, _ = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseMoved", "x": x, "y": y})
-			_, err = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1})
+			_, err = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mousePressed", "x": x, "y": y, "button": "left", "buttons": 1, "clickCount": 1})
 		}
 		t.touchMu.Unlock()
 		if err != nil {
@@ -2829,14 +3534,11 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 		return t.snapshotState(false, nil), nil
 
 	case "touchmove":
-		x := clamp01(p.X) * vw
-		y := clamp01(p.Y) * vh
+		x, y := t.mapNormalizedToCSS(p.X, p.Y)
 		t.touchMu.Lock()
 		if !t.touchActive {
-			t.touchActive = true
-			t.touchStartX = x
-			t.touchStartY = y
-			t.touchMaxDist = 0
+			t.touchMu.Unlock()
+			return t.snapshotState(false, nil), nil
 		}
 		dist := math.Hypot(x-t.touchStartX, y-t.touchStartY)
 		if dist > t.touchMaxDist {
@@ -2851,7 +3553,7 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 				}},
 			})
 		} else {
-			_, err = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseMoved", "x": x, "y": y, "buttons": 1})
+			_, err = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseMoved", "x": x, "y": y, "button": "left", "buttons": 1})
 		}
 		t.touchMu.Unlock()
 		if err != nil {
@@ -2860,17 +3562,25 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 		return t.snapshotState(false, nil), nil
 
 	case "touchend":
-		x := clamp01(p.X) * vw
-		y := clamp01(p.Y) * vh
+		x, y := t.mapNormalizedToCSS(p.X, p.Y)
 		t.touchMu.Lock()
-		if t.touchActive {
-			dist := math.Hypot(x-t.touchStartX, y-t.touchStartY)
-			if dist > t.touchMaxDist {
-				t.touchMaxDist = dist
-			}
+		if !t.touchActive {
+			t.touchMu.Unlock()
+			return t.snapshotState(false, nil), nil
+		}
+		dist := math.Hypot(x-t.touchStartX, y-t.touchStartY)
+		if dist > t.touchMaxDist {
+			t.touchMaxDist = dist
 		}
 		wasTap := t.touchMaxDist < 14.0
 		t.touchActive = false
+		t.touchMu.Unlock()
+
+		var pre tapClickProbeState
+		if wasTap && mode == "MOBILE" {
+			pre = t.preTapClickProbe(ctx, x, y)
+		}
+		t.touchMu.Lock()
 		var err error
 		if mode == "MOBILE" {
 			_, err = t.cdp.Call(ctx, "Input.dispatchTouchEvent", map[string]any{
@@ -2878,15 +3588,18 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 				"touchPoints": []map[string]any{},
 			})
 		} else {
-			_, err = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1})
+			_, err = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1})
 		}
 		t.touchMu.Unlock()
 		if err != nil {
 			return BrowserTakeoverState{}, err
 		}
 		if wasTap {
-			t.refreshFocusedInputAfterTap(ctx)
-			t.triggerAsyncMetadataRefresh(240 * time.Millisecond)
+			if mode == "MOBILE" {
+				t.ensureTapClickSynthesized(ctx, pre, x, y)
+			}
+			t.refreshFocusedInputAfterTapAt(ctx, x, y)
+			t.triggerAsyncMetadataRefresh(200 * time.Millisecond)
 		} else {
 			t.scheduleSettleFrame(260 * time.Millisecond)
 		}
@@ -2894,14 +3607,17 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 
 	case "touchcancel":
 		t.touchMu.Lock()
+		wasActive := t.touchActive
 		t.touchActive = false
-		if mode == "MOBILE" {
-			_, _ = t.cdp.Call(ctx, "Input.dispatchTouchEvent", map[string]any{
-				"type":        "touchCancel",
-				"touchPoints": []map[string]any{},
-			})
-		} else {
-			_, _ = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": t.touchStartX, "y": t.touchStartY, "button": "left", "clickCount": 1})
+		if wasActive {
+			if mode == "MOBILE" {
+				_, _ = t.cdp.Call(ctx, "Input.dispatchTouchEvent", map[string]any{
+					"type":        "touchCancel",
+					"touchPoints": []map[string]any{},
+				})
+			} else {
+				_, _ = t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": t.touchStartX, "y": t.touchStartY, "button": "left", "buttons": 0, "clickCount": 1})
+			}
 		}
 		t.touchMu.Unlock()
 		return t.snapshotState(false, nil), nil
@@ -2909,11 +3625,11 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 	case "scroll":
 		// Ultra-fast 60Hz inertial scroll path (mouseWheel works on both main page and inner overflow
 		// containers under (x,y) with zero touch-slop and zero opMu contention).
-		x := clamp01(p.X) * vw
-		y := clamp01(p.Y) * vh
-		if p.X == 0 && p.Y == 0 {
-			x, y = vw*0.5, vh*0.5
+		nx, ny := p.X, p.Y
+		if nx == 0 && ny == 0 {
+			nx, ny = 0.5, 0.5
 		}
+		x, y := t.mapNormalizedToCSS(nx, ny)
 		t.touchMu.Lock()
 		_, err := t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{
 			"type":   "mouseWheel",
@@ -2931,9 +3647,13 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 
 	case "tap", "click":
 		// Fast-path atomic tap (~9ms total instead of 76ms blocking opMu!).
-		x := clamp01(p.X) * vw
-		y := clamp01(p.Y) * vh
+		x, y := t.mapNormalizedToCSS(p.X, p.Y)
+		var pre tapClickProbeState
+		if mode == "MOBILE" {
+			pre = t.preTapClickProbe(ctx, x, y)
+		}
 		t.touchMu.Lock()
+		t.resetDanglingPointerLocked(ctx, mode)
 		var err error
 		if mode == "MOBILE" {
 			_, err = t.cdp.Call(ctx, "Input.dispatchTouchEvent", map[string]any{
@@ -2961,15 +3681,18 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 		if err != nil {
 			return BrowserTakeoverState{}, err
 		}
-		t.refreshFocusedInputAfterTap(ctx)
-		t.triggerAsyncMetadataRefresh(240 * time.Millisecond)
+		if mode == "MOBILE" {
+			t.ensureTapClickSynthesized(ctx, pre, x, y)
+		}
+		t.refreshFocusedInputAfterTapAt(ctx, x, y)
+		t.triggerAsyncMetadataRefresh(200 * time.Millisecond)
 		return t.snapshotState(false, nil), nil
 
 	case "mousedown":
 		// Mouse left-button drag path for Muse's 👆 text-selection / precision-drag mode.
-		x := clamp01(p.X) * vw
-		y := clamp01(p.Y) * vh
+		x, y := t.mapNormalizedToCSS(p.X, p.Y)
 		t.touchMu.Lock()
+		t.resetDanglingPointerLocked(ctx, "DESKTOP")
 		t.touchActive = true
 		t.touchStartX = x
 		t.touchStartY = y
@@ -2983,9 +3706,12 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 		return t.snapshotState(false, nil), nil
 
 	case "mousemove":
-		x := clamp01(p.X) * vw
-		y := clamp01(p.Y) * vh
+		x, y := t.mapNormalizedToCSS(p.X, p.Y)
 		t.touchMu.Lock()
+		if !t.touchActive {
+			t.touchMu.Unlock()
+			return t.snapshotState(false, nil), nil
+		}
 		dist := math.Hypot(x-t.touchStartX, y-t.touchStartY)
 		if dist > t.touchMaxDist {
 			t.touchMaxDist = dist
@@ -2998,9 +3724,12 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 		return t.snapshotState(false, nil), nil
 
 	case "mouseup":
-		x := clamp01(p.X) * vw
-		y := clamp01(p.Y) * vh
+		x, y := t.mapNormalizedToCSS(p.X, p.Y)
 		t.touchMu.Lock()
+		if !t.touchActive {
+			t.touchMu.Unlock()
+			return t.snapshotState(false, nil), nil
+		}
 		wasTap := t.touchMaxDist < 10.0
 		t.touchActive = false
 		_, err := t.cdp.Call(ctx, "Input.dispatchMouseEvent", map[string]any{"type": "mouseReleased", "x": x, "y": y, "button": "left", "buttons": 0, "clickCount": 1})
@@ -3009,8 +3738,8 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 			return BrowserTakeoverState{}, err
 		}
 		if wasTap {
-			t.refreshFocusedInputAfterTap(ctx)
-			t.triggerAsyncMetadataRefresh(220 * time.Millisecond)
+			t.refreshFocusedInputAfterTapAt(ctx, x, y)
+			t.triggerAsyncMetadataRefresh(180 * time.Millisecond)
 		} else {
 			t.scheduleSettleFrame(280 * time.Millisecond)
 		}
@@ -3106,10 +3835,11 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 
 	switch act {
 	case "drag":
-		x1 := clamp01(p.X) * vw
-		y1 := clamp01(p.Y) * vh
-		x2 := clamp01(p.X2) * vw
-		y2 := clamp01(p.Y2) * vh
+		x1, y1 := t.mapNormalizedToCSS(p.X, p.Y)
+		x2, y2 := t.mapNormalizedToCSS(p.X2, p.Y2)
+		t.touchMu.Lock()
+		t.resetDanglingPointerLocked(ctx, mode)
+		t.touchMu.Unlock()
 		steps := clampInt(p.Steps, 4, 24)
 		if p.Steps == 0 {
 			steps = 10
@@ -3165,7 +3895,7 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 					ID int `json:"id"`
 				} `json:"entries"`
 			}
-			if json.Unmarshal(hRaw, &hist) == nil && hist.CurrentIndex > 0 {
+			if json.Unmarshal(hRaw, &hist) == nil && hist.CurrentIndex > 0 && hist.CurrentIndex <= len(hist.Entries) {
 				_, _ = t.cdp.Call(ctx, "Page.navigateToHistoryEntry", map[string]any{
 					"entryId": hist.Entries[hist.CurrentIndex-1].ID,
 				})
@@ -3201,6 +3931,13 @@ func (t *liveBrowserTab) handleInput(ctx context.Context, p BrowserTakeoverInput
 }
 
 func (t *liveBrowserTab) dispatchNamedKey(ctx context.Context, keyName string) error {
+	return dispatchNamedKeyOnCDP(ctx, t.cdp, keyName)
+}
+
+func dispatchNamedKeyOnCDP(ctx context.Context, cdp *cdpConn, keyName string) error {
+	if cdp == nil || cdp.IsClosed() {
+		return errors.New("cdp closed")
+	}
 	type keySpec struct {
 		key  string
 		code string
@@ -3209,7 +3946,9 @@ func (t *liveBrowserTab) dispatchNamedKey(ctx context.Context, keyName string) e
 	}
 	specs := map[string]keySpec{
 		"enter":      {key: "Enter", code: "Enter", vk: 13, text: "\r"},
+		"return":     {key: "Enter", code: "Enter", vk: 13, text: "\r"},
 		"backspace":  {key: "Backspace", code: "Backspace", vk: 8},
+		"delete":     {key: "Delete", code: "Delete", vk: 46},
 		"tab":        {key: "Tab", code: "Tab", vk: 9},
 		"escape":     {key: "Escape", code: "Escape", vk: 27},
 		"arrowup":    {key: "ArrowUp", code: "ArrowUp", vk: 38},
@@ -3221,7 +3960,7 @@ func (t *liveBrowserTab) dispatchNamedKey(ctx context.Context, keyName string) e
 	sp, ok := specs[strings.ToLower(strings.TrimSpace(keyName))]
 	if !ok {
 		if len([]rune(keyName)) == 1 {
-			_, err := t.cdp.Call(ctx, "Input.insertText", map[string]any{"text": keyName})
+			_, err := cdp.Call(ctx, "Input.insertText", map[string]any{"text": keyName})
 			return err
 		}
 		return fmt.Errorf("unsupported key: %q", keyName)
@@ -3237,10 +3976,10 @@ func (t *liveBrowserTab) dispatchNamedKey(ctx context.Context, keyName string) e
 		down["text"] = sp.text
 		down["unmodifiedText"] = sp.text
 	}
-	if _, err := t.cdp.Call(ctx, "Input.dispatchKeyEvent", down); err != nil {
+	if _, err := cdp.Call(ctx, "Input.dispatchKeyEvent", down); err != nil {
 		return err
 	}
-	_, err := t.cdp.Call(ctx, "Input.dispatchKeyEvent", map[string]any{
+	_, err := cdp.Call(ctx, "Input.dispatchKeyEvent", map[string]any{
 		"type":                  "keyUp",
 		"key":                   sp.key,
 		"code":                  sp.code,
@@ -3402,11 +4141,12 @@ func (t *liveBrowserTab) fillCredentials(ctx context.Context, p BrowserFillCrede
 	wantAny := p.Username != "" || p.Password != "" || p.OTP != ""
 	var resMap map[string]any
 	var lastErr error
+attemptLoop:
 	for attempt := 0; attempt < 10; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				break
+				break attemptLoop
 			case <-time.After(100 * time.Millisecond):
 			}
 		}
@@ -3585,7 +4325,8 @@ func (e *Engine) validateBrowserNavigationURL(ctx context.Context, rawURL string
 	if u == "" {
 		return "", fmt.Errorf("url 不能为空")
 	}
-	if !strings.HasPrefix(u, "http://") && !strings.HasPrefix(u, "https://") {
+	lower := strings.ToLower(u)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
 		if strings.Contains(u, "://") {
 			return "", fmt.Errorf("仅支持 http/https 网页链接")
 		}
@@ -3595,7 +4336,8 @@ func (e *Engine) validateBrowserNavigationURL(ctx context.Context, rawURL string
 	if err != nil || parsed.Host == "" {
 		return "", fmt.Errorf("无效网址: %q", rawURL)
 	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
 		return "", fmt.Errorf("禁止访问非 http/https 协议: %s", parsed.Scheme)
 	}
 	if mgr := e.peekBrowserManager(); mgr != nil && mgr.allowLoopbackForTest && isLoopbackHostname(parsed.Hostname()) {
@@ -3616,7 +4358,7 @@ func (e *Engine) saveBase64PNGToUploads(b64 string) string {
 	if err != nil || len(raw) == 0 {
 		return ""
 	}
-	fname := fmt.Sprintf("browser_%d.png", time.Now().UnixMilli())
+	fname := e.store.NextID("browser") + ".png"
 	shotPath := filepath.Join(e.store.UploadsDir(), fname)
 	if err := os.WriteFile(shotPath, raw, 0o600); err != nil {
 		return ""

@@ -189,4 +189,75 @@ class DeepAuditAndroidFixesTest {
         assertEquals("规划二", sanitized.messages[3].processSteps.single().title)
         assertNull(sanitized.messages[3].approvalCard)
     }
+
+    @Test
+    fun thinkingChunkAndBotThinkingChunkSupportTextReplace() {
+        val sess = AppStore.sessions.first()
+        val si = AppStore.sessions.indexOfFirst { it.id == sess.id }
+        val msgId = "msg_think_replace_1"
+        AppStore.sessions[si].messages.add(
+            ChatMessage(id = msgId, isUser = false, text = "", timestamp = "刚刚"),
+        )
+        AppStore.applyRemoteDelta(
+            MiloWireCodec.decodeDelta(
+                JSONObject("""{"rev":901,"kind":"thinkingChunk","sessionId":"${sess.id}","messageId":"$msgId","textAppend":"旧思考片段"}"""),
+            ),
+        )
+        AppStore.applyRemoteDelta(
+            MiloWireCodec.decodeDelta(
+                JSONObject("""{"rev":902,"kind":"thinkingChunk","sessionId":"${sess.id}","messageId":"$msgId","textReplace":"清洗后完整思考"}"""),
+            ),
+        )
+        AppStore.applyRemoteDelta(
+            MiloWireCodec.decodeDelta(
+                JSONObject("""{"rev":903,"kind":"thinkingChunk","sessionId":"${sess.id}","messageId":"$msgId","textAppend":"·追加"}"""),
+            ),
+        )
+        val updatedMsg = AppStore.sessions.first { it.id == sess.id }.messages.first { it.id == msgId }
+        assertEquals("清洗后完整思考·追加", updatedMsg.thinkingText)
+
+        val botConv = AppStore.botConversations.first()
+        val bubId = "bub_think_replace_1"
+        botConv.messages.add(
+            BotChatBubble(id = bubId, isFromUser = false, text = "", timestamp = "刚刚", deliveryStatus = BotDeliveryStatus.REPLYING),
+        )
+        AppStore.applyRemoteDelta(
+            MiloWireCodec.decodeDelta(
+                JSONObject("""{"rev":904,"kind":"botThinkingChunk","botConvId":"${botConv.id}","bubbleId":"$bubId","textAppend":"Bot旧思考"}"""),
+            ),
+        )
+        AppStore.applyRemoteDelta(
+            MiloWireCodec.decodeDelta(
+                JSONObject("""{"rev":905,"kind":"botThinkingChunk","botConvId":"${botConv.id}","bubbleId":"$bubId","textReplace":"Bot新思考"}"""),
+            ),
+        )
+        AppStore.applyRemoteDelta(
+            MiloWireCodec.decodeDelta(
+                JSONObject("""{"rev":906,"kind":"botThinkingChunk","botConvId":"${botConv.id}","bubbleId":"$bubId","textAppend":"+后续"}"""),
+            ),
+        )
+        val updatedBub = AppStore.botConversations.first { it.id == botConv.id }.messages.first { it.id == bubId }
+        assertEquals("Bot新思考+后续", updatedBub.thinkingText)
+    }
+
+    @Test
+    fun cjkFallbackLineSpacingAndProseSpanTerminationContracts() {
+        val repoRoot = java.io.File(System.getProperty("user.dir") ?: ".").let { cwd ->
+            if (java.io.File(cwd, "app/src/main").exists()) cwd else cwd.parentFile ?: cwd
+        }
+        val uiKitSrc = java.io.File(repoRoot, "app/src/main/java/com/nexusai/app/core/UiKit.kt").readText()
+        val mdSrc = java.io.File(repoRoot, "app/src/main/java/com/nexusai/app/ui/chat/ChatMarkdownRenderer.kt").readText()
+
+        val includeFalseCount = Regex("""includeFontPadding\s*=\s*false""").findAll(uiKitSrc).count()
+        val fallbackSpacingCount = Regex("""isFallbackLineSpacing\s*=\s*true""").findAll(uiKitSrc).count()
+        assertTrue(
+            "Every includeFontPadding = false in UiKit.kt ($includeFalseCount) must pair with API 28+ isFallbackLineSpacing = true ($fallbackSpacingCount) so CJK glyphs never clip",
+            includeFalseCount > 0 && fallbackSpacingCount >= includeFalseCount,
+        )
+        assertTrue(
+            "ProseRun heading/quote AbsoluteSizeSpan must extend through paraSpanEnd so trailing newlines never collapse line metrics",
+            mdSrc.contains("AbsoluteSizeSpan(headingPx, false),\n                            blockStart,\n                            paraSpanEnd,") &&
+                mdSrc.contains("AbsoluteSizeSpan(quotePx, false),\n                            blockStart,\n                            paraSpanEnd,"),
+        )
+    }
 }

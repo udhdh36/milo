@@ -70,11 +70,14 @@ class NotificationRoutingTest {
         val origNotifyComplete = AppStore.notifyOnTaskComplete
         val origNotifyApproval = AppStore.notifyOnApprovalRequired
         val origInFg = AppStore.isAppInForeground
+        val origConnected = AppStore.isRemoteConnected
         val origDevices = AppStore.connectedDevices.toList()
         try {
             AppStore.consumePendingNotificationBanner()
             block()
         } finally {
+            AppStore.clearHostWorkspaceCacheForTests()
+            AppStore.isRemoteConnected = origConnected
             AppStore.bots.clear()
             AppStore.bots.addAll(origBots)
             AppStore.botConversations.clear()
@@ -193,6 +196,7 @@ class NotificationRoutingTest {
                 targetId = "bconv_a",
                 sideChatId = "side_1",
                 bubbleId = "b1",
+                senderId = "bot_fox",
             ),
             resolvedType = "bot",
         )
@@ -208,6 +212,7 @@ class NotificationRoutingTest {
             ),
             resolvedType = "bot",
         )
+        assertTrue(uriA.contains("senderId=bot_fox"))
         assertNotEquals("Main chat and side chat URIs must never collide", uriA, uriB)
     }
 
@@ -249,6 +254,16 @@ class NotificationRoutingTest {
         AppStore.setNotifyOnTaskComplete(true)
         AppStore.setNotifyOnApprovalRequired(true)
         AppStore.setAppForeground(true)
+
+        assertNull(AppStore.resolveChiefBotId())
+        assertFalse(AppStore.openChiefConversation())
+        AppStore.handleIncomingNotify(
+            WireNotifyEvent(
+                kind = "routine_alert", title = "Report", body = "Other bot",
+                targetType = "bot", targetId = dmFox.id, senderId = owl.id,
+            ),
+        )
+        assertNull(AppStore.consumePendingNotificationBanner())
 
         // Actively viewing Fox main chat -> Fox main chat notification is suppressed
         AppStore.openBotConversation("bconv_fox", forceScope = true)
@@ -411,6 +426,16 @@ class NotificationRoutingTest {
         assertEquals("topic_b", AppStore.botConversations.first { it.id == "bconv_grp" }.activeTopicId)
         assertEquals("bb_grp_3", AppStore.consumePendingBotJumpBubbleId("bconv_grp"))
 
+        // Never open another Bot's DM, or guess a DM when the target is still loading.
+        for (target in listOf(
+            MiloStreamService.NotificationTarget("bot", foxConv.id, senderId = chief.id, kind = "proactive_spark"),
+            MiloStreamService.NotificationTarget("bot", grpConv.id, senderId = fox.id, kind = "routine_alert"),
+            MiloStreamService.NotificationTarget("bot", "bconv_missing", senderId = fox.id, kind = "routine_alert"),
+        )) {
+            assertFalse(AppStore.openNotificationTarget(target))
+            assertEquals(grpConv.id, AppStore.activeBotConversationId)
+        }
+
         // 4. Docked Chief routes to DOCK_CHIEF_ID when pinned on Dock
         assertTrue(
             AppStore.openNotificationTarget(
@@ -455,6 +480,13 @@ class NotificationRoutingTest {
             lastTime = "刚刚",
             messages = mutableListOf(BotChatBubble(id = "bb_late_1", isFromUser = false, text = "你好", timestamp = "刚刚")),
         )
+        // The conversation can arrive before its contact. Do not open it
+        // with a recycled avatar or a different bot's detail view.
+        AppStore.botConversations.add(lateConv)
+        assertFalse(AppStore.openNotificationTarget(
+            MiloStreamService.NotificationTarget("bot", lateConv.id, senderId = lateBot.id, kind = "routine_alert"),
+        ))
+        assertNotEquals(lateConv.id, AppStore.activeBotConversationId)
         AppStore.applyRemoteSnapshot(
             WireSnapshotPayload(
                 rev = 99L,

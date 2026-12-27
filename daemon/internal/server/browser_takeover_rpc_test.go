@@ -10,6 +10,7 @@ import (
 	"milo.nexusai/daemon/internal/crypto"
 	"milo.nexusai/daemon/internal/orchestrator"
 	"milo.nexusai/daemon/internal/proto"
+	"milo.nexusai/daemon/internal/store"
 	"milo.nexusai/daemon/internal/ws"
 )
 
@@ -117,6 +118,75 @@ func TestBrowserTakeoverRPCValidationAndProactiveCard(t *testing.T) {
 	})
 	if resStop.OK == nil || !*resStop.OK {
 		t.Fatalf("expected browser.takeover.stop to succeed cleanly, err=%s", resStop.Error)
+	}
+
+	// 7. Verify bot.resolveTakeover accepts encrypted handoffValue without leaking secret plaintext into persisted chat messages.
+	sp := "bot_1"
+	srv.Store.MutateAndEmit("seedTakeoverHandoffRPC", func(d *store.DiskState) proto.DeltaPatch {
+		d.Bots = append(d.Bots, proto.BotContact{
+			ID:           "bot_1",
+			Name:         "X探长",
+			ProviderName: "Antigravity",
+			Model:        "Gemini 4 Hydrogen",
+			Permission:   "FULL_ACCESS",
+		})
+		d.BotConversations = append(d.BotConversations, proto.BotConversation{
+			ID:    "bconv_handoff_rpc",
+			BotID: "bot_1",
+			Kind:  "DIRECT",
+			Title: "Handoff Test",
+			Messages: []proto.BotChatBubble{
+				{
+					ID:             "bb_takeover_rpc",
+					IsFromUser:     false,
+					SpeakerBotID:   &sp,
+					Text:           "请完成人机验证",
+					DeliveryStatus: "REPLIED",
+					CreatedAtMs:    time.Now().UnixMilli(),
+					TakeoverCard: &proto.BotTakeoverCard{
+						ID:        "tc_rpc_1",
+						Title:     "完成验证",
+						Kind:      "BROWSER",
+						SessionID: "bot_1",
+						PageURL:   "https://app.monid.ai/access/api-keys",
+					},
+				},
+			},
+		})
+		return proto.DeltaPatch{}
+	})
+
+	secretVal := "monid_live_sk_super_secret_rpc_test_9988"
+	resResolve := srv.executeSyncRPC(proto.RpcEnvelope{
+		ID:     "req_resolve_handoff",
+		Method: "bot.resolveTakeover",
+		Params: mustJSON(map[string]any{
+			"conversationId": "bconv_handoff_rpc",
+			"bubbleId":       "bb_takeover_rpc",
+			"handoffValue":   secretVal,
+		}),
+	})
+	if resResolve.OK == nil || !*resResolve.OK {
+		t.Fatalf("expected bot.resolveTakeover with handoffValue to succeed, err=%s", resResolve.Error)
+	}
+	snap := srv.Store.Snapshot()
+	var foundConv bool
+	for _, c := range snap.BotConversations {
+		if c.ID != "bconv_handoff_rpc" {
+			continue
+		}
+		foundConv = true
+		for _, msg := range c.Messages {
+			if strings.Contains(msg.Text, secretVal) {
+				t.Fatalf("secret handoffValue leaked into chat message text: %q", msg.Text)
+			}
+			if msg.ID == "bb_takeover_rpc" && (msg.TakeoverCard == nil || !msg.TakeoverCard.IsResolved) {
+				t.Fatalf("expected TakeoverCard.IsResolved=true after bot.resolveTakeover")
+			}
+		}
+	}
+	if !foundConv {
+		t.Fatalf("expected seeded conversation bconv_handoff_rpc to exist")
 	}
 }
 

@@ -27,6 +27,10 @@ pub struct BotReadWatermark {
     #[serde(default)]
     pub last_read_bubble_id: String,
     #[serde(default)]
+    pub pending_mark_read: bool,
+    #[serde(default)]
+    pub clear_all_scopes: bool,
+    #[serde(default)]
     pub read_topic_ids: HashSet<String>,
     #[serde(default)]
     pub read_side_chat_ids: HashSet<String>,
@@ -46,6 +50,7 @@ pub struct AppState {
     // Connection state
     pub connected: bool,
     pub connection_status: String,
+    pub connection_failure_notified: bool,
     pub safety_code: Option<String>,
     pub rev: u64,
     pub host_info: HostInfo,
@@ -100,6 +105,7 @@ pub struct AppState {
     pub pending_bot_mark_reads: HashMap<String, BotMarkReadRequest>,
 
     // Pending UI toast & system theme tracking
+    pub is_window_active: bool,
     pub system_is_dark: bool,
     pub has_synced_system_dark: bool,
     pub toast_message: Option<String>,
@@ -124,6 +130,7 @@ impl AppState {
         let mut st = Self {
             connected: false,
             connection_status: t("正在连接本地守护进程…", "Connecting to local daemon…").into(),
+            connection_failure_notified: false,
             safety_code: None,
             rev: 0,
             host_info: HostInfo::default(),
@@ -185,6 +192,7 @@ impl AppState {
             #[cfg(test)]
             bot_read_watermarks: HashMap::new(),
             pending_bot_mark_reads: HashMap::new(),
+            is_window_active: true,
             system_is_dark,
             has_synced_system_dark: authoritative,
             toast_message: None,
@@ -196,6 +204,126 @@ impl AppState {
             st.reconcile_persisted_theme_with_system(system_is_dark);
         }
         st
+    }
+
+    pub fn format_not_connected_toast(&self, is_loopback: bool) -> String {
+        if !is_loopback {
+            let remote_name = self
+                .prefs
+                .remote_host_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    let h = self.host_info.name.trim();
+                    if h.is_empty() { None } else { Some(h) }
+                });
+            if let Some(name) = remote_name {
+                return if i18n::is_english() {
+                    format!("Not connected to \"{name}\"")
+                } else {
+                    format!("未连接到「{name}」")
+                };
+            }
+        }
+        t("未连接到本地守护进程", "Not connected to local daemon").to_string()
+    }
+
+    pub fn reset_connection_failure_notice(&mut self) {
+        self.connection_failure_notified = false;
+    }
+
+    pub fn take_connection_failure_toast(&mut self, is_loopback: bool) -> Option<String> {
+        if self.connected || self.connection_failure_notified {
+            return None;
+        }
+        self.connection_failure_notified = true;
+        Some(self.format_not_connected_toast(is_loopback))
+    }
+
+    pub fn is_provider_enabled(&self, provider: &str) -> bool {
+        self.provider_subscriptions
+            .iter()
+            .find(|s| s.provider == provider)
+            .map(|s| s.is_enabled)
+            .unwrap_or(true)
+    }
+
+    pub fn is_provider_configured(&self, provider: &str) -> bool {
+        if let Some(cfg) = self.provider_configs.get(provider) {
+            if cfg.has_api_key
+                || cfg
+                    .base_url
+                    .as_deref()
+                    .map(|u| !u.trim().is_empty())
+                    .unwrap_or(false)
+                || !cfg.custom_models.is_empty()
+            {
+                return true;
+            }
+        }
+        self.provider_subscriptions.iter().any(|sub| {
+            sub.provider == provider
+                && (sub.authenticated
+                    || sub.has_api_key
+                    || sub
+                        .base_url
+                        .as_deref()
+                        .map(|u| !u.trim().is_empty())
+                        .unwrap_or(false))
+        })
+    }
+
+    /// Configured & enabled providers shown in the model selector popover (1:1 parity with Android & macOS).
+    pub fn configured_providers_for_selector(&self, active_provider: Option<&str>) -> Vec<String> {
+        let defaults = ["Claude", "ChatGPT", "Antigravity", "DeepSeek"];
+        let mut all: Vec<String> = defaults.iter().map(|s| (*s).to_string()).collect();
+        for sub in &self.provider_subscriptions {
+            if !sub.provider.trim().is_empty() && !all.contains(&sub.provider) {
+                all.push(sub.provider.clone());
+            }
+        }
+        for opt in &self.model_catalog {
+            if !opt.provider.trim().is_empty() && !all.contains(&opt.provider) {
+                all.push(opt.provider.clone());
+            }
+        }
+
+        let configured: Vec<String> = all
+            .iter()
+            .filter(|p| self.is_provider_configured(p))
+            .cloned()
+            .collect();
+        let mut result: Vec<String> = if configured.is_empty() {
+            let enabled_defaults: Vec<String> = defaults
+                .iter()
+                .filter(|p| self.is_provider_enabled(p))
+                .map(|s| (*s).to_string())
+                .collect();
+            if enabled_defaults.is_empty() {
+                defaults.iter().map(|s| (*s).to_string()).collect()
+            } else {
+                enabled_defaults
+            }
+        } else {
+            let enabled_cfg: Vec<String> = configured
+                .iter()
+                .filter(|p| self.is_provider_enabled(p))
+                .cloned()
+                .collect();
+            if enabled_cfg.is_empty() {
+                configured
+            } else {
+                enabled_cfg
+            }
+        };
+
+        if let Some(active) = active_provider.map(str::trim).filter(|s| !s.is_empty()) {
+            if !result.iter().any(|p| p == active) && all.iter().any(|p| p == active) {
+                result.push(active.to_string());
+            }
+        }
+        result
     }
 
     pub fn has_uploading_attachments(list: &[Attachment]) -> bool {
@@ -233,7 +361,8 @@ impl AppState {
     }
 
     pub fn is_bot_conv_actively_viewed(&self, conv_id: &str) -> bool {
-        self.active_dock == ActiveDock::Bot
+        self.is_window_active
+            && self.active_dock == ActiveDock::Bot
             && self.bot_view_mode == BotViewMode::Chat
             && self.active_bot_conv_id.as_deref() == Some(conv_id)
     }
@@ -267,10 +396,25 @@ impl AppState {
     }
 
     pub fn is_session_actively_viewed(&self, session_id: &str) -> bool {
-        !session_id.is_empty()
+        self.is_window_active
+            && !session_id.is_empty()
             && self.active_dock == ActiveDock::Chat
             && self.chat_sub_page == ChatSubPage::Chat
             && self.active_session_id == session_id
+    }
+
+    // Missing targets can arrive on the next sync. A known target with a
+    // conflicting sender must never redirect to that sender's first DM.
+    pub fn bot_notify_target(&self, note: &NotifyEvent) -> Result<Option<&BotConversation>, ()> {
+        let Some(c) = self.bot_conversations.iter().find(|c| c.id == note.target_id.trim()) else {
+            return Ok(None);
+        };
+        let valid = if c.kind.eq_ignore_ascii_case("GROUP") {
+            !matches!(note.kind.as_str(), "proactive_spark" | "proactive_status" | "routine_alert")
+        } else {
+            note.sender_id.is_empty() || c.bot_id == note.sender_id
+        };
+        if valid { Ok(Some(c)) } else { Err(()) }
     }
 
     pub fn infer_notify_target_type(&self, note: &NotifyEvent) -> &'static str {
@@ -355,7 +499,7 @@ impl AppState {
         body.to_string()
     }
 
-    fn watermark_storage_key(&self, conv_id: &str) -> String {
+    pub fn watermark_storage_key(&self, conv_id: &str) -> String {
         let sid = self.host_info.server_id.trim();
         if sid.is_empty() {
             conv_id.to_string()
@@ -371,10 +515,33 @@ impl AppState {
         side_chat_id: Option<&str>,
         clear_all_scopes: bool,
     ) {
+        self.record_bot_read_watermark_with_pending(
+            conv,
+            topic_id,
+            side_chat_id,
+            clear_all_scopes,
+            true,
+        );
+    }
+
+    pub fn record_bot_read_watermark_with_pending(
+        &mut self,
+        conv: &BotConversation,
+        topic_id: Option<&str>,
+        side_chat_id: Option<&str>,
+        clear_all_scopes: bool,
+        pending_mark_read: bool,
+    ) {
         let latest = latest_bot_conv_bubble_id(conv);
         let key = self.watermark_storage_key(&conv.id);
         let entry = self.bot_read_watermarks.entry(key).or_default();
         let mut dirty = false;
+        let prev_bubble = entry.last_read_bubble_id.clone();
+        let next_bubble = if !latest.is_empty() {
+            latest.clone()
+        } else {
+            prev_bubble.clone()
+        };
         if conv.read_seq > entry.read_seq {
             entry.read_seq = conv.read_seq;
             dirty = true;
@@ -383,7 +550,18 @@ impl AppState {
             entry.last_read_bubble_id = latest;
             dirty = true;
         }
+        let keep_pending =
+            entry.pending_mark_read && (prev_bubble.is_empty() || prev_bubble == next_bubble);
+        let next_pending = pending_mark_read || keep_pending;
+        if entry.pending_mark_read != next_pending {
+            entry.pending_mark_read = next_pending;
+            dirty = true;
+        }
         if clear_all_scopes {
+            if !entry.clear_all_scopes {
+                entry.clear_all_scopes = true;
+                dirty = true;
+            }
             for t in &conv.topics {
                 if entry.read_topic_ids.insert(t.id.clone()) {
                     dirty = true;
@@ -395,7 +573,14 @@ impl AppState {
                 }
             }
         } else {
-            if let Some(tid) = topic_id.or(conv.active_topic_id.as_deref()) {
+            let fallback_topic = if conv.kind.eq_ignore_ascii_case("GROUP") {
+                topic_id
+                    .or(conv.active_topic_id.as_deref())
+                    .or_else(|| conv.topics.first().map(|t| t.id.as_str()))
+            } else {
+                topic_id.or(conv.active_topic_id.as_deref())
+            };
+            if let Some(tid) = fallback_topic {
                 if !tid.is_empty() && entry.read_topic_ids.insert(tid.to_string()) {
                     dirty = true;
                 }
@@ -410,6 +595,115 @@ impl AppState {
             #[cfg(not(test))]
             save_bot_read_watermarks(&self.bot_read_watermarks);
         }
+    }
+
+    /// Marks the currently visible foreground Bot conversation and/or Chat session read.
+    /// Returns `(ui_changed, mark_read_session_id, withdraw_notify_ids)`.
+    pub fn mark_active_visible_targets_read(&mut self) -> (bool, Option<String>, Vec<String>) {
+        let mut changed = false;
+        let mut mark_read_session_id: Option<String> = None;
+        let mut withdraw_ids: Vec<String> = Vec::new();
+
+        if let Some(cid) = self.active_bot_conv_id.clone() {
+            if self.is_bot_conv_actively_viewed(&cid) {
+                let existing_wm_bubble = self
+                    .bot_read_watermarks
+                    .get(&self.watermark_storage_key(&cid))
+                    .or_else(|| self.bot_read_watermarks.get(&cid))
+                    .map(|w| w.last_read_bubble_id.clone())
+                    .unwrap_or_default();
+                let mut cleared = false;
+                let mut watermark_advanced = false;
+                let mut snapshot: Option<(BotConversation, Option<String>, Option<String>, String)> =
+                    None;
+                if let Some(cv) = self.bot_conversations.iter_mut().find(|x| x.id == cid) {
+                    if cv.unread_count > 0 {
+                        cv.unread_count = 0;
+                        cleared = true;
+                    }
+                    let mut active_tid = cv.active_topic_id.clone();
+                    let active_sid = cv.active_side_chat_id.clone();
+                    if cv.kind.eq_ignore_ascii_case("GROUP") {
+                        let target_tp = if let Some(ref tid) = active_tid {
+                            cv.topics.iter_mut().find(|t| &t.id == tid)
+                        } else {
+                            cv.topics.first_mut()
+                        };
+                        if let Some(tp) = target_tp {
+                            active_tid = Some(tp.id.clone());
+                            if tp.has_unread {
+                                tp.has_unread = false;
+                                cleared = true;
+                            }
+                        }
+                    } else if let Some(ref sid) = active_sid {
+                        if let Some(sc) = cv.side_chats.iter_mut().find(|s| &s.id == sid) {
+                            if sc.has_unread {
+                                sc.has_unread = false;
+                                cleared = true;
+                            }
+                        }
+                    }
+                    let latest_id = latest_bot_conv_bubble_id(cv);
+                    if !latest_id.is_empty() {
+                        if cv.last_read_bubble_id != latest_id || existing_wm_bubble != latest_id {
+                            watermark_advanced = true;
+                        }
+                        cv.last_read_bubble_id = latest_id;
+                    }
+                    let notif_id = Self::build_notify_id(
+                        "bot",
+                        &cid,
+                        if cv.kind.eq_ignore_ascii_case("GROUP") {
+                            active_tid.as_deref().unwrap_or("")
+                        } else {
+                            ""
+                        },
+                        if !cv.kind.eq_ignore_ascii_case("GROUP") {
+                            active_sid.as_deref().unwrap_or("")
+                        } else {
+                            ""
+                        },
+                    );
+                    snapshot = Some((cv.clone(), active_tid, active_sid, notif_id));
+                }
+                if let Some((cv_snap, tid, sid, notif_id)) = snapshot {
+                    if cleared || watermark_advanced {
+                        self.record_bot_read_watermark_with_pending(
+                            &cv_snap,
+                            tid.as_deref(),
+                            sid.as_deref(),
+                            false,
+                            true,
+                        );
+                        self.queue_bot_mark_read(BotMarkReadRequest {
+                            conversation_id: cid,
+                            topic_id: tid,
+                            side_chat_id: sid,
+                            clear_all_scopes: false,
+                        });
+                        withdraw_ids.push(notif_id);
+                        if cleared {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        let active_sid = self.active_session_id.clone();
+        if self.is_session_actively_viewed(&active_sid) {
+            if let Some(sess) = self.sessions.iter_mut().find(|s| s.id == active_sid) {
+                if !sess.is_running && sess.has_unread_completion {
+                    sess.has_unread_completion = false;
+                    mark_read_session_id = Some(active_sid.clone());
+                    withdraw_ids.push(Self::build_notify_id("session", &active_sid, "", ""));
+                    changed = true;
+                }
+            }
+        }
+
+        (changed, mark_read_session_id, withdraw_ids)
     }
 
     pub fn clear_bot_read_watermark(&mut self, conv_id: &str) {
@@ -445,98 +739,225 @@ impl AppState {
     }
 
     fn reconcile_incoming_bot_conv(&mut self, conv: &mut BotConversation) {
+        for m in &mut conv.messages {
+            if !m.is_from_user && !m.is_context_reset_marker && m.text.len() > 2_048 {
+                m.text = crate::markdown::sanitize_runaway_markdown_urls(&m.text);
+            }
+        }
+        for tp in &mut conv.topics {
+            for m in &mut tp.messages {
+                if !m.is_from_user && !m.is_context_reset_marker && m.text.len() > 2_048 {
+                    m.text = crate::markdown::sanitize_runaway_markdown_urls(&m.text);
+                }
+            }
+        }
+        for sc in &mut conv.side_chats {
+            for m in &mut sc.messages {
+                if !m.is_from_user && !m.is_context_reset_marker && m.text.len() > 2_048 {
+                    m.text = crate::markdown::sanitize_runaway_markdown_urls(&m.text);
+                }
+            }
+        }
         conv.clear_group_session_overrides();
         if conv.unread_count < 0 {
             conv.unread_count = 0;
         }
+        let raw_incoming_unread = conv.unread_count;
+        let raw_unread_topic_ids: HashSet<String> = conv
+            .topics
+            .iter()
+            .filter(|t| t.has_unread)
+            .map(|t| t.id.clone())
+            .collect();
+        let raw_unread_side_ids: HashSet<String> = conv
+            .side_chats
+            .iter()
+            .filter(|s| s.has_unread)
+            .map(|s| s.id.clone())
+            .collect();
         let latest_id = latest_bot_conv_bubble_id(conv);
+        let mut should_sync_mark_read = false;
+        let mut sync_topic_id: Option<String> = None;
+        let mut sync_side_chat_id: Option<String> = None;
+        let mut sync_clear_all = false;
+        let mut cleared_fg = false;
+        let mut suppressed_self = false;
+
+        // 1. Actively viewed Bot conversation in foreground must clear unread immediately.
         if self.is_bot_conv_actively_viewed(&conv.id) {
-            let mut cleared = false;
             if conv.unread_count > 0 {
                 conv.unread_count = 0;
-                cleared = true;
+                cleared_fg = true;
             }
-            if let Some(ref tid) = conv.active_topic_id {
-                if let Some(tp) = conv.topics.iter_mut().find(|t| &t.id == tid) {
+            if conv.kind.eq_ignore_ascii_case("GROUP") {
+                let target_tp = if let Some(ref tid) = conv.active_topic_id {
+                    conv.topics.iter_mut().find(|t| &t.id == tid)
+                } else {
+                    conv.topics.first_mut()
+                };
+                if let Some(tp) = target_tp {
                     if tp.has_unread {
                         tp.has_unread = false;
-                        cleared = true;
+                        sync_topic_id = Some(tp.id.clone());
+                        cleared_fg = true;
                     }
                 }
-            }
-            if let Some(ref sid) = conv.active_side_chat_id {
+            } else if let Some(ref sid) = conv.active_side_chat_id {
                 if let Some(sc) = conv.side_chats.iter_mut().find(|s| &s.id == sid) {
                     if sc.has_unread {
                         sc.has_unread = false;
-                        cleared = true;
+                        sync_side_chat_id = Some(sid.clone());
+                        cleared_fg = true;
                     }
                 }
             }
-            self.record_bot_read_watermark(conv, None, None, false);
-            if cleared {
+            let fg_tid = if conv.kind.eq_ignore_ascii_case("GROUP") {
+                sync_topic_id
+                    .clone()
+                    .or_else(|| conv.active_topic_id.clone())
+                    .or_else(|| conv.topics.first().map(|t| t.id.clone()))
+            } else {
+                None
+            };
+            let fg_sid = if !conv.kind.eq_ignore_ascii_case("GROUP") {
+                conv.active_side_chat_id.clone()
+            } else {
+                None
+            };
+            if cleared_fg {
+                if !latest_id.is_empty() {
+                    conv.last_read_bubble_id = latest_id.clone();
+                }
+                self.record_bot_read_watermark_with_pending(
+                    conv,
+                    fg_tid.as_deref(),
+                    fg_sid.as_deref(),
+                    false,
+                    true,
+                );
                 self.queue_bot_mark_read(BotMarkReadRequest {
                     conversation_id: conv.id.clone(),
-                    topic_id: conv.active_topic_id.clone(),
-                    side_chat_id: conv.active_side_chat_id.clone(),
+                    topic_id: sync_topic_id.or(fg_tid),
+                    side_chat_id: sync_side_chat_id.or(fg_sid),
                     clear_all_scopes: false,
                 });
+                return;
+            } else if !latest_id.is_empty() {
+                let wm_key = self.watermark_storage_key(&conv.id);
+                let prev_bubble = self
+                    .bot_read_watermarks
+                    .get(&wm_key)
+                    .or_else(|| self.bot_read_watermarks.get(&conv.id))
+                    .map(|w| w.last_read_bubble_id.as_str())
+                    .unwrap_or("");
+                if prev_bubble != latest_id {
+                    conv.last_read_bubble_id = latest_id.clone();
+                    self.record_bot_read_watermark_with_pending(
+                        conv,
+                        fg_tid.as_deref(),
+                        fg_sid.as_deref(),
+                        false,
+                        false,
+                    );
+                }
             }
-            return;
         }
 
+        // 2. Self-inconsistent stale snapshot where lastReadBubbleId already matches latest bubble.
+        if !conv.last_read_bubble_id.is_empty()
+            && conv.last_read_bubble_id == latest_id
+            && conv.unread_count > 0
+        {
+            conv.unread_count = 0;
+            suppressed_self = true;
+            should_sync_mark_read = true;
+        }
+
+        // 3. Persistent local read watermark blocks stale unread resurrection across reconnects & restarts.
         let wm_key = self.watermark_storage_key(&conv.id);
-        if let Some(wm) = self
+        let existing_wm = self
             .bot_read_watermarks
             .get(&wm_key)
             .or_else(|| self.bot_read_watermarks.get(&conv.id))
-            .cloned()
-        {
-            let explicit_unread =
-                conv.read_seq > wm.read_seq && conv.last_read_bubble_id.is_empty();
-            if !explicit_unread {
-                let same_bubble = !latest_id.is_empty() && wm.last_read_bubble_id == latest_id;
+            .cloned();
+        if let Some(wm) = existing_wm {
+            let no_new_bubble = latest_id.is_empty() || wm.last_read_bubble_id == latest_id;
+            let explicit_unread = conv.unread_count > 0
+                && conv.read_seq > wm.read_seq
+                && conv.last_read_bubble_id.is_empty()
+                && !wm.pending_mark_read;
+            if explicit_unread {
+                self.clear_bot_read_watermark(&conv.id);
+            } else {
                 let older_seq = conv.read_seq <= wm.read_seq;
                 let mut suppressed = false;
-                if conv.unread_count > 0 && (same_bubble || older_seq) {
+                if conv.unread_count > 0
+                    && no_new_bubble
+                    && (wm.pending_mark_read || older_seq || !conv.last_read_bubble_id.is_empty())
+                {
                     conv.unread_count = 0;
                     suppressed = true;
                 }
-                if older_seq {
+                if no_new_bubble && (wm.pending_mark_read || older_seq) {
                     for tp in &mut conv.topics {
-                        if tp.has_unread && wm.read_topic_ids.contains(&tp.id) {
+                        if tp.has_unread
+                            && (wm.clear_all_scopes || wm.read_topic_ids.contains(&tp.id))
+                        {
                             tp.has_unread = false;
                             suppressed = true;
                         }
                     }
                     for sc in &mut conv.side_chats {
-                        if sc.has_unread && wm.read_side_chat_ids.contains(&sc.id) {
+                        if sc.has_unread
+                            && (wm.clear_all_scopes || wm.read_side_chat_ids.contains(&sc.id))
+                        {
                             sc.has_unread = false;
                             suppressed = true;
                         }
                     }
                 }
                 if suppressed {
-                    self.queue_bot_mark_read(BotMarkReadRequest {
-                        conversation_id: conv.id.clone(),
-                        topic_id: None,
-                        side_chat_id: None,
-                        clear_all_scopes: false,
-                    });
-                    return;
+                    if !latest_id.is_empty() {
+                        conv.last_read_bubble_id = latest_id.clone();
+                    }
+                    should_sync_mark_read = true;
+                    if wm.clear_all_scopes {
+                        sync_clear_all = true;
+                    }
+                } else if !suppressed_self
+                    && raw_incoming_unread == 0
+                    && conv.read_seq >= wm.read_seq
+                    && raw_unread_topic_ids
+                        .iter()
+                        .all(|id| !wm.clear_all_scopes && !wm.read_topic_ids.contains(id))
+                    && raw_unread_side_ids
+                        .iter()
+                        .all(|id| !wm.clear_all_scopes && !wm.read_side_chat_ids.contains(id))
+                {
+                    let next_seq = wm.read_seq.max(conv.read_seq);
+                    if wm.pending_mark_read || next_seq != wm.read_seq {
+                        let target_key = if self.bot_read_watermarks.contains_key(&wm_key) {
+                            wm_key
+                        } else {
+                            conv.id.clone()
+                        };
+                        if let Some(entry) = self.bot_read_watermarks.get_mut(&target_key) {
+                            entry.read_seq = next_seq;
+                            entry.pending_mark_read = false;
+                            #[cfg(not(test))]
+                            save_bot_read_watermarks(&self.bot_read_watermarks);
+                        }
+                    }
                 }
             }
         }
 
-        if !conv.last_read_bubble_id.is_empty()
-            && conv.last_read_bubble_id == latest_id
-            && conv.unread_count > 0
-        {
-            conv.unread_count = 0;
+        if should_sync_mark_read {
             self.queue_bot_mark_read(BotMarkReadRequest {
                 conversation_id: conv.id.clone(),
-                topic_id: None,
-                side_chat_id: None,
-                clear_all_scopes: false,
+                topic_id: sync_topic_id,
+                side_chat_id: sync_side_chat_id,
+                clear_all_scopes: sync_clear_all,
             });
         }
     }
@@ -691,6 +1112,11 @@ impl AppState {
         let now_ms = chrono::Utc::now().timestamp_millis();
         self.sessions = snap.sessions;
         for s in &mut self.sessions {
+            for m in &mut s.messages {
+                if !m.is_user && m.text.len() > 2_048 {
+                    m.text = crate::markdown::sanitize_runaway_markdown_urls(&m.text);
+                }
+            }
             s.draft_text = prev_drafts.get(&s.id).cloned().unwrap_or_default();
             if s.updated_at_ms <= 0 {
                 let backfilled = resolve_session_updated_at_ms(s, now_ms);
@@ -701,10 +1127,9 @@ impl AppState {
         }
 
         self.bots = snap.bots;
-        let prev_convs: HashMap<String, BotConversation> = self
-            .bot_conversations
-            .iter()
-            .map(|c| (c.id.clone(), c.clone()))
+        let prev_convs: HashMap<String, BotConversation> = std::mem::take(&mut self.bot_conversations)
+            .into_iter()
+            .map(|c| (c.id.clone(), c))
             .collect();
         let mut incoming_convs = snap.bot_conversations;
         for c in &mut incoming_convs {
@@ -981,14 +1406,14 @@ impl AppState {
                         if let Some(ls) = delta.live_status_text {
                             conv.live_status_text = ls;
                         }
-                        if delta.live_emoji.is_some() {
-                            conv.live_emoji = delta.live_emoji;
+                        if let Some(em) = delta.live_emoji {
+                            conv.live_emoji = if em.is_empty() { None } else { Some(em) };
                         }
-                        if delta.live_action.is_some() {
-                            conv.live_action = delta.live_action;
+                        if let Some(act) = delta.live_action {
+                            conv.live_action = if act.is_empty() { None } else { Some(act) };
                         }
-                        if delta.live_eye.is_some() {
-                            conv.live_eye = delta.live_eye;
+                        if let Some(eye) = delta.live_eye {
+                            conv.live_eye = if eye.is_empty() { None } else { Some(eye) };
                         }
                         if let Some(bid) = &delta.bubble_id {
                             let act = delta.activity_label.unwrap_or_default();
@@ -1175,8 +1600,17 @@ impl AppState {
                 }) {
                     subagent_of_active_touched = true;
                 }
-                self.sessions.retain(|s| {
-                    s.id != del_sid && s.parent_session_id.as_deref() != Some(del_sid.as_str())
+                self.sessions.retain_mut(|s| {
+                    if s.id == del_sid {
+                        return false;
+                    }
+                    if s.parent_session_id.as_deref() == Some(del_sid.as_str()) {
+                        if !s.is_locked {
+                            return false;
+                        }
+                        s.parent_session_id = None;
+                    }
+                    true
                 });
                 if self.active_session_id == del_sid
                     || !self.sessions.iter().any(|s| s.id == self.active_session_id)
@@ -1283,13 +1717,7 @@ impl AppState {
         }
         if let Some(del_bid) = delta.deleted_bot_id {
             if !del_bid.is_empty() {
-                self.bots.retain(|b| b.id != del_bid);
-                if self.viewing_bot_profile_id.as_deref() == Some(del_bid.as_str()) {
-                    self.viewing_bot_profile_id = None;
-                    if self.bot_view_mode == BotViewMode::Profile {
-                        self.bot_view_mode = BotViewMode::Chat;
-                    }
-                }
+                self.delete_bot_local(&del_bid);
                 if self.active_dock == ActiveDock::Bot {
                     dirty.insert(DirtyFlags::SIDEBAR);
                     dirty.insert(DirtyFlags::ACTIVE_BOT_CHROME);
@@ -1595,15 +2023,45 @@ impl AppState {
         ]
     }
 
-    fn search_bot_conv_title(&self, conv: &BotConversation) -> String {
+    pub fn conversation_display_name(&self, conv: &BotConversation) -> String {
+        let primary = self.bots.iter().find(|b| b.id == conv.bot_id);
         let trimmed = conv.title.trim();
+        if conv.kind.eq_ignore_ascii_case("GROUP") {
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+            let lead = primary
+                .map(|b| b.name.as_str())
+                .filter(|n| !n.is_empty())
+                .unwrap_or("多联系人");
+            return format!("{lead} 协同群");
+        }
+        let multi_for_same = self
+            .bot_conversations
+            .iter()
+            .filter(|c| !c.kind.eq_ignore_ascii_case("GROUP") && c.bot_id == conv.bot_id)
+            .count()
+            > 1;
+        if (conv.has_custom_title || multi_for_same) && !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+        if let Some(bot) = primary {
+            let bot_name = bot.name.trim();
+            if !bot_name.is_empty() {
+                return bot_name.to_string();
+            }
+        }
+        if !conv.has_custom_title && (trimmed == "幕僚长总控" || trimmed == "幕僚长 · 总控") {
+            return "幕僚长".to_string();
+        }
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
-        if let Some(bot) = self.bots.iter().find(|b| b.id == conv.bot_id) {
-            return bot.name.clone();
-        }
         t("Bot 对话", "Bot Chat").to_string()
+    }
+
+    fn search_bot_conv_title(&self, conv: &BotConversation) -> String {
+        self.conversation_display_name(conv)
     }
 
     pub fn search_workspace(
@@ -2287,6 +2745,10 @@ impl AppState {
         out
     }
 
+    pub fn can_remove_history(&self, id: &str) -> bool {
+        self.sessions.iter().any(|s| s.id == id && !s.is_locked)
+    }
+
     pub fn active_session(&self) -> Option<&ChatSession> {
         self.sessions
             .iter()
@@ -2310,6 +2772,49 @@ impl AppState {
         self.bots.iter().find(|b| b.id == id)
     }
 
+    pub fn delete_bot_local(&mut self, bot_id: &str) {
+        if bot_id.trim().is_empty() {
+            return;
+        }
+        self.bots.retain(|b| b.id != bot_id);
+        for peer in &mut self.bots {
+            peer.authorized_peer_ids.retain(|pid| pid != bot_id);
+        }
+        let mut removed_conv_ids = Vec::new();
+        self.bot_conversations.retain_mut(|c| {
+            if !c.kind.eq_ignore_ascii_case("GROUP") {
+                if c.bot_id == bot_id {
+                    removed_conv_ids.push(c.id.clone());
+                    return false;
+                }
+                return true;
+            }
+            c.member_bot_ids.retain(|mid| mid != bot_id);
+            if c.member_bot_ids.is_empty() {
+                removed_conv_ids.push(c.id.clone());
+                return false;
+            }
+            if c.bot_id == bot_id {
+                c.bot_id = c.member_bot_ids[0].clone();
+            }
+            true
+        });
+        for cid in &removed_conv_ids {
+            self.clear_bot_read_watermark(cid);
+        }
+        if self.viewing_bot_profile_id.as_deref() == Some(bot_id) {
+            self.viewing_bot_profile_id = None;
+            if self.bot_view_mode == BotViewMode::Profile {
+                self.bot_view_mode = BotViewMode::Chat;
+            }
+        }
+        if let Some(ref active_cid) = self.active_bot_conv_id {
+            if !self.bot_conversations.iter().any(|c| &c.id == active_cid) {
+                self.active_bot_conv_id = self.bot_conversations.first().map(|c| c.id.clone());
+            }
+        }
+    }
+
     pub fn active_bot_conv(&self) -> Option<&BotConversation> {
         if let Some(ref cid) = self.active_bot_conv_id {
             if let Some(c) = self.bot_conversations.iter().find(|c| &c.id == cid) {
@@ -2328,7 +2833,6 @@ impl AppState {
                     .iter()
                     .find(|b| b.role_kind.eq_ignore_ascii_case("DISPATCHER"))
             })
-            .or_else(|| self.bots.first())
     }
 
     pub fn chief_avatar_style_and_color(&self) -> (String, String) {
@@ -2350,36 +2854,11 @@ impl AppState {
     }
 
     pub fn resolve_chief_conv_id(&self) -> Option<String> {
-        let chief_bot_id = self
-            .bots
-            .iter()
-            .find(|b| b.id == "bot_chief")
-            .or_else(|| {
-                self.bots
-                    .iter()
-                    .find(|b| b.role_kind.eq_ignore_ascii_case("DISPATCHER"))
-            })
-            .map(|b| b.id.as_str());
-        if let Some(bid) = chief_bot_id {
-            if let Some(c) = self
-                .bot_conversations
-                .iter()
-                .find(|c| c.bot_id == bid && c.kind.eq_ignore_ascii_case("DISPATCHER"))
-            {
-                return Some(c.id.clone());
-            }
-            if let Some(c) = self
-                .bot_conversations
-                .iter()
-                .find(|c| c.bot_id == bid && !c.kind.eq_ignore_ascii_case("GROUP"))
-            {
-                return Some(c.id.clone());
-            }
-        }
+        let chief = self.resolve_chief_bot()?;
         self.bot_conversations
             .iter()
-            .find(|c| c.kind.eq_ignore_ascii_case("DISPATCHER"))
-            .or_else(|| self.bot_conversations.first())
+            .filter(|c| c.bot_id == chief.id && !c.kind.eq_ignore_ascii_case("GROUP"))
+            .min_by_key(|c| !c.kind.eq_ignore_ascii_case("DISPATCHER"))
             .map(|c| c.id.clone())
     }
 
@@ -2566,7 +3045,11 @@ fn upsert_process_step(steps: &mut Vec<BotProcessStep>, step: BotProcessStep) {
                 if !step.status.is_empty() {
                     existing.status = step.status;
                 }
-                if !step.tool_kind.is_empty() {
+                if !step.tool_kind.is_empty()
+                    && (existing.tool_kind.is_empty()
+                        || existing.tool_kind.eq_ignore_ascii_case("tool")
+                        || !step.tool_kind.eq_ignore_ascii_case("tool"))
+                {
                     existing.tool_kind = step.tool_kind;
                 }
                 if !step.tool_name.is_empty() {
@@ -2612,11 +3095,21 @@ pub fn resolve_streaming_assistant_id(sess: &ChatSession) -> Option<&str> {
 
 pub fn effective_tool_kind(step: &BotProcessStep) -> &str {
     let raw = step.tool_kind.trim();
-    if !raw.is_empty() {
+    if !raw.is_empty() && !raw.eq_ignore_ascii_case("tool") {
         return raw;
     }
-    let n = step.tool_name.trim().to_ascii_lowercase();
-    let t = step.title.trim().to_ascii_lowercase();
+    let raw_title = step.title.trim();
+    let fallback_name = raw_title
+        .strip_prefix("调用工具 · ")
+        .or_else(|| raw_title.strip_prefix("内置工具 · "))
+        .unwrap_or("")
+        .trim();
+    let n = if step.tool_name.trim().is_empty() {
+        fallback_name.to_ascii_lowercase()
+    } else {
+        step.tool_name.trim().to_ascii_lowercase()
+    };
+    let t = raw_title.to_ascii_lowercase();
     let c = step.command.trim().to_ascii_lowercase();
     if n == "todowrite" || n == "todo_write" || t.contains("执行计划") {
         return "plan";
@@ -2733,9 +3226,34 @@ pub fn effective_step_status(step: &BotProcessStep, parent_is_streaming: bool) -
     }
 }
 
+pub fn sanitize_single_line_step_title(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut first_line = String::new();
+    for seg in trimmed.split(['\n', '\r']) {
+        let collapsed = seg.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            first_line = collapsed;
+            break;
+        }
+    }
+    if first_line.is_empty() {
+        first_line = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    }
+    if max_chars > 1 && first_line.chars().count() > max_chars {
+        let clipped: String = first_line.chars().take(max_chars - 1).collect();
+        format!("{}…", clipped.trim_end())
+    } else {
+        first_line
+    }
+}
+
 pub fn step_action_title(step: &BotProcessStep) -> String {
     let kind = effective_tool_kind(step);
-    let raw = step.title.trim();
+    let raw_owned = sanitize_single_line_step_title(&step.title, 96);
+    let raw = raw_owned.as_str();
     let is_generic = raw.is_empty()
         || raw.starts_with("调用工具 · ")
         || raw.starts_with("内置工具 · ")
@@ -2814,12 +3332,42 @@ fn extract_mcp_server_label(raw: &str) -> String {
         .join(" ")
 }
 
+pub fn clean_shell_command_preview(raw: &str) -> String {
+    let mut s = raw
+        .replace(['\r', '\n'], " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if let Some(rest) = s.strip_prefix("$ ") {
+        s = rest.trim().to_string();
+    }
+    for pfx in ["run_command ", "RUN_COMMAND ", "run_shell ", "RUN_SHELL ", "Bash "] {
+        if let Some(rest) = s.strip_prefix(pfx) {
+            s = rest.trim().to_string();
+            break;
+        }
+    }
+    if matches!(
+        s.to_ascii_lowercase().as_str(),
+        "" | "bash" | "run_command" | "run_shell"
+    ) {
+        return String::new();
+    }
+    s
+}
+
 pub fn step_target_text(step: &BotProcessStep) -> String {
     let explicit = step.target.trim();
     if !explicit.is_empty() {
         return explicit.to_string();
     }
     let kind = effective_tool_kind(step);
+    if kind == "shell" {
+        return clean_shell_command_preview(&step.command)
+            .chars()
+            .take(64)
+            .collect();
+    }
     let cleaned = step.command.trim();
     if cleaned.is_empty() {
         return String::new();
@@ -3052,6 +3600,50 @@ pub fn visible_process_steps(steps: &[BotProcessStep]) -> Vec<BotProcessStep> {
         .filter(|s| !is_synthetic_thought_usage_step(s))
         .cloned()
         .collect()
+}
+
+/// Content-sensitive signature for live streaming step lists so in-place step transitions
+/// (e.g. `running -> completed`, new `output_log`, `duration_ms`, or `is_warning` at constant len)
+/// never stay trapped on the prose-only streaming fast path.
+pub fn process_steps_live_sig(steps: &[BotProcessStep]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut h = DefaultHasher::new();
+    steps.len().hash(&mut h);
+    for st in steps {
+        st.uid.hash(&mut h);
+        st.title.hash(&mut h);
+        st.command.hash(&mut h);
+        st.duration_label.hash(&mut h);
+        st.output_log.hash(&mut h);
+        st.is_warning.hash(&mut h);
+        st.status.hash(&mut h);
+        st.tool_kind.hash(&mut h);
+        st.tool_name.hash(&mut h);
+        st.target.hash(&mut h);
+        st.args_summary.len().hash(&mut h);
+        for arg in &st.args_summary {
+            arg.key.hash(&mut h);
+            arg.value.hash(&mut h);
+        }
+        st.duration_ms.hash(&mut h);
+        st.after_text_offset.hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Fast-path gate for live bot bubble chunk updates (`BotView::apply_stream_chunk`):
+/// falls back to a full bubble rebuild whenever thinking arrives before a trace label is mounted
+/// or whenever `process_steps` mutate (count or in-place status/command/output changes).
+pub fn bot_live_stream_fast_path_eligible(
+    thinking_text: &str,
+    has_think_lbl: bool,
+    steps: &[BotProcessStep],
+    expected_steps_sig: u64,
+) -> bool {
+    let needs_think_mount = !thinking_text.trim().is_empty() && !has_think_lbl;
+    let steps_unchanged = process_steps_live_sig(steps) == expected_steps_sig;
+    !needs_think_mount && steps_unchanged
 }
 
 /// Computes whether the unified top trace (thinking + leading steps) should be expanded.
@@ -3341,6 +3933,208 @@ pub fn should_scroll_to_bottom_on_refresh(
     !user_scrolled_up && was_near_bottom
 }
 
+/// Maximum fraction of the visible viewport height a user prompt may occupy to serve as
+/// the streaming turn-top anchor (matches Android `ChatScrollMath` / iOS / macOS 0.45).
+pub const MAX_USER_ANCHOR_VIEWPORT_RATIO: f64 = 0.45;
+
+/// Computes the maximum downward scroll delta (in pixels) allowed while auto-following an
+/// active streaming turn (ChatGPT / Gemini / Claude mobile & desktop parity):
+/// - Allows the current turn to rise smoothly until its top anchor reaches `top_anchor_limit`.
+/// - Once the anchor reaches (or is already above) `top_anchor_limit`, returns `0.0` so
+///   streaming output NEVER drags unread top content off-screen.
+pub fn compute_anchored_stream_follow_delta(
+    distance_from_bottom: f64,
+    anchor_top_in_viewport: Option<f64>,
+    top_anchor_limit: f64,
+) -> f64 {
+    if distance_from_bottom <= 0.5 {
+        return 0.0;
+    }
+    let Some(anchor_top) = anchor_top_in_viewport else {
+        return 0.0;
+    };
+    let available_headroom = (anchor_top - top_anchor_limit).max(0.0);
+    distance_from_bottom.min(available_headroom)
+}
+
+pub const MAX_STAGE_USER_VIEWPORT_RATIO: f64 = 0.72;
+pub const LONG_PROMPT_CONTEXT_PEEK_PX: f64 = 96.0;
+
+/// Computes dynamic trailing stage spacer height below a newly sent Chat turn so the user bubble
+/// glides smoothly to the top of the viewport and the reply pours downward with zero scroll jump,
+/// shrinking 1:1 to `0.0` once the turn fills the viewport. (Chat ONLY, never Bot.)
+pub fn compute_send_stage_spacer_height(
+    usable_viewport_height: f64,
+    active_turn_height: f64,
+    user_row_height: f64,
+) -> f64 {
+    if usable_viewport_height <= 1.0 {
+        return 0.0;
+    }
+    let safe_turn = active_turn_height.max(0.0);
+    let safe_user = user_row_height.max(0.0);
+    if safe_user <= usable_viewport_height * MAX_STAGE_USER_VIEWPORT_RATIO {
+        return (usable_viewport_height - safe_turn).max(0.0);
+    }
+    let clipped_above = (safe_user - LONG_PROMPT_CONTEXT_PEEK_PX).max(0.0);
+    let visible_turn_tail = (safe_turn - clipped_above).max(0.0);
+    (usable_viewport_height - visible_turn_tail).max(0.0)
+}
+
+/// Computes target `vadjustment` scroll Y placing a newly sent Chat user row cleanly at
+/// `top_anchor_limit` (or showing the bottom `96px` context + assistant reply for ultra-long pastes).
+pub fn compute_send_stage_target_y(
+    user_doc_min_y: f64,
+    user_row_height: f64,
+    top_anchor_limit: f64,
+    usable_viewport_height: f64,
+) -> f64 {
+    let safe_user = user_row_height.max(0.0);
+    if usable_viewport_height > 1.0 && safe_user > usable_viewport_height * MAX_STAGE_USER_VIEWPORT_RATIO {
+        return ((user_doc_min_y + safe_user - LONG_PROMPT_CONTEXT_PEEK_PX) - top_anchor_limit).max(0.0);
+    }
+    (user_doc_min_y - top_anchor_limit).max(0.0)
+}
+
+/// Resolves `(user_anchor_idx, reply_anchor_idx)` candidates for the active turn in a
+/// Chat (`is_bot_timeline = false`) or Bot (`is_bot_timeline = true`) timeline.
+/// Each entry in `items` is `(is_user, is_reset_marker)`.
+pub fn resolve_turn_anchor_indices(
+    items: &[(bool, bool)],
+    is_bot_timeline: bool,
+) -> (Option<usize>, Option<usize>) {
+    if items.is_empty() {
+        return (None, None);
+    }
+    if !is_bot_timeline {
+        let Some(asst_idx) = items
+            .iter()
+            .rposition(|&(is_user, is_reset)| !is_user && !is_reset)
+        else {
+            let user_only = items
+                .iter()
+                .rposition(|&(is_user, is_reset)| is_user && !is_reset);
+            return (user_only, None);
+        };
+        let user_idx = if asst_idx > 0 && items[asst_idx - 1].0 && !items[asst_idx - 1].1 {
+            Some(asst_idx - 1)
+        } else {
+            None
+        };
+        return (user_idx, Some(asst_idx));
+    }
+    if let Some(user_idx) = items
+        .iter()
+        .rposition(|&(is_user, is_reset)| is_user && !is_reset)
+    {
+        if user_idx + 1 < items.len() {
+            let first_reply = items[(user_idx + 1)..]
+                .iter()
+                .position(|&(_, is_reset)| !is_reset)
+                .map(|off| user_idx + 1 + off);
+            return (Some(user_idx), first_reply);
+        }
+    }
+    let fallback_reply = items.iter().rposition(|&(_, is_reset)| !is_reset);
+    (None, fallback_reply)
+}
+
+/// Selects the effective turn-top anchor row index given measured row heights.
+pub fn select_turn_anchor_index<F>(
+    items: &[(bool, bool)],
+    viewport_height: f64,
+    height_for_idx: F,
+    is_bot_timeline: bool,
+) -> Option<usize>
+where
+    F: Fn(usize) -> Option<f64>,
+{
+    let (user_idx, reply_idx) = resolve_turn_anchor_indices(items, is_bot_timeline);
+    let max_user_h = viewport_height.max(1.0) * MAX_USER_ANCHOR_VIEWPORT_RATIO;
+    if let Some(uid) = user_idx {
+        if let Some(h) = height_for_idx(uid) {
+            if h > 0.5 && h <= max_user_h {
+                return Some(uid);
+            }
+        }
+    }
+    reply_idx.or(user_idx)
+}
+
+/// Decides whether an incremental message refresh should perform a full bottom pin
+/// (cold load, explicit force scroll, user message send, or fresh empty placeholder)
+/// vs turn-top anchored stream follow.
+pub fn should_full_pin_to_bottom_on_incremental(
+    force_scroll: bool,
+    prev_message_count: usize,
+    next_message_count: usize,
+    last_is_user: bool,
+    is_fresh_empty_placeholder: bool,
+    user_scrolled_up: bool,
+) -> bool {
+    if next_message_count == 0 {
+        return false;
+    }
+    if force_scroll || prev_message_count == 0 {
+        return true;
+    }
+    let count_grew = next_message_count > prev_message_count;
+    if count_grew && last_is_user {
+        return true;
+    }
+    !user_scrolled_up && count_grew && is_fresh_empty_placeholder
+}
+
+/// Computes compensated vertical scroll `value` when the conversation `ScrolledWindow` viewport
+/// shrinks from below (`new_page < prev_page`, e.g. multi-line composer expansion or attachment strip)
+/// while the reader is at the bottom, ensuring the bottom message is never occluded while avoiding
+/// pushing short send-stage turns off the top through empty `trailing_spacer`.
+pub fn compute_viewport_shrink_scroll_y(
+    upper: f64,
+    prev_page: f64,
+    new_page: f64,
+    cur_value: f64,
+    user_scrolled_up: bool,
+    trailing_spacer: f64,
+) -> Option<f64> {
+    if user_scrolled_up || prev_page <= 1.0 || new_page <= 1.0 || upper <= new_page + 1.0 {
+        return None;
+    }
+    let shrink = prev_page - new_page;
+    if shrink <= 0.5 {
+        return None;
+    }
+    let prev_max = (upper - prev_page).max(0.0);
+    let next_max = (upper - new_page).max(0.0);
+    let spacer = trailing_spacer.max(0.0);
+    if spacer > 0.5 {
+        let real_upper = (upper - spacer).max(0.0);
+        let prev_real_max = (real_upper - prev_page).max(0.0);
+        let prev_stage_dist = (prev_max - cur_value).max(0.0);
+        let prev_real_dist = (prev_real_max - cur_value).max(0.0);
+        if prev_stage_dist > 36.0 && prev_real_dist > 36.0 {
+            return None;
+        }
+        let next_real_max = (real_upper - new_page).max(0.0);
+        let target = cur_value.max(next_real_max).clamp(0.0, next_max);
+        return if (target - cur_value).abs() > 0.5 {
+            Some(target)
+        } else {
+            None
+        };
+    }
+    let prev_dist = (prev_max - cur_value).max(0.0);
+    if prev_dist > 36.0 {
+        return None;
+    }
+    let target = (next_max - prev_dist).clamp(0.0, next_max);
+    if (target - cur_value).abs() > 0.5 {
+        Some(target)
+    } else {
+        None
+    }
+}
+
 fn update_bot_bubbles<F>(
     conv: &mut BotConversation,
     topic_id: Option<&str>,
@@ -3354,20 +4148,33 @@ fn update_bot_bubbles<F>(
         if let Some(sc) = conv.side_chats.iter_mut().find(|s| s.id == sid) {
             if let Some(b) = sc.messages.iter_mut().rev().find(|b| b.id == bubble_id) {
                 f(b);
+                return;
             }
         }
-        return;
     }
     if let Some(tid) = topic_id.filter(|s| !s.is_empty()) {
         if let Some(tp) = conv.topics.iter_mut().find(|t| t.id == tid) {
             if let Some(b) = tp.messages.iter_mut().rev().find(|b| b.id == bubble_id) {
                 f(b);
+                return;
             }
         }
-        return;
     }
     if let Some(b) = conv.messages.iter_mut().rev().find(|b| b.id == bubble_id) {
         f(b);
+        return;
+    }
+    for sc in &mut conv.side_chats {
+        if let Some(b) = sc.messages.iter_mut().rev().find(|b| b.id == bubble_id) {
+            f(b);
+            return;
+        }
+    }
+    for tp in &mut conv.topics {
+        if let Some(b) = tp.messages.iter_mut().rev().find(|b| b.id == bubble_id) {
+            f(b);
+            return;
+        }
     }
 }
 
@@ -3584,7 +4391,49 @@ pub fn latest_bot_conv_bubble_id(conv: &BotConversation) -> String {
                     continue;
                 }
             } else {
-                b.id.clone()
+                if let Some(ref tk) = b.takeover_card {
+                    if !tk.is_resolved {
+                        format!("{}:takeover:{}", b.id, tk.id)
+                    } else if let Some(ref ap) = b.approval_card {
+                        if ap.decision.is_empty() || ap.decision.eq_ignore_ascii_case("PENDING") {
+                            format!("{}:appr:{}", b.id, ap.id)
+                        } else {
+                            b.id.clone()
+                        }
+                    } else if let Some(ref q) = b.question_card {
+                        if q.selected_option
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .is_empty()
+                        {
+                            format!("{}:question:{}", b.id, q.id)
+                        } else {
+                            b.id.clone()
+                        }
+                    } else {
+                        b.id.clone()
+                    }
+                } else if let Some(ref ap) = b.approval_card {
+                    if ap.decision.is_empty() || ap.decision.eq_ignore_ascii_case("PENDING") {
+                        format!("{}:appr:{}", b.id, ap.id)
+                    } else {
+                        b.id.clone()
+                    }
+                } else if let Some(ref q) = b.question_card {
+                    if q.selected_option
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .is_empty()
+                    {
+                        format!("{}:question:{}", b.id, q.id)
+                    } else {
+                        b.id.clone()
+                    }
+                } else {
+                    b.id.clone()
+                }
             };
             if b.created_at_ms > best_ms || (b.created_at_ms == best_ms && !key.is_empty()) {
                 best_ms = b.created_at_ms;
@@ -3637,6 +4486,40 @@ pub fn preserve_bot_conv_drafts(
             .unwrap_or("")
             .to_string();
     }
+    if let Some(prev) = existing {
+        fn preserve_live_timestamps(next: &mut [BotChatBubble], old: &[BotChatBubble]) {
+            if next.is_empty() || old.is_empty() {
+                return;
+            }
+            let by_id: HashMap<&str, (&str, i64)> = old
+                .iter()
+                .map(|b| (b.id.as_str(), (b.delivery_status.as_str(), b.created_at_ms)))
+                .collect();
+            for b in next.iter_mut() {
+                if let Some(&(prev_status, prev_ms)) = by_id.get(b.id.as_str()) {
+                    if prev_ms > 0 {
+                        let is_live_replying = !b.is_from_user
+                            && b.delivery_status.eq_ignore_ascii_case("REPLYING")
+                            && prev_status.eq_ignore_ascii_case("REPLYING");
+                        if is_live_replying || b.created_at_ms <= 0 {
+                            b.created_at_ms = prev_ms;
+                        }
+                    }
+                }
+            }
+        }
+        preserve_live_timestamps(&mut incoming.messages, &prev.messages);
+        for t in &mut incoming.topics {
+            if let Some(old_t) = prev.topics.iter().find(|ot| ot.id == t.id) {
+                preserve_live_timestamps(&mut t.messages, &old_t.messages);
+            }
+        }
+        for s in &mut incoming.side_chats {
+            if let Some(old_s) = prev.side_chats.iter().find(|os| os.id == s.id) {
+                preserve_live_timestamps(&mut s.messages, &old_s.messages);
+            }
+        }
+    }
     let now_ms = chrono::Utc::now().timestamp_millis();
     let embedded = resolve_bot_conv_updated_at_ms(incoming, now_ms);
     if incoming.updated_at_ms <= 0 || embedded > incoming.updated_at_ms {
@@ -3674,6 +4557,46 @@ fn save_bot_read_watermarks(map: &HashMap<String, BotReadWatermark>) {
     let path = bot_read_watermarks_path();
     if let Ok(json) = serde_json::to_string_pretty(map) {
         write_private_file_atomic(&path, &json);
+    }
+}
+
+/// Target height (px) for the framed model-list card inside model selector popovers
+/// (54px per row + 1px hairline divider, capped to `max_height` so long lists scroll cleanly).
+pub fn compute_model_list_target_height(model_count: usize, max_height: i32) -> i32 {
+    const ROW_H: i32 = 54;
+    const DIV_H: i32 = 1;
+    let natural = if model_count == 0 {
+        ROW_H
+    } else {
+        (model_count as i32) * ROW_H + ((model_count.saturating_sub(1)) as i32) * DIV_H
+    };
+    natural.min(max_height.max(ROW_H))
+}
+
+/// Critically damped spring integrator (`stiffness = 440, damping_ratio = 0.94`, zero overshoot)
+/// shared by GTK4 frame-clock model-list height animations (matching macOS & Android physics).
+pub fn step_model_popover_height_spring(
+    position: f64,
+    velocity: f64,
+    target: f64,
+    dt_sec: f64,
+) -> (f64, f64, bool) {
+    const STIFFNESS: f64 = 440.0;
+    const DAMPING_RATIO: f64 = 0.94;
+    let clamped_dt = dt_sec.clamp(1.0 / 240.0, 1.0 / 30.0);
+    let damping = 2.0 * DAMPING_RATIO * STIFFNESS.sqrt();
+    let h = clamped_dt / 2.0;
+    let mut pos = position;
+    let mut vel = velocity;
+    for _ in 0..2 {
+        let accel = -STIFFNESS * (pos - target) - damping * vel;
+        vel += accel * h;
+        pos += vel * h;
+    }
+    if (pos - target).abs() < 0.35 && vel.abs() < 1.0 {
+        (target, 0.0, true)
+    } else {
+        (pos, vel, false)
     }
 }
 
@@ -3787,6 +4710,40 @@ mod theme_tests {
     }
 
     #[test]
+    fn bot_reports_wait_for_exact_conversation_and_reject_wrong_owner() {
+        let _guard = i18n::TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = AppState::new(false);
+        st.bots.push(BotContact {
+            id: "bot_a".into(),
+            role_kind: "SPECIALIST".into(),
+            ..Default::default()
+        });
+        st.bot_conversations.push(BotConversation {
+            id: "dm_a".into(),
+            bot_id: "bot_a".into(),
+            kind: "DIRECT".into(),
+            ..Default::default()
+        });
+        assert!(st.resolve_chief_bot().is_none());
+        assert!(st.resolve_chief_conv_id().is_none());
+        let mut note = NotifyEvent {
+            target_id: "dm_later".into(),
+            sender_id: "bot_a".into(),
+            kind: "routine_alert".into(),
+            ..Default::default()
+        };
+        assert!(matches!(st.bot_notify_target(&note), Ok(None)));
+        note.target_id = "dm_a".into();
+        assert!(matches!(st.bot_notify_target(&note), Ok(Some(_))));
+        note.sender_id = "bot_b".into();
+        assert!(st.bot_notify_target(&note).is_err());
+        st.bot_conversations[0].kind = "GROUP".into();
+        assert!(st.bot_notify_target(&note).is_err());
+        note.kind = "task_complete".into();
+        assert!(matches!(st.bot_notify_target(&note), Ok(Some(_))));
+    }
+
+    #[test]
     fn chief_avatar_style_and_color_tracks_chief_bot_and_fallback() {
         let _guard = i18n::TEST_I18N_LOCK
             .lock()
@@ -3822,6 +4779,37 @@ mod theme_tests {
             st.chief_avatar_style_and_color(),
             ("SHIBA_INU".to_string(), "#E68A15".to_string())
         );
+    }
+
+    #[test]
+    fn preserve_summary_and_locked_child() {
+        let _guard = i18n::TEST_I18N_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = AppState::new(false);
+        let mut child = ChatSession {
+            id: "child".into(),
+            parent_session_id: Some("parent".into()),
+            messages: vec![
+                ChatMessage { id: "summary".into(), text: "summary".into(), ..Default::default() },
+                ChatMessage { id: "q".into(), text: "question".into(), is_user: true, ..Default::default() },
+                ChatMessage { id: "a".into(), text: "answer".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        assert!(!child.can_regenerate_at(0));
+        assert!(child.can_regenerate_at(2));
+        child.is_locked = true;
+        assert!(!child.can_regenerate_at(2));
+        st.sessions.push(child);
+        assert!(!st.can_remove_history("child"));
+        st.apply_delta(DeltaPatch {
+            rev: 1,
+            kind: "sessionDelete".into(),
+            deleted_session_id: Some("parent".into()),
+            ..Default::default()
+        });
+        let kept = st.sessions.iter().find(|s| s.id == "child").unwrap();
+        assert!(kept.parent_session_id.is_none() && kept.is_locked);
+        assert_eq!(kept.messages.len(), 3);
     }
 
     #[test]
@@ -4140,6 +5128,25 @@ mod theme_tests {
         let hint = resolve_bottom_streaming_hint(true, &full, "", &[done_mcp.clone()], true);
         assert!(hint.is_some());
 
+        // Corrupted generic `tool` kind self-heals from title/tool_name and never overwrites specific tool_kind
+        let corrupted_read = BotProcessStep {
+            uid: Some("rd_legacy".into()),
+            title: "调用工具 · Read".into(),
+            tool_kind: "tool".into(),
+            status: "completed".into(),
+            ..Default::default()
+        };
+        assert_eq!(effective_tool_kind(&corrupted_read), "read");
+        assert_eq!(clean_shell_command_preview("Bash"), "");
+        assert_eq!(
+            clean_shell_command_preview("Bash timeout 20 ssh macbook-pro"),
+            "timeout 20 ssh macbook-pro"
+        );
+        assert_eq!(
+            clean_shell_command_preview("bash qa/scripts/run_qa_suite.sh"),
+            "bash qa/scripts/run_qa_suite.sh"
+        );
+
         // Serde backward compatibility: legacy step JSON without new fields
         let legacy_json = r#"{"uid":"s1","title":"执行命令","command":"ls","durationLabel":"0.2s","outputLog":"ok","isWarning":false}"#;
         let parsed: BotProcessStep = serde_json::from_str(legacy_json).expect("legacy step");
@@ -4149,6 +5156,19 @@ mod theme_tests {
 
         let summary = summarize_tool_group(&[legacy, done_mcp], false);
         assert!(summary.contains("Flow"));
+
+        let heredoc = "python3 << 'EOF'\nimport os\nfor i in range(30):\n    print(i)\nEOF";
+        let heredoc_step = BotProcessStep {
+            uid: Some("hd_lin".into()),
+            title: heredoc.into(),
+            command: heredoc.into(),
+            status: "running".into(),
+            tool_kind: "shell".into(),
+            ..Default::default()
+        };
+        let resolved_title = step_action_title(&heredoc_step);
+        assert_eq!(resolved_title, "python3 << 'EOF'");
+        assert!(!resolved_title.contains('\n'));
     }
 
     #[test]
@@ -4512,6 +5532,9 @@ mod theme_tests {
 
     #[test]
     fn model_catalog_sanitization_preserves_live_backend_efforts_and_heals_poisoned_models() {
+        let _guard = i18n::TEST_I18N_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut st = AppState::new(false);
         st.apply_snapshot(WorkspaceSyncSnapshot {
             rev: 2,
@@ -4619,6 +5642,9 @@ mod theme_tests {
 
     #[test]
     fn notification_attribution_legacy_decode_and_scope_checks() {
+        let _guard = i18n::TEST_I18N_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Enriched notify JSON decode
         let full: NotifyEvent = serde_json::from_str(
             r##"{
@@ -4765,6 +5791,52 @@ mod theme_tests {
     }
 
     #[test]
+    fn anchored_stream_follow_stops_at_turn_top_across_chat_and_bot() {
+        // 1. Anchored follow delta math (1:1 Android / iOS / macOS)
+        assert_eq!(compute_anchored_stream_follow_delta(640.0, Some(18.0), 18.0), 0.0);
+        assert_eq!(compute_anchored_stream_follow_delta(640.0, Some(-150.0), 18.0), 0.0);
+        assert_eq!(compute_anchored_stream_follow_delta(500.0, Some(218.0), 18.0), 200.0);
+        assert_eq!(compute_anchored_stream_follow_delta(64.0, Some(500.0), 18.0), 64.0);
+        assert_eq!(compute_anchored_stream_follow_delta(400.0, None, 18.0), 0.0);
+        assert_eq!(compute_anchored_stream_follow_delta(0.0, Some(500.0), 18.0), 0.0);
+
+        // 2. Chat & Bot turn anchor selection (45% viewport cap on user prompt height)
+        let chat_rows = [(true, false), (false, false), (true, false), (false, false)];
+        assert_eq!(
+            select_turn_anchor_index(&chat_rows, 700.0, |i| Some(if i == 2 { 64.0 } else { 900.0 }), false),
+            Some(2)
+        );
+        assert_eq!(
+            select_turn_anchor_index(&chat_rows, 700.0, |i| Some(if i == 2 { 420.0 } else { 900.0 }), false),
+            Some(3)
+        );
+
+        let bot_group_rows = [
+            (true, false),
+            (false, false),
+            (false, true), // context reset divider
+            (true, false),
+            (false, false),
+            (false, false),
+        ];
+        assert_eq!(
+            select_turn_anchor_index(&bot_group_rows, 700.0, |i| Some(if i == 3 { 56.0 } else { 500.0 }), true),
+            Some(3)
+        );
+        assert_eq!(
+            select_turn_anchor_index(&bot_group_rows, 700.0, |i| Some(if i == 3 { 480.0 } else { 500.0 }), true),
+            Some(4)
+        );
+
+        // 3. Incremental full-pin vs anchored-follow decision rules
+        assert!(should_full_pin_to_bottom_on_incremental(false, 0, 10, false, false, false));
+        assert!(should_full_pin_to_bottom_on_incremental(false, 10, 11, true, false, true));
+        assert!(should_full_pin_to_bottom_on_incremental(false, 11, 12, false, true, false));
+        assert!(!should_full_pin_to_bottom_on_incremental(false, 12, 12, false, false, false));
+        assert!(!should_full_pin_to_bottom_on_incremental(false, 12, 13, false, false, false));
+    }
+
+    #[test]
     fn provider_subscription_usage_stats_serde_and_formatters() {
         let raw = r#"{
             "provider": "DeepSeek",
@@ -4801,6 +5873,9 @@ mod theme_tests {
 
     #[test]
     fn group_bot_conversation_strips_session_model_overrides_while_direct_keeps_them() {
+        let _guard = i18n::TEST_I18N_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut st = AppState::new(false);
         let mut group_conv = BotConversation {
             id: "bconv_grp_1".into(),
@@ -4847,6 +5922,9 @@ mod theme_tests {
 
     #[test]
     fn dirty_flags_filter_quota_and_background_deltas_from_active_chat() {
+        let _guard = i18n::TEST_I18N_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut st = AppState::new(false);
         st.active_dock = ActiveDock::Chat;
         st.chat_sub_page = ChatSubPage::Chat;
@@ -4984,7 +6062,86 @@ mod theme_tests {
     }
 
     #[test]
+    fn replace_wins_over_append_in_chat_and_bot_streams() {
+        let mut st = AppState::new(false);
+        st.sessions = vec![ChatSession {
+            id: "s".into(),
+            messages: vec![ChatMessage { id: "m".into(), ..Default::default() }],
+            ..Default::default()
+        }];
+        st.bot_conversations = vec![BotConversation {
+            id: "c".into(),
+            messages: vec![BotChatBubble { id: "b".into(), ..Default::default() }],
+            ..Default::default()
+        }];
+        for kind in ["messageChunk", "thinkingChunk", "botBubbleChunk", "botThinkingChunk"] {
+            for replacement in [Some("new".into()), None] {
+                st.apply_delta(DeltaPatch {
+                    kind: kind.into(),
+                    session_id: Some("s".into()),
+                    message_id: Some("m".into()),
+                    bot_conv_id: Some("c".into()),
+                    bubble_id: Some("b".into()),
+                    text_append: Some(" +".into()),
+                    text_replace: replacement,
+                    ..Default::default()
+                });
+            }
+        }
+        let msg = &st.sessions[0].messages[0];
+        let bot = &st.bot_conversations[0].messages[0];
+        for text in [&msg.text, &msg.thinking_text, &bot.text, &bot.thinking_text] {
+            assert_eq!(text, "new +");
+        }
+    }
+
+    #[test]
+    fn bot_chunks_route_to_main_thread_while_viewing_side_chat_and_fallback_scans_scopes() {
+        let mut st = AppState::new(false);
+        st.bot_conversations = vec![BotConversation {
+            id: "c_scope".into(),
+            kind: "DIRECT".into(),
+            active_side_chat_id: Some("sc_1".into()),
+            messages: vec![BotChatBubble {
+                id: "main_b".into(),
+                text: "hi".into(),
+                ..Default::default()
+            }],
+            side_chats: vec![BotSideChat {
+                id: "sc_1".into(),
+                title: "Side".into(),
+                messages: vec![BotChatBubble {
+                    id: "side_b".into(),
+                    text: "side".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        st.apply_delta(DeltaPatch {
+            kind: "botBubbleChunk".into(),
+            bot_conv_id: Some("c_scope".into()),
+            bubble_id: Some("main_b".into()),
+            text_append: Some(" there".into()),
+            ..Default::default()
+        });
+        st.apply_delta(DeltaPatch {
+            kind: "botBubbleChunk".into(),
+            bot_conv_id: Some("c_scope".into()),
+            bubble_id: Some("side_b".into()),
+            text_append: Some(" ok".into()),
+            ..Default::default()
+        });
+        assert_eq!(st.bot_conversations[0].messages[0].text, "hi there");
+        assert_eq!(st.bot_conversations[0].side_chats[0].messages[0].text, "side ok");
+    }
+
+    #[test]
     fn session_token_cache_matches_exact_count_and_invalidates_on_delta() {
+        let _guard = i18n::TEST_I18N_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut st = AppState::new(false);
         st.sessions.push(ChatSession {
             id: "sess_tok".into(),
@@ -5039,5 +6196,545 @@ mod theme_tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn configured_providers_for_selector_filters_unconfigured_and_respects_enabled() {
+        let mut st = AppState::new(false);
+        st.provider_subscriptions = vec![
+            ProviderSubscription {
+                provider: "Claude".into(),
+                is_enabled: true,
+                authenticated: false,
+                ..Default::default()
+            },
+            ProviderSubscription {
+                provider: "ChatGPT".into(),
+                is_enabled: true,
+                authenticated: false,
+                ..Default::default()
+            },
+        ];
+        // Unconfigured cold state falls back to default providers
+        assert_eq!(
+            st.configured_providers_for_selector(None),
+            vec!["Claude", "ChatGPT", "Antigravity", "DeepSeek"]
+        );
+
+        // Once specific providers are configured/authenticated, only those appear
+        st.provider_subscriptions[1].authenticated = true;
+        st.provider_configs.insert(
+            "Antigravity".into(),
+            ProviderUserConfig {
+                provider: "Antigravity".into(),
+                has_api_key: true,
+                enabled: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            st.configured_providers_for_selector(None),
+            vec!["ChatGPT", "Antigravity"]
+        );
+    }
+
+    #[test]
+    fn model_list_target_height_and_critically_damped_spring_converge_without_overshoot() {
+        assert_eq!(compute_model_list_target_height(0, 274), 54);
+        assert_eq!(compute_model_list_target_height(1, 274), 54);
+        assert_eq!(compute_model_list_target_height(4, 274), 219);
+        assert_eq!(compute_model_list_target_height(5, 274), 274);
+        assert_eq!(compute_model_list_target_height(12, 274), 274);
+
+        for (start, target) in [(54.0_f64, 274.0_f64), (274.0_f64, 54.0_f64)] {
+            let mut pos = start;
+            let mut vel = 0.0;
+            let mut settled = false;
+            let growing = target > start;
+            for _ in 0..120 {
+                let (np, nv, done) =
+                    step_model_popover_height_spring(pos, vel, target, 1.0 / 120.0);
+                if growing {
+                    assert!(np <= target + 0.5, "Must not overshoot when growing: {np}");
+                } else {
+                    assert!(np >= target - 0.5, "Must not undershoot when shrinking: {np}");
+                }
+                pos = np;
+                vel = nv;
+                if done {
+                    settled = true;
+                    break;
+                }
+            }
+            assert!(settled, "Height spring must settle cleanly");
+            assert!((pos - target).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn settings_multi_level_android_parity_and_legacy_prefs_compat() {
+        let _guard = i18n::TEST_I18N_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        i18n::set_english(false);
+
+        // Legacy DesktopPrefs JSON without newly added fields deserializes cleanly with defaults.
+        let legacy_json = r#"{"app_language":"ZH_CN","theme_mode":"SYSTEM"}"#;
+        let prefs: DesktopPrefs = serde_json::from_str(legacy_json).expect("legacy prefs decode");
+        assert!(prefs.code_word_wrap);
+        assert!(prefs.keep_background_stream_alive);
+        assert!(prefs.haptics_enabled);
+        assert_eq!(prefs.haptic_connect_style, HapticConnectStyle::MAGNETIC);
+        assert_eq!(prefs.mini_program_scheme, MiniProgramScheme::DUAL_ACTIVE);
+        assert!(!prefs.show_other_devices);
+
+        // Android-verbatim WorktreeLocationMode, HapticConnectStyle, MiniProgramScheme, and REVIEW_FIXES.md hints.
+        assert_eq!(WorktreeLocationMode::from_wire("SIBLING_DIR"), WorktreeLocationMode::SIBLING_DIR);
+        assert_eq!(WorktreeLocationMode::from_wire("REPO_HIDDEN"), WorktreeLocationMode::REPO_HIDDEN);
+        assert_eq!(WorktreeLocationMode::from_wire("unknown"), WorktreeLocationMode::CENTRAL_CACHE);
+        assert_eq!(WorktreeLocationMode::CENTRAL_CACHE.label(), "独立缓存目录");
+        assert_eq!(WorktreeLocationMode::SIBLING_DIR.label(), "项目同级目录");
+        assert_eq!(WorktreeLocationMode::REPO_HIDDEN.label(), "仓库内子目录");
+        assert_eq!(build_default_project_path("~/Workspace/", "Milo/Core"), "~/Workspace/Milo-Core");
+        assert_eq!(HapticConnectStyle::MAGNETIC.label(), "磁吸");
+        assert_eq!(HapticConnectStyle::WARM_PULSE.label(), "温润");
+        assert_eq!(HapticConnectStyle::CHARGE_LOCK.label(), "蓄力");
+        assert_eq!(MiniProgramScheme::SCHEME_1_BOT_PULL.label(), "Bot 下拉");
+        assert_eq!(permission_label("AUTO_EDIT").1, "仅读改文件，不执行命令");
+        assert_eq!(effort_label("NONE"), "无思考");
+        assert_eq!(effort_hint("HIGH"), "深度多步思考，适合复杂工程分析与调试");
+    }
+
+    #[test]
+    fn preserve_bot_conv_drafts_keeps_live_replying_bubble_created_at_ms() {
+        let mut prev = BotConversation::default();
+        prev.id = "bconv_1".to_string();
+        prev.messages.push(BotChatBubble {
+            id: "bb_live".to_string(),
+            is_from_user: false,
+            delivery_status: "REPLYING".to_string(),
+            created_at_ms: 1_796_021_100_000,
+            ..Default::default()
+        });
+
+        let mut incoming = BotConversation::default();
+        incoming.id = "bconv_1".to_string();
+        incoming.messages.push(BotChatBubble {
+            id: "bb_live".to_string(),
+            is_from_user: false,
+            delivery_status: "REPLYING".to_string(),
+            created_at_ms: 1_796_021_195_000,
+            ..Default::default()
+        });
+
+        preserve_bot_conv_drafts(&mut incoming, Some(&prev));
+        assert_eq!(incoming.messages[0].created_at_ms, 1_796_021_100_000);
+    }
+
+    #[test]
+    fn conversation_display_name_normalizes_legacy_chief_title() {
+        let mut st = AppState::new(false);
+        st.bots.push(BotContact {
+            id: "bot_chief".into(),
+            name: "幕僚长".into(),
+            role_kind: "DISPATCHER".into(),
+            ..Default::default()
+        });
+
+        let chief_conv = BotConversation {
+            id: "bconv_chief_main".into(),
+            bot_id: "bot_chief".into(),
+            title: "幕僚长总控".into(),
+            kind: "DISPATCHER".into(),
+            has_custom_title: false,
+            ..Default::default()
+        };
+        assert_eq!(st.conversation_display_name(&chief_conv), "幕僚长");
+
+        let orphaned_legacy = BotConversation {
+            id: "bconv_orphan_chief".into(),
+            bot_id: "bot_missing".into(),
+            title: "幕僚长 · 总控".into(),
+            kind: "DISPATCHER".into(),
+            has_custom_title: false,
+            ..Default::default()
+        };
+        assert_eq!(st.conversation_display_name(&orphaned_legacy), "幕僚长");
+
+        let custom_conv = BotConversation {
+            id: "bconv_custom".into(),
+            bot_id: "bot_chief".into(),
+            title: "自定义总控台".into(),
+            kind: "DISPATCHER".into(),
+            has_custom_title: true,
+            ..Default::default()
+        };
+        assert_eq!(st.conversation_display_name(&custom_conv), "自定义总控台");
+
+        let group_conv = BotConversation {
+            id: "bconv_group".into(),
+            bot_id: "bot_chief".into(),
+            title: "架构评审群".into(),
+            kind: "GROUP".into(),
+            has_custom_title: true,
+            ..Default::default()
+        };
+        assert_eq!(st.conversation_display_name(&group_conv), "架构评审群");
+    }
+
+    #[test]
+    fn connection_failure_notice_is_silent_when_connected_and_fires_once_when_offline() {
+        let mut st = AppState::new(false);
+        st.connected = true;
+        assert_eq!(st.take_connection_failure_toast(true), None);
+
+        // Disconnected local daemon emits once, then latches
+        st.connected = false;
+        let first = st.take_connection_failure_toast(true);
+        assert!(first.is_some());
+        assert_eq!(st.take_connection_failure_toast(true), None);
+
+        // Reconnect resets latch silently; remote failure includes host name
+        st.connected = true;
+        st.reset_connection_failure_notice();
+        assert_eq!(st.take_connection_failure_toast(false), None);
+
+        st.connected = false;
+        st.prefs.remote_host_name = Some("Studio Mac".into());
+        let remote_msg = st.take_connection_failure_toast(false).unwrap();
+        assert!(
+            remote_msg.contains("Studio Mac"),
+            "remote failure toast should include host name: {remote_msg}"
+        );
+        assert_eq!(st.take_connection_failure_toast(false), None);
+    }
+
+    #[test]
+    fn chat_send_to_top_stage_math_shrinks_and_respects_long_prompts() {
+        let viewport = 800.0;
+        let user_h = 68.0;
+        assert!((compute_send_stage_spacer_height(viewport, user_h, user_h) - 732.0).abs() < 0.5);
+        assert!((compute_send_stage_spacer_height(viewport, 420.0, user_h) - 380.0).abs() < 0.5);
+        assert!((compute_send_stage_spacer_height(viewport, 950.0, user_h) - 0.0).abs() < 0.5);
+        assert!((compute_send_stage_target_y(1640.0, user_h, 24.0, viewport) - 1616.0).abs() < 0.5);
+
+        // Ultra-long prompt (> 72% viewport) keeps 96px context peek visible at top
+        let tall_user = 720.0;
+        assert!(
+            (compute_send_stage_target_y(1640.0, tall_user, 24.0, viewport) - (1640.0 + 720.0 - 96.0 - 24.0)).abs()
+                < 0.5
+        );
+        assert!(
+            (compute_send_stage_spacer_height(viewport, tall_user + 100.0, tall_user) - (viewport - 96.0 - 100.0)).abs()
+                < 0.5
+        );
+    }
+
+    #[test]
+    fn bot_latest_bubble_id_includes_unresolved_cards_on_replied_bubbles() {
+        let conv = BotConversation {
+            id: "bconv_card_key".into(),
+            bot_id: "bot_1".into(),
+            kind: "DIRECT".into(),
+            messages: vec![BotChatBubble {
+                id: "b1".into(),
+                is_from_user: false,
+                text: "请接管浏览器".into(),
+                delivery_status: "REPLIED".into(),
+                created_at_ms: 2_000,
+                takeover_card: Some(BotTakeoverCard {
+                    id: "tk_1".into(),
+                    is_resolved: false,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert_eq!(latest_bot_conv_bubble_id(&conv), "b1:takeover:tk_1");
+
+        let mut resolved = conv.clone();
+        resolved.messages[0].takeover_card.as_mut().unwrap().is_resolved = true;
+        assert_eq!(latest_bot_conv_bubble_id(&resolved), "b1");
+    }
+
+    #[test]
+    fn bot_unread_pending_mark_read_and_window_focus_or_profile_return() {
+        let mut st = AppState::new(false);
+        st.active_dock = ActiveDock::Bot;
+        st.bot_view_mode = BotViewMode::Chat;
+        st.active_bot_conv_id = Some("bconv_1".into());
+        st.is_window_active = true;
+
+        // 1. Foreground reply clears unread immediately & keeps pending_mark_read = true until server confirms 0.
+        let mut fg_reply = BotConversation {
+            id: "bconv_1".into(),
+            bot_id: "bot_1".into(),
+            kind: "DIRECT".into(),
+            unread_count: 1,
+            read_seq: 10,
+            last_read_bubble_id: String::new(),
+            messages: vec![BotChatBubble {
+                id: "bb_1".into(),
+                is_from_user: false,
+                text: "已回复".into(),
+                delivery_status: "REPLIED".into(),
+                created_at_ms: 1_000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        st.reconcile_incoming_bot_conv(&mut fg_reply);
+        assert_eq!(fg_reply.unread_count, 0);
+        assert_eq!(fg_reply.last_read_bubble_id, "bb_1");
+        let wm_key = st.watermark_storage_key("bconv_1");
+        assert!(st.bot_read_watermarks[&wm_key].pending_mark_read);
+        assert!(st.pending_bot_mark_reads.contains_key("bconv_1"));
+        st.bot_conversations = vec![fg_reply.clone()];
+
+        // User switches away before daemon ACK arrives; in-flight stale delta with bumped read_seq must NOT resurrect unread.
+        st.active_dock = ActiveDock::Chat;
+        let mut stale_in_flight = fg_reply.clone();
+        stale_in_flight.unread_count = 1;
+        stale_in_flight.read_seq = 11;
+        stale_in_flight.last_read_bubble_id.clear();
+        st.reconcile_incoming_bot_conv(&mut stale_in_flight);
+        assert_eq!(stale_in_flight.unread_count, 0);
+        assert!(st.bot_read_watermarks[&wm_key].pending_mark_read);
+
+        // Daemon confirms unread_count == 0 -> pending_mark_read clears to false.
+        let mut ack = stale_in_flight.clone();
+        ack.unread_count = 0;
+        ack.read_seq = 12;
+        ack.last_read_bubble_id = "bb_1".into();
+        st.reconcile_incoming_bot_conv(&mut ack);
+        assert_eq!(ack.unread_count, 0);
+        assert!(!st.bot_read_watermarks[&wm_key].pending_mark_read);
+        assert_eq!(st.bot_read_watermarks[&wm_key].read_seq, 12);
+
+        // Subsequent remote manual mark-unread (read_seq = 13, empty last_read_bubble_id) IS honored.
+        let mut remote_manual = ack.clone();
+        remote_manual.unread_count = 1;
+        remote_manual.read_seq = 13;
+        remote_manual.last_read_bubble_id.clear();
+        st.reconcile_incoming_bot_conv(&mut remote_manual);
+        assert_eq!(remote_manual.unread_count, 1);
+
+        // 2. Window-inactive reply counts as unread, then regaining focus clears unread.
+        st.active_dock = ActiveDock::Bot;
+        st.bot_view_mode = BotViewMode::Chat;
+        st.active_bot_conv_id = Some("bconv_1".into());
+        st.is_window_active = false;
+        let mut bg_reply = remote_manual.clone();
+        bg_reply.unread_count = 1;
+        bg_reply.read_seq = 14;
+        bg_reply.messages.push(BotChatBubble {
+            id: "bb_2".into(),
+            is_from_user: false,
+            text: "窗口后台回复".into(),
+            delivery_status: "REPLIED".into(),
+            created_at_ms: 2_000,
+            ..Default::default()
+        });
+        st.reconcile_incoming_bot_conv(&mut bg_reply);
+        assert_eq!(bg_reply.unread_count, 1);
+        st.bot_conversations = vec![bg_reply.clone()];
+
+        st.is_window_active = true;
+        st.pending_bot_mark_reads.clear();
+        let (changed, _, _) = st.mark_active_visible_targets_read();
+        assert!(changed);
+        assert_eq!(st.bot_conversations[0].unread_count, 0);
+        assert!(st.pending_bot_mark_reads.contains_key("bconv_1"));
+
+        // 3. Profile-mode reply counts as unread, then returning to BotViewMode::Chat clears unread.
+        st.bot_view_mode = BotViewMode::Profile;
+        let mut prof_reply = st.bot_conversations[0].clone();
+        prof_reply.unread_count = 1;
+        prof_reply.read_seq = 15;
+        prof_reply.messages.push(BotChatBubble {
+            id: "bb_3".into(),
+            is_from_user: false,
+            text: "资料页期间回复".into(),
+            delivery_status: "REPLIED".into(),
+            created_at_ms: 3_000,
+            ..Default::default()
+        });
+        st.reconcile_incoming_bot_conv(&mut prof_reply);
+        assert_eq!(prof_reply.unread_count, 1);
+        st.bot_conversations = vec![prof_reply];
+
+        st.bot_view_mode = BotViewMode::Chat;
+        st.pending_bot_mark_reads.clear();
+        let (changed_ret, _, _) = st.mark_active_visible_targets_read();
+        assert!(changed_ret);
+        assert_eq!(st.bot_conversations[0].unread_count, 0);
+        assert!(st.pending_bot_mark_reads.contains_key("bconv_1"));
+    }
+
+    #[test]
+    fn test_delete_bot_local_cascades_convs_groups_and_peers() {
+        let mut st = AppState::new(false);
+        st.bots = vec![
+            BotContact {
+                id: "bot_chief".into(),
+                name: "Chief".into(),
+                authorized_peer_ids: vec!["bot_del".into(), "bot_keep".into()],
+                ..Default::default()
+            },
+            BotContact {
+                id: "bot_del".into(),
+                name: "Worker".into(),
+                ..Default::default()
+            },
+            BotContact {
+                id: "bot_keep".into(),
+                name: "Reviewer".into(),
+                ..Default::default()
+            },
+        ];
+        st.bot_conversations = vec![
+            BotConversation {
+                id: "conv_direct_del".into(),
+                bot_id: "bot_del".into(),
+                kind: "DIRECT".into(),
+                ..Default::default()
+            },
+            BotConversation {
+                id: "conv_grp_keep".into(),
+                bot_id: "bot_del".into(),
+                kind: "GROUP".into(),
+                member_bot_ids: vec!["bot_del".into(), "bot_keep".into()],
+                ..Default::default()
+            },
+            BotConversation {
+                id: "conv_grp_empty".into(),
+                bot_id: "bot_del".into(),
+                kind: "GROUP".into(),
+                member_bot_ids: vec!["bot_del".into()],
+                ..Default::default()
+            },
+        ];
+        st.active_bot_conv_id = Some("conv_direct_del".into());
+        st.viewing_bot_profile_id = Some("bot_del".into());
+        st.bot_view_mode = BotViewMode::Profile;
+
+        st.delete_bot_local("bot_del");
+
+        assert_eq!(st.bots.len(), 2);
+        assert!(!st.bots.iter().any(|b| b.id == "bot_del"));
+        assert_eq!(st.bots[0].authorized_peer_ids, vec!["bot_keep".to_string()]);
+        assert_eq!(st.bot_conversations.len(), 1);
+        assert_eq!(st.bot_conversations[0].id, "conv_grp_keep");
+        assert_eq!(st.bot_conversations[0].bot_id, "bot_keep");
+        assert_eq!(
+            st.bot_conversations[0].member_bot_ids,
+            vec!["bot_keep".to_string()]
+        );
+        assert_eq!(st.active_bot_conv_id.as_deref(), Some("conv_grp_keep"));
+        assert_eq!(st.viewing_bot_profile_id, None);
+        assert_eq!(st.bot_view_mode, BotViewMode::Chat);
+    }
+
+    #[test]
+    fn test_compute_viewport_shrink_scroll_y_avoids_bottom_occlusion_and_anchors_history() {
+        // 1. Pinned at bottom: 90px composer growth advances scroll Y by exact +90px
+        assert_eq!(
+            compute_viewport_shrink_scroll_y(2400.0, 800.0, 710.0, 1600.0, false, 0.0),
+            Some(1690.0)
+        );
+        // 2. Near bottom within 36px tolerance: preserves bottom distance without occluding tail
+        assert_eq!(
+            compute_viewport_shrink_scroll_y(2400.0, 800.0, 710.0, 1580.0, false, 0.0),
+            Some(1670.0)
+        );
+        // 3. Scrolled up reading history (> 36px or user_scrolled_up = true): stays anchored
+        assert_eq!(
+            compute_viewport_shrink_scroll_y(2400.0, 800.0, 710.0, 1200.0, false, 0.0),
+            None
+        );
+        assert_eq!(
+            compute_viewport_shrink_scroll_y(2400.0, 800.0, 710.0, 1600.0, true, 0.0),
+            None
+        );
+        // 4. Send-stage trailing spacer absorbs shrink when blank stage exceeds shrink delta
+        assert_eq!(
+            compute_viewport_shrink_scroll_y(2400.0, 800.0, 710.0, 1600.0, false, 300.0),
+            None
+        );
+        // 5. Partial send-stage trailing spacer (40px free, 90px shrink) lifts only the 50px real-content overlap
+        assert_eq!(
+            compute_viewport_shrink_scroll_y(2400.0, 800.0, 710.0, 1600.0, false, 40.0),
+            Some(1650.0)
+        );
+    }
+
+    #[test]
+    fn test_process_steps_live_sig_detects_in_place_step_transitions_at_constant_len() {
+        let mut step = BotProcessStep {
+            uid: Some("cmd_1".into()),
+            title: "终端命令".into(),
+            command: "python3 run.py".into(),
+            duration_label: "运行中".into(),
+            status: "running".into(),
+            tool_kind: "shell".into(),
+            ..Default::default()
+        };
+        let sig_running = process_steps_live_sig(&[step.clone()]);
+        step.status = "completed".into();
+        step.duration_label = "1.8s".into();
+        step.duration_ms = 1800;
+        let sig_done = process_steps_live_sig(&[step.clone()]);
+        step.output_log = "saved spectrogram.png".into();
+        let sig_with_output = process_steps_live_sig(&[step.clone()]);
+        step.is_warning = true;
+        let sig_warn = process_steps_live_sig(&[step]);
+
+        assert_ne!(sig_running, sig_done);
+        assert_ne!(sig_done, sig_with_output);
+        assert_ne!(sig_with_output, sig_warn);
+    }
+
+    #[test]
+    fn test_bot_live_stream_fast_path_eligible_rebuilds_on_thinking_mount_and_step_mutations() {
+        let mut step = BotProcessStep {
+            uid: Some("bot_cmd_1".into()),
+            title: "终端命令".into(),
+            command: "python3 run.py".into(),
+            duration_label: "运行中".into(),
+            status: "running".into(),
+            tool_kind: "shell".into(),
+            ..Default::default()
+        };
+        let initial_sig = process_steps_live_sig(&[]);
+        // Empty thinking + unchanged empty steps -> prose fast path allowed
+        assert!(bot_live_stream_fast_path_eligible("", false, &[], initial_sig));
+        // Thinking arrives before trace label is mounted -> must fall back to full rebuild
+        assert!(!bot_live_stream_fast_path_eligible("Analyzing schema…", false, &[], initial_sig));
+        // Once trace label is mounted and steps are unchanged -> fast path allowed
+        assert!(bot_live_stream_fast_path_eligible("Analyzing schema…", true, &[], initial_sig));
+        // New process step arrives -> must fall back to full rebuild
+        assert!(!bot_live_stream_fast_path_eligible(
+            "Analyzing schema…",
+            true,
+            &[step.clone()],
+            initial_sig
+        ));
+        let running_sig = process_steps_live_sig(&[step.clone()]);
+        assert!(bot_live_stream_fast_path_eligible(
+            "Analyzing schema…",
+            true,
+            &[step.clone()],
+            running_sig
+        ));
+        // In-place step transition (running -> completed) at constant len -> must fall back
+        step.status = "completed".into();
+        step.duration_ms = 1400;
+        assert!(!bot_live_stream_fast_path_eligible(
+            "Analyzing schema…",
+            true,
+            &[step],
+            running_sig
+        ));
     }
 }

@@ -4,9 +4,12 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
+import android.net.Uri
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
@@ -44,9 +47,11 @@ import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.runtime.MiloOfferCodec
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.setMiloLongClickListener
 import com.nexusai.app.core.HostOsLogoDrawable
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
@@ -739,6 +744,7 @@ object MonochromeDialog {
                         typeface = fontSemibold
                         setTextColor(p.danger)
                         setPadding(ctx.dp(10f), ctx.dp(5f), ctx.dp(10f), ctx.dp(5f))
+                        applyPressFeedback(p, cornerRadiusDp = 8f)
                         setOnClickListener {
                             HapticsEngine.destructiveWarning(it)
                             AppStore.disconnectSshTunnel()
@@ -837,6 +843,7 @@ object MonochromeDialog {
                     textSize = 13f
                     gravity = Gravity.CENTER
                     setPadding(ctx.dp(6f), ctx.dp(7.5f), ctx.dp(6f), ctx.dp(7.5f))
+                    applyPressFeedback(p, cornerRadiusDp = MiloRadius.SM)
                     setOnClickListener {
                         authKind = kind
                         refreshAuthMode()
@@ -907,6 +914,7 @@ object MonochromeDialog {
                 setTextColor(p.textMuted)
                 gravity = Gravity.END
                 setPadding(ctx.dp(4f), ctx.dp(8f), ctx.dp(4f), ctx.dp(2f))
+                applyPressFeedback(p, cornerRadiusDp = 8f)
                 setOnClickListener {
                     val t = targetInput.text?.toString().orEmpty()
                     if (t.isNotBlank()) sshMgr.clearPinnedHostKey(t) else sshMgr.clearAllPinnedHostKeys()
@@ -972,6 +980,441 @@ object MonochromeDialog {
                 },
             )
             targetInput
+        }
+    }
+
+    fun showBuiltInTailscaleDialog(
+        context: Context,
+        onConnectEndpoint: (String) -> Unit = {},
+        onStateChanged: () -> Unit = {},
+    ) {
+        val p = AppStore.palette
+        val tsMgr = com.nexusai.app.runtime.MiloTailscaleManager
+        val saved = tsMgr.loadSavedConfig()
+        showModalCard(
+            context = context,
+            hasTextInput = true,
+            title = L("内置 Tailscale", "Built-in Tailscale"),
+        ) { ctx, dialog, card ->
+            fun openBrowserUrl(url: String) {
+                val clean = url.trim()
+                if (clean.isEmpty()) return
+                val launched = runCatching {
+                    ctx.startActivity(
+                        Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        },
+                    )
+                    true
+                }.getOrDefault(false)
+                if (!launched) {
+                    val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Tailscale Login", clean))
+                    MiloToast.show(ctx, L("已复制登录链接，请在浏览器打开", "Login link copied — open it in your browser"))
+                }
+            }
+
+            val statusContainer = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+            }
+            card.addView(
+                statusContainer,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    bottomMargin = ctx.dp(12f)
+                },
+            )
+
+            val peersContainer = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = View.GONE
+            }
+            card.addView(
+                peersContainer,
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    bottomMargin = ctx.dp(12f)
+                },
+            )
+
+            var showAdvanced = saved.controlUrl.isNotBlank() || saved.authKey.isNotBlank()
+            val advToggleRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = ctx.dp(40f)
+                setPadding(ctx.dp(2f), ctx.dp(4f), ctx.dp(2f), ctx.dp(4f))
+            }
+            val advToggleLabel = TextView(ctx).apply {
+                text = L("Auth Key / Headscale（选填）", "Auth Key / Headscale (Optional)")
+                textSize = 13f
+                typeface = fontMedium
+                setTextColor(p.textSecondary)
+            }
+            val advChevron = ImageView(ctx).apply {
+                layoutParams = LinearLayout.LayoutParams(ctx.dp(14f), ctx.dp(14f))
+            }
+            advToggleRow.addView(advToggleLabel, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            advToggleRow.addView(advChevron)
+            card.addView(advToggleRow)
+
+            val advFieldsCol = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                visibility = if (showAdvanced) View.VISIBLE else View.GONE
+            }
+            val (authKeyWrap, authKeyInput) = buildInputField(
+                context = ctx,
+                label = L("Auth Key（留空则用浏览器登录）", "Auth Key (leave empty for browser sign-in)"),
+                initialText = saved.authKey,
+                hintText = "tskey-auth-...",
+                multiLine = false,
+                imeOptions = EditorInfo.IME_ACTION_NEXT,
+            )
+            authKeyInput.inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+
+            val (controlWrap, controlInput) = buildInputField(
+                context = ctx,
+                label = L("控制服务器（Headscale 选填）", "Control Server (Headscale optional)"),
+                initialText = saved.controlUrl,
+                hintText = L("默认官方 Tailscale", "Default official Tailscale"),
+                multiLine = false,
+                imeOptions = EditorInfo.IME_ACTION_NEXT,
+            )
+
+            val (hostWrap, hostInput) = buildInputField(
+                context = ctx,
+                label = L("本机节点名（选填）", "Device Hostname (optional)"),
+                initialText = saved.hostname,
+                hintText = tsMgr.defaultHostname(),
+                multiLine = false,
+                imeOptions = EditorInfo.IME_ACTION_DONE,
+            )
+
+            advFieldsCol.addView(
+                authKeyWrap,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = ctx.dp(8f)
+                    bottomMargin = ctx.dp(10f)
+                },
+            )
+            advFieldsCol.addView(
+                controlWrap,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = ctx.dp(10f)
+                },
+            )
+            advFieldsCol.addView(
+                hostWrap,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
+            )
+            card.addView(advFieldsCol)
+
+            fun updateAdvChevron() {
+                advChevron.setImageDrawable(
+                    AppIconDrawable(
+                        if (showAdvanced) AppIcon.CHEVRON_DOWN else AppIcon.CHEVRON_RIGHT,
+                        p.textMuted,
+                        ctx.dpF(1.8f),
+                    ),
+                )
+                advFieldsCol.visibility = if (showAdvanced) View.VISIBLE else View.GONE
+            }
+            updateAdvChevron()
+            advToggleRow.setOnClickListener {
+                showAdvanced = !showAdvanced
+                updateAdvChevron()
+            }
+
+            fun renderLiveStatus(st: com.nexusai.app.runtime.BuiltInTailscaleStatus) {
+                statusContainer.removeAllViews()
+                val box = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = roundedBg(p.bgElevated, ctx.dpF(12f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
+                    setPadding(ctx.dp(12f), ctx.dp(10f), ctx.dp(12f), ctx.dp(10f))
+                }
+                val topRow = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                val dotColor = when {
+                    st.running -> p.success
+                    st.enabled -> p.warning
+                    else -> p.textMuted
+                }
+                topRow.addView(
+                    View(ctx).apply { background = roundedBg(dotColor, ctx.dpF(4f)) },
+                    LinearLayout.LayoutParams(ctx.dp(7f), ctx.dp(7f)).apply { marginEnd = ctx.dp(8f) },
+                )
+                val statusTitle = when {
+                    st.running -> L("已就绪 · ${st.selfIp}", "Connected · ${st.selfIp}")
+                    st.authUrl.isNotBlank() -> L("待浏览器登录授权", "Waiting for browser sign-in")
+                    st.enabled -> L("正在连接组网…", "Connecting to tailnet…")
+                    else -> L("未开启 · 免系统 VPN 与代理配置", "Off · Zero VPN or proxy changes")
+                }
+                topRow.addView(
+                    TextView(ctx).apply {
+                        text = statusTitle
+                        textSize = 13.5f
+                        typeface = fontSemibold
+                        setTextColor(p.textPrimary)
+                        maxLines = 1
+                        ellipsize = android.text.TextUtils.TruncateAt.END
+                    },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
+                )
+                if (st.running || st.enabled) {
+                    topRow.addView(
+                        TextView(ctx).apply {
+                            text = if (st.running) L("退出账号", "Sign Out") else L("停止", "Stop")
+                            textSize = 12f
+                            typeface = fontSemibold
+                            setTextColor(p.danger)
+                            setPadding(ctx.dp(8f), ctx.dp(4f), ctx.dp(4f), ctx.dp(4f))
+                            setOnClickListener {
+                                HapticsEngine.destructiveWarning(it)
+                                if (st.running) {
+                                    tsMgr.logoutAsync(ctx) {
+                                        statusContainer.post {
+                                            renderLiveStatus(tsMgr.currentStatus)
+                                            onStateChanged()
+                                        }
+                                    }
+                                    MiloToast.show(ctx, L("已退出内置 Tailscale 账号", "Signed out of Tailscale"))
+                                } else {
+                                    tsMgr.stopAsync {
+                                        statusContainer.post {
+                                            renderLiveStatus(tsMgr.currentStatus)
+                                            onStateChanged()
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                    )
+                }
+                box.addView(topRow)
+
+                val subLine = when {
+                    st.running && (st.loginName.isNotBlank() || st.dnsName.isNotBlank()) ->
+                        listOf(st.loginName, st.dnsName).filter { it.isNotBlank() }.joinToString(" · ")
+                    st.error.isNotBlank() && !st.running -> st.error
+                    else -> ""
+                }
+                if (subLine.isNotBlank()) {
+                    box.addView(
+                        TextView(ctx).apply {
+                            text = subLine
+                            textSize = 12f
+                            typeface = fontRegular
+                            setTextColor(if (st.error.isNotBlank() && !st.running) p.danger else p.textMuted)
+                            maxLines = 2
+                            ellipsize = android.text.TextUtils.TruncateAt.END
+                        },
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = ctx.dp(4f)
+                        },
+                    )
+                }
+
+                if (!st.running && st.authUrl.isNotBlank()) {
+                    val authBtns = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    authBtns.addView(
+                        TextView(ctx).apply {
+                            text = L("打开浏览器授权", "Authorize in Browser")
+                            textSize = 12.5f
+                            typeface = fontSemibold
+                            setTextColor(p.onAccent)
+                            background = roundedBg(p.accent, ctx.dpF(9f))
+                            setPadding(ctx.dp(12f), ctx.dp(7f), ctx.dp(12f), ctx.dp(7f))
+                            setOnClickListener { openBrowserUrl(st.authUrl) }
+                        },
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = ctx.dp(8f)
+                        },
+                    )
+                    authBtns.addView(
+                        TextView(ctx).apply {
+                            text = L("复制链接", "Copy Link")
+                            textSize = 12.5f
+                            typeface = fontMedium
+                            setTextColor(p.textPrimary)
+                            background = roundedBg(p.bgSurface, ctx.dpF(9f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
+                            setPadding(ctx.dp(11f), ctx.dp(7f), ctx.dp(11f), ctx.dp(7f))
+                            setOnClickListener {
+                                val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                cm?.setPrimaryClip(ClipData.newPlainText("Tailscale Login", st.authUrl))
+                                MiloToast.show(ctx, L("已复制授权链接", "Authorization link copied"))
+                            }
+                        },
+                    )
+                    box.addView(
+                        authBtns,
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = ctx.dp(9f)
+                        },
+                    )
+                }
+                statusContainer.addView(box)
+
+                // Render online Tailnet peers for 1-tap direct connection
+                peersContainer.removeAllViews()
+                val onlinePeers = st.peers.filter { it.online && it.primaryIp.isNotBlank() }.take(6)
+                if (st.running && onlinePeers.isNotEmpty()) {
+                    peersContainer.visibility = View.VISIBLE
+                    peersContainer.addView(
+                        TextView(ctx).apply {
+                            text = L("同组网在线设备", "Online Tailnet Devices")
+                            textSize = 12f
+                            typeface = fontSemibold
+                            setTextColor(p.textMuted)
+                            setPadding(ctx.dp(2f), 0, ctx.dp(2f), ctx.dp(6f))
+                        },
+                    )
+                    val listBox = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = roundedBg(p.bgElevated, ctx.dpF(12f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
+                    }
+                    onlinePeers.forEachIndexed { idx, peer ->
+                        if (idx > 0) {
+                            listBox.addView(
+                                View(ctx).apply { setBackgroundColor(p.border) },
+                                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, ctx.dp(0.5f).coerceAtLeast(1)).apply {
+                                    marginStart = ctx.dp(12f)
+                                },
+                            )
+                        }
+                        val pRow = LinearLayout(ctx).apply {
+                            orientation = LinearLayout.HORIZONTAL
+                            gravity = Gravity.CENTER_VERTICAL
+                            minimumHeight = ctx.dp(44f)
+                            setPadding(ctx.dp(12f), ctx.dp(8f), ctx.dp(10f), ctx.dp(8f))
+                            setOnClickListener {
+                                val ip = peer.primaryIp
+                                val fmt = if (ip.contains(':') && !ip.startsWith("[")) "[$ip]" else ip
+                                dialog.dismiss()
+                                onConnectEndpoint("ws://$fmt:8787/ws")
+                            }
+                        }
+                        val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+                        col.addView(
+                            TextView(ctx).apply {
+                                text = peer.hostName.ifBlank { peer.primaryIp }
+                                textSize = 13.5f
+                                typeface = fontMedium
+                                setTextColor(p.textPrimary)
+                                maxLines = 1
+                                ellipsize = android.text.TextUtils.TruncateAt.END
+                            },
+                        )
+                        col.addView(
+                            TextView(ctx).apply {
+                                text = peer.primaryIp
+                                textSize = 11.5f
+                                typeface = fontRegular
+                                setTextColor(p.textMuted)
+                            },
+                        )
+                        pRow.addView(col, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+                        pRow.addView(
+                            TextView(ctx).apply {
+                                text = L("连接", "Connect")
+                                textSize = 12f
+                                typeface = fontSemibold
+                                setTextColor(p.textPrimary)
+                                background = roundedBg(p.bgSurface, ctx.dpF(8f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
+                                setPadding(ctx.dp(10f), ctx.dp(5f), ctx.dp(10f), ctx.dp(5f))
+                            },
+                        )
+                        listBox.addView(pRow)
+                    }
+                    peersContainer.addView(listBox)
+                } else {
+                    peersContainer.visibility = View.GONE
+                }
+            }
+
+            renderLiveStatus(tsMgr.currentStatus)
+
+            val listener: (com.nexusai.app.runtime.BuiltInTailscaleStatus) -> Unit = { next ->
+                statusContainer.post {
+                    if (dialog.isShowing) {
+                        renderLiveStatus(next)
+                        onStateChanged()
+                    }
+                }
+            }
+            tsMgr.addListener(listener)
+
+            var pollAlive = true
+            val pollRunnable = object : Runnable {
+                override fun run() {
+                    if (!pollAlive || !dialog.isShowing) return
+                    if (tsMgr.isEnabled) {
+                        tsMgr.refreshStatusAsync()
+                    }
+                    statusContainer.postDelayed(this, 1800L)
+                }
+            }
+            statusContainer.postDelayed(pollRunnable, 1200L)
+            dialog.setOnDismissListener {
+                pollAlive = false
+                statusContainer.removeCallbacks(pollRunnable)
+                tsMgr.removeListener(listener)
+            }
+
+            val submitAction = {
+                val cfg = com.nexusai.app.runtime.BuiltInTailscaleConfig(
+                    enabled = true,
+                    controlUrl = controlInput.text?.toString().orEmpty().trim(),
+                    authKey = authKeyInput.text?.toString().orEmpty().trim(),
+                    hostname = hostInput.text?.toString().orEmpty().trim(),
+                )
+                MiloToast.show(ctx, L("正在启动内置 Tailscale…", "Starting built-in Tailscale…"))
+                tsMgr.startAsync(
+                    context = ctx,
+                    config = cfg,
+                    interactiveLogin = cfg.authKey.isEmpty(),
+                ) { ok, st, err ->
+                    statusContainer.post {
+                        onStateChanged()
+                        if (dialog.isShowing) {
+                            renderLiveStatus(st)
+                        }
+                        when {
+                            st.running -> MiloToast.show(ctx, L("内置 Tailscale 已连接 (${st.selfIp})", "Tailscale connected (${st.selfIp})"))
+                            st.authUrl.isNotBlank() -> openBrowserUrl(st.authUrl)
+                            !ok && err.isNotBlank() -> MiloToast.show(ctx, err)
+                        }
+                    }
+                }
+            }
+
+            val primaryLabel = if (tsMgr.currentStatus.running) L("应用并刷新", "Apply & Refresh") else L("启动并登录", "Start & Sign In")
+            card.addView(
+                buildActionRow(
+                    context = ctx,
+                    cancelLabel = L("关闭", "Close"),
+                    confirmLabel = primaryLabel,
+                    isDestructive = false,
+                    onCancel = {
+                        dialog.dismiss()
+                    },
+                    onConfirm = submitAction,
+                ),
+                LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                ).apply {
+                    topMargin = ctx.dp(14f)
+                },
+            )
+            null
         }
     }
 
@@ -1211,7 +1654,7 @@ object MonochromeDialog {
                                     modelInput.setText(slug)
                                     MiloToast.show(ctx, L("已选为主模型：$slug", "Primary: $slug"))
                                 }
-                                setOnLongClickListener {
+                                setMiloLongClickListener {
                                     HapticsEngine.longPressActivate(it)
                                     smallInput.setText(slug)
                                     MiloToast.show(ctx, L("已选为轻量模型：$slug", "Small model: $slug"))
@@ -1518,29 +1961,55 @@ object MonochromeDialog {
                 multiLine = false,
                 imeOptions = EditorInfo.IME_ACTION_DONE,
             )
+            val outCard = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(ctx.dp(12f), ctx.dp(10f), ctx.dp(12f), ctx.dp(10f))
+                background = roundedBg(p.bgElevated, ctx.dpF(12f))
+            }
+            val elapsedTv = TextView(ctx).apply {
+                textSize = 11.5f
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextColor(p.textMuted)
+            }
+            val elapsedRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                visibility = View.GONE
+                addView(
+                    ImageView(ctx).apply {
+                        setImageDrawable(AppIconDrawable(AppIcon.CLOCK, p.textMuted, ctx.dpF(1.7f)))
+                    },
+                    LinearLayout.LayoutParams(ctx.dp(12f), ctx.dp(12f)).apply { marginEnd = ctx.dp(5f) },
+                )
+                addView(elapsedTv, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+            }
             val outView = TextView(ctx).apply {
                 text = L("命令输出将在此显示", "Command output will appear here")
                 textSize = 12f
                 typeface = android.graphics.Typeface.MONOSPACE
                 setTextColor(p.textSecondary)
-                setPadding(ctx.dp(12f), ctx.dp(10f), ctx.dp(12f), ctx.dp(10f))
-                background = roundedBg(p.bgElevated, ctx.dpF(12f))
                 setTextIsSelectable(true)
             }
+            outCard.addView(elapsedRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(4f) })
+            outCard.addView(outView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             var isRunningCmd = false
             val runCmdAction = {
                 val cmd = cmdInput.text?.toString()?.trim().orEmpty()
                 if (!isRunningCmd && cmd.isNotBlank()) {
                     isRunningCmd = true
+                    elapsedRow.visibility = View.GONE
                     outView.text = L("正在宿主机执行…", "Running on host…")
                     outView.setTextColor(p.textSecondary)
                     AppStore.execHostTerminalAsync(project.id, cmd) { res ->
                         isRunningCmd = false
                         if (res == null) {
+                            elapsedRow.visibility = View.GONE
                             outView.text = L("执行失败或宿主机未连接", "Execution failed or host disconnected")
                             outView.setTextColor(p.danger)
                         } else {
-                            outView.text = "⏱ ${res.second}ms\n${res.first.ifBlank { "(exit clean / empty output)" }}"
+                            elapsedTv.text = "${res.second}ms"
+                            elapsedRow.visibility = View.VISIBLE
+                            outView.text = res.first.ifBlank { "(exit clean / empty output)" }
                             outView.setTextColor(p.textPrimary)
                         }
                     }
@@ -1554,7 +2023,7 @@ object MonochromeDialog {
                 } else false
             }
             card.addView(cmdWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(10f) })
-            card.addView(outView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(12f) })
+            card.addView(outCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(12f) })
             card.addView(
                 buildActionRow(
                     context = ctx,
@@ -2193,6 +2662,7 @@ object MonochromeDialog {
             setTextColor(p.textSecondary)
             background = roundedBg(p.bgElevated, context.dpF(14f))
             setPadding(context.dp(12f), context.dp(11.5f), context.dp(12f), context.dp(11.5f))
+            applyPressFeedback(p, cornerRadiusDp = 14f)
             setOnClickListener { onCancel() }
         }
         val confirmBg = if (isDestructive) p.danger else p.textPrimary
@@ -2205,6 +2675,7 @@ object MonochromeDialog {
             setTextColor(confirmTextColor)
             background = roundedBg(confirmBg, context.dpF(14f))
             setPadding(context.dp(12f), context.dp(11.5f), context.dp(12f), context.dp(11.5f))
+            applyPressFeedback(p, cornerRadiusDp = 14f, onDarkSurface = isDestructive || !p.isDark)
             setOnClickListener { onConfirm() }
         }
         row.addView(

@@ -904,15 +904,19 @@ func TestBinaryFramePackAndAdaptiveRTTWindow(t *testing.T) {
 		t.Fatalf("expected compact binary frame (%d) to be smaller than full meta frame (%d)", len(pktCompact), len(pkt))
 	}
 
-	// Sequence-exact RTT-adaptive credit window & pacing prevent TCP bufferbloat on WAN/Relay links.
+	// Sequence-exact RTT-adaptive credit window & pacing prevent TCP bufferbloat on WAN/Relay links while unlocking 60fps on LAN/Tailscale.
 	sub := &browserStreamSub{}
 	sub.ewmaRttMs.Store(14)
-	if bud, pace := sub.windowBudgetLocked(1000); bud != 2 || pace != 0 {
-		t.Fatalf("expected 14ms LAN budget=2 pace=0, got bud=%d pace=%d", bud, pace)
+	if bud, pace := sub.windowBudgetLocked(1000); bud != 4 || pace != 0 {
+		t.Fatalf("expected 14ms LAN budget=4 pace=0, got bud=%d pace=%d", bud, pace)
 	}
-	sub.ewmaRttMs.Store(80)
+	sub.ewmaRttMs.Store(45)
+	if bud, pace := sub.windowBudgetLocked(1000); bud != 3 || pace != 10 {
+		t.Fatalf("expected 45ms Tailscale/Wi-Fi budget=3 pace=10ms, got bud=%d pace=%d", bud, pace)
+	}
+	sub.ewmaRttMs.Store(120)
 	if bud, pace := sub.windowBudgetLocked(1000); bud != 2 || pace != 40 {
-		t.Fatalf("expected 80ms regional budget=2 pace=40ms, got bud=%d pace=%d", bud, pace)
+		t.Fatalf("expected 120ms regional WAN budget=2 pace=40ms, got bud=%d pace=%d", bud, pace)
 	}
 	sub.ewmaRttMs.Store(260)
 	if bud, pace := sub.windowBudgetLocked(1000); bud != 1 || pace != 0 {
@@ -1127,5 +1131,743 @@ func TestConcurrentGetOrCreateTabSingleflightRedirectPreserveAndMonotonicSeq(t *
 	}
 	if stReopen.Seq <= seqBeforeClose {
 		t.Fatalf("expected monotonic frame seq across tab recreation (%d > %d)", stReopen.Seq, seqBeforeClose)
+	}
+}
+
+func TestPersistentMCPSessionStaleBubbleTakeoverAndEncryptedHandoff(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.New(dataDir, 8787, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("store.New: %v", err)
+	}
+	eng := New(st)
+	defer eng.Stop()
+
+	const (
+		botID    = "bot_x_detective"
+		convID   = "bconv_x_main"
+		oldBubID = "ba_turn1_settled"
+		curBubID = "ba_turn2_replying"
+	)
+	sp := botID
+	st.MutateAndEmit("seedBotTakeoverTest", func(d *store.DiskState) proto.DeltaPatch {
+		d.Bots = append(d.Bots, proto.BotContact{
+			ID:           botID,
+			Name:         "X探长",
+			ProviderName: "Antigravity",
+			Model:        "Gemini 4 Hydrogen",
+			Permission:   "FULL_ACCESS",
+		})
+		d.BotConversations = append(d.BotConversations, proto.BotConversation{
+			ID:    convID,
+			BotID: botID,
+			Title: "X探长",
+			Kind:  "DIRECT",
+			Messages: []proto.BotChatBubble{
+				{
+					ID:             oldBubID,
+					IsFromUser:     false,
+					Text:           "Turn 1 reply",
+					SpeakerBotID:   &sp,
+					DeliveryStatus: "REPLIED",
+					TakeoverCard: &proto.BotTakeoverCard{
+						ID:         "tc_handoff_1",
+						Title:      "登录 Monid",
+						Kind:       "BROWSER",
+						SessionID:  botID,
+						PageURL:    "https://app.monid.ai/access/api-keys",
+						IsResolved: false,
+					},
+					CreatedAtMs: 1000,
+				},
+				{
+					ID:             curBubID,
+					IsFromUser:     false,
+					Text:           "",
+					SpeakerBotID:   &sp,
+					DeliveryStatus: "REPLYING",
+					CreatedAtMs:    2000,
+				},
+			},
+		})
+		return proto.DeltaPatch{}
+	})
+
+	// 1. Simulate active turn 2 while persistent ACP MCP subprocess still carries turn 1's settled MILO_BOT_BUBBLE_ID.
+	eng.mu.Lock()
+	eng.activeBotScopes[convID] = botRunScope{
+		primaryBubbleID:   curBubID,
+		activeBubbleIDs:   map[string]string{botID: curBubID},
+		approvalBubbleIDs: make(map[string]bool),
+	}
+	eng.mu.Unlock()
+
+	tctx, err := eng.ResolveBotToolContextWithAllowed(botID, convID, "", "FULL_ACCESS", oldBubID, 0, nil)
+	if err != nil {
+		t.Fatalf("ResolveBotToolContextWithAllowed: %v", err)
+	}
+	if tctx.BubbleID != curBubID {
+		t.Fatalf("expected stale settled MILO_BOT_BUBBLE_ID %q to upgrade to active REPLYING bubble %q, got %q", oldBubID, curBubID, tctx.BubbleID)
+	}
+
+	eng.mu.Lock()
+	delete(eng.activeBotScopes, convID)
+	eng.mu.Unlock()
+
+	// 2. Belt-and-suspenders: even if a pending takeover card was recorded under an earlier bubbleId in the same (botID, convID),
+	//    consumePendingBrowserTakeoverForScope recovers it without leaking across different conversations.
+	eng.recordPendingBrowserTakeoverForScope(botID, "bconv_other", "ba_other", &proto.BotTakeoverCard{ID: "tc_other", Title: "Other"})
+	eng.recordPendingBrowserTakeoverForScope(botID, convID, oldBubID, &proto.BotTakeoverCard{ID: "tc_same_conv", Title: "SameConv"})
+
+	gotSame := eng.consumePendingBrowserTakeoverForScope(botID, convID, curBubID)
+	if gotSame == nil || gotSame.ID != "tc_same_conv" {
+		t.Fatalf("expected conversation-scoped fallback to recover tc_same_conv, got %+v", gotSame)
+	}
+	gotOther := eng.consumePendingBrowserTakeoverForScope(botID, "bconv_other", "ba_other_new")
+	if gotOther == nil || gotOther.ID != "tc_other" {
+		t.Fatalf("expected bconv_other card preserved independently, got %+v", gotOther)
+	}
+
+	// 3. Encrypted handoff secret must be stored in a 0600 file and NEVER leaked into chat bubble text or workspace_state.json.
+	const rawSecret = "mn_live_SUPER_SECRET_TOKEN_999"
+	fpath := eng.storePendingTakeoverHandoff(convID, "  "+rawSecret+"\n")
+	if fpath == "" {
+		t.Fatalf("expected non-empty handoff secret file path")
+	}
+	info, stErr := os.Stat(fpath)
+	if stErr != nil {
+		t.Fatalf("stat handoff secret file: %v", stErr)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected 0600 permissions on handoff secret file, got %o", info.Mode().Perm())
+	}
+	consumed := eng.consumePendingTakeoverHandoff(convID)
+	if consumed != fpath {
+		t.Fatalf("expected consumePendingTakeoverHandoff=%q, got %q", fpath, consumed)
+	}
+	body, rErr := os.ReadFile(consumed)
+	if rErr != nil || string(body) != rawSecret {
+		t.Fatalf("unexpected handoff secret content: %q err=%v", string(body), rErr)
+	}
+	_ = os.Remove(consumed)
+
+	// Unconsumed handoff file is automatically wiped on Engine.Stop().
+	fpath2 := eng.storePendingTakeoverHandoff(convID, rawSecret)
+	eng.Stop()
+	if _, err := os.Stat(fpath2); !os.IsNotExist(err) {
+		t.Fatalf("expected Engine.Stop() to delete unconsumed handoff secret file %s", fpath2)
+	}
+}
+
+func TestX11GraphicalWindowHelpersMJPEGPipeAndLiveXvfbPipeline(t *testing.T) {
+	env := buildX11ChromeEnvForOS("linux", []string{
+		"PATH=/usr/bin:/bin",
+		"DISPLAY=:0",
+		"WAYLAND_DISPLAY=wayland-0",
+		"XDG_SESSION_TYPE=wayland",
+		"XAUTHORITY=/run/user/1000/.mutter-Xwaylandauth.ABC123",
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+	}, ":108")
+	joined := "\n" + strings.Join(env, "\n") + "\n"
+	if !strings.Contains(joined, "\nDISPLAY=:108\n") || strings.Contains(joined, "WAYLAND_DISPLAY=") {
+		t.Fatalf("expected isolated DISPLAY=:108 without WAYLAND_DISPLAY, got %v", env)
+	}
+	if !strings.Contains(joined, "\nXDG_SESSION_TYPE=x11\n") || strings.Contains(joined, "XAUTHORITY=") {
+		t.Fatalf("expected XDG_SESSION_TYPE=x11 and stripped XAUTHORITY under systemd Wayland session, got %v", env)
+	}
+	if !strings.Contains(joined, "\nDBUS_SESSION_BUS_ADDRESS=/dev/null\n") {
+		t.Fatalf("expected DBUS_SESSION_BUS_ADDRESS=/dev/null, got %v", env)
+	}
+
+	if !isBlankOrInitBrowserURL("") || !isBlankOrInitBrowserURL("about:blank") || !isBlankOrInitBrowserURL("data:text/html,<html></html>") {
+		t.Fatalf("expected blank and init data:text/html URLs to be recognized as blank")
+	}
+	if isBlankOrInitBrowserURL("https://app.monid.ai/access/api-keys") {
+		t.Fatalf("expected real https URL not to be blank")
+	}
+	if sanitizeWireBrowserURL("data:text/html,<html><head><title>milo-init-boot</title></head></html>") != "" {
+		t.Fatalf("expected data:text/html init URL to be stripped from wire state")
+	}
+	if sanitizeWireBrowserTitle("milo-init-boot") != "" || sanitizeWireBrowserTitle("milo-win-12345") != "" {
+		t.Fatalf("expected internal init window marker titles to be stripped from wire state")
+	}
+	if sanitizeWireBrowserTitle("Monid API Keys") != "Monid API Keys" {
+		t.Fatalf("expected real webpage title to be preserved")
+	}
+	if ks, ok := mapX11Keysym("Enter"); !ok || ks != "Return" {
+		t.Fatalf("expected Enter -> Return, got %q %v", ks, ok)
+	}
+
+	// Verify readMJPEGPipeFrames cleanly splits back-to-back JPEGs across fragmented chunks.
+	j1 := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x01, 0x02, 0x03, 0xFF, 0xD9}
+	j2 := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0xAA, 0xBB, 0xFF, 0xD9}
+	streamBytes := append(append([]byte("noise"), j1...), j2...)
+	var parsed [][]byte
+	pr, pw, pipeErr := os.Pipe()
+	if pipeErr != nil {
+		t.Fatal(pipeErr)
+	}
+	go func() {
+		for i := 0; i < len(streamBytes); i += 3 {
+			end := i + 3
+			if end > len(streamBytes) {
+				end = len(streamBytes)
+			}
+			_, _ = pw.Write(streamBytes[i:end])
+		}
+		_ = pw.Close()
+	}()
+	readMJPEGPipeFrames(pr, func(jpg []byte) {
+		parsed = append(parsed, jpg)
+	})
+	_ = pr.Close()
+	if len(parsed) != 2 || !bytes.Equal(parsed[0], j1) || !bytes.Equal(parsed[1], j2) {
+		t.Fatalf("expected 2 exact MJPEG frames, got %d", len(parsed))
+	}
+
+	// Live Xvfb + Real Windowed Chrome E2E verification on Linux hosts where Xvfb + xdotool + ffmpeg + Chrome exist.
+	if runtime.GOOS != "linux" || findLocalChromeBinary() == "" || !canUseLinuxX11GraphicalBrowser(false) {
+		return
+	}
+	t.Setenv("MILO_BROWSER_MODE", "x11")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/verify", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>X11 Live Window</title></head>
+<body style="margin:0;padding:24px;min-height:1600px;background:#fff;">
+  <button id="humanBtn" onclick="document.getElementById('status').textContent='VERIFIED_'+navigator.webdriver" style="width:200px;height:60px;">Verify</button>
+  <div id="status">WAITING</div>
+  <input id="apiKeyInput" type="text" style="display:block;margin-top:20px;width:240px;height:40px;" />
+</body></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	st, err := store.New(t.TempDir(), 8787, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := New(st)
+	defer eng.Stop()
+	eng.getBrowserManager().allowLoopbackForTest = true
+
+	ctx := context.Background()
+	sid := "bot_x11_gui_e2e"
+	var gotFrames atomic.Int32
+	stAttach, err := eng.AttachBrowserTakeoverStream(ctx, "x11_client", BrowserTakeoverAttachParams{
+		SessionID:    sid,
+		URL:          srv.URL + "/verify",
+		Mode:         "fullscreen",
+		ViewportMode: "MOBILE",
+		Width:        390,
+		Height:       760,
+	}, func([]byte) bool {
+		gotFrames.Add(1)
+		return true
+	}, func(bin []byte) bool {
+		if len(bin) > 10 && bin[0] == binaryBrowserFrameMagic {
+			gotFrames.Add(1)
+			return true
+		}
+		return false
+	})
+	if err != nil {
+		t.Fatalf("X11 AttachBrowserTakeoverStream failed: %v", err)
+	}
+	_ = stAttach
+
+	tab := eng.getBrowserManager().tabs[sid]
+	if tab == nil || !tab.x11Mode {
+		t.Fatalf("expected tab to run in x11Mode=true on Xvfb Linux host")
+	}
+
+	// Wait for actual DOM render ("WAITING") + live MJPEG stream frame.
+	deadline := time.Now().Add(6 * time.Second)
+	pageReady := false
+	for time.Now().Before(deadline) {
+		if gotFrames.Load() > 0 {
+			if s, sErr := tab.extractDOMSnapshot(ctx); sErr == nil && strings.Contains(s.Text, "WAITING") {
+				pageReady = true
+				break
+			}
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if gotFrames.Load() == 0 || !pageReady {
+		t.Fatalf("expected live MJPEG frames (%d) and rendered /verify page (%v)", gotFrames.Load(), pageReady)
+	}
+
+	// Real X11 pointer click on #humanBtn at ~(80, 50) -> VERIFIED_false (genuine non-headless window, navigator.webdriver === false)!
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "tap",
+		X:         80.0 / 390.0,
+		Y:         50.0 / 760.0,
+	}); err != nil {
+		t.Fatalf("X11 tap failed: %v", err)
+	}
+	var lastTxt string
+	for attempt := 0; attempt < 15; attempt++ {
+		time.Sleep(100 * time.Millisecond)
+		snap, sErr := tab.extractDOMSnapshot(ctx)
+		err = sErr
+		if err == nil {
+			lastTxt = snap.Text
+			if strings.Contains(lastTxt, "VERIFIED_false") {
+				break
+			}
+		}
+	}
+	if err != nil || !strings.Contains(lastTxt, "VERIFIED_false") {
+		t.Fatalf("expected X11 real window click to produce VERIFIED_false, got text=%q err=%v", lastTxt, err)
+	}
+
+	// Also verify X11 tap + keyboard text entry into #apiKeyInput at ~(100, 145).
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "tap",
+		X:         100.0 / 390.0,
+		Y:         145.0 / 760.0,
+	}); err != nil {
+		t.Fatalf("X11 input focus tap failed: %v", err)
+	}
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "text",
+		Text:      "monid_x11_ok",
+	}); err != nil {
+		t.Fatalf("X11 text input failed: %v", err)
+	}
+	snapAfterType, err := tab.extractDOMSnapshot(ctx)
+	if err != nil || !strings.Contains( strings.Join(snapAfterType.InteractiveElements, "\n"), "monid_x11_ok") {
+		t.Fatalf("expected X11 typed text in #apiKeyInput, got elems=%v err=%v", snapAfterType.InteractiveElements, err)
+	}
+}
+
+func TestZeroBase64RawJPEGPublishAndMXF1NativeBridgeParser(t *testing.T) {
+	// 1. Verify MXF1 binary framing parser ([4B "MXF1"][4B uint32 len][2B w][2B h][raw JPEG])
+	var pipeBuf bytes.Buffer
+	fakeJPEG1 := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x11, 0x22, 0xFF, 0xD9}
+	fakeJPEG2 := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x33, 0x44, 0x55, 0xFF, 0xD9}
+	writeMXF1 := func(jpg []byte, w, h uint16) {
+		var hdr [12]byte
+		copy(hdr[:4], "MXF1")
+		binary.BigEndian.PutUint32(hdr[4:8], uint32(len(jpg)))
+		binary.BigEndian.PutUint16(hdr[8:10], w)
+		binary.BigEndian.PutUint16(hdr[10:12], h)
+		pipeBuf.Write(hdr[:])
+		pipeBuf.Write(jpg)
+	}
+	writeMXF1(fakeJPEG1, 390, 760)
+	writeMXF1(fakeJPEG2, 1200, 840)
+
+	var gotFrames [][]byte
+	var gotDims [][2]int
+	_ = readNativeBridgeFrames(&pipeBuf, func(raw []byte, w, h int) {
+		gotFrames = append(gotFrames, raw)
+		gotDims = append(gotDims, [2]int{w, h})
+	})
+	if len(gotFrames) != 2 || !bytes.Equal(gotFrames[0], fakeJPEG1) || !bytes.Equal(gotFrames[1], fakeJPEG2) {
+		t.Fatalf("unexpected parsed MXF1 frames: %v", gotFrames)
+	}
+	if gotDims[0] != [2]int{390, 760} || gotDims[1] != [2]int{1200, 840} {
+		t.Fatalf("unexpected parsed MXF1 dimensions: %v", gotDims)
+	}
+	if q := qscaleToTurboJPEGQuality(5); q < 80 || q > 88 {
+		t.Fatalf("expected high TurboJPEG quality for qscale=5, got %d", q)
+	}
+
+	// 2. Verify publishRawJPEGBytes delivers raw 0xBF binary frames WITHOUT Base64 encoding ev.Data,
+	//    preserves pendingRaw across high-RTT ACK flushes, and lazily Base64-encodes only for snapshotState(true).
+	tab := &liveBrowserTab{
+		sessionID:   "bot_zero_b64",
+		viewportW:   390,
+		viewportH:   760,
+		controlMode: "USER",
+		currentURL:  "https://app.monid.ai/access/api-keys",
+		subscribers: make(map[string]*browserStreamSub),
+	}
+	var binMu sync.Mutex
+	var binPkts [][]byte
+	sub := &browserStreamSub{
+		id:   "sub_bin",
+		mode: "fullscreen",
+		sendBinaryFn: func(b []byte) bool {
+			binMu.Lock()
+			binPkts = append(binPkts, append([]byte(nil), b...))
+			binMu.Unlock()
+			return true
+		},
+	}
+	// Force budget=1 (high RTT 210ms) so the second frame stages into sub.pendingEv + sub.pendingRaw
+	// and flushes on ackFrame without Base64 fallback!
+	sub.ewmaRttMs.Store(210)
+	tab.subscribers["sub_bin"] = sub
+
+	tab.publishRawJPEGBytes(fakeJPEG1, 390, 760)
+	tab.mu.Lock()
+	if tab.latestFrame == nil || tab.latestFrame.Data != "" {
+		t.Fatalf("expected zero-Base64 latestFrame.Data==\"\" when only binary subscribers exist, got %+v", tab.latestFrame)
+	}
+	firstSeq := tab.latestFrame.Seq
+	tab.mu.Unlock()
+
+	// Publish second frame while firstSeq is still unacked -> staged in pendingRaw
+	tab.publishRawJPEGBytes(fakeJPEG2, 390, 760)
+	binMu.Lock()
+	if len(binPkts) != 1 {
+		binMu.Unlock()
+		t.Fatalf("expected 1 frame sent before ACK under budget=1, got %d", len(binPkts))
+	}
+	binMu.Unlock()
+
+	// ACK firstSeq -> flushes second frame directly from sub.pendingRaw with zero Base64!
+	tab.ackFrame("sub_bin", firstSeq)
+	binMu.Lock()
+	defer binMu.Unlock()
+	if len(binPkts) != 2 {
+		t.Fatalf("expected 2 binary packets after ACK flush, got %d", len(binPkts))
+	}
+	for idx, want := range [][]byte{fakeJPEG1, fakeJPEG2} {
+		pkt := binPkts[idx]
+		if len(pkt) <= 5 || pkt[0] != 0xBF {
+			t.Fatalf("expected 0xBF binary magic on packet %d", idx)
+		}
+		mLen := int(binary.BigEndian.Uint32(pkt[1:5]))
+		if !bytes.Equal(pkt[5+mLen:], want) {
+			t.Fatalf("packet %d trailing JPEG mismatch: got %x want %x", idx, pkt[5+mLen:], want)
+		}
+	}
+
+	// Lazy Base64 snapshotState(true) still returns valid FrameBase64 from latestRawJPEG!
+	snapSt := tab.snapshotState(true, nil)
+	if snapSt.FrameBase64 != base64.StdEncoding.EncodeToString(fakeJPEG2) {
+		t.Fatalf("expected lazy Base64 in snapshotState(true), got %q", snapSt.FrameBase64)
+	}
+}
+
+func TestFirstOpenNonBlankPageURLBackspaceEnterAndBlankTargetSameWindow(t *testing.T) {
+	// 1. Verify X11 keysym mapping for Backspace, Enter/Return, Delete, Tab, Escape, Arrows
+	if ks, name, ok := mapX11KeysymCode("Backspace"); !ok || ks != 0xff08 || name != "BackSpace" {
+		t.Fatalf("unexpected Backspace keysym: 0x%x %q %v", ks, name, ok)
+	}
+	if ks, name, ok := mapX11KeysymCode("Enter"); !ok || ks != 0xff0d || name != "Return" {
+		t.Fatalf("unexpected Enter keysym: 0x%x %q %v", ks, name, ok)
+	}
+	if ks, name, ok := mapX11KeysymCode("Return"); !ok || ks != 0xff0d || name != "Return" {
+		t.Fatalf("unexpected Return keysym: 0x%x %q %v", ks, name, ok)
+	}
+	if ks, name, ok := mapX11KeysymCode("Delete"); !ok || ks != 0xffff || name != "Delete" {
+		t.Fatalf("unexpected Delete keysym: 0x%x %q %v", ks, name, ok)
+	}
+
+	// 2. Verify sanitizeChromeProfileCleanExit prevents crashed multi-tab session restore
+	tmpProf := t.TempDir()
+	defDir := filepath.Join(tmpProf, "Default")
+	if err := os.MkdirAll(defDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	prefFile := filepath.Join(defDir, "Preferences")
+	if err := os.WriteFile(prefFile, []byte(`{"profile":{"exit_type":"Crashed","exited_cleanly":false}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sanitizeChromeProfileCleanExit(tmpProf)
+	cleaned, _ := os.ReadFile(prefFile)
+	if !strings.Contains(string(cleaned), `"exit_type":"Normal"`) || !strings.Contains(string(cleaned), `"exited_cleanly":true`) {
+		t.Fatalf("expected clean exit rewrite in Preferences, got %s", string(cleaned))
+	}
+
+	// 3. Real Chrome E2E: First-open binary attach returns non-empty PageURL immediately,
+	//    tap focuses input, typing + Backspace(2) + Enter submits form, and <a target="_blank"> navigates in-place!
+	if findLocalChromeBinary() == "" {
+		t.Skip("no local Chrome/Chromium binary available for real CDP E2E test")
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/form", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><meta name="viewport" content="width=device-width, initial-scale=1"><title>Form Test</title></head>
+<body style="margin:0;padding:0">
+  <form id="f" onsubmit="event.preventDefault(); document.getElementById('out').innerText='SUBMIT:' + document.getElementById('q').value;">
+    <input id="q" type="text" value="init" style="position:fixed;left:20px;top:30px;width:240px;height:44px;font-size:18px"/>
+  </form>
+  <div id="out">IDLE</div>
+  <a id="blankLink" href="/next" target="_blank" style="position:fixed;left:20px;top:120px;display:block;width:200px;height:44px;background:#333;color:#fff">Open Blank</a>
+</body></html>`))
+	})
+	mux.HandleFunc("/next", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Next Page</title></head><body>ARRIVED_NEXT</body></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	st, err := store.New(t.TempDir(), 8787, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := New(st)
+	defer eng.Stop()
+	eng.getBrowserManager().allowLoopbackForTest = true
+
+	ctx := context.Background()
+	sid := "bot_first_open_keys_tap"
+	var binFrames atomic.Int32
+	stAttach, err := eng.AttachBrowserTakeoverStream(ctx, "c_first", BrowserTakeoverAttachParams{
+		SessionID:    sid,
+		URL:          srv.URL + "/form",
+		Mode:         "fullscreen",
+		ViewportMode: "MOBILE",
+		Width:        390,
+		Height:       760,
+		BinaryFrames: true,
+	}, func([]byte) bool { return true }, func([]byte) bool {
+		binFrames.Add(1)
+		return true
+	})
+	if err != nil {
+		t.Fatalf("first-open AttachBrowserTakeoverStream failed: %v", err)
+	}
+	if stAttach.PageURL == "" {
+		t.Fatalf("expected non-empty PageURL on very first binary attach so Start Screen never blocks canvas")
+	}
+
+	// Wait for /form DOM to finish loading
+	mgr := eng.getBrowserManager()
+	mgr.mu.Lock()
+	tab := mgr.tabs[sid]
+	mgr.mu.Unlock()
+	if tab == nil {
+		t.Fatalf("expected active tab for %s", sid)
+	}
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, sErr := tab.extractDOMSnapshot(ctx); sErr == nil && strings.Contains(snap.Text, "IDLE") {
+			break
+		}
+		time.Sleep(60 * time.Millisecond)
+	}
+
+	// Tap #q input at (80, 50), delete 2 chars from "init" -> "in", type "_ok", press Enter -> "SUBMIT:in_ok"
+	stTap, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "tap",
+		X:         80.0 / 390.0,
+		Y:         50.0 / 760.0,
+	})
+	if err != nil {
+		t.Fatalf("tap input failed: %v", err)
+	}
+	if stTap.FocusedInputKind == "" {
+		t.Fatalf("expected tap on #q to detect focused input kind, got empty")
+	}
+	// Move caret to end of pre-filled "init" via ArrowRight x4, then Backspace x2 -> "in"
+	_, _ = eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "key",
+		Key:       "ArrowRight",
+		Repeat:    4,
+	})
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "key",
+		Key:       "Backspace",
+		Repeat:    2,
+	}); err != nil {
+		t.Fatalf("Backspace key failed: %v", err)
+	}
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "text",
+		Text:      "_ok",
+	}); err != nil {
+		t.Fatalf("text input failed: %v", err)
+	}
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "key",
+		Key:       "Enter",
+	}); err != nil {
+		t.Fatalf("Enter key failed: %v", err)
+	}
+
+	snapForm, err := tab.extractDOMSnapshot(ctx)
+	if err != nil || !strings.Contains(snapForm.Text, "SUBMIT:in_ok") {
+		t.Fatalf("expected Backspace(2) + text + Enter to produce SUBMIT:in_ok, got text=%q elems=%v err=%v", snapForm.Text, snapForm.InteractiveElements, err)
+	}
+
+	// Tap <a id="blankLink" target="_blank"> at (80, 140) -> must navigate in-place to /next ("ARRIVED_NEXT")!
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "tap",
+		X:         80.0 / 390.0,
+		Y:         140.0 / 760.0,
+	}); err != nil {
+		t.Fatalf("tap target=_blank link failed: %v", err)
+	}
+	arrived := false
+	deadline = time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, sErr := tab.extractDOMSnapshot(ctx); sErr == nil && strings.Contains(snap.Text, "ARRIVED_NEXT") {
+			arrived = true
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !arrived {
+		snap, _ := tab.extractDOMSnapshot(ctx)
+		t.Fatalf("expected target=_blank link tap to navigate active window to /next, got url=%q text=%q", snap.URL, snap.Text)
+	}
+}
+
+func TestTapWorksAfterDanglingTouchScrollOnDesktop980AndH5750AndPreventDefault(t *testing.T) {
+	if findLocalChromeBinary() == "" {
+		t.Skip("no local Chrome/Chromium installed")
+	}
+	mux := http.NewServeMux()
+	// 1. Desktop-layout page WITHOUT <meta name="viewport"> (renders at 980px CSS layout width on MOBILE 390x780!)
+	mux.HandleFunc("/desktop980", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head><title>Desktop980</title></head>
+		<body style="margin:0;width:980px;height:2400px;position:relative">
+		  <div id="status">INIT</div>
+		  <button id="rightBtn" style="position:absolute;left:720px;top:360px;width:180px;height:100px"
+		    onclick="document.getElementById('status').textContent='CLICKED_'+(window.__cnt=(window.__cnt||0)+1)">RIGHT_BTN</button>
+		  <button id="pdBtn" style="position:absolute;left:100px;top:360px;width:180px;height:100px">PD_BTN</button>
+		  <script>
+		    const pd = document.getElementById('pdBtn');
+		    pd.addEventListener('touchend', function(e) {
+		      e.preventDefault();
+		      document.getElementById('status').textContent = 'PD_' + (window.__pdcnt = (window.__pdcnt || 0) + 1);
+		    });
+		    pd.addEventListener('click', function() {
+		      document.getElementById('status').textContent = 'PD_DOUBLE_BUG';
+		    });
+		  </script>
+		</body></html>`))
+	})
+	// 2. Fixed-width H5 page (<meta name="viewport" content="width=750">)
+	mux.HandleFunc("/h5_750", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(`<!doctype html><html><head>
+		  <meta name="viewport" content="width=750, user-scalable=no">
+		  <title>H5_750</title></head>
+		<body style="margin:0;width:750px;height:1500px;position:relative">
+		  <div id="h5status">H5_INIT</div>
+		  <button id="h5Btn" style="position:absolute;left:520px;top:500px;width:180px;height:110px"
+		    onclick="document.getElementById('h5status').textContent='H5_OK_'+(window.__hcnt=(window.__hcnt||0)+1)">H5_BTN</button>
+		</body></html>`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	st, err := store.New(t.TempDir(), 8787, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng := New(st)
+	defer eng.Stop()
+	eng.getBrowserManager().allowLoopbackForTest = true
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	sid := "bot_tap_root_cause_fix"
+	if _, err := eng.AttachBrowserTakeoverStream(ctx, "client_tap_fix", BrowserTakeoverAttachParams{
+		SessionID:    sid,
+		Mode:         "fullscreen",
+		URL:          srv.URL + "/desktop980",
+		ViewportMode: "MOBILE",
+		Width:        390,
+		Height:       780,
+		ControlMode:  "USER",
+	}, func([]byte) bool { return true }, nil); err != nil {
+		t.Fatalf("AttachBrowserTakeoverStream failed: %v", err)
+	}
+	tab, err := eng.getBrowserManager().getOrCreateTab(ctx, sid)
+	if err != nil {
+		t.Fatalf("getOrCreateTab failed: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if snap, sErr := tab.extractDOMSnapshot(ctx); sErr == nil && strings.Contains(snap.Text, "INIT") {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Simulate a wedged/dangling touchStart (dropped touchEnd) + orphaned touchMove + scroll before tapping!
+	_, _ = eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "touchStart",
+		X:         0.2,
+		Y:         0.2,
+	})
+	_, _ = eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "scroll",
+		X:         0.5,
+		Y:         0.5,
+		DeltaY:    120,
+	})
+	_, _ = eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "scroll",
+		X:         0.5,
+		Y:         0.5,
+		DeltaY:    -120,
+	})
+
+	// Tap rightBtn centered at (810, 410) in the 980x1960 visual viewport -> normalized (810/980, 410/1960).
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "tap",
+		X:         810.0 / 980.0,
+		Y:         410.0 / 1960.0,
+	}); err != nil {
+		t.Fatalf("tap rightBtn failed: %v", err)
+	}
+	snap1, err := tab.extractDOMSnapshot(ctx)
+	if err != nil || !strings.Contains(snap1.Text, "CLICKED_1") {
+		t.Fatalf("expected single click CLICKED_1 on 980px desktop layout after dangling touchStart+scroll, got text=%q err=%v", snap1.Text, err)
+	}
+
+	// Orphaned touchMove without touchStart must NOT reactivate touchActive or block next tap!
+	_, _ = eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "touchMove",
+		X:         0.4,
+		Y:         0.4,
+	})
+
+	// Tap pdBtn centered at (190, 410) in 980x1960 -> touchend calls preventDefault(), must fire PD_1 once and NEVER synthesize mouse click!
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "tap",
+		X:         190.0 / 980.0,
+		Y:         410.0 / 1960.0,
+	}); err != nil {
+		t.Fatalf("tap pdBtn failed: %v", err)
+	}
+	snapPD, err := tab.extractDOMSnapshot(ctx)
+	if err != nil || !strings.Contains(snapPD.Text, "PD_1") || strings.Contains(snapPD.Text, "PD_DOUBLE_BUG") {
+		t.Fatalf("expected preventDefault touchend to fire PD_1 without fallback click, got text=%q err=%v", snapPD.Text, err)
+	}
+
+	// Navigate to width=750 H5 page and tap h5Btn centered at (610, 555) in 750x1500 visual viewport!
+	if err := tab.navigateAndSettle(ctx, srv.URL+"/h5_750", true); err != nil {
+		t.Fatalf("navigate /h5_750 failed: %v", err)
+	}
+	if _, err := eng.HandleBrowserTakeoverInput(ctx, BrowserTakeoverInputParams{
+		SessionID: sid,
+		Action:    "tap",
+		X:         610.0 / 750.0,
+		Y:         555.0 / 1500.0,
+	}); err != nil {
+		t.Fatalf("tap h5Btn failed: %v", err)
+	}
+	snapH5, err := tab.extractDOMSnapshot(ctx)
+	if err != nil || !strings.Contains(snapH5.Text, "H5_OK_1") {
+		t.Fatalf("expected H5_OK_1 on width=750 viewport, got text=%q err=%v", snapH5.Text, err)
 	}
 }

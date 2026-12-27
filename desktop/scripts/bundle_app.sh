@@ -21,8 +21,9 @@ if [ -n "$GO_BIN" ] && [ -d "$REPO_ROOT/daemon" ]; then
     if [ -n "${MILO_DEFAULT_RELAY:-}" ]; then
         MILOD_LDFLAGS="${MILOD_LDFLAGS} -X main.defaultRelayURL=${MILO_DEFAULT_RELAY}"
     fi
+    TS_OMIT_TAGS="ts_omit_aws,ts_omit_bird,ts_omit_completion,ts_omit_dbus,ts_omit_drive,ts_omit_kube,ts_omit_logtail,ts_omit_ssh,ts_omit_synology,ts_omit_systray,ts_omit_taildrop,ts_omit_tpm,ts_omit_wakeonlan,ts_omit_webclient"
     (cd "$REPO_ROOT/daemon" && \
-        "$GO_BIN" build -trimpath -ldflags="$MILOD_LDFLAGS" -o bin/milod ./cmd/milod && \
+        "$GO_BIN" build -tags "$TS_OMIT_TAGS" -trimpath -ldflags="$MILOD_LDFLAGS" -o bin/milod ./cmd/milod && \
         "$GO_BIN" build -trimpath -ldflags="-s -w" -o bin/milo ./cmd/milo)
     if [ "${MILO_INSTALL_LOCAL_BIN:-0}" = "1" ]; then
         mkdir -p "$HOME/.local/bin"
@@ -88,9 +89,9 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.35.10</string>
+    <string>2.35.21</string>
     <key>CFBundleVersion</key>
-    <string>81</string>
+    <string>92</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSLocalNetworkUsageDescription</key>

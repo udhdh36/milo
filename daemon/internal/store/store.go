@@ -19,10 +19,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"milo.nexusai/daemon/internal/crypto"
 	"milo.nexusai/daemon/internal/discovery"
+	"milo.nexusai/daemon/internal/gitops"
 	"milo.nexusai/daemon/internal/proto"
 )
 
@@ -36,9 +38,12 @@ type DiskState struct {
 	ApprovalAckExpiresAt  map[string]int64                    `json:"approvalAckExpiresAt,omitempty"`
 	PairedDevices         []proto.PairedDevice                `json:"pairedDevices,omitempty"`
 	RequireDeviceApproval bool                                `json:"requireDeviceApproval,omitempty"`
-	CustomTunnelURL       string                              `json:"customTunnelUrl,omitempty"`
-	RelayURL              string                              `json:"relayUrl,omitempty"`
-	RelayDisabled         bool                                `json:"relayDisabled,omitempty"`
+	CustomTunnelURL             string                              `json:"customTunnelUrl,omitempty"`
+	RelayURL                    string                              `json:"relayUrl,omitempty"`
+	RelayDisabled               bool                                `json:"relayDisabled,omitempty"`
+	EmbeddedTailscaleEnabled    bool                                `json:"embeddedTailscaleEnabled,omitempty"`
+	EmbeddedTailscaleControlURL string                              `json:"embeddedTailscaleControlUrl,omitempty"`
+	EmbeddedTailscaleHostname   string                              `json:"embeddedTailscaleHostname,omitempty"`
 	Rev                   uint64                              `json:"rev"`
 	Projects              []proto.Project                     `json:"projects"`
 	Sessions              []proto.ChatSession                 `json:"sessions"`
@@ -118,6 +123,7 @@ type Store struct {
 	secretsPath          string
 	localAuthTokenPath   string
 	localAuthToken       string
+	embeddedTSEndpoints  []string
 	stateUnreadable      bool
 	disk                 DiskState
 	secrets              map[string]ProviderSecretEntry
@@ -151,11 +157,12 @@ type Store struct {
 	endpointsExpUnixNano int64
 	botDiskMu            sync.Mutex
 	botDiskDigests       map[string]botFileDigest
+	uploadsDirOnce       sync.Once
 }
 
 type botFileDigest struct {
-	soulHash string
-	memHash  string
+	SoulHash string
+	MemHash  string
 }
 
 // OfferTTL bounds how long a QR code / connection link offerToken stays valid.
@@ -230,7 +237,9 @@ func (s *Store) DataDir() string {
 
 func (s *Store) UploadsDir() string {
 	dir := filepath.Join(s.dataDir, "uploads")
-	_ = os.MkdirAll(dir, 0o700)
+	s.uploadsDirOnce.Do(func() {
+		_ = os.MkdirAll(dir, 0o700)
+	})
 	return dir
 }
 
@@ -251,6 +260,15 @@ func sanitizeStaleBotBubbles(msgs []proto.BotChatBubble) bool {
 		if msgs[i].ApprovalCard != nil && msgs[i].ApprovalCard.Decision == "PENDING" {
 			msgs[i].ApprovalCard.Decision = "REJECTED"
 			changed = true
+		}
+		for si := range msgs[i].ProcessSteps {
+			st := &msgs[i].ProcessSteps[si]
+			if st.Status == "running" || st.DurationLabel == "运行中" || st.DurationLabel == "执行中" {
+				st.Status = "failed"
+				st.DurationLabel = "已中断"
+				st.IsWarning = true
+				changed = true
+			}
 		}
 		if len(msgs[i].Reactions) > 0 {
 			var kept []proto.BotBubbleReaction
@@ -350,6 +368,13 @@ func capStoredDiffFiles(files []proto.ProjectDiffFile) ([]proto.ProjectDiffFile,
 	return out, true
 }
 
+// ResetSessionWorkspace drops checkout-specific state without deleting any files.
+func ResetSessionWorkspace(chat *proto.ChatSession) {
+	chat.WorktreePath, chat.WorktreeBranch, chat.ProviderSessionID = "", "", ""
+	chat.DiffFiles, chat.DiffAdded, chat.DiffRemoved = nil, 0, 0
+	chat.MessageSeq++
+}
+
 func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 	if disk.DeviceTokens == nil {
 		disk.DeviceTokens = make(map[string]string)
@@ -361,9 +386,26 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 		disk.ApprovalAckExpiresAt = make(map[string]int64)
 	}
 	sanitized := false
+	projectPaths := make(map[string]string, len(disk.Projects))
+	for _, p := range disk.Projects {
+		projectPaths[p.ID] = p.WorkspacePath
+	}
 	for i := range disk.Sessions {
+		chat := &disk.Sessions[i]
+		// Older builds retained the previous project's checkout after moves.
+		// Only migrate confirmed mismatches, never discard bindings on an offline volume.
+		if chat.ProjectID != nil && chat.WorktreeBranch != "" && chat.WorktreePath != "" {
+			project := gitops.ExpandHome(projectPaths[*chat.ProjectID])
+			wt := gitops.ExpandHome(chat.WorktreePath)
+			if project != "" && gitops.IsGitRepo(project) && gitops.IsGitRepo(wt) && !gitops.IsProjectWorktree(project, wt) {
+				ResetSessionWorkspace(chat)
+				sanitized = true
+			}
+		}
+		historyChanged := false
 		if disk.Sessions[i].IsRunning {
 			disk.Sessions[i].IsRunning = false
+			historyChanged = true
 			sanitized = true
 		}
 		if disk.Sessions[i].ActiveMessageID != nil {
@@ -383,6 +425,7 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 			sanitized = true
 		}
 		if SanitizeSessionReplayDuplicates(&disk.Sessions[i]) {
+			historyChanged = true
 			sanitized = true
 		}
 		if capped, changed := capStoredDiffFiles(disk.Sessions[i].DiffFiles); changed {
@@ -394,6 +437,7 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 		for mi := range disk.Sessions[i].Messages {
 			if ac := disk.Sessions[i].Messages[mi].ApprovalCard; ac != nil && ac.Decision == "PENDING" {
 				ac.Decision = "REJECTED"
+				historyChanged = true
 				sanitized = true
 			}
 			for si := range disk.Sessions[i].Messages[mi].ProcessSteps {
@@ -402,9 +446,13 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 					st.Status = "failed"
 					st.DurationLabel = "已中断"
 					st.IsWarning = true
+					historyChanged = true
 					sanitized = true
 				}
 			}
+		}
+		if historyChanged {
+			disk.Sessions[i].MessageSeq++
 		}
 		if disk.Sessions[i].UpdatedAtMs <= 0 {
 			if backfilled := ResolveSessionUpdatedAtMs(disk.Sessions[i]); backfilled > 0 {
@@ -424,10 +472,23 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 			disk.Bots[i].RunState = "IDLE"
 			sanitized = true
 		}
+		if (disk.Bots[i].ID == "bot_chief" || strings.EqualFold(disk.Bots[i].RoleKind, "DISPATCHER")) &&
+			(disk.Bots[i].Name == "幕僚长总控" || disk.Bots[i].Name == "幕僚长 · 总控") {
+			disk.Bots[i].Name = "幕僚长"
+			sanitized = true
+		}
 	}
 	for i := range disk.BotConversations {
+		if (disk.BotConversations[i].ID == "bconv_chief_main" || disk.BotConversations[i].Kind == "DISPATCHER") &&
+			!disk.BotConversations[i].HasCustomTitle &&
+			(disk.BotConversations[i].Title == "幕僚长总控" || disk.BotConversations[i].Title == "幕僚长 · 总控") {
+			disk.BotConversations[i].Title = "幕僚长"
+			sanitized = true
+		}
+		historyChanged := false
 		if disk.BotConversations[i].RunState == "RUNNING" || disk.BotConversations[i].RunState == "APPROVAL_PAUSED" {
 			disk.BotConversations[i].RunState = "IDLE"
+			historyChanged = true
 			sanitized = true
 		}
 		if disk.BotConversations[i].LiveStatusText != "" ||
@@ -440,15 +501,20 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 			disk.BotConversations[i].LiveEye = ""
 			sanitized = true
 		}
+		convMsgSanitized := false
 		if sanitizeStaleBotBubbles(disk.BotConversations[i].Messages) {
+			historyChanged = true
 			sanitized = true
+			convMsgSanitized = true
 		}
 		if backfillBotBubbleTimestamps(disk.BotConversations[i].Messages) {
 			sanitized = true
 		}
 		for ti := range disk.BotConversations[i].Topics {
 			if sanitizeStaleBotBubbles(disk.BotConversations[i].Topics[ti].Messages) {
+				historyChanged = true
 				sanitized = true
+				convMsgSanitized = true
 			}
 			if backfillBotBubbleTimestamps(disk.BotConversations[i].Topics[ti].Messages) {
 				sanitized = true
@@ -456,18 +522,37 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 		}
 		for si := range disk.BotConversations[i].SideChats {
 			if sanitizeStaleBotBubbles(disk.BotConversations[i].SideChats[si].Messages) {
+				historyChanged = true
 				sanitized = true
+				convMsgSanitized = true
 			}
 			if backfillBotBubbleTimestamps(disk.BotConversations[i].SideChats[si].Messages) {
 				sanitized = true
 			}
+		}
+		for tki := range disk.BotConversations[i].Tickets {
+			if disk.BotConversations[i].Tickets[tki].Status == "RUNNING" {
+				disk.BotConversations[i].Tickets[tki].Status = "FAILED"
+				if disk.BotConversations[i].Tickets[tki].Summary == "" || strings.Contains(disk.BotConversations[i].Tickets[tki].Summary, "正在") {
+					disk.BotConversations[i].Tickets[tki].Summary = "服务重启已中断"
+				}
+				sanitized = true
+				convMsgSanitized = true
+			}
+		}
+		if convMsgSanitized {
+			disk.BotConversations[i].MessageSeq++
 		}
 		if resolvedMs := ResolveBotConvUpdatedAtMs(disk.BotConversations[i]); resolvedMs > disk.BotConversations[i].UpdatedAtMs {
 			disk.BotConversations[i].UpdatedAtMs = resolvedMs
 			sanitized = true
 		}
 		if SanitizeBotConvReplayDuplicates(&disk.BotConversations[i]) {
+			historyChanged = true
 			sanitized = true
+		}
+		if historyChanged {
+			disk.BotConversations[i].MessageSeq++
 		}
 		if ClearBotConvDrafts(&disk.BotConversations[i]) {
 			sanitized = true
@@ -601,8 +686,10 @@ func (s *Store) loadOrSeed(port int, relayURL string) {
 		s.disk.ProviderConfigs = make(map[string]proto.ProviderUserConfig)
 	}
 	s.syncRedactedProviderConfigsLocked()
-	for _, b := range s.disk.Bots {
-		s.syncBotFilesToDisk(b)
+	for i := range s.disk.Bots {
+		if s.reconcileBotFiles(&s.disk.Bots[i], true) {
+			s.disk.Rev++
+		}
 	}
 	s.refreshHostInfoLocked(port, relayURL)
 	s.recomputeStateHashLocked()
@@ -731,34 +818,110 @@ func ExtractMemoryBullets(md string) []string {
 	return out
 }
 
+func (s *Store) privateBotDir(id string) (string, bool) {
+	if !isSafeBotID(id) {
+		return "", false
+	}
+	dir := s.dataDir
+	for _, name := range []string{"bots", strings.TrimSpace(id)} {
+		dir = filepath.Join(dir, name)
+		if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+			return "", false
+		}
+		if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+			return "", false
+		}
+	}
+	return dir, true
+}
+
+func readBotFile(path string) (string, bool) {
+	const limit = 128 * 1024
+	st, err := os.Lstat(path)
+	if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Size() > limit {
+		return "", false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	if opened, err := f.Stat(); err != nil || !os.SameFile(st, opened) {
+		return "", false
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil || len(raw) > limit || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 {
+		return "", false
+	}
+	txt := strings.ReplaceAll(string(raw), "\r\n", "\n")
+	return txt, strings.TrimSpace(txt) != ""
+}
+
 func (s *Store) syncBotFilesToDisk(bot proto.BotContact) {
-	if !isSafeBotID(bot.ID) {
-		return
-	}
+	s.reconcileBotFiles(&bot, false)
+}
+
+// Import offline edits before exporting the snapshot. Last-sync hashes are private
+// to the bot directory, never part of the protocol. Preserve both sides on conflict.
+func (s *Store) reconcileBotFiles(bot *proto.BotContact, startup bool) bool {
+	s.botDiskMu.Lock()
+	defer s.botDiskMu.Unlock()
 	safeID := strings.TrimSpace(bot.ID)
-	botDir := filepath.Join(s.dataDir, "bots", safeID)
-	_ = os.MkdirAll(botDir, 0o700)
-	var dig botFileDigest
-	soulPath := filepath.Join(botDir, "SOUL.md")
-	if st, err := os.Lstat(soulPath); err == nil && st.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(soulPath)
+	botDir, ok := s.privateBotDir(safeID)
+	if !ok {
+		return false
 	}
-	if strings.TrimSpace(bot.SoulPrompt) != "" {
-		_ = os.WriteFile(soulPath, []byte(bot.SoulPrompt), 0o600)
-		dig.soulHash = sha256Text(bot.SoulPrompt)
-	} else {
-		_ = os.Remove(soulPath)
+	manifest := filepath.Join(botDir, ".sync.json")
+	prev := s.botDiskDigests[safeID]
+	if startup {
+		if raw, valid := readBotFile(manifest); valid {
+			_ = json.Unmarshal([]byte(raw), &prev)
+		}
+	}
+	dig := prev
+	syncFile := func(name string, value *string, hash *string) bool {
+		path := filepath.Join(botDir, name)
+		current, valid := readBotFile(path)
+		if startup && !valid {
+			if _, err := os.Lstat(path); !os.IsNotExist(err) {
+				return false
+			}
+		}
+		if valid && current == *value {
+			*hash = sha256Text(current)
+			return false
+		}
+		if startup && valid && sha256Text(current) != *hash {
+			if *value != "" && sha256Text(*value) != *hash {
+				backup := path + ".conflict-" + sha256Text(*value)[:12]
+				if err := writeFileAtomicFsync(backup, []byte(*value), 0600); err != nil {
+					return false
+				}
+			}
+			*value = current
+			*hash = sha256Text(current)
+			return true
+		}
+		if strings.TrimSpace(*value) == "" {
+			if err := os.Remove(path); err == nil || os.IsNotExist(err) {
+				*hash = ""
+			}
+		} else if writeFileAtomicFsync(path, []byte(*value), 0600) == nil {
+			*hash = sha256Text(*value)
+		}
+		return false
+	}
+	changed := syncFile("SOUL.md", &bot.SoulPrompt, &dig.SoulHash)
+	if syncFile("MEMORY.md", &bot.MemoryMarkdown, &dig.MemHash) {
+		bot.Memories = ExtractMemoryBullets(bot.MemoryMarkdown)
+		bot.MemoryUpdatedAt = "已同步磁盘变更"
+		changed = true
+	}
+	if dig != prev {
+		raw, _ := json.Marshal(dig)
+		_ = writeFileAtomicFsync(manifest, raw, 0600)
 	}
 	memPath := filepath.Join(botDir, "MEMORY.md")
-	if st, err := os.Lstat(memPath); err == nil && st.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(memPath)
-	}
-	if strings.TrimSpace(bot.MemoryMarkdown) != "" {
-		_ = os.WriteFile(memPath, []byte(bot.MemoryMarkdown), 0o600)
-		dig.memHash = sha256Text(bot.MemoryMarkdown)
-	} else {
-		_ = os.Remove(memPath)
-	}
 	// Bot MEMORY.md stays strictly inside private ~/.milo/bots/<id>/ (0700/0600) so
 	// unrelated chats or subagents exploring a shared workspace cannot ingest another
 	// Bot's private memory. Also clean up any legacy <workspace>/.milo/bots/<id>/MEMORY.md
@@ -792,12 +955,11 @@ func (s *Store) syncBotFilesToDisk(bot proto.BotContact) {
 			}
 		}
 	}
-	s.botDiskMu.Lock()
 	if s.botDiskDigests == nil {
 		s.botDiskDigests = make(map[string]botFileDigest)
 	}
 	s.botDiskDigests[safeID] = dig
-	s.botDiskMu.Unlock()
+	return changed
 }
 
 // SyncBotFilesFromDisk performs bidirectional sync: if an external editor or coding CLI modified
@@ -827,28 +989,15 @@ func (s *Store) SyncBotFilesFromDisk(botID string) (proto.BotContact, bool) {
 	prev := s.botDiskDigests[safeID]
 	s.botDiskMu.Unlock()
 
-	readBounded := func(p string) (string, time.Time, bool) {
-		st, err := os.Lstat(p)
-		if err != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Size() > 128*1024 {
-			return "", time.Time{}, false
-		}
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			return "", time.Time{}, false
-		}
-		txt := strings.ReplaceAll(string(raw), "\r\n", "\n")
-		if strings.TrimSpace(txt) == "" {
-			return "", time.Time{}, false
-		}
-		return txt, st.ModTime(), true
+	botDir, ok := s.privateBotDir(safeID)
+	if !ok {
+		return cur, false
 	}
-
-	botDir := filepath.Join(s.dataDir, "bots", safeID)
 	soulChanged := false
 	newSoul := cur.SoulPrompt
-	if txt, _, ok := readBounded(filepath.Join(botDir, "SOUL.md")); ok {
+	if txt, ok := readBotFile(filepath.Join(botDir, "SOUL.md")); ok {
 		h := sha256Text(txt)
-		if h != prev.soulHash && strings.TrimSpace(txt) != strings.TrimSpace(cur.SoulPrompt) {
+		if h != prev.SoulHash && strings.TrimSpace(txt) != strings.TrimSpace(cur.SoulPrompt) {
 			newSoul = strings.TrimSpace(txt)
 			soulChanged = true
 		}
@@ -856,9 +1005,9 @@ func (s *Store) SyncBotFilesFromDisk(botID string) (proto.BotContact, bool) {
 
 	memChanged := false
 	newMem := cur.MemoryMarkdown
-	if txt, _, ok := readBounded(filepath.Join(botDir, "MEMORY.md")); ok {
+	if txt, ok := readBotFile(filepath.Join(botDir, "MEMORY.md")); ok {
 		h := sha256Text(txt)
-		if h != prev.memHash && strings.TrimSpace(txt) != strings.TrimSpace(cur.MemoryMarkdown) {
+		if h != prev.MemHash && strings.TrimSpace(txt) != strings.TrimSpace(cur.MemoryMarkdown) {
 			newMem = txt
 			memChanged = true
 		}
@@ -929,11 +1078,32 @@ func (s *Store) currentEndpoints(port int, listenAddr string) []string {
 	return out
 }
 
-func currentTailscaleEndpoints(port int, listenAddr string) []string {
-	if isLoopbackListenAddr(listenAddr) {
-		return nil
+func currentTailscaleEndpoints(port int, listenAddr string, embedded []string) []string {
+	var out []string
+	seen := make(map[string]struct{}, 4)
+	for _, ep := range embedded {
+		clean := strings.TrimSpace(ep)
+		if clean == "" {
+			continue
+		}
+		if _, ok := seen[clean]; !ok {
+			seen[clean] = struct{}{}
+			out = append(out, clean)
+		}
 	}
-	return discovery.DetectTailscaleStatus(port).Endpoints
+	if !isLoopbackListenAddr(listenAddr) {
+		for _, ep := range discovery.DetectTailscaleStatus(port).Endpoints {
+			clean := strings.TrimSpace(ep)
+			if clean == "" {
+				continue
+			}
+			if _, ok := seen[clean]; !ok {
+				seen[clean] = struct{}{}
+				out = append(out, clean)
+			}
+		}
+	}
+	return out
 }
 
 // Port returns the listening daemon port lock-free without touching network/tailscale discovery.
@@ -955,17 +1125,41 @@ func (s *Store) refreshHostInfoLocked(port int, relayURL string) {
 		ListenAddr:            listenAddr,
 		Port:                  port,
 		Endpoints:             s.currentEndpoints(port, listenAddr),
-		TailscaleEndpoints:    currentTailscaleEndpoints(port, listenAddr),
+		TailscaleEndpoints:    currentTailscaleEndpoints(port, listenAddr, s.embeddedTSEndpoints),
 		RelayURL:              relayURL,
 		RequireDeviceApproval: s.disk.RequireDeviceApproval,
 		PairedDevices:         append([]proto.PairedDevice(nil), s.disk.PairedDevices...),
-		Version:               "2.35.10",
+		Version:               "2.35.21",
 	}
 	if strings.TrimSpace(s.disk.CustomTunnelURL) != "" {
 		s.hostInfo.TunnelURL = strings.TrimSpace(s.disk.CustomTunnelURL)
 		s.hostInfo.TunnelStatus = "running"
 	} else if s.hostInfo.TunnelStatus == "" {
 		s.hostInfo.TunnelStatus = "stopped"
+	}
+	if s.disk.ServerID != "" {
+		if len(s.disk.ConnectedHosts) == 0 {
+			s.disk.ConnectedHosts = []proto.ConnectedHost{
+				{
+					ID:          s.disk.ServerID,
+					Name:        s.hostInfo.Name,
+					Platform:    s.hostInfo.Platform,
+					StatusLabel: "1ms",
+					IsCurrent:   true,
+					OSKind:      s.hostInfo.OSKind,
+					Endpoint:    fmt.Sprintf("ws://127.0.0.1:%d/ws", port),
+					ServerID:    s.disk.ServerID,
+				},
+			}
+		} else if len(s.disk.ConnectedHosts) == 1 {
+			h := &s.disk.ConnectedHosts[0]
+			if h.ID == "dev_macbook_host" || h.ID == "" {
+				h.ID = s.disk.ServerID
+			}
+			if h.ServerID == "" && h.ID == s.disk.ServerID {
+				h.ServerID = s.disk.ServerID
+			}
+		}
 	}
 }
 
@@ -1075,10 +1269,11 @@ func (s *Store) HostInfo() proto.HostInfo {
 	secret := s.offerSecret
 	pairedCopy := append([]proto.PairedDevice(nil), s.disk.PairedDevices...)
 	reqApproval := s.disk.RequireDeviceApproval
+	embeddedEps := append([]string(nil), s.embeddedTSEndpoints...)
 	s.mu.RUnlock()
 
 	info.Endpoints = s.currentEndpoints(info.Port, info.ListenAddr)
-	info.TailscaleEndpoints = currentTailscaleEndpoints(info.Port, info.ListenAddr)
+	info.TailscaleEndpoints = currentTailscaleEndpoints(info.Port, info.ListenAddr, embeddedEps)
 	info.PairedDevices = pairedCopy
 	info.RequireDeviceApproval = reqApproval
 	if info.HostPublicKey != "" && info.ServerID != "" {
@@ -1277,9 +1472,10 @@ func (s *Store) BuildPairingOffer(ttl time.Duration) (crypto.PairingOffer, strin
 	s.mu.RLock()
 	info := s.hostInfo
 	secret := s.offerSecret
+	embeddedEps := append([]string(nil), s.embeddedTSEndpoints...)
 	s.mu.RUnlock()
 	info.Endpoints = s.currentEndpoints(info.Port, info.ListenAddr)
-	info.TailscaleEndpoints = currentTailscaleEndpoints(info.Port, info.ListenAddr)
+	info.TailscaleEndpoints = currentTailscaleEndpoints(info.Port, info.ListenAddr, embeddedEps)
 	return buildCompactOffer(info, secret, ttl)
 }
 
@@ -1341,6 +1537,41 @@ func (s *Store) UpdateTunnelInfo(status, tunnelURL string) {
 	})
 }
 
+func (s *Store) EmbeddedTailscaleConfig() (enabled bool, controlURL, hostname string) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.disk.EmbeddedTailscaleEnabled, s.disk.EmbeddedTailscaleControlURL, s.disk.EmbeddedTailscaleHostname
+}
+
+func (s *Store) SetEmbeddedTailscaleConfig(enabled bool, controlURL, hostname string) {
+	s.mu.Lock()
+	s.disk.EmbeddedTailscaleEnabled = enabled
+	s.disk.EmbeddedTailscaleControlURL = strings.TrimSpace(controlURL)
+	s.disk.EmbeddedTailscaleHostname = strings.TrimSpace(hostname)
+	s.scheduleSaveLocked()
+	s.mu.Unlock()
+}
+
+func (s *Store) SetEmbeddedTailscaleEndpoints(endpoints []string) {
+	clean := make([]string, 0, len(endpoints))
+	seen := make(map[string]struct{}, len(endpoints))
+	for _, ep := range endpoints {
+		c := strings.TrimSpace(ep)
+		if c == "" {
+			continue
+		}
+		if _, ok := seen[c]; !ok {
+			seen[c] = struct{}{}
+			clean = append(clean, c)
+		}
+	}
+	s.MutateAndEmit("hostStatusUpdate", func(d *DiskState) proto.DeltaPatch {
+		s.embeddedTSEndpoints = clean
+		hi := s.hostInfoSnapshotLocked(d)
+		return proto.DeltaPatch{HostInfo: &hi}
+	})
+}
+
 func (s *Store) PairedDevices() []proto.PairedDevice {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -1352,7 +1583,7 @@ func (s *Store) PairedDevices() []proto.PairedDevice {
 func (s *Store) hostInfoSnapshotLocked(d *DiskState) proto.HostInfo {
 	info := s.hostInfo
 	info.Endpoints = s.currentEndpoints(info.Port, info.ListenAddr)
-	info.TailscaleEndpoints = currentTailscaleEndpoints(info.Port, info.ListenAddr)
+	info.TailscaleEndpoints = currentTailscaleEndpoints(info.Port, info.ListenAddr, s.embeddedTSEndpoints)
 	info.RequireDeviceApproval = d.RequireDeviceApproval
 	info.PairedDevices = append([]proto.PairedDevice(nil), d.PairedDevices...)
 	if info.HostPublicKey != "" && info.ServerID != "" {
@@ -1660,7 +1891,10 @@ func (s *Store) TouchDevice(deviceID, transport, remoteAddr string) {
 			if d.PairedDevices[i].DeviceID == deviceID {
 				d.PairedDevices[i].LastSeenAtMs = time.Now().UnixMilli()
 				if transport != "" {
-					d.PairedDevices[i].Transport = transport
+					// Preserve SSH label when forwarded over loopback 127.0.0.1
+					if !(strings.EqualFold(transport, "LOCAL") && strings.EqualFold(d.PairedDevices[i].Transport, "SSH")) {
+						d.PairedDevices[i].Transport = transport
+					}
 				}
 				if remoteAddr != "" {
 					d.PairedDevices[i].RemoteAddr = remoteAddr
@@ -1917,7 +2151,7 @@ func (s *Store) DeltasSince(sinceRev uint64) ([]proto.DeltaPatch, bool) {
 	if sinceRev == s.disk.Rev {
 		return nil, true
 	}
-	if len(s.deltaRing) == 0 || sinceRev < s.deltaRing[0].Rev-1 {
+	if len(s.deltaRing) == 0 || s.deltaRing[0].Rev == 0 || sinceRev < s.deltaRing[0].Rev-1 {
 		return nil, false
 	}
 	var out []proto.DeltaPatch
@@ -1949,7 +2183,8 @@ func (s *Store) drainEmitQueue() {
 
 func isEphemeralStreamingDeltaKind(kind string) bool {
 	switch kind {
-	case "messageChunk", "thinkingChunk", "botBubbleChunk", "botThinkingChunk":
+	case "messageChunk", "thinkingChunk", "botBubbleChunk", "botThinkingChunk",
+		"botActivity", "sessionProcessStep", "botProcessStep":
 		return true
 	default:
 		return false
@@ -2114,23 +2349,25 @@ func (s *Store) Close() {
 }
 
 func writeFileAtomicFsync(path string, data []byte, perm os.FileMode) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp-*")
 	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	defer os.Remove(tmp)
+	if err = f.Chmod(perm); err != nil {
+		_ = f.Close()
 		return err
 	}
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Sync(); err != nil {
 		_ = f.Close()
-		_ = os.Remove(tmp)
 		return err
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(tmp)
 		return err
 	}
 	return os.Rename(tmp, path)
@@ -2165,9 +2402,19 @@ func (s *Store) persistOnce(force bool) {
 	if err != nil {
 		return
 	}
-	// Maintain a last-known-good .bak copy atomically before replacing the primary state file.
+	// Maintain a last-known-good .bak copy without paying a second full fsync() on every save:
+	// hard-link the ALREADY-fsynced primary state file to .bak.tmp -> atomic rename to .bak (O(1) inode op),
+	// falling back to writeFileAtomicFsync only if hardlinks are unsupported on the filesystem.
 	if len(s.lastGoodSavedBytes) > 0 {
-		_ = writeFileAtomicFsync(s.statePath+".bak", s.lastGoodSavedBytes, 0o600)
+		bakPath := s.statePath + ".bak"
+		bakTmp := bakPath + ".tmp"
+		_ = os.Remove(bakTmp)
+		if os.Link(s.statePath, bakTmp) == nil && os.Rename(bakTmp, bakPath) == nil {
+			// .bak now points atomically to the previously fsynced primary inode.
+		} else {
+			_ = os.Remove(bakTmp)
+			_ = writeFileAtomicFsync(bakPath, s.lastGoodSavedBytes, 0o600)
+		}
 	}
 	if err := writeFileAtomicFsync(s.statePath, raw, 0o600); err != nil {
 		log.Printf("[store] ERROR: failed to persist %s: %v", s.statePath, err)
@@ -2626,7 +2873,7 @@ func defaultSeedState(port int) DiskState {
 			{
 				BotID:          "bot_chief",
 				ID:             "bconv_chief_main",
-				Title:          "幕僚长总控",
+				Title:          "幕僚长",
 				Kind:           "DISPATCHER",
 				MemberBotIDs:   []string{"bot_chief"},
 				HostID:         serverID,
@@ -2840,6 +3087,86 @@ type replayMsg struct {
 	steps    *[]proto.BotProcessStep
 }
 
+// trimmedLeading40Runes extracts the exact first 40 runes of strings.TrimSpace(s) in O(1) time
+// without scanning the interior of multi-hundred-kilobyte thinking strings.
+func trimmedLeading40Runes(s string) (string, bool) {
+	if len(s) < 40 {
+		return "", false
+	}
+	start := 0
+	for start < len(s) {
+		r, sz := utf8.DecodeRuneInString(s[start:])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		start += sz
+	}
+	end := len(s)
+	for end > start {
+		r, sz := utf8.DecodeLastRuneInString(s[start:end])
+		if !unicode.IsSpace(r) {
+			break
+		}
+		end -= sz
+	}
+	if end-start < 40 {
+		return "", false
+	}
+	idx := start
+	count := 0
+	for idx < end && count < 40 {
+		_, sz := utf8.DecodeRuneInString(s[idx:end])
+		idx += sz
+		count++
+	}
+	if count < 40 || idx > end {
+		return "", false
+	}
+	return s[start:idx], true
+}
+
+// hasReplayCandidateFast performs a single O(M + S) pre-scan that returns false whenever no
+// non-skipped message repeats an earlier message's >=40-rune thinking opening or globally unique
+// step UID. Guaranteed zero false negatives while avoiding O(M^2 * S) allocations on clean turns.
+func hasReplayCandidateFast(msgs []replayMsg) bool {
+	var seenThinkPrefixes map[string]struct{}
+	var seenGlobalUIDs map[string]struct{}
+	for i := range msgs {
+		m := msgs[i]
+		if m.skip {
+			continue
+		}
+		if m.thinking != nil && *m.thinking != "" {
+			if p40, ok := trimmedLeading40Runes(*m.thinking); ok {
+				if seenThinkPrefixes == nil {
+					seenThinkPrefixes = make(map[string]struct{}, len(msgs))
+				}
+				if _, dup := seenThinkPrefixes[p40]; dup {
+					return true
+				}
+				seenThinkPrefixes[p40] = struct{}{}
+			}
+		}
+		if m.steps != nil && len(*m.steps) > 0 {
+			steps := *m.steps
+			for si := range steps {
+				uid := strings.TrimSpace(steps[si].UID)
+				if isRunLocalStepUID(uid) {
+					continue
+				}
+				if seenGlobalUIDs == nil {
+					seenGlobalUIDs = make(map[string]struct{}, 32)
+				}
+				if _, dup := seenGlobalUIDs[uid]; dup {
+					return true
+				}
+				seenGlobalUIDs[uid] = struct{}{}
+			}
+		}
+	}
+	return false
+}
+
 // sanitizeReplayCore strips previous-turn content that a provider replayed (e.g. ACP session/load
 // history replay) into a later assistant message. A message is only touched when there is
 // structural replay evidence: its thinking begins with a prior turn's full (>=40 rune) thinking, or
@@ -2847,30 +3174,57 @@ type replayMsg struct {
 // earlier reply, and distinct run-local step IDs (call_N, item_N, agy_plan...) are never dropped.
 // Runs bounded fixed-point passes so multi-hop replay chains converge in a single call.
 func sanitizeReplayCore(msgs []replayMsg) bool {
+	if len(msgs) < 2 || !hasReplayCandidateFast(msgs) {
+		return false
+	}
 	anyChanged := false
 	for pass := 0; pass < 16; pass++ {
 		passChanged := false
+		// Pre-index earliest message index per global step UID once per pass so overlap checks are O(steps)
+		// instead of O(M^2) map allocations under s.mu.Lock(), preserving identical replay semantics.
+		earliestGlobalUID := make(map[string]int)
+		for k := 0; k < len(msgs); k++ {
+			if msgs[k].skip || len(*msgs[k].steps) == 0 {
+				continue
+			}
+			for _, st := range *msgs[k].steps {
+				if uid := strings.TrimSpace(st.UID); !isRunLocalStepUID(uid) {
+					if _, exists := earliestGlobalUID[uid]; !exists {
+						earliestGlobalUID[uid] = k
+					}
+				}
+			}
+		}
+
 		for j := len(msgs) - 1; j >= 1; j-- {
 			cur := msgs[j]
 			if cur.skip {
 				continue
 			}
-			evidenceK := -1
-			thinkingK := -1
-			for k := j - 1; k >= 0; k-- {
-				if msgs[k].skip {
-					continue
-				}
-				_, thinkingReplayed := stripReplayPrefix(*msgs[k].thinking, *cur.thinking, true)
-				if thinkingReplayed && thinkingK < 0 {
-					thinkingK = k
-				}
-				if thinkingReplayed || hasOverlappingProcessStepUID(*msgs[k].steps, *cur.steps) {
-					evidenceK = k
-					break
+			hasUIDOverlap := false
+			if len(earliestGlobalUID) > 0 && len(*cur.steps) > 0 {
+				for _, st := range *cur.steps {
+					if uid := strings.TrimSpace(st.UID); !isRunLocalStepUID(uid) {
+						if k, ok := earliestGlobalUID[uid]; ok && k < j {
+							hasUIDOverlap = true
+							break
+						}
+					}
 				}
 			}
-			if evidenceK < 0 {
+			thinkingK := -1
+			if len(*cur.thinking) >= 40 {
+				for k := j - 1; k >= 0; k-- {
+					if msgs[k].skip || len(*msgs[k].thinking) < 40 {
+						continue
+					}
+					if _, thinkingReplayed := stripReplayPrefix(*msgs[k].thinking, *cur.thinking, true); thinkingReplayed {
+						thinkingK = k
+						break
+					}
+				}
+			}
+			if !hasUIDOverlap && thinkingK < 0 {
 				continue
 			}
 			if strings.TrimSpace(*cur.text) != "" {
@@ -2924,30 +3278,257 @@ func sanitizeReplayCore(msgs []replayMsg) bool {
 	return anyChanged
 }
 
+const maxInlineProseURLBytes = 2048
+const truncatedRunawayURLPrefixBytes = 120
+
+func isRunawayURLStopByte(b byte) bool {
+	return b <= ' ' || b == '<' || b == '>' || b == '"' || b == '\'' || b == '`'
+}
+
+func truncateUTF8Safe(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && (s[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	if cut <= 0 {
+		return s[:maxBytes]
+	}
+	return s[:cut]
+}
+
+func sanitizeRunawayURLsInProseLine(line string) (string, bool) {
+	if len(line) <= maxInlineProseURLBytes || (!strings.Contains(line, "://") && !strings.Contains(line, "HTTP")) {
+		return line, false
+	}
+	n := len(line)
+	var b strings.Builder
+	changed := false
+	copied := 0
+	i := 0
+
+	hasHTTPAt := func(idx int) int {
+		if idx+7 <= n && strings.EqualFold(line[idx:idx+7], "http://") {
+			return 7
+		}
+		if idx+8 <= n && strings.EqualFold(line[idx:idx+8], "https://") {
+			return 8
+		}
+		return 0
+	}
+
+	scanURLToken := func(start int, inMarkdownParens bool) (urlEnd int, afterToken int) {
+		k := start
+		parenDepth := 0
+		for k < n {
+			c := line[k]
+			if isRunawayURLStopByte(c) {
+				break
+			}
+			// UTF-8 lead byte >= 0xE3 corresponds to CJK / fullwidth punctuation (>= U+3000)
+			if c >= 0xE3 {
+				break
+			}
+			if c == '(' {
+				parenDepth++
+			} else if c == ')' {
+				if parenDepth == 0 {
+					if inMarkdownParens {
+						return k, k + 1
+					}
+					break
+				}
+				parenDepth--
+			}
+			k++
+		}
+		return k, k
+	}
+
+	for i < n {
+		// 1. Markdown link or image with runaway URL target: [label](https://... >2048 bytes ...)
+		if line[i] == '[' || (line[i] == '!' && i+1 < n && line[i+1] == '[') {
+			bStart := i
+			if line[i] == '!' {
+				bStart = i + 1
+			}
+			closeBracket := -1
+			maxLabelEnd := bStart + 1 + 240
+			if maxLabelEnd > n {
+				maxLabelEnd = n
+			}
+			for j := bStart + 1; j < maxLabelEnd; j++ {
+				if line[j] == '\\' && j+1 < maxLabelEnd {
+					j++
+					continue
+				}
+				if line[j] == ']' {
+					closeBracket = j
+					break
+				}
+			}
+			if closeBracket > bStart && closeBracket+1 < n && line[closeBracket+1] == '(' {
+				uStart := closeBracket + 2
+				for uStart < n && (line[uStart] == ' ' || line[uStart] == '\t') {
+					uStart++
+				}
+				angleWrapped := false
+				if uStart < n && line[uStart] == '<' {
+					angleWrapped = true
+					uStart++
+				}
+				if hasHTTPAt(uStart) > 0 {
+					urlEnd, afterTok := scanURLToken(uStart, !angleWrapped)
+					if angleWrapped && afterTok < n && line[afterTok] == '>' {
+						afterTok++
+						for afterTok < n && (line[afterTok] == ' ' || line[afterTok] == '\t') {
+							afterTok++
+						}
+						if afterTok < n && line[afterTok] == ')' {
+							afterTok++
+						}
+					}
+					if urlEnd-uStart > maxInlineProseURLBytes {
+						if !changed {
+							b.Grow(n - (urlEnd - uStart) + 64)
+							changed = true
+						}
+						b.WriteString(line[copied:i])
+						label := strings.TrimSpace(line[bStart+1 : closeBracket])
+						if label != "" {
+							b.WriteString(label)
+						} else {
+							b.WriteString(truncateUTF8Safe(line[uStart:urlEnd], truncatedRunawayURLPrefixBytes))
+							b.WriteString("…")
+						}
+						copied = afterTok
+						i = afterTok
+						continue
+					}
+				}
+			}
+		}
+
+		// 2. Angle-bracketed or bare runaway URL: <https://... >2048 ...> or https://... >2048 ...
+		angleOpen := line[i] == '<' && i+1 < n && hasHTTPAt(i+1) > 0
+		directHTTP := !angleOpen && hasHTTPAt(i) > 0 && (i == 0 || !(line[i-1] >= 'a' && line[i-1] <= 'z' || line[i-1] >= 'A' && line[i-1] <= 'Z' || line[i-1] >= '0' && line[i-1] <= '9'))
+		if angleOpen || directHTTP {
+			uStart := i
+			if angleOpen {
+				uStart = i + 1
+			}
+			urlEnd, _ := scanURLToken(uStart, false)
+			afterTok := urlEnd
+			if angleOpen && afterTok < n && line[afterTok] == '>' {
+				afterTok++
+			}
+			if urlEnd-uStart > maxInlineProseURLBytes {
+				if !changed {
+					b.Grow(n - (urlEnd - uStart) + 64)
+					changed = true
+				}
+				b.WriteString(line[copied:i])
+				b.WriteString(truncateUTF8Safe(line[uStart:urlEnd], truncatedRunawayURLPrefixBytes))
+				b.WriteString("…")
+				copied = afterTok
+				i = afterTok
+				continue
+			}
+		}
+		i++
+	}
+
+	if !changed {
+		return line, false
+	}
+	b.WriteString(line[copied:])
+	return b.String(), true
+}
+
+// SanitizeRunawayInlineURLs collapses pathological >2KB single-line URL hallucinations
+// (such as unclosed 390KB grounding-api-redirect repetition loops) outside fenced code blocks
+// while leaving normal links, prose, and code blocks completely intact.
+func SanitizeRunawayInlineURLs(s string) (string, bool) {
+	if len(s) <= maxInlineProseURLBytes || (!strings.Contains(s, "://") && !strings.Contains(s, "HTTP")) {
+		return s, false
+	}
+	lines := strings.Split(s, "\n")
+	inFence := false
+	anyChanged := false
+	for idx, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || len(rawLine) <= maxInlineProseURLBytes {
+			continue
+		}
+		if cleanLine, ok := sanitizeRunawayURLsInProseLine(rawLine); ok {
+			lines[idx] = cleanLine
+			anyChanged = true
+		}
+	}
+	if !anyChanged {
+		return s, false
+	}
+	return strings.Join(lines, "\n"), true
+}
+
 // SanitizeSessionReplayDuplicates removes replayed previous-turn prefixes from assistant messages,
-// in reverse chronological order so multi-turn chains peel cleanly. See sanitizeReplayCore.
+// in reverse chronological order so multi-turn chains peel cleanly, and heals runaway >2KB URL hallucinations.
 func SanitizeSessionReplayDuplicates(sess *proto.ChatSession) bool {
-	if sess == nil || len(sess.Messages) < 2 {
+	if sess == nil || len(sess.Messages) == 0 {
 		return false
+	}
+	runawayChanged := false
+	for i := range sess.Messages {
+		m := &sess.Messages[i]
+		if m.IsUser {
+			continue
+		}
+		if clean, ok := SanitizeRunawayInlineURLs(m.Text); ok {
+			m.Text = clean
+			runawayChanged = true
+		}
+	}
+	if len(sess.Messages) < 2 {
+		return runawayChanged
 	}
 	views := make([]replayMsg, len(sess.Messages))
 	for i := range sess.Messages {
 		m := &sess.Messages[i]
 		views[i] = replayMsg{skip: m.IsUser, text: &m.Text, thinking: &m.ThinkingText, steps: &m.ProcessSteps}
 	}
-	return sanitizeReplayCore(views)
+	return sanitizeReplayCore(views) || runawayChanged
 }
 
 func sanitizeBotBubbleSlice(msgs []proto.BotChatBubble) bool {
-	if len(msgs) < 2 {
+	if len(msgs) == 0 {
 		return false
+	}
+	runawayChanged := false
+	for i := range msgs {
+		m := &msgs[i]
+		if m.IsFromUser || m.IsContextResetMarker {
+			continue
+		}
+		if clean, ok := SanitizeRunawayInlineURLs(m.Text); ok {
+			m.Text = clean
+			runawayChanged = true
+		}
+	}
+	if len(msgs) < 2 {
+		return runawayChanged
 	}
 	views := make([]replayMsg, len(msgs))
 	for i := range msgs {
 		m := &msgs[i]
 		views[i] = replayMsg{skip: m.IsFromUser || m.IsContextResetMarker, text: &m.Text, thinking: &m.ThinkingText, steps: &m.ProcessSteps}
 	}
-	return sanitizeReplayCore(views)
+	return sanitizeReplayCore(views) || runawayChanged
 }
 
 // SanitizeBotConvReplayDuplicates strips any replayed earlier-turn prefixes from bot conversation messages.
@@ -3021,6 +3602,31 @@ func LatestBotConvBubbleID(conv proto.BotConversation) string {
 	return bestKey
 }
 
+// MaxBotConvBubbleCreatedAtMs returns the highest non-zero CreatedAtMs across all non-marker
+// bubbles in the conversation. Finalized bot replies use this floor so clock skew between a
+// mobile device and the host daemon can never cause LatestBotConvBubbleID to lag behind a reply.
+func MaxBotConvBubbleCreatedAtMs(conv proto.BotConversation) int64 {
+	var best int64
+	scan := func(msgs []proto.BotChatBubble) {
+		for i := range msgs {
+			if msgs[i].IsContextResetMarker {
+				continue
+			}
+			if msgs[i].CreatedAtMs > best {
+				best = msgs[i].CreatedAtMs
+			}
+		}
+	}
+	scan(conv.Messages)
+	for ti := range conv.Topics {
+		scan(conv.Topics[ti].Messages)
+	}
+	for si := range conv.SideChats {
+		scan(conv.SideChats[si].Messages)
+	}
+	return best
+}
+
 // ClearBotConvDrafts strips transient composer draft text from a BotConversation so the daemon
 // never persists or broadcasts one client's input box draft back into other renders or devices.
 func ClearBotConvDrafts(conv *proto.BotConversation) bool {
@@ -3045,6 +3651,17 @@ func ClearBotConvDrafts(conv *proto.BotConversation) bool {
 		}
 	}
 	return changed
+}
+
+// SameBotConversationOwner keeps private conversation identity stable across
+// metadata updates. A group can change its lead without changing its identity.
+func SameBotConversationOwner(a, b proto.BotConversation) bool {
+	if a.ID == "" || a.ID != b.ID {
+		return false
+	}
+	ag := strings.EqualFold(strings.TrimSpace(a.Kind), "GROUP")
+	bg := strings.EqualFold(strings.TrimSpace(b.Kind), "GROUP")
+	return ag == bg && (ag || a.BotID == b.BotID)
 }
 
 // ClearGroupConvSessionOverrides strips conversation-level model/effort/permission overrides from
@@ -3140,8 +3757,12 @@ func ClearBotConvUnread(conv *proto.BotConversation, topicID *string, sideChatID
 		targetTopic := ""
 		if topicID != nil && strings.TrimSpace(*topicID) != "" {
 			targetTopic = strings.TrimSpace(*topicID)
-		} else if conv.Kind == "GROUP" && conv.ActiveTopicID != nil {
-			targetTopic = strings.TrimSpace(*conv.ActiveTopicID)
+		} else if conv.Kind == "GROUP" {
+			if conv.ActiveTopicID != nil && strings.TrimSpace(*conv.ActiveTopicID) != "" {
+				targetTopic = strings.TrimSpace(*conv.ActiveTopicID)
+			} else if len(conv.Topics) > 0 {
+				targetTopic = strings.TrimSpace(conv.Topics[0].ID)
+			}
 		}
 		if targetTopic != "" {
 			for ti := range conv.Topics {

@@ -14,7 +14,6 @@ import android.provider.OpenableColumns
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
-import android.view.animation.PathInterpolator
 import android.widget.FrameLayout
 import androidx.activity.BackEventCompat
 import androidx.activity.OnBackPressedCallback
@@ -33,6 +32,7 @@ import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.ResolvedLanguage
 import com.nexusai.app.core.dp
@@ -120,24 +120,17 @@ internal object ImeInsetResolver {
 }
 
 internal object PanelNavigationTransitionMath {
-    const val DOCK_TAB_SHIFT_DP = 14f
-    const val DOCK_TAB_START_ALPHA = 0.25f
-    const val DOCK_TAB_DURATION_MS = 175L
+    const val DOCK_TAB_SHIFT_DP = 0f
 
     /**
-     * Direction-aware horizontal micro-glide for primary bottom-dock tab transitions,
-     * synchronized with the 120Hz active pill glide direction.
+     * Primary bottom-dock tab switches are instant and direct ("tap where you want, land there"):
+     * zero horizontal micro-glide and zero alpha fade ghosting.
      */
     fun computeDockTabEntryShiftPx(
         fromIndex: Int,
         toIndex: Int,
         density: Float,
-    ): Float {
-        if (fromIndex < 0 || toIndex < 0 || fromIndex == toIndex) return 0f
-        val safeDensity = density.coerceAtLeast(0.5f)
-        val direction = if (toIndex > fromIndex) 1f else -1f
-        return direction * DOCK_TAB_SHIFT_DP * safeDensity
-    }
+    ): Float = 0f
 
     fun shouldAnimatePanelPreviewExit(
         hasRenderedMainOnce: Boolean,
@@ -151,11 +144,7 @@ internal object PanelNavigationTransitionMath {
         anyPushedOverlayActive: Boolean,
         anyOverlayJustExited: Boolean,
         isStreamingTick: Boolean,
-    ): Boolean = hasRenderedMainOnce &&
-        dockChanged &&
-        !anyPushedOverlayActive &&
-        !anyOverlayJustExited &&
-        !isStreamingTick
+    ): Boolean = false
 }
 
 internal object BottomDockDrawerPolicy {
@@ -432,8 +421,6 @@ class MainActivity : AppCompatActivity() {
     private var drawerDirtyWhileClosed = false
     private var lastDockRenderSig = 0
     private var lastRenderedDockId: String? = null
-    private var lastRenderedDockIndex: Int = -1
-    private val dockTabInterpolator = PathInterpolator(0.22f, 1f, 0.36f, 1f)
     private var wasPushedActive = false
     private var outerStackProgress = 0f
     private var outerLayersActive = false
@@ -450,8 +437,12 @@ class MainActivity : AppCompatActivity() {
         onUpdate = { pos -> applyPanelPreviewProgress((pos / 1000f).coerceIn(0f, 1f)) },
         onSettle = {
             releasePanelPreviewLayers()
-            val snapped = if (panelPreviewProgress >= 0.5f) 1f else 0f
+            val liveActive = AppStore.activeDockId == AppStore.CORE_PANEL_ID && AppStore.previewFeatureTile != null
+            val snapped = if (liveActive && panelPreviewProgress >= 0.5f) 1f else 0f
             applyPanelPreviewProgress(snapped)
+            if (snapped == 0f && ::panelTabView.isInitialized) {
+                panelTabView.clearLatchedSelection()
+            }
         },
     )
 
@@ -461,8 +452,12 @@ class MainActivity : AppCompatActivity() {
         onUpdate = { pos -> applyOuterStackProgress((pos / 1000f).coerceIn(0f, 1f)) },
         onSettle = {
             releaseOuterStackLayers()
-            val snapped = if (outerStackProgress >= 0.5f) 1f else 0f
+            val snapped = if (AppStore.isPushedWorkspaceDockActive() && outerStackProgress >= 0.5f) 1f else 0f
             applyOuterStackProgress(snapped)
+            if (snapped == 0f) {
+                if (::panelTabView.isInitialized) panelTabView.clearLatchedSelection()
+                if (::botTabView.isInitialized) botTabView.clearLatchedSelection()
+            }
         },
     )
 
@@ -487,8 +482,11 @@ class MainActivity : AppCompatActivity() {
         onUpdate = { pos -> applyBotOuterProgress((pos / 1000f).coerceIn(0f, 1f)) },
         onSettle = {
             releaseBotOuterLayers()
-            val snapped = if (botOuterProgress >= 0.5f) 1f else 0f
+            val snapped = if (AppStore.isBotPushedActive && botOuterProgress >= 0.5f) 1f else 0f
             applyBotOuterProgress(snapped)
+            if (snapped == 0f && ::botTabView.isInitialized) {
+                botTabView.clearLatchedSelection()
+            }
         },
     )
 
@@ -539,6 +537,8 @@ class MainActivity : AppCompatActivity() {
         primaryDockView = PrimaryBottomDockView(
             context = this,
             onItemClick = { item ->
+                predictiveMode = PredictiveMode.NONE
+                predictiveProfileView = null
                 AnchoredPopover.dismissAll()
                 if (AppStore.activeMiniProgram != null) {
                     AppStore.closeMiniProgram()
@@ -790,7 +790,7 @@ class MainActivity : AppCompatActivity() {
             isClickable = false
             isFocusable = false
             featherHeightDp = 36f
-            maxAlpha = 0.98f
+            maxAlpha = 1f
         }
         mainScaffold.addView(screenHost, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
         mainScaffold.addView(dockBottomScrimView, FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT))
@@ -1091,12 +1091,18 @@ class MainActivity : AppCompatActivity() {
                             return
                         }
                         if (AppStore.willBotPopExitPushedStack()) {
+                            if (AppStore.markActiveForegroundTargetsReadIfNeeded(notify = false)) {
+                                botTabDirtyWhileCovered = true
+                            }
                             predictiveMode = PredictiveMode.BOT_OUTER_EXIT
                             botOuterSpring.stop()
                             ensureUnderLayerVisibleAndFreshForExit()
                             enableBotOuterLayers()
                             botChatDetailView.isFrozenForExit = true
                         } else if (AppStore.canPopInnerBotStack()) {
+                            if (AppStore.markActiveForegroundTargetsReadIfNeeded(notify = false)) {
+                                botTabDirtyWhileCovered = true
+                            }
                             val overEntry = AppStore.topBotNavEntry()
                             val underEntry = AppStore.underBotNavEntry()
                             val overV = viewForBotNavEntry(overEntry)
@@ -1151,25 +1157,77 @@ class MainActivity : AppCompatActivity() {
 
                 override fun handleOnBackProgressed(backEvent: BackEventCompat) {
                     when (predictiveMode) {
-                        PredictiveMode.INNER_WORKSPACE -> pushedWorkspaceView.onPredictiveBackProgressed(backEvent.progress)
+                        PredictiveMode.INNER_WORKSPACE -> {
+                            if (!AppStore.isPushedWorkspaceDockActive()) {
+                                predictiveMode = PredictiveMode.NONE
+                                outerStackSpring.stop()
+                                releaseOuterStackLayers()
+                                applyOuterStackProgress(0f)
+                            } else {
+                                pushedWorkspaceView.onPredictiveBackProgressed(backEvent.progress)
+                            }
+                        }
                         PredictiveMode.OUTER_EXIT -> {
-                            val targetP = (1f - backEvent.progress * 0.88f).coerceIn(0.05f, 1f)
-                            applyOuterStackProgress(targetP)
+                            if (!AppStore.isPushedWorkspaceDockActive()) {
+                                predictiveMode = PredictiveMode.NONE
+                                outerStackSpring.stop()
+                                releaseOuterStackLayers()
+                                applyOuterStackProgress(0f)
+                            } else {
+                                val targetP = (1f - backEvent.progress * 0.88f).coerceIn(0.05f, 1f)
+                                applyOuterStackProgress(targetP)
+                            }
                         }
                         PredictiveMode.PANEL_PREVIEW_EXIT -> {
-                            val targetP = (1f - backEvent.progress * 0.88f).coerceIn(0.05f, 1f)
-                            applyPanelPreviewProgress(targetP)
+                            if (AppStore.activeDockId != AppStore.CORE_PANEL_ID || AppStore.previewFeatureTile == null) {
+                                predictiveMode = PredictiveMode.NONE
+                                panelPreviewSpring.stop()
+                                releasePanelPreviewLayers()
+                                applyPanelPreviewProgress(0f)
+                            } else {
+                                val targetP = (1f - backEvent.progress * 0.88f).coerceIn(0.05f, 1f)
+                                applyPanelPreviewProgress(targetP)
+                            }
                         }
                         PredictiveMode.BOT_INNER_POP -> {
-                            val targetD = (1f - backEvent.progress * 0.88f).coerceIn(0.05f, 1f)
-                            applyBotInnerProgress(targetD)
+                            if (!AppStore.isBotPushedActive) {
+                                predictiveMode = PredictiveMode.NONE
+                                botInnerSpring.stop()
+                                releaseBotInnerLayers()
+                                botOuterSpring.stop()
+                                releaseBotOuterLayers()
+                                applyBotOuterProgress(0f)
+                            } else {
+                                val targetD = (1f - backEvent.progress * 0.88f).coerceIn(0.05f, 1f)
+                                applyBotInnerProgress(targetD)
+                            }
                         }
                         PredictiveMode.BOT_OUTER_EXIT -> {
-                            val targetP = (1f - backEvent.progress * 0.88f).coerceIn(0.05f, 1f)
-                            applyBotOuterProgress(targetP)
+                            if (!AppStore.isBotPushedActive) {
+                                predictiveMode = PredictiveMode.NONE
+                                botOuterSpring.stop()
+                                releaseBotOuterLayers()
+                                applyBotOuterProgress(0f)
+                            } else {
+                                val targetP = (1f - backEvent.progress * 0.88f).coerceIn(0.05f, 1f)
+                                applyBotOuterProgress(targetP)
+                            }
                         }
-                        PredictiveMode.BOT_PROFILE_SECTION_POP -> (predictiveProfileView ?: foregroundBotProfileView())?.onPredictiveBackProgressed(backEvent.progress)
-                        PredictiveMode.DRAWER_CLOSE -> pushDrawerLayout.onPredictiveBackProgressed(backEvent.progress)
+                        PredictiveMode.BOT_PROFILE_SECTION_POP -> {
+                            if (!AppStore.isBotPushedActive) {
+                                predictiveMode = PredictiveMode.NONE
+                                predictiveProfileView = null
+                            } else {
+                                (predictiveProfileView ?: foregroundBotProfileView())?.onPredictiveBackProgressed(backEvent.progress)
+                            }
+                        }
+                        PredictiveMode.DRAWER_CLOSE -> {
+                            if (!pushDrawerLayout.isOpen) {
+                                predictiveMode = PredictiveMode.NONE
+                            } else {
+                                pushDrawerLayout.onPredictiveBackProgressed(backEvent.progress)
+                            }
+                        }
                         PredictiveMode.NONE -> Unit
                     }
                 }
@@ -1180,28 +1238,66 @@ class MainActivity : AppCompatActivity() {
                     predictiveMode = PredictiveMode.NONE
                     predictiveProfileView = null
                     when (mode) {
-                        PredictiveMode.INNER_WORKSPACE -> pushedWorkspaceView.onPredictiveBackCancelled()
+                        PredictiveMode.INNER_WORKSPACE -> {
+                            if (AppStore.isPushedWorkspaceDockActive()) {
+                                pushedWorkspaceView.onPredictiveBackCancelled()
+                            } else {
+                                outerStackSpring.stop()
+                                releaseOuterStackLayers()
+                                applyOuterStackProgress(0f)
+                            }
+                        }
                         PredictiveMode.OUTER_EXIT -> {
                             pushedWorkspaceView.isFrozenForExit = false
-                            enableOuterStackLayers()
-                            outerStackSpring.animateTo(outerStackProgress * 1000f, 1000f)
+                            if (AppStore.isPushedWorkspaceDockActive()) {
+                                enableOuterStackLayers()
+                                outerStackSpring.animateTo(outerStackProgress * 1000f, 1000f)
+                            } else {
+                                outerStackSpring.stop()
+                                releaseOuterStackLayers()
+                                applyOuterStackProgress(0f)
+                            }
                         }
                         PredictiveMode.PANEL_PREVIEW_EXIT -> {
                             panelPreviewWorkspaceView.isFrozenForExit = false
-                            enablePanelPreviewLayers()
-                            panelPreviewSpring.animateTo(panelPreviewProgress * 1000f, 1000f)
+                            if (AppStore.activeDockId == AppStore.CORE_PANEL_ID && AppStore.previewFeatureTile != null) {
+                                enablePanelPreviewLayers()
+                                panelPreviewSpring.animateTo(panelPreviewProgress * 1000f, 1000f)
+                            } else {
+                                panelPreviewSpring.stop()
+                                releasePanelPreviewLayers()
+                                applyPanelPreviewProgress(0f)
+                            }
                         }
                         PredictiveMode.BOT_INNER_POP -> {
                             botChatDetailView.isFrozenForExit = false
-                            enableBotInnerLayers()
-                            botInnerSpring.animateTo(botInnerDepth * 1000f, 1000f)
+                            if (AppStore.isBotPushedActive) {
+                                enableBotInnerLayers()
+                                botInnerSpring.animateTo(botInnerDepth * 1000f, 1000f)
+                            } else {
+                                botInnerSpring.stop()
+                                releaseBotInnerLayers()
+                                botOuterSpring.stop()
+                                releaseBotOuterLayers()
+                                applyBotOuterProgress(0f)
+                            }
                         }
                         PredictiveMode.BOT_OUTER_EXIT -> {
                             botChatDetailView.isFrozenForExit = false
-                            enableBotOuterLayers()
-                            botOuterSpring.animateTo(botOuterProgress * 1000f, 1000f)
+                            if (AppStore.isBotPushedActive) {
+                                enableBotOuterLayers()
+                                botOuterSpring.animateTo(botOuterProgress * 1000f, 1000f)
+                            } else {
+                                botOuterSpring.stop()
+                                releaseBotOuterLayers()
+                                applyBotOuterProgress(0f)
+                            }
                         }
-                        PredictiveMode.BOT_PROFILE_SECTION_POP -> (profV ?: foregroundBotProfileView())?.onPredictiveBackCancelled()
+                        PredictiveMode.BOT_PROFILE_SECTION_POP -> {
+                            if (AppStore.isBotPushedActive) {
+                                (profV ?: foregroundBotProfileView())?.onPredictiveBackCancelled()
+                            }
+                        }
                         PredictiveMode.DRAWER_CLOSE -> pushDrawerLayout.onPredictiveBackCancelled()
                         PredictiveMode.NONE -> Unit
                     }
@@ -1245,6 +1341,7 @@ class MainActivity : AppCompatActivity() {
                             rootChatTabView.collapseComposerIfExpanded() -> Unit
                         AppStore.activeDockId == AppStore.CORE_BOT_ID && botTabView.closePullShelfIfOpen() -> Unit
                         AppStore.activeDockId == AppStore.CORE_PANEL_ID && panelTabView.closePluginPullIfOpen() -> Unit
+                        AppStore.activeDockId == AppStore.CORE_PANEL_ID && panelTabView.finishPinEditing() -> Unit
                         AppStore.activeDockId == "dock_feat_projects" &&
                             pinnedWorkspaceView.dismissEmbeddedSearchIfNeeded() -> Unit
                         AppStore.activeDockId != AppStore.CORE_CHAT_ID -> AppStore.selectDockItem(AppStore.CORE_CHAT_ID)
@@ -1462,6 +1559,9 @@ class MainActivity : AppCompatActivity() {
             pushDrawerLayout.translationX = underTx
             panelPreviewDimScrim.visibility = View.VISIBLE
             panelPreviewDimScrim.alpha = scrimAlpha
+            if (::panelTabView.isInitialized && (predictiveMode == PredictiveMode.PANEL_PREVIEW_EXIT || AppStore.previewFeatureTile == null)) {
+                panelTabView.setLatchedSelectionProgress(effP)
+            }
             panelPreviewWorkspaceView.visibility = View.VISIBLE
             panelPreviewWorkspaceView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             if (!coveredByOuter) {
@@ -1544,6 +1644,10 @@ class MainActivity : AppCompatActivity() {
             }
             outerStackDimScrim.visibility = View.VISIBLE
             outerStackDimScrim.alpha = scrimAlpha
+            if (predictiveMode == PredictiveMode.OUTER_EXIT || !AppStore.isPushedWorkspaceDockActive()) {
+                if (::panelTabView.isInitialized) panelTabView.setLatchedSelectionProgress(effP)
+                if (::botTabView.isInitialized) botTabView.setLatchedSelectionProgress(effP)
+            }
             pushedWorkspaceView.visibility = View.VISIBLE
             pushedWorkspaceView.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             pushedWorkspaceView.translationX = overTx
@@ -1619,6 +1723,9 @@ class MainActivity : AppCompatActivity() {
             botPushedStage.visibility = View.VISIBLE
             botPushedStage.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
             botPushedStage.translationX = overTx
+            if (::botTabView.isInitialized && (predictiveMode == PredictiveMode.BOT_OUTER_EXIT || !AppStore.isBotPushedActive)) {
+                botTabView.setLatchedSelectionProgress(effP)
+            }
             if (settledFull || overTx <= 0.5f) {
                 outerStackEdgeShadow.visibility = View.GONE
             } else {
@@ -1823,8 +1930,11 @@ class MainActivity : AppCompatActivity() {
         lastImeFraction = imeFraction
         syncPrimaryDockFrame()
 
-        sessionDrawerView.setSystemInsets(lastTopInset, maxOf(navBottom, imeBottom))
-        if (::globalSearchOverlayView.isInitialized) {
+        val animating = isImeAnimating
+        if (!animating || pushDrawerLayout.isOpen) {
+            sessionDrawerView.setSystemInsets(lastTopInset, maxOf(navBottom, imeBottom))
+        }
+        if (::globalSearchOverlayView.isInitialized && (!animating || globalSearchOpen)) {
             globalSearchOverlayView.onImeFrame(imeBottom, navBottom)
         }
 
@@ -1834,94 +1944,87 @@ class MainActivity : AppCompatActivity() {
         val rootChatActive = AppStore.activeDockId == AppStore.CORE_CHAT_ID &&
             !pushed && !pushDrawerLayout.isOpen && !AppStore.isBotPushedActive && !miniProgramOpen && !globalSearchOpen
         if (pushedBotChatActive) {
-            rootChatTabView.onImeFrame(0, navBottom, 0, 0f, false)
-            pushedWorkspaceView.onImeFrame(0, navBottom, 0, 0f, false)
-            dockedChiefChatView.onImeFrame(0, navBottom, 0, 0f, false)
+            if (!animating) {
+                rootChatTabView.onImeFrame(0, navBottom, 0, 0f, false)
+                pushedWorkspaceView.onImeFrame(0, navBottom, 0, 0f, false)
+                dockedChiefChatView.onImeFrame(0, navBottom, 0, 0f, false)
+            }
             botChatDetailView.onImeFrame(imeBottom, navBottom, upperImeBottom, imeFraction, isImeAnimating)
         } else if (dockedChiefActive) {
-            rootChatTabView.onImeFrame(0, navBottom, 0, 0f, false)
-            pushedWorkspaceView.onImeFrame(0, navBottom, 0, 0f, false)
-            botChatDetailView.onImeFrame(0, navBottom, 0, 0f, false)
+            if (!animating) {
+                rootChatTabView.onImeFrame(0, navBottom, 0, 0f, false)
+                pushedWorkspaceView.onImeFrame(0, navBottom, 0, 0f, false)
+                botChatDetailView.onImeFrame(0, navBottom, 0, 0f, false)
+            }
             dockedChiefChatView.onImeFrame(imeBottom, navBottom, upperImeBottom, imeFraction, isImeAnimating)
         } else if (pushed && !miniProgramOpen) {
-            rootChatTabView.onImeFrame(0, navBottom, 0, 0f, false)
+            if (!animating) {
+                rootChatTabView.onImeFrame(0, navBottom, 0, 0f, false)
+                botChatDetailView.onImeFrame(0, navBottom, 0, 0f, false)
+                dockedChiefChatView.onImeFrame(0, navBottom, 0, 0f, false)
+            }
             pushedWorkspaceView.onImeFrame(imeBottom, navBottom, upperImeBottom, imeFraction, isImeAnimating)
-            botChatDetailView.onImeFrame(0, navBottom, 0, 0f, false)
-            dockedChiefChatView.onImeFrame(0, navBottom, 0, 0f, false)
         } else if (rootChatActive) {
-            pushedWorkspaceView.onImeFrame(0, navBottom, 0, 0f, false)
+            if (!animating) {
+                pushedWorkspaceView.onImeFrame(0, navBottom, 0, 0f, false)
+                botChatDetailView.onImeFrame(0, navBottom, 0, 0f, false)
+                dockedChiefChatView.onImeFrame(0, navBottom, 0, 0f, false)
+            }
             rootChatTabView.onImeFrame(imeBottom, navBottom, upperImeBottom, imeFraction, isImeAnimating)
-            botChatDetailView.onImeFrame(0, navBottom, 0, 0f, false)
-            dockedChiefChatView.onImeFrame(0, navBottom, 0, 0f, false)
-        } else {
+        } else if (!animating) {
             pushedWorkspaceView.onImeFrame(0, navBottom, 0, 0f, false)
             rootChatTabView.onImeFrame(0, navBottom, 0, 0f, false)
             botChatDetailView.onImeFrame(0, navBottom, 0, 0f, false)
             dockedChiefChatView.onImeFrame(0, navBottom, 0, 0f, false)
         }
 
-        val profileBottomPad = maxOf(navBottom, if (AppStore.isBotProfileForeground && !miniProgramOpen) imeBottom else 0)
-        botProfileView.updateBottomPadding(profileBottomPad)
-        botGroupProfileView.updateBottomPadding(profileBottomPad)
+        val botProfileForeground = AppStore.isBotProfileForeground && !miniProgramOpen
+        if (!animating || botProfileForeground) {
+            val profileBottomPad = maxOf(navBottom, if (botProfileForeground) imeBottom else 0)
+            botProfileView.updateBottomPadding(profileBottomPad)
+            botGroupProfileView.updateBottomPadding(profileBottomPad)
+        }
 
         val dockBaseOffset = BorderlessDockMath.computeDockBottomOffsetPx(navBottom, resources.displayMetrics.density).roundToInt()
         val baseNonChatPad = dockBaseOffset + overlayRoot.dp(BorderlessDockMath.DOCK_CONTAINER_HEIGHT_DP + 12f)
-        val botPad = if (AppStore.activeDockId == AppStore.CORE_BOT_ID &&
+        val botTabOwner = AppStore.activeDockId == AppStore.CORE_BOT_ID &&
             !AppStore.isBotPushedActive &&
             !pushDrawerLayout.isOpen &&
             !miniProgramOpen
-        ) {
-            maxOf(baseNonChatPad, imeBottom)
-        } else {
-            baseNonChatPad
-        }
+        val botPad = if (botTabOwner) maxOf(baseNonChatPad, imeBottom) else baseNonChatPad
         val pinnedTabActive = AppStore.dockItems.firstOrNull { it.id == AppStore.activeDockId }
             ?.let { !it.isCore && it.id != AppStore.DOCK_CHIEF_ID } == true
         val panelPreviewActive = AppStore.activeDockId == AppStore.CORE_PANEL_ID && AppStore.previewFeatureTile != null
-        botTabView.updateBottomSafeInset(botPad)
-        panelTabView.updateBottomSafeInset(baseNonChatPad, navBottom)
-        pinnedWorkspaceView.updateBottomAndImeInsets(
-            navDockBottomPx = baseNonChatPad,
-            imeBottomPx = if (pinnedTabActive && !miniProgramOpen && !pushed && !pushDrawerLayout.isOpen && !AppStore.isBotPushedActive) imeBottom else 0,
-        )
-        panelPreviewWorkspaceView.updateBottomAndImeInsets(
-            navDockBottomPx = navBottom,
-            imeBottomPx = if (panelPreviewActive && !miniProgramOpen && !pushed && !AppStore.isBotPushedActive) imeBottom else 0,
-        )
+        val pinnedImeOwner = pinnedTabActive && !miniProgramOpen && !pushed && !pushDrawerLayout.isOpen && !AppStore.isBotPushedActive
+        val panelPreviewImeOwner = panelPreviewActive && !miniProgramOpen && !pushed && !AppStore.isBotPushedActive
 
-        miniProgramModal.updateSystemInsets(lastTopInset, maxOf(imeBottom, navBottom))
+        if (!animating || botTabOwner) {
+            botTabView.updateBottomSafeInset(botPad)
+        }
+        if (!animating) {
+            panelTabView.updateBottomSafeInset(baseNonChatPad, navBottom)
+        }
+        if (!animating || pinnedImeOwner) {
+            pinnedWorkspaceView.updateBottomAndImeInsets(
+                navDockBottomPx = baseNonChatPad,
+                imeBottomPx = if (pinnedImeOwner) imeBottom else 0,
+            )
+        }
+        if (!animating || panelPreviewImeOwner) {
+            panelPreviewWorkspaceView.updateBottomAndImeInsets(
+                navDockBottomPx = navBottom,
+                imeBottomPx = if (panelPreviewImeOwner) imeBottom else 0,
+            )
+        }
+        if (!animating || miniProgramOpen) {
+            miniProgramModal.updateSystemInsets(lastTopInset, maxOf(imeBottom, navBottom))
+        }
     }
 
     private fun resetDockTabViewTransform(view: View) {
         view.animate().cancel()
         if (view.alpha != 1f) view.alpha = 1f
         if (view.translationX != 0f) view.translationX = 0f
-    }
-
-    private fun animateDockTabEntry(targetView: View, fromIndex: Int, toIndex: Int) {
-        listOf<View>(rootChatTabView, botTabView, panelTabView, dockedChiefChatView, pinnedWorkspaceView).forEach { v ->
-            if (v !== targetView) {
-                resetDockTabViewTransform(v)
-            }
-        }
-        val shiftPx = PanelNavigationTransitionMath.computeDockTabEntryShiftPx(
-            fromIndex = fromIndex,
-            toIndex = toIndex,
-            density = resources.displayMetrics.density,
-        )
-        targetView.animate().cancel()
-        targetView.translationX = shiftPx
-        targetView.alpha = PanelNavigationTransitionMath.DOCK_TAB_START_ALPHA
-        targetView.animate()
-            .translationX(0f)
-            .alpha(1f)
-            .setDuration(PanelNavigationTransitionMath.DOCK_TAB_DURATION_MS)
-            .setInterpolator(dockTabInterpolator)
-            .withEndAction {
-                targetView.translationX = 0f
-                targetView.alpha = 1f
-            }
-            .start()
     }
 
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -2014,6 +2117,27 @@ class MainActivity : AppCompatActivity() {
         val nowPanelPreviewActive = previewTile != null
         val showPinnedWorkspace = customDockItem != null
 
+        // Never allow a dropped or cross-gesture predictiveMode to hold an exited overlay half-open on screen.
+        if (!nowBotPushedActive && (
+                predictiveMode == PredictiveMode.BOT_OUTER_EXIT ||
+                    predictiveMode == PredictiveMode.BOT_INNER_POP ||
+                    predictiveMode == PredictiveMode.BOT_PROFILE_SECTION_POP
+                )
+        ) {
+            predictiveMode = PredictiveMode.NONE
+            predictiveProfileView = null
+        }
+        if (!nowPushedActive && (
+                predictiveMode == PredictiveMode.OUTER_EXIT ||
+                    predictiveMode == PredictiveMode.INNER_WORKSPACE
+                )
+        ) {
+            predictiveMode = PredictiveMode.NONE
+        }
+        if (!nowPanelPreviewActive && predictiveMode == PredictiveMode.PANEL_PREVIEW_EXIT) {
+            predictiveMode = PredictiveMode.NONE
+        }
+
         if (AppStore.isDispatchingStreamingTick &&
             !themeChanged &&
             hasRenderedMainOnce &&
@@ -2050,7 +2174,7 @@ class MainActivity : AppCompatActivity() {
                 lastDockRenderSig = dockSig
                 primaryDockView.render()
             }
-            if (pushDrawerLayout.isOpen) {
+            if (pushDrawerLayout.isDrawerVisibleOrAnimating) {
                 drawerDirtyWhileClosed = false
                 sessionDrawerView.refresh()
             } else {
@@ -2061,9 +2185,7 @@ class MainActivity : AppCompatActivity() {
 
         lastRenderedIsDark = p.isDark
         lastRenderedLanguage = curLang
-        val curDockIndex = AppStore.dockItems.indexOfFirst { it.id == activeDock }
         val dockChanged = lastRenderedDockId != null && lastRenderedDockId != activeDock
-        val prevDockIndex = lastRenderedDockIndex
         val customWorkspaceTargetId = customDockItem?.targetId
         val pageBg = when {
             activeDock == AppStore.CORE_CHAT_ID -> p.bgChat
@@ -2092,6 +2214,7 @@ class MainActivity : AppCompatActivity() {
         rootChatTabView.visibility = if (activeDock == AppStore.CORE_CHAT_ID) View.VISIBLE else View.GONE
         botTabView.visibility = if (activeDock == AppStore.CORE_BOT_ID) View.VISIBLE else View.GONE
         panelTabView.visibility = if (activeDock == AppStore.CORE_PANEL_ID) View.VISIBLE else View.GONE
+        if (activeDock != AppStore.CORE_PANEL_ID) panelTabView.finishPinEditing()
         dockedChiefChatView.visibility = if (nowDockedChiefActive) View.VISIBLE else View.GONE
         pinnedWorkspaceView.visibility = if (showPinnedWorkspace) View.VISIBLE else View.GONE
 
@@ -2163,33 +2286,13 @@ class MainActivity : AppCompatActivity() {
             AppStore.bumpEmptyGreetingRefresh()
             rootChatTabView.refreshEmptyGreetingIfShowing(animate = true)
         }
-        if (PanelNavigationTransitionMath.shouldAnimateDockTabSwitch(
-                hasRenderedMainOnce = hasRenderedMainOnce,
-                dockChanged = dockChanged,
-                anyPushedOverlayActive = nowPushedActive || nowBotPushedActive || nowPanelPreviewActive,
-                anyOverlayJustExited = anyOverlayJustExited,
-                isStreamingTick = AppStore.isDispatchingStreamingTick,
-            )
-        ) {
-            val activeTabView: View? = when {
-                activeDock == AppStore.CORE_CHAT_ID -> rootChatTabView
-                activeDock == AppStore.CORE_BOT_ID -> botTabView
-                activeDock == AppStore.CORE_PANEL_ID -> panelTabView
-                nowDockedChiefActive -> dockedChiefChatView
-                showPinnedWorkspace -> pinnedWorkspaceView
-                else -> null
-            }
-            if (activeTabView != null) {
-                animateDockTabEntry(activeTabView, prevDockIndex, curDockIndex)
-            }
-        } else if (dockChanged) {
+        if (dockChanged) {
             listOf<View>(rootChatTabView, botTabView, panelTabView, dockedChiefChatView, pinnedWorkspaceView)
                 .forEach(::resetDockTabViewTransform)
         }
         lastRenderedDockId = activeDock
-        lastRenderedDockIndex = curDockIndex
 
-        if (pushDrawerLayout.isOpen) {
+        if (pushDrawerLayout.isDrawerVisibleOrAnimating || themeChanged) {
             drawerDirtyWhileClosed = false
             sessionDrawerView.refresh()
         } else {
@@ -2228,7 +2331,8 @@ class MainActivity : AppCompatActivity() {
                     )
                 ) {
                     panelPreviewWorkspaceView.isFrozenForExit = true
-                    val startP = if (lastCompletedPredictiveMode == PredictiveMode.PANEL_PREVIEW_EXIT || panelPreviewSpring.isRunning) {
+                    val wasPredictive = lastCompletedPredictiveMode == PredictiveMode.PANEL_PREVIEW_EXIT
+                    val startP = if (wasPredictive || panelPreviewSpring.isRunning) {
                         panelPreviewProgress.coerceIn(0.02f, 1f)
                     } else {
                         1f
@@ -2240,9 +2344,13 @@ class MainActivity : AppCompatActivity() {
                     panelPreviewSpring.stop()
                     releasePanelPreviewLayers()
                     applyPanelPreviewProgress(0f)
+                    if (::panelTabView.isInitialized) panelTabView.clearLatchedSelection()
                 }
             }
             else -> {
+                if (dockChanged && panelPreviewSpring.isRunning) {
+                    panelPreviewSpring.stop()
+                }
                 if (!panelPreviewSpring.isRunning && predictiveMode != PredictiveMode.PANEL_PREVIEW_EXIT) {
                     releasePanelPreviewLayers()
                     applyPanelPreviewProgress(0f)
@@ -2276,7 +2384,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 if (hasRenderedMainOnce && overlayRoot.width > 0) {
                     pushedWorkspaceView.isFrozenForExit = true
-                    val startP = if (lastCompletedPredictiveMode == PredictiveMode.OUTER_EXIT || outerStackSpring.isRunning) {
+                    val wasPredictive = lastCompletedPredictiveMode == PredictiveMode.OUTER_EXIT
+                    val startP = if (wasPredictive || outerStackSpring.isRunning) {
                         outerStackProgress.coerceIn(0.02f, 1f)
                     } else {
                         1f
@@ -2288,9 +2397,14 @@ class MainActivity : AppCompatActivity() {
                     outerStackSpring.stop()
                     releaseOuterStackLayers()
                     applyOuterStackProgress(0f)
+                    if (::panelTabView.isInitialized) panelTabView.clearLatchedSelection()
+                    if (::botTabView.isInitialized) botTabView.clearLatchedSelection()
                 }
             }
             else -> {
+                if (dockChanged && outerStackSpring.isRunning) {
+                    outerStackSpring.stop()
+                }
                 if (!outerStackSpring.isRunning && predictiveMode != PredictiveMode.OUTER_EXIT) {
                     releaseOuterStackLayers()
                     applyOuterStackProgress(0f)
@@ -2398,7 +2512,8 @@ class MainActivity : AppCompatActivity() {
                     if (exitingView === botChatDetailView) {
                         botChatDetailView.isFrozenForExit = true
                     }
-                    val startP = if (lastCompletedPredictiveMode == PredictiveMode.BOT_OUTER_EXIT || botOuterSpring.isRunning) {
+                    val wasPredictive = lastCompletedPredictiveMode == PredictiveMode.BOT_OUTER_EXIT
+                    val startP = if (wasPredictive || botOuterSpring.isRunning) {
                         botOuterProgress.coerceIn(0.02f, 1f)
                     } else {
                         1f
@@ -2410,9 +2525,13 @@ class MainActivity : AppCompatActivity() {
                     botOuterSpring.stop()
                     releaseBotOuterLayers()
                     applyBotOuterProgress(0f)
+                    if (::botTabView.isInitialized) botTabView.clearLatchedSelection()
                 }
             }
             else -> {
+                if (dockChanged && botOuterSpring.isRunning) {
+                    botOuterSpring.stop()
+                }
                 if (!botOuterSpring.isRunning && predictiveMode != PredictiveMode.BOT_OUTER_EXIT) {
                     releaseBotOuterLayers()
                     applyBotOuterProgress(0f)
@@ -2583,6 +2702,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         syncSystemDarkFromConfiguration(resources.configuration)
+        AppStore.markActiveForegroundTargetsReadIfNeeded()
         if (::overlayRoot.isInitialized) {
             DisplayRefreshRateHelper.applyPeakRefreshRate(this, overlayRoot)
         }

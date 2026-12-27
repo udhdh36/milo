@@ -449,4 +449,45 @@ final class PerformanceOptimizationTests: XCTestCase {
         let updatedText = store.state.sessions.first(where: { $0.id == session.id })?.messages.last?.text
         XCTAssertEqual(updatedText, "Hello batched world!")
     }
+
+    func testZeroBase64BinaryBrowserFrameEventPreservesRawJpegPayload() throws {
+        let metaJson = Data(#"{"sessionId":"bot_5","seq":42,"width":390,"height":760,"viewportWidth":390,"viewportHeight":760,"viewportMode":"MOBILE","controlMode":"USER","pageUrl":"https://app.monid.ai/access/api-keys"}"#.utf8)
+        var ev = try JSONDecoder().decode(WireBrowserFrameEvent.self, from: metaJson)
+        let rawJpeg = Data([0xFF, 0xD8, 0xFF, 0xE0, 0xAA, 0xBB, 0xFF, 0xD9])
+        ev.rawJpegData = rawJpeg
+        XCTAssertEqual(ev.sessionId, "bot_5")
+        XCTAssertEqual(ev.seq, 42)
+        XCTAssertNil(ev.data)
+        XCTAssertEqual(ev.rawJpegData, rawJpeg)
+    }
+
+    func testRunaway390KBUnclosedGroundingURLAndSingleLineVirtualChunkingStayBounded() {
+        let runawayLoop = String(repeating: "FnB", count: 131_000)
+        let corrupted = "参考来源：[Alpha](https://example.com/report) ｜ [TIKR](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGFLG-"
+            + runawayLoop
+            + "\n\n截至台北时间 **2026-12-23 21:18**，核心指标保持稳健。"
+
+        let autolinked = autolinkBareURLs(corrupted)
+        XCTAssertFalse(autolinked.contains("FnBFnBFnB"))
+        XCTAssertTrue(autolinked.contains("[Alpha](https://example.com/report)"))
+        XCTAssertTrue(autolinked.contains("TIKR"))
+
+        let unbroken30k = String(repeating: "天地玄黄宇宙洪荒日月盈昃", count: 2_500)
+        let virtualChunks = MiloMarkdownInspector.splitLongMarkdownForVirtualization(unbroken30k)
+        XCTAssertGreaterThanOrEqual(virtualChunks.count, 25)
+        for chunk in virtualChunks {
+            XCTAssertLessThanOrEqual(chunk.count, 1_150)
+        }
+
+        let store = AppStore(inMemory: true)
+        let bubble = BotChatBubble(
+            id: "ba_mac_runaway",
+            isFromUser: false,
+            text: corrupted,
+            timestamp: "21:18"
+        )
+        let preview = store.botBubblePreviewText(bubble, maxChars: 240)
+        XCTAssertLessThanOrEqual(preview.count, 240)
+        XCTAssertFalse(preview.contains("FnBFnBFnB"))
+    }
 }

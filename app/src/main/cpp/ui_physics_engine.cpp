@@ -184,6 +184,11 @@ Java_com_nexusai_app_core_NativePhysicsEngine_nativeFuzzyScore(
 
     const jchar* q_chars = env->GetStringChars(query, nullptr);
     const jchar* c_chars = env->GetStringChars(candidate, nullptr);
+    if (!q_chars || !c_chars) {
+        if (q_chars) env->ReleaseStringChars(query, q_chars);
+        if (c_chars) env->ReleaseStringChars(candidate, c_chars);
+        return -1;
+    }
 
     int score = 0;
     jsize q_idx = 0;
@@ -1052,11 +1057,11 @@ Java_com_nexusai_app_core_NativePhysicsEngine_nativeQrEncode(
     if (!data) return nullptr;
     const jsize len = env->GetArrayLength(data);
     if (len <= 0 || len > 858) return nullptr;
-    std::vector<uint8_t> buf(static_cast<size_t>(len));
-    env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+    uint8_t buf[858];
+    env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte*>(buf));
 
     uint8_t modules[9409];
-    const int32_t size = milo_qr_encode(buf.data(), buf.size(), modules, sizeof(modules));
+    const int32_t size = milo_qr_encode(buf, static_cast<size_t>(len), modules, sizeof(modules));
     if (size <= 0) return nullptr;
 
     const jsize total = static_cast<jsize>(size * size);

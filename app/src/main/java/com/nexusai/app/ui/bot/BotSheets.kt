@@ -11,6 +11,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.os.Bundle
 import android.text.TextUtils
+import android.text.style.ClickableSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -41,6 +42,8 @@ import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
+import com.nexusai.app.core.applyPressFeedback
+import com.nexusai.app.core.applyReadableBodyStyle
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -49,7 +52,6 @@ import com.nexusai.app.core.fontRegular
 import com.nexusai.app.core.fontSemibold
 import com.nexusai.app.core.makeDivider
 import com.nexusai.app.core.roundedBg
-import com.nexusai.app.core.topRoundedBg
 import com.nexusai.app.model.BotAvatarCategory
 import com.nexusai.app.model.BotAvatarStyle
 import com.nexusai.app.model.BotContact
@@ -62,13 +64,15 @@ import com.nexusai.app.model.ReasoningEffort
 import com.nexusai.app.state.AppStore
 import com.nexusai.app.ui.chat.ChatMarkdownRenderer
 import com.nexusai.app.ui.chat.ModelSelectorSheet
+import com.nexusai.app.ui.chat.SelectableProseTextView
 import com.nexusai.app.ui.components.MiloToast
 import com.nexusai.app.ui.components.MonochromeDialog
 import kotlin.math.roundToInt
 
 /**
- * 120Hz C++20 spring bottom sheets for Bot avatar selection, workspace binding,
- * prompt queue management, Run Diff review, process audit logs, and host pairing.
+ * 120Hz C++20 spring full-screen right-to-left pushed pages & centered Quiet Luxury modals
+ * for Bot avatar selection, text selection reader, workspace binding, prompt queue management,
+ * Run Diff review, process audit logs, and forward pickers (zero bottom-sliding sheets).
  */
 object BotSheets {
 
@@ -78,9 +82,13 @@ object BotSheets {
         initialColor: Int,
         onConfirm: (BotAvatarStyle, Int) -> Unit,
     ) {
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        showPushedPageDialog(
+            context = context,
+            title = L("选择助手头像", "Choose Bot Avatar"),
+            subtitle = null,
+            hasTextInput = false,
+        ) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, L("选择助手头像", "Choose Bot Avatar"), null) { dialog.dismiss() }
 
             var selectedStyle = initialStyle
             var selectedColor = initialColor
@@ -328,7 +336,7 @@ object BotSheets {
         context: Context,
         bot: BotContact,
     ) {
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        showCenteredModalCard(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
             val hostName = AppStore.hostById(bot.hostId)?.name ?: L("当前宿主机", "Current Host")
             addSheetHeader(ctx, body, L("绑定工作区目录", "Bind Workspace Directory"), "$hostName · ${bot.name}") { dialog.dismiss() }
@@ -429,7 +437,7 @@ object BotSheets {
     }
 
     fun showPromptQueueSheet(context: Context, conversationId: String) {
-        showSpringSheet(context, hasTextInput = true) { ctx, dialog, body ->
+        showCenteredModalCard(context, hasTextInput = true) { ctx, dialog, body ->
             val p = AppStore.palette
             val container = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
             var editingId: String? = null
@@ -596,9 +604,13 @@ object BotSheets {
         diffCard: BotRunDiffCard,
         onQuoteToInput: (String) -> Unit,
     ) {
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        showPushedPageDialog(
+            context = context,
+            title = MiloL10n.localize(diffCard.summary),
+            subtitle = L("本轮改动审阅 · 可点选引用追问 Bot", "Turn diff review · Tap a file to ask Bot"),
+            hasTextInput = false,
+        ) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, MiloL10n.localize(diffCard.summary), L("本轮改动审阅 · 可点选引用追问 Bot", "Turn diff review · Tap a file to ask Bot")) { dialog.dismiss() }
 
             diffCard.files.forEach { file ->
                 val card = LinearLayout(ctx).apply {
@@ -662,49 +674,92 @@ object BotSheets {
     }
 
     fun showProcessLogSheet(context: Context, steps: List<BotProcessStep>, thinkingText: String? = null) {
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        val displaySteps = com.nexusai.app.ui.chat.filterDisplayProcessSteps(steps)
+        val cleanThinking = thinkingText?.trim().orEmpty()
+        val initialCardCharCap = 2400
+        val subtitle = com.nexusai.app.ui.chat.executionLogSubtitle(displaySteps)
+        showPushedPageDialog(
+            context = context,
+            title = L("执行日志", "Execution Log"),
+            subtitle = subtitle,
+            hasTextInput = false,
+        ) { ctx, _, body ->
             val p = AppStore.palette
-            val subtitle = buildString {
-                if (!thinkingText.isNullOrBlank()) append(L("含推理过程", "Includes reasoning"))
-                if (steps.isNotEmpty()) {
-                    if (isNotEmpty()) append(" · ")
-                    append(L("真实执行输出（${steps.size} 步）", "Execution output (${steps.size} steps)"))
-                }
-            }.ifBlank { L("执行详情", "Execution Details") }
-            addSheetHeader(ctx, body, L("思考与执行过程日志", "Thinking & Execution Log"), subtitle) { dialog.dismiss() }
 
-            val cleanThinking = thinkingText?.trim().orEmpty()
             if (cleanThinking.isNotEmpty()) {
                 val thinkCard = LinearLayout(ctx).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(ctx.dp(12f), ctx.dp(10f), ctx.dp(12f), ctx.dp(10f))
                     background = roundedBg(p.bgElevated, ctx.dpF(14f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
                 }
-                thinkCard.addView(
+                val thinkHeader = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                thinkHeader.addView(
                     TextView(ctx).apply {
                         text = L("思考与推理过程", "Thinking & Reasoning")
                         textSize = 13f
                         typeface = fontSemibold
                         setTextColor(p.textPrimary)
                     },
+                    LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                 )
+                val copyThinkBtn = TextView(ctx).apply {
+                    minHeight = ctx.dp(44f)
+                    minWidth = ctx.dp(44f)
+                    gravity = Gravity.CENTER
+                    text = L("复制", "Copy")
+                    textSize = 11.5f
+                    typeface = fontMedium
+                    setTextColor(p.textSecondary)
+                    setPadding(ctx.dp(6f), ctx.dp(2f), ctx.dp(4f), ctx.dp(2f))
+                    setOnClickListener {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("thinking", cleanThinking))
+                        MiloToast.show(ctx, L("已复制", "Copied"))
+                    }
+                }
+                thinkHeader.addView(copyThinkBtn)
+                thinkCard.addView(thinkHeader)
+
+                val isThinkTruncated = cleanThinking.length > initialCardCharCap
+                val thinkBodyBox = LinearLayout(ctx).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(ctx.dp(10f), ctx.dp(8f), ctx.dp(10f), ctx.dp(8f))
+                    background = roundedBg(p.bgSurface, ctx.dpF(10f))
+                }
+                val thinkTv = TextView(ctx).apply {
+                    text = if (isThinkTruncated) cleanThinking.take(initialCardCharCap) + "…" else cleanThinking
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                    typeface = fontRegular
+                    setTextColor(p.textSecondary)
+                    setLineSpacing(ctx.dpF(2f), 1.1f)
+                    setTextIsSelectable(true)
+                }
+                thinkBodyBox.addView(thinkTv)
+                if (isThinkTruncated) {
+                    val expandThinkBtn = TextView(ctx).apply {
+                        text = L("展开完整推理内容（共 ${cleanThinking.length} 字）", "Show full reasoning (${cleanThinking.length} chars)")
+                        textSize = 11.5f
+                        typeface = fontMedium
+                        setTextColor(p.accent)
+                        setPadding(0, ctx.dp(6f), 0, 0)
+                        setOnClickListener {
+                            thinkTv.text = cleanThinking
+                            visibility = View.GONE
+                        }
+                    }
+                    thinkBodyBox.addView(expandThinkBtn)
+                }
                 thinkCard.addView(
-                    TextView(ctx).apply {
-                        text = cleanThinking
-                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-                        typeface = fontRegular
-                        setTextColor(p.textSecondary)
-                        setLineSpacing(ctx.dpF(2f), 1.1f)
-                        setTextIsSelectable(true)
-                        setPadding(ctx.dp(10f), ctx.dp(8f), ctx.dp(10f), ctx.dp(8f))
-                        background = roundedBg(p.bgSurface, ctx.dpF(10f))
-                    },
+                    thinkBodyBox,
                     LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dp(8f) },
                 )
                 body.addView(thinkCard, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { bottomMargin = ctx.dp(10f) })
             }
 
-            steps.forEachIndexed { idx, step ->
+            displaySteps.forEachIndexed { idx, step ->
                 val kind = com.nexusai.app.ui.chat.resolveEffectiveToolKind(step)
                 val actionTitle = com.nexusai.app.ui.chat.resolveStepActionTitle(step)
                 val targetText = com.nexusai.app.ui.chat.resolveStepTargetText(step)
@@ -715,9 +770,10 @@ object BotSheets {
                     setPadding(ctx.dp(12f), ctx.dp(10f), ctx.dp(12f), ctx.dp(10f))
                     background = roundedBg(p.bgElevated, ctx.dpF(14f), ctx.dp(0.5f).coerceAtLeast(1), p.border)
                 }
+                // First-line top-locked alignment: keep 14dp tool icon & duration locked to Line 1 when step titles wrap to 2 lines.
                 val top = LinearLayout(ctx).apply {
                     orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
+                    gravity = Gravity.TOP
                 }
                 top.addView(
                     ImageView(ctx).apply {
@@ -729,7 +785,10 @@ object BotSheets {
                             ),
                         )
                     },
-                    LinearLayout.LayoutParams(ctx.dp(14f), ctx.dp(14f)).apply { marginEnd = ctx.dp(6f) },
+                    LinearLayout.LayoutParams(ctx.dp(14f), ctx.dp(14f)).apply {
+                        marginEnd = ctx.dp(7f)
+                        topMargin = ctx.dp(3f)
+                    },
                 )
                 top.addView(
                     TextView(ctx).apply {
@@ -737,6 +796,8 @@ object BotSheets {
                         textSize = 13.5f
                         typeface = fontMedium
                         setTextColor(p.textPrimary)
+                        maxLines = 2
+                        ellipsize = TextUtils.TruncateAt.END
                     },
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
                 )
@@ -749,12 +810,16 @@ object BotSheets {
                             fontFeatureSettings = "tnum"
                             setTextColor(if (step.isWarning) p.danger else p.accent)
                         },
+                        LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                            marginStart = ctx.dp(6f)
+                            topMargin = ctx.dp(2f)
+                        },
                     )
                 }
                 card.addView(top)
                 val logContent = buildString {
                     if (kind == "shell") {
-                        val cleaned = com.nexusai.app.ui.chat.cleanProcessCommandPreview(step.command, maxChars = 240)
+                        val cleaned = com.nexusai.app.ui.chat.cleanProcessCommandPreview(step.command, maxChars = 400)
                         if (cleaned.isNotBlank()) append("$ $cleaned")
                     } else {
                         if (targetText.isNotBlank()) append(targetText)
@@ -771,16 +836,36 @@ object BotSheets {
                     }
                 }
                 if (logContent.isNotEmpty()) {
+                    val isLogTruncated = logContent.length > initialCardCharCap
+                    val logBox = LinearLayout(ctx).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(ctx.dp(10f), ctx.dp(8f), ctx.dp(10f), ctx.dp(8f))
+                        background = roundedBg(p.codeBg, ctx.dpF(10f))
+                    }
+                    val logTv = TextView(ctx).apply {
+                        text = if (isLogTruncated) logContent.take(initialCardCharCap) + "…" else logContent
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+                        typeface = Typeface.MONOSPACE
+                        setTextColor(p.codeText)
+                        setTextIsSelectable(true)
+                    }
+                    logBox.addView(logTv)
+                    if (isLogTruncated) {
+                        val expandLogBtn = TextView(ctx).apply {
+                            text = L("展开完整输出（共 ${logContent.length} 字符）", "Show full output (${logContent.length} chars)")
+                            textSize = 11f
+                            typeface = fontMedium
+                            setTextColor(p.accent)
+                            setPadding(0, ctx.dp(6f), 0, 0)
+                            setOnClickListener {
+                                logTv.text = logContent
+                                visibility = View.GONE
+                            }
+                        }
+                        logBox.addView(expandLogBtn)
+                    }
                     card.addView(
-                        TextView(ctx).apply {
-                            text = logContent
-                            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-                            typeface = Typeface.MONOSPACE
-                            setTextColor(p.codeText)
-                            setTextIsSelectable(true)
-                            setPadding(ctx.dp(10f), ctx.dp(8f), ctx.dp(10f), ctx.dp(8f))
-                            background = roundedBg(p.codeBg, ctx.dpF(10f))
-                        },
+                        logBox,
                         LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { topMargin = ctx.dp(8f) },
                     )
                 }
@@ -794,10 +879,31 @@ object BotSheets {
         senderName: String,
         rawText: String,
     ) {
-        val display = rawText.trim().ifEmpty { L("（空白内容）", "(Empty)") }
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        val rawTrimmed = rawText.trim()
+        val emptyPlaceholder = L("（空白内容）", "(Empty)")
+        showPushedPageDialog(
+            context = context,
+            title = L("选择文本", "Select Text"),
+            subtitle = senderName,
+            hasTextInput = false,
+        ) { ctx, dialog, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, L("选择文本", "Select Text"), senderName) { dialog.dismiss() }
+            val fontScale = AppStore.chatFontScale.scaleFactor
+            val formatted = if (rawTrimmed.isEmpty()) {
+                android.text.SpannableStringBuilder(emptyPlaceholder)
+            } else {
+                ChatMarkdownRenderer.formatSelectableDocument(
+                    context = ctx,
+                    rawText = rawTrimmed,
+                    palette = p,
+                    scaleFactor = fontScale,
+                )
+            }
+            val cleanCopyText = if (rawTrimmed.isEmpty()) {
+                ""
+            } else {
+                formatted.toString().trim().ifEmpty { rawTrimmed }
+            }
 
             val textCard = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
@@ -805,20 +911,22 @@ object BotSheets {
                 background = roundedBg(p.bgElevated, ctx.dpF(16f), ctx.dp(0.5f).coerceAtLeast(1), p.borderStrong)
             }
             textCard.addView(
-                TextView(ctx).apply {
-                    text = ChatMarkdownRenderer.formatUserText(
-                        context = ctx,
-                        text = display,
-                        highlightQuery = null,
-                        textColor = p.textPrimary,
-                        scaleFactor = AppStore.chatFontScale.scaleFactor,
-                    )
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-                    typeface = fontRegular
+                SelectableProseTextView(ctx).apply {
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, MiloTypography.CHAT_BODY * fontScale)
+                    applyReadableBodyStyle()
                     setTextColor(p.textPrimary)
-                    setLineSpacing(ctx.dpF(6f), 1f)
+                    setLineSpacing(ctx.dpF(6.2f), 1f)
+                    highlightColor = if (p.isDark) 0x523B82F6 else 0x383B6EA5
                     setTextIsSelectable(true)
-                    ChatMarkdownRenderer.attachLinkTapSupport(this)
+                    isFocusable = true
+                    isFocusableInTouchMode = true
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                        defaultFocusHighlightEnabled = false
+                    }
+                    setText(formatted, TextView.BufferType.SPANNABLE)
+                    if (formatted.getSpans(0, formatted.length, ClickableSpan::class.java).isNotEmpty()) {
+                        ChatMarkdownRenderer.attachLinkTapSupport(this)
+                    }
                 },
                 LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT,
@@ -835,7 +943,7 @@ object BotSheets {
             body.addView(
                 primaryButton(ctx, L("复制全文", "Copy All")) {
                     val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("Milo", display))
+                    cm?.setPrimaryClip(ClipData.newPlainText("Milo", cleanCopyText.ifEmpty { emptyPlaceholder }))
                     MiloToast.show(ctx, L("已复制全文", "Copied all text"))
                     dialog.dismiss()
                 },
@@ -858,7 +966,7 @@ object BotSheets {
         val picked = source.activeMessages().filter { it.id in idSet && !it.isContextResetMarker }
         if (picked.isEmpty()) return
         val isMulti = picked.size > 1
-        showSpringSheet(context, hasTextInput = true) { ctx, dialog, body ->
+        showCenteredModalCard(context, hasTextInput = true) { ctx, dialog, body ->
             val p = AppStore.palette
             addSheetHeader(
                 ctx,
@@ -1089,9 +1197,13 @@ object BotSheets {
     }
 
     fun showForwardRecordSheet(context: Context, record: BotForwardRecord) {
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        showPushedPageDialog(
+            context = context,
+            title = MiloL10n.localize(record.title),
+            subtitle = L("${record.lines.size} 条聊天记录", "${record.lines.size} messages"),
+            hasTextInput = false,
+        ) { ctx, _, body ->
             val p = AppStore.palette
-            addSheetHeader(ctx, body, MiloL10n.localize(record.title), L("${record.lines.size} 条聊天记录", "${record.lines.size} messages")) { dialog.dismiss() }
             val listCard = LinearLayout(ctx).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(p.bgElevated, ctx.dpF(16f), ctx.dp(0.5f).coerceAtLeast(1), p.borderStrong)
@@ -1148,7 +1260,7 @@ object BotSheets {
         conversationId: String,
     ) {
         val conv = AppStore.botConversations.firstOrNull { it.id == conversationId } ?: return
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        showCenteredModalCard(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
             addSheetHeader(ctx, body, L("管理群成员", "Manage Members")) { dialog.dismiss() }
 
@@ -1246,20 +1358,9 @@ object BotSheets {
         currentQuietHours: String,
         onSelected: (String) -> Unit,
     ) {
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        showCenteredModalCard(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            body.addView(
-                TextView(ctx).apply {
-                    text = L("免打扰时段", "Quiet Hours")
-                    textSize = 17f
-                    typeface = fontSemibold
-                    setTextColor(p.textPrimary)
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = ctx.dp(12f) },
-            )
+            addSheetHeader(ctx, body, L("免打扰时段", "Quiet Hours"), null) { dialog.dismiss() }
             val options = listOf(
                 "22:30-08:30" to L("22:30 – 08:30（推荐）", "22:30 – 08:30 (Default)"),
                 "23:00-08:00" to "23:00 – 08:00",
@@ -1319,32 +1420,13 @@ object BotSheets {
             fastMode: Boolean,
         ) -> Unit,
     ) {
-        showSpringSheet(context, hasTextInput = false) { ctx, _, body ->
-            val p = AppStore.palette
-            body.addView(
-                TextView(ctx).apply {
-                    text = L("后台侦察模型", "Scout Model")
-                    textSize = 17f
-                    typeface = fontSemibold
-                    setTextColor(p.textPrimary)
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = ctx.dp(4f) },
-            )
-            body.addView(
-                TextView(ctx).apply {
-                    text = L("默认自动选择最快轻量模型，仅在必要时手动指定", "Defaults to fastest lightweight model automatically")
-                    textSize = 13f
-                    typeface = fontRegular
-                    setTextColor(p.textMuted)
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = ctx.dp(12f) },
-            )
+        showCenteredModalCard(context, hasTextInput = false) { ctx, dialog, body ->
+            addSheetHeader(
+                ctx,
+                body,
+                L("后台侦察模型", "Scout Model"),
+                L("默认自动选择最快轻量模型，仅在必要时手动指定", "Defaults to fastest lightweight model automatically"),
+            ) { dialog.dismiss() }
             body.addView(
                 ModelSelectorSheet.buildEmbeddedScoutCard(
                     context = ctx,
@@ -1369,20 +1451,9 @@ object BotSheets {
         currentCron: String?,
         onSelected: (String) -> Unit,
     ) {
-        showSpringSheet(context, hasTextInput = false) { ctx, dialog, body ->
+        showCenteredModalCard(context, hasTextInput = false) { ctx, dialog, body ->
             val p = AppStore.palette
-            body.addView(
-                TextView(ctx).apply {
-                    text = L("推送频率", "Report Schedule")
-                    textSize = 17f
-                    typeface = fontSemibold
-                    setTextColor(p.textPrimary)
-                },
-                LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                ).apply { bottomMargin = ctx.dp(12f) },
-            )
+            addSheetHeader(ctx, body, L("推送频率", "Report Schedule"), null) { dialog.dismiss() }
             val presets = buildList {
                 add("每天 09:30 晨间简报")
                 add("每天 18:00 日终总结")
@@ -1435,7 +1506,213 @@ object BotSheets {
         }
     }
 
-    private fun showSpringSheet(
+    /**
+     * Full-screen right-to-left pushed page (120Hz C++20 spring slide-in, Liquid Glass back button).
+     * Used for text selection reader, diff inspector, execution logs, forward history, and avatar studio.
+     */
+    private fun showPushedPageDialog(
+        context: Context,
+        title: String,
+        subtitle: String?,
+        hasTextInput: Boolean,
+        contentBuilder: (Context, ComponentDialog, LinearLayout) -> Unit,
+    ) {
+        val activity = context.findActivity() ?: return
+        val p = AppStore.palette
+        val screenW = activity.resources.displayMetrics.widthPixels.toFloat().coerceAtLeast(activity.dpF(360f))
+
+        val scrim = View(activity).apply {
+            setBackgroundColor(0xFF000000.toInt())
+            alpha = 0f
+        }
+        val pageContainer = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(p.bgChat)
+            isClickable = true
+            isFocusable = true
+        }
+        applySoftShadow(pageContainer, 18f)
+
+        var onRequestSmoothDismiss: (() -> Unit)? = null
+        val dialog = object : ComponentDialog(activity) {
+            fun dismissImmediately() {
+                super.dismiss()
+            }
+
+            override fun dismiss() {
+                val handler = onRequestSmoothDismiss
+                if (handler != null) {
+                    handler()
+                } else {
+                    super.dismiss()
+                }
+            }
+
+            override fun onCreate(savedInstanceState: Bundle?) {
+                requestWindowFeature(Window.FEATURE_NO_TITLE)
+                super.onCreate(savedInstanceState)
+                val root = FrameLayout(activity).apply {
+                    addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                    addView(pageContainer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+                }
+                setContentView(root)
+                window?.apply {
+                    WindowCompat.setDecorFitsSystemWindows(this, false)
+                    setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                    clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+                    setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                    @Suppress("DEPRECATION")
+                    val adjust = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE
+                    setSoftInputMode(
+                        if (hasTextInput) {
+                            adjust or WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN
+                        } else {
+                            adjust or WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN
+                        },
+                    )
+                    DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, root)
+                }
+
+                ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+                    val top = insets.getInsets(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()).top
+                    val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                    val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                    pageContainer.setPadding(0, top, 0, maxOf(ime, nav))
+                    insets
+                }
+            }
+        }
+
+        // Clean pushed-page header with 44dp circular back button + title/subtitle
+        val headerBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(activity.dp(10f), activity.dp(8f), activity.dp(16f), activity.dp(8f))
+        }
+        val backBtn = FrameLayout(activity).apply {
+            contentDescription = L("返回", "Back")
+            addView(
+                FrameLayout(activity).apply {
+                    background = roundedBg(p.bgSurface, activity.dpF(20f), activity.dp(0.6f).coerceAtLeast(1), p.borderStrong)
+                    addView(
+                        ImageView(activity).apply {
+                            layoutParams = FrameLayout.LayoutParams(activity.dp(19f), activity.dp(19f), Gravity.CENTER)
+                            setImageDrawable(AppIconDrawable(AppIcon.ARROW_LEFT, p.textPrimary, activity.dpF(1.9f)))
+                        },
+                    )
+                },
+                FrameLayout.LayoutParams(activity.dp(40f), activity.dp(40f), Gravity.CENTER),
+            )
+            setOnClickListener { dialog.dismiss() }
+        }
+        headerBar.addView(backBtn, LinearLayout.LayoutParams(activity.dp(44f), activity.dp(44f)).apply { marginEnd = activity.dp(8f) })
+        val titleCol = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        titleCol.addView(
+            TextView(activity).apply {
+                text = title
+                textSize = MiloTypography.TITLE
+                typeface = fontSemibold
+                setTextColor(p.textPrimary)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            },
+        )
+        if (!subtitle.isNullOrBlank()) {
+            titleCol.addView(
+                TextView(activity).apply {
+                    text = subtitle
+                    textSize = 12f
+                    typeface = fontRegular
+                    setTextColor(p.textMuted)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                },
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                    topMargin = activity.dp(1.5f)
+                },
+            )
+        }
+        headerBar.addView(titleCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        pageContainer.addView(headerBar, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        pageContainer.addView(makeDivider(activity, p.border), LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, activity.dp(0.5f).coerceAtLeast(1)))
+
+        val bodyCol = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(activity.dp(16f), activity.dp(14f), activity.dp(16f), activity.dp(24f))
+        }
+        val scroll = ScrollView(activity).apply {
+            isVerticalScrollBarEnabled = false
+            addView(bodyCol, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+        }
+        pageContainer.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+
+        contentBuilder(activity, dialog, bodyCol)
+
+        pageContainer.translationX = screenW
+        val spring = ChoreographerSpringAnimator(
+            stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
+            dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
+            onUpdate = { pos ->
+                pageContainer.translationX = pos
+                val frac = (1f - (pos / screenW)).coerceIn(0f, 1f)
+                scrim.alpha = (if (p.isDark) 0.42f else 0.24f) * frac
+            },
+        )
+        var closing = false
+        val dismissSmooth: () -> Unit = {
+            if (!closing) {
+                closing = true
+                onRequestSmoothDismiss = null
+                spring.stop()
+                if (ValueAnimator.areAnimatorsEnabled() && pageContainer.isAttachedToWindow) {
+                    val exitShift = pageContainer.width.takeIf { it > 0 }?.toFloat() ?: screenW
+                    pageContainer.animate().cancel()
+                    scrim.animate().cancel()
+                    pageContainer.animate()
+                        .translationX(exitShift)
+                        .setDuration(MiloMotion.SHEET_EXIT_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
+                        .withEndAction { dialog.dismissImmediately() }
+                        .start()
+                    scrim.animate()
+                        .alpha(0f)
+                        .setDuration(MiloMotion.SHEET_EXIT_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
+                        .start()
+                } else {
+                    dialog.dismissImmediately()
+                }
+            }
+        }
+        onRequestSmoothDismiss = dismissSmooth
+        dialog.onBackPressedDispatcher.addCallback(
+            dialog,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    dismissSmooth()
+                }
+            },
+        )
+        dialog.setOnDismissListener {
+            onRequestSmoothDismiss = null
+            spring.stop()
+            pageContainer.animate().cancel()
+            scrim.animate().cancel()
+        }
+        dialog.show()
+        if (ValueAnimator.areAnimatorsEnabled()) {
+            spring.animateTo(screenW, 0f)
+        } else {
+            pageContainer.translationX = 0f
+            scrim.alpha = if (p.isDark) 0.42f else 0.24f
+        }
+    }
+
+    /**
+     * Centered Quiet Luxury 24dp monochrome modal card (fade + subtle micro-scale, zero bottom slide).
+     * Used for lightweight pickers, queue management, forward targets, and schedule/model selectors.
+     */
+    private fun showCenteredModalCard(
         context: Context,
         hasTextInput: Boolean,
         contentBuilder: (Context, ComponentDialog, LinearLayout) -> Unit,
@@ -1448,29 +1725,20 @@ object BotSheets {
         }
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            background = topRoundedBg(p.bgSurface, activity.dpF(MiloRadius.SHEET))
+            background = roundedBg(
+                fillColor = p.bgSurface,
+                radiusPx = activity.dpF(MiloRadius.DIALOG),
+                strokeWidthPx = activity.dp(0.8f).coerceAtLeast(1),
+                strokeColor = p.borderStrong,
+            )
             setOnClickListener { /* absorb */ }
         }
         applySoftShadow(card, 20f)
 
-        val handle = View(activity).apply {
-            background = roundedBg(p.borderStrong, activity.dpF(2f))
-        }
-        card.addView(
-            handle,
-            LinearLayout.LayoutParams(activity.dp(36f), activity.dp(4f)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = activity.dp(10f)
-                bottomMargin = activity.dp(6f)
-            },
-        )
-
-        val initialInsets = ViewCompat.getRootWindowInsets(activity.window.decorView)
-        val initialNavBottom = initialInsets?.getInsets(WindowInsetsCompat.Type.navigationBars())?.bottom ?: 0
-        val maxH = (activity.resources.displayMetrics.heightPixels * 0.78f).roundToInt()
+        val maxH = (activity.resources.displayMetrics.heightPixels * 0.72f).roundToInt()
         val bodyCol = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(activity.dp(18f), activity.dp(4f), activity.dp(18f), activity.dp(20f) + initialNavBottom)
+            setPadding(activity.dp(18f), activity.dp(14f), activity.dp(18f), activity.dp(18f))
         }
         val scroll = SheetScrollView(activity, maxH).apply {
             isVerticalScrollBarEnabled = false
@@ -1478,11 +1746,15 @@ object BotSheets {
         }
         card.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        val sheetLp = FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM)
+        val maxCardW = minOf(
+            activity.resources.displayMetrics.widthPixels - activity.dp(32f),
+            activity.dp(376f),
+        )
+        val modalLp = FrameLayout.LayoutParams(maxCardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
 
         val root = FrameLayout(activity).apply {
             addView(scrim, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-            addView(card, sheetLp)
+            addView(card, modalLp)
         }
 
         var onRequestSmoothDismiss: (() -> Unit)? = null
@@ -1527,29 +1799,28 @@ object BotSheets {
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
             val top = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-            val imeOpen = ime > nav + activity.dp(40f)
-            val imePad = if (imeOpen) ime else 0
-            val contentNavPad = if (imeOpen) 0 else nav
-            sheetLp.topMargin = top + activity.dp(24f)
-            sheetLp.bottomMargin = imePad
-            card.layoutParams = sheetLp
-            bodyCol.setPadding(activity.dp(18f), activity.dp(4f), activity.dp(18f), activity.dp(20f) + contentNavPad)
-            val avail = (activity.resources.displayMetrics.heightPixels - top - maxOf(ime, nav) - activity.dp(56f)).coerceAtLeast(activity.dp(180f))
+            val bottomInset = maxOf(ime, nav)
+            modalLp.topMargin = top + activity.dp(16f)
+            modalLp.bottomMargin = bottomInset + activity.dp(16f)
+            card.layoutParams = modalLp
+            val avail = (activity.resources.displayMetrics.heightPixels - top - bottomInset - activity.dp(72f)).coerceAtLeast(activity.dp(180f))
             scroll.updateMaxHeightPx(minOf(maxH, avail))
             insets
         }
 
         contentBuilder(activity, dialog, bodyCol)
 
-        val initialShift = activity.dpF(340f)
-        card.translationY = initialShift
+        val scrimMaxAlpha = if (p.isDark) 0.56f else 0.34f
         val spring = ChoreographerSpringAnimator(
             stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
             dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
-            onUpdate = { pos ->
-                card.translationY = pos
-                val frac = (1f - (pos / initialShift)).coerceIn(0f, 1f)
-                scrim.alpha = (if (p.isDark) 0.56f else 0.34f) * frac
+            onUpdate = { raw ->
+                val frac = (raw / MiloMotion.SPRING_NORM_SCALE).coerceIn(0f, 1f)
+                card.alpha = frac
+                val s = 0.95f + 0.05f * frac
+                card.scaleX = s
+                card.scaleY = s
+                scrim.alpha = scrimMaxAlpha * frac
             },
         )
         var closing = false
@@ -1559,11 +1830,12 @@ object BotSheets {
                 onRequestSmoothDismiss = null
                 spring.stop()
                 if (ValueAnimator.areAnimatorsEnabled() && card.isAttachedToWindow) {
-                    val exitShift = card.height.takeIf { it > 0 }?.toFloat() ?: initialShift
                     card.animate().cancel()
                     scrim.animate().cancel()
                     card.animate()
-                        .translationY(exitShift)
+                        .alpha(0f)
+                        .scaleX(0.96f)
+                        .scaleY(0.96f)
                         .setDuration(MiloMotion.SHEET_EXIT_MS)
                         .setInterpolator(MiloMotion.EASE_OUT)
                         .withEndAction { dialog.dismissImmediately() }
@@ -1596,10 +1868,16 @@ object BotSheets {
         }
         dialog.show()
         if (ValueAnimator.areAnimatorsEnabled()) {
-            spring.animateTo(initialShift, 0f)
+            card.alpha = 0f
+            card.scaleX = 0.95f
+            card.scaleY = 0.95f
+            scrim.alpha = 0f
+            spring.animateTo(0f, MiloMotion.SPRING_NORM_SCALE)
         } else {
-            card.translationY = 0f
-            scrim.alpha = if (p.isDark) 0.56f else 0.34f
+            card.alpha = 1f
+            card.scaleX = 1f
+            card.scaleY = 1f
+            scrim.alpha = scrimMaxAlpha
         }
     }
 
@@ -1660,6 +1938,7 @@ object BotSheets {
         }
         val closeBtn = FrameLayout(context).apply {
             contentDescription = L("关闭", "Close")
+            applyPressFeedback(p, isCircle = true)
             addView(
                 FrameLayout(context).apply {
                     background = roundedBg(p.bgElevated, context.dpF(15f))
@@ -1724,6 +2003,7 @@ object BotSheets {
             layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
                 marginStart = context.dp(5f)
             }
+            applyPressFeedback(p, cornerRadiusDp = 8f)
             setOnClickListener(onClick)
         }
     }
@@ -1740,6 +2020,7 @@ object BotSheets {
             setTextColor(p.bgSurface)
             setPadding(context.dp(16f), context.dp(12.5f), context.dp(16f), context.dp(12.5f))
             background = roundedBg(p.textPrimary, ctxPad(context, 15f).toFloat())
+            applyPressFeedback(p, cornerRadiusDp = 15f, onDarkSurface = !p.isDark)
             setOnClickListener { onClick() }
         }
     }

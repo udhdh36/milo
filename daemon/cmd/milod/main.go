@@ -112,13 +112,25 @@ func newRelayOnlyHandler() http.Handler {
 	mux.HandleFunc("/v1/relay/client", hub.HandleClientWS)
 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"ok":true,"mode":"relay-only","version":"2.35.10"}`))
+		_, _ = w.Write([]byte(`{"ok":true,"mode":"relay-only","version":"2.35.21"}`))
 	})
 	return mux
 }
 
+func listenTCPDualStack(addr string) (net.Listener, error) {
+	trimmed := strings.TrimSpace(addr)
+	if h, port, err := net.SplitHostPort(trimmed); err == nil && h == "0.0.0.0" && port != "" {
+		// Upgrade 0.0.0.0:<port> wildcard bind to dual-stack :<port> (IPV6_V6ONLY=0) so Tailscale IPv6
+		// ([fd7a:115c:a1e0::/48]) and MagicDNS AAAA records on IPv6-first cellular networks connect directly.
+		if ln, dualErr := net.Listen("tcp", ":"+port); dualErr == nil {
+			return ln, nil
+		}
+	}
+	return net.Listen("tcp", trimmed)
+}
+
 func runRelayOnly(addr string) int {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenTCPDualStack(addr)
 	if err != nil {
 		log.Printf("relay-only listen %s failed: %v", addr, err)
 		return 1
@@ -133,7 +145,7 @@ func runRelayOnly(addr string) int {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	log.Printf("milod relay-only hub v2.35.10 listening on %s", ln.Addr().String())
+	log.Printf("milod relay-only hub v2.35.21 listening on %s", ln.Addr().String())
 
 	shutdownDone := make(chan struct{})
 	go func() {
@@ -185,7 +197,7 @@ func run() int {
 		_ = os.Remove(pidFile)
 	}
 
-	ln, err := net.Listen("tcp", *addr)
+	ln, err := listenTCPDualStack(*addr)
 	if err != nil {
 		log.Printf("listen %s failed: %v", *addr, err)
 		return 1
@@ -233,6 +245,7 @@ func run() int {
 		srv.StartRelayClient(ctx, effectiveRelay, parseRelayPath(effectiveRelay))
 	}
 	defer srv.StopRelayClient()
+	srv.AutoStartEmbeddedTailscaleAsync()
 
 	if err := os.WriteFile(pidFile, []byte(fmt.Sprintf("%d\n%d\n", myPID, actualPort)), 0o600); err == nil {
 		defer removeOwnedPidFile(pidFile, myPID)
@@ -292,6 +305,9 @@ func run() int {
 
 	if srv.Tunnel != nil {
 		srv.Tunnel.Stop()
+	}
+	if srv.EmbeddedTS != nil {
+		srv.StopEmbeddedTailscale(false)
 	}
 	srv.StopRelayClient()
 	eng.Stop()

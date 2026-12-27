@@ -3,6 +3,7 @@ package gitops
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -386,6 +387,19 @@ func EnsureSessionWorktree(
 	return EnsureSessionWorktreeWithStrategy(ctx, projectPath, projectName, sessionID, locationMode, branchPrefix, "branch-off", "", autoPull)
 }
 
+// IsProjectWorktree requires a distinct checkout root sharing the project's Git common directory.
+// IsGitRepo also accepts arbitrary subdirectories and unrelated repositories.
+func IsProjectWorktree(project, checkout string) bool {
+	project, checkout = ExpandHome(project), ExpandHome(checkout)
+	marker, err := os.Stat(filepath.Join(checkout, ".git"))
+	if err != nil || !marker.Mode().IsRegular() {
+		return false
+	}
+	root, common, ok := resolveGitDir(project)
+	other, otherCommon, found := resolveGitDir(checkout)
+	return ok && found && canonicalPath(root) != canonicalPath(other) && canonicalPath(common) == canonicalPath(otherCommon)
+}
+
 func EnsureSessionWorktreeWithStrategy(
 	ctx context.Context,
 	projectPath string,
@@ -429,8 +443,16 @@ func EnsureSessionWorktreeWithStrategy(
 	}
 
 	// Fast path: reuse existing worktree via pure-Go checks BEFORE any remote `git fetch`.
-	if st, sErr := os.Stat(wtPath); sErr == nil && st.IsDir() && IsGitRepo(wtPath) {
+	if IsProjectWorktree(repoPath, wtPath) {
 		return wtPath, CurrentBranch(wtPath), nil
+	}
+	// Same project basename and session ID can survive a cross-project move.
+	if _, err := os.Lstat(wtPath); err == nil {
+		digest := sha256.Sum256([]byte(canonicalPath(repoPath)))
+		wtPath += fmt.Sprintf("-%x", digest[:6])
+		if IsProjectWorktree(repoPath, wtPath) {
+			return wtPath, CurrentBranch(wtPath), nil
+		}
 	}
 	if mkErr := os.MkdirAll(filepath.Dir(wtPath), 0o755); mkErr != nil {
 		return repoPath, CurrentBranch(repoPath), mkErr
@@ -605,7 +627,10 @@ func MergeWorktreeBranch(ctx context.Context, targetDir, sourceWorkdir, sourceBr
 	if err := validateBranchName(sb); err != nil {
 		return "", fmt.Errorf("未指定合法待合并分支: %w", err)
 	}
-	if sw := ExpandHome(sourceWorkdir); sw != "" && IsGitRepo(sw) {
+	if sw := ExpandHome(sourceWorkdir); sw != "" {
+		if !IsProjectWorktree(tgt, sw) {
+			return "", fmt.Errorf("待合并工作树不属于目标仓库")
+		}
 		stOut, _ := runGitRaw(ctx, sw, nil, "status", "--porcelain")
 		if strings.TrimSpace(stOut) != "" {
 			_, _ = runGit(ctx, sw, nil, "add", "-A")

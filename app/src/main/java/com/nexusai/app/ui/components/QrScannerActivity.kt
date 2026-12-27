@@ -49,6 +49,7 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.dp
@@ -187,6 +188,7 @@ class QrScannerActivity : AppCompatActivity() {
 
         buildUi()
         setContentView(rootFrame)
+        DisplayRefreshRateHelper.applyPeakRefreshRate(this, rootFrame)
 
         ViewCompat.setOnApplyWindowInsetsListener(rootFrame) { _, insets ->
             val sys = insets.getInsets(WindowInsetsCompat.Type.systemBars())
@@ -204,6 +206,7 @@ class QrScannerActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        DisplayRefreshRateHelper.applyPeakRefreshRate(this, rootFrame)
         isResumedState = true
         startBackgroundWorkers()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {

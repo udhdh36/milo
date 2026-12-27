@@ -39,6 +39,7 @@ import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -186,7 +187,7 @@ class GlobalSearchOverlayView(
         isClickable = false
         isFocusable = false
         featherHeightDp = 32f
-        maxAlpha = 0.96f
+        maxAlpha = 1f
     }
     private val bottomBarRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
@@ -521,6 +522,7 @@ class GlobalSearchOverlayView(
         searchInput.setHintTextColor(p.textMuted)
         clearInputIcon.setImageDrawable(AppIconDrawable(AppIcon.CLEAR_CIRCLE, p.textMuted, dpF(1.8f)))
         clearInputBtn.contentDescription = L("清空搜索", "Clear search")
+        clearInputBtn.applyPressFeedback(p, isCircle = true)
 
         closeBtn.background = roundedBg(
             fillColor = p.composerBg,
@@ -529,10 +531,12 @@ class GlobalSearchOverlayView(
             strokeColor = pillStroke,
         )
         applySoftShadow(closeBtn, 8f)
+        closeBtn.applyPressFeedback(p, isCircle = true)
         closeIcon.setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textPrimary, dpF(1.95f)))
         closeBtn.contentDescription = L("关闭搜索", "Close search")
 
         filterBtn.contentDescription = L("筛选", "Filter")
+        filterBtn.applyPressFeedback(p, isCircle = true)
         filterBtnIcon.setImageDrawable(FilterSlidersDrawable(p.textSecondary, dpF(1.8f)))
         filterActiveDot.background = roundedBg(p.accent, dpF(4f))
 
@@ -551,6 +555,7 @@ class GlobalSearchOverlayView(
             } else {
                 null
             }
+            tv.applyPressFeedback(p, cornerRadiusDp = 18f)
         }
         filterActiveDot.visibility = if (filterOptions.hasActiveFilterFor(activeCategory)) View.VISIBLE else View.GONE
     }
@@ -781,6 +786,7 @@ class GlobalSearchOverlayView(
                     if (selected) {
                         background = roundedBg(p.bgElevated, dpF(11f))
                     }
+                    applyPressFeedback(p, cornerRadiusDp = 11f)
                     setOnClickListener {
                         onClick()
                         dismiss()
@@ -1028,6 +1034,7 @@ class GlobalSearchOverlayView(
                     typeface = fontMedium
                     setTextColor(p.textSecondary)
                     setPadding(dp(8f), dp(4f), dp(4f), dp(4f))
+                    applyPressFeedback(p, cornerRadiusDp = 8f)
                     setOnClickListener {
                         selectCategory(row.moreCategory)
                     }
@@ -1041,6 +1048,7 @@ class GlobalSearchOverlayView(
                     typeface = fontMedium
                     setTextColor(p.textMuted)
                     setPadding(dp(8f), dp(4f), dp(4f), dp(4f))
+                    applyPressFeedback(p, cornerRadiusDp = 8f)
                     setOnClickListener {
                         AppStore.clearRecentSearches()
                         refresh()
@@ -1057,6 +1065,7 @@ class GlobalSearchOverlayView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18f), dp(10f), dp(12f), dp(10f))
+            applyPressFeedback(p)
             setOnClickListener {
                 searchInput.setText(row.query)
                 searchInput.setSelection(row.query.length)
@@ -1088,6 +1097,7 @@ class GlobalSearchOverlayView(
                     },
                     LayoutParams(dp(14f), dp(14f), Gravity.CENTER),
                 )
+                applyPressFeedback(p, isCircle = true)
                 setOnClickListener {
                     AppStore.removeRecentSearch(row.query)
                     refresh()
@@ -1110,6 +1120,7 @@ class GlobalSearchOverlayView(
             val card = FrameLayout(context).apply {
                 background = roundedBg(p.bgElevated, dpF(16f), dp(0.5f).coerceAtLeast(1), p.border)
                 clipToOutline = true
+                applyPressFeedback(p, cornerRadiusDp = 16f, onDarkSurface = item is RecentMediaCardItem.ImageCard)
             }
             when (item) {
                 is RecentMediaCardItem.ImageCard -> {
@@ -1195,6 +1206,7 @@ class GlobalSearchOverlayView(
             val card = FrameLayout(context).apply {
                 background = roundedBg(p.bgElevated, dpF(14f))
                 clipToOutline = true
+                applyPressFeedback(p, cornerRadiusDp = 14f, onDarkSurface = true)
                 setOnClickListener {
                     openImageHit(hit, lastSearchResult.images)
                 }
@@ -1263,6 +1275,7 @@ class GlobalSearchOverlayView(
         val card = FrameLayout(context).apply {
             background = roundedBg(p.bgElevated, dpF(16f))
             clipToOutline = true
+            applyPressFeedback(p, cornerRadiusDp = 16f, onDarkSurface = true)
             setOnClickListener {
                 openImageHit(hit, lastSearchResult.images)
             }
@@ -1324,6 +1337,7 @@ class GlobalSearchOverlayView(
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(16f), dp(10f), dp(16f), dp(10f))
+            applyPressFeedback(p)
             setOnClickListener {
                 onClick()
             }
@@ -1409,7 +1423,7 @@ class GlobalSearchOverlayView(
                         (msg.codeSnippet?.contains(activeQ, ignoreCase = true) == true)
                 }
             ) {
-                AppStore.pendingInChatSearchQuery = activeQ
+                AppStore.setPendingInChatSearch(sess.id, activeQ)
             }
             close(animate = false)
             onResultNavigated()

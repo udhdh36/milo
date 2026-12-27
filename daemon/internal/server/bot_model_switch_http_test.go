@@ -154,3 +154,62 @@ func TestBotConvUpsertStripsSessionOverridesForGroupConversations(t *testing.T) 
 		t.Fatalf("expected botConv.upsert to strip all session overrides on GROUP conversation, got %+v", got)
 	}
 }
+
+func TestBotConversationCannotBeReassignedByStaleUpsert(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	original := proto.BotConversation{ID: "bconv_report", BotID: "bot_a", Kind: "DIRECT", MessageSeq: 5, Messages: []proto.BotChatBubble{{ID: "ba_rt_1", Text: "A report"}}}
+	upsertBotConv(t, srv, original)
+	for _, kind := range []string{"DIRECT", "GROUP"} {
+		changed := proto.BotConversation{ID: original.ID, BotID: "bot_b", Kind: kind}
+		raw, _ := json.Marshal(changed)
+		res := srv.executeSyncRPC(proto.RpcEnvelope{ID: "stale", Method: "botConv.upsert", Params: raw})
+		if res.Error == "" {
+			t.Errorf("accepted a change of owner to %s", kind)
+		}
+		got := botConvByID(srv, original.ID)
+		if got.BotID != original.BotID || got.Kind != original.Kind || len(got.Messages) != 1 {
+			t.Fatal("old report appeared under a different owner")
+		}
+	}
+	group := proto.BotConversation{ID: "grp", BotID: "bot_a", Kind: "GROUP"}
+	upsertBotConv(t, srv, group)
+	group.BotID = "bot_b"
+	upsertBotConv(t, srv, group)
+	if botConvByID(srv, group.ID).BotID != "bot_b" {
+		t.Fatal("group lead changes must remain supported")
+	}
+}
+
+func TestBotReportRejectsConflictingSendAndCachedProviderHandles(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	c := proto.BotConversation{
+		ID: "bconv_owner", BotID: "bot_owner", Kind: "DIRECT", ProviderSessionID: "foreign",
+		SideChats: []proto.BotSideChat{{ID: "side", ProviderSessionID: "foreign-side"}},
+	}
+	upsertBotConv(t, srv, c)
+	if got := botConvByID(srv, c.ID); got.ProviderSessionID != "" || got.SideChats[0].ProviderSessionID != "" {
+		t.Fatal("imported cached provider handles on create")
+	}
+	srv.Store.UpdateNoEmit(func(d *store.DiskState) {
+		for i := range d.BotConversations {
+			if d.BotConversations[i].ID == c.ID {
+				d.BotConversations[i].ProviderSessionID = "local"
+				d.BotConversations[i].SideChats[0].ProviderSessionID = "local-side"
+			}
+		}
+	})
+	upsertBotConv(t, srv, c)
+	if got := botConvByID(srv, c.ID); got.ProviderSessionID != "local" || got.SideChats[0].ProviderSessionID != "local-side" {
+		t.Fatal("overwrote daemon-issued handles with a stale client copy")
+	}
+	for _, other := range []proto.BotConversation{
+		{ID: "bconv_other", BotID: c.BotID, Kind: "DIRECT"},
+		{ID: c.ID, BotID: "bot_other", Kind: "DIRECT"},
+	} {
+		raw, _ := json.Marshal(map[string]any{"conversationId": c.ID, "conversation": other, "text": "wrong report"})
+		res := srv.executeSyncRPC(proto.RpcEnvelope{ID: "stale", Method: "bot.send", Params: raw})
+		if res.Error == "" || len(botConvByID(srv, c.ID).Messages) != 0 {
+			t.Fatal("accepted an inconsistent bot.send envelope")
+		}
+	}
+}

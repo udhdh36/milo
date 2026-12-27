@@ -8,11 +8,27 @@ import Foundation
 /// even when connected to an older daemon or receiving legacy truncated strings.
 public enum NotificationTextSanitizer {
 
+    private static let maxSanitizeInputScalars = 16_384
+    private static let maxInlineScanSpan = 2_048
+
+    private static func capInputScalars(_ raw: String) -> String {
+        if raw.utf8.count <= maxSanitizeInputScalars {
+            return raw
+        }
+        let scalars = raw.unicodeScalars
+        if scalars.count <= maxSanitizeInputScalars {
+            return raw
+        }
+        let endIdx = scalars.index(scalars.startIndex, offsetBy: maxSanitizeInputScalars)
+        return String(scalars[..<endIdx])
+    }
+
     public static func stripMarkdownForNotification(_ raw: String) -> String {
-        if raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        let bounded = capInputScalars(raw)
+        if bounded.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return ""
         }
-        let normalized = raw
+        let normalized = bounded
             .replacingOccurrences(of: "\r\n", with: "\n")
             .replacingOccurrences(of: "\r", with: "\n")
         let lines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
@@ -50,6 +66,38 @@ public enum NotificationTextSanitizer {
         return "\(cleanTitle)：\(cleanBody)"
     }
 
+    /// Replaces inline HTML `<br>`, `<br/>`, `<br />` tags outside inline code spans with `\n`.
+    public static func replaceInlineHtmlBreaksOutsideCode(_ raw: String) -> String {
+        guard raw.utf8.contains(0x3C) else { return raw }
+        let scalars = Array(raw.unicodeScalars)
+        let n = scalars.count
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(n)
+        var didChange = false
+        var i = 0
+        while i < n {
+            let ch = scalars[i]
+            if ch == "`" {
+                var tickLen = 1
+                while i + tickLen < n && scalars[i + tickLen] == "`" { tickLen += 1 }
+                if let closeIdx = findClosingBackticks(scalars, start: i + tickLen, tickLen: tickLen) {
+                    out.append(contentsOf: scalars[i..<(closeIdx + tickLen)])
+                    i = closeIdx + tickLen
+                    continue
+                }
+            }
+            if ch == "<", let nextIdx = matchHTMLBreakTag(scalars, start: i) {
+                out.append("\n")
+                didChange = true
+                i = nextIdx
+                continue
+            }
+            out.append(ch)
+            i += 1
+        }
+        return didChange ? String(out) : raw
+    }
+
     // MARK: - Block helpers
 
     private static func isHorizontalRuleLine(_ s: String) -> Bool {
@@ -79,12 +127,45 @@ public enum NotificationTextSanitizer {
     }
 
     private static func flattenTableDataRow(_ s: String) -> String {
-        let trimmed = s.trimmingCharacters(in: CharacterSet(charactersIn: "|"))
-        return trimmed
-            .split(separator: "|", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        var trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("|") { trimmed.removeFirst() }
+        if trimmed.hasSuffix("|") && !trimmed.hasSuffix("\\|") { trimmed.removeLast() }
+        var cells: [String] = []
+        var cur = ""
+        var inCode = false
+        var escaped = false
+        for ch in trimmed {
+            if escaped {
+                if ch == "|" {
+                    cur.append("|")
+                } else {
+                    cur.append("\\")
+                    cur.append(ch)
+                }
+                escaped = false
+                continue
+            }
+            if ch == "\\" && !inCode {
+                escaped = true
+                continue
+            }
+            if ch == "`" {
+                inCode.toggle()
+                cur.append(ch)
+                continue
+            }
+            if ch == "|" && !inCode {
+                let c = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !c.isEmpty { cells.append(c) }
+                cur.removeAll(keepingCapacity: true)
+            } else {
+                cur.append(ch)
+            }
+        }
+        if escaped { cur.append("\\") }
+        let tail = cur.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tail.isEmpty { cells.append(tail) }
+        return cells.joined(separator: " ")
     }
 
     private static func stripBlockPrefixes(_ input: String) -> String {
@@ -358,8 +439,9 @@ public enum NotificationTextSanitizer {
 
     private static func findClosingBackticks(_ scalars: [UnicodeScalar], start: Int, tickLen: Int) -> Int? {
         let n = scalars.count
+        let limit = min(n, start + maxInlineScanSpan)
         var j = start
-        while j < n {
+        while j < limit {
             if scalars[j] != "`" {
                 j += 1
                 continue
@@ -374,9 +456,10 @@ public enum NotificationTextSanitizer {
 
     private static func findMatchingBracket(_ scalars: [UnicodeScalar], start: Int) -> Int? {
         let n = scalars.count
+        let limit = min(n, start + maxInlineScanSpan)
         var depth = 1
         var j = start
-        while j < n {
+        while j < limit {
             if scalars[j] == "\\" && j + 1 < n {
                 j += 2
                 continue
@@ -394,9 +477,10 @@ public enum NotificationTextSanitizer {
 
     private static func findBalancedCloseParen(_ scalars: [UnicodeScalar], openIdx: Int) -> Int? {
         let n = scalars.count
+        let limit = min(n, openIdx + 1 + maxInlineScanSpan)
         var depth = 1
         var j = openIdx + 1
-        while j < n {
+        while j < limit {
             if scalars[j] == "\\" && j + 1 < n {
                 j += 2
                 continue
@@ -434,8 +518,9 @@ public enum NotificationTextSanitizer {
 
     private static func findClosingStarRun(_ scalars: [UnicodeScalar], start: Int, runLen: Int) -> Int? {
         let n = scalars.count
+        let limit = min(n, start + maxInlineScanSpan)
         var j = start
-        while j + runLen <= n {
+        while j + runLen <= limit {
             if scalars[j] == "\\" && j + 1 < n {
                 j += 2
                 continue
@@ -476,8 +561,9 @@ public enum NotificationTextSanitizer {
     private static func findClosingUnderscoreRun(_ scalars: [UnicodeScalar], start: Int, runLen: Int) -> Int? {
         let n = scalars.count
         guard start < n && !isSpace(scalars[start]) else { return nil }
+        let limit = min(n, start + maxInlineScanSpan)
         var j = start
-        while j + runLen <= n {
+        while j + runLen <= limit {
             if scalars[j] == "\\" && j + 1 < n {
                 j += 2
                 continue
@@ -509,8 +595,9 @@ public enum NotificationTextSanitizer {
 
     private static func findClosingSingleEmphasis(_ scalars: [UnicodeScalar], start: Int, marker: UnicodeScalar) -> Int? {
         let n = scalars.count
+        let limit = min(n, start + maxInlineScanSpan)
         var j = start
-        while j < n {
+        while j < limit {
             if scalars[j] == "\\" && j + 1 < n {
                 j += 2
                 continue

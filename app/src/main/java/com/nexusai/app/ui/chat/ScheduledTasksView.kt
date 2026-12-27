@@ -22,6 +22,7 @@ import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloSwitchView
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -165,6 +166,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
         val isEnglish = MiloL10n.isEnglish
         setBackgroundColor(p.bgChat)
         val all = AppStore.scheduledTasks
+        if (all.isEmpty()) activeFilter = TaskFilter.ALL
         val enabledCount = all.count { it.isEnabled }
         val pausedCount = all.size - enabledCount
         val filtered = when (activeFilter) {
@@ -174,7 +176,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
         }
 
         val newRows = buildList {
-            add(
+            if (all.isNotEmpty()) add(
                 TaskListRow.FilterBar(
                     filter = activeFilter,
                     totalCount = all.size,
@@ -190,7 +192,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                     TaskFilter.ENABLED -> L("暂无已启用的任务", "No Enabled Tasks")
                     TaskFilter.PAUSED -> L("没有已暂停的任务", "No Paused Tasks")
                 }
-                add(TaskListRow.EmptyState(title, activeFilter != TaskFilter.PAUSED, p.isDark, isEnglish))
+                add(TaskListRow.EmptyState(title, all.isEmpty(), p.isDark, isEnglish))
             } else {
                 filtered.forEach { task ->
                     val boundSess = AppStore.boundSessionForTask(task)
@@ -409,6 +411,7 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                             strokeColor = p.border,
                         )
                         setPadding(dp(12f), dp(6.5f), dp(12f), dp(6.5f))
+                        applyPressFeedback(p, cornerRadiusDp = 14f, onDarkSurface = active && !p.isDark)
                         setOnClickListener {
                             activeFilter = filter
                             refresh()
@@ -642,6 +645,10 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 }
 
                 moreIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_VERTICAL, p.textMuted, dpF(1.8f)))
+                card.applyPressFeedback(p, cornerRadiusDp = 18f)
+                moreBtn.applyPressFeedback(p, isCircle = true)
+                boundSessionBar.applyPressFeedback(p, cornerRadiusDp = 10f)
+                runNowBtn.applyPressFeedback(p, cornerRadiusDp = 11f)
 
                 promptView.text = task.prompt
                 promptView.setTextColor(p.textSecondary)
@@ -770,19 +777,16 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
 
         inner class EmptyHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
             private val titleView = TextView(context).apply {
-                textSize = 15.5f
+                textSize = 16f
                 typeface = fontSemibold
                 gravity = Gravity.CENTER
             }
             private val createBtn = TextView(context).apply {
-                text = L("+ 新建定时任务", "+ New Scheduled Task")
-                textSize = 13f
+                minimumHeight = dp(44f)
+                textSize = 14f
                 typeface = fontMedium
                 gravity = Gravity.CENTER
-                setPadding(dp(16f), dp(9.5f), dp(16f), dp(9.5f))
-                setOnClickListener {
-                    openCreateTaskModal()
-                }
+                setPadding(dp(18f), dp(10f), dp(18f), dp(10f))
             }
 
             init {
@@ -792,7 +796,6 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                     RecyclerView.LayoutParams.MATCH_PARENT,
                     RecyclerView.LayoutParams.WRAP_CONTENT,
                 )
-                root.setPadding(dp(32f), dp(64f), dp(32f), dp(64f))
                 root.addView(titleView)
                 root.addView(
                     createBtn,
@@ -807,13 +810,19 @@ class ScheduledTasksView(context: Context) : FrameLayout(context) {
                 val p = AppStore.palette
                 titleView.text = row.title
                 titleView.setTextColor(p.textPrimary)
-                if (row.showCreateBtn) {
-                    createBtn.text = L("+ 新建定时任务", "+ New Scheduled Task")
-                    createBtn.visibility = View.VISIBLE
-                    createBtn.setTextColor(p.bgSurface)
-                    createBtn.background = roundedBg(p.textPrimary, dpF(14f))
-                } else {
-                    createBtn.visibility = View.GONE
+                root.layoutParams.height = if (row.showCreateBtn) LayoutParams.MATCH_PARENT else LayoutParams.WRAP_CONTENT
+                val inset = if (row.showCreateBtn) 0 else dp(64f)
+                root.setPadding(dp(32f), inset, dp(32f), inset)
+                createBtn.text = if (row.showCreateBtn) L("+ 新建定时任务", "+ New Scheduled Task") else L("清除筛选", "Clear filter")
+                createBtn.setTextColor(p.bgSurface)
+                createBtn.background = roundedBg(p.textPrimary, dpF(16f))
+                createBtn.setOnClickListener {
+                    if (row.showCreateBtn) {
+                        openCreateTaskModal()
+                    } else {
+                        activeFilter = TaskFilter.ALL
+                        refresh()
+                    }
                 }
             }
         }

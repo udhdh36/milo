@@ -1962,7 +1962,7 @@ private struct SidebarPrimaryActionButton: View {
             .frame(height: 36)
             .background(isHovered ? palette.bgHover : Color.clear, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         }
-        .buttonStyle(.miloRow)
+        .buttonStyle(.miloRow(cornerRadius: MiloRadius.md))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -1982,36 +1982,44 @@ private struct SidebarProjectHeaderRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Button(action: onToggleExpand) {
-                HStack(spacing: 8) {
-                    MiloIconView(.FOLDER, size: 15)
-                        .foregroundStyle(expanded ? palette.textSecondary : palette.textMuted)
-                        .frame(width: 16, height: 16)
+        Button(action: onToggleExpand) {
+            HStack(spacing: 8) {
+                MiloIconView(.FOLDER, size: 15)
+                    .foregroundStyle(expanded ? palette.textSecondary : palette.textMuted)
+                    .frame(width: 16, height: 16)
 
-                    Text(project.name)
-                        .font(.system(size: MiloTypography.base, weight: .medium))
-                        .foregroundStyle(palette.textPrimary)
-                        .lineLimit(1)
+                Text(project.name)
+                    .font(.system(size: MiloTypography.base, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
 
-                    if !expanded {
-                        MiloIconView(.CHEVRON_RIGHT, size: 12)
-                            .foregroundStyle(palette.textMuted)
-                    } else if project.isPinned && !isHovered {
-                        MiloIconView(.PIN, size: 12)
-                            .foregroundStyle(palette.textMuted)
-                    }
-
-                    Spacer(minLength: 4)
+                if !expanded {
+                    MiloIconView(.CHEVRON_RIGHT, size: 12)
+                        .foregroundStyle(palette.textMuted)
+                } else if project.isPinned && !isHovered {
+                    MiloIconView(.PIN, size: 12)
+                        .foregroundStyle(palette.textMuted)
                 }
-                .frame(maxWidth: .infinity, minHeight: 33)
-            }
-            .buttonStyle(.miloRow)
 
-            if activity != .NONE && !isHovered {
-                ActivityDotView(activity: activity, size: 7)
-            }
+                Spacer(minLength: 4)
 
+                if activity != .NONE && !isHovered {
+                    ActivityDotView(activity: activity, size: 7)
+                } else if isHovered {
+                    Color.clear.frame(width: 52, height: 1)
+                }
+            }
+            .padding(.leading, 10)
+            .padding(.trailing, 6)
+            .frame(maxWidth: .infinity, minHeight: 35, maxHeight: 35, alignment: .leading)
+            .background(
+                isHovered ? palette.bgHover : Color.clear,
+                in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+        }
+        .buttonStyle(.miloRow(cornerRadius: MiloRadius.md))
+        .overlay(alignment: .trailing) {
             if isHovered {
                 HStack(spacing: 2) {
                     Button(action: onCreateThread) {
@@ -2019,21 +2027,14 @@ private struct SidebarProjectHeaderRow: View {
                             .foregroundStyle(palette.textSecondary)
                             .frame(width: 24, height: 24)
                     }
-                    .buttonStyle(.miloPlain)
+                    .buttonStyle(.miloPlain(cornerRadius: 6))
                     .help(L("在「\(project.name)」新建聊天", "New chat in \"\(project.name)\""))
 
                     MiloMoreContextButton(size: 24, entries: menuEntries)
                 }
+                .padding(.trailing, 6)
             }
         }
-        .padding(.leading, 10)
-        .padding(.trailing, 6)
-        .frame(height: 35)
-        .background(
-            isHovered ? palette.bgHover : Color.clear,
-            in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2115,21 +2116,33 @@ private struct SidebarThreadRow: View {
                         if activity != .NONE && !isHovered {
                             ActivityDotView(activity: activity, size: 7)
                         }
+                        if isHovered {
+                            Color.clear.frame(width: 26, height: 1)
+                        }
                     }
-                    .frame(maxWidth: .infinity, minHeight: 33)
+                    .padding(.leading, indentedUnderProject ? 34 : 10)
+                    .padding(.trailing, 6)
+                    .frame(maxWidth: .infinity, minHeight: 35, maxHeight: 35, alignment: .leading)
+                    .background(
+                        isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
+                        in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
                 }
-                .buttonStyle(.miloRow)
-            }
-
-            if !isRenaming && isHovered {
-                MiloMoreContextButton(size: 24, entries: menuEntries)
+                .buttonStyle(.miloRow(cornerRadius: MiloRadius.md))
+                .overlay(alignment: .trailing) {
+                    if isHovered {
+                        MiloMoreContextButton(size: 24, entries: menuEntries)
+                            .padding(.trailing, 6)
+                    }
+                }
             }
         }
-        .padding(.leading, indentedUnderProject ? 34 : 10)
-        .padding(.trailing, 6)
+        .padding(.leading, isRenaming ? (indentedUnderProject ? 34 : 10) : 0)
+        .padding(.trailing, isRenaming ? 6 : 0)
         .frame(height: 35)
         .background(
-            isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
+            isRenaming ? (isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear)) : Color.clear,
             in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
         )
         .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
@@ -2304,18 +2317,20 @@ private struct SidebarBotConversationRow: View {
                         }
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .padding(.trailing, isHovered ? 28 : 0)
+                .frame(maxWidth: .infinity, minHeight: 58, maxHeight: 58, alignment: .leading)
+                .background(isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
             }
-            .buttonStyle(.miloRow)
-
+            .buttonStyle(.miloRow(cornerRadius: 10))
+        }
+        .overlay(alignment: .trailing) {
             if isHovered {
                 MiloMoreContextButton(size: 24, entries: menuEntries)
+                    .padding(.trailing, 8)
             }
         }
-        .padding(.horizontal, 8)
-        .frame(height: 58)
-        .background(isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .circular))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2369,12 +2384,18 @@ private struct SidebarBotContactRow: View {
                     Spacer(minLength: 4)
                     if bot.runState == .RUNNING && !isHovered {
                         ActivityDotView(activity: .RUNNING, size: 7)
+                    } else if isHovered {
+                        Color.clear.frame(width: 52, height: 1)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 8)
+                .frame(maxWidth: .infinity, minHeight: 50, maxHeight: 50, alignment: .leading)
+                .background(isViewing ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .circular))
+                .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
             }
-            .buttonStyle(.miloRow)
-
+            .buttonStyle(.miloRow(cornerRadius: 10))
+        }
+        .overlay(alignment: .trailing) {
             if isHovered {
                 HStack(spacing: 2) {
                     Button(action: onQuickChat) {
@@ -2383,17 +2404,14 @@ private struct SidebarBotContactRow: View {
                             .frame(width: 24, height: 24)
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.miloPlain)
+                    .buttonStyle(.miloPlain(cornerRadius: 6))
                     .help(L("发消息给「\(bot.name)」", "Message \"\(bot.name)\""))
 
                     MiloMoreContextButton(size: 24, entries: menuEntries)
                 }
+                .padding(.trailing, 8)
             }
         }
-        .padding(.horizontal, 8)
-        .frame(height: 50)
-        .background(isViewing ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear), in: RoundedRectangle(cornerRadius: 10, style: .circular))
-        .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2488,21 +2506,39 @@ private struct SidebarPanelNavRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 4) {
-            Button(action: onSelect) {
-                HStack(spacing: 9) {
-                    MiloIconView(section.icon, size: 16, lineWidth: isActive ? 2.0 : 1.75)
-                        .foregroundStyle(isActive ? palette.accent : (isHovered ? palette.textPrimary : palette.textSecondary))
-                    Text(section.sidebarTitle)
-                        .font(.system(size: MiloTypography.base, weight: isActive ? .semibold : .medium))
-                        .foregroundStyle(palette.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
+        Button(action: onSelect) {
+            HStack(spacing: 9) {
+                MiloIconView(section.icon, size: 16, lineWidth: isActive ? 2.0 : 1.75)
+                    .foregroundStyle(isActive ? palette.accent : (isHovered ? palette.textPrimary : palette.textSecondary))
+                Text(section.sidebarTitle)
+                    .font(.system(size: MiloTypography.base, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if isHovered {
+                    Color.clear.frame(width: 24, height: 1)
+                } else if isPinned {
+                    Circle()
+                        .fill(palette.accent)
+                        .frame(width: 5, height: 5)
+                        .padding(.trailing, 2)
                 }
-                .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: MiloTypography.xs).monospacedDigit())
+                        .foregroundStyle(isActive ? palette.textPrimary : palette.textMuted)
+                }
             }
-            .buttonStyle(.miloRow)
-
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
+            .background(
+                isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
+                in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+        }
+        .buttonStyle(.miloRow(cornerRadius: MiloRadius.md))
+        .overlay(alignment: .trailing) {
             if isHovered {
                 Button(action: onTogglePin) {
                     MiloIconView(isPinned ? .UNPIN : .PIN, size: 13)
@@ -2510,28 +2546,11 @@ private struct SidebarPanelNavRow: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.miloPlain)
+                .buttonStyle(.miloPlain(cornerRadius: 6))
                 .help(isPinned ? L("从左侧导航栏取消固定", "Unpin from rail") : L("固定到左侧导航栏", "Pin to rail"))
-            } else if isPinned {
-                Circle()
-                    .fill(palette.accent)
-                    .frame(width: 5, height: 5)
-                    .padding(.trailing, 2)
-            }
-
-            if let badge {
-                Text(badge)
-                    .font(.system(size: MiloTypography.xs).monospacedDigit())
-                    .foregroundStyle(isActive ? palette.textPrimary : palette.textMuted)
+                .padding(.trailing, badge != nil ? 30 : 10)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 36)
-        .background(
-            isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
-            in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }
@@ -2579,29 +2598,37 @@ private struct SidebarPinnedStudioRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 6) {
-            Button(action: onSelect) {
-                HStack(spacing: 9) {
-                    if let chiefAvatar {
-                        BotAvatarView(
-                            style: chiefAvatar.style,
-                            color: chiefAvatar.color,
-                            size: 19,
-                            compactReadabilityBoost: true
-                        )
-                    } else {
-                        AppIconView(name: item.icon, size: 15, color: Color(hex: item.accentColor))
-                    }
-                    Text(localizedDockItemTitle(item))
-                        .font(.system(size: MiloTypography.base, weight: isActive ? .semibold : .medium))
-                        .foregroundStyle(palette.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
+        Button(action: onSelect) {
+            HStack(spacing: 9) {
+                if let chiefAvatar {
+                    BotAvatarView(
+                        style: chiefAvatar.style,
+                        color: chiefAvatar.color,
+                        size: 19,
+                        compactReadabilityBoost: true
+                    )
+                } else {
+                    AppIconView(name: item.icon, size: 15, color: Color(hex: item.accentColor))
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(localizedDockItemTitle(item))
+                    .font(.system(size: MiloTypography.base, weight: isActive ? .semibold : .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                if isHovered {
+                    Color.clear.frame(width: 24, height: 1)
+                }
             }
-            .buttonStyle(.miloRow)
-
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
+            .background(
+                isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
+                in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+        }
+        .buttonStyle(.miloRow(cornerRadius: MiloRadius.md))
+        .overlay(alignment: .trailing) {
             if isHovered {
                 Button(action: onUnpin) {
                     MiloIconView(.UNPIN, size: 13)
@@ -2609,17 +2636,11 @@ private struct SidebarPinnedStudioRow: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.miloPlain)
+                .buttonStyle(.miloPlain(cornerRadius: 6))
                 .help(L("取消固定", "Unpin"))
+                .padding(.trailing, 10)
             }
         }
-        .padding(.horizontal, 10)
-        .frame(height: 36)
-        .background(
-            isActive ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
-            in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
-        )
-        .contentShape(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
         .onHover { hovering in
             if hovering && MiloScrollActivityTracker.shared.isScrolling { return }
             if isHovered != hovering { isHovered = hovering }

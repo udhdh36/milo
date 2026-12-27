@@ -2,15 +2,19 @@ use crate::avatars::{bot_avatar_widget, group_mosaic_avatar_widget, BOT_AVATAR_C
 use crate::i18n::{is_english, localize_dynamic, t};
 use crate::icons::{icon_widget, provider_icon_widget, MiloIcon};
 use crate::markdown::{
-    inline_to_pango_for_surface, make_rich_label, render_markdown_box,
+    inline_to_pango_for_surface, make_rich_label, render_markdown_box, StreamingInkLabelAnimator,
 };
 use crate::models::*;
 use crate::state::{
-    effective_step_status, should_scroll_to_bottom_on_refresh, summarize_unified_trace,
-    visible_process_steps, AppState, BotMarkReadRequest,
+    bot_live_stream_fast_path_eligible, compute_anchored_stream_follow_delta,
+    compute_model_list_target_height, compute_viewport_shrink_scroll_y, effective_step_status,
+    process_steps_live_sig, select_turn_anchor_index, should_full_pin_to_bottom_on_incremental,
+    should_scroll_to_bottom_on_refresh, summarize_unified_trace, visible_process_steps, AppState,
+    BotMarkReadRequest,
 };
 use crate::ui::chat::{
-    build_run_diff_card, build_semantic_process_step_row, fast_str_edge_sig, make_live_dot,
+    attach_shimmer_animation, build_model_rows_box, build_run_diff_card,
+    build_semantic_process_step_row, fast_str_edge_sig, make_live_dot, PopoverHeightSpring,
 };
 use crate::ui::sidebar::open_confirm_dialog;
 use crate::ui::{
@@ -26,9 +30,10 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CheckButton, ContentFit, Entry, EventControllerKey,
-    EventControllerScroll, EventControllerScrollFlags, FlowBox, GestureClick, GestureDrag,
-    HeaderBar, Label, Orientation, Overlay, PasswordEntry, Picture, Popover, Revealer,
-    RevealerTransitionType, ScrolledWindow, Switch, TextView, Window, WrapMode,
+    EventControllerMotion, EventControllerScroll, EventControllerScrollFlags, FlowBox,
+    GestureDrag, HeaderBar, Label, Orientation, Overlay, PasswordEntry, Picture,
+    Popover, Revealer, RevealerTransitionType, ScrolledWindow, Stack, StackTransitionType, Switch,
+    TextView, Window, WrapMode,
 };
 use serde_json::json;
 use std::cell::{Cell, RefCell};
@@ -39,8 +44,10 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 struct BotLiveStreamTarget {
-    body_lbl: Label,
+    body_ink: StreamingInkLabelAnimator,
     think_lbl: Option<Label>,
+    think_ink: Option<StreamingInkLabelAnimator>,
+    expected_steps_sig: u64,
     last_text_len: Cell<usize>,
     last_text_edge: Cell<u64>,
     last_thinking_len: Cell<usize>,
@@ -49,6 +56,8 @@ struct BotLiveStreamTarget {
 
 struct RenderedBotRow {
     bubble_id: String,
+    is_from_user: bool,
+    is_context_reset_marker: bool,
     fingerprint: u64,
     widget: GtkBox,
 }
@@ -176,6 +185,15 @@ fn bot_bubble_fingerprint(
             f.diff_snippet.hash(&mut h);
         }
     }
+    if let Some(ref rq) = b.reply_quote {
+        rq.bubble_id.hash(&mut h);
+        rq.sender_name.hash(&mut h);
+        rq.excerpt.hash(&mut h);
+    }
+    if let Some(ref fw) = b.forward_record {
+        fw.title.hash(&mut h);
+        fw.lines.len().hash(&mut h);
+    }
     b.reactions.len().hash(&mut h);
     for rx in &b.reactions {
         rx.emoji.hash(&mut h);
@@ -246,6 +264,7 @@ pub struct BotWorkspaceView {
     scrolled: ScrolledWindow,
     tickets_slot: GtkBox,
     messages_box: GtkBox,
+    reply_banner_slot: GtkBox,
     attachments_scroll: ScrolledWindow,
     attachments_slot: GtkBox,
     composer_controls_slot: GtkBox,
@@ -261,7 +280,10 @@ pub struct BotWorkspaceView {
     last_message_count: Cell<usize>,
     was_in_chat_mode: Cell<bool>,
     user_scrolled_up: Cell<bool>,
+    last_scroll_value: Cell<f64>,
+    last_page_size: Cell<f64>,
     pin_latch_active: Cell<bool>,
+    pin_latch_anchored: Cell<bool>,
     pin_latch_deadline: Cell<Instant>,
     scroll_idle_pending: Rc<Cell<bool>>,
     scroll_expire_pending: Rc<Cell<bool>>,
@@ -329,6 +351,11 @@ impl BotWorkspaceView {
         let shell = GtkBox::new(Orientation::Vertical, 6);
         shell.add_css_class("milo-composer-shell");
         shell.set_hexpand(true);
+
+        let reply_banner_slot = GtkBox::new(Orientation::Horizontal, 8);
+        reply_banner_slot.add_css_class("milo-md-quote");
+        reply_banner_slot.set_visible(false);
+        shell.append(&reply_banner_slot);
 
         let attachments_slot = GtkBox::new(Orientation::Horizontal, 6);
         let attachments_scroll = ScrolledWindow::new();
@@ -406,6 +433,7 @@ impl BotWorkspaceView {
             scrolled,
             tickets_slot,
             messages_box,
+            reply_banner_slot,
             attachments_scroll,
             attachments_slot,
             composer_controls_slot,
@@ -421,7 +449,10 @@ impl BotWorkspaceView {
             last_message_count: Cell::new(0),
             was_in_chat_mode: Cell::new(false),
             user_scrolled_up: Cell::new(false),
+            last_scroll_value: Cell::new(0.0),
+            last_page_size: Cell::new(0.0),
             pin_latch_active: Cell::new(false),
+            pin_latch_anchored: Cell::new(false),
             pin_latch_deadline: Cell::new(Instant::now()),
             scroll_idle_pending: Rc::new(Cell::new(false)),
             scroll_expire_pending: Rc::new(Cell::new(false)),
@@ -448,17 +479,22 @@ impl BotWorkspaceView {
             let vw_val = Rc::downgrade(&view);
             adj.connect_value_changed(move |a| {
                 if let Some(v) = vw_val.upgrade() {
+                    let cur = a.value();
+                    let prev = v.last_scroll_value.replace(cur);
                     if v.programmatic_scroll.get() {
                         return;
                     }
                     let upper = a.upper();
                     let page = a.page_size();
                     if upper > page + 20.0 {
-                        let dist = (upper - page - a.value()).max(0.0);
-                        if dist >= 90.0 {
+                        let dist = (upper - page - cur).max(0.0);
+                        if cur < prev - 0.5 {
                             v.disarm_bottom_pin_latch();
                             v.user_scrolled_up.set(true);
-                        } else if dist < 24.0 {
+                        } else if dist >= 90.0 {
+                            v.disarm_bottom_pin_latch();
+                            v.user_scrolled_up.set(true);
+                        } else if cur > prev + 0.5 && dist < 24.0 {
                             v.user_scrolled_up.set(false);
                         }
                     }
@@ -469,16 +505,30 @@ impl BotWorkspaceView {
             adj.connect_notify_local(Some("upper"), move |_, _| {
                 if let Some(v) = vw_upper.upgrade() {
                     if v.pin_latch_active.get() && !v.user_scrolled_up.get() {
-                        v.snap_scroll_to_bottom_now();
+                        v.apply_active_pin_latch_now();
                     }
                 }
             });
 
             let vw_page = Rc::downgrade(&view);
-            adj.connect_notify_local(Some("page-size"), move |_, _| {
+            adj.connect_notify_local(Some("page-size"), move |a, _| {
                 if let Some(v) = vw_page.upgrade() {
+                    let new_page = a.page_size();
+                    let prev_page = v.last_page_size.replace(new_page);
                     if v.pin_latch_active.get() && !v.user_scrolled_up.get() {
-                        v.snap_scroll_to_bottom_now();
+                        v.apply_active_pin_latch_now();
+                    } else if let Some(target) = compute_viewport_shrink_scroll_y(
+                        a.upper(),
+                        prev_page,
+                        new_page,
+                        a.value(),
+                        v.user_scrolled_up.get(),
+                        0.0,
+                    ) {
+                        v.programmatic_scroll.set(true);
+                        a.set_value(target);
+                        v.last_scroll_value.set(target);
+                        v.programmatic_scroll.set(false);
                     }
                 }
             });
@@ -611,6 +661,7 @@ impl BotWorkspaceView {
                 let scope_changed = *self.last_scope_key.borrow() != cur_scope;
                 if scope_changed {
                     *self.last_scope_key.borrow_mut() = cur_scope.clone();
+                    ctrl.state.borrow_mut().bot_reply_quote = None;
                     let draft = self
                         .drafts_by_scope
                         .borrow()
@@ -626,6 +677,7 @@ impl BotWorkspaceView {
                 self.refresh_header(ctrl);
                 self.refresh_topics(ctrl);
                 self.refresh_messages(ctrl, scope_changed || returned_to_chat);
+                self.refresh_reply_banner(ctrl);
                 self.refresh_attachments_bar(ctrl);
                 self.refresh_composer(ctrl);
             }
@@ -662,6 +714,7 @@ impl BotWorkspaceView {
         }
         self.refresh_header(ctrl);
         self.refresh_topics(ctrl);
+        self.refresh_reply_banner(ctrl);
         self.refresh_attachments_bar(ctrl);
         self.refresh_composer(ctrl);
     }
@@ -677,6 +730,7 @@ impl BotWorkspaceView {
             return;
         }
         let near = self.is_near_bottom();
+        let pal = ctrl.palette();
         let targets = self.live_stream_targets.borrow();
         if let Some(lt) = targets.get(&(conv_id.to_string(), bubble_id.to_string())) {
             let st = ctrl.state.borrow();
@@ -687,48 +741,61 @@ impl BotWorkspaceView {
                     .rev()
                     .find(|b| b.id == bubble_id)
                 {
-                    let mut any_mutated = false;
-                    let display_txt = if !b.text.is_empty() {
-                        b.text.as_str()
-                    } else if !b.thinking_text.trim().is_empty() {
-                        t("正在深度思考…", "Thinking…")
-                    } else {
-                        ""
-                    };
-                    if !display_txt.is_empty() {
-                        let t_len = display_txt.len();
-                        let t_edge = fast_str_edge_sig(display_txt);
-                        if t_len != lt.last_text_len.get() || t_edge != lt.last_text_edge.get() {
-                            lt.body_lbl.set_text(display_txt);
-                            lt.last_text_len.set(t_len);
-                            lt.last_text_edge.set(t_edge);
-                            any_mutated = true;
+                    if bot_live_stream_fast_path_eligible(
+                        &b.thinking_text,
+                        lt.think_lbl.is_some(),
+                        &b.process_steps,
+                        lt.expected_steps_sig,
+                    ) {
+                        let mut any_mutated = false;
+                        let display_txt = if !b.text.is_empty() {
+                            b.text.as_str()
+                        } else if !b.thinking_text.trim().is_empty() {
+                            t("正在深度思考…", "Thinking…")
+                        } else {
+                            ""
+                        };
+                        if !display_txt.is_empty() {
+                            let t_len = display_txt.len();
+                            let t_edge = fast_str_edge_sig(display_txt);
+                            if t_len != lt.last_text_len.get() || t_edge != lt.last_text_edge.get()
+                            {
+                                lt.body_ink.update_streaming_markdown(display_txt, &pal);
+                                lt.last_text_len.set(t_len);
+                                lt.last_text_edge.set(t_edge);
+                                any_mutated = true;
+                            }
                         }
-                    }
-                    // O(1) guard: prose-only chunks NEVER call `tl.set_text(thinking)` redundantly!
-                    if let Some(ref tl) = lt.think_lbl {
-                        let trimmed_th = b.thinking_text.trim();
-                        let th_len = trimmed_th.len();
-                        let th_edge = fast_str_edge_sig(trimmed_th);
-                        if th_len != lt.last_thinking_len.get()
-                            || th_edge != lt.last_thinking_edge.get()
-                        {
-                            tl.set_text(trimmed_th);
-                            tl.set_visible(!trimmed_th.is_empty());
-                            lt.last_thinking_len.set(th_len);
-                            lt.last_thinking_edge.set(th_edge);
-                            any_mutated = true;
+                        // O(1) guard: prose-only chunks NEVER touch `think_lbl` redundantly!
+                        if let Some(ref tl) = lt.think_lbl {
+                            let trimmed_th = b.thinking_text.trim();
+                            let th_len = trimmed_th.len();
+                            let th_edge = fast_str_edge_sig(trimmed_th);
+                            if th_len != lt.last_thinking_len.get()
+                                || th_edge != lt.last_thinking_edge.get()
+                            {
+                                if let Some(ref t_ink) = lt.think_ink {
+                                    t_ink.update_streaming_plain(trimmed_th);
+                                } else {
+                                    tl.set_text(trimmed_th);
+                                }
+                                tl.set_visible(!trimmed_th.is_empty());
+                                lt.last_thinking_len.set(th_len);
+                                lt.last_thinking_edge.set(th_edge);
+                                any_mutated = true;
+                            }
                         }
+                        if any_mutated && !self.user_scrolled_up.get() {
+                            self.follow_stream_anchored_soon();
+                        }
+                        return;
                     }
-                    if any_mutated && near {
-                        self.scroll_to_bottom_soon();
-                    }
-                    return;
                 }
             }
         }
         drop(targets);
-        self.refresh_messages(ctrl, near);
+        let _ = near;
+        self.refresh_messages(ctrl, false);
     }
 
     pub fn refresh_header(self: &Rc<Self>, ctrl: &Rc<AppController>) {
@@ -753,7 +820,7 @@ impl BotWorkspaceView {
                 id: c.id.clone(),
                 bot_id: c.bot_id.clone(),
                 kind: c.kind.clone(),
-                title: c.title.clone(),
+                title: st.conversation_display_name(c),
                 live_status_text: c.live_status_text.clone(),
                 discussion_mode: c.discussion_mode.clone(),
                 member_bot_ids: c.member_bot_ids.clone(),
@@ -860,6 +927,7 @@ impl BotWorkspaceView {
                 let c_p = ctrl.clone();
                 let bid = conv.bot_id.clone();
                 prof_btn.connect_clicked(move |_| {
+                    c_p.mark_active_visible_targets_read();
                     {
                         let mut st = c_p.state.borrow_mut();
                         st.viewing_bot_profile_id = Some(bid.clone());
@@ -926,6 +994,10 @@ impl BotWorkspaceView {
                 cv.active_topic_id = None;
                 cv.active_side_chat_id = None;
                 cv.unread_count = 0;
+                let latest = crate::state::latest_bot_conv_bubble_id(cv);
+                if !latest.is_empty() {
+                    cv.last_read_bubble_id = latest;
+                }
             }) {
                 c0.state
                     .borrow_mut()
@@ -969,6 +1041,10 @@ impl BotWorkspaceView {
                     cv.unread_count = 0;
                     if let Some(t) = cv.topics.iter_mut().find(|t| t.id == tid) {
                         t.has_unread = false;
+                    }
+                    let latest = crate::state::latest_bot_conv_bubble_id(cv);
+                    if !latest.is_empty() {
+                        cv.last_read_bubble_id = latest;
                     }
                 }) {
                     c1.state
@@ -1017,6 +1093,10 @@ impl BotWorkspaceView {
                     cv.unread_count = 0;
                     if let Some(s) = cv.side_chats.iter_mut().find(|s| s.id == sid) {
                         s.has_unread = false;
+                    }
+                    let latest = crate::state::latest_bot_conv_bubble_id(cv);
+                    if !latest.is_empty() {
+                        cv.last_read_bubble_id = latest;
                     }
                 }) {
                     c2.state
@@ -1251,6 +1331,7 @@ impl BotWorkspaceView {
                 b1.add_css_class("milo-primary-btn");
                 let c1 = ctrl.clone();
                 b1.connect_clicked(move |_| {
+                    c1.mark_active_visible_targets_read();
                     c1.state.borrow_mut().bot_view_mode = BotViewMode::CreateBot;
                     c1.refresh_stage();
                 });
@@ -1258,6 +1339,7 @@ impl BotWorkspaceView {
                 b2.add_css_class("milo-pill-btn");
                 let c2 = ctrl.clone();
                 b2.connect_clicked(move |_| {
+                    c2.mark_active_visible_targets_read();
                     c2.state.borrow_mut().bot_view_mode = BotViewMode::CreateGroup;
                     c2.refresh_stage();
                 });
@@ -1308,6 +1390,8 @@ impl BotWorkspaceView {
                     self.messages_box.append(&row_w);
                     slots.push(RenderedBotRow {
                         bubble_id: b.id.clone(),
+                        is_from_user: b.is_from_user,
+                        is_context_reset_marker: b.is_context_reset_marker,
                         fingerprint: *fp,
                         widget: row_w,
                     });
@@ -1381,6 +1465,8 @@ impl BotWorkspaceView {
                         self.messages_box
                             .insert_child_after(&new_w, Some(&slot.widget));
                         self.messages_box.remove(&slot.widget);
+                        slot.is_from_user = b.is_from_user;
+                        slot.is_context_reset_marker = b.is_context_reset_marker;
                         slot.fingerprint = *fp;
                         slot.widget = new_w;
                         dom_changed = true;
@@ -1403,23 +1489,45 @@ impl BotWorkspaceView {
                     self.messages_box.append(&new_w);
                     self.rendered_rows.borrow_mut().push(RenderedBotRow {
                         bubble_id: b.id.clone(),
+                        is_from_user: b.is_from_user,
+                        is_context_reset_marker: b.is_context_reset_marker,
                         fingerprint: *fp,
                         widget: new_w,
                     });
                     dom_changed = true;
                 }
 
-                let near = should_scroll_to_bottom_on_refresh(
+                let (last_is_user, is_fresh_empty_placeholder) = {
+                    let st = ctrl.state.borrow();
+                    st.active_bot_conv()
+                        .and_then(|c| st.active_bot_bubbles(c).last())
+                        .map(|b| {
+                            let empty_placeholder = !b.is_from_user
+                                && !b.is_context_reset_marker
+                                && b.delivery_status.eq_ignore_ascii_case("REPLYING")
+                                && b.text.is_empty()
+                                && b.thinking_text.is_empty()
+                                && b.process_steps.is_empty()
+                                && b.approval_card.is_none()
+                                && b.question_card.is_none()
+                                && b.takeover_card.is_none()
+                                && b.run_diff_card.is_none();
+                            (b.is_from_user, empty_placeholder)
+                        })
+                        .unwrap_or((false, false))
+                };
+                let needs_full_pin = should_full_pin_to_bottom_on_incremental(
                     force_scroll,
-                    false,
-                    false,
                     prev_count,
                     total_len,
-                    was_near_bottom_before,
+                    last_is_user,
+                    is_fresh_empty_placeholder,
                     self.user_scrolled_up.get(),
                 );
-                if (dom_changed || force_scroll) && near {
+                if needs_full_pin {
                     self.scroll_to_bottom_soon();
+                } else if dom_changed && !self.user_scrolled_up.get() {
+                    self.follow_stream_anchored_soon();
                 }
             }
         }
@@ -1444,13 +1552,30 @@ impl BotWorkspaceView {
             outer.set_halign(Align::End);
             let bub = GtkBox::new(Orientation::Vertical, 6);
             bub.add_css_class("milo-user-bubble");
+            if let Some(ref rq) = b.reply_quote {
+                let qbox = GtkBox::new(Orientation::Vertical, 2);
+                qbox.add_css_class("milo-md-quote");
+                let qt = if rq.sender_name.trim().is_empty() {
+                    rq.excerpt.clone()
+                } else {
+                    format!("{}：{}", localize_dynamic(&rq.sender_name), rq.excerpt)
+                };
+                let qlbl = Label::new(Some(&qt));
+                qlbl.add_css_class("milo-secondary");
+                qlbl.set_xalign(0.0);
+                qlbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                qlbl.set_max_width_chars(46);
+                qbox.append(&qlbl);
+                bub.append(&qbox);
+            }
             if !b.attachments.is_empty() {
                 bub.append(&build_message_attachments_widget(ctrl, &b.attachments, pal));
             }
-            if !b.text.is_empty() || b.attachments.is_empty() {
+            let clean_user_txt = strip_milo_ref_context(&b.text);
+            if !clean_user_txt.is_empty() || b.attachments.is_empty() {
                 let cl = ctrl.clone();
                 let lbl = make_rich_label(
-                    &inline_to_pango_for_surface(&b.text, pal, true),
+                    &inline_to_pango_for_surface(&clean_user_txt, pal, true),
                     Rc::new(move |u| cl.open_uri(u)),
                 );
                 lbl.add_css_class("milo-chat-body");
@@ -1458,13 +1583,33 @@ impl BotWorkspaceView {
                 bub.append(&lbl);
             }
             outer.append(&bub);
+            let foot = GtkBox::new(Orientation::Horizontal, 6);
+            foot.set_halign(Align::End);
             let ts_txt = format_message_time(&b.timestamp, b.created_at_ms, &b.id, now_ms);
             if !ts_txt.is_empty() {
                 let ts = Label::new(Some(&ts_txt));
                 ts.add_css_class("milo-muted");
-                ts.set_halign(Align::End);
-                outer.append(&ts);
+                foot.append(&ts);
             }
+            let reply_u_btn = Button::new();
+            reply_u_btn.add_css_class("milo-icon-btn");
+            reply_u_btn.set_tooltip_text(Some(t("引用回复", "Quote & Reply")));
+            reply_u_btn.set_child(Some(&icon_widget(MiloIcon::Reply, 13, None, 1.85)));
+            let c_ru = ctrl.clone();
+            let v_ru = self.clone();
+            let bid_ru = b.id.clone();
+            let exc_ru = bot_bubble_quote_excerpt(b, is_english());
+            reply_u_btn.connect_clicked(move |_| {
+                c_ru.state.borrow_mut().bot_reply_quote = Some(BotReplyQuote {
+                    bubble_id: bid_ru.clone(),
+                    sender_name: t("我", "Me").to_string(),
+                    excerpt: exc_ru.clone(),
+                });
+                v_ru.refresh_reply_banner(&c_ru);
+                v_ru.composer_tv.grab_focus();
+            });
+            foot.append(&reply_u_btn);
+            outer.append(&foot);
             return outer;
         }
 
@@ -1508,12 +1653,49 @@ impl BotWorkspaceView {
             ts.add_css_class("milo-muted");
             meta.append(&ts);
         }
+        if !streaming {
+            let reply_btn = Button::new();
+            reply_btn.add_css_class("milo-icon-btn");
+            reply_btn.set_tooltip_text(Some(t("引用回复", "Quote & Reply")));
+            reply_btn.set_child(Some(&icon_widget(MiloIcon::Reply, 13, None, 1.85)));
+            let c_rb = ctrl.clone();
+            let v_rb = self.clone();
+            let bid_rb = b.id.clone();
+            let spk_rb = speaker_name.clone();
+            let exc_rb = bot_bubble_quote_excerpt(b, is_english());
+            reply_btn.connect_clicked(move |_| {
+                c_rb.state.borrow_mut().bot_reply_quote = Some(BotReplyQuote {
+                    bubble_id: bid_rb.clone(),
+                    sender_name: spk_rb.clone(),
+                    excerpt: exc_rb.clone(),
+                });
+                v_rb.refresh_reply_banner(&c_rb);
+                v_rb.composer_tv.grab_focus();
+            });
+            meta.append(&reply_btn);
+        }
         col.append(&meta);
 
         let bub = GtkBox::new(Orientation::Vertical, 8);
         bub.add_css_class("milo-bot-bubble");
         bub.set_halign(Align::Start);
         bub.set_margin_end(56);
+        if let Some(ref rq) = b.reply_quote {
+            let qbox = GtkBox::new(Orientation::Vertical, 2);
+            qbox.add_css_class("milo-md-quote");
+            let qt = if rq.sender_name.trim().is_empty() {
+                rq.excerpt.clone()
+            } else {
+                format!("{}：{}", localize_dynamic(&rq.sender_name), rq.excerpt)
+            };
+            let qlbl = Label::new(Some(&qt));
+            qlbl.add_css_class("milo-secondary");
+            qlbl.set_xalign(0.0);
+            qlbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            qlbl.set_max_width_chars(52);
+            qbox.append(&qlbl);
+            bub.append(&qbox);
+        }
 
         let mut live_think_lbl: Option<Label> = None;
         let has_bot_thinking = !b.thinking_text.trim().is_empty();
@@ -1566,6 +1748,9 @@ impl BotWorkspaceView {
             summary_lbl.set_xalign(0.0);
             summary_lbl.set_valign(Align::Center);
             summary_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            if (is_live_steps || streaming) && !has_issue {
+                attach_shimmer_animation(&summary_lbl, pal.is_dark);
+            }
             hdr_row.append(&summary_lbl);
             let meta_lbl_opt = if !meta_txt.is_empty() {
                 let dl = Label::new(Some(&meta_txt));
@@ -1579,16 +1764,11 @@ impl BotWorkspaceView {
             };
             let chev_slot = GtkBox::new(Orientation::Horizontal, 0);
             chev_slot.set_valign(Align::Center);
-            chev_slot.append(&icon_widget(
-                if is_open {
-                    MiloIcon::ChevronDown
-                } else {
-                    MiloIcon::ChevronRight
-                },
-                12,
-                None,
-                2.0,
-            ));
+            chev_slot.add_css_class("milo-trace-chevron");
+            if is_open {
+                chev_slot.add_css_class("milo-open");
+            }
+            chev_slot.append(&icon_widget(MiloIcon::ChevronDown, 12, None, 2.0));
             hdr_row.append(&chev_slot);
             hdr_btn.set_child(Some(&hdr_row));
             trace_wrap.append(&hdr_btn);
@@ -1596,7 +1776,7 @@ impl BotWorkspaceView {
             // Smooth in-place Revealer (zero DOM rebuild, zero scroll jump)
             let revealer = Revealer::new();
             revealer.set_transition_type(RevealerTransitionType::SlideDown);
-            revealer.set_transition_duration(180);
+            revealer.set_transition_duration(240);
             revealer.set_reveal_child(is_open);
 
             let body_wrap = GtkBox::new(Orientation::Vertical, 0);
@@ -1606,6 +1786,9 @@ impl BotWorkspaceView {
 
             let s_card = GtkBox::new(Orientation::Vertical, 6);
             s_card.add_css_class("milo-trace-body");
+            if is_open {
+                s_card.add_css_class("milo-open");
+            }
             if has_bot_thinking {
                 if !visible_bot_steps.is_empty() {
                     let th_hdr = Label::new(Some(t("思考过程", "Thinking Process")));
@@ -1635,6 +1818,13 @@ impl BotWorkspaceView {
             for st in &visible_bot_steps {
                 s_card.append(&build_semantic_process_step_row(st, streaming, is_live_steps));
             }
+            if has_bot_thinking || !visible_bot_steps.is_empty() {
+                s_card.append(&crate::ui::chat::build_full_execution_log_button(
+                    ctrl,
+                    &visible_bot_steps,
+                    b.thinking_text.trim(),
+                ));
+            }
             body_wrap.append(&s_card);
             revealer.set_child(Some(&body_wrap));
             trace_wrap.append(&revealer);
@@ -1643,6 +1833,7 @@ impl BotWorkspaceView {
             let k_st = step_key.clone();
             let rev_st = revealer.clone();
             let chev_st = chev_slot.clone();
+            let body_st = s_card.clone();
             let meta_st = meta_lbl_opt.clone();
             hdr_btn.connect_clicked(move |_| {
                 let next_open = {
@@ -1656,20 +1847,16 @@ impl BotWorkspaceView {
                     }
                 };
                 rev_st.set_reveal_child(next_open);
+                if next_open {
+                    body_st.add_css_class("milo-open");
+                    chev_st.add_css_class("milo-open");
+                } else {
+                    body_st.remove_css_class("milo-open");
+                    chev_st.remove_css_class("milo-open");
+                }
                 if let Some(ref ml) = meta_st {
                     ml.set_visible(!next_open || is_live_steps);
                 }
-                clear_box(&chev_st);
-                chev_st.append(&icon_widget(
-                    if next_open {
-                        MiloIcon::ChevronDown
-                    } else {
-                        MiloIcon::ChevronRight
-                    },
-                    12,
-                    None,
-                    2.0,
-                ));
             });
             bub.append(&trace_wrap);
         }
@@ -1680,20 +1867,31 @@ impl BotWorkspaceView {
             } else {
                 &b.text
             };
-            let lbl = Label::new(Some(init_txt));
+            let lbl = Label::new(None);
             lbl.add_css_class("milo-chat-body");
             lbl.set_wrap(true);
             lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
             lbl.set_max_width_chars(64);
             lbl.set_xalign(0.0);
             lbl.set_selectable(true);
+            let body_ink = StreamingInkLabelAnimator::new(lbl.clone());
+            body_ink.update_streaming_markdown(init_txt, pal);
             bub.append(&lbl);
             let trimmed_th = b.thinking_text.trim();
+            let think_ink = live_think_lbl.as_ref().map(|tl| {
+                let anim = StreamingInkLabelAnimator::new(tl.clone());
+                if !trimmed_th.is_empty() {
+                    anim.update_streaming_plain(trimmed_th);
+                }
+                anim
+            });
             self.live_stream_targets.borrow_mut().insert(
                 (conv_id.to_string(), b.id.clone()),
                 BotLiveStreamTarget {
-                    body_lbl: lbl,
+                    body_ink,
                     think_lbl: live_think_lbl,
+                    think_ink,
+                    expected_steps_sig: process_steps_live_sig(&b.process_steps),
                     last_text_len: Cell::new(init_txt.len()),
                     last_text_edge: Cell::new(fast_str_edge_sig(init_txt)),
                     last_thinking_len: Cell::new(trimmed_th.len()),
@@ -1809,11 +2007,102 @@ impl BotWorkspaceView {
                 let cid_q = conv_id.to_string();
                 let bid_q = b.id.clone();
                 let opt_s = opt.clone();
+                let spk_q = speaker_name.clone();
+                let exc_q = bot_bubble_quote_excerpt(b, is_english());
                 ob.connect_clicked(move |_| {
-                    cq.daemon.fire_rpc(
-                        "bot.answerQuestion",
-                        json!({ "conversationId": cid_q, "bubbleId": bid_q, "option": opt_s }),
-                    );
+                    let native_ok = {
+                        let st = cq.state.borrow();
+                        is_milo_version_at_least(&st.host_info.version, 2, 35, 14)
+                    };
+                    if native_ok {
+                        cq.daemon.fire_rpc(
+                            "bot.answerQuestion",
+                            json!({ "conversationId": cid_q, "bubbleId": bid_q, "option": opt_s }),
+                        );
+                    } else {
+                        let updated_conv = mutate_live_bot_conv(&cq, &cid_q, |cv| {
+                            if cv.run_state == "QUESTION_PENDING" {
+                                cv.run_state = "IDLE".to_string();
+                            }
+                            cv.message_seq = cv.message_seq.saturating_add(1);
+                            for m in &mut cv.messages {
+                                if m.id == bid_q {
+                                    if let Some(ref mut card) = m.question_card {
+                                        card.selected_option = Some(opt_s.clone());
+                                    }
+                                }
+                            }
+                            for tp in &mut cv.topics {
+                                for m in &mut tp.messages {
+                                    if m.id == bid_q {
+                                        if let Some(ref mut card) = m.question_card {
+                                            card.selected_option = Some(opt_s.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            for sc in &mut cv.side_chats {
+                                for m in &mut sc.messages {
+                                    if m.id == bid_q {
+                                        if let Some(ref mut card) = m.question_card {
+                                            card.selected_option = Some(opt_s.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        let clean_opt = opt_s.trim();
+                        if !clean_opt.is_empty() {
+                            let lower = clean_opt.to_lowercase();
+                            let is_neg = lower.contains("少推这类")
+                                || lower.contains("少发这类")
+                                || lower.contains("别推这类")
+                                || lower.contains("不感兴趣")
+                                || lower.contains("less like this");
+                            let reply_txt = if is_neg {
+                                format!("我选择：「{clean_opt}」。")
+                            } else {
+                                format!("我确认选择：「{clean_opt}」，请按此方案继续推进。")
+                            };
+                            let rq = BotReplyQuote {
+                                bubble_id: bid_q.clone(),
+                                sender_name: spk_q.clone(),
+                                excerpt: exc_q.clone(),
+                            };
+                            let (wire_txt, topic_id, side_id, as_steer) = {
+                                let st = cq.state.borrow();
+                                if let Some(ref cv) = updated_conv {
+                                    let wt = build_legacy_remote_ref_context_envelope(
+                                        &reply_txt,
+                                        cv,
+                                        &st.bots,
+                                        Some(&rq),
+                                    );
+                                    let busy = !cv.kind.eq_ignore_ascii_case("GROUP")
+                                        && cv.run_state.eq_ignore_ascii_case("RUNNING");
+                                    (
+                                        wt,
+                                        cv.active_topic_id.clone(),
+                                        cv.active_side_chat_id.clone(),
+                                        busy,
+                                    )
+                                } else {
+                                    (reply_txt.clone(), None, None, false)
+                                }
+                            };
+                            cq.daemon.fire_rpc(
+                                "bot.send",
+                                json!({
+                                    "conversationId": cid_q,
+                                    "text": wire_txt,
+                                    "topicId": topic_id,
+                                    "sideChatId": side_id,
+                                    "asSteer": as_steer,
+                                    "replyQuote": rq,
+                                }),
+                            );
+                        }
+                    }
                 });
                 opts.insert(&ob, -1);
             }
@@ -1965,6 +2254,40 @@ impl BotWorkspaceView {
         row
     }
 
+    pub fn refresh_reply_banner(self: &Rc<Self>, ctrl: &Rc<AppController>) {
+        clear_box(&self.reply_banner_slot);
+        let rq_opt = ctrl.state.borrow().bot_reply_quote.clone();
+        let Some(rq) = rq_opt else {
+            self.reply_banner_slot.set_visible(false);
+            return;
+        };
+        let sender = localize_dynamic(&rq.sender_name);
+        let banner_txt = if is_english() {
+            format!("Replying to {sender}: {}", rq.excerpt)
+        } else {
+            format!("回复 {sender}：{}", rq.excerpt)
+        };
+        let lbl = Label::new(Some(&banner_txt));
+        lbl.add_css_class("milo-secondary");
+        lbl.set_hexpand(true);
+        lbl.set_xalign(0.0);
+        lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        self.reply_banner_slot.append(&lbl);
+
+        let close_btn = Button::new();
+        close_btn.add_css_class("milo-icon-btn");
+        close_btn.set_tooltip_text(Some(t("取消引用", "Cancel quote")));
+        close_btn.set_child(Some(&icon_widget(MiloIcon::Close, 13, None, 1.85)));
+        let c_cl = ctrl.clone();
+        let v_cl = self.clone();
+        close_btn.connect_clicked(move |_| {
+            c_cl.state.borrow_mut().bot_reply_quote = None;
+            v_cl.refresh_reply_banner(&c_cl);
+        });
+        self.reply_banner_slot.append(&close_btn);
+        self.reply_banner_slot.set_visible(true);
+    }
+
     pub fn refresh_attachments_bar(self: &Rc<Self>, ctrl: &Rc<AppController>) {
         let scope = ctrl
             .state
@@ -2002,7 +2325,7 @@ impl BotWorkspaceView {
                 id: c.id.clone(),
                 scope_key: bot_scope_key(c),
                 kind: c.kind.clone(),
-                title: c.title.clone(),
+                title: st.conversation_display_name(c),
                 run_state: c.run_state.clone(),
                 member_bot_ids: c.member_bot_ids.clone(),
             });
@@ -2085,7 +2408,7 @@ impl BotWorkspaceView {
                 self.composer_controls_slot.append(&mention_btn);
             }
 
-            if conv.run_state.eq_ignore_ascii_case("RUNNING") {
+            if can_stop_bot(&conv.run_state) {
                 let stop_btn = Button::new();
                 stop_btn.add_css_class("milo-stop-circle");
                 stop_btn.set_valign(Align::Center);
@@ -2151,15 +2474,24 @@ impl BotWorkspaceView {
             ));
             return;
         }
+        if !ctrl.daemon.is_connected() {
+            ctrl.show_toast(t(
+                "未连接到电脑，未发送，已保留内容和附件，请重新连接",
+                "Not connected to host; draft and attachments preserved — please reconnect",
+            ));
+            return;
+        }
         let atts = ctrl
             .state
             .borrow_mut()
             .bot_staged_attachments
             .remove(&scope_key)
             .unwrap_or_default();
+        let reply_quote = ctrl.state.borrow_mut().bot_reply_quote.take();
         buf.set_text("");
         self.drafts_by_scope.borrow_mut().remove(&scope_key);
         self.placeholder_lbl.set_visible(true);
+        self.refresh_reply_banner(ctrl);
         self.refresh_attachments_bar(ctrl);
         {
             let mut st = ctrl.state.borrow_mut();
@@ -2177,17 +2509,78 @@ impl BotWorkspaceView {
                 st.record_bot_read_watermark(&snap, tid.as_deref(), sid.as_deref(), false);
             }
         }
-        ctrl.daemon.fire_rpc(
-            "bot.send",
-            json!({
-                "conversationId": conv.id,
-                "text": text,
-                "topicId": conv.active_topic_id,
-                "sideChatId": conv.active_side_chat_id,
-                "attachments": atts,
-            }),
-        );
-        self.scroll_to_bottom_soon();
+        let wire_text = {
+            let st = ctrl.state.borrow();
+            if is_milo_version_at_least(&st.host_info.version, 2, 35, 14) {
+                text.clone()
+            } else {
+                build_legacy_remote_ref_context_envelope(
+                    &text,
+                    &conv,
+                    &st.bots,
+                    reply_quote.as_ref(),
+                )
+            }
+        };
+        let mut params = json!({
+            "conversationId": conv.id,
+            "text": wire_text,
+            "topicId": conv.active_topic_id,
+            "sideChatId": conv.active_side_chat_id,
+            "attachments": atts,
+        });
+        if let Some(rq) = reply_quote {
+            if let Ok(rq_val) = serde_json::to_value(rq) {
+                params["replyQuote"] = rq_val;
+            }
+        }
+        let rx = ctrl.daemon.call_rpc_future("bot.send", params, 20);
+        let c_fail = ctrl.clone();
+        let v_fail = self.clone();
+        let scope_fail = scope_key.clone();
+        let saved_text = text.clone();
+        let saved_atts = atts.clone();
+        glib::MainContext::default().spawn_local(async move {
+            if !matches!(rx.await, Ok(Ok(_))) {
+                {
+                    let mut drafts = v_fail.drafts_by_scope.borrow_mut();
+                    let existing = drafts.get(&scope_fail).map(|s| s.as_str()).unwrap_or("");
+                    if existing.trim().is_empty() && !saved_text.trim().is_empty() {
+                        drafts.insert(scope_fail.clone(), saved_text.clone());
+                    }
+                }
+                if !saved_atts.is_empty() {
+                    let mut st = c_fail.state.borrow_mut();
+                    let entry = st.bot_staged_attachments.entry(scope_fail.clone()).or_default();
+                    for att in &saved_atts {
+                        if !entry.iter().any(|e| e.id == att.id) {
+                            entry.push(att.clone());
+                        }
+                    }
+                }
+                let active_scope = c_fail
+                    .state
+                    .borrow()
+                    .active_bot_conv()
+                    .map(bot_scope_key);
+                if active_scope.as_deref() == Some(scope_fail.as_str()) {
+                    let b = v_fail.composer_tv.buffer();
+                    let cur = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
+                    if cur.trim().is_empty() && !saved_text.trim().is_empty() {
+                        b.set_text(&saved_text);
+                        v_fail.placeholder_lbl.set_visible(false);
+                    }
+                    v_fail.refresh_attachments_bar(&c_fail);
+                }
+                c_fail.show_toast(t(
+                    "发送失败，已保留内容和附件，请重连后重试",
+                    "Send failed; draft and attachments preserved — reconnect and retry",
+                ));
+            }
+        });
+        if !conv.run_state.eq_ignore_ascii_case("RUNNING") {
+            self.scroll_to_bottom_soon();
+        }
     }
 
     fn is_near_bottom(&self) -> bool {
@@ -2199,6 +2592,15 @@ impl BotWorkspaceView {
 
     fn disarm_bottom_pin_latch(&self) {
         self.pin_latch_active.set(false);
+        self.pin_latch_anchored.set(false);
+    }
+
+    fn apply_active_pin_latch_now(&self) {
+        if self.pin_latch_anchored.get() {
+            self.snap_anchored_turn_now();
+        } else {
+            self.snap_scroll_to_bottom_now();
+        }
     }
 
     fn snap_scroll_to_bottom_now(&self) {
@@ -2207,6 +2609,44 @@ impl BotWorkspaceView {
         self.programmatic_scroll.set(true);
         adj.set_value(target);
         self.programmatic_scroll.set(false);
+    }
+
+    fn snap_anchored_turn_now(&self) {
+        let adj = self.scrolled.vadjustment();
+        let max_v = (adj.upper() - adj.page_size()).max(0.0);
+        let cur_v = adj.value();
+        let dist = (max_v - cur_v).max(0.0);
+        if dist <= 0.5 {
+            return;
+        }
+        let viewport_h = adj.page_size().max(self.scrolled.height() as f64).max(1.0);
+        let rows = self.rendered_rows.borrow();
+        let descriptors: Vec<(bool, bool)> = rows
+            .iter()
+            .map(|r| (r.is_from_user, r.is_context_reset_marker))
+            .collect();
+        let anchor_top = select_turn_anchor_index(
+            &descriptors,
+            viewport_h,
+            |idx| {
+                rows.get(idx)
+                    .and_then(|r| r.widget.compute_bounds(&self.scrolled))
+                    .map(|rect| rect.height() as f64)
+            },
+            true,
+        )
+        .and_then(|idx| rows.get(idx))
+        .and_then(|r| r.widget.compute_bounds(&self.scrolled))
+        .map(|rect| rect.y() as f64);
+        drop(rows);
+
+        let delta = compute_anchored_stream_follow_delta(dist, anchor_top, 18.0);
+        if delta > 0.5 {
+            let target = (cur_v + delta).min(max_v);
+            self.programmatic_scroll.set(true);
+            adj.set_value(target);
+            self.programmatic_scroll.set(false);
+        }
     }
 
     pub fn scroll_to_bottom_for_entry(self: &Rc<Self>) {
@@ -2225,6 +2665,7 @@ impl BotWorkspaceView {
             };
             if !v.pin_latch_active.get() || v.user_scrolled_up.get() {
                 v.pin_latch_active.set(false);
+                v.pin_latch_anchored.set(false);
                 pending_flag.set(false);
                 return;
             }
@@ -2234,17 +2675,52 @@ impl BotWorkspaceView {
                 v.schedule_pin_latch_expiry(deadline.saturating_duration_since(now));
                 return;
             }
-            v.snap_scroll_to_bottom_now();
+            v.apply_active_pin_latch_now();
             v.pin_latch_active.set(false);
+            v.pin_latch_anchored.set(false);
             pending_flag.set(false);
         });
+    }
+
+    /// Coalesced turn-top anchored stream follow: advances smoothly only while headroom remains
+    /// above the current turn's top anchor, and stops cleanly once it reaches the viewport top.
+    fn follow_stream_anchored_soon(self: &Rc<Self>) {
+        if self.user_scrolled_up.get() {
+            return;
+        }
+        self.pin_latch_active.set(true);
+        self.pin_latch_anchored.set(true);
+        self.pin_latch_deadline
+            .set(Instant::now() + Duration::from_millis(280));
+        self.snap_anchored_turn_now();
+
+        if !self.scroll_idle_pending.replace(true) {
+            let vw_idle = Rc::downgrade(self);
+            let idle_flag = self.scroll_idle_pending.clone();
+            glib::idle_add_local_once(move || {
+                idle_flag.set(false);
+                if let Some(v) = vw_idle.upgrade() {
+                    if v.pin_latch_active.get() && !v.user_scrolled_up.get() {
+                        v.apply_active_pin_latch_now();
+                    }
+                }
+            });
+        }
+
+        if !self.scroll_expire_pending.replace(true) {
+            self.schedule_pin_latch_expiry(Duration::from_millis(280));
+        }
     }
 
     /// Coalesced bottom scroll: at most ONE GLib idle callback and ONE 650ms expiry timer
     /// ever exist concurrently regardless of token chunk frequency.
     fn scroll_to_bottom_soon(self: &Rc<Self>) {
+        // Cancel any active GTK4 kinetic deceleration so explicit scroll-to-bottom strictly outranks coasting inertia.
+        self.scrolled.set_kinetic_scrolling(false);
+        self.scrolled.set_kinetic_scrolling(true);
         self.user_scrolled_up.set(false);
         self.pin_latch_active.set(true);
+        self.pin_latch_anchored.set(false);
         self.pin_latch_deadline
             .set(Instant::now() + Duration::from_millis(650));
         self.snap_scroll_to_bottom_now();
@@ -2256,7 +2732,7 @@ impl BotWorkspaceView {
                 idle_flag.set(false);
                 if let Some(v) = vw_idle.upgrade() {
                     if v.pin_latch_active.get() && !v.user_scrolled_up.get() {
-                        v.snap_scroll_to_bottom_now();
+                        v.apply_active_pin_latch_now();
                     }
                 }
             });
@@ -2286,8 +2762,7 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
     back.set_valign(Align::Center);
     let c_b = ctrl.clone();
     back.connect_clicked(move |_| {
-        c_b.state.borrow_mut().bot_view_mode = BotViewMode::Chat;
-        c_b.refresh_stage();
+        c_b.return_to_bot_chat();
     });
     bar.append(&back);
     let title_lbl = Label::new(Some(&format!(
@@ -2311,9 +2786,18 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
     head.append(&bot_avatar_widget(&bot.avatar_style, &bot.avatar_color, 64, is_dark));
     let info = GtkBox::new(Orientation::Vertical, 4);
     info.set_hexpand(true);
+    let nm_row = GtkBox::new(Orientation::Horizontal, 8);
+    nm_row.set_valign(Align::Center);
     let nm = Label::new(Some(&localize_dynamic(&bot.name)));
     nm.add_css_class("milo-title-lg");
     nm.set_xalign(0.0);
+    nm_row.append(&nm);
+    if bot.role_kind.eq_ignore_ascii_case("DISPATCHER") {
+        let role_badge = Label::new(Some(t("总控", "Hub")));
+        role_badge.add_css_class("milo-pill-btn");
+        role_badge.add_css_class("active");
+        nm_row.append(&role_badge);
+    }
     let meta = Label::new(Some(&format!(
         "{} · {} · {} · {}",
         localize_dynamic(&bot.role_tag),
@@ -2323,7 +2807,7 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
     )));
     meta.add_css_class("milo-secondary");
     meta.set_xalign(0.0);
-    info.append(&nm);
+    info.append(&nm_row);
     info.append(&meta);
     head.append(&info);
     body.append(&head);
@@ -2396,6 +2880,14 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
     pr_title.set_xalign(0.0);
     pr_title_col.append(&pr_title);
 
+    let muted_primary_conv_id = ctrl
+        .state
+        .borrow()
+        .bot_conversations
+        .iter()
+        .find(|c| c.bot_id == bot.id && !c.kind.eq_ignore_ascii_case("GROUP") && c.is_muted)
+        .map(|c| c.id.clone());
+    let is_primary_conv_muted = muted_primary_conv_id.is_some();
     let status_sub_text = if !is_proactive_on {
         t("已关闭", "Off").to_string()
     } else {
@@ -2407,14 +2899,20 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
             },
             gap_hint,
         ];
-        if !bot.proactive_last_status.trim().is_empty() {
-            parts.push(localize_dynamic(bot.proactive_last_status.trim()));
+        let trimmed_status = bot.proactive_last_status.trim();
+        if !trimmed_status.is_empty() && trimmed_status != "跳过：会话已静音" {
+            parts.push(localize_dynamic(trimmed_status));
+        }
+        if is_primary_conv_muted && !trimmed_status.contains("免打扰静默") {
+            parts.push(t("免打扰静默送达", "Quiet in-chat delivery").to_string());
         }
         parts.join(" · ")
     };
     let pr_sub = Label::new(Some(&status_sub_text));
     pr_sub.add_css_class("milo-muted");
     pr_sub.set_xalign(0.0);
+    pr_sub.set_wrap(true);
+    pr_sub.set_lines(2);
     pr_sub.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     pr_title_col.append(&pr_sub);
     pr_head.append(&pr_title_col);
@@ -2459,6 +2957,7 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
             if next.proactive_quiet_hours.trim().is_empty() {
                 next.proactive_quiet_hours = eq.clone();
             }
+            clear_stale_proactive_status_if_enabled(&mut next);
             if let Ok(v) = serde_json::to_value(&next) {
                 c_m.daemon.fire_rpc("bot.upsert", v);
             }
@@ -2476,6 +2975,46 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
     proactive_card.append(&pr_head);
 
     if is_proactive_on {
+        if let Some(muted_cid) = muted_primary_conv_id.clone() {
+            let mute_warn = GtkBox::new(Orientation::Horizontal, 8);
+            mute_warn.add_css_class("milo-approval-card");
+            mute_warn.set_valign(Align::Center);
+            mute_warn.append(&icon_widget(MiloIcon::BellOff, 14, None, 1.8));
+            let warn_lbl = Label::new(Some(t(
+                "当前对话已开启免打扰，主动消息不会弹通知或红点",
+                "Chat is muted — proactive messages won't trigger alerts or badges",
+            )));
+            warn_lbl.set_hexpand(true);
+            warn_lbl.set_xalign(0.0);
+            warn_lbl.set_wrap(true);
+            mute_warn.append(&warn_lbl);
+            let unmute_btn = Button::with_label(t("恢复提醒", "Unmute"));
+            unmute_btn.add_css_class("milo-chip-btn");
+            unmute_btn.set_valign(Align::Center);
+            let c_u = ctrl.clone();
+            unmute_btn.connect_clicked(move |_| {
+                let next = {
+                    let mut st = c_u.state.borrow_mut();
+                    if let Some(cv) = st.bot_conversations.iter_mut().find(|x| x.id == muted_cid) {
+                        cv.is_muted = false;
+                        Some(cv.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(cv) = next {
+                    if let Ok(v) = serde_json::to_value(&cv) {
+                        c_u.daemon.fire_rpc("botConv.upsert", v);
+                    }
+                    c_u.show_toast(t("已恢复消息提醒", "Notifications restored"));
+                    c_u.refresh_sidebar();
+                    c_u.refresh_stage();
+                }
+            });
+            mute_warn.append(&unmute_btn);
+            proactive_card.append(&mute_warn);
+        }
+
         // 2a. Daily Limit Row (compact stepper only)
         let lim_row = GtkBox::new(Orientation::Horizontal, 6);
         lim_row.set_valign(Align::Center);
@@ -2516,6 +3055,7 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
                 next.proactive_mode = em.clone();
                 next.proactive_daily_limit = (effective_limit + delta).clamp(1, 12);
                 next.proactive_quiet_hours = eq.clone();
+                clear_stale_proactive_status_if_enabled(&mut next);
                 if let Ok(v) = serde_json::to_value(&next) {
                     c_l.daemon.fire_rpc("bot.upsert", v);
                 }
@@ -2565,6 +3105,7 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
                 next.proactive_mode = next_mode.clone();
                 next.proactive_daily_limit = effective_limit;
                 next.proactive_quiet_hours = eq.clone();
+                clear_stale_proactive_status_if_enabled(&mut next);
                 if let Ok(v) = serde_json::to_value(&next) {
                     c_m.daemon.fire_rpc("bot.upsert", v);
                 }
@@ -2635,6 +3176,7 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
                             next.proactive_mode = em.clone();
                             next.proactive_daily_limit = effective_limit;
                             next.proactive_quiet_hours = qv.clone();
+                            clear_stale_proactive_status_if_enabled(next);
                         });
                         c_q.refresh_stage();
                     });
@@ -2674,6 +3216,7 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
                     .cloned()
                     .unwrap_or_else(|| bot_fc.clone());
                 next.proactive_focus = txt;
+                clear_stale_proactive_status_if_enabled(&mut next);
                 if let Ok(v) = serde_json::to_value(&next) {
                     c_fc.daemon.fire_rpc("bot.upsert", v);
                 }
@@ -3000,10 +3543,9 @@ fn build_bot_profile_page(ctrl: &Rc<AppController>) -> GtkBox {
                         .fire_rpc("bot.delete", json!({ "botId": bid_go }));
                     {
                         let mut st = c_go.state.borrow_mut();
-                        st.bots.retain(|b| b.id != bid_go);
-                        st.bot_view_mode = BotViewMode::Chat;
+                        st.delete_bot_local(&bid_go);
                     }
-                    c_go.refresh_all();
+                    c_go.return_to_bot_chat();
                     c_go.show_toast(t("已删除助手", "Bot deleted"));
                 },
             );
@@ -3123,17 +3665,27 @@ fn build_scout_model_popover(
     effective_limit: i32,
     effective_quiet: &str,
 ) -> Popover {
+    const MAX_SCOUT_LIST_H: i32 = 219;
     let pop = Popover::new();
     let pop_root = GtkBox::new(Orientation::Vertical, 10);
-    pop_root.set_width_request(372);
-    pop_root.set_margin_top(8);
-    pop_root.set_margin_bottom(8);
-    pop_root.set_margin_start(8);
-    pop_root.set_margin_end(8);
+    pop_root.set_width_request(368);
+    pop_root.set_margin_top(4);
+    pop_root.set_margin_bottom(4);
+    pop_root.set_margin_start(4);
+    pop_root.set_margin_end(4);
 
-    let (bot_opt, catalog) = {
+    let (bot_opt, catalog, providers_list) = {
         let st = ctrl.state.borrow();
-        (st.bot_by_id(bot_id).cloned(), st.model_catalog.clone())
+        let b = st.bot_by_id(bot_id).cloned();
+        let active_hint = b.as_ref().map(|x| {
+            if !x.proactive_scout_provider.trim().is_empty() {
+                x.proactive_scout_provider.as_str()
+            } else {
+                x.provider_name.as_str()
+            }
+        });
+        let providers = st.configured_providers_for_selector(active_hint);
+        (b, st.model_catalog.clone(), providers)
     };
     let Some(bot) = bot_opt else {
         pop.connect_closed(|p| p.unparent());
@@ -3141,17 +3693,11 @@ fn build_scout_model_popover(
     };
 
     let is_auto_scout = bot.proactive_scout_model.trim().is_empty();
-    let effective_scout_effort = if bot.proactive_scout_effort.trim().is_empty() {
-        "LOW".to_string()
-    } else {
-        bot.proactive_scout_effort.trim().to_uppercase()
-    };
     let effective_scout_perm = if bot.proactive_scout_permission.trim().is_empty() {
         "READ_ONLY".to_string()
     } else {
         bot.proactive_scout_permission.trim().to_uppercase()
     };
-    let effective_scout_fast = bot.proactive_scout_fast_mode;
     let resolved_scout_prov = if !bot.proactive_scout_provider.trim().is_empty() {
         bot.proactive_scout_provider.trim().to_string()
     } else if !is_auto_scout {
@@ -3163,282 +3709,49 @@ fn build_scout_model_popover(
     } else {
         bot.provider_name.clone()
     };
-
-    // 1. Auto Fast Card Row
-    let auto_btn = Button::new();
-    auto_btn.add_css_class("milo-sidebar-row");
-    if is_auto_scout {
-        auto_btn.add_css_class("active");
-    }
-    let auto_row = GtkBox::new(Orientation::Horizontal, 8);
-    auto_row.append(&icon_widget(MiloIcon::Sparkle, 15, None, 1.8));
-    let auto_col = GtkBox::new(Orientation::Vertical, 1);
-    auto_col.set_hexpand(true);
-    let auto_title = Label::new(Some(t("自动轻量（推荐）", "Auto Fast (Recommended)")));
-    auto_title.set_xalign(0.0);
-    let auto_sub = Label::new(Some(t(
-        "自动优选最快轻量模型做侦察，最省 Token",
-        "Automatically picks fastest lightweight model",
-    )));
-    auto_sub.add_css_class("milo-muted");
-    auto_sub.set_xalign(0.0);
-    auto_col.append(&auto_title);
-    auto_col.append(&auto_sub);
-    auto_row.append(&auto_col);
-    if is_auto_scout {
-        auto_row.append(&icon_widget(MiloIcon::Check, 14, None, 2.0));
-    }
-    auto_btn.set_child(Some(&auto_row));
-    {
-        let c_sc = ctrl.clone();
-        let bid_sc = bot_id.to_string();
-        let sp = pop.downgrade();
-        let em = effective_mode.to_string();
-        let eq = effective_quiet.to_string();
-        auto_btn.connect_clicked(move |_| {
-            if let Some(p) = sp.upgrade() {
-                p.popdown();
-            }
-            mutate_live_bot(&c_sc, &bid_sc, |next| {
-                next.proactive_mode = em.clone();
-                next.proactive_daily_limit = effective_limit;
-                next.proactive_quiet_hours = eq.clone();
-                next.proactive_scout_provider.clear();
-                next.proactive_scout_model.clear();
-            });
-            c_sc.refresh_stage();
-        });
-    }
-    pop_root.append(&auto_btn);
-
-    // 2. Provider Segmented Tabs + Filtered Models
-    let mut providers_list: Vec<String> = Vec::new();
-    for m in &catalog {
-        if !m.provider.trim().is_empty() && !providers_list.contains(&m.provider) {
-            providers_list.push(m.provider.clone());
-        }
-    }
     let initial_tab_prov = if providers_list.contains(&resolved_scout_prov) {
         resolved_scout_prov.clone()
     } else {
         providers_list.first().cloned().unwrap_or_default()
     };
-    let active_tab_prov = Rc::new(RefCell::new(initial_tab_prov));
-    let prov_bar = GtkBox::new(Orientation::Horizontal, 4);
-    let prov_scroll = ScrolledWindow::new();
-    prov_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
-    prov_scroll.set_propagate_natural_height(true);
-    prov_scroll.set_child(Some(&prov_bar));
-    pop_root.append(&prov_scroll);
+    let active_tab_prov = Rc::new(RefCell::new(initial_tab_prov.clone()));
+    let page_seq = Rc::new(Cell::new(0u64));
 
-    let models_list = GtkBox::new(Orientation::Vertical, 3);
-    let sc_scroll = ScrolledWindow::new();
-    sc_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
-    sc_scroll.set_max_content_height(210);
-    sc_scroll.set_propagate_natural_height(true);
-    sc_scroll.set_child(Some(&models_list));
-    pop_root.append(&sc_scroll);
-
-    let rebuild_scout_list: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
-    {
-        let rb_clear = rebuild_scout_list.clone();
-        pop.connect_closed(move |p| {
-            *rb_clear.borrow_mut() = None;
-            p.unparent();
-        });
-    }
-    {
-        let rb_ref = rebuild_scout_list.clone();
-        let prov_bar_c = prov_bar.clone();
-        let models_list_c = models_list.clone();
-        let active_tab_c = active_tab_prov.clone();
-        let providers_c = providers_list.clone();
-        let catalog_c = catalog.clone();
-        let ctrl_c = ctrl.clone();
-        let bid_c = bot_id.to_string();
-        let sp_w = pop.downgrade();
-        let em_c = effective_mode.to_string();
-        let eq_c = effective_quiet.to_string();
-        let cur_scout_model = bot.proactive_scout_model.clone();
-        let cur_scout_prov = bot.proactive_scout_provider.clone();
-
-        *rebuild_scout_list.borrow_mut() = Some(Box::new(move || {
-            clear_box(&prov_bar_c);
-            clear_box(&models_list_c);
-            let cur_prov = active_tab_c.borrow().clone();
-
-            for p_name in &providers_c {
-                let tb = Button::new();
-                tb.add_css_class("milo-pill-btn");
-                tb.set_valign(Align::Center);
-                if *p_name == cur_prov {
-                    tb.add_css_class("active");
+    // 1. Execution Permission Segmented Track (matches session model selector)
+    let perm_track = GtkBox::new(Orientation::Horizontal, 2);
+    perm_track.add_css_class("milo-segmented-track");
+    perm_track.set_homogeneous(true);
+    let perm_codes = ["READ_ONLY", "APPROVAL", "AUTO_EDIT", "FULL_ACCESS"];
+    let perm_btns: Rc<Vec<(String, Button)>> = Rc::new(
+        perm_codes
+            .iter()
+            .map(|pval| {
+                let (lbl, hint) = permission_label(pval);
+                let pb = Button::with_label(lbl);
+                pb.add_css_class("milo-seg-btn");
+                pb.set_tooltip_text(Some(hint));
+                if effective_scout_perm.eq_ignore_ascii_case(pval) {
+                    pb.add_css_class("active");
                 }
-                let tr = GtkBox::new(Orientation::Horizontal, 4);
-                tr.set_valign(Align::Center);
-                tr.append(&provider_icon_widget(p_name, 13));
-                tr.append(&Label::new(Some(p_name)));
-                tb.set_child(Some(&tr));
-                let ap = active_tab_c.clone();
-                let pn = p_name.clone();
-                let rb_inner = rb_ref.clone();
-                tb.connect_clicked(move |_| {
-                    *ap.borrow_mut() = pn.clone();
-                    if let Some(f) = rb_inner.borrow().as_ref() {
-                        f();
-                    }
-                });
-                prov_bar_c.append(&tb);
-            }
-
-            for opt in catalog_c.iter().filter(|m| m.provider == cur_prov) {
-                let is_sel = !cur_scout_model.trim().is_empty()
-                    && cur_scout_model == opt.name
-                    && (cur_scout_prov.trim().is_empty() || cur_scout_prov == opt.provider);
-                let mb = Button::new();
-                mb.add_css_class("milo-sidebar-row");
-                if is_sel {
-                    mb.add_css_class("active");
-                }
-                let mr = GtkBox::new(Orientation::Horizontal, 8);
-                mr.append(&provider_icon_widget(&opt.provider, 15));
-                let col = GtkBox::new(Orientation::Vertical, 1);
-                col.set_hexpand(true);
-                let nl = Label::new(Some(&opt.name));
-                nl.set_xalign(0.0);
-                let ctx_str = format_token_count(opt.context_window_tokens);
-                let tag_loc = localize_dynamic(&opt.tag);
-                let sub_txt = match (tag_loc.trim().is_empty(), ctx_str.is_empty()) {
-                    (false, false) => format!("{tag_loc} · {ctx_str}"),
-                    (false, true) => tag_loc,
-                    (true, false) => ctx_str,
-                    (true, true) => opt.provider.clone(),
-                };
-                let tl = Label::new(Some(&sub_txt));
-                tl.add_css_class("milo-muted");
-                tl.set_xalign(0.0);
-                col.append(&nl);
-                col.append(&tl);
-                mr.append(&col);
-                if is_sel {
-                    mr.append(&icon_widget(MiloIcon::Check, 14, None, 2.0));
-                }
-                mb.set_child(Some(&mr));
-
-                let c_sc = ctrl_c.clone();
-                let bid_m = bid_c.clone();
-                let sp = sp_w.clone();
-                let em = em_c.clone();
-                let eq = eq_c.clone();
-                let opt_c = opt.clone();
-                mb.connect_clicked(move |_| {
-                    if let Some(p) = sp.upgrade() {
-                        p.popdown();
-                    }
-                    mutate_live_bot(&c_sc, &bid_m, |next| {
-                        next.proactive_mode = em.clone();
-                        next.proactive_daily_limit = effective_limit;
-                        next.proactive_quiet_hours = eq.clone();
-                        next.proactive_scout_provider = opt_c.provider.clone();
-                        next.proactive_scout_model = opt_c.name.clone();
-                        let desired = if next.proactive_scout_effort.trim().is_empty()
-                            && !opt_c.default_effort.is_empty()
-                        {
-                            opt_c.default_effort.clone()
-                        } else {
-                            next.proactive_scout_effort.clone()
-                        };
-                        next.proactive_scout_effort = opt_c.coerce_effort(&desired);
-                        next.proactive_scout_fast_mode =
-                            next.proactive_scout_fast_mode && opt_c.supports_fast_mode;
-                    });
-                    c_sc.refresh_stage();
-                });
-                models_list_c.append(&mb);
-            }
-        }));
-        if let Some(f) = rebuild_scout_list.borrow().as_ref() {
-            f();
-        }
-    }
-
-    // 3. Reasoning Effort Pills
-    let scout_opt = if is_auto_scout {
-        None
-    } else {
-        find_model_option(&catalog, &resolved_scout_prov, &bot.proactive_scout_model)
-    };
-    let scout_supported_efforts: Vec<String> = if is_auto_scout {
-        vec!["LOW".into(), "MEDIUM".into(), "HIGH".into(), "XHIGH".into()]
-    } else {
-        scout_opt
-            .map(|o| o.supported_efforts.clone())
-            .unwrap_or_else(|| vec!["LOW".into(), "MEDIUM".into(), "HIGH".into()])
-    };
-    if !scout_supported_efforts.is_empty() {
-        let eff_lbl = Label::new(Some(t("思考深度", "Reasoning Effort")));
-        eff_lbl.add_css_class("milo-secondary");
-        eff_lbl.set_xalign(0.0);
-        pop_root.append(&eff_lbl);
-
-        let eff_row = GtkBox::new(Orientation::Horizontal, 4);
-        let active_scout_eff = scout_opt
-            .map(|o| o.coerce_effort(&effective_scout_effort))
-            .unwrap_or_else(|| effective_scout_effort.clone());
-        for eff in &scout_supported_efforts {
-            let eb = Button::with_label(effort_label(eff));
-            eb.add_css_class("milo-pill-btn");
-            eb.set_valign(Align::Center);
-            if active_scout_eff.eq_ignore_ascii_case(eff) {
-                eb.add_css_class("active");
-            }
-            let c_e = ctrl.clone();
-            let bid_e = bot_id.to_string();
-            let sp = pop.downgrade();
-            let em = effective_mode.to_string();
-            let eq = effective_quiet.to_string();
-            let eff_val = eff.clone();
-            eb.connect_clicked(move |_| {
-                if let Some(p) = sp.upgrade() {
-                    p.popdown();
-                }
-                mutate_live_bot(&c_e, &bid_e, |next| {
-                    next.proactive_mode = em.clone();
-                    next.proactive_daily_limit = effective_limit;
-                    next.proactive_quiet_hours = eq.clone();
-                    next.proactive_scout_effort = eff_val.clone();
-                });
-                c_e.refresh_stage();
-            });
-            eff_row.append(&eb);
-        }
-        pop_root.append(&eff_row);
-    }
-
-    // 4. Execution Permission Pills (uses canonical permission_label!)
-    let perm_lbl = Label::new(Some(t("执行权限", "Permissions")));
-    perm_lbl.add_css_class("milo-secondary");
-    perm_lbl.set_xalign(0.0);
-    pop_root.append(&perm_lbl);
-
-    let perm_row = GtkBox::new(Orientation::Horizontal, 4);
-    for pval in ["READ_ONLY", "APPROVAL", "AUTO_EDIT", "FULL_ACCESS"] {
-        let pb = Button::with_label(permission_label(pval).0);
-        pb.set_hexpand(true);
-        pb.add_css_class("milo-pill-btn");
-        pb.set_valign(Align::Center);
-        if effective_scout_perm.eq_ignore_ascii_case(pval) {
-            pb.add_css_class("active");
-        }
+                perm_track.append(&pb);
+                ((*pval).to_string(), pb)
+            })
+            .collect(),
+    );
+    for (pval, btn) in perm_btns.iter() {
         let c_p = ctrl.clone();
         let bid_p = bot_id.to_string();
-        let sp = pop.downgrade();
         let em = effective_mode.to_string();
         let eq = effective_quiet.to_string();
-        let perm_val = pval.to_string();
-        pb.connect_clicked(move |_| {
-            if let Some(p) = sp.upgrade() {
-                p.popdown();
+        let perm_val = pval.clone();
+        let all_btns = perm_btns.clone();
+        btn.connect_clicked(move |_| {
+            for (k, b) in all_btns.iter() {
+                if k.eq_ignore_ascii_case(&perm_val) {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
             }
             mutate_live_bot(&c_p, &bid_p, |next| {
                 next.proactive_mode = em.clone();
@@ -3448,56 +3761,452 @@ fn build_scout_model_popover(
             });
             c_p.refresh_stage();
         });
-        perm_row.append(&pb);
     }
-    pop_root.append(&perm_row);
+    pop_root.append(&perm_track);
 
-    // 5. Fast Toggle
-    let fast_btn = Button::new();
-    fast_btn.add_css_class("milo-pill-btn");
-    if effective_scout_fast {
-        fast_btn.add_css_class("active");
+    // 2. Reasoning Effort Segmented Track + Compact Fast Track beside it
+    let effort_fast_row = GtkBox::new(Orientation::Horizontal, 6);
+    effort_fast_row.set_valign(Align::Center);
+    pop_root.append(&effort_fast_row);
+
+    // 3. Auto Fast (Recommended) Framed Card Row
+    let auto_btn = Button::new();
+    auto_btn.add_css_class("milo-model-list-card");
+    if is_auto_scout {
+        auto_btn.add_css_class("active");
     }
-    let fb = GtkBox::new(Orientation::Horizontal, 6);
-    let pal_sf = ctrl.palette();
-    fb.append(&icon_widget(
-        MiloIcon::Zap,
-        13,
-        if effective_scout_fast {
-            Some(&pal_sf.warning)
-        } else {
-            None
-        },
-        2.0,
-    ));
-    let fl = Label::new(Some("Fast"));
-    fl.set_xalign(0.0);
-    fl.set_hexpand(true);
-    fb.append(&fl);
-    if effective_scout_fast {
-        fb.append(&icon_widget(MiloIcon::Check, 13, None, 2.0));
+    let auto_row = GtkBox::new(Orientation::Horizontal, 10);
+    auto_row.set_valign(Align::Center);
+    auto_row.append(&icon_widget(MiloIcon::Sparkle, 16, None, 1.8));
+    let auto_col = GtkBox::new(Orientation::Vertical, 1);
+    auto_col.set_hexpand(true);
+    let auto_title = Label::new(Some(t("自动轻量（推荐）", "Auto Fast (Recommended)")));
+    auto_title.add_css_class("milo-model-row-title");
+    if is_auto_scout {
+        auto_title.add_css_class("selected");
     }
-    fast_btn.set_child(Some(&fb));
+    auto_title.set_xalign(0.0);
+    let auto_sub = Label::new(Some(t("自动优选轻量模型", "Auto-pick fast model")));
+    auto_sub.add_css_class("milo-muted");
+    auto_sub.set_xalign(0.0);
+    auto_col.append(&auto_title);
+    auto_col.append(&auto_sub);
+    auto_row.append(&auto_col);
+    let auto_check = icon_widget(MiloIcon::Check, 15, None, 2.1);
+    auto_check.set_visible(is_auto_scout);
+    auto_row.append(&auto_check);
+    auto_btn.set_child(Some(&auto_row));
+    pop_root.append(&auto_btn);
+
+    // 4. Provider Vertical-Tab Segmented Track (persistent for smooth transitions)
+    let scrollable_providers = providers_list.len() > 4;
+    let prov_track = GtkBox::new(Orientation::Horizontal, 2);
+    if !scrollable_providers {
+        prov_track.add_css_class("milo-segmented-track");
+        prov_track.set_homogeneous(true);
+    }
+    let prov_btns: Rc<Vec<(String, Button)>> = Rc::new(
+        providers_list
+            .iter()
+            .map(|p_name| {
+                let enabled = ctrl.state.borrow().is_provider_enabled(p_name);
+                let tb = Button::new();
+                tb.add_css_class("milo-provider-seg-btn");
+                if *p_name == initial_tab_prov {
+                    tb.add_css_class("active");
+                }
+                if !enabled && *p_name != initial_tab_prov {
+                    tb.add_css_class("disabled-provider");
+                }
+                if scrollable_providers {
+                    tb.set_width_request(86);
+                }
+                let col = GtkBox::new(Orientation::Vertical, 3);
+                col.set_halign(Align::Center);
+                col.set_valign(Align::Center);
+                let ico = provider_icon_widget(p_name, 16);
+                ico.set_halign(Align::Center);
+                col.append(&ico);
+                let lbl = Label::new(Some(p_name));
+                lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                col.append(&lbl);
+                tb.set_child(Some(&col));
+                prov_track.append(&tb);
+                (p_name.clone(), tb)
+            })
+            .collect(),
+    );
+    if scrollable_providers {
+        let prov_outer = GtkBox::new(Orientation::Horizontal, 0);
+        prov_outer.add_css_class("milo-segmented-track");
+        let prov_scroll = ScrolledWindow::new();
+        prov_scroll.set_hexpand(true);
+        prov_scroll.set_policy(gtk4::PolicyType::Automatic, gtk4::PolicyType::Never);
+        prov_scroll.set_propagate_natural_height(true);
+        prov_scroll.set_child(Some(&prov_track));
+        prov_outer.append(&prov_scroll);
+        pop_root.append(&prov_outer);
+    } else if !providers_list.is_empty() {
+        pop_root.append(&prov_track);
+    }
+
+    // 5. Framed Model List Card (.milo-model-list-card) with Stack Slide + Frame-Clock Height Spring
+    let init_count = catalog.iter().filter(|m| m.provider == initial_tab_prov).count();
+    let init_list_h = compute_model_list_target_height(init_count, MAX_SCOUT_LIST_H);
+    let height_spring = PopoverHeightSpring::new(init_list_h);
+
+    let model_card = GtkBox::new(Orientation::Vertical, 0);
+    model_card.add_css_class("milo-model-list-card");
+    model_card.set_overflow(gtk4::Overflow::Hidden);
+
+    let list_stack = Stack::new();
+    list_stack.set_vhomogeneous(false);
+    list_stack.set_hhomogeneous(true);
+    list_stack.set_transition_duration(180);
+    list_stack.set_transition_type(StackTransitionType::Crossfade);
+
+    let sc_scroll = ScrolledWindow::new();
+    sc_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    sc_scroll.set_min_content_height(init_list_h);
+    sc_scroll.set_max_content_height(init_list_h);
+    sc_scroll.set_child(Some(&list_stack));
+    model_card.append(&sc_scroll);
+    pop_root.append(&model_card);
+
+    let refresh_effort_fn: Rc<RefCell<Option<Box<dyn Fn()>>>> = Rc::new(RefCell::new(None));
+    let render_models_fn: Rc<RefCell<Option<Box<dyn Fn(i32)>>>> = Rc::new(RefCell::new(None));
     {
-        let c_f = ctrl.clone();
-        let bid_f = bot_id.to_string();
-        let sp = pop.downgrade();
+        let e_clear = refresh_effort_fn.clone();
+        let m_clear = render_models_fn.clone();
+        let hs_stop = height_spring.clone();
+        pop.connect_closed(move |p| {
+            hs_stop.stop();
+            *e_clear.borrow_mut() = None;
+            *m_clear.borrow_mut() = None;
+            p.unparent();
+        });
+    }
+
+    {
+        let ef_row_c = effort_fast_row.clone();
+        let catalog_c = catalog.clone();
+        let ctrl_c = ctrl.clone();
+        let bid_c = bot_id.to_string();
+        let em_c = effective_mode.to_string();
+        let eq_c = effective_quiet.to_string();
+        let ef_self = refresh_effort_fn.clone();
+
+        *refresh_effort_fn.borrow_mut() = Some(Box::new(move || {
+            clear_box(&ef_row_c);
+            let live_bot = ctrl_c.state.borrow().bot_by_id(&bid_c).cloned();
+            let (cur_prov, cur_model, cur_eff, cur_fast) = live_bot
+                .as_ref()
+                .map(|b| {
+                    (
+                        b.proactive_scout_provider.trim().to_string(),
+                        b.proactive_scout_model.trim().to_string(),
+                        if b.proactive_scout_effort.trim().is_empty() {
+                            "LOW".to_string()
+                        } else {
+                            b.proactive_scout_effort.trim().to_uppercase()
+                        },
+                        b.proactive_scout_fast_mode,
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), String::new(), "LOW".to_string(), false));
+
+            let is_auto = cur_model.is_empty();
+            let scout_opt = if is_auto {
+                None
+            } else {
+                find_model_option(&catalog_c, &cur_prov, &cur_model)
+            };
+            let supported_efforts: Vec<String> = if is_auto {
+                vec!["LOW".into(), "MEDIUM".into(), "HIGH".into(), "XHIGH".into()]
+            } else {
+                scout_opt
+                    .map(|o| o.supported_efforts.clone())
+                    .unwrap_or_else(|| vec!["LOW".into(), "MEDIUM".into(), "HIGH".into()])
+            };
+            let show_fast = is_auto || scout_opt.map(|o| o.supports_fast_mode).unwrap_or(false);
+
+            if !supported_efforts.is_empty() {
+                let eff_track = GtkBox::new(Orientation::Horizontal, 2);
+                eff_track.add_css_class("milo-segmented-track");
+                eff_track.set_homogeneous(true);
+                eff_track.set_hexpand(true);
+                let active_eff = scout_opt
+                    .map(|o| o.coerce_effort(&cur_eff))
+                    .unwrap_or_else(|| cur_eff.clone());
+                for eff in &supported_efforts {
+                    let eb = Button::with_label(effort_label(eff));
+                    eb.add_css_class("milo-seg-btn");
+                    if active_eff.eq_ignore_ascii_case(eff) {
+                        eb.add_css_class("active");
+                    }
+                    let c_e = ctrl_c.clone();
+                    let bid_e = bid_c.clone();
+                    let em = em_c.clone();
+                    let eq = eq_c.clone();
+                    let eff_val = eff.clone();
+                    let ef_ref = ef_self.clone();
+                    eb.connect_clicked(move |_| {
+                        mutate_live_bot(&c_e, &bid_e, |next| {
+                            next.proactive_mode = em.clone();
+                            next.proactive_daily_limit = effective_limit;
+                            next.proactive_quiet_hours = eq.clone();
+                            next.proactive_scout_effort = eff_val.clone();
+                        });
+                        c_e.refresh_stage();
+                        if let Some(f) = ef_ref.borrow().as_ref() {
+                            f();
+                        }
+                    });
+                    eff_track.append(&eb);
+                }
+                ef_row_c.append(&eff_track);
+            }
+
+            if show_fast {
+                let fast_track = GtkBox::new(Orientation::Horizontal, 0);
+                fast_track.add_css_class("milo-segmented-track");
+                let fast_btn = Button::new();
+                fast_btn.add_css_class("milo-fast-seg-btn");
+                if cur_fast {
+                    fast_btn.add_css_class("active");
+                }
+                let fb = GtkBox::new(Orientation::Horizontal, 4);
+                fb.set_halign(Align::Center);
+                fb.set_valign(Align::Center);
+                let pal_sf = ctrl_c.palette();
+                fb.append(&icon_widget(
+                    MiloIcon::Zap,
+                    13,
+                    if cur_fast { Some(&pal_sf.accent) } else { None },
+                    1.9,
+                ));
+                fb.append(&Label::new(Some("Fast")));
+                fast_btn.set_child(Some(&fb));
+                let c_f = ctrl_c.clone();
+                let bid_f = bid_c.clone();
+                let em = em_c.clone();
+                let eq = eq_c.clone();
+                let ef_ref = ef_self.clone();
+                fast_btn.connect_clicked(move |_| {
+                    mutate_live_bot(&c_f, &bid_f, |next| {
+                        next.proactive_mode = em.clone();
+                        next.proactive_daily_limit = effective_limit;
+                        next.proactive_quiet_hours = eq.clone();
+                        next.proactive_scout_fast_mode = !next.proactive_scout_fast_mode;
+                    });
+                    c_f.refresh_stage();
+                    if let Some(f) = ef_ref.borrow().as_ref() {
+                        f();
+                    }
+                });
+                fast_track.append(&fast_btn);
+                ef_row_c.append(&fast_track);
+            }
+            ef_row_c.set_visible(!supported_efforts.is_empty() || show_fast);
+        }));
+    }
+
+    {
+        let list_stack_c = list_stack.clone();
+        let sc_c = sc_scroll.clone();
+        let hs_c = height_spring.clone();
+        let active_tab_c = active_tab_prov.clone();
+        let catalog_c = catalog.clone();
+        let ctrl_c = ctrl.clone();
+        let bid_c = bot_id.to_string();
+        let em_c = effective_mode.to_string();
+        let eq_c = effective_quiet.to_string();
+        let seq_c = page_seq.clone();
+        let ef_ref = refresh_effort_fn.clone();
+        let rm_self = render_models_fn.clone();
+        let auto_btn_c = auto_btn.clone();
+        let auto_title_c = auto_title.clone();
+        let auto_check_c = auto_check.clone();
+
+        *render_models_fn.borrow_mut() = Some(Box::new(move |direction: i32| {
+            let cur_prov = active_tab_c.borrow().clone();
+            let (cur_scout_prov, cur_scout_model) = ctrl_c
+                .state
+                .borrow()
+                .bot_by_id(&bid_c)
+                .map(|b| {
+                    (
+                        b.proactive_scout_provider.trim().to_string(),
+                        b.proactive_scout_model.trim().to_string(),
+                    )
+                })
+                .unwrap_or_default();
+            let now_auto = cur_scout_model.is_empty();
+            if now_auto {
+                auto_btn_c.add_css_class("active");
+                auto_title_c.add_css_class("selected");
+                auto_check_c.set_visible(true);
+            } else {
+                auto_btn_c.remove_css_class("active");
+                auto_title_c.remove_css_class("selected");
+                auto_check_c.set_visible(false);
+            }
+
+            let models: Vec<&ModelOption> =
+                catalog_c.iter().filter(|m| m.provider == cur_prov).collect();
+            let target_h = compute_model_list_target_height(models.len(), MAX_SCOUT_LIST_H);
+
+            let c_pick = ctrl_c.clone();
+            let bid_pick = bid_c.clone();
+            let em_pick = em_c.clone();
+            let eq_pick = eq_c.clone();
+            let ef_pick = ef_ref.clone();
+            let rm_pick = rm_self.clone();
+            let on_pick: Rc<dyn Fn(ModelOption)> = Rc::new(move |opt_c: ModelOption| {
+                mutate_live_bot(&c_pick, &bid_pick, |next| {
+                    next.proactive_mode = em_pick.clone();
+                    next.proactive_daily_limit = effective_limit;
+                    next.proactive_quiet_hours = eq_pick.clone();
+                    next.proactive_scout_provider = opt_c.provider.clone();
+                    next.proactive_scout_model = opt_c.name.clone();
+                    let desired = if next.proactive_scout_effort.trim().is_empty()
+                        && !opt_c.default_effort.is_empty()
+                    {
+                        opt_c.default_effort.clone()
+                    } else {
+                        next.proactive_scout_effort.clone()
+                    };
+                    next.proactive_scout_effort = opt_c.coerce_effort(&desired);
+                    next.proactive_scout_fast_mode =
+                        next.proactive_scout_fast_mode && opt_c.supports_fast_mode;
+                });
+                c_pick.refresh_stage();
+                if let Some(f) = ef_pick.borrow().as_ref() {
+                    f();
+                }
+                if let Some(f) = rm_pick.borrow().as_ref() {
+                    f(0);
+                }
+            });
+
+            let rows = build_model_rows_box(
+                &models,
+                |opt| {
+                    !now_auto
+                        && cur_scout_model == opt.name
+                        && (cur_scout_prov.is_empty() || cur_scout_prov == opt.provider)
+                },
+                on_pick,
+            );
+
+            let prev_child = list_stack_c.visible_child();
+            let next_id = seq_c.get().wrapping_add(1);
+            seq_c.set(next_id);
+            let page_name = format!("sm_{next_id}");
+
+            list_stack_c.set_transition_type(if direction > 0 {
+                StackTransitionType::SlideLeft
+            } else if direction < 0 {
+                StackTransitionType::SlideRight
+            } else {
+                StackTransitionType::None
+            });
+            list_stack_c.add_named(&rows, Some(&page_name));
+            list_stack_c.set_visible_child_name(&page_name);
+
+            if direction != 0 {
+                sc_c.vadjustment().set_value(0.0);
+                hs_c.animate_to(&sc_c, target_h);
+            } else {
+                sc_c.set_min_content_height(target_h);
+                sc_c.set_max_content_height(target_h);
+            }
+
+            if let Some(old) = prev_child {
+                let stack_w = list_stack_c.downgrade();
+                let delay = if direction != 0 { 220 } else { 0 };
+                if delay == 0 {
+                    list_stack_c.remove(&old);
+                } else {
+                    glib::timeout_add_local_once(Duration::from_millis(delay), move || {
+                        if let Some(st) = stack_w.upgrade() {
+                            if st.visible_child().as_ref() != Some(&old) {
+                                st.remove(&old);
+                            }
+                        }
+                    });
+                }
+            }
+        }));
+    }
+
+    {
+        let c_sc = ctrl.clone();
+        let bid_sc = bot_id.to_string();
         let em = effective_mode.to_string();
         let eq = effective_quiet.to_string();
-        fast_btn.connect_clicked(move |_| {
-            if let Some(p) = sp.upgrade() {
-                p.popdown();
-            }
-            mutate_live_bot(&c_f, &bid_f, |next| {
+        let ef_ref = refresh_effort_fn.clone();
+        let rm_ref = render_models_fn.clone();
+        auto_btn.connect_clicked(move |_| {
+            mutate_live_bot(&c_sc, &bid_sc, |next| {
                 next.proactive_mode = em.clone();
                 next.proactive_daily_limit = effective_limit;
                 next.proactive_quiet_hours = eq.clone();
-                next.proactive_scout_fast_mode = !next.proactive_scout_fast_mode;
+                next.proactive_scout_provider.clear();
+                next.proactive_scout_model.clear();
             });
-            c_f.refresh_stage();
+            c_sc.refresh_stage();
+            if let Some(f) = ef_ref.borrow().as_ref() {
+                f();
+            }
+            if let Some(f) = rm_ref.borrow().as_ref() {
+                f(0);
+            }
         });
     }
-    pop_root.append(&fast_btn);
+
+    for (idx, (p_name, btn)) in prov_btns.iter().enumerate() {
+        let pn = p_name.clone();
+        let ap = active_tab_prov.clone();
+        let all_prov = prov_btns.clone();
+        let all_names = providers_list.clone();
+        let ctrl_p = ctrl.clone();
+        let rm_ref = render_models_fn.clone();
+        btn.connect_clicked(move |_| {
+            if !ctrl_p.state.borrow().is_provider_enabled(&pn) {
+                ctrl_p.show_toast(&if is_english() {
+                    format!("\"{pn}\" is disabled. Re-enable it in Settings")
+                } else {
+                    format!("「{pn}」通道已停用，可在设置中重新启用")
+                });
+                return;
+            }
+            let prev_p = ap.borrow().clone();
+            if prev_p == pn {
+                return;
+            }
+            let old_idx = all_names.iter().position(|x| x == &prev_p).unwrap_or(0);
+            let dir = if idx >= old_idx { 1 } else { -1 };
+            *ap.borrow_mut() = pn.clone();
+            for (k, b) in all_prov.iter() {
+                if k == &pn {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
+            if let Some(f) = rm_ref.borrow().as_ref() {
+                f(dir);
+            }
+        });
+    }
+
+    if let Some(f) = refresh_effort_fn.borrow().as_ref() {
+        f();
+    }
+    if let Some(f) = render_models_fn.borrow().as_ref() {
+        f(0);
+    }
 
     pop.set_child(Some(&pop_root));
     pop
@@ -3506,7 +4215,10 @@ fn build_scout_model_popover(
 fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.add_css_class("milo-panel-canvas");
-    let is_dark = ctrl.state.borrow().effective_dark();
+    let (is_dark, initial_avatar_idx) = {
+        let st = ctrl.state.borrow();
+        (st.effective_dark(), st.bots.len() % BOT_AVATAR_CATALOG.len())
+    };
 
     let bar = GtkBox::new(Orientation::Horizontal, 8);
     bar.add_css_class("milo-topbar");
@@ -3515,11 +4227,10 @@ fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
     back.set_valign(Align::Center);
     let c_b = ctrl.clone();
     back.connect_clicked(move |_| {
-        c_b.state.borrow_mut().bot_view_mode = BotViewMode::Chat;
-        c_b.refresh_stage();
+        c_b.return_to_bot_chat();
     });
     bar.append(&back);
-    let title_lbl = Label::new(Some(t("创建新助手", "Create New Bot")));
+    let title_lbl = Label::new(Some(t("创建助手", "New Bot")));
     title_lbl.add_css_class("milo-title");
     title_lbl.set_valign(Align::Center);
     bar.append(&title_lbl);
@@ -3533,16 +4244,23 @@ fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
     let name_entry = Entry::new();
     name_entry.add_css_class("milo-entry");
     name_entry.set_placeholder_text(Some(t(
-        "助手名称（如：系统架构师）",
-        "Bot name (e.g. System Architect)",
+        "助手名称（留空自动命名）",
+        "Assistant name (auto if blank)",
     )));
 
     let role_entry = Entry::new();
     role_entry.add_css_class("milo-entry");
     role_entry.set_placeholder_text(Some(t(
-        "角色标签（如：后端 / 运维 / 研究）",
-        "Role tag (e.g. Backend / DevOps / Research)",
+        "角色标签（可选，如：后端 / 运维 / 研究）",
+        "Role tag (optional, e.g. Backend / DevOps / Research)",
     )));
+
+    let soul_lbl = Label::new(Some(t(
+        "这个助手要帮你做什么？",
+        "What should this assistant do for you?",
+    )));
+    soul_lbl.add_css_class("milo-title");
+    soul_lbl.set_xalign(0.0);
 
     let soul_tv = TextView::new();
     soul_tv.add_css_class("milo-textarea");
@@ -3554,8 +4272,115 @@ fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
     soul_sc.set_propagate_natural_height(true);
     soul_sc.set_child(Some(&soul_tv));
 
-    let selected_style = Rc::new(RefCell::new(BOT_AVATAR_CATALOG[0].style.to_string()));
-    let selected_color = Rc::new(RefCell::new(BOT_AVATAR_CATALOG[0].default_color.to_string()));
+    let role_kind = Rc::new(RefCell::new("SPECIALIST".to_string()));
+    let role_row = GtkBox::new(Orientation::Horizontal, 8);
+    let role_hdr = Label::new(Some(t("角色类型", "Role Type")));
+    role_hdr.add_css_class("milo-title");
+    role_hdr.set_xalign(0.0);
+    let spec_btn = Button::with_label(t("专职队友", "Specialist"));
+    spec_btn.add_css_class("milo-pill-btn");
+    spec_btn.add_css_class("active");
+    spec_btn.set_hexpand(true);
+    let disp_btn = Button::with_label(t("幕僚长", "Chief of Staff"));
+    disp_btn.add_css_class("milo-pill-btn");
+    disp_btn.set_hexpand(true);
+    {
+        let rk = role_kind.clone();
+        let sb = spec_btn.clone();
+        let db = disp_btn.clone();
+        spec_btn.connect_clicked(move |_| {
+            *rk.borrow_mut() = "SPECIALIST".into();
+            sb.add_css_class("active");
+            db.remove_css_class("active");
+        });
+    }
+    {
+        let rk = role_kind.clone();
+        let sb = spec_btn.clone();
+        let db = disp_btn.clone();
+        disp_btn.connect_clicked(move |_| {
+            *rk.borrow_mut() = "DISPATCHER".into();
+            db.add_css_class("active");
+            sb.remove_css_class("active");
+        });
+    }
+    role_row.append(&spec_btn);
+    role_row.append(&disp_btn);
+
+    let auto_mem_row = GtkBox::new(Orientation::Horizontal, 8);
+    auto_mem_row.set_valign(Align::Center);
+    let auto_mem_lbl = Label::new(Some(t(
+        "对话中自动更新 MEMORY.md",
+        "Auto-update MEMORY.md in chats",
+    )));
+    auto_mem_lbl.add_css_class("milo-secondary");
+    auto_mem_lbl.set_hexpand(true);
+    auto_mem_lbl.set_xalign(0.0);
+    let auto_mem_sw = Switch::new();
+    auto_mem_sw.set_active(true);
+    auto_mem_row.append(&auto_mem_lbl);
+    auto_mem_row.append(&auto_mem_sw);
+
+    let cron_row = GtkBox::new(Orientation::Horizontal, 8);
+    cron_row.set_valign(Align::Center);
+    let cron_lbl = Label::new(Some(t("定时汇报", "Scheduled Reports")));
+    cron_lbl.add_css_class("milo-secondary");
+    cron_lbl.set_hexpand(true);
+    cron_lbl.set_xalign(0.0);
+    let cron_sw = Switch::new();
+    cron_sw.set_active(false);
+    cron_row.append(&cron_lbl);
+    cron_row.append(&cron_sw);
+
+    let selected_cron = Rc::new(RefCell::new("每天 18:00 日终总结".to_string()));
+    let cron_presets_box = GtkBox::new(Orientation::Horizontal, 6);
+    cron_presets_box.set_visible(false);
+    let cron_preset_btns: Rc<RefCell<Vec<(String, Button)>>> = Rc::new(RefCell::new(Vec::new()));
+    for preset in [
+        "每天 09:30 晨间简报",
+        "每天 18:00 日终总结",
+        "每 4 小时健康巡检",
+    ] {
+        let p_lbl = format_cron_label_for_display(preset, is_english());
+        let pbtn = Button::with_label(&p_lbl);
+        pbtn.add_css_class("milo-pill-btn");
+        if preset == "每天 18:00 日终总结" {
+            pbtn.add_css_class("active");
+        }
+        cron_preset_btns
+            .borrow_mut()
+            .push((preset.to_string(), pbtn.clone()));
+        let sc_ref = selected_cron.clone();
+        let btns_ref = cron_preset_btns.clone();
+        let p_str = preset.to_string();
+        pbtn.connect_clicked(move |_| {
+            *sc_ref.borrow_mut() = p_str.clone();
+            for (k, b) in btns_ref.borrow().iter() {
+                if *k == p_str {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
+        });
+        cron_presets_box.append(&pbtn);
+    }
+    {
+        let cpb = cron_presets_box.clone();
+        cron_sw.connect_state_set(move |_, active| {
+            cpb.set_visible(active);
+            glib::Propagation::Proceed
+        });
+    }
+
+    let selected_style = Rc::new(RefCell::new(
+        BOT_AVATAR_CATALOG[initial_avatar_idx].style.to_string(),
+    ));
+    let selected_color = Rc::new(RefCell::new(
+        BOT_AVATAR_CATALOG[initial_avatar_idx]
+            .default_color
+            .to_string(),
+    ));
     let avatar_buttons: Rc<RefCell<Vec<(String, Button)>>> = Rc::new(RefCell::new(Vec::new()));
 
     let pick_hdr = Label::new(Some(t("选择头像", "Choose Avatar")));
@@ -3570,7 +4395,7 @@ fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
     for (idx, meta) in BOT_AVATAR_CATALOG.iter().enumerate() {
         let btn = Button::new();
         btn.add_css_class("milo-avatar-pick-btn");
-        if idx == 0 {
+        if idx == initial_avatar_idx {
             btn.add_css_class("active");
         }
         btn.set_tooltip_text(Some(meta.localized_label()));
@@ -3604,9 +4429,15 @@ fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
     body.append(&flow);
     body.append(&name_entry);
     body.append(&role_entry);
+    body.append(&soul_lbl);
     body.append(&soul_sc);
+    body.append(&role_hdr);
+    body.append(&role_row);
+    body.append(&auto_mem_row);
+    body.append(&cron_row);
+    body.append(&cron_presets_box);
 
-    let submit = Button::with_label(t("创建", "Create"));
+    let submit = Button::with_label(t("创建助手", "Create Assistant"));
     submit.add_css_class("milo-primary-btn");
     let c_sub = ctrl.clone();
     let ne = name_entry.clone();
@@ -3614,25 +4445,46 @@ fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
     let stv = soul_tv.clone();
     let ss = selected_style.clone();
     let sc = selected_color.clone();
+    let rk_sub = role_kind.clone();
+    let am_sw = auto_mem_sw.clone();
+    let cr_sw = cron_sw.clone();
+    let cr_val = selected_cron.clone();
     submit.connect_clicked(move |_| {
-        let name = ne.text().trim().to_string();
-        if name.is_empty() {
-            c_sub.show_toast(t("请填写助手名称", "Please enter a bot name"));
-            return;
-        }
+        let custom_name = ne.text().trim().to_string();
         let role = re.text().trim().to_string();
         let sb = stv.buffer();
-        let soul = sb.text(&sb.start_iter(), &sb.end_iter(), false).to_string();
-        let (def_prov, def_mdl, def_eff, def_perm) = {
+        let clean_soul = sb
+            .text(&sb.start_iter(), &sb.end_iter(), false)
+            .trim()
+            .to_string();
+        let is_dispatcher = rk_sub.borrow().eq_ignore_ascii_case("DISPATCHER");
+        let (bot_count, host_id, next_seq, def_prov, def_mdl, def_eff, def_perm) = {
             let st = c_sub.state.borrow();
+            let max_seq = st
+                .bot_conversations
+                .iter()
+                .map(|c| c.order_seq)
+                .max()
+                .unwrap_or(1000)
+                + 10;
+            let cur_host = st
+                .connected_hosts
+                .iter()
+                .find(|d| d.is_current)
+                .or_else(|| st.connected_hosts.first())
+                .map(|d| d.id.clone())
+                .unwrap_or_else(|| "local_host".into());
             (
+                st.bots.len(),
+                cur_host,
+                max_seq,
                 if st.settings.default_provider_name.is_empty() {
-                    "Antigravity".into()
+                    "Claude".into()
                 } else {
                     st.settings.default_provider_name.clone()
                 },
                 if st.settings.default_model_name.is_empty() {
-                    "Gemini 3 Pro".into()
+                    "Claude 4.6 Opus".into()
                 } else {
                     st.settings.default_model_name.clone()
                 },
@@ -3648,33 +4500,131 @@ fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
                 },
             )
         };
+        let derived_name = if !custom_name.is_empty() {
+            custom_name
+        } else {
+            let stripped = clean_soul
+                .trim_start_matches("帮我")
+                .trim_start_matches("负责");
+            let before_punct = stripped
+                .split(['，', '。', '；', '！', '？', '、', '：', ':', ',', '.', '!', '?'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            let cand: String = before_punct.chars().take(10).collect();
+            if !cand.is_empty() {
+                cand
+            } else if is_dispatcher {
+                format!("幕僚长 #{}", bot_count + 1)
+            } else {
+                format!("专属队友 #{}", bot_count + 1)
+            }
+        };
+        let clean_role = if !role.is_empty() {
+            role
+        } else if is_dispatcher {
+            "目标拆解与派工".into()
+        } else {
+            "自定义助手".into()
+        };
+        let final_soul = if !clean_soul.is_empty() {
+            clean_soul
+        } else {
+            format!("围绕「{clean_role}」提供高信噪比的专业协助与执行反馈。")
+        };
+        let final_cron = if cr_sw.is_active() {
+            Some(cr_val.borrow().clone())
+        } else {
+            None
+        };
         let bot_id = format!("bot_{}", uuid::Uuid::new_v4().simple());
+        let glyph: String = derived_name.chars().take(1).collect();
+        let slug: String = derived_name
+            .to_lowercase()
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .take(10)
+            .collect();
+        let handle = if slug.is_empty() {
+            format!("@bot{}", bot_count + 1)
+        } else {
+            format!("@{slug}")
+        };
+        let run_state = if final_cron.is_some() {
+            "SCHEDULED_WATCH".to_string()
+        } else {
+            "IDLE".to_string()
+        };
         let bot = BotContact {
             id: bot_id.clone(),
-            name: name.clone(),
-            role_tag: if role.is_empty() {
-                t("专职助手", "Specialist Bot").into()
+            name: derived_name.clone(),
+            role_tag: clean_role.clone(),
+            category: if is_dispatcher {
+                "星标助手".into()
             } else {
-                role
+                "效率与创作".into()
             },
-            handle: format!("@{}", name.replace(' ', "_")),
+            avatar_glyph: glyph,
+            is_starred: is_dispatcher,
+            status_text: "刚刚就绪".into(),
+            handle,
+            host_id: host_id.clone(),
             provider_name: def_prov,
-            model: def_mdl,
+            model: def_mdl.clone(),
             effort: def_eff,
             permission: def_perm,
-            role_kind: "SPECIALIST".into(),
+            role_kind: if is_dispatcher {
+                "DISPATCHER".into()
+            } else {
+                "SPECIALIST".into()
+            },
+            workspace_path: "~/Workspace".into(),
+            run_state: run_state.clone(),
+            skills: if is_dispatcher {
+                vec!["目标拆解".into(), "并行工单".into(), "多引擎汇总".into()]
+            } else {
+                vec!["代码与文档分析".into(), "宿主机 CLI 执行".into()]
+            },
+            memories: vec!["输出保持高信噪比，避免空泛总结".into()],
+            cron_label: final_cron,
             avatar_style: ss.borrow().clone(),
             avatar_color: sc.borrow().clone(),
-            soul_prompt: soul,
-            auto_update_memory: true,
+            soul_prompt: final_soul.clone(),
+            memory_markdown: format!("# MEMORY.md\n\n## 偏好与准则\n- 输出保持高信噪比，避免空泛总结\n\n## 环境与上下文\n- 职责定位：{clean_role}\n"),
+            auto_update_memory: am_sw.is_active(),
             reply_rhythm: "EFFICIENT".into(),
             ..Default::default()
+        };
+        let welcome = if is_dispatcher {
+            format!("你好，我是「{derived_name}」（幕僚长 · {def_mdl}）。职责定义：{final_soul}")
+        } else {
+            format!("你好，我是「{derived_name}」（{clean_role} · {def_mdl}）。职责定义：{final_soul}")
         };
         let conv = BotConversation {
             id: format!("bconv_{}", uuid::Uuid::new_v4().simple()),
             bot_id: bot_id.clone(),
-            title: name,
-            kind: "DIRECT".into(),
+            title: derived_name.clone(),
+            kind: if is_dispatcher {
+                "DISPATCHER".into()
+            } else {
+                "DIRECT".into()
+            },
+            member_bot_ids: vec![bot_id.clone()],
+            host_id,
+            last_time: "刚刚".into(),
+            run_state,
+            order_seq: next_seq,
+            soul_prompt: final_soul,
+            has_custom_title: false,
+            messages: vec![BotChatBubble {
+                id: format!("bc_init_{}", uuid::Uuid::new_v4().simple()),
+                is_from_user: false,
+                text: welcome,
+                timestamp: "刚刚".into(),
+                speaker_bot_id: Some(bot_id),
+                engine_badge: Some(def_mdl),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         if let Ok(v) = serde_json::to_value(&bot) {
@@ -3685,14 +4635,18 @@ fn build_create_bot_page(ctrl: &Rc<AppController>) -> GtkBox {
         }
         {
             let mut st = c_sub.state.borrow_mut();
-            st.bots.push(bot);
+            st.bots.insert(0, bot);
             let cid = conv.id.clone();
             st.bot_conversations.insert(0, conv);
             st.active_bot_conv_id = Some(cid);
             st.bot_view_mode = BotViewMode::Chat;
         }
         c_sub.refresh_all();
-        c_sub.show_toast(t("已创建新助手", "Created new bot"));
+        c_sub.show_toast(&format!(
+            "{}「{}」",
+            t("已创建", "Created "),
+            derived_name
+        ));
     });
     body.append(&submit);
 
@@ -3711,11 +4665,10 @@ fn build_create_group_page(ctrl: &Rc<AppController>) -> GtkBox {
     back.set_valign(Align::Center);
     let c_b = ctrl.clone();
     back.connect_clicked(move |_| {
-        c_b.state.borrow_mut().bot_view_mode = BotViewMode::Chat;
-        c_b.refresh_stage();
+        c_b.return_to_bot_chat();
     });
     bar.append(&back);
-    let title_lbl = Label::new(Some(t("新建多助手协作群", "New Multi-Bot Group")));
+    let title_lbl = Label::new(Some(t("创建群聊", "New Group")));
     title_lbl.add_css_class("milo-title");
     title_lbl.set_valign(Align::Center);
     bar.append(&title_lbl);
@@ -3729,50 +4682,189 @@ fn build_create_group_page(ctrl: &Rc<AppController>) -> GtkBox {
     let title_entry = Entry::new();
     title_entry.add_css_class("milo-entry");
     title_entry.set_placeholder_text(Some(t(
-        "团队群名称（如：全栈攻坚组）",
-        "Team group name (e.g. Full-Stack Squad)",
+        "输入群聊名称（留空自动生成）",
+        "Enter group name (auto if blank)",
     )));
     body.append(&title_entry);
 
     let bots = ctrl.state.borrow().bots.clone();
-    let checks: Rc<RefCell<Vec<(String, CheckButton)>>> = Rc::new(RefCell::new(Vec::new()));
-    for b in &bots {
+    let member_hdr = GtkBox::new(Orientation::Horizontal, 8);
+    let member_lbl = Label::new(Some(t("选择成员", "Select Members")));
+    member_lbl.add_css_class("milo-title");
+    member_lbl.set_xalign(0.0);
+    member_lbl.set_hexpand(true);
+    let toggle_all_btn = Button::with_label(t("全选", "Select All"));
+    toggle_all_btn.add_css_class("milo-chip-btn");
+    member_hdr.append(&member_lbl);
+    member_hdr.append(&toggle_all_btn);
+    body.append(&member_hdr);
+
+    let search_entry = Entry::new();
+    search_entry.add_css_class("milo-entry");
+    search_entry.set_placeholder_text(Some(t("搜索联系人…", "Search contacts…")));
+    body.append(&search_entry);
+
+    let checks: Rc<RefCell<Vec<(String, String, CheckButton)>>> = Rc::new(RefCell::new(Vec::new()));
+    for (idx, b) in bots.iter().enumerate() {
         let chk = CheckButton::with_label(&format!(
             "{} ({})",
             localize_dynamic(&b.name),
             localize_dynamic(&b.role_tag)
         ));
+        if idx < 3 {
+            chk.set_active(true);
+        }
         body.append(&chk);
-        checks.borrow_mut().push((b.id.clone(), chk));
+        checks
+            .borrow_mut()
+            .push((b.id.clone(), b.name.to_lowercase(), chk));
+    }
+    {
+        let chks = checks.clone();
+        search_entry.connect_changed(move |en| {
+            let q = en.text().trim().to_lowercase();
+            for (_, name_l, chk) in chks.borrow().iter() {
+                chk.set_visible(q.is_empty() || name_l.contains(&q));
+            }
+        });
+    }
+    {
+        let chks = checks.clone();
+        toggle_all_btn.connect_clicked(move |btn| {
+            let all_active = chks.borrow().iter().all(|(_, _, c)| c.is_active());
+            for (_, _, c) in chks.borrow().iter() {
+                c.set_active(!all_active);
+            }
+            btn.set_label(if all_active {
+                t("全选", "Select All")
+            } else {
+                t("清空", "Clear")
+            });
+        });
     }
 
-    let create_btn = Button::with_label(t("创建", "Create"));
+    // Discussion Mode selector (default PARALLEL, matching Android / macOS / iOS)
+    let mode_lbl = Label::new(Some(t("讨论模式", "Discussion Mode")));
+    mode_lbl.add_css_class("milo-title");
+    mode_lbl.set_xalign(0.0);
+    body.append(&mode_lbl);
+
+    let selected_mode = Rc::new(RefCell::new("PARALLEL".to_string()));
+    let mode_row = GtkBox::new(Orientation::Horizontal, 6);
+    let mode_btns: Rc<RefCell<Vec<(String, Button)>>> = Rc::new(RefCell::new(Vec::new()));
+    for mode_key in ["MENTION_ONLY", "PARALLEL", "ROUNDTABLE", "BLIND_REVIEW"] {
+        let (lbl, _) = discussion_mode_label(mode_key);
+        let mbtn = Button::with_label(lbl);
+        mbtn.add_css_class("milo-pill-btn");
+        mbtn.set_hexpand(true);
+        if mode_key == "PARALLEL" {
+            mbtn.add_css_class("active");
+        }
+        mode_btns
+            .borrow_mut()
+            .push((mode_key.to_string(), mbtn.clone()));
+        let sm = selected_mode.clone();
+        let mb_ref = mode_btns.clone();
+        let mk = mode_key.to_string();
+        mbtn.connect_clicked(move |_| {
+            *sm.borrow_mut() = mk.clone();
+            for (k, b) in mb_ref.borrow().iter() {
+                if *k == mk {
+                    b.add_css_class("active");
+                } else {
+                    b.remove_css_class("active");
+                }
+            }
+        });
+        mode_row.append(&mbtn);
+    }
+    body.append(&mode_row);
+
+    let create_btn = Button::with_label(t("创建群聊", "Create Group"));
     create_btn.add_css_class("milo-primary-btn");
     let c_cr = ctrl.clone();
     let te = title_entry.clone();
     let chks = checks.clone();
+    let sm_cr = selected_mode.clone();
     create_btn.connect_clicked(move |_| {
-        let title = te.text().trim().to_string();
+        let raw_title = te.text().trim().to_string();
         let members: Vec<String> = chks
             .borrow()
             .iter()
-            .filter(|(_, chk)| chk.is_active())
-            .map(|(id, _)| id.clone())
+            .filter(|(_, _, chk)| chk.is_active())
+            .map(|(id, _, _)| id.clone())
             .collect();
-        if title.is_empty() || members.is_empty() {
-            c_cr.show_toast(t(
-                "请填写群名称并至少勾选一位助手",
-                "Enter a group name and select at least one bot",
-            ));
+        let total_bots = c_cr.state.borrow().bots.len();
+        let min_members = if total_bots >= 2 { 2 } else { 1 };
+        if members.len() < min_members {
+            c_cr.show_toast(&if is_english() {
+                format!("Select at least {min_members} assistant(s)")
+            } else {
+                format!("请至少选择 {min_members} 位助手")
+            });
             return;
         }
+        let (resolved_title, host_id, lead_model, next_seq) = {
+            let st = c_cr.state.borrow();
+            let auto_title = if !raw_title.is_empty() {
+                raw_title
+            } else {
+                let lead_names: Vec<String> = members
+                    .iter()
+                    .take(2)
+                    .filter_map(|id| st.bot_by_id(id).map(|b| b.name.clone()))
+                    .collect();
+                format!("{} 协同群", lead_names.join(" · "))
+            };
+            let lead = st.bot_by_id(&members[0]);
+            let hid = lead
+                .map(|b| b.host_id.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "local_host".into());
+            let lm = lead
+                .map(|b| b.model.clone())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Claude 4.6 Opus".into());
+            let max_seq = st
+                .bot_conversations
+                .iter()
+                .map(|c| c.order_seq)
+                .max()
+                .unwrap_or(1000)
+                + 10;
+            (auto_title, hid, lm, max_seq)
+        };
+        let mode_val = sm_cr.borrow().clone();
+        let (mode_lbl_txt, _) = discussion_mode_label(&mode_val);
+        let topic_id = format!("topic_{}", uuid::Uuid::new_v4().simple());
         let conv = BotConversation {
             id: format!("bgrp_{}", uuid::Uuid::new_v4().simple()),
             bot_id: members[0].clone(),
-            title,
+            title: resolved_title.clone(),
             kind: "GROUP".into(),
-            member_bot_ids: members,
-            discussion_mode: "PARALLEL".into(),
+            member_bot_ids: members.clone(),
+            host_id,
+            last_time: "刚刚".into(),
+            discussion_mode: mode_val,
+            topics: vec![BotGroupTopic {
+                id: topic_id.clone(),
+                title: "全部讨论".into(),
+                messages: vec![BotChatBubble {
+                    id: format!("bg_init_{}", uuid::Uuid::new_v4().simple()),
+                    is_from_user: false,
+                    text: format!(
+                        "已创建协同群「{resolved_title}」（模式：**{mode_lbl_txt}**）。发送消息或输入 `@` 点名队友即可开始协作。"
+                    ),
+                    timestamp: "刚刚".into(),
+                    speaker_bot_id: Some(members[0].clone()),
+                    engine_badge: Some(lead_model),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            active_topic_id: Some(topic_id),
+            order_seq: next_seq,
+            has_custom_title: true,
             ..Default::default()
         };
         if let Ok(v) = serde_json::to_value(&conv) {
@@ -3786,12 +4878,35 @@ fn build_create_group_page(ctrl: &Rc<AppController>) -> GtkBox {
             st.bot_view_mode = BotViewMode::Chat;
         }
         c_cr.refresh_all();
-        c_cr.show_toast(t("已创建协作群", "Created collaboration group"));
+        c_cr.show_toast(&format!(
+            "{}「{}」",
+            t("已创建", "Created "),
+            resolved_title
+        ));
     });
     body.append(&create_btn);
 
     root.append(&make_scrolled_list(&wrap_clamped_column(&body, 620, 24)));
     root
+}
+
+fn can_stop_bot(state: &str) -> bool {
+    state.eq_ignore_ascii_case("RUNNING") || state.eq_ignore_ascii_case("APPROVAL_PAUSED")
+}
+
+fn clear_stale_proactive_status_if_enabled(bot: &mut BotContact) {
+    if bot.proactive_mode.eq_ignore_ascii_case("OFF") {
+        return;
+    }
+    let st = bot.proactive_last_status.trim();
+    if st.starts_with("跳过：")
+        || st.starts_with("静默：")
+        || st.contains("休眠")
+        || st.starts_with("侦察阶段失败")
+        || st.starts_with("成稿失败")
+    {
+        bot.proactive_last_status = "已就绪 · 等待下次检查".to_string();
+    }
 }
 
 fn proactive_kind_badge_label(raw: &str) -> Option<&'static str> {
@@ -3809,6 +4924,14 @@ type B64TexCache = (HashMap<(usize, u64), gdk::Texture>, VecDeque<(usize, u64)>)
 thread_local! {
     static B64_TEX_CACHE: RefCell<B64TexCache> =
         RefCell::new((HashMap::new(), VecDeque::new()));
+}
+
+fn decode_raw_jpeg_texture(bytes: &[u8]) -> Option<gdk::Texture> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let gbytes = glib::Bytes::from(bytes);
+    gdk::Texture::from_bytes(&gbytes).ok()
 }
 
 fn decode_base64_texture(b64: &str) -> Option<gdk::Texture> {
@@ -3859,6 +4982,13 @@ fn normalize_browser_address_input(raw: &str) -> String {
     format!("https://www.google.com/search?q={encoded}")
 }
 
+fn is_blank_or_init_browser_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("about:blank")
+        || trimmed.to_ascii_lowercase().starts_with("data:text/html,")
+}
+
 fn open_browser_takeover_dialog(
     ctrl: &Rc<AppController>,
     conv_id: &str,
@@ -3895,7 +5025,7 @@ fn open_browser_takeover_dialog(
     // Header Row
     let top_row = GtkBox::new(Orientation::Horizontal, 8);
     top_row.set_valign(Align::Center);
-    let url_sub = Label::new(Some(if initial_url.is_empty() {
+    let url_sub = Label::new(Some(if is_blank_or_init_browser_url(initial_url) {
         t("输入网址或点击页面", "Enter URL or click page")
     } else {
         initial_url
@@ -3982,6 +5112,64 @@ fn open_browser_takeover_dialog(
     }
     top_row.append(&cred_btn);
 
+    let local_open_btn = Button::with_label(t("本机打开", "Open Locally"));
+    local_open_btn.add_css_class("milo-chip-btn");
+    local_open_btn.set_valign(Align::Center);
+    {
+        let sub_lo = url_sub.clone();
+        let c_lo = ctrl.clone();
+        local_open_btn.connect_clicked(move |_| {
+            let cur = sub_lo.text().trim().to_string();
+            if is_blank_or_init_browser_url(&cur) || !cur.starts_with("http") {
+                c_lo.show_toast(t("当前还没有打开网页", "No webpage open yet"));
+                return;
+            }
+            if gtk4::gio::AppInfo::launch_default_for_uri(&cur, None::<&gtk4::gio::AppLaunchContext>).is_err() {
+                c_lo.show_toast(t("无法启动本机默认浏览器", "Failed to launch local browser"));
+            }
+        });
+    }
+    top_row.append(&local_open_btn);
+
+    if !bubble_id.is_empty() {
+        let paste_token_btn = Button::with_label(t("粘贴凭证交回", "Paste Token"));
+        paste_token_btn.add_css_class("milo-chip-btn");
+        paste_token_btn.set_valign(Align::Center);
+        let c_pt = ctrl.clone();
+        let cid_pt = conv_id.to_string();
+        let bid_pt = bubble_id.to_string();
+        let win_pt = win.downgrade();
+        paste_token_btn.connect_clicked(move |btn| {
+            let cb = btn.clipboard();
+            let c2 = c_pt.clone();
+            let cid2 = cid_pt.clone();
+            let bid2 = bid_pt.clone();
+            let w2 = win_pt.clone();
+            glib::MainContext::default().spawn_local(async move {
+                match cb.read_text_future().await {
+                    Ok(Some(txt)) if !txt.trim().is_empty() => {
+                        c2.daemon.fire_rpc(
+                            "bot.resolveTakeover",
+                            json!({
+                                "conversationId": cid2,
+                                "bubbleId": bid2,
+                                "handoffValue": txt.trim(),
+                            }),
+                        );
+                        c2.show_toast(t("已加密回传凭证并交回给助手", "Sent token via E2EE & handed back"));
+                        if let Some(w) = w2.upgrade() {
+                            w.close();
+                        }
+                    }
+                    _ => {
+                        c2.show_toast(t("剪贴板为空，请先复制密钥或回调链接", "Clipboard is empty; copy key or callback link first"));
+                    }
+                }
+            });
+        });
+        top_row.append(&paste_token_btn);
+    }
+
     let handback_btn = Button::with_label(t("继续", "Continue"));
     handback_btn.add_css_class("milo-primary-btn");
     handback_btn.set_valign(Align::Center);
@@ -4034,7 +5222,7 @@ fn open_browser_takeover_dialog(
     addr_entry.set_hexpand(true);
     addr_entry.set_valign(Align::Center);
     addr_entry.set_placeholder_text(Some(t("输入网址或搜索…", "Enter URL or search…")));
-    if !initial_url.is_empty() {
+    if !is_blank_or_init_browser_url(initial_url) {
         addr_entry.set_text(initial_url);
     }
     let go_btn = Button::with_label(t("前往", "Go"));
@@ -4084,11 +5272,13 @@ fn open_browser_takeover_dialog(
     nav_row.append(&go_btn);
     root.append(&nav_row);
 
-    // Live Canvas Picture + Click / Drag / Scroll Controllers
+    // Live Canvas Picture + Click / Drag / Scroll / Direct Key Controllers
     let pic = Picture::new();
     pic.set_content_fit(ContentFit::Contain);
     pic.set_hexpand(true);
     pic.set_vexpand(true);
+    pic.set_focusable(true);
+    pic.set_can_focus(true);
     pic.set_size_request(390, 560);
     if let Some(b64) = preview_b64 {
         if let Some(tex) = decode_base64_texture(b64) {
@@ -4099,6 +5289,7 @@ fn open_browser_takeover_dialog(
     let vp_size: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((390.0, 780.0)));
     let drag_active: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     let drag_start_xy: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.0, 0.0)));
+    let hover_norm: Rc<RefCell<(f64, f64)>> = Rc::new(RefCell::new((0.5, 0.5)));
 
     let map_widget_to_norm = {
         let pic_m = pic.clone();
@@ -4106,44 +5297,99 @@ fn open_browser_takeover_dialog(
         Rc::new(move |wx: f64, wy: f64| -> Option<(f64, f64)> {
             let ww = pic_m.width().max(1) as f64;
             let wh = pic_m.height().max(1) as f64;
-            let (vw, vh) = *vp_m.borrow();
-            let src_ratio = (vw / vh.max(1.0)).max(0.1);
-            let dst_ratio = ww / wh;
-            let (dw, dh, left, top) = if src_ratio > dst_ratio {
-                let h = ww / src_ratio;
-                (ww, h, 0.0, (wh - h) * 0.5)
-            } else {
-                let w = wh * src_ratio;
-                (w, wh, (ww - w) * 0.5, 0.0)
-            };
-            let nx = ((wx - left) / dw.max(1.0)).clamp(0.0, 1.0);
-            let ny = ((wy - top) / dh.max(1.0)).clamp(0.0, 1.0);
-            Some((nx, ny))
+            let (mut vw, mut vh) = *vp_m.borrow();
+            if let Some(paintable) = pic_m.paintable() {
+                let pw = paintable.intrinsic_width();
+                let ph = paintable.intrinsic_height();
+                if pw > 1 && ph > 1 {
+                    vw = pw as f64;
+                    vh = ph as f64;
+                }
+            }
+            Some(compute_contained_browser_norm(wx, wy, ww, wh, vw, vh))
         })
     };
 
-    // Click -> atomic tap (skipped when a drag gesture occurred)
+    // Track pointer hover position so mouseWheel / touchpad scrolling targets the exact inner scroll container
     {
-        let click = GestureClick::new();
-        let c_tap = ctrl.clone();
-        let sid_tap = session_id.to_string();
-        let map_tap = map_widget_to_norm.clone();
-        let da_tap = drag_active.clone();
-        click.connect_released(move |_, _, x, y| {
-            if *da_tap.borrow() {
-                return;
-            }
-            if let Some((nx, ny)) = map_tap(x, y) {
-                c_tap.daemon.fire_rpc(
-                    "browser.takeover.input",
-                    json!({ "sessionId": sid_tap, "action": "tap", "x": nx, "y": ny }),
-                );
+        let motion = EventControllerMotion::new();
+        let map_hv = map_widget_to_norm.clone();
+        let hv_slot = hover_norm.clone();
+        motion.connect_motion(move |_, x, y| {
+            if let Some(norm) = map_hv(x, y) {
+                *hv_slot.borrow_mut() = norm;
             }
         });
-        pic.add_controller(click);
+        pic.add_controller(motion);
     }
 
-    // Drag -> touchStart / touchMove / touchEnd (CAPTCHA sliders & mobile touch drags)
+    // Direct hardware keyboard forwarding when canvas holds focus (Backspace, Enter, Delete, Tab, Arrows, Ctrl+V, characters)
+    {
+        let key_ctrl = EventControllerKey::new();
+        let c_key = ctrl.clone();
+        let sid_key = session_id.to_string();
+        let pic_clip = pic.clone();
+        key_ctrl.connect_key_pressed(move |_, keyval, _, state| {
+            let ctrl_down = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let alt_down = state.contains(gdk::ModifierType::ALT_MASK);
+            if ctrl_down && !alt_down {
+                if keyval == gdk::Key::v || keyval == gdk::Key::V {
+                    let cb = pic_clip.clipboard();
+                    let c_paste = c_key.clone();
+                    let sid_paste = sid_key.clone();
+                    glib::MainContext::default().spawn_local(async move {
+                        if let Ok(Some(txt)) = cb.read_text_future().await {
+                            let s = txt.to_string();
+                            if !s.is_empty() {
+                                c_paste.daemon.send_transient_rpc(
+                                    "browser.takeover.input",
+                                    json!({ "sessionId": sid_paste, "action": "paste", "text": s }),
+                                );
+                            }
+                        }
+                    });
+                    return glib::Propagation::Stop;
+                }
+                return glib::Propagation::Proceed;
+            }
+            let named = match keyval {
+                gdk::Key::BackSpace => Some("Backspace"),
+                gdk::Key::Delete | gdk::Key::KP_Delete => Some("Delete"),
+                gdk::Key::Return | gdk::Key::KP_Enter => Some("Enter"),
+                gdk::Key::Tab | gdk::Key::ISO_Left_Tab => Some("Tab"),
+                gdk::Key::Escape => Some("Escape"),
+                gdk::Key::Up | gdk::Key::KP_Up => Some("ArrowUp"),
+                gdk::Key::Down | gdk::Key::KP_Down => Some("ArrowDown"),
+                gdk::Key::Left | gdk::Key::KP_Left => Some("ArrowLeft"),
+                gdk::Key::Right | gdk::Key::KP_Right => Some("ArrowRight"),
+                _ => None,
+            };
+            if let Some(k) = named {
+                c_key.daemon.send_transient_rpc(
+                    "browser.takeover.input",
+                    json!({ "sessionId": sid_key, "action": "key", "key": k }),
+                );
+                return glib::Propagation::Stop;
+            }
+            if !alt_down {
+                if let Some(ch) = keyval.to_unicode() {
+                    if !ch.is_control() {
+                        c_key.daemon.send_transient_rpc(
+                            "browser.takeover.input",
+                            json!({ "sessionId": sid_key, "action": "text", "text": ch.to_string() }),
+                        );
+                        return glib::Propagation::Stop;
+                    }
+                }
+            }
+            glib::Propagation::Proceed
+        });
+        pic.add_controller(key_ctrl);
+    }
+
+    // Unified single-controller pointer gesture:
+    // - Movement < 8.0px -> atomic "tap" + grab keyboard focus (eliminates GestureClick vs GestureDrag race)
+    // - Movement >= 8.0px -> "touchStart" / "touchMove" / "touchEnd" (CAPTCHA sliders & mobile touch drags)
     {
         let drag = GestureDrag::new();
         let da1 = drag_active.clone();
@@ -4158,7 +5404,7 @@ fn open_browser_takeover_dialog(
         let da2 = drag_active.clone();
         let ds2 = drag_start_xy.clone();
         drag.connect_drag_update(move |_, ox, oy| {
-            if ox.hypot(oy) < 6.0 {
+            if !*da2.borrow() && ox.hypot(oy) < 8.0 {
                 return;
             }
             let (sx, sy) = *ds2.borrow();
@@ -4183,19 +5429,26 @@ fn open_browser_takeover_dialog(
         let map_de = map_widget_to_norm.clone();
         let da3 = drag_active.clone();
         let ds3 = drag_start_xy.clone();
+        let pic_focus = pic.clone();
         drag.connect_drag_end(move |_, ox, oy| {
-            if *da3.borrow() {
-                let (sx, sy) = *ds3.borrow();
+            let (sx, sy) = *ds3.borrow();
+            let was_drag = *da3.borrow();
+            *da3.borrow_mut() = false;
+            let _ = pic_focus.grab_focus();
+            if was_drag {
                 if let Some((nx, ny)) = map_de(sx + ox, sy + oy) {
-                    c_de.daemon.fire_rpc(
+                    c_de.daemon.send_transient_rpc(
                         "browser.takeover.input",
                         json!({ "sessionId": sid_de, "action": "touchEnd", "x": nx, "y": ny }),
                     );
                 }
-                let da_reset = da3.clone();
-                glib::idle_add_local_once(move || {
-                    *da_reset.borrow_mut() = false;
-                });
+            } else if ox.hypot(oy) < 8.0 {
+                if let Some((nx, ny)) = map_de(sx + ox, sy + oy) {
+                    c_de.daemon.send_transient_rpc(
+                        "browser.takeover.input",
+                        json!({ "sessionId": sid_de, "action": "tap", "x": nx, "y": ny }),
+                    );
+                }
             }
         });
         let c_dc = ctrl.clone();
@@ -4205,36 +5458,92 @@ fn open_browser_takeover_dialog(
         let ds4 = drag_start_xy.clone();
         drag.connect_cancel(move |_, _| {
             if *da4.borrow() {
+                *da4.borrow_mut() = false;
                 let (sx, sy) = *ds4.borrow();
                 if let Some((nx, ny)) = map_dc(sx, sy) {
-                    c_dc.daemon.fire_rpc(
+                    c_dc.daemon.send_transient_rpc(
                         "browser.takeover.input",
-                        json!({ "sessionId": sid_dc, "action": "touchEnd", "x": nx, "y": ny }),
+                        json!({ "sessionId": sid_dc, "action": "touchCancel", "x": nx, "y": ny }),
                     );
                 }
-                *da4.borrow_mut() = false;
             }
         });
         pic.add_controller(drag);
     }
 
-    // Mouse wheel / touchpad scroll
+    // Mouse wheel / touchpad scroll (leading-edge 0ms + 8ms 120Hz trailing coalescer)
     {
         let scroll = EventControllerScroll::new(EventControllerScrollFlags::BOTH_AXES);
         let c_sc = ctrl.clone();
         let sid_sc = session_id.to_string();
+        let hv_sc = hover_norm.clone();
+        let acc_scroll: Rc<RefCell<(f64, f64, bool)>> = Rc::new(RefCell::new((0.0, 0.0, false)));
+        let last_flush = Rc::new(RefCell::new(std::time::Instant::now() - std::time::Duration::from_millis(20)));
         scroll.connect_scroll(move |_, dx, dy| {
-            c_sc.daemon.send_transient_rpc(
-                "browser.takeover.input",
-                json!({
-                    "sessionId": sid_sc,
-                    "action": "scroll",
-                    "x": 0.5,
-                    "y": 0.5,
-                    "deltaX": dx * 48.0,
-                    "deltaY": dy * 64.0,
-                }),
-            );
+            let add_dx = dx * 48.0;
+            let add_dy = dy * 64.0;
+            let (hx, hy) = *hv_sc.borrow();
+            let now = std::time::Instant::now();
+            let can_lead = {
+                let st = acc_scroll.borrow();
+                !st.2 && st.0.abs() < 0.01 && st.1.abs() < 0.01 && now.duration_since(*last_flush.borrow()).as_millis() >= 8
+            };
+            if can_lead {
+                *last_flush.borrow_mut() = now;
+                c_sc.daemon.send_transient_rpc(
+                    "browser.takeover.input",
+                    json!({
+                        "sessionId": sid_sc,
+                        "action": "scroll",
+                        "x": hx,
+                        "y": hy,
+                        "deltaX": add_dx,
+                        "deltaY": add_dy,
+                    }),
+                );
+                return glib::Propagation::Stop;
+            }
+            let should_arm = {
+                let mut st = acc_scroll.borrow_mut();
+                st.0 += add_dx;
+                st.1 += add_dy;
+                if st.2 {
+                    false
+                } else {
+                    st.2 = true;
+                    true
+                }
+            };
+            if should_arm {
+                let acc2 = acc_scroll.clone();
+                let lf2 = last_flush.clone();
+                let c2 = c_sc.clone();
+                let sid2 = sid_sc.clone();
+                let hv2 = hv_sc.clone();
+                glib::timeout_add_local_once(std::time::Duration::from_millis(8), move || {
+                    let (fdx, fdy) = {
+                        let mut st = acc2.borrow_mut();
+                        let out = (st.0, st.1);
+                        *st = (0.0, 0.0, false);
+                        out
+                    };
+                    if fdx.abs() > 0.05 || fdy.abs() > 0.05 {
+                        let (tx, ty) = *hv2.borrow();
+                        *lf2.borrow_mut() = std::time::Instant::now();
+                        c2.daemon.send_transient_rpc(
+                            "browser.takeover.input",
+                            json!({
+                                "sessionId": sid2,
+                                "action": "scroll",
+                                "x": tx,
+                                "y": ty,
+                                "deltaX": fdx,
+                                "deltaY": fdy,
+                            }),
+                        );
+                    }
+                });
+            }
             glib::Propagation::Stop
         });
         pic.add_controller(scroll);
@@ -4334,12 +5643,16 @@ fn open_browser_takeover_dialog(
             if ev.viewport_width > 0 && ev.viewport_height > 0 {
                 *vp_ev.borrow_mut() = (ev.viewport_width as f64, ev.viewport_height as f64);
             }
-            if !ev.data.is_empty() {
+            if let Some(ref raw) = ev.raw_jpeg {
+                if let Some(tex) = decode_raw_jpeg_texture(raw) {
+                    pic_ev.set_paintable(Some(&tex));
+                }
+            } else if !ev.data.is_empty() {
                 if let Some(tex) = decode_base64_texture(&ev.data) {
                     pic_ev.set_paintable(Some(&tex));
                 }
             }
-            if !ev.page_url.is_empty() && ev.page_url != "about:blank" {
+            if !is_blank_or_init_browser_url(&ev.page_url) {
                 sub_ev.set_text(&ev.page_url);
                 if !ae_ev.has_focus() {
                     ae_ev.set_text(&ev.page_url);
@@ -4349,6 +5662,11 @@ fn open_browser_takeover_dialog(
     };
 
     {
+        let ws_cfg = ctrl.daemon.current_config();
+        let is_local_ws = url::Url::parse(&ws_cfg.ws_url)
+            .ok()
+            .map(|u| crate::daemon::is_loopback_host(u.host_str()))
+            .unwrap_or(false);
         let rx_att = ctrl.daemon.call_rpc_future(
             "browser.takeover.attach",
             json!({
@@ -4359,7 +5677,8 @@ fn open_browser_takeover_dialog(
                 "width": 390,
                 "height": 780,
                 "controlMode": "USER",
-                "transportHint": "fast",
+                "transportHint": if is_local_ws { "lan" } else { "fast" },
+                "binaryFrames": true,
             }),
             18,
         );
@@ -4380,7 +5699,7 @@ fn open_browser_takeover_dialog(
                         }
                     }
                     if let Some(u) = res.get("pageUrl").and_then(|v| v.as_str()) {
-                        if !u.is_empty() && u != "about:blank" {
+                        if !is_blank_or_init_browser_url(u) {
                             sub_att.set_text(u);
                             if !ae_att.has_focus() {
                                 ae_att.set_text(u);
@@ -4398,13 +5717,48 @@ fn open_browser_takeover_dialog(
                 }
             }
         });
+
+        // First-frame auto-heal watchdog at +1.4s in case cold X11 Chrome boot raced initial attach
+        let win_wd = win.downgrade();
+        let pic_wd = pic.clone();
+        let c_wd = ctrl.clone();
+        let sid_wd = session_id.to_string();
+        let url_wd = initial_url.to_string();
+        let hint_wd = if is_local_ws { "lan" } else { "fast" };
+        glib::timeout_add_local_once(std::time::Duration::from_millis(1400), move || {
+            if win_wd.upgrade().is_none() || pic_wd.paintable().is_some() {
+                return;
+            }
+            c_wd.daemon.fire_rpc(
+                "browser.takeover.attach",
+                json!({
+                    "sessionId": sid_wd,
+                    "mode": "fullscreen",
+                    "url": url_wd,
+                    "viewportMode": "MOBILE",
+                    "width": 390,
+                    "height": 780,
+                    "controlMode": "USER",
+                    "transportHint": hint_wd,
+                    "binaryFrames": true,
+                }),
+            );
+        });
     }
 
     {
         let c_cl = ctrl.clone();
         let sid_cl = session_id.to_string();
+        let da_cl = drag_active.clone();
         win.connect_close_request(move |_| {
             c_cl.unregister_browser_listener(listener_id);
+            if *da_cl.borrow() {
+                *da_cl.borrow_mut() = false;
+                c_cl.daemon.send_transient_rpc(
+                    "browser.takeover.input",
+                    json!({ "sessionId": sid_cl, "action": "touchCancel", "x": 0.5, "y": 0.5 }),
+                );
+            }
             c_cl.daemon.send_transient_rpc(
                 "browser.takeover.detach",
                 json!({ "sessionId": sid_cl }),
@@ -4414,4 +5768,60 @@ fn open_browser_takeover_dialog(
     }
 
     win.present();
+}
+
+pub(crate) fn compute_contained_browser_norm(
+    wx: f64,
+    wy: f64,
+    widget_w: f64,
+    widget_h: f64,
+    src_w: f64,
+    src_h: f64,
+) -> (f64, f64) {
+    let ww = widget_w.max(1.0);
+    let wh = widget_h.max(1.0);
+    let src_ratio = (src_w.max(1.0) / src_h.max(1.0)).max(0.1);
+    let dst_ratio = ww / wh;
+    let (dw, dh, left, top) = if src_ratio > dst_ratio {
+        let h = ww / src_ratio;
+        (ww, h, 0.0, (wh - h) * 0.5)
+    } else {
+        let w = wh * src_ratio;
+        (w, wh, (ww - w) * 0.5, 0.0)
+    };
+    let nx = ((wx - left) / dw.max(1.0)).clamp(0.0, 1.0);
+    let ny = ((wy - top) / dh.max(1.0)).clamp(0.0, 1.0);
+    (nx, ny)
+}
+
+#[cfg(test)]
+mod browser_url_tests {
+    use super::{can_stop_bot, compute_contained_browser_norm, is_blank_or_init_browser_url};
+
+    #[test]
+    fn contained_browser_norm_maps_letterboxed_and_pillarboxed_points_accurately() {
+        let (nx_center, ny_center) = compute_contained_browser_norm(250.0, 390.0, 500.0, 780.0, 390.0, 780.0);
+        assert!((nx_center - 0.5).abs() < 1e-6);
+        assert!((ny_center - 0.5).abs() < 1e-6);
+
+        let (nx_right_edge, _) = compute_contained_browser_norm(55.0 + 390.0, 100.0, 500.0, 780.0, 390.0, 780.0);
+        assert!((nx_right_edge - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stop_available_while_awaiting_approval() {
+        assert!(can_stop_bot("APPROVAL_PAUSED"));
+        assert!(can_stop_bot("RUNNING"));
+        assert!(!can_stop_bot("IDLE"));
+    }
+
+    #[test]
+    fn blank_and_x11_init_data_urls_are_filtered() {
+        assert!(is_blank_or_init_browser_url(""));
+        assert!(is_blank_or_init_browser_url("about:blank"));
+        assert!(is_blank_or_init_browser_url(
+            "data:text/html,<html><head><title>MILO_X11_TAB_1</title></head><body></body></html>"
+        ));
+        assert!(!is_blank_or_init_browser_url("https://app.monid.ai/access/api-keys"));
+    }
 }

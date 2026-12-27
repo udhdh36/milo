@@ -56,6 +56,7 @@ type CustomToolSpec struct {
 }
 
 type TurnRequest struct {
+	BotID              string // Internal process isolation, including background turns without MCP.
 	Provider           string
 	Model              string
 	ReasoningEffort    string
@@ -149,7 +150,7 @@ func UpsertProcessStep(steps []proto.BotProcessStep, incoming proto.BotProcessSt
 			} else if incoming.DurationLabel != "" {
 				steps[i].Status = InferStepStatus("", incoming.DurationLabel, steps[i].Title, steps[i].IsWarning)
 			}
-			if incoming.ToolKind != "" {
+			if incoming.ToolKind != "" && (steps[i].ToolKind == "" || steps[i].ToolKind == "tool" || incoming.ToolKind != "tool") {
 				steps[i].ToolKind = incoming.ToolKind
 			}
 			if incoming.ToolName != "" {
@@ -183,6 +184,10 @@ func UpsertProcessStep(steps []proto.BotProcessStep, incoming proto.BotProcessSt
 	return append(steps, incoming)
 }
 
+const maxStepOutputLogRunes = 12000
+
+var antigravityBrainRootOverride string
+
 func clipProcessLog(s string, maxRunes int) string {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" || maxRunes <= 0 {
@@ -193,6 +198,24 @@ func clipProcessLog(s string, maxRunes int) string {
 		return trimmed
 	}
 	return string(runes[:maxRunes]) + "…"
+}
+
+func clipStepOutputLog(s string) string {
+	cleaned := cleanToolOutputBoilerplate(s)
+	if cleaned == "" {
+		return ""
+	}
+	runes := []rune(cleaned)
+	if len(runes) <= maxStepOutputLogRunes {
+		return cleaned
+	}
+	const headRunes = 7200
+	const tailRunes = 4700
+	omitted := len(runes) - headRunes - tailRunes
+	if omitted <= 0 {
+		return string(runes[:maxStepOutputLogRunes]) + "…"
+	}
+	return string(runes[:headRunes]) + fmt.Sprintf("\n… [中间已省略 %d 字符] …\n", omitted) + string(runes[len(runes)-tailRunes:])
 }
 
 func extractToolArgsPreview(raw json.RawMessage, params map[string]any) string {
@@ -270,7 +293,111 @@ func extractTextContentDepth(raw json.RawMessage, depth int) string {
 	return strings.TrimSpace(string(trimmed))
 }
 
-func cleanToolOutputBoilerplate(s string) string {
+func unescapeFileURIPath(rawURI string) string {
+	u := strings.TrimSpace(rawURI)
+	u = strings.TrimRight(u, ".,;)>\"'")
+	if !strings.HasPrefix(u, "file://") {
+		return ""
+	}
+	rest := strings.TrimPrefix(u, "file://")
+	if strings.HasPrefix(rest, "localhost/") {
+		rest = rest[len("localhost"):]
+	}
+	var out []byte
+	for i := 0; i < len(rest); i++ {
+		if rest[i] == '%' && i+2 < len(rest) {
+			hi, ok1 := fromHexNibble(rest[i+1])
+			lo, ok2 := fromHexNibble(rest[i+2])
+			if ok1 && ok2 {
+				out = append(out, (hi<<4)|lo)
+				i += 2
+				continue
+			}
+		}
+		out = append(out, rest[i])
+	}
+	return string(out)
+}
+
+func fromHexNibble(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func tryReadAntigravityTruncatedLogFile(headerLine string) string {
+	idx := strings.Index(headerLine, "file:///")
+	if idx < 0 {
+		return ""
+	}
+	token := headerLine[idx:]
+	if sp := strings.IndexAny(token, " \t\r\n"); sp > 0 {
+		token = token[:sp]
+	}
+	localPath := unescapeFileURIPath(token)
+	if localPath == "" {
+		return ""
+	}
+	cleanTarget := filepath.Clean(localPath)
+	brainRoot := strings.TrimSpace(antigravityBrainRootOverride)
+	if brainRoot == "" {
+		home, err := os.UserHomeDir()
+		if err != nil || home == "" {
+			return ""
+		}
+		brainRoot = filepath.Join(home, ".gemini", "antigravity-cli", "brain")
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(brainRoot)
+	if err != nil || resolvedRoot == "" {
+		return ""
+	}
+	resolvedTarget, err := filepath.EvalSymlinks(cleanTarget)
+	if err != nil || resolvedTarget == "" {
+		return ""
+	}
+	rel, err := filepath.Rel(resolvedRoot, resolvedTarget)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return ""
+	}
+	f, err := os.Open(resolvedTarget)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 {
+		return ""
+	}
+	const maxFullReadBytes = 64 * 1024
+	const headReadBytes = 36 * 1024
+	const tailReadBytes = 24 * 1024
+	size := st.Size()
+	if size <= maxFullReadBytes {
+		buf := make([]byte, size)
+		n, _ := f.Read(buf)
+		if n <= 0 {
+			return ""
+		}
+		return stripCommandHeaderLines(string(buf[:n]))
+	}
+	headBuf := make([]byte, headReadBytes)
+	hn, _ := f.ReadAt(headBuf, 0)
+	tailBuf := make([]byte, tailReadBytes)
+	tn, _ := f.ReadAt(tailBuf, size-tailReadBytes)
+	combined := strings.ToValidUTF8(string(headBuf[:hn]), "") +
+		fmt.Sprintf("\n… [中间已省略 %d 字节] …\n", size-int64(hn)-int64(tn)) +
+		strings.ToValidUTF8(string(tailBuf[:tn]), "")
+	return stripCommandHeaderLines(combined)
+}
+
+func stripCommandHeaderLines(s string) string {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
 		return ""
@@ -282,6 +409,10 @@ func cleanToolOutputBoilerplate(s string) string {
 		if line == "" ||
 			strings.HasPrefix(line, "Created At:") ||
 			strings.HasPrefix(line, "Completed At:") ||
+			strings.HasPrefix(line, "The tool's output was truncated due to being too long.") ||
+			strings.HasPrefix(line, "You can find the full output in a file at file://") ||
+			(strings.HasPrefix(line, ".gemini/antigravity-cli/brain/") && strings.Contains(line, "output")) ||
+			line == "Here is a preview with the middle of the output truncated:" ||
 			line == "Command exited with code 0." ||
 			line == "Command output:" {
 			i++
@@ -293,6 +424,26 @@ func cleanToolOutputBoilerplate(s string) string {
 		return trimmed
 	}
 	return strings.TrimSpace(strings.Join(lines[i:], "\n"))
+}
+
+func cleanToolOutputBoilerplate(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return ""
+	}
+	normalized := strings.ReplaceAll(trimmed, "\r\n", "\n")
+	if strings.Contains(normalized, "The tool's output was truncated due to being too long.") &&
+		strings.Contains(normalized, "file:///") {
+		for _, ln := range strings.SplitN(normalized, "\n", 6) {
+			if strings.Contains(ln, "file:///") {
+				if resolved := tryReadAntigravityTruncatedLogFile(ln); resolved != "" {
+					return resolved
+				}
+				break
+			}
+		}
+	}
+	return stripCommandHeaderLines(normalized)
 }
 
 func resolveExistingWorkdir(preferred string) string {
@@ -3314,6 +3465,9 @@ func RunTurn(ctx context.Context, req TurnRequest, cb StreamCallbacks) TurnResul
 			return res
 		}
 		if res.Error != nil {
+			if !looksLikeAuthFailure(res.FullText) && (strings.TrimSpace(res.FullText) != "" || strings.TrimSpace(res.ThinkingText) != "" || len(res.Steps) > 0) {
+				return res
+			}
 			lastErr = res.Error
 		} else if strings.TrimSpace(res.FullText) == "" {
 			lastErr = fmt.Errorf("%s 本轮没有返回任何文字内容，请重试", prov)
@@ -3866,7 +4020,7 @@ func parseClaudeStreamLineUnified(
 				st := EnrichToolStep(proto.BotProcessStep{
 					UID:           cb.ID,
 					Title:         "调用工具 · " + cb.Name,
-					Command:       cb.Name,
+					Command:       "",
 					DurationLabel: "运行中",
 					Status:        "running",
 					ToolName:      cb.Name,
@@ -3894,10 +4048,14 @@ func parseClaudeStreamLineUnified(
 					hasSubagentTool = true
 				}
 				cmdPreview := extractToolArgsPreview(c.Input, nil)
+				cmdVal := strings.TrimSpace(c.Name + " " + cmdPreview)
+				if ClassifyToolKind(c.Name, "调用工具 · "+c.Name, "") == "shell" {
+					cmdVal = strings.TrimSpace(cmdPreview)
+				}
 				st := EnrichToolStep(proto.BotProcessStep{
 					UID:           c.ID,
 					Title:         "调用工具 · " + c.Name,
-					Command:       strings.TrimSpace(c.Name + " " + cmdPreview),
+					Command:       cmdVal,
 					DurationLabel: "运行中",
 					Status:        "running",
 					ToolName:      c.Name,
@@ -3926,7 +4084,7 @@ func parseClaudeStreamLineUnified(
 				steps = append(steps, proto.BotProcessStep{
 					UID:           c.ToolUseID,
 					DurationLabel: dur,
-					OutputLog:     clipProcessLog(extractTextContent(c.Content), 240),
+					OutputLog:     clipStepOutputLog(extractTextContent(c.Content)),
 					IsWarning:     c.IsError,
 					Status:        status,
 				})
@@ -4317,7 +4475,7 @@ func ParseCodexStreamLineDetailed(line string) (text string, thinking string, st
 				}, "command_execution", nil, nil)
 				step = &st
 			} else if completed {
-				out := clipProcessLog(ev.Item.AggregatedOutput, 240)
+				out := clipStepOutputLog(ev.Item.AggregatedOutput)
 				exitStr := "0"
 				warn := false
 				status := "completed"
@@ -4527,6 +4685,7 @@ func isMiloOrchestratorTool(name string) bool {
 		"mcp_milo_dispatch_teammates_pipeline",
 		"mcp_milo_cross_model_debate",
 		"mcp_milo_web_search",
+		"mcp_milo_web_fetch",
 		"mcp_milo_browser_open",
 		"mcp_milo_browser_snapshot",
 		"mcp_milo_browser_act",
@@ -4736,7 +4895,7 @@ func buildCodexMCPConfigArgsWithExternal(cfg *MiloMCPConfig, external []External
 				"memory_search", "memory_upsert", "memory_forget", "user_profile_update",
 				"skill_list", "skill_load", "skill_save", "soul_evolve",
 				"list_teammates", "plan_dispatch", "ask_teammate", "dispatch_teammates_parallel", "dispatch_teammates_pipeline", "cross_model_debate",
-				"web_search", "browser_open", "browser_snapshot", "browser_act", "browser_request_takeover",
+				"web_search", "web_fetch", "browser_open", "browser_snapshot", "browser_act", "browser_request_takeover",
 				"workspace_rollback", "git_status", "git_diff", "gh_list_prs", "gh_list_issues",
 				"workspace_rag_search", "workspace_scripts_list", "workspace_script_run", "sandbox_eval",
 				"routine_list", "routine_upsert", "routine_delete",
@@ -4886,6 +5045,8 @@ func formatMiloMCPToolTitle(name string, argRaw json.RawMessage) string {
 		return "跨模型盲审辩论"
 	case "mcp_milo_web_search":
 		return "联网搜索资料"
+	case "mcp_milo_web_fetch":
+		return "读取网页正文"
 	case "mcp_milo_browser_open", "mcp_milo_browser_snapshot", "mcp_milo_browser_act", "mcp_milo_browser_request_takeover":
 		return "操作本机浏览器"
 	case "mcp_milo_workspace_rollback":
@@ -5021,10 +5182,13 @@ func parseAgyACPUpdateFast(raw json.RawMessage) (text string, thinking string, s
 			title = "调用工具 · " + u.Name
 		}
 		cmdPreview := extractToolArgsPreview(argRaw, nil)
-		if cmdPreview == "" && u.Name != "" && u.SessionUpdate == "tool_call" {
-			cmdPreview = u.Name
-		} else if cmdPreview != "" && u.Name != "" && !strings.HasPrefix(cmdPreview, u.Name) {
-			cmdPreview = u.Name + " " + cmdPreview
+		isShellTool := ClassifyToolKind(u.Name, title, "") == "shell"
+		if !isShellTool {
+			if cmdPreview == "" && u.Name != "" && u.SessionUpdate == "tool_call" {
+				cmdPreview = u.Name
+			} else if cmdPreview != "" && u.Name != "" && !strings.HasPrefix(cmdPreview, u.Name) {
+				cmdPreview = u.Name + " " + cmdPreview
+			}
 		}
 		dur := "运行中"
 		status := "running"
@@ -5070,14 +5234,28 @@ func parseAgyACPUpdateFast(raw json.RawMessage) (text string, thinking string, s
 			dur = "未就绪"
 			status = "failed"
 		}
+		explicitKind := ""
+		switch strings.ToLower(strings.TrimSpace(u.Kind)) {
+		case "execute", "shell":
+			explicitKind = "shell"
+		case "read":
+			explicitKind = "read"
+		case "edit", "write":
+			explicitKind = "edit"
+		case "search":
+			explicitKind = "search"
+		case "fetch", "web":
+			explicitKind = "web"
+		}
 		enriched := EnrichToolStep(proto.BotProcessStep{
 			UID:           u.ToolCallID,
 			Title:         title,
 			Command:       strings.TrimSpace(cmdPreview),
 			DurationLabel: dur,
-			OutputLog:     clipProcessLog(outLog, 240),
+			OutputLog:     clipStepOutputLog(outLog),
 			IsWarning:     warn,
 			Status:        status,
+			ToolKind:      explicitKind,
 			ToolName:      u.Name,
 		}, u.Name, argRaw, nil)
 		return "", "", &enriched, hasMedia, isSub
@@ -5101,7 +5279,7 @@ func parseAgyACPUpdateFast(raw json.RawMessage) (text string, thinking string, s
 					UID:           "agy_plan",
 					Title:         "任务执行计划",
 					DurationLabel: fmt.Sprintf("%d 步", len(u.Entries)),
-					OutputLog:     clipProcessLog(sb.String(), 240),
+					OutputLog:     clipStepOutputLog(sb.String()),
 					Status:        "completed",
 					ToolKind:      "plan",
 					ToolName:      "plan",
@@ -5128,7 +5306,7 @@ func runAgyACP(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 
 func runAgyACPOnce(ctx context.Context, bin string, req TurnRequest, cb StreamCallbacks, allowWarm bool) (TurnResult, bool) {
 	workdir := resolveExistingWorkdir(req.Workdir)
-	w, warm, err := warmAgyACPPool.acquire(bin, workdir, allowWarm)
+	w, warm, err := warmAgyACPPool.acquire(bin, workdir, req.BotID, allowWarm)
 	if err != nil {
 		return TurnResult{Error: err}, false
 	}
@@ -5310,9 +5488,10 @@ func runAgyACPOnce(ctx context.Context, bin string, req TurnRequest, cb StreamCa
 				continue
 			}
 			var p struct {
-				Update json.RawMessage `json:"update"`
+				SessionID string          `json:"sessionId"`
+				Update    json.RawMessage `json:"update"`
 			}
-			if json.Unmarshal(env.Params, &p) == nil {
+			if json.Unmarshal(env.Params, &p) == nil && (p.SessionID == "" || p.SessionID == sessionID) {
 				txt, thinkTxt, step, maybeMedia, maybeSubagent := parseAgyACPUpdateFast(p.Update)
 				if agySubWatcher != nil && maybeSubagent {
 					agySubWatcher.HandleACPUpdate(ctx, p.Update)
@@ -5354,7 +5533,8 @@ func runAgyACPOnce(ctx context.Context, bin string, req TurnRequest, cb StreamCa
 
 		if env.Method == "session/request_permission" && len(env.ID) > 0 {
 			var pr struct {
-				ToolCall *struct {
+				SessionID string `json:"sessionId"`
+				ToolCall  *struct {
 					ToolCallID string          `json:"toolCallId"`
 					Name       string          `json:"name"`
 					Kind       string          `json:"kind"`
@@ -5366,7 +5546,11 @@ func runAgyACPOnce(ctx context.Context, bin string, req TurnRequest, cb StreamCa
 					Kind     string `json:"kind"`
 				} `json:"options"`
 			}
-			_ = json.Unmarshal(env.Params, &pr)
+			if !acceptingTurnUpdates || json.Unmarshal(env.Params, &pr) != nil || (pr.SessionID != "" && pr.SessionID != sessionID) {
+				// A delayed request must never use the next turn's permission or UI.
+				_ = w.writeResp(env.ID, map[string]any{"outcome": map[string]any{"outcome": "cancelled"}})
+				continue
+			}
 			toolName, toolKind, toolTitle, toolID, toolInput := "", "", "", "", ""
 			if pr.ToolCall != nil {
 				toolName, toolKind, toolTitle, toolID = pr.ToolCall.Name, pr.ToolCall.Kind, pr.ToolCall.Title, pr.ToolCall.ToolCallID
@@ -6143,7 +6327,7 @@ func runGemini(ctx context.Context, bin string, req TurnRequest, cb StreamCallba
 			st := proto.BotProcessStep{
 				UID:           ev.ToolID,
 				DurationLabel: dur,
-				OutputLog:     clipProcessLog(extractTextContent(ev.Output), 240),
+				OutputLog:     clipStepOutputLog(extractTextContent(ev.Output)),
 				IsWarning:     isErr,
 				Status:        status,
 			}
@@ -6384,7 +6568,7 @@ func runOpenCodeOnce(ctx context.Context, bin string, req TurnRequest, modelSlug
 				Title:         "调用工具 · " + ev.Part.Tool,
 				Command:       strings.TrimSpace(ev.Part.Tool + " " + cmdPreview),
 				DurationLabel: dur,
-				OutputLog:     clipProcessLog(outLog, 240),
+				OutputLog:     clipStepOutputLog(outLog),
 				IsWarning:     warn,
 				Status:        status,
 				ToolName:      ev.Part.Tool,

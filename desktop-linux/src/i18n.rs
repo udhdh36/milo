@@ -1,21 +1,42 @@
 pub use crate::models::AppLanguage;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(not(test))]
 static CURRENT_IS_ENGLISH: AtomicBool = AtomicBool::new(false);
 
 #[cfg(test)]
 pub(crate) static TEST_I18N_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    static TEST_CURRENT_IS_ENGLISH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Returns whether the active UI language is English.
 #[inline]
 pub fn is_english() -> bool {
-    CURRENT_IS_ENGLISH.load(Ordering::Acquire)
+    #[cfg(not(test))]
+    {
+        CURRENT_IS_ENGLISH.load(Ordering::Acquire)
+    }
+    #[cfg(test)]
+    {
+        TEST_CURRENT_IS_ENGLISH.with(|c| c.get())
+    }
 }
 
 /// Sets the active UI language flag (`true` = English, `false` = Simplified Chinese).
 #[inline]
 pub fn set_english(v: bool) {
-    CURRENT_IS_ENGLISH.store(v, Ordering::Release);
+    #[cfg(not(test))]
+    {
+        CURRENT_IS_ENGLISH.store(v, Ordering::Release);
+    }
+    #[cfg(test)]
+    {
+        TEST_CURRENT_IS_ENGLISH.with(|c| c.set(v));
+    }
 }
 
 /// Parses a POSIX locale string (e.g. `"en_US.UTF-8"`, `"zh_CN.UTF-8"`, `"C"`, `"POSIX"`).
@@ -428,6 +449,13 @@ fn lookup_exact(s: &str) -> Option<&'static str> {
         "正在读取本机信息…" => "Reading local info…",
         "正在汇集全员团队情报…" => "Gathering team intelligence…",
         "正在调整主动脉搏…" => "Adjusting proactive pulse…",
+        "已就绪 · 等待下次检查" => "Ready · awaiting next check",
+        "静默：侦察结果格式无法解析" => "Silent: scout output unparseable",
+        "静默：暂无高价值话题" => "Silent: no high-value topic yet",
+        "全局雷达" => "Radar",
+        "记忆回响" => "Follow-up",
+        "灵感火花" => "Discovery",
+        "读取网页正文" => "Read webpage",
         "已拒绝该操作，正在继续…" => "Operation rejected, continuing…",
         "等待你确认" => "Awaiting approval",
         "等待你选择" => "Awaiting your choice",
@@ -850,6 +878,19 @@ mod tests {
         assert_eq!(
             localize_dynamic("正在调整主动脉搏…"),
             "Adjusting proactive pulse…"
+        );
+        assert_eq!(
+            localize_dynamic("已就绪 · 等待下次检查"),
+            "Ready · awaiting next check"
+        );
+        assert_eq!(
+            localize_dynamic("静默：侦察结果格式无法解析"),
+            "Silent: scout output unparseable"
+        );
+        assert_eq!(localize_dynamic("灵感火花"), "Discovery");
+        assert_eq!(
+            localize_dynamic("读取网页正文"),
+            "Read webpage"
         );
         assert_eq!(
             localize_dynamic("内置工具 · read_file"),

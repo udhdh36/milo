@@ -13,6 +13,8 @@ public final class MacSpeechController {
     public private(set) var lastTranscript: String = ""
 
     private var audioEngine: AVAudioEngine?
+    private var hasInstalledAudioTap: Bool = false
+    private var audioConfigChangeObserver: NSObjectProtocol?
     private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
     private var recognitionTask: SFSpeechRecognitionTask?
     private let synthesizer = AVSpeechSynthesizer()
@@ -20,6 +22,41 @@ public final class MacSpeechController {
     private var activeUtteranceId: ObjectIdentifier?
     private var listenGeneration: UInt64 = 0
     private var onFinalTranscript: ((String) -> Void)?
+
+    // MARK: - Nonisolated Bridges (Prevent Swift 6 @MainActor executor assertion crashes on TCC/CoreAudio/Speech threads)
+
+    private nonisolated static func requestSpeechAuthorizationOffMain(
+        _ onStatus: @escaping @Sendable (SFSpeechRecognizerAuthorizationStatus) -> Void
+    ) {
+        SFSpeechRecognizer.requestAuthorization { auth in
+            onStatus(auth)
+        }
+    }
+
+    private nonisolated static func installAudioTapOffMain(
+        on inputNode: AVAudioInputNode,
+        format: AVAudioFormat?,
+        request: SFSpeechAudioBufferRecognitionRequest
+    ) {
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            guard buffer.frameLength > 0 else { return }
+            request.append(buffer)
+        }
+    }
+
+    private nonisolated static func startRecognitionTaskOffMain(
+        recognizer: SFSpeechRecognizer,
+        request: SFSpeechAudioBufferRecognitionRequest,
+        onEvent: @escaping @Sendable (String?, Bool, String?) -> Void
+    ) -> SFSpeechRecognitionTask {
+        recognizer.recognitionTask(with: request) { result, err in
+            if let result {
+                onEvent(result.bestTranscription.formattedString, result.isFinal, nil)
+            } else if let err {
+                onEvent(nil, false, err.localizedDescription)
+            }
+        }
+    }
 
     private final class SynthDelegateProxy: NSObject, AVSpeechSynthesizerDelegate, @unchecked Sendable {
         var onEnd: (@Sendable (ObjectIdentifier) -> Void)?
@@ -74,7 +111,7 @@ public final class MacSpeechController {
         self.onFinalTranscript = onFinal
         statusText = L("正在申请语音权限…", "Requesting speech permission…")
 
-        SFSpeechRecognizer.requestAuthorization { [weak self] auth in
+        Self.requestSpeechAuthorizationOffMain { [weak self] auth in
             Task { @MainActor [weak self] in
                 guard let self, self.listenGeneration == gen else { return }
                 guard auth == .authorized else {
@@ -105,18 +142,28 @@ public final class MacSpeechController {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         let inputNode = engine.inputNode
-        inputNode.removeTap(onBus: 0)
+        let hwFormat = inputNode.inputFormat(forBus: 0)
         let format = inputNode.outputFormat(forBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            request.append(buffer)
+        guard format.sampleRate > 0 && format.channelCount > 0,
+              hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+            statusText = L("当前音频输入不可用，请检查系统麦克风设备", "Audio input unavailable — check system microphone")
+            isListening = false
+            return
         }
+        // Pass nil format so AVAudioEngine uses the live hardware input bus format and never throws
+        // an uncaught ObjC NSException on device sample-rate transitions.
+        Self.installAudioTapOffMain(on: inputNode, format: nil, request: request)
+        hasInstalledAudioTap = true
         engine.prepare()
         do {
             try engine.start()
         } catch {
             statusText = L("麦克风启动失败：\(error.localizedDescription)", "Failed to start microphone: \(error.localizedDescription)")
             isListening = false
-            inputNode.removeTap(onBus: 0)
+            if hasInstalledAudioTap {
+                inputNode.removeTap(onBus: 0)
+                hasInstalledAudioTap = false
+            }
             return
         }
 
@@ -124,24 +171,33 @@ public final class MacSpeechController {
         self.recognitionRequest = request
         self.isListening = true
         self.statusText = L("正在聆听…", "Listening…")
+        self.audioConfigChangeObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.listenGeneration == gen, self.isListening else { return }
+                self.stopListening(preservingStatus: L("音频输入设备已变更，请重新点击开始聆听", "Audio input device changed — tap to listen again"))
+            }
+        }
 
-        self.recognitionTask = recognizer.recognitionTask(with: request) { [weak self] result, err in
+        self.recognitionTask = Self.startRecognitionTaskOffMain(recognizer: recognizer, request: request) { [weak self] transcript, isFinal, errMessage in
             Task { @MainActor [weak self] in
                 guard let self, self.listenGeneration == gen else { return }
-                if let result {
-                    let text = result.bestTranscription.formattedString
+                if let text = transcript {
                     self.lastTranscript = text
                     onPartial(text)
-                    if result.isFinal {
+                    if isFinal {
                         self.stopListening()
                         onFinal(text)
                     }
-                } else if let err {
+                } else if let errMessage {
                     let wasListening = self.isListening
                     self.cleanupAudioSession()
                     self.isListening = false
                     if wasListening {
-                        self.statusText = L("语音识别中断：\(err.localizedDescription)", "Speech recognition interrupted: \(err.localizedDescription)")
+                        self.statusText = L("语音识别中断：\(errMessage)", "Speech recognition interrupted: \(errMessage)")
                     }
                 }
             }
@@ -149,8 +205,15 @@ public final class MacSpeechController {
     }
 
     private func cleanupAudioSession() {
+        if let obs = audioConfigChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            audioConfigChangeObserver = nil
+        }
         audioEngine?.stop()
-        audioEngine?.inputNode.removeTap(onBus: 0)
+        if hasInstalledAudioTap {
+            audioEngine?.inputNode.removeTap(onBus: 0)
+            hasInstalledAudioTap = false
+        }
         recognitionRequest?.endAudio()
         recognitionTask?.cancel()
         audioEngine = nil

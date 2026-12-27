@@ -7,8 +7,12 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.view.Display
 import android.view.View
+import android.view.ViewGroup
 import android.view.Window
 import android.view.WindowManager
+import android.widget.HorizontalScrollView
+import android.widget.PopupWindow
+import android.widget.ScrollView
 
 data class DisplayModeCandidate(
     val modeId: Int,
@@ -99,9 +103,34 @@ object DisplayRefreshRateHelper {
         )
     }
 
-    private fun applyHighFrameRateCategory(view: View?) {
+    fun applyHighFrameRate(view: View?) {
         if (Build.VERSION.SDK_INT >= 35 && view != null) {
             view.requestedFrameRate = View.REQUESTED_FRAME_RATE_CATEGORY_HIGH
+        }
+    }
+
+    fun applyHighFrameRateTree(root: View?) {
+        if (Build.VERSION.SDK_INT < 35 || root == null) return
+        applyHighFrameRate(root)
+        if (root !is ViewGroup) return
+        val stack = ArrayDeque<ViewGroup>()
+        stack.addLast(root)
+        while (stack.isNotEmpty()) {
+            val group = stack.removeLast()
+            for (i in 0 until group.childCount) {
+                val child = group.getChildAt(i) ?: continue
+                if (child is ScrollView ||
+                    child is HorizontalScrollView ||
+                    child.isScrollContainer ||
+                    child.javaClass.name.contains("ScrollView") ||
+                    child.javaClass.name.contains("RecyclerView")
+                ) {
+                    applyHighFrameRate(child)
+                }
+                if (child is ViewGroup) {
+                    stack.addLast(child)
+                }
+            }
         }
     }
 
@@ -120,8 +149,8 @@ object DisplayRefreshRateHelper {
                 }
             }
         }
-        applyHighFrameRateCategory(rootView)
-        applyHighFrameRateCategory(window?.peekDecorView())
+        applyHighFrameRateTree(rootView)
+        applyHighFrameRate(window?.peekDecorView())
     }
 
     fun applyPeakRefreshRate(context: Context, lp: WindowManager.LayoutParams, rootView: View? = null) {
@@ -130,7 +159,33 @@ object DisplayRefreshRateHelper {
             lp.preferredDisplayModeId = spec.modeId
             lp.preferredRefreshRate = spec.refreshRate
         }
-        applyHighFrameRateCategory(rootView)
+        applyHighFrameRateTree(rootView)
+    }
+
+    fun applyPeakRefreshRate(popupWindow: PopupWindow, context: Context, contentView: View? = null) {
+        val targetView = contentView ?: popupWindow.contentView
+        applyHighFrameRateTree(targetView)
+        val spec = resolveHighRefreshSpec(context) ?: return
+        val applyToPopupRoot = {
+            runCatching {
+                val root = targetView?.rootView ?: return@runCatching
+                applyHighFrameRate(root)
+                val lp = root.layoutParams as? WindowManager.LayoutParams ?: return@runCatching
+                if (lp.preferredDisplayModeId != spec.modeId || lp.preferredRefreshRate != spec.refreshRate) {
+                    lp.preferredDisplayModeId = spec.modeId
+                    lp.preferredRefreshRate = spec.refreshRate
+                    val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                    if (root.isAttachedToWindow) {
+                        wm?.updateViewLayout(root, lp)
+                    }
+                }
+            }
+        }
+        if (targetView?.isAttachedToWindow == true) {
+            applyToPopupRoot()
+        } else {
+            targetView?.post { applyToPopupRoot() }
+        }
     }
 
     private fun Context.findActivity(): Activity? {

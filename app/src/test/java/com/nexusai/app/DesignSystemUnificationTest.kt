@@ -4,6 +4,7 @@ import com.nexusai.app.core.AppTheme
 import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
+import com.nexusai.app.core.miloPressRippleColor
 import com.nexusai.app.model.ThemeMode
 import com.nexusai.app.model.UserBubblePreset
 import com.nexusai.app.state.AppStore
@@ -235,11 +236,12 @@ class DesignSystemUnificationTest {
         assertFalse("SettingsView must not use stock PopupWindow", settingsSrc.contains("PopupWindow"))
         assertTrue("SettingsView must use AnchoredPopover.show", settingsSrc.contains("AnchoredPopover.show"))
 
-        // 6. 1000x spring scaling in BotTabView & PrimaryBottomDockView (no 5% settle snap)
+        // 6. 1000x spring scaling in BotTabView; PrimaryBottomDockView snaps directly with zero spring trail
         val botTabSrc = File(root, "ui/bot/BotTabView.kt").readText()
         val dockSrc = File(root, "ui/components/PrimaryBottomDockView.kt").readText()
         assertTrue("BotTabView must scale LiquidSegmentedTabsView spring by SPRING_NORM_SCALE", botTabSrc.contains("MiloMotion.SPRING_NORM_SCALE"))
-        assertTrue("PrimaryBottomDockView must scale dock pillSpring by SPRING_NORM_SCALE", dockSrc.contains("MiloMotion.SPRING_NORM_SCALE"))
+        assertFalse("PrimaryBottomDockView must not glide active pill with ChoreographerSpringAnimator", dockSrc.contains("ChoreographerSpringAnimator"))
+        assertFalse("PrimaryBottomDockView must not animate press-scale jitter on dock icons", dockSrc.contains("applyPressScaleFeedback"))
 
         // 7. Smooth exit animations present in BotSheets, MiniProgramModalSheet, ForkSessionSheet, SessionTabView
         val botSheetsSrc = File(root, "ui/bot/BotSheets.kt").readText()
@@ -251,11 +253,243 @@ class DesignSystemUnificationTest {
         assertTrue("ForkSessionSheet must animate exit with SHEET_EXIT_MS", forkSheetSrc.contains("MiloMotion.SHEET_EXIT_MS"))
         assertTrue("SessionTabView scrollToBottomBtn must animate out smoothly", sessionTabSrc.contains("scrollToBottomHiding"))
 
+        // 7b. Scroll-to-bottom floating arrow must be horizontally centered in both Chat and Bot chat views
+        val botChatDetailSrc = File(root, "ui/bot/BotChatDetailView.kt").readText()
+        val scrollBtnCenterRegex = Regex(
+            """addView\(\s*scrollToBottomBtn\s*,\s*LayoutParams\(\s*dp\([^)]+\)\s*,\s*dp\([^)]+\)\s*,\s*Gravity\.BOTTOM\s+or\s+Gravity\.CENTER_HORIZONTAL\s*\)""",
+            RegexOption.DOT_MATCHES_ALL,
+        )
+        assertTrue(
+            "SessionTabView scrollToBottomBtn must be centered horizontally",
+            scrollBtnCenterRegex.containsMatchIn(sessionTabSrc),
+        )
+        assertTrue(
+            "BotChatDetailView scrollToBottomBtn must be centered horizontally (not Gravity.END)",
+            scrollBtnCenterRegex.containsMatchIn(botChatDetailSrc),
+        )
+
         // 8. Typography floor >= 11sp across ui/ and core/
         val subElevenRegex = Regex("""(?:textSize\s*=\s*|COMPLEX_UNIT_SP,\s*)(?:9|10)(?:\.[0-9]+)?f""")
         val subElevenViolations = uiAndCore
             .filter { subElevenRegex.containsMatchIn(it.readText()) }
             .map { it.name }
         assertTrue("Sub-11sp visible textSize literals found in: $subElevenViolations", subElevenViolations.isEmpty())
+
+        // 9. ModelSelectorSheet & AnchoredPopover lock 120Hz spring height morph, sliding pill, dark-mode track contrast, and PopupWindow pre-draw sync
+        val modelSheetSrc = File(root, "ui/chat/ModelSelectorSheet.kt").readText()
+        val popoverSrc = File(root, "ui/components/AnchoredPopover.kt").readText()
+        assertTrue("ModelSelectorSheet must use SlidingSegmentedBar with SPRING_NORM_SCALE", modelSheetSrc.contains("SlidingSegmentedBar") && modelSheetSrc.contains("MiloMotion.SPRING_NORM_SCALE"))
+        assertTrue("ModelSelectorSheet must use AnimatedModelListCard with SPRING_SHEET_STIFFNESS", modelSheetSrc.contains("AnimatedModelListCard") && modelSheetSrc.contains("MiloMotion.SPRING_SHEET_STIFFNESS"))
+        assertTrue("ModelSelectorSheet must stop springs in onDetachedFromWindow", modelSheetSrc.contains("heightSpring.stop()") && modelSheetSrc.contains("pillSpring.stop()"))
+        assertTrue("ModelSelectorSheet must provide dark-mode recessed track contrast on bgSurface", modelSheetSrc.contains("fillColor = p.bgChat"))
+        assertTrue("AnchoredPopover must sync anchors on popup stage ViewTreeObserver to prevent 1-frame height-morph detachment", popoverSrc.contains("stagePreDrawListener") && popoverSrc.contains("stage.viewTreeObserver.addOnPreDrawListener"))
+
+        // 10. Zero business bottom sheets across Android UI (pushed full-screen horizontal pages + centered 24dp monochrome modals)
+        val liveBrowserSrc = File(root, "ui/bot/LiveBrowserTakeoverSheet.kt").readText()
+        val topRoundedViolations = uiAndCore
+            .filter { it.name != "UiKit.kt" && it.readText().contains("topRoundedBg(") }
+            .map { it.name }
+        assertTrue("Forbidden bottom-sheet topRoundedBg found in: $topRoundedViolations", topRoundedViolations.isEmpty())
+        assertTrue("BotSheets must use full-screen right-to-left showPushedPageDialog", botSheetsSrc.contains("private fun showPushedPageDialog("))
+        assertTrue("BotSheets must use centered showCenteredModalCard", botSheetsSrc.contains("private fun showCenteredModalCard("))
+        assertFalse("BotSheets must not use bottom-sliding Gravity.BOTTOM", botSheetsSrc.contains("Gravity.BOTTOM"))
+        assertFalse("ForkSessionSheet must use centered modal instead of Gravity.BOTTOM", forkSheetSrc.contains("Gravity.BOTTOM"))
+        assertTrue("MiniProgramModalSheet must push horizontally with translationX", miniModalSrc.contains("sheetCard.translationX"))
+        assertFalse("MiniProgramModalSheet must not anchor at Gravity.BOTTOM", miniModalSrc.contains("Gravity.BOTTOM"))
+        assertFalse("LiveBrowserTakeoverSheet modals must not use MiloRadius.SHEET bottom cards", liveBrowserSrc.contains("MiloRadius.SHEET"))
+
+        // 11. Bottom fade scrims must be 100% opaque below anchor (zero text ghosting under floating composer)
+        //     and BotChatDetailView must resync bottomScrim inside applyMorphProgress.
+        val botDetailSrc = File(root, "ui/bot/BotChatDetailView.kt").readText()
+        val drawerSrc = File(root, "ui/chat/SessionDrawerView.kt").readText()
+        val globalSearchSrc = File(root, "ui/components/GlobalSearchOverlayView.kt").readText()
+        val mainActivitySrc = File(root, "MainActivity.kt").readText()
+        assertTrue("BotChatDetailView bottomScrim must clamp to full opacity (maxAlpha = 1f)", botDetailSrc.contains("bottomScrim = BottomFadeScrimView(context).apply {\n        isClickable = false\n        isFocusable = false\n        maxAlpha = 1f"))
+        assertTrue("BotChatDetailView applyMorphProgress must sync bottom scrim immediately after updating collapsedTopInsetPx", botDetailSrc.contains("syncComposerOverlayTranslations()\n        syncScrollToBottomButtonPosition()"))
+        assertTrue("SessionTabView bottomScrimView must clamp to full opacity (maxAlpha = 1f)", sessionTabSrc.contains("bottomScrimView = BottomFadeScrimView(context).apply {\n        isClickable = false\n        isFocusable = false\n        maxAlpha = 1f"))
+        assertTrue("PanelTabView bottomFadeScrim must clamp to full opacity (maxAlpha = 1f)", panelSrc.contains("featherHeightDp = 36f\n        maxAlpha = 1f"))
+        assertTrue("SessionDrawerView drawerBottomScrimView must clamp to full opacity (maxAlpha = 1f)", drawerSrc.contains("featherHeightDp = 46f\n        maxAlpha = 1f"))
+        assertTrue("GlobalSearchOverlayView bottomScrim must clamp to full opacity (maxAlpha = 1f)", globalSearchSrc.contains("featherHeightDp = 32f\n        maxAlpha = 1f"))
+        assertTrue("MainActivity dockBottomScrimView must clamp to full opacity (maxAlpha = 1f)", mainActivitySrc.contains("featherHeightDp = 36f\n            maxAlpha = 1f"))
+    }
+
+    @Test
+    fun tactilePressRippleShadingContractAndCoverageGate() {
+        // 1. Pure-neutral monochrome ripple & selection veil tint tokens (R == G == B, zero blue/slate cast)
+        assertEquals(0x2B0D0D0D, MiloMotion.PRESS_RIPPLE_LIGHT)
+        assertEquals(0x34FFFFFF, MiloMotion.PRESS_RIPPLE_DARK)
+        assertEquals(0x240D0D0D, MiloMotion.PRESS_SELECTION_LIGHT)
+        assertEquals(0x29FFFFFF, MiloMotion.PRESS_SELECTION_DARK)
+        assertEquals(MiloMotion.PRESS_RIPPLE_LIGHT, miloPressRippleColor(isDark = false, onDarkSurface = false))
+        assertEquals(MiloMotion.PRESS_RIPPLE_DARK, miloPressRippleColor(isDark = true, onDarkSurface = false))
+        assertEquals(MiloMotion.PRESS_RIPPLE_DARK, miloPressRippleColor(isDark = false, onDarkSurface = true))
+
+        listOf(
+            MiloMotion.PRESS_RIPPLE_LIGHT,
+            MiloMotion.PRESS_RIPPLE_DARK,
+            MiloMotion.PRESS_SELECTION_LIGHT,
+            MiloMotion.PRESS_SELECTION_DARK,
+        ).forEach { argb ->
+            val r = (argb ushr 16) and 0xFF
+            val g = (argb ushr 8) and 0xFF
+            val b = argb and 0xFF
+            assertEquals("Press/selection color must stay pure neutral (R==G)", r, g)
+            assertEquals("Press/selection color must stay pure neutral (G==B)", g, b)
+        }
+
+        val root = resolveAppJavaRoot()
+        val requiredFiles = listOf(
+            "core/MiloMotion.kt",
+            "core/LiquidGlassDrawable.kt",
+            "ui/bot/BotTabView.kt",
+            "ui/bot/BotProfileView.kt",
+            "ui/bot/BotSheets.kt",
+            "ui/bot/BotChatDetailView.kt",
+            "ui/panel/PanelTabView.kt",
+            "ui/panel/PinnedFeatureWorkspaceView.kt",
+            "ui/chat/SettingsView.kt",
+            "ui/chat/SessionDrawerView.kt",
+            "ui/chat/SessionContextMenu.kt",
+            "ui/chat/SessionTabView.kt",
+            "ui/chat/ProjectsHubView.kt",
+            "ui/chat/ProjectOverviewSection.kt",
+            "ui/chat/ScheduledTasksView.kt",
+            "ui/chat/ModelSelectorSheet.kt",
+            "ui/chat/ComposerPlusSheet.kt",
+            "ui/chat/ContextWindowSheet.kt",
+            "ui/chat/ForkSessionSheet.kt",
+            "ui/components/GlobalSearchOverlayView.kt",
+            "ui/components/MonochromeDialog.kt",
+            "ui/miniprogram/MiniProgramModalSheet.kt",
+        )
+        requiredFiles.forEach { rel ->
+            val src = File(root, rel).readText()
+            assertTrue(
+                "$rel must wire hardware-accelerated monochrome press ripple feedback",
+                src.contains("applyPressFeedback(") || src.contains("applyPressFeedbackPx("),
+            )
+        }
+        val dockNoRippleSrc = File(root, "ui/components/PrimaryBottomDockView.kt").readText()
+        assertFalse(
+            "PrimaryBottomDockView must omit lingering foreground ripple smear so dock icons snap directly",
+            dockNoRippleSrc.contains("applyPressFeedback("),
+        )
+
+        // 2. Long-pressable rows must forward touch hotspot + pressed state so RippleDrawable animates
+        val ctxMenuSrc = File(root, "ui/chat/SessionContextMenu.kt").readText()
+        assertTrue("attachRowLongPress must drive drawableHotspotChanged", ctxMenuSrc.contains("v.drawableHotspotChanged(ev.x, ev.y)"))
+        assertTrue("attachRowLongPress must toggle v.isPressed", ctxMenuSrc.contains("v.isPressed = true") && ctxMenuSrc.contains("v.isPressed = false"))
+
+        // 3. Settings & BotProfile rounded cards must clip row ripples cleanly to card corners
+        val settingsSrc = File(root, "ui/chat/SettingsView.kt").readText()
+        assertTrue("SettingsView.makeCard must set clipToOutline = true", settingsSrc.contains("clipToOutline = true"))
+        val botProfileSrc = File(root, "ui/bot/BotProfileView.kt").readText()
+        assertTrue("BotProfileView.makeGroupedCard must set clipToOutline = true", botProfileSrc.contains("clipToOutline = true"))
+
+        // 4. Panel Bento cards must pair bounded 20dp ripple shading with setPressed micro-scale
+        val panelSrc = File(root, "ui/panel/PanelTabView.kt").readText()
+        assertTrue("DraggableTileCard must apply 20dp ripple feedback", panelSrc.contains("applyPressFeedback(p, cornerRadiusDp = 20f)"))
+        assertTrue("DraggableTileCard must override setPressed for micro-scale feedback", panelSrc.contains("override fun setPressed(pressed: Boolean)"))
+
+        // 5. iOS-Settings-grade persistent selection highlight with zero-latency onset & pop-synchronized psychology timing
+        assertEquals(55L, MiloMotion.SELECTION_POP_HOLD_MS)
+        assertEquals(225L, MiloMotion.SELECTION_FADE_OUT_MS)
+        assertEquals(170L, MiloMotion.SELECTION_INTERACTIVE_FADE_OUT_MS)
+        assertEquals(140L, MiloMotion.SELECTION_FALLBACK_FADE_OUT_MS)
+        assertEquals(1f, MiloMotion.selectionAlphaForCoverFraction(1f), 0.001f)
+        assertEquals(0.898f, MiloMotion.selectionAlphaForCoverFraction(0.90f), 0.01f)
+        assertEquals(0.490f, MiloMotion.selectionAlphaForCoverFraction(0.50f), 0.01f)
+        assertEquals(0.235f, MiloMotion.selectionAlphaForCoverFraction(0.25f), 0.01f)
+        assertEquals(0f, MiloMotion.selectionAlphaForCoverFraction(0.02f), 0.0001f)
+        assertEquals(0f, MiloMotion.selectionAlphaForCoverFraction(0f), 0.0001f)
+        assertFalse("SettingsView ScrollView must keep native TAP_TIMEOUT so quick taps never show frozen shadow before push", settingsSrc.contains("shouldDelayChildPressedState(): Boolean = false"))
+        assertFalse("PanelTabView ScrollView must keep native TAP_TIMEOUT so quick taps never show frozen shadow before push", panelSrc.contains("shouldDelayChildPressedState(): Boolean = false"))
+        assertFalse("BotProfileView ScrollViews must keep native TAP_TIMEOUT so quick taps never show frozen shadow before push", botProfileSrc.contains("shouldDelayChildPressedState(): Boolean = false"))
+        val motionSrc = File(root, "core/MiloMotion.kt").readText()
+        assertTrue("MiloMotion must expose latchPressSelection()", motionSrc.contains("fun View.latchPressSelection()"))
+        assertTrue("MiloMotion must expose setPressSelectionFraction()", motionSrc.contains("fun View.setPressSelectionFraction("))
+        assertTrue("MiloMotion must expose selectionAlphaForCoverFraction()", motionSrc.contains("fun selectionAlphaForCoverFraction("))
+        assertTrue("MiloMotion must expose fadeOutPressSelection()", motionSrc.contains("fun View.fadeOutPressSelection("))
+        assertTrue("SettingsView must scrub & clear latched nav rows 1:1 with pop depth", settingsSrc.contains("latchPressSelection()") && settingsSrc.contains("fun setLatchedSelectionProgress("))
+        val botTabSrc = File(root, "ui/bot/BotTabView.kt").readText()
+        assertTrue("BotTabView must scrub & clear tapped conversation/contact rows 1:1 with pop progress", botTabSrc.contains("root.latchPressSelection()") && botTabSrc.contains("fun setLatchedSelectionProgress("))
+        assertTrue("PanelTabView must scrub & clear tapped Bento cards 1:1 with pop progress", panelSrc.contains("card.latchPressSelection()") && panelSrc.contains("fun setLatchedSelectionProgress("))
+        val mainSrc = File(root, "MainActivity.kt").readText()
+        assertTrue(
+            "MainActivity must scrub latched selections 1:1 with live 120Hz pop/predictive-back progress",
+            mainSrc.contains("botTabView.setLatchedSelectionProgress(effP)") &&
+                mainSrc.contains("panelTabView.setLatchedSelectionProgress(effP)") &&
+                mainSrc.contains("botTabView.clearLatchedSelection()"),
+        )
+        val sessionTabSrc = File(root, "ui/chat/SessionTabView.kt").readText()
+        assertTrue(
+            "SessionTabView must scrub Settings row selection 1:1 with live pop depth",
+            sessionTabSrc.contains("under.setLatchedSelectionProgress(d)") &&
+                sessionTabSrc.contains("viewForSettingsRoute(AppStore.settingsRoute).clearLatchedSelection()"),
+        )
+    }
+
+    @Test
+    fun scrollToBottomButtonCenteringAndZOrderPriorityGate() {
+        val root = resolveAppJavaRoot()
+        val sessionTabSrc = File(root, "ui/chat/SessionTabView.kt").readText()
+        val botDetailSrc = File(root, "ui/bot/BotChatDetailView.kt").readText()
+
+        assertTrue(
+            "BotChatDetailView scrollToBottomBtn must be centered horizontally (40dp) matching SessionTabView",
+            botDetailSrc.contains("scrollToBottomBtn,\n            LayoutParams(dp(40f), dp(40f), Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL)"),
+        )
+        assertFalse(
+            "BotChatDetailView scrollToBottomBtn must not be right-aligned with Gravity.END",
+            botDetailSrc.contains("LayoutParams(dp(38f), dp(38f), Gravity.BOTTOM or Gravity.END)"),
+        )
+        assertTrue(
+            "BotChatDetailView must elevate topChromeCol/bottomComposerWrap/trashDropWrap above scrollToBottomBtn",
+            botDetailSrc.contains("topChromeCol.translationZ = dpF(8f)") &&
+                botDetailSrc.contains("bottomComposerWrap.translationZ = dpF(6f)") &&
+                botDetailSrc.contains("trashDropWrap.translationZ = dpF(12f)"),
+        )
+        assertTrue(
+            "BotChatDetailView must suppress scrollToBottomBtn on active popovers, side-chat drag, and mention strip",
+            botDetailSrc.contains("isModelSheetOpen ||\n            isPlusPopoverOpen ||\n            dragSideChat != null ||\n            mentionStripScroll.visibility == View.VISIBLE"),
+        )
+        assertTrue(
+            "SessionTabView must elevate floatingTopBar/composerSubagentsTrackView/composerWrapper above scrollToBottomBtn",
+            sessionTabSrc.contains("floatingTopBar.translationZ = dpF(8f)") &&
+                sessionTabSrc.contains("composerSubagentsTrackView.translationZ = dpF(6f)") &&
+                sessionTabSrc.contains("composerWrapper.translationZ = dpF(6f)"),
+        )
+        assertTrue(
+            "SessionTabView must suppress scrollToBottomBtn on search/model/plus/subagents/slash overlays",
+            sessionTabSrc.contains("isInChatSearchOpen ||\n            isModelSheetOpen ||\n            isPlusSheetOpen"),
+        )
+
+        val scrollMathSrc = File(root, "ui/chat/ChatScrollMath.kt").readText()
+        val glassSrc = File(root, "core/LiquidGlassDrawable.kt").readText()
+        assertTrue(
+            "ChatScrollMath.scrollToBottomSmoothly must call recyclerView.stopScroll() so button taps strictly outrank active upward flings",
+            scrollMathSrc.contains("recyclerView.stopScroll()"),
+        )
+        assertTrue(
+            "LiquidGlassFrameLayout must expose onTouchDownPriority for floating priority controls",
+            glassSrc.contains("var onTouchDownPriority: (() -> Unit)? = null"),
+        )
+        assertTrue(
+            "SessionTabView scrollToBottomBtn must disallow ancestor interception and stop active settling fling on ACTION_DOWN",
+            sessionTabSrc.contains("scrollToBottomBtn.onTouchDownPriority =") &&
+                sessionTabSrc.contains("scrollToBottomBtn.parent?.requestDisallowInterceptTouchEvent(true)") &&
+                sessionTabSrc.contains("recyclerView.scrollState == RecyclerView.SCROLL_STATE_SETTLING"),
+        )
+        assertTrue(
+            "BotChatDetailView scrollToBottomBtn must disallow ancestor interception and stop active settling fling on ACTION_DOWN",
+            botDetailSrc.contains("scrollToBottomBtn.onTouchDownPriority =") &&
+                botDetailSrc.contains("scrollToBottomBtn.parent?.requestDisallowInterceptTouchEvent(true)") &&
+                botDetailSrc.contains("recyclerView.scrollState == RecyclerView.SCROLL_STATE_SETTLING"),
+        )
+        assertTrue(
+            "SessionTabView and BotChatDetailView anchored PreDraw pins must not interrupt an active user smooth scroll to bottom",
+            sessionTabSrc.contains("recyclerView.layoutManager?.isSmoothScrolling != true") &&
+                botDetailSrc.contains("recyclerView.layoutManager?.isSmoothScrolling != true"),
+        )
     }
 }

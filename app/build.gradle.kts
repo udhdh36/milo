@@ -13,8 +13,8 @@ android {
         applicationId = "com.nexusai.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 81
-        versionName = "2.35.10"
+        versionCode = 92
+        versionName = "2.35.21"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")
@@ -85,6 +85,12 @@ android {
         warningsAsErrors = false
         checkReleaseBuilds = true
     }
+
+    sourceSets {
+        getByName("main") {
+            jniLibs.srcDir(layout.buildDirectory.dir("generated/tsnet-jniLibs"))
+        }
+    }
 }
 
 dependencies {
@@ -100,13 +106,94 @@ dependencies {
 }
 
 val hostJniOutDir = layout.buildDirectory.dir("host-jni")
+val tsnetJniOutDir = layout.buildDirectory.dir("generated/tsnet-jniLibs")
+val tsnetOmitTags = "milotsnet_jni,ts_omit_aws,ts_omit_bird,ts_omit_completion,ts_omit_dbus,ts_omit_drive,ts_omit_kube,ts_omit_logtail,ts_omit_ssh,ts_omit_synology,ts_omit_systray,ts_omit_taildrop,ts_omit_tpm,ts_omit_wakeonlan,ts_omit_webclient"
+
+fun findGoBinary(): String {
+    val envGo = System.getenv("GO_BIN")?.takeIf { it.isNotBlank() && File(it).canExecute() }
+    if (envGo != null) return envGo
+    val pathDirs = System.getenv("PATH").orEmpty().split(File.pathSeparator)
+    for (dir in pathDirs + listOf("/opt/homebrew/bin", "/usr/local/go/bin", "/usr/local/bin")) {
+        if (dir.isBlank()) continue
+        val cand = File(dir, "go")
+        if (cand.isFile && cand.canExecute()) return cand.absolutePath
+    }
+    throw GradleException("Go toolchain not found for building embedded Tailscale (libmilotsnet)")
+}
+
+val buildAndroidTsnetJni by tasks.registering {
+    val daemonDir = rootProject.file("daemon")
+    inputs.files(
+        File(daemonDir, "go.mod"),
+        File(daemonDir, "go.sum"),
+        fileTree(File(daemonDir, "internal/tsnetembed")),
+        fileTree(File(daemonDir, "cmd/milotsnet")),
+    )
+    outputs.dir(tsnetJniOutDir)
+    doLast {
+        val goBin = findGoBinary()
+        val ndkRoot = android.ndkDirectory
+        val prebuiltRoot = File(ndkRoot, "toolchains/llvm/prebuilt")
+            .listFiles()
+            ?.firstOrNull { File(it, "bin").isDirectory }
+            ?: throw GradleException("Android NDK LLVM toolchain not found under $ndkRoot")
+        val binDir = File(prebuiltRoot, "bin")
+        val outBase = tsnetJniOutDir.get().asFile
+
+        val targets = listOf(
+            Triple("arm64-v8a", "arm64", File(binDir, "aarch64-linux-android26-clang")),
+            Triple("x86_64", "amd64", File(binDir, "x86_64-linux-android26-clang")),
+        )
+        for ((abi, goArch, clangBin) in targets) {
+            if (!clangBin.canExecute()) {
+                throw GradleException("Missing NDK clang compiler for $abi: ${clangBin.absolutePath}")
+            }
+            val abiDir = File(outBase, abi).apply { mkdirs() }
+            val outSo = File(abiDir, "libmilotsnet.so")
+            val pb = ProcessBuilder(
+                goBin,
+                "build",
+                "-tags", tsnetOmitTags,
+                "-buildmode=c-shared",
+                "-trimpath",
+                "-ldflags=-s -w",
+                "-o", outSo.absolutePath,
+                "./cmd/milotsnet",
+            ).directory(daemonDir).redirectErrorStream(true)
+            pb.environment()["CGO_ENABLED"] = "1"
+            pb.environment()["GOOS"] = "android"
+            pb.environment()["GOARCH"] = goArch
+            pb.environment()["CC"] = clangBin.absolutePath
+            pb.environment()["CGO_LDFLAGS"] = "-Wl,-z,max-page-size=16384"
+            val proc = pb.start()
+            val log = proc.inputStream.bufferedReader().readText()
+            val exitCode = proc.waitFor()
+            File(abiDir, "libmilotsnet.h").delete()
+            if (exitCode != 0) {
+                throw GradleException("Failed to build libmilotsnet.so for $abi (exit $exitCode):\n$log")
+            }
+        }
+    }
+}
+
+tasks.matching {
+    (it.name.startsWith("merge") && it.name.endsWith("JniLibFolders")) ||
+        (it.name.startsWith("merge") && it.name.endsWith("NativeLibs"))
+}.configureEach {
+    dependsOn(buildAndroidTsnetJni)
+}
 
 val buildHostUiPhysics by tasks.registering {
     val cppDir = file("src/main/cpp")
+    val daemonDir = rootProject.file("daemon")
     inputs.files(
         file("src/main/cpp/ui_physics_engine.cpp"),
         file("src/main/cpp/milo_native_core.cpp"),
         file("src/main/cpp/milo_native.h"),
+        File(daemonDir, "go.mod"),
+        File(daemonDir, "go.sum"),
+        fileTree(File(daemonDir, "internal/tsnetembed")),
+        fileTree(File(daemonDir, "cmd/milotsnet")),
     )
     outputs.dir(hostJniOutDir)
     doLast {
@@ -142,6 +229,30 @@ val buildHostUiPhysics by tasks.registering {
         val code = proc.waitFor()
         if (code != 0) {
             throw GradleException("Failed to build host JNI libuiphysics (exit $code):\n$output")
+        }
+
+        val goBin = runCatching { findGoBinary() }.getOrNull()
+        if (goBin != null) {
+            val tsLibFile = File(outDir, if (isMac) "libmilotsnet.dylib" else "libmilotsnet.so")
+            val tsPb = ProcessBuilder(
+                goBin,
+                "build",
+                "-tags", tsnetOmitTags,
+                "-buildmode=c-shared",
+                "-trimpath",
+                "-ldflags=-s -w",
+                "-o", tsLibFile.absolutePath,
+                "./cmd/milotsnet",
+            ).directory(daemonDir).redirectErrorStream(true)
+            tsPb.environment()["CGO_ENABLED"] = "1"
+            tsPb.environment()["CGO_CFLAGS"] = "-I${includeDir.absolutePath} -I${platformInclude.absolutePath}"
+            val tsProc = tsPb.start()
+            val tsOut = tsProc.inputStream.bufferedReader().readText()
+            val tsCode = tsProc.waitFor()
+            File(outDir, "libmilotsnet.h").delete()
+            if (tsCode != 0) {
+                throw GradleException("Failed to build host JNI libmilotsnet (exit $tsCode):\n$tsOut")
+            }
         }
     }
 }

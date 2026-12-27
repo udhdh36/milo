@@ -14,6 +14,8 @@ import com.nexusai.app.model.BotSideChat
 import com.nexusai.app.model.ChatSession
 import com.nexusai.app.model.ConnectedDevice
 import com.nexusai.app.model.HostOsKind
+import com.nexusai.app.core.AppIcon
+import com.nexusai.app.model.MiniProgramItem
 import com.nexusai.app.runtime.MiloWireCodec
 import com.nexusai.app.runtime.WireDeltaPayload
 import com.nexusai.app.runtime.WireSnapshotPayload
@@ -117,6 +119,7 @@ class BotUnreadAndDraftRegressionTest {
         val origDevices = AppStore.connectedDevices.toList()
         val origDock = AppStore.activeDockId
         val origShowOther = AppStore.showOtherDevices
+        val origConnected = AppStore.isRemoteConnected
         val origObserver = AppStore.remoteRpcObserverForTest
         val rpcs = mutableListOf<Pair<String, JSONObject>>()
         try {
@@ -126,6 +129,8 @@ class BotUnreadAndDraftRegressionTest {
             block(rpcs)
         } finally {
             AppStore.remoteRpcObserverForTest = origObserver
+            AppStore.clearHostWorkspaceCacheForTests()
+            AppStore.isRemoteConnected = origConnected
             AppStore.clearBotReadWatermarksForTests()
             AppStore.bots.clear()
             AppStore.bots.addAll(origBots)
@@ -443,5 +448,194 @@ class BotUnreadAndDraftRegressionTest {
                     it.second.optBoolean("clearAllScopes")
             },
         )
+    }
+
+    @Test
+    fun returningFromBackgroundProfileOrMiniProgramAndNavigatingBackNeverLeavesUnread() = withIsolatedAppStore { rpcs ->
+        val bot = makeBot()
+        val convId = "bconv_fg_return_back"
+        val baseConv = BotConversation(
+            id = convId,
+            botId = bot.id,
+            title = bot.name,
+            kind = BotConvKind.DIRECT,
+            hostId = bot.hostId,
+            unreadCount = 0,
+            lastTime = "14:00",
+            readSeq = 1L,
+            messages = mutableListOf(
+                BotChatBubble(id = "u1", isFromUser = true, text = "帮我查日志", timestamp = "14:00", deliveryStatus = BotDeliveryStatus.READ, createdAtMs = 1000L),
+            ),
+        )
+        AppStore.applyRemoteSnapshot(makeSnapshot(rev = 1, bots = listOf(bot), botConversations = listOf(baseConv)))
+
+        // 1. User opens bot chat, backgrounds app while waiting, bot replies -> unread=1 while away.
+        AppStore.openBotConversation(convId)
+        AppStore.setAppForeground(false)
+        val bgReply = baseConv.copy(
+            unreadCount = 1,
+            readSeq = 2L,
+            lastReadBubbleId = "u1",
+            messages = (baseConv.messages + BotChatBubble(
+                id = "a1_bg",
+                isFromUser = false,
+                text = "日志查完了，一切正常。",
+                timestamp = "14:01",
+                deliveryStatus = BotDeliveryStatus.REPLIED,
+                createdAtMs = 2000L,
+            )).toMutableList(),
+        )
+        AppStore.applyRemoteDelta(makeDelta(rev = 2, botConv = bgReply))
+        assertEquals(1, AppStore.botConversations.first { it.id == convId }.unreadCount)
+
+        // Returning to foreground inside the open bot chat clears unread immediately & sends markRead.
+        rpcs.clear()
+        AppStore.setAppForeground(true)
+        assertEquals(0, AppStore.botConversations.first { it.id == convId }.unreadCount)
+        assertTrue(rpcs.any { it.first == "botConv.markRead" && it.second.optString("conversationId") == convId })
+
+        // Navigating back to the Bot list keeps unread=0 and dock badge=0.
+        assertTrue(AppStore.navigateBackInBotStack())
+        assertEquals(0, AppStore.botConversations.first { it.id == convId }.unreadCount)
+        assertEquals(0, AppStore.dockItems.first { it.id == AppStore.CORE_BOT_ID }.badgeCount)
+
+        // 2. Open bot chat -> open BotProfile -> reply arrives while on profile -> back to chat clears unread -> back to list stays 0.
+        AppStore.openBotConversation(convId)
+        AppStore.openBotProfile(bot.id, fromChat = true)
+        val profReply = bgReply.copy(
+            unreadCount = 1,
+            readSeq = 3L,
+            lastReadBubbleId = "a1_bg",
+            messages = (bgReply.messages + BotChatBubble(
+                id = "a2_prof",
+                isFromUser = false,
+                text = "第二条回复。",
+                timestamp = "14:02",
+                deliveryStatus = BotDeliveryStatus.REPLIED,
+                createdAtMs = 3000L,
+            )).toMutableList(),
+        )
+        AppStore.applyRemoteDelta(makeDelta(rev = 3, botConv = profReply))
+        assertEquals(1, AppStore.botConversations.first { it.id == convId }.unreadCount)
+
+        rpcs.clear()
+        assertTrue(AppStore.navigateBackInBotStack()) // pop profile -> reveal chat
+        assertEquals(0, AppStore.botConversations.first { it.id == convId }.unreadCount)
+        assertTrue(rpcs.any { it.first == "botConv.markRead" && it.second.optString("conversationId") == convId })
+        assertTrue(AppStore.navigateBackInBotStack()) // pop chat -> back to list
+        assertEquals(0, AppStore.botConversations.first { it.id == convId }.unreadCount)
+
+        // 3. Open bot chat -> open MiniProgram -> reply arrives -> closeMiniProgram clears unread -> back stays 0.
+        AppStore.openBotConversation(convId)
+        AppStore.openMiniProgram(
+            MiniProgramItem(
+                id = "mp_test",
+                name = "测试小程序",
+                category = "工具",
+                summary = "调试",
+                icon = AppIcon.BOT,
+                accentColor = 0xFF3B82F6.toInt(),
+            ),
+        )
+        val mpReply = profReply.copy(
+            unreadCount = 1,
+            readSeq = 4L,
+            lastReadBubbleId = "a2_prof",
+            messages = (profReply.messages + BotChatBubble(
+                id = "a3_mp",
+                isFromUser = false,
+                text = "小程序期间的回复。",
+                timestamp = "14:03",
+                deliveryStatus = BotDeliveryStatus.REPLIED,
+                createdAtMs = 4000L,
+            )).toMutableList(),
+        )
+        AppStore.applyRemoteDelta(makeDelta(rev = 4, botConv = mpReply))
+        assertEquals(1, AppStore.botConversations.first { it.id == convId }.unreadCount)
+
+        rpcs.clear()
+        AppStore.closeMiniProgram()
+        assertEquals(0, AppStore.botConversations.first { it.id == convId }.unreadCount)
+        assertTrue(rpcs.any { it.first == "botConv.markRead" && it.second.optString("conversationId") == convId })
+        assertTrue(AppStore.navigateBackInBotStack())
+        assertEquals(0, AppStore.botConversations.first { it.id == convId }.unreadCount)
+    }
+
+    @Test
+    fun foregroundReadKeepsPendingMarkReadUntilServerConfirmsZeroSoBackNavNeverResurrectsUnread() = withIsolatedAppStore { rpcs ->
+        val bot = makeBot()
+        val convId = "bconv_pending_mark_read_race"
+        val initial = BotConversation(
+            id = convId,
+            botId = bot.id,
+            title = bot.name,
+            kind = BotConvKind.DIRECT,
+            hostId = bot.hostId,
+            unreadCount = 0,
+            lastTime = "15:00",
+            readSeq = 10L,
+            messages = mutableListOf(
+                BotChatBubble(id = "u1", isFromUser = true, text = "你好", timestamp = "15:00", deliveryStatus = BotDeliveryStatus.READ, createdAtMs = 1000L),
+            ),
+        )
+        AppStore.applyRemoteSnapshot(makeSnapshot(rev = 1, bots = listOf(bot), botConversations = listOf(initial)))
+        AppStore.openBotConversation(convId)
+
+        // 1. Reply finishes while user is actively viewing the bot in foreground -> cleared locally & markRead sent.
+        rpcs.clear()
+        val fgReply = initial.copy(
+            unreadCount = 1,
+            readSeq = 11L,
+            lastReadBubbleId = "u1",
+            messages = (initial.messages + BotChatBubble(
+                id = "a1_done",
+                isFromUser = false,
+                text = "你好！已经处理好了。",
+                timestamp = "15:01",
+                deliveryStatus = BotDeliveryStatus.REPLIED,
+                createdAtMs = 2000L,
+            )).toMutableList(),
+        )
+        AppStore.applyRemoteDelta(makeDelta(rev = 2, botConv = fgReply))
+        assertEquals(0, AppStore.botConversations.first { it.id == convId }.unreadCount)
+        assertTrue(rpcs.any { it.first == "botConv.markRead" && it.second.optString("conversationId") == convId })
+
+        // 2. User immediately navigates back to the Bot list BEFORE daemon processes markRead.
+        assertTrue(AppStore.navigateBackInBotStack())
+        assertEquals(0, AppStore.botConversations.first { it.id == convId }.unreadCount)
+
+        // 3. Before daemon ACK lands, a reconnect snapshot / in-flight delta arrives with unreadCount=1 for the SAME bubble
+        //    even with bumped readSeq & empty lastReadBubbleId -> pendingMarkRead MUST still suppress it!
+        rpcs.clear()
+        val inFlightRace = fgReply.copy(
+            unreadCount = 1,
+            readSeq = 12L,
+            lastReadBubbleId = "",
+            messages = fgReply.messages.toMutableList(),
+        )
+        AppStore.applyRemoteSnapshot(makeSnapshot(rev = 3, bots = listOf(bot), botConversations = listOf(inFlightRace)))
+        assertEquals(
+            "In-flight snapshot before daemon confirms markRead must NOT resurrect unread badge on Bot list",
+            0,
+            AppStore.botConversations.first { it.id == convId }.unreadCount,
+        )
+        assertTrue(rpcs.any { it.first == "botConv.markRead" && it.second.optString("conversationId") == convId })
+
+        // 4. Daemon confirms unreadCount=0 -> clears pendingMarkRead; later explicit remote mark-unread works normally!
+        val serverAck = fgReply.copy(
+            unreadCount = 0,
+            readSeq = 13L,
+            lastReadBubbleId = "a1_done",
+            messages = fgReply.messages.toMutableList(),
+        )
+        AppStore.applyRemoteDelta(makeDelta(rev = 4, botConv = serverAck))
+        val explicitManualUnread = serverAck.copy(
+            unreadCount = 1,
+            readSeq = 14L,
+            lastReadBubbleId = "",
+            messages = fgReply.messages.toMutableList(),
+        )
+        AppStore.applyRemoteDelta(makeDelta(rev = 5, botConv = explicitManualUnread))
+        assertEquals(1, AppStore.botConversations.first { it.id == convId }.unreadCount)
     }
 }

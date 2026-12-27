@@ -5,7 +5,6 @@ import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.RectF
 import android.view.Gravity
-import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -15,12 +14,10 @@ import com.nexusai.app.core.ActivityStatusView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.BotAvatarDrawable
-import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.setMiloLongClickListener
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
-import com.nexusai.app.core.MiloMotion
-import com.nexusai.app.core.applyPressScaleFeedback
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.roundedBg
@@ -30,10 +27,7 @@ import com.nexusai.app.model.DockBarItem
 import com.nexusai.app.model.DockItemKind
 import com.nexusai.app.model.ensureReadableAccentArgb
 import com.nexusai.app.state.AppStore
-import kotlin.math.PI
-import kotlin.math.floor
 import kotlin.math.min
-import kotlin.math.sin
 
 internal data class BorderlessDockPillGeometry(
     val leftPx: Float,
@@ -60,6 +54,15 @@ internal object BorderlessDockMath {
     const val COMPOSER_COLLAPSED_RADIUS_DP = 24f
     const val COMPOSER_EXPANDED_MIN_HEIGHT_DP = 90f
     const val COMPOSER_TO_DOCK_PILL_GAP_DP = 10f
+
+    // Reserve input padding and the action row before fitting lines above a landscape IME.
+    fun composerLineLimit(usableHeightPx: Int, fixedChromePx: Int, lineHeightPx: Int): Int =
+        ((usableHeightPx - fixedChromePx) / lineHeightPx.coerceAtLeast(1)).coerceIn(1, 5)
+
+    fun composerOverlapsHeader(
+        imeOpen: Boolean, viewportHeight: Int, bottomOffset: Float, composerHeight: Int, headerBottom: Int,
+    ): Boolean = imeOpen && viewportHeight > 0 && viewportHeight - bottomOffset - composerHeight < headerBottom
+
 
     /**
      * Vertical lift (in px) applied to PrimaryBottomDockView above the bottom screen edge.
@@ -100,11 +103,11 @@ internal object BorderlessDockMath {
     }
 
     /**
-     * Computes the centered, borderless active pill span with subtle kinetic horizontal
-     * stretch while gliding across slots at 120Hz.
+     * Computes the centered, borderless active pill span for the selected slot
+     * directly at rest width (zero mid-flight gliding or horizontal stretch).
      */
     fun computeActivePillGeometry(
-        progress: Float,
+        activeIndex: Int,
         trackWidthPx: Float,
         itemCount: Int,
         maxPillWidthPx: Float,
@@ -113,25 +116,21 @@ internal object BorderlessDockMath {
         val safeCount = itemCount.coerceAtLeast(1)
         val safeTrack = trackWidthPx.coerceAtLeast(1f)
         val slotW = safeTrack / safeCount.toFloat()
-        val clamped = progress.coerceIn(0f, (safeCount - 1).toFloat())
-        val baseIdx = floor(clamped)
-        val frac = (clamped - baseIdx).coerceIn(0f, 1f)
-        val stretch = sin(PI.toFloat() * frac)
+        val clampedIdx = activeIndex.coerceIn(0, safeCount - 1)
 
-        val basePillW = min(
+        val pillW = min(
             (slotW - slotInsetPx * 2f).coerceAtLeast(slotW * 0.56f),
             maxPillWidthPx,
-        ).coerceAtLeast(1f)
-        val extraW = min(basePillW * 0.18f, slotW * 0.22f) * stretch
-        val pillW = (basePillW + extraW).coerceAtMost(safeTrack)
-        val centerX = (clamped + 0.5f) * slotW
+        ).coerceIn(1f, safeTrack)
+        val centerX = (clampedIdx + 0.5f) * slotW
         val left = (centerX - pillW * 0.5f).coerceIn(0f, (safeTrack - pillW).coerceAtLeast(0f))
         return BorderlessDockPillGeometry(leftPx = left, widthPx = pillW)
     }
 }
 
 /**
- * Borderless ChatGPT-inspired bottom navigation dock with 120Hz spring-gliding active pill
+ * Borderless ChatGPT-inspired bottom navigation dock with instant direct active-pill selection
+ * (zero gliding/stretching trail, zero icon scale jitter, zero lingering ripple smear)
  * and full Tibo drag-and-drop pinning support.
  */
 class PrimaryBottomDockView(
@@ -144,9 +143,7 @@ class PrimaryBottomDockView(
     private var lastRenderedHoverSlot: Int = -2
     private var lastRenderedItemIds: List<String> = emptyList()
     private var lastRenderedIsDark: Boolean? = null
-    private var lastActiveIndex: Int = 0
-    private var pillProgress: Float = 0f
-    private var hasInitializedPill: Boolean = false
+    private var activeSlotIndex: Int = 0
     private val tabHolders = ArrayList<DockTabViewHolder>(6)
 
     private class DockTabViewHolder(
@@ -177,19 +174,6 @@ class PrimaryBottomDockView(
     }
     private val pillRect = RectF()
 
-    private val pillSpring = ChoreographerSpringAnimator(
-        stiffness = MiloMotion.SPRING_SNAPPY_STIFFNESS,
-        dampingRatio = MiloMotion.SPRING_SNAPPY_DAMPING,
-        onUpdate = { pos ->
-            pillProgress = pos / MiloMotion.SPRING_NORM_SCALE
-            dockContainer.invalidate()
-        },
-        onSettle = {
-            pillProgress = lastActiveIndex.toFloat()
-            dockContainer.invalidate()
-        },
-    )
-
     private val dockContainer = object : LinearLayout(context) {
         init {
             orientation = HORIZONTAL
@@ -205,7 +189,7 @@ class PrimaryBottomDockView(
             if (hoverSlotIndex >= 0 || count <= 0 || width <= 0 || height <= 0) return
 
             val geom = BorderlessDockMath.computeActivePillGeometry(
-                progress = pillProgress,
+                activeIndex = activeSlotIndex,
                 trackWidthPx = width.toFloat(),
                 itemCount = count,
                 maxPillWidthPx = dpF(BorderlessDockMath.DOCK_ACTIVE_PILL_MAX_WIDTH_DP),
@@ -285,16 +269,7 @@ class PrimaryBottomDockView(
         val itemIds = items.map { it.id }
         val sameTopology = itemIds == lastRenderedItemIds
 
-        if (!hasInitializedPill || !sameTopology || hoverSlotIndex >= 0 || dockContainer.width <= 0) {
-            pillSpring.stop()
-            pillProgress = activeIdx.toFloat()
-            hasInitializedPill = true
-        } else if (activeIdx != lastActiveIndex) {
-            pillSpring.animateTo(
-                pillProgress * MiloMotion.SPRING_NORM_SCALE,
-                activeIdx * MiloMotion.SPRING_NORM_SCALE,
-            )
-        }
+        activeSlotIndex = activeIdx
         val canUpdateInPlace = sameTopology &&
             hoverSlotIndex < 0 &&
             lastRenderedHoverSlot < 0 &&
@@ -302,7 +277,6 @@ class PrimaryBottomDockView(
             dockContainer.childCount == items.size
 
         lastRenderedItemIds = itemIds
-        lastActiveIndex = activeIdx
         lastRenderedHoverSlot = hoverSlotIndex
         lastRenderedIsDark = p.isDark
 
@@ -355,7 +329,7 @@ class PrimaryBottomDockView(
             layoutParams = LayoutParams(dp(30f), dp(26f), Gravity.CENTER)
         }
         val iconView = ImageView(context).apply {
-            layoutParams = LayoutParams(dp(20.5f), dp(20.5f), Gravity.CENTER)
+            layoutParams = LayoutParams(dp(21f), dp(21f), Gravity.CENTER)
         }
         val unreadDot = View(context).apply {
             visibility = View.GONE
@@ -367,18 +341,11 @@ class PrimaryBottomDockView(
         iconHolder.addView(unreadDot, LayoutParams(dp(9f), dp(9f), Gravity.TOP or Gravity.END))
         iconHolder.addView(activityBadge, LayoutParams(dp(10.5f), dp(10.5f), Gravity.TOP or Gravity.END))
 
-        val itemRoot = object : FrameLayout(context) {
-            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> iconHolder.applyPressScaleFeedback(true, 0.90f)
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> iconHolder.applyPressScaleFeedback(false)
-                }
-                return super.dispatchTouchEvent(ev)
-            }
-        }.apply {
+        val itemRoot = FrameLayout(context).apply {
             layoutParams = LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
             isFocusable = true
             background = null
+            foreground = null
         }
         itemRoot.addView(iconHolder)
 
@@ -394,7 +361,7 @@ class PrimaryBottomDockView(
             onItemClick(holder.item)
         }
         if (!item.isCore) {
-            itemRoot.setOnLongClickListener {
+            itemRoot.setMiloLongClickListener {
                 HapticsEngine.longPressActivate(it)
                 onPinnedItemLongPress(holder.item)
                 true
@@ -406,10 +373,13 @@ class PrimaryBottomDockView(
     private fun bindTabHolder(holder: DockTabViewHolder, item: DockBarItem, isActive: Boolean) {
         val p = AppStore.palette
         holder.item = item
+        if (holder.root.foreground != null) {
+            holder.root.foreground = null
+        }
         if (holder.lastIsCore != item.isCore) {
             holder.lastIsCore = item.isCore
             if (!item.isCore) {
-                holder.root.setOnLongClickListener {
+                holder.root.setMiloLongClickListener {
                     HapticsEngine.longPressActivate(it)
                     onPinnedItemLongPress(holder.item)
                     true
@@ -443,14 +413,6 @@ class PrimaryBottomDockView(
         if (holder.lastContentDesc != desc) {
             holder.lastContentDesc = desc
             holder.root.contentDescription = desc
-        }
-
-        val iconSize = if (isActive) dp(21.5f) else dp(20.5f)
-        val iconLp = holder.iconView.layoutParams
-        if (iconLp.width != iconSize || iconLp.height != iconSize) {
-            iconLp.width = iconSize
-            iconLp.height = iconSize
-            holder.iconView.layoutParams = iconLp
         }
 
         if (isChiefFeature) {
@@ -530,10 +492,5 @@ class PrimaryBottomDockView(
                 holder.activityBadge.visibility = View.GONE
             }
         }
-    }
-
-    override fun onDetachedFromWindow() {
-        pillSpring.stop()
-        super.onDetachedFromWindow()
     }
 }

@@ -327,6 +327,72 @@ pub fn effective_bearer_token(ws_url: &str, remote_token: Option<&str>) -> Optio
     None
 }
 
+fn is_valid_single_label_hostname(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() || h.len() > 63 || h.contains('.') || h.contains(':') || h.contains('/') {
+        return false;
+    }
+    if h.starts_with('-') || h.ends_with('-') {
+        return false;
+    }
+    let mut has_letter = false;
+    for b in h.bytes() {
+        if b.is_ascii_alphabetic() {
+            has_letter = true;
+        } else if b.is_ascii_digit() || b == b'-' {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    has_letter
+}
+
+pub fn should_bypass_system_proxy(host_opt: Option<&str>) -> bool {
+    if is_loopback_host(host_opt) {
+        return true;
+    }
+    let Some(raw) = host_opt else {
+        return false;
+    };
+    let h = raw
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .split('%')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if h.is_empty() {
+        return false;
+    }
+    if h.ends_with(".local")
+        || h.ends_with(".lan")
+        || h.ends_with(".ts.net")
+        || h.ends_with(".tailscale.net")
+        || is_valid_single_label_hostname(&h)
+    {
+        return true;
+    }
+    if let Ok(ip4) = h.parse::<std::net::Ipv4Addr>() {
+        let [a, b, _, _] = ip4.octets();
+        if ip4.is_private()
+            || ip4.is_loopback()
+            || ip4.is_link_local()
+            || (a == 100 && (64..=127).contains(&b))
+        {
+            return true;
+        }
+    }
+    if let Ok(ip6) = h.parse::<std::net::Ipv6Addr>() {
+        let seg0 = ip6.segments()[0];
+        if ip6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80 {
+            return true;
+        }
+    }
+    false
+}
+
 fn pick_http_client<'a>(
     http: &'a reqwest::Client,
     http_loopback: &'a reqwest::Client,
@@ -334,7 +400,7 @@ fn pick_http_client<'a>(
 ) -> &'a reqwest::Client {
     if url::Url::parse(url_str)
         .ok()
-        .map(|u| is_loopback_host(u.host_str()))
+        .map(|u| should_bypass_system_proxy(u.host_str()))
         .unwrap_or(false)
     {
         http_loopback
@@ -1187,15 +1253,43 @@ fn urlencoding_simple(s: &str) -> String {
     out
 }
 
+pub fn sanitize_direct_address_input(raw: &str) -> String {
+    let mut s = raw.trim().to_string();
+    while s.chars().count() >= 2
+        && ((s.starts_with('"') && s.ends_with('"'))
+            || (s.starts_with('\'') && s.ends_with('\''))
+            || (s.starts_with('“') && s.ends_with('”')))
+    {
+        let mut chars = s.chars();
+        chars.next();
+        chars.next_back();
+        s = chars.as_str().trim().to_string();
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("milo://") || lower.contains("#offer=") || lower.contains("offer=") {
+        return s;
+    }
+    s.replace('：', ":")
+        .replace(['。', '．'], ".")
+        .replace('／', "/")
+        .replace('［', "[")
+        .replace('］', "]")
+        .replace('\u{3000}', " ")
+        .trim()
+        .to_string()
+}
+
 pub fn normalize_ws_url(raw: &str) -> String {
-    let t = raw.trim().replace("/v1/relay/host", "/v1/relay/client");
+    let sanitized = sanitize_direct_address_input(raw);
+    let t = sanitized.replace("/v1/relay/host", "/v1/relay/client");
     if t.is_empty() {
         return "ws://127.0.0.1:8787/ws".to_string();
     }
-    if t.starts_with("ws://")
-        || t.starts_with("wss://")
-        || t.starts_with("http://")
-        || t.starts_with("https://")
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("ws://")
+        || lower.starts_with("wss://")
+        || lower.starts_with("http://")
+        || lower.starts_with("https://")
     {
         if let Ok(mut u) = url::Url::parse(&t) {
             match u.scheme() {
@@ -1206,6 +1300,12 @@ pub fn normalize_ws_url(raw: &str) -> String {
                     let _ = u.set_scheme("wss");
                 }
                 _ => {}
+            }
+            if u.scheme() == "ws"
+                && u.port().is_none()
+                && should_bypass_system_proxy(u.host_str())
+            {
+                let _ = u.set_port(Some(8787));
             }
             let p = u.path().to_string();
             if p.is_empty() || p == "/" {
@@ -1218,6 +1318,7 @@ pub fn normalize_ws_url(raw: &str) -> String {
     }
 
     let trimmed = t.trim_end_matches('/');
+    let trimmed = trimmed.strip_suffix("/ws").unwrap_or(trimmed);
     let host_port = if trimmed.starts_with('[') {
         if trimmed.contains("]:") {
             trimmed.to_string()
@@ -1230,7 +1331,8 @@ pub fn normalize_ws_url(raw: &str) -> String {
         trimmed.to_string()
     } else {
         format!("{trimmed}:8787")
-    };
+    }
+    ;
     format!("ws://{host_port}/ws")
 }
 
@@ -1324,6 +1426,7 @@ where
         "clientPubKey": client_kp.pub_b64,
         "protocol": "nk-v2",
         "clientNonce": client_nonce,
+        "binaryFrames": true,
     });
     let upg_payload = serde_json::to_string(&OutgoingRpc {
         id: upg_id,
@@ -1784,21 +1887,23 @@ async fn upload_attachment_impl(
         }
         let mut read_len = 0usize;
         while read_len < chunk_size {
-            let n = file
-                .read(&mut buf[read_len..])
-                .await
-                .map_err(|e| {
-                    format!(
+            match file.read(&mut buf[read_len..]).await {
+                Ok(0) => break,
+                Ok(n) => read_len += n,
+                Err(e) => {
+                    abort_attachment_upload_impl(http, cfg, cmd_tx, upload_id).await;
+                    return Err(format!(
                         "{}: {e}",
                         t("读取附件分片失败", "Failed to read attachment chunk")
-                    )
-                })?;
-            if n == 0 {
-                break;
+                    ));
+                }
             }
-            read_len += n;
         }
-        let eof = read_len < chunk_size || (offset + read_len as i64) >= file_size;
+        if read_len as i64 != (file_size - offset).min(chunk_size as i64) {
+            abort_attachment_upload_impl(http, cfg, cmd_tx, upload_id).await;
+            return Err(t("附件大小已变化，请重新选择", "Attachment size changed. Select it again.").into());
+        }
+        let eof = offset + read_len as i64 == file_size;
         let (tx, rx) = oneshot::channel();
         let _ = cmd_tx.send(ClientCommand::Rpc {
             method: "attachment.uploadChunk".into(),
@@ -2629,15 +2734,16 @@ async fn run_connection_loop(
             continue;
         }
 
-        // Active encrypted session loop
-        const CHUNK_COALESCE_MS: u64 = 24;
+        // Active encrypted session loop — leading-edge 0ms TTFT + 14ms trailing coalescing window
+        const CHUNK_COALESCE_MS: u64 = 14;
         let mut pending: HashMap<String, (oneshot::Sender<Result<Value, String>>, tokio::time::Instant)> =
             HashMap::new();
         let mut chunks = ChunkBuffers::default();
-        // On-demand armed Sleep: ZERO timer wakeups when idle, 24ms coalescing window while streaming!
+        // On-demand armed Sleep: ZERO timer wakeups when idle, leading-edge 0ms TTFT + 14ms coalescing while streaming!
         let chunk_sleep = tokio::time::sleep(Duration::from_secs(3600));
         tokio::pin!(chunk_sleep);
         let mut chunk_armed = false;
+        let mut last_chunk_flush_at: Option<tokio::time::Instant> = None;
         let mut ping_tick = tokio::time::interval(Duration::from_secs(18));
         ping_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut watchdog_tick = tokio::time::interval(Duration::from_secs(2));
@@ -2658,12 +2764,19 @@ async fn run_connection_loop(
                     };
                     last_inbound_at = tokio::time::Instant::now();
                     ping_sent_at = None;
-                    let raw_text = match frame_res {
-                        Ok(Message::Text(t)) => t.to_string(),
-                        Ok(Message::Binary(b)) => match String::from_utf8(b.to_vec()) {
-                            Ok(s) => s,
-                            Err(_) => break,
-                        },
+                    // Fail-closed E2EE decryption (supports both `{"e2ee2":"..."}` text envelopes and raw NK-v2 binary `0xBF` frames)
+                    let plain_res = match frame_res {
+                        Ok(Message::Text(t)) => e2ee.open_frame(&t),
+                        Ok(Message::Binary(b)) => {
+                            if b.first() == Some(&b'{') {
+                                match std::str::from_utf8(&b) {
+                                    Ok(s) => e2ee.open_frame(s),
+                                    Err(_) => Err("invalid utf8 json binary frame".to_string()),
+                                }
+                            } else {
+                                e2ee.open_raw_packet(&b)
+                            }
+                        }
                         Ok(Message::Ping(p)) => {
                             let _ = ws_sink.send(Message::Pong(p)).await;
                             continue;
@@ -2673,8 +2786,7 @@ async fn run_connection_loop(
                         _ => continue,
                     };
 
-                    // Fail-closed E2EE decryption
-                    let plain = match e2ee.open_frame(&raw_text) {
+                    let plain = match plain_res {
                         Ok(p) => p,
                         Err(e) => {
                             eprintln!("[milo-desktop] E2EE open_frame error: {e}");
@@ -2682,6 +2794,17 @@ async fn run_connection_loop(
                             break;
                         }
                     };
+                    // Zero-Base64 binary Live Browser frame: [0xBF][4B metaLen BE][compact meta JSON][raw JPEG bytes]
+                    if plain.len() > 5 && plain[0] == 0xBF {
+                        let meta_len = u32::from_be_bytes([plain[1], plain[2], plain[3], plain[4]]) as usize;
+                        if meta_len > 0 && 5 + meta_len < plain.len() {
+                            if let Ok(mut bf) = serde_json::from_slice::<BrowserFrameEvent>(&plain[5..5 + meta_len]) {
+                                bf.raw_jpeg = Some(std::sync::Arc::new(plain[5 + meta_len..].to_vec()));
+                                emit(DaemonEvent::BrowserFrame(bf));
+                            }
+                        }
+                        continue;
+                    }
                     // Fast single-pass parse for flat `browser.frame` frames (avoids parsing huge base64 JPEG twice)
                     if let Some(bf) = try_parse_flat_browser_frame(&plain) {
                         emit(DaemonEvent::BrowserFrame(bf));
@@ -2769,23 +2892,33 @@ async fn run_connection_loop(
                                 if delta.rev > 0 && last_rev > 0 && delta.rev <= last_rev {
                                     continue;
                                 }
-                                let gap = last_rev > 0 && delta.rev > last_rev + 1;
+                                let gap = last_rev > 0 && delta.rev > last_rev.saturating_add(1);
                                 let resyncing = resync_in_flight_since.is_some();
                                 if !gap && !resyncing && delta.rev > last_rev {
                                     last_rev = delta.rev;
                                 }
                                 if !gap && !resyncing {
                                     if chunks.push_delta(&delta) {
-                                        // Arm on-demand 24ms coalescing timer only when first chunk enters buffer
-                                        if !chunk_armed {
+                                        // Leading-edge 0ms TTFT flush when idle >= CHUNK_COALESCE_MS;
+                                        // subsequent high-rate tokens coalesce cleanly at 14ms.
+                                        let now = tokio::time::Instant::now();
+                                        let idle_enough = last_chunk_flush_at
+                                            .map(|t| now.saturating_duration_since(t) >= Duration::from_millis(CHUNK_COALESCE_MS))
+                                            .unwrap_or(true);
+                                        if !chunk_armed && idle_enough {
+                                            last_chunk_flush_at = Some(now);
+                                            for flushed in chunks.drain_causal() {
+                                                emit(DaemonEvent::Delta(flushed));
+                                            }
+                                        } else if !chunk_armed {
                                             chunk_sleep.as_mut().reset(
-                                                tokio::time::Instant::now()
-                                                    + Duration::from_millis(CHUNK_COALESCE_MS),
+                                                now + Duration::from_millis(CHUNK_COALESCE_MS),
                                             );
                                             chunk_armed = true;
                                         }
                                     } else {
                                         chunk_armed = false;
+                                        last_chunk_flush_at = Some(tokio::time::Instant::now());
                                         for flushed in chunks.drain_causal() {
                                             emit(DaemonEvent::Delta(flushed));
                                         }
@@ -2836,7 +2969,7 @@ async fn run_connection_loop(
                                     if d.rev > 0 && last_rev > 0 && d.rev <= last_rev {
                                         continue;
                                     }
-                                    if last_rev > 0 && d.rev > last_rev + 1 {
+                                    if last_rev > 0 && d.rev > last_rev.saturating_add(1) {
                                         batch_gap = true;
                                         break;
                                     }
@@ -2969,6 +3102,7 @@ async fn run_connection_loop(
                 }
                 _ = &mut chunk_sleep, if chunk_armed => {
                     chunk_armed = false;
+                    last_chunk_flush_at = Some(tokio::time::Instant::now());
                     if resync_in_flight_since.is_none() && !chunks.is_empty() {
                         for flushed in chunks.drain_causal() {
                             emit(DaemonEvent::Delta(flushed));
@@ -3269,5 +3403,52 @@ mod tests {
         // Non-browser frames do not match
         let delta = br#"{"type":"sync.delta","delta":{"kind":"messageChunk","textAppend":"browser.frame"}}"#;
         assert!(try_parse_flat_browser_frame(delta).is_none());
+    }
+
+    #[test]
+    fn test_rev_gap_no_u64_max_overflow() {
+        let last_rev = u64::MAX;
+        let incoming_zero = 0u64;
+        let gap = last_rev > 0 && incoming_zero > last_rev.saturating_add(1);
+        assert!(!gap);
+        assert!(10u64 > 0 && 12u64 > 10u64.saturating_add(1));
+        assert!(!(10u64 > 0 && 11u64 > 10u64.saturating_add(1)));
+    }
+
+    #[test]
+    fn test_binary_0xbf_browser_frame_meta_and_raw_jpeg_unpack() {
+        let meta = br#"{"sessionId":"bot_5","seq":19,"width":390,"height":760,"viewportWidth":390,"viewportHeight":760,"pageUrl":"https://app.monid.ai"}"#;
+        let raw_jpeg: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x12, 0x34, 0xFF, 0xD9];
+        let mut plain = Vec::with_capacity(5 + meta.len() + raw_jpeg.len());
+        plain.push(0xBF);
+        plain.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        plain.extend_from_slice(meta);
+        plain.extend_from_slice(raw_jpeg);
+
+        assert_eq!(plain[0], 0xBF);
+        let meta_len = u32::from_be_bytes([plain[1], plain[2], plain[3], plain[4]]) as usize;
+        assert!(meta_len > 0 && 5 + meta_len < plain.len());
+        let mut bf: BrowserFrameEvent = serde_json::from_slice(&plain[5..5 + meta_len]).expect("0xBF meta json");
+        bf.raw_jpeg = Some(std::sync::Arc::new(plain[5 + meta_len..].to_vec()));
+        assert_eq!(bf.session_id, "bot_5");
+        assert_eq!(bf.seq, 19);
+        assert_eq!(bf.raw_jpeg.as_deref().map(|v| v.as_slice()), Some(raw_jpeg));
+    }
+
+    #[test]
+    fn test_normalize_ws_url_and_proxy_bypass_for_tailscale_and_fullwidth() {
+        assert_eq!(normalize_ws_url("100.88.1.2：8787"), "ws://100.88.1.2:8787/ws");
+        assert_eq!(normalize_ws_url("fd7a:115c:a1e0::1234"), "ws://[fd7a:115c:a1e0::1234]:8787/ws");
+        assert_eq!(normalize_ws_url("macbook-pro"), "ws://macbook-pro:8787/ws");
+        assert_eq!(normalize_ws_url("http://100.88.1.2"), "ws://100.88.1.2:8787/ws");
+        assert_eq!(normalize_ws_url("https://demo.trycloudflare.com"), "wss://demo.trycloudflare.com/ws");
+
+        assert!(should_bypass_system_proxy(Some("100.88.1.2")));
+        assert!(should_bypass_system_proxy(Some("fd7a:115c:a1e0::1234")));
+        assert!(should_bypass_system_proxy(Some("studio.tail99.ts.net")));
+        assert!(should_bypass_system_proxy(Some("macbook-pro")));
+        assert!(should_bypass_system_proxy(Some("192.168.1.10")));
+        assert!(!should_bypass_system_proxy(Some("relay.milo.ai")));
+        assert!(!should_bypass_system_proxy(Some("fdroid.org")));
     }
 }

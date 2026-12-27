@@ -22,6 +22,7 @@ import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -226,6 +227,7 @@ class ProjectOverviewView(
                         os.isLocked == ns.isLocked &&
                         os.forkedFromLabel == ns.forkedFromLabel &&
                         os.messageSeq == ns.messageSeq &&
+                        os.renderRevision == ns.renderRevision &&
                         os.draftText == ns.draftText &&
                         os.messages.size == ns.messages.size &&
                         os.messages.lastOrNull()?.text == ns.messages.lastOrNull()?.text
@@ -466,12 +468,15 @@ class ProjectOverviewView(
                 timeView.text = MiloL10n.localize(displayTime)
                 timeView.setTextColor(p.textMuted)
 
-                val draftClean = session.draftText.replace('\n', ' ').trim()
+                val draftClean = com.nexusai.app.model.compactSingleLinePreview(session.draftText, maxChars = 240)
                 if (draftClean.isNotEmpty()) {
                     previewView.text = L("草稿 · $draftClean", "Draft · $draftClean")
                     previewView.setTextColor(p.accent)
                 } else {
-                    val rawLast = session.messages.lastOrNull()?.text.orEmpty().replace('\n', ' ').trim()
+                    val rawLast = com.nexusai.app.model.compactSingleLinePreview(
+                        session.messages.lastOrNull()?.text.orEmpty(),
+                        maxChars = 240,
+                    )
                     previewView.text = when {
                         session.forkedFromLabel == null -> rawLast
                         rawLast.isEmpty() -> L("分叉", "Fork")
@@ -481,6 +486,8 @@ class ProjectOverviewView(
                 }
                 previewView.visibility = if (previewView.text.isBlank()) View.GONE else View.VISIBLE
                 moreIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_VERTICAL, p.textMuted, dpF(1.8f)))
+                root.applyPressFeedback(p, cornerRadiusDp = 12f)
+                moreBtn.applyPressFeedback(p, isCircle = true)
 
                 divider.setBackgroundColor(p.border)
                 divider.visibility = if (isLast) View.GONE else View.VISIBLE
@@ -631,6 +638,7 @@ object ProjectOptionsSheet {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(context.dp(10f), context.dp(11.5f), context.dp(10f), context.dp(11.5f))
+                    applyPressFeedback(p, cornerRadiusDp = 10f)
                     setOnClickListener {
                         if (isDestructive) {
                             HapticsEngine.destructiveWarning(it)

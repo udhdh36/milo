@@ -30,6 +30,43 @@ import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
+internal class DirectStreamRun {
+    @Volatile var cancelled = false
+        private set
+    @Volatile private var connection: HttpURLConnection? = null
+
+    fun attach(conn: HttpURLConnection) {
+        connection = conn
+        check(!cancelled) { "已停止生成" }
+    }
+
+    fun detach() { connection = null }
+
+    fun cancel() {
+        cancelled = true
+        connection?.let { conn ->
+            kotlin.concurrent.thread(isDaemon = true) { runCatching { conn.disconnect() } }
+        }
+    }
+}
+
+internal fun parseDirectStreamEvent(data: String): JSONObject? {
+    val event = runCatching { JSONObject(data) }.getOrNull() ?: return null
+    val errVal = event.opt("error")
+    val hasErrorField = when (errVal) {
+        null, JSONObject.NULL -> false
+        is Boolean -> errVal
+        is String -> errVal.isNotBlank()
+        is JSONObject -> errVal.length() > 0
+        is JSONArray -> errVal.length() > 0
+        else -> true
+    }
+    check(!hasErrorField && event.optString("type") != "error") { "模型服务在生成过程中返回错误" }
+    return event
+}
+
+internal fun JSONObject.streamText(field: String): String = opt(field) as? String ?: ""
+
 /**
  * Optional standalone mobile API fallback when the user configures an API Key directly
  * on the phone without an active computer daemon connection.
@@ -257,7 +294,7 @@ object MobileDirectApiClient {
         }
     }
 
-    fun streamChat(
+    internal fun streamChat(
         context: Context,
         provider: String,
         model: String,
@@ -266,6 +303,7 @@ object MobileDirectApiClient {
         lastTurnAttachments: List<ComposerAttachment> = emptyList(),
         onModelConnected: (() -> Unit)? = null,
         onThinkingDelta: ((String) -> Unit)? = null,
+        streamRun: DirectStreamRun? = null,
         onChunk: (String) -> Unit,
     ): String? {
         val withSys = if (systemPrompt.isNotBlank()) {
@@ -281,8 +319,12 @@ object MobileDirectApiClient {
             lastTurnAttachments = lastTurnAttachments,
             onModelConnected = onModelConnected,
             onThinkingDelta = onThinkingDelta,
+            streamRun = streamRun,
             onDelta = onChunk,
-        ).exceptionOrNull()?.message
+        ).fold(
+            onSuccess = { if (it.isEmpty()) "模型未返回正文" else null },
+            onFailure = { it.message ?: "请求异常中断" },
+        )
     }
 
     fun getKey(context: Context, provider: String): String {
@@ -317,7 +359,7 @@ object MobileDirectApiClient {
         }
     }
 
-    fun streamCompletion(
+    private fun streamCompletion(
         context: Context,
         provider: String,
         model: String,
@@ -325,6 +367,7 @@ object MobileDirectApiClient {
         lastTurnAttachments: List<ComposerAttachment> = emptyList(),
         onModelConnected: (() -> Unit)? = null,
         onThinkingDelta: ((String) -> Unit)? = null,
+        streamRun: DirectStreamRun?,
         onDelta: (String) -> Unit,
     ): Result<String> {
         val key = getKey(context, provider)
@@ -333,8 +376,9 @@ object MobileDirectApiClient {
             return Result.failure(IllegalStateException("手机端未配置 $provider API Key，且当前未连接电脑宿主机"))
         }
 
-        val payloads = loadDirectAttachmentPayloads(context, lastTurnAttachments)
         return runCatching {
+            check(streamRun?.cancelled != true) { "已停止生成" }
+            val payloads = loadDirectAttachmentPayloads(context, lastTurnAttachments)
             val baseUrl = when {
                 customBase.isNotEmpty() -> customBase
                 provider == "Claude" -> "https://api.anthropic.com"
@@ -344,14 +388,14 @@ object MobileDirectApiClient {
                 else -> "https://api.openai.com"
             }
             if (provider == "Claude") {
-                return@runCatching runAnthropic(baseUrl, key, mapClaudeModel(model), messages, payloads, onModelConnected, onThinkingDelta, onDelta)
+                return@runCatching runAnthropic(baseUrl, key, mapClaudeModel(model), messages, payloads, onModelConnected, onThinkingDelta, streamRun, onDelta)
             }
             if (provider == "Antigravity") {
-                return@runCatching runGemini(baseUrl, key, mapGeminiModel(model), messages, payloads, onModelConnected, onThinkingDelta, onDelta)
+                return@runCatching runGemini(baseUrl, key, mapGeminiModel(model), messages, payloads, onModelConnected, onThinkingDelta, streamRun, onDelta)
             }
             val path = if (baseUrl.endsWith("/v1")) "/chat/completions" else "/v1/chat/completions"
-            runOpenAICompat("$baseUrl$path", key, mapOpenAIModel(provider, model), messages, payloads, onModelConnected, onThinkingDelta, onDelta)
-        }
+            runOpenAICompat("$baseUrl$path", key, mapOpenAIModel(provider, model), messages, payloads, onModelConnected, onThinkingDelta, streamRun, onDelta)
+        }.also { streamRun?.detach() }
     }
 
     private fun runOpenAICompat(
@@ -362,6 +406,7 @@ object MobileDirectApiClient {
         lastPayloads: List<DirectAttachmentPayload>,
         onModelConnected: (() -> Unit)?,
         onThinkingDelta: ((String) -> Unit)?,
+        streamRun: DirectStreamRun?,
         onDelta: (String) -> Unit,
     ): String {
         val lastUserIdx = messages.indexOfLast { it.first == "user" }
@@ -419,6 +464,7 @@ object MobileDirectApiClient {
             setRequestProperty("Content-Type", "application/json")
             if (key.isNotBlank()) setRequestProperty("Authorization", "Bearer $key")
         }
+        streamRun?.attach(conn)
         writeUtf8RequestBody(conn, body)
         if (conn.responseCode >= 400) {
             val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
@@ -429,19 +475,23 @@ object MobileDirectApiClient {
         val sb = StringBuilder()
         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
             while (true) {
+                if (streamRun?.cancelled == true) break
                 val line = br.readLine() ?: break
                 val t = line.trim()
-                if (!t.startsWith("data:")) continue
+                if (!t.startsWith("data:")) {
+                    if (t.startsWith("{")) parseDirectStreamEvent(t)
+                    continue
+                }
                 val data = t.removePrefix("data:").trim()
                 if (data == "[DONE]") break
-                val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                val obj = parseDirectStreamEvent(data) ?: continue
                 val deltaObj = obj.optJSONArray("choices")?.optJSONObject(0)?.optJSONObject("delta") ?: continue
-                val reasoning = deltaObj.optString("reasoning_content", "")
-                    .ifEmpty { deltaObj.optString("reasoning", "") }
+                val reasoning = deltaObj.streamText("reasoning_content")
+                    .ifEmpty { deltaObj.streamText("reasoning") }
                 if (reasoning.isNotEmpty()) {
                     onThinkingDelta?.invoke(reasoning)
                 }
-                val delta = deltaObj.optString("content", "")
+                val delta = deltaObj.streamText("content")
                 if (delta.isNotEmpty()) {
                     sb.append(delta)
                     onDelta(delta)
@@ -460,6 +510,7 @@ object MobileDirectApiClient {
         lastPayloads: List<DirectAttachmentPayload>,
         onModelConnected: (() -> Unit)?,
         onThinkingDelta: ((String) -> Unit)?,
+        streamRun: DirectStreamRun?,
         onDelta: (String) -> Unit,
     ): String {
         val sysText = messages.filter { it.first == "system" }.joinToString("\n\n") { it.second }.trim()
@@ -526,6 +577,7 @@ object MobileDirectApiClient {
             setRequestProperty("x-api-key", key)
             setRequestProperty("anthropic-version", "2023-06-01")
         }
+        streamRun?.attach(conn)
         writeUtf8RequestBody(conn, body)
         if (conn.responseCode >= 400) {
             val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
@@ -536,17 +588,24 @@ object MobileDirectApiClient {
         val sb = StringBuilder()
         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
             while (true) {
+                if (streamRun?.cancelled == true) break
                 val line = br.readLine() ?: break
                 val t = line.trim()
-                if (!t.startsWith("data:")) continue
-                val obj = runCatching { JSONObject(t.removePrefix("data:").trim()) }.getOrNull() ?: continue
+                if (!t.startsWith("data:")) {
+                    if (t.startsWith("{")) parseDirectStreamEvent(t)
+                    continue
+                }
+                val data = t.removePrefix("data:").trim()
+                if (data == "[DONE]") break
+                val obj = parseDirectStreamEvent(data) ?: continue
+                if (obj.optString("type") == "message_stop") break
                 if (obj.optString("type") == "content_block_delta") {
                     val deltaObj = obj.optJSONObject("delta") ?: continue
-                    val thinking = deltaObj.optString("thinking", "")
+                    val thinking = deltaObj.streamText("thinking")
                     if (thinking.isNotEmpty()) {
                         onThinkingDelta?.invoke(thinking)
                     }
-                    val delta = deltaObj.optString("text", "")
+                    val delta = deltaObj.streamText("text")
                     if (delta.isNotEmpty()) {
                         sb.append(delta)
                         onDelta(delta)
@@ -566,6 +625,7 @@ object MobileDirectApiClient {
         lastPayloads: List<DirectAttachmentPayload>,
         onModelConnected: (() -> Unit)?,
         onThinkingDelta: ((String) -> Unit)?,
+        streamRun: DirectStreamRun?,
         onDelta: (String) -> Unit,
     ): String {
         val urlStr = "$baseUrl/v1beta/models/$modelSlug:streamGenerateContent?alt=sse"
@@ -647,6 +707,7 @@ object MobileDirectApiClient {
             setRequestProperty("Accept", "text/event-stream")
             if (key.isNotBlank()) setRequestProperty("x-goog-api-key", key)
         }
+        streamRun?.attach(conn)
         writeUtf8RequestBody(conn, body)
         if (conn.responseCode >= 400) {
             val err = runCatching { conn.errorStream?.bufferedReader()?.readText() }.getOrNull().orEmpty()
@@ -658,17 +719,21 @@ object MobileDirectApiClient {
         val sb = StringBuilder()
         BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { br ->
             while (true) {
+                if (streamRun?.cancelled == true) break
                 val line = br.readLine() ?: break
                 val t = line.trim()
-                if (!t.startsWith("data:")) continue
+                if (!t.startsWith("data:")) {
+                    if (t.startsWith("{")) parseDirectStreamEvent(t)
+                    continue
+                }
                 val data = t.removePrefix("data:").trim()
-                if (data.isEmpty() || data == "[DONE]") continue
-                val obj = runCatching { JSONObject(data) }.getOrNull() ?: continue
+                if (data == "[DONE]") break
+                val obj = parseDirectStreamEvent(data) ?: continue
                 val partsArr = obj.optJSONArray("candidates")?.optJSONObject(0)
                     ?.optJSONObject("content")?.optJSONArray("parts") ?: continue
                 for (i in 0 until partsArr.length()) {
                     val part = partsArr.optJSONObject(i) ?: continue
-                    val delta = part.optString("text", "")
+                    val delta = part.streamText("text")
                     if (delta.isEmpty()) continue
                     if (part.optBoolean("thought", false)) {
                         onThinkingDelta?.invoke(delta)

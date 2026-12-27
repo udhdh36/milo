@@ -30,6 +30,7 @@ type mcpOrchestratorConfig struct {
 	BotPerm            string
 	BotBubbleID        string
 	BotDepth           int
+	BotAllowedTools    []string
 	Role               string // "root" (default) | "worker" | "bot"
 	HTTPClient         *http.Client
 }
@@ -81,6 +82,14 @@ func runMCPOrchestratorCommand(flagHost, flagToken, flagDataDir string) {
 	if rawD := strings.TrimSpace(os.Getenv("MILO_BOT_DEPTH")); rawD != "" {
 		_, _ = fmt.Sscanf(rawD, "%d", &botDepth)
 	}
+	var botAllowedTools []string
+	if rawAllowed := strings.TrimSpace(os.Getenv("MILO_BOT_ALLOWED_TOOLS")); rawAllowed != "" {
+		for _, item := range strings.Split(rawAllowed, ",") {
+			if clean := strings.TrimSpace(item); clean != "" {
+				botAllowedTools = append(botAllowedTools, clean)
+			}
+		}
+	}
 	cfg := mcpOrchestratorConfig{
 		DaemonURL:          strings.TrimRight(httpBase, "/"),
 		SocketPath:         sockPath,
@@ -95,6 +104,7 @@ func runMCPOrchestratorCommand(flagHost, flagToken, flagDataDir string) {
 		BotPerm:            strings.TrimSpace(os.Getenv("MILO_BOT_PERM")),
 		BotBubbleID:        strings.TrimSpace(os.Getenv("MILO_BOT_BUBBLE_ID")),
 		BotDepth:           botDepth,
+		BotAllowedTools:    botAllowedTools,
 		Role:               role,
 		HTTPClient:         buildMCPHTTPClient(sockPath),
 	}
@@ -1283,6 +1293,9 @@ func fetchMCPBotTools(ctx context.Context, cfg mcpOrchestratorConfig) []map[stri
 	if cfg.BotDepth > 0 {
 		q.Set("depth", fmt.Sprintf("%d", cfg.BotDepth))
 	}
+	if len(cfg.BotAllowedTools) > 0 {
+		q.Set("allowedTools", strings.Join(cfg.BotAllowedTools, ","))
+	}
 	raw, status, err := mcpDaemonRequest(ctx, cfg, http.MethodGet, "/v1/orchestrator/bot/tools?"+q.Encode(), nil)
 	if err != nil || status >= 400 {
 		return nil
@@ -1326,6 +1339,9 @@ func callMCPBotTool(ctx context.Context, cfg mcpOrchestratorConfig, toolName str
 		"depth":     cfg.BotDepth,
 		"name":      toolName,
 		"arguments": args,
+	}
+	if len(cfg.BotAllowedTools) > 0 {
+		payload["allowedTools"] = cfg.BotAllowedTools
 	}
 	raw, status, err := mcpDaemonRequest(ctx, cfg, http.MethodPost, "/v1/orchestrator/bot/tools/call", payload)
 	if err != nil {

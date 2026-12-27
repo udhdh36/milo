@@ -112,6 +112,7 @@ data class WireSnapshotPayload(
     val relayUrl: String = "",
     val requireDeviceApproval: Boolean = false,
     val pairedDevices: List<WirePairedDeviceItem> = emptyList(),
+    val hostVersion: String = "",
 )
 
 data class WireDeltaPayload(
@@ -327,6 +328,7 @@ object MiloWireCodec {
             relayUrl = hostInfo?.optString("relayUrl", "") ?: "",
             requireDeviceApproval = hostInfo?.optBoolean("requireDeviceApproval", false) ?: false,
             pairedDevices = pairedDevices,
+            hostVersion = hostInfo?.optString("version", "") ?: "",
         )
     }
 
@@ -615,7 +617,7 @@ object MiloWireCodec {
             draftText = o.optString("draftText", ""),
             stagedAttachments = decodeAttachments(o.optJSONArray("stagedAttachments")),
             hasCustomTitle = o.optBoolean("hasCustomTitle", false),
-            messageSeq = o.optInt("messageSeq", msgs.size),
+            messageSeq = o.optInt("messageSeq", 0),
             worktreeStrategy = optNullableString(o, "worktreeStrategy"),
             queuedPrompts = queued,
             providerSessionId = optNullableString(o, "providerSessionId"),

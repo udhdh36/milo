@@ -1,19 +1,27 @@
 package com.nexusai.app
 
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.NotificationTextSanitizer
 import com.nexusai.app.core.PinyinIndexer
 import com.nexusai.app.model.AppLanguage
+import com.nexusai.app.model.ApprovalDecision
+import com.nexusai.app.model.BotApprovalCard
+import com.nexusai.app.model.BotProcessStep
 import com.nexusai.app.model.BotTimeFormat
 import com.nexusai.app.model.ChatMessage
 import com.nexusai.app.model.ChatSession
 import com.nexusai.app.model.SearchCategory
+import com.nexusai.app.model.SubAgentStatus
 import com.nexusai.app.model.ThemeMode
 import com.nexusai.app.model.UserBubblePreset
 import com.nexusai.app.state.AppStore
+import com.nexusai.app.state.ChatPersistence
 import com.nexusai.app.ui.chat.ChatMarkdownRenderer
+import com.nexusai.app.ui.chat.ChatScrollMath
 import com.nexusai.app.ui.chat.MdBlock
 import com.nexusai.app.ui.chat.MdRenderUnit
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
@@ -349,6 +357,257 @@ class PerformanceOptimizationsTest {
         } finally {
             AppStore.setThemeMode(origThemeMode)
             AppStore.setUserBubblePreset(origPreset)
+        }
+    }
+
+    @Test
+    fun bottomSnapScrollGuardPreventsInfinitePreDrawLayoutLoops() {
+        // Cannot scroll further down -> must settle immediately instead of scheduling layout
+        assertFalse(
+            ChatScrollMath.shouldRequestLayoutAfterBottomScroll(
+                canScrollDownAfter = false,
+                remainingBeforePx = 48,
+                remainingAfterPx = 48,
+                hasLastViewAfter = true,
+            ),
+        )
+        assertFalse(
+            ChatScrollMath.shouldRequestLayoutAfterBottomScroll(
+                canScrollDownAfter = false,
+                remainingBeforePx = 48,
+                remainingAfterPx = 48,
+                hasLastViewAfter = false,
+            ),
+        )
+        // scrollBy(0, rem) made zero progress -> must settle instead of looping requestLayout()
+        assertFalse(
+            ChatScrollMath.shouldRequestLayoutAfterBottomScroll(
+                canScrollDownAfter = true,
+                remainingBeforePx = 24,
+                remainingAfterPx = 24,
+                hasLastViewAfter = true,
+            ),
+        )
+        // Already flush within 1px -> settled
+        assertFalse(
+            ChatScrollMath.shouldRequestLayoutAfterBottomScroll(
+                canScrollDownAfter = true,
+                remainingBeforePx = 24,
+                remainingAfterPx = 1,
+                hasLastViewAfter = true,
+            ),
+        )
+        // Partial progress while more scrollable tail remains -> legitimate follow-up layout pass
+        assertTrue(
+            ChatScrollMath.shouldRequestLayoutAfterBottomScroll(
+                canScrollDownAfter = true,
+                remainingBeforePx = 120,
+                remainingAfterPx = 36,
+                hasLastViewAfter = true,
+            ),
+        )
+        assertTrue(
+            ChatScrollMath.shouldRequestLayoutAfterBottomScroll(
+                canScrollDownAfter = true,
+                remainingBeforePx = 120,
+                remainingAfterPx = 120,
+                hasLastViewAfter = false,
+            ),
+        )
+    }
+
+    @Test
+    fun largeWorkspaceReplaySanitizePersistenceSnapshotAndSubagentIndexStayFastAndExact() {
+        // 1. Large clean session (60 messages, 500 processSteps, 96 KB thinkingText) hits O(M + S) zero-copy fast path
+        val bigLog = "line of build output\n".repeat(60)
+        val cleanMessages = ArrayList<ChatMessage>(60)
+        for (i in 0 until 30) {
+            cleanMessages.add(ChatMessage(id = "u_$i", isUser = true, text = "Question $i", timestamp = "10:00"))
+            val steps = (0 until 17).map { sIdx ->
+                BotProcessStep(
+                    title = "Step $sIdx",
+                    command = "rg pattern_$sIdx",
+                    durationLabel = "12ms",
+                    outputLog = bigLog,
+                    uid = "tu_${i}_$sIdx",
+                )
+            }
+            val think = "Unique turn-$i reasoning header that exceeds forty unicode code points easily: " + "x".repeat(3200)
+            cleanMessages.add(
+                ChatMessage(
+                    id = "a_$i",
+                    isUser = false,
+                    text = "Detailed answer for turn $i " + "y".repeat(2000),
+                    timestamp = "10:01",
+                    processSteps = steps,
+                    thinkingText = think,
+                ),
+            )
+        }
+        val bigCleanSession = ChatSession(
+            id = "sess_big_clean_perf",
+            title = "Big Clean",
+            projectId = null,
+            groupLabel = "今天",
+            modelName = "Claude 4.6 Opus",
+            updatedAt = "刚刚",
+            messages = cleanMessages,
+        )
+        val t0 = System.nanoTime()
+        repeat(80) {
+            val res = AppStore.sanitizeSessionReplayDuplicates(bigCleanSession)
+            assertSame("Clean session must return exact same instance without copying", bigCleanSession, res)
+        }
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertTrue("Expected 80 passes on 60-msg/510-step session < 500ms, took ${elapsedMs}ms", elapsedMs < 500L)
+
+        // Short thinking (<40 code points) padded with trailing whitespace must NOT false-trigger replay peeling
+        val shortTrailingSpaces = ChatSession(
+            id = "sess_short_pad",
+            title = "Short Pad",
+            projectId = null,
+            groupLabel = "今天",
+            modelName = "Claude 4.6 Opus",
+            updatedAt = "刚刚",
+            messages = mutableListOf(
+                ChatMessage(id = "u1", isUser = true, text = "hi", timestamp = "10:00"),
+                ChatMessage(id = "a1", isUser = false, text = "好的，马上开始处理。" + " ".repeat(60), timestamp = "10:00", thinkingText = "短思考" + " ".repeat(80)),
+                ChatMessage(id = "u2", isUser = true, text = "next", timestamp = "10:01"),
+                ChatMessage(id = "a2", isUser = false, text = "好的，马上开始处理。这是第二步结论。", timestamp = "10:01", thinkingText = "短思考" + " ".repeat(80)),
+            ),
+        )
+        assertSame(shortTrailingSpaces, AppStore.sanitizeSessionReplayDuplicates(shortTrailingSpaces))
+
+        // 2. ChatPersistence.captureCurrentSnapshot shares immutable ChatMessage while isolating mutable BotApprovalCard
+        val parentId = "sess_perf_parent_${System.nanoTime()}"
+        val childId = "sess_perf_child_${System.nanoTime()}"
+        val liveApproval = BotApprovalCard(
+            id = "appr_1",
+            title = "Run command",
+            hostName = "Mac",
+            commandPreview = "echo ok",
+            riskLabel = "LOW",
+            decision = ApprovalDecision.PENDING,
+        )
+        val immutableMsg = ChatMessage(id = "m_imm", isUser = false, text = "Immutable payload", timestamp = "10:02")
+        val approvalMsg = ChatMessage(id = "m_appr", isUser = false, text = "Needs approval", timestamp = "10:03", approvalCard = liveApproval)
+        try {
+            val parentSess = ChatSession(
+                id = parentId,
+                title = "Parent",
+                projectId = null,
+                groupLabel = "今天",
+                modelName = "Claude 4.6 Opus",
+                updatedAt = "刚刚",
+                messages = mutableListOf(immutableMsg, approvalMsg),
+            )
+            val childSess = ChatSession(
+                id = childId,
+                title = "Subagent",
+                projectId = null,
+                groupLabel = "今天",
+                modelName = "Claude 4.6 Opus",
+                updatedAt = "刚刚",
+                messages = mutableListOf(),
+                parentSessionId = parentId,
+                subagentStatus = SubAgentStatus.RUNNING,
+            )
+            AppStore.sessions.add(parentSess)
+            AppStore.sessions.add(childSess)
+
+            val snap = ChatPersistence.captureCurrentSnapshot()
+            val snapParent = snap.sessions.first { it.id == parentId }
+            assertSame("Immutable ChatMessage without approvalCard should be shared zero-copy", immutableMsg, snapParent.messages[0])
+            assertNotSame("ChatMessage with mutable BotApprovalCard must be isolated", approvalMsg, snapParent.messages[1])
+            liveApproval.decision = ApprovalDecision.APPROVED
+            assertEquals(ApprovalDecision.PENDING, snapParent.messages[1].approvalCard?.decision)
+
+            // 3. Stamp-validated O(1) subagentsForParent index reflects live mutations immediately
+            assertEquals(listOf(childId), AppStore.subagentsForParent(parentId).map { it.id })
+            val childIdx = AppStore.sessions.indexOfFirst { it.id == childId }
+            AppStore.sessions[childIdx] = childSess.copy(isArchived = true)
+            assertTrue(AppStore.subagentsForParent(parentId).isEmpty())
+        } finally {
+            AppStore.sessions.removeAll { it.id == parentId || it.id == childId }
+        }
+    }
+
+    @Test
+    fun pathologicalUnclosedMarkdownDelimitersAndHugeNotificationsCompleteLinearly() {
+        val unclosedLines = buildString(120_000) {
+            repeat(800) { idx ->
+                append("Line $idx with *ptr and **unclosed and `tick and [arr_$idx] plus https://example.com/p$idx\n")
+            }
+        }
+        val t0 = System.nanoTime()
+        val autolinked = ChatMarkdownRenderer.autolinkBareUrls(unclosedLines)
+        val sanitized = NotificationTextSanitizer.stripMarkdownForNotification(unclosedLines + unclosedLines)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        assertTrue(autolinked.contains("[https://example.com/p0](https://example.com/p0)"))
+        assertTrue(sanitized.isNotEmpty())
+        assertTrue("Expected linear completion < 1000ms, took ${elapsedMs}ms", elapsedMs < 1000L)
+    }
+
+    @Test
+    fun runaway394KbUnclosedGroundingUrlAndGiantSingleLineProseNeverFreezeOrBlowUpBlocks() {
+        val runawayLoop = "FnB".repeat(131_000) // 393,000 chars
+        val corruptedBubbleText =
+            "参考来源：[Alpha](https://example.com/report) ｜ [TIKR](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGFLG-" +
+                runawayLoop +
+                "\n\n截至台北时间 **2026-12-23 21:18**，核心指标保持稳健。"
+
+        val t0 = System.nanoTime()
+        val blocks = ChatMarkdownRenderer.tokenizeBlocks(corruptedBubbleText)
+        val units = ChatMarkdownRenderer.groupBlocksIntoRenderUnits(blocks, splitProseForStreaming = false)
+        val autolinked = ChatMarkdownRenderer.autolinkBareUrls(corruptedBubbleText)
+
+        val conv = com.nexusai.app.model.BotConversation(
+            id = "bconv_runaway_freeze_reg",
+            botId = "bot_xtan",
+            title = "X探长",
+            unreadCount = 0,
+            lastTime = "刚刚",
+            messages = mutableListOf(
+                com.nexusai.app.model.BotChatBubble(
+                    id = "ba_runaway_731",
+                    isFromUser = false,
+                    text = corruptedBubbleText,
+                    timestamp = "21:18",
+                ),
+            ),
+        )
+        val preview = conv.cleanPreviewBody()
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+        assertFalse("Runaway FnB loop must be stripped", autolinked.contains("FnBFnBFnB"))
+        assertTrue("Normal markdown link must survive", autolinked.contains("[Alpha](https://example.com/report)"))
+        assertTrue("Collapsed label TIKR must survive", autolinked.contains("TIKR"))
+        assertTrue("Preview must be bounded <= 240 chars (was ${preview.length})", preview.length <= 240)
+        assertFalse("Preview must strip runaway FnB loop", preview.contains("FnBFnBFnB"))
+        assertFalse("Preview must not contain markdown bold markers", preview.contains("**"))
+        assertTrue("Expected < 250ms for 393KB runaway grounding heal + preview, took ${elapsedMs}ms", elapsedMs < 250L)
+        for (u in units) {
+            if (u is com.nexusai.app.ui.chat.MdRenderUnit.ProseRun) {
+                val runChars = u.blocks.sumOf {
+                    when (it) {
+                        is com.nexusai.app.ui.chat.MdBlock.ParagraphBlock -> it.text.length
+                        is com.nexusai.app.ui.chat.MdBlock.Heading -> it.text.length
+                        is com.nexusai.app.ui.chat.MdBlock.QuoteBlock -> it.text.length
+                        is com.nexusai.app.ui.chat.MdBlock.ListItemBlock -> it.text.length
+                        else -> 0
+                    }
+                }
+                assertTrue("No ProseRun may exceed 3,600 chars (got $runChars)", runChars <= 3_600)
+            }
+        }
+
+        // Giant 60,000-char unbroken non-URL single-line dump must split into bounded <= 2,400-char ParagraphBlocks
+        val unbroken60k = "甲乙丙丁戊己庚辛壬癸".repeat(6_000)
+        val unbrokenBlocks = ChatMarkdownRenderer.tokenizeBlocks(unbroken60k)
+        assertTrue("60KB single-line prose must split into >= 25 bounded blocks", unbrokenBlocks.size >= 25)
+        for (b in unbrokenBlocks) {
+            val p = b as com.nexusai.app.ui.chat.MdBlock.ParagraphBlock
+            assertTrue("Each split ParagraphBlock must be <= 2,400 chars, got ${p.text.length}", p.text.length <= 2_400)
         }
     }
 }

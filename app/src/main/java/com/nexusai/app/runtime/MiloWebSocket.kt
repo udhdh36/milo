@@ -64,7 +64,16 @@ class MiloWebSocket(
 
                 val sock: Socket = if (useTls) {
                     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-                    val ssl = factory.createSocket() as SSLSocket
+                    val rawTsSock = if (MiloTailscaleManager.shouldRouteThroughBuiltIn(host)) {
+                        MiloTailscaleManager.openSocket(host, port, connectTimeoutMs)
+                    } else {
+                        null
+                    }
+                    val ssl = if (rawTsSock != null) {
+                        factory.createSocket(rawTsSock, host, port, true) as SSLSocket
+                    } else {
+                        factory.createSocket() as SSLSocket
+                    }
                     ssl.soTimeout = connectTimeoutMs
                     val params = ssl.sslParameters
                     if (!isIpLiteral(host)) {
@@ -72,7 +81,9 @@ class MiloWebSocket(
                     }
                     params.endpointIdentificationAlgorithm = "HTTPS"
                     ssl.sslParameters = params
-                    ssl.connect(InetSocketAddress(host, port), connectTimeoutMs)
+                    if (rawTsSock == null) {
+                        ssl.connect(InetSocketAddress(host, port), connectTimeoutMs)
+                    }
                     ssl.startHandshake()
                     ssl
                 } else {
@@ -357,7 +368,9 @@ class MiloWebSocket(
     internal companion object {
         fun isLocalOrPrivateHost(host: String): Boolean {
             val h = host.trim().lowercase().removePrefix("[").removeSuffix("]")
-            if (h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "10.0.2.2" || h.endsWith(".local")) {
+            if (h == "127.0.0.1" || h == "localhost" || h == "::1" || h == "10.0.2.2" ||
+                h.endsWith(".local") || h.endsWith(".ts.net") || MiloTailscaleManager.isTailscaleAddressOrPeer(h)
+            ) {
                 return true
             }
             val parts = h.split('.')

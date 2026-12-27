@@ -352,15 +352,7 @@ private enum MiloLogoCache {
     static let deepSeek = CachedLogoPath(Path(SVGPathParser.parse(MiloBrandPathData.deepSeek)))
     static let apple = CachedLogoPath(Path(SVGPathParser.parse(MiloBrandPathData.apple)))
     static let windows = CachedLogoPath(Path(SVGPathParser.parse(MiloBrandPathData.windows)))
-    static let ollama: CachedLogoPath = {
-        let p = CGMutablePath()
-        p.addRoundedRect(in: CGRect(x: 4, y: 6, width: 16, height: 14), cornerWidth: 7, cornerHeight: 7)
-        p.addEllipse(in: CGRect(x: 5.5, y: 2.5, width: 4, height: 5.5))
-        p.addEllipse(in: CGRect(x: 14.5, y: 2.5, width: 4, height: 5.5))
-        p.addEllipse(in: CGRect(x: 8.2, y: 11.2, width: 2.2, height: 2.2))
-        p.addEllipse(in: CGRect(x: 13.6, y: 11.2, width: 2.2, height: 2.2))
-        return CachedLogoPath(Path(p))
-    }()
+    static let ollama = CachedLogoPath(Path(SVGPathParser.parse(MiloBrandPathData.ollama)))
     static let openCode: CachedLogoPath = {
         let p = CGMutablePath()
         p.addRect(CGRect(x: 3, y: 3, width: 18, height: 18))
@@ -368,18 +360,7 @@ private enum MiloLogoCache {
         p.addRect(CGRect(x: 9.2, y: 9.2, width: 5.6, height: 5.6))
         return CachedLogoPath(Path(p))
     }()
-    static let customProvider: CachedLogoPath = {
-        let p = CGMutablePath()
-        p.move(to: CGPoint(x: 12, y: 2))
-        p.addLine(to: CGPoint(x: 21, y: 7))
-        p.addLine(to: CGPoint(x: 21, y: 17))
-        p.addLine(to: CGPoint(x: 12, y: 22))
-        p.addLine(to: CGPoint(x: 3, y: 17))
-        p.addLine(to: CGPoint(x: 3, y: 7))
-        p.closeSubpath()
-        p.addEllipse(in: CGRect(x: 9, y: 9, width: 6, height: 6))
-        return CachedLogoPath(Path(p))
-    }()
+    static let customProvider = CachedLogoPath(Path(SVGPathParser.parse(MiloBrandPathData.customProvider)))
     static let tux: CachedLogoPath = {
         // Ported from Android `HostOsLogoDrawable.buildLinuxTuxPath()` (even-odd fill).
         let p = CGMutablePath()
@@ -439,15 +420,17 @@ public struct ProviderLogoView: View {
     public let provider: String
     public var size: CGFloat = 16
     public var onDarkSurface: Bool = false
+    public var monochromeColor: Color? = nil
 
-    public init(provider: String, size: CGFloat = 16, onDarkSurface: Bool = false) {
+    public init(provider: String, size: CGFloat = 16, onDarkSurface: Bool = false, monochromeColor: Color? = nil) {
         self.provider = provider
         self.size = size
         self.onDarkSurface = onDarkSurface
+        self.monochromeColor = monochromeColor
     }
 
     public var body: some View {
-        let monochromeTint = onDarkSurface ? Color.white.opacity(0.94) : palette.textPrimary
+        let monochromeTint = monochromeColor ?? (onDarkSurface ? Color.white.opacity(0.94) : palette.textPrimary)
         Group {
             switch provider {
             case "Claude":
@@ -465,13 +448,13 @@ public struct ProviderLogoView: View {
             case "OpenCode":
                 FittedLogoShape(source: MiloLogoCache.openCode).fill(monochromeTint, style: FillStyle(eoFill: true))
             case "Ollama":
-                FittedLogoShape(source: MiloLogoCache.ollama).fill(Color(hex: "#0F766E"), style: FillStyle(eoFill: true))
+                FittedLogoShape(source: MiloLogoCache.ollama).fill(monochromeTint)
             case "DeepSeek":
                 FittedLogoShape(source: MiloLogoCache.deepSeek).fill(Color(hex: "#4D6BFE"))
             case "Custom":
-                FittedLogoShape(source: MiloLogoCache.customProvider).fill(Color(hex: "#6D28D9"), style: FillStyle(eoFill: true))
+                FittedLogoShape(source: MiloLogoCache.customProvider).fill(monochromeTint)
             default:
-                FittedLogoShape(source: MiloLogoCache.customProvider).fill(monochromeTint, style: FillStyle(eoFill: true))
+                FittedLogoShape(source: MiloLogoCache.customProvider).fill(monochromeTint)
             }
         }
         .frame(width: size, height: size)

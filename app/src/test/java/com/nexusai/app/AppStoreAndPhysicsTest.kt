@@ -70,6 +70,7 @@ import com.nexusai.app.ui.chat.ChatScrollMath
 import com.nexusai.app.ui.chat.MdBlock
 import com.nexusai.app.ui.chat.MdRenderUnit
 import com.nexusai.app.ui.chat.cleanProcessCommandPreview
+import com.nexusai.app.ui.chat.computeModelCardTargetHeightPx
 import com.nexusai.app.ui.chat.computeProviderSlotWidthPx
 import com.nexusai.app.ui.chat.computeTraceHeaderPresentation
 import com.nexusai.app.ui.chat.extractLatestThinkingSnippet
@@ -1534,7 +1535,7 @@ class AppStoreAndPhysicsTest {
         val archPerfConv = AppStore.botConversations.first { it.id == "bconv_arch_perf" }
         assertEquals("代码架构师", AppStore.conversationDisplayName(archPerfConv))
         val chiefMainConv = AppStore.botConversations.first { it.id == "bconv_chief_main" }
-        assertEquals("幕僚长 · 总控", AppStore.conversationDisplayName(chiefMainConv))
+        assertEquals("幕僚长", AppStore.conversationDisplayName(chiefMainConv))
         val groupArchConv = AppStore.botConversations.first { it.id == "bconv_group_arch" }
         assertEquals("new-app-ai 架构评议群", AppStore.conversationDisplayName(groupArchConv))
         val nonGroupBotIds = AppStore.botConversations.filter { it.kind != BotConvKind.GROUP }.map { it.botId }
@@ -1786,6 +1787,16 @@ class AppStoreAndPhysicsTest {
             assertTrue(directConv.messages.last().isContextResetMarker)
             assertFalse(AppStore.stopBotConversationRun(directConv.id))
 
+            directConv.runState = BotRunState.APPROVAL_PAUSED
+            directConv.messages.add(com.nexusai.app.model.BotChatBubble(
+                "pending-stop", false, "", "now",
+                approvalCard = com.nexusai.app.model.BotApprovalCard("card", "edit", "host", "edit", "low"),
+            ))
+            assertTrue(AppStore.stopBotConversationRun(directConv.id))
+            assertEquals(BotRunState.IDLE, directConv.runState)
+            assertEquals(ApprovalDecision.REJECTED, directConv.messages.first { it.id == "pending-stop" }.approvalCard?.decision)
+            assertFalse(AppStore.resolveBotApproval(directConv.id, "pending-stop", true))
+
             // 3. Rename bot, toggle unread, rename conversation, clear messages
             assertTrue(AppStore.renameBot(tempBot.id, "重命名后助手"))
             assertEquals("重命名后助手", AppStore.botById(tempBot.id)?.name)
@@ -1943,6 +1954,7 @@ class AppStoreAndPhysicsTest {
                 ),
             )
             val seqBefore = AppStore.sessions[si].messageSeq
+            val renderBefore = AppStore.sessions[si].renderRevision
 
             val t1 = MiloWireCodec.decodeDelta(
                 JSONObject("""{"rev":21,"kind":"thinkingChunk","sessionId":"${sess.id}","messageId":"$asstId","textAppend":"第一步分析"}"""),
@@ -1969,7 +1981,8 @@ class AppStoreAndPhysicsTest {
             assertEquals("run_command git status -sb", afterMsg.processSteps.first().command)
             assertEquals("完成", afterMsg.processSteps.first().durationLabel)
             assertEquals("## main", afterMsg.processSteps.first().outputLog)
-            assertTrue(afterSess.messageSeq >= seqBefore + 4)
+            assertEquals(seqBefore, afterSess.messageSeq)
+            assertTrue(afterSess.renderRevision >= renderBefore + 4)
 
             // Test MidTurnSendMode.QUEUE while running + promoteSessionQueuedPromptToSteer + removeSessionQueuedPrompt
             val liveIdx = AppStore.sessions.indexOfFirst { it.id == sess.id }
@@ -2088,6 +2101,15 @@ class AppStoreAndPhysicsTest {
         assertEquals(200, computeProviderSlotWidthPx(innerTrackWidthPx = 800, providerCount = 6))
         assertEquals(0, computeProviderSlotWidthPx(innerTrackWidthPx = 0, providerCount = 2))
         assertEquals(0, computeProviderSlotWidthPx(innerTrackWidthPx = 800, providerCount = 0))
+    }
+
+    @Test
+    fun modelSelectorCardHeightClampsScrollablePopoversAndPreservesEmbeddedNaturalHeight() {
+        assertEquals(180, computeModelCardTargetHeightPx(naturalContentHeightPx = 180, maxAllowedHeightPx = 320, scrollable = true))
+        assertEquals(320, computeModelCardTargetHeightPx(naturalContentHeightPx = 640, maxAllowedHeightPx = 320, scrollable = true))
+        assertEquals(640, computeModelCardTargetHeightPx(naturalContentHeightPx = 640, maxAllowedHeightPx = 320, scrollable = false))
+        assertEquals(220, computeModelCardTargetHeightPx(naturalContentHeightPx = 220, maxAllowedHeightPx = Int.MAX_VALUE, scrollable = true))
+        assertEquals(0, computeModelCardTargetHeightPx(naturalContentHeightPx = -10, maxAllowedHeightPx = 320, scrollable = true))
     }
 
     @Test
@@ -2289,6 +2311,27 @@ class AppStoreAndPhysicsTest {
             assertTrue("Expected monotonic non-increasing alpha at $i ($prev -> $cur)", cur <= prev)
             assertTrue("Expected gentle per-step drop <= 12 at $i ($prev -> $cur)", prev - cur <= 12)
         }
+
+        // Cross-stack parity gate: Chat, BotChatDetail, BotTab, BotProfile, and PanelTab must keep
+        // zero solid top plateau (topSolidPx == 0f) so the C-infinity curve starts continuously from
+        // y=0 (top bezel) down to topPx+height (exact v2.35.10 atmospheric fade).
+        fun readUiFile(relPath: String): String = sequenceOf(
+            java.io.File("src/main/java/com/nexusai/app/$relPath"),
+            java.io.File("app/src/main/java/com/nexusai/app/$relPath"),
+        ).first { it.exists() }.readText()
+
+        val sessionTabSrc = readUiFile("ui/chat/SessionTabView.kt")
+        assertFalse("SessionTabView must not add an opaque topSolidPx wall over status bar", sessionTabSrc.contains("topScrimView.topSolidPx = topPx.toFloat()"))
+        val botChatSrc = readUiFile("ui/bot/BotChatDetailView.kt")
+        assertFalse("BotChatDetailView must not add an opaque topSolidPx wall over status bar", botChatSrc.contains("topScrim.topSolidPx = topSafeInsetPx.toFloat()"))
+        val panelTabSrc = readUiFile("ui/panel/PanelTabView.kt")
+        assertTrue("PanelTabView must keep zero solid top plateau", panelTabSrc.contains("topScrim.topSolidPx = 0f"))
+        assertFalse("PanelTabView must not add an opaque topSolidPx wall", panelTabSrc.contains("topScrim.topSolidPx = topPx.toFloat()"))
+        assertFalse("PanelTabView must not add an extra +dp(50f) opaque plateau below status bar", panelTabSrc.contains("topScrim.topSolidPx = (topPx + dp(50f))"))
+        val botTabSrc = readUiFile("ui/bot/BotTabView.kt")
+        assertFalse("BotTabView must not add an opaque topSolidPx wall over status bar", botTabSrc.contains("topScrim.topSolidPx = topPx.toFloat()"))
+        val botProfileSrc = readUiFile("ui/bot/BotProfileView.kt")
+        assertFalse("BotProfileView must not add an opaque topSolidPx wall over status bar", botProfileSrc.contains("topScrim.topSolidPx = topPx.toFloat()"))
     }
 
     @Test
@@ -2409,6 +2452,7 @@ class AppStoreAndPhysicsTest {
             assertEquals(ActivityIndicatorState.NONE, AppStore.sessionActivityState(parentViewed))
             assertEquals(SubAgentStatus.NEEDS_REVIEW, AppStore.sessions.first { it.id == "sa_seed_2" }.subagentStatus)
         } finally {
+            AppStore.clearHostWorkspaceCacheForTests()
             AppStore.isRemoteConnected = origRemote
             AppStore.projects.clear()
             AppStore.projects.addAll(origProjects)
@@ -3092,6 +3136,7 @@ class AppStoreAndPhysicsTest {
             assertEquals(ModelPermission.FULL_ACCESS, AppStore.defaultModelPermission)
             assertTrue(AppStore.defaultFastMode)
         } finally {
+            AppStore.clearHostWorkspaceCacheForTests()
             AppStore.isRemoteConnected = savedIsRemote
             AppStore.setMidTurnSendMode(savedMidTurnMode)
             AppStore.projects.apply { clear(); addAll(savedProjects) }
@@ -3290,5 +3335,62 @@ class AppStoreAndPhysicsTest {
         val mainSrc = readSrc("MainActivity.kt")
         assertTrue("MainActivity must mount dockedChiefChatView in screenHost with isDockedTab = true", mainSrc.contains("isDockedTab = true"))
         assertTrue("MainActivity must add dockedChiefChatView to screenHost", mainSrc.contains("screenHost.addView(dockedChiefChatView"))
+    }
+
+    @Test
+    fun chiefRenameLegacyNormalizationAndBotFormsHandwritingGuard() {
+        val savedBots = AppStore.bots.map { it.copy() }
+        val savedConvs = AppStore.botConversations.map { it.copy() }
+        try {
+            // 1. Seeded chief bot uses "幕僚长" (never "幕僚长总控" or "幕僚长 · 总控")
+            assertEquals("幕僚长", AppStore.botById("bot_chief")?.name)
+
+            // 2. conversationDisplayName normalizes legacy non-custom chief titles while preserving custom titles
+            val legacyConv = BotConversation(
+                id = "bconv_legacy_chief_test",
+                botId = "bot_missing_legacy",
+                unreadCount = 0,
+                lastTime = "刚刚",
+                messages = mutableListOf(),
+                title = "幕僚长总控",
+                kind = BotConvKind.DISPATCHER,
+                hasCustomTitle = false,
+            )
+            assertEquals("幕僚长", AppStore.conversationDisplayName(legacyConv))
+            val legacyDotConv = legacyConv.copy(id = "bconv_legacy_dot_test", title = "幕僚长 · 总控")
+            assertEquals("幕僚长", AppStore.conversationDisplayName(legacyDotConv))
+            val customConv = legacyConv.copy(id = "bconv_custom_chief_test", title = "自定义调度室", hasCustomTitle = true)
+            assertEquals("自定义调度室", AppStore.conversationDisplayName(customConv))
+
+            // 3. Creating a DISPATCHER bot produces "幕僚长" welcome copy (never "幕僚长总控")
+            val created = AppStore.createBot(
+                name = "测试幕僚",
+                roleTag = "总控",
+                model = "Claude 4.6 Opus",
+                soulPrompt = "全局协同",
+                roleKind = BotRoleKind.DISPATCHER,
+            )
+            val createdConv = AppStore.botConversations.first { it.botId == created.id }
+            val welcome = createdConv.messages.firstOrNull()?.text.orEmpty()
+            assertTrue("Dispatcher welcome text must mention 幕僚长", welcome.contains("幕僚长"))
+            assertFalse("Dispatcher welcome text must not mention 幕僚长总控", welcome.contains("幕僚长总控"))
+
+            // 4. Static gate: BotProfileView EditTexts disable Android 14+ stylus auto-handwriting
+            val direct = java.io.File("src/main/java/com/nexusai/app/ui/bot/BotProfileView.kt")
+            val fromRoot = java.io.File("app/src/main/java/com/nexusai/app/ui/bot/BotProfileView.kt")
+            val profileSrc = (if (direct.exists()) direct else fromRoot).readText()
+            assertFalse("BotProfileView must not display 幕僚长总控", profileSrc.contains("幕僚长总控"))
+            val editTextCount = Regex("""EditText\s*\(""").findAll(profileSrc).count()
+            val handwritingGuardCount = Regex("""isAutoHandwritingEnabled\s*=\s*false""").findAll(profileSrc).count()
+            assertTrue(
+                "All EditText instances in BotProfileView ($editTextCount) should disable auto-handwriting ($handwritingGuardCount)",
+                handwritingGuardCount >= editTextCount && editTextCount > 0,
+            )
+        } finally {
+            AppStore.bots.clear()
+            AppStore.bots.addAll(savedBots)
+            AppStore.botConversations.clear()
+            AppStore.botConversations.addAll(savedConvs)
+        }
     }
 }

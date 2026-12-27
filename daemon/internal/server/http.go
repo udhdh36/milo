@@ -31,6 +31,7 @@ import (
 	"milo.nexusai/daemon/internal/proto"
 	"milo.nexusai/daemon/internal/relay"
 	"milo.nexusai/daemon/internal/store"
+	"milo.nexusai/daemon/internal/tsnetembed"
 	"milo.nexusai/daemon/internal/tunnel"
 	"milo.nexusai/daemon/internal/ws"
 )
@@ -52,6 +53,7 @@ type Server struct {
 	Engine           *orchestrator.Engine
 	Relay            *relay.Hub
 	Tunnel           *tunnel.Manager
+	EmbeddedTS       *tsnetembed.Engine
 	privKey          *ecdh.PrivateKey
 	pubB64           string
 	startAt          time.Time
@@ -84,11 +86,15 @@ func New(st *store.Store, eng *orchestrator.Engine, hub *relay.Hub) *Server {
 	if customU := st.CustomTunnelURL(); customU != "" {
 		_ = tm.SetCustomURL(customU)
 	}
+	tsEng := tsnetembed.NewEngine(func(snap tsnetembed.StatusSnapshot) {
+		st.SetEmbeddedTailscaleEndpoints(snap.Endpoints)
+	})
 	s := &Server{
 		Store:            st,
 		Engine:           eng,
 		Relay:            hub,
 		Tunnel:           tm,
+		EmbeddedTS:       tsEng,
 		privKey:          priv,
 		pubB64:           pub,
 		startAt:          time.Now(),
@@ -564,10 +570,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	hi := s.Store.HealthInfo()
+	hostInfo := s.Store.HostInfo()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":          true,
 		"serverId":    hi.ServerID,
 		"name":        hi.HostName,
+		"osKind":      hostInfo.OSKind,
 		"version":     hi.Version,
 		"rev":         hi.Rev,
 		"uptimeSec":   int64(time.Since(s.startAt).Seconds()),
@@ -1333,6 +1341,7 @@ func isAsyncLongRPC(method string) bool {
 		"chat.compact",
 		"http.proxy",
 		"tunnel.status", "tunnel.start", "tunnel.stop", "tunnel.configure",
+		"tailscale.status", "tailscale.start", "tailscale.stop", "tailscale.logout",
 		"attachment.upload", "attachment.uploadChunk", "attachment.uploadAbort",
 		"attachment.fetch", "attachment.fetchChunk", "attachment.thumb":
 		return true
@@ -1392,10 +1401,11 @@ type wsClient struct {
 	done             chan struct{}
 	once             sync.Once
 	subOnce          sync.Once
-	requireAuth      bool
-	requireE2EE      bool
-	remoteAddr       string
-	remoteRateKey    string
+	requireAuth       bool
+	requireE2EE       bool
+	remoteAddr        string
+	detectedTransport string
+	remoteRateKey     string
 	devMu            sync.RWMutex
 	deviceID         string
 	callerID         string
@@ -1887,6 +1897,65 @@ func (c *wsClient) writeLoop() {
 	}
 }
 
+func isTailscaleIP(ip net.IP) bool {
+	if ip == nil {
+		return false
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
+	}
+	ip16 := ip.To16()
+	return len(ip16) == 16 &&
+		ip16[0] == 0xfd && ip16[1] == 0x7a &&
+		ip16[2] == 0x11 && ip16[3] == 0x5c &&
+		ip16[4] == 0xa1 && ip16[5] == 0xe0
+}
+
+func extractIPFromAddrString(raw string) net.IP {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	host := trimmed
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if idx := strings.IndexByte(host, '%'); idx >= 0 {
+		host = host[:idx]
+	}
+	return net.ParseIP(host)
+}
+
+func classifyWSRequestTransport(r *http.Request) string {
+	if r == nil {
+		return "LAN"
+	}
+	remoteIP := extractIPFromAddrString(r.RemoteAddr)
+	var localIP net.IP
+	if la, ok := r.Context().Value(http.LocalAddrContextKey).(net.Addr); ok && la != nil {
+		localIP = extractIPFromAddrString(la.String())
+	}
+	if strings.TrimSpace(r.Header.Get("Cf-Connecting-Ip")) != "" ||
+		strings.TrimSpace(r.Header.Get("Cf-Ray")) != "" ||
+		((remoteIP == nil || remoteIP.IsLoopback()) && strings.TrimSpace(r.Header.Get("X-Forwarded-For")) != "") {
+		return "TUNNEL"
+	}
+	if isTailscaleIP(remoteIP) || isTailscaleIP(localIP) {
+		return "TAILSCALE"
+	}
+	if remoteIP != nil && remoteIP.IsLoopback() {
+		return "LOCAL"
+	}
+	if remoteIP != nil && (remoteIP.IsPrivate() || remoteIP.IsLinkLocalUnicast()) {
+		return "LAN"
+	}
+	if remoteIP != nil {
+		return "TUNNEL"
+	}
+	return "LAN"
+}
+
 func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 	if isCrossSiteBrowserRequest(r) {
 		http.Error(w, "forbidden cross-origin websocket", http.StatusForbidden)
@@ -1930,12 +1999,13 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 		browserCh:        make(chan proto.RpcEnvelope, 256),
 		asyncSem:         make(chan struct{}, 8),
 		done:             make(chan struct{}),
-		requireAuth:      !trustedLoopback,
-		requireE2EE:      wantE2EE,
-		remoteAddr:       r.RemoteAddr,
-		remoteRateKey:    rateKey,
-		deviceID:         authedDeviceID,
-		callerID:         callerID,
+		requireAuth:       !trustedLoopback,
+		requireE2EE:       wantE2EE,
+		remoteAddr:        r.RemoteAddr,
+		detectedTransport: classifyWSRequestTransport(r),
+		remoteRateKey:     rateKey,
+		deviceID:          authedDeviceID,
+		callerID:          callerID,
 	}
 	s.registerWSClient(cl)
 	go cl.writeLoop()
@@ -2021,20 +2091,22 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 					raw = plain
 				}
 			}
-			// First AEAD-authenticated C2S frame cryptographically proves possession of clientPubKey's private key.
-			if cl.getDeviceID() == "" {
-				if pendPub, _ := cl.getPendingPubKey(); pendPub != "" {
-					if dev, ok := s.Store.VerifyDeviceByPubKey(pendPub); ok {
-						cl.setDeviceID(dev.DeviceID)
-						s.Store.TouchDevice(dev.DeviceID, "DIRECT", cl.remoteAddr)
-					}
-				}
-			}
+			// Delay auto-TouchDevice until after unmarshaling env so an encrypted pair.status
+			// poll does not clear ApprovalAckCodes before GetPendingDeviceStatusDetailed runs.
 		}
 
 		var env proto.RpcEnvelope
 		if json.Unmarshal(raw, &env) != nil {
 			continue
+		}
+		// First AEAD-authenticated C2S frame cryptographically proves possession of clientPubKey's private key.
+		if e2eeActive && cl.getDeviceID() == "" && env.Method != "pair.status" {
+			if pendPub, _ := cl.getPendingPubKey(); pendPub != "" {
+				if dev, ok := s.Store.VerifyDeviceByPubKey(pendPub); ok {
+					cl.setDeviceID(dev.DeviceID)
+					s.Store.TouchDevice(dev.DeviceID, cl.detectedTransport, cl.remoteAddr)
+				}
+			}
 		}
 		if env.Method == "ping" || env.Type == "ping" {
 			pong, _ := json.Marshal(proto.RpcEnvelope{
@@ -2571,19 +2643,8 @@ func (s *Server) StartRelayClient(ctx context.Context, relayAddr, relayPath stri
 						peer.safetyCode = s.computeSafetyFingerprint(cliPubB64, info.ServerID)
 					}
 
-					// Authorization: only a clientPubKey matching an APPROVED PairedDevice record.
-					// The relay is untrusted under E2EE; new peers must complete pair.exchange inside the encrypted channel.
-					if dev, pubAuth := s.Store.VerifyDeviceByPubKey(cliPubB64); pubAuth {
-						peer.setDeviceID(dev.DeviceID)
-						peer.authorized.Store(true)
-						s.Store.TouchDevice(dev.DeviceID, "RELAY", "")
-					}
-
 					peers[ctrl.TargetID] = peer
 					s.registerRelayPeer(peer)
-					if peer.authorized.Load() {
-						peer.ensureSubscribed(s)
-					}
 					go peer.run(s)
 				}
 
@@ -2605,6 +2666,16 @@ func (s *Server) StartRelayClient(ctx context.Context, relayAddr, relayPath stri
 				var env proto.RpcEnvelope
 				if json.Unmarshal(plain, &env) != nil {
 					continue
+				}
+				// Authorization: only after AEAD succeeds (proving private-key possession) and
+				// excluding pair.status (which consumes ApprovalAckCodes itself on token handoff).
+				if !peer.authorized.Load() && env.Method != "pair.status" {
+					if dev, pubAuth := s.Store.VerifyDeviceByPubKey(peer.cliPubB64); pubAuth {
+						peer.setDeviceID(dev.DeviceID)
+						peer.authorized.Store(true)
+						s.Store.TouchDevice(dev.DeviceID, "RELAY", "")
+						peer.ensureSubscribed(s)
+					}
 				}
 				peer.enqueueRPC(s, env)
 			}
@@ -2707,6 +2778,59 @@ func (s *Server) executeRelayPeerRPC(p *relayPeerSubscriber, env proto.RpcEnvelo
 			}),
 		}
 
+	case "pair.status":
+		rlKey := "pair_status_relay:" + p.getCallerID()
+		if s.pairAttemptBlocked(rlKey) {
+			return proto.RpcEnvelope{ID: env.ID, Type: proto.EventRpcResult, OK: &okFalse, Error: "尝试过于频繁，请稍后再试"}
+		}
+		var req struct {
+			DeviceID     string `json:"deviceId"`
+			ApprovalCode string `json:"approvalCode"`
+		}
+		_ = json.Unmarshal(env.Params, &req)
+		status, dev, tok, codeMatched := s.Store.GetPendingDeviceStatusDetailed(
+			strings.TrimSpace(req.DeviceID), strings.TrimSpace(req.ApprovalCode),
+		)
+		if status == "APPROVED" && tok != "" && dev != nil {
+			p.setDeviceID(dev.DeviceID)
+			p.authorized.Store(true)
+			s.Store.TouchDevice(dev.DeviceID, "RELAY", "")
+			p.ensureSubscribed(s)
+			info := s.Store.HostInfo()
+			return proto.RpcEnvelope{
+				ID:   env.ID,
+				Type: proto.EventRpcResult,
+				OK:   &okTrue,
+				Result: mustJSON(map[string]any{
+					"ok":                 true,
+					"status":             "APPROVED",
+					"deviceId":           dev.DeviceID,
+					"deviceToken":        tok,
+					"serverId":           info.ServerID,
+					"hostName":           info.Name,
+					"osKind":             info.OSKind,
+					"endpoints":          info.Endpoints,
+					"tailscaleEndpoints": info.TailscaleEndpoints,
+					"tunnelUrl":          info.TunnelURL,
+					"relayUrl":           info.RelayURL,
+					"hostPubKey":         s.pubB64,
+					"safetyFingerprint":  dev.SafetyFingerprint,
+				}),
+			}
+		}
+		if status == "NOT_FOUND" || !codeMatched {
+			s.notePairFailure(rlKey)
+		}
+		return proto.RpcEnvelope{
+			ID:   env.ID,
+			Type: proto.EventRpcResult,
+			OK:   &okTrue,
+			Result: mustJSON(map[string]any{
+				"ok":     false,
+				"status": status,
+			}),
+		}
+
 	case "pair.auth":
 		var req struct {
 			DeviceToken string `json:"deviceToken"`
@@ -2717,6 +2841,7 @@ func (s *Server) executeRelayPeerRPC(p *relayPeerSubscriber, env proto.RpcEnvelo
 				p.setDeviceID(devID)
 				p.authorized.Store(true)
 				p.ensureSubscribed(s)
+				s.Store.TouchDevice(devID, "RELAY", "relay")
 				info := s.Store.HostInfo()
 				return proto.RpcEnvelope{
 					ID:   env.ID,
@@ -2727,6 +2852,8 @@ func (s *Server) executeRelayPeerRPC(p *relayPeerSubscriber, env proto.RpcEnvelo
 						"deviceId":          devID,
 						"serverId":          info.ServerID,
 						"hostName":          info.Name,
+						"osKind":            info.OSKind,
+						"transport":         "RELAY",
 						"safetyFingerprint": p.safetyCode,
 					}),
 				}
@@ -2747,6 +2874,8 @@ func (s *Server) executeRelayPeerRPC(p *relayPeerSubscriber, env proto.RpcEnvelo
 					"deviceId":          dev.DeviceID,
 					"serverId":          info.ServerID,
 					"hostName":          info.Name,
+					"osKind":            info.OSKind,
+					"transport":         "RELAY",
 					"safetyFingerprint": p.safetyCode,
 				}),
 			}
@@ -2820,6 +2949,7 @@ func (s *Server) handleE2EEUpgradeSync(cl *wsClient, env proto.RpcEnvelope) {
 					"serverId":        info.ServerID,
 					"protocol":        "nk-v2",
 					"safetyCode":      safetyStr,
+					"transport":       cl.detectedTransport,
 					"binaryFrames":    p.BinaryFrames,
 					"binaryEnvelopes": p.BinaryEnvelopes,
 				}
@@ -2897,7 +3027,7 @@ func (s *Server) dispatchRPC(cl *wsClient, env proto.RpcEnvelope) {
 	if cl.requireAuth {
 		devID := cl.getDeviceID()
 		if devID == "" {
-			if env.Method != "pair.auth" && env.Method != "pair.exchange" && env.Method != "ping" {
+			if env.Method != "pair.auth" && env.Method != "pair.exchange" && env.Method != "pair.status" && env.Method != "ping" {
 				okFalse := false
 				if raw, err := json.Marshal(proto.RpcEnvelope{
 					ID:    env.ID,
@@ -2934,7 +3064,7 @@ func (s *Server) dispatchRPC(cl *wsClient, env proto.RpcEnvelope) {
 	}
 	resEnv := s.executeSyncRPCForClient(callerKey, cl.streamSubID(), func(devID string) {
 		cl.setDeviceID(devID)
-		s.Store.TouchDevice(devID, "DIRECT", cl.remoteAddr)
+		s.Store.TouchDevice(devID, cl.detectedTransport, cl.remoteAddr)
 	}, cl.TrySendBestEffort, cl.binarySendFunc(), env)
 	if !cl.requireAuth || cl.getDeviceID() != "" {
 		cl.ensureSubscribed()
@@ -3024,6 +3154,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			return reply(nil, err.Error())
 		}
 		sess, asstID := s.Engine.SendChat(ctx, p)
+		if sess.ID == "" {
+			return reply(nil, "session is locked or archived")
+		}
 		return reply(map[string]any{"sessionId": sess.ID, "assistantMessageId": asstID}, "")
 
 	case "chat.steer":
@@ -3046,6 +3179,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			Attachments: p.Atts,
 			Behavior:    "steer",
 		})
+		if sess.ID == "" {
+			return reply(nil, "session is locked or archived")
+		}
 		return reply(map[string]any{"sessionId": sess.ID, "assistantMessageId": asstID}, "")
 
 	case "chat.queueRemove":
@@ -3078,78 +3214,37 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			AssistantMessageID string `json:"assistantMessageId"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
-		s.Engine.StopChat(p.SessionID)
-		var promptText string
-		var prevUserID string
-		var prevAtt []proto.Attachment
-		var targetAsstID string
-		s.Store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
-			for i := range d.Sessions {
-				if d.Sessions[i].ID == p.SessionID {
-					msgs := d.Sessions[i].Messages
-					tIdx := -1
-					if p.AssistantMessageID != "" {
-						for j := range msgs {
-							if msgs[j].ID == p.AssistantMessageID && !msgs[j].IsUser {
-								tIdx = j
-								break
-							}
-						}
-					} else {
-						for j := len(msgs) - 1; j >= 0; j-- {
-							if !msgs[j].IsUser {
-								tIdx = j
-								break
-							}
-						}
-					}
-					if tIdx >= 0 {
-						for k := tIdx - 1; k >= 0; k-- {
-							if msgs[k].IsUser {
-								promptText = msgs[k].Text
-								prevUserID = msgs[k].ID
-								prevAtt = msgs[k].Attachments
-								break
-							}
-						}
-						targetAsstID = msgs[tIdx].ID
-						msgs[tIdx].Text = ""
-						msgs[tIdx].ThinkingText = ""
-						msgs[tIdx].ProcessSteps = nil
-						msgs[tIdx].Attachments = nil
-						msgs[tIdx].ApprovalCard = nil
-						msgs[tIdx].RunDiffCard = nil
-						msgs[tIdx].CodeSnippet = nil
-						msgs[tIdx].CodeLanguage = nil
-						prov := d.Sessions[i].ProviderName
-						mod := d.Sessions[i].ModelName
-						eff := orchestrator.LocalizedEffortLabel(d.Sessions[i].ReasoningEffort, prov)
-						tag := fmt.Sprintf("%s · %s · 思考:%s", prov, mod, eff)
-						msgs[tIdx].ProviderName = &prov
-						msgs[tIdx].ModelName = &mod
-						msgs[tIdx].EffortLabel = &eff
-						msgs[tIdx].ModelTag = &tag
-						msgs = msgs[:tIdx+1]
-					}
-					d.Sessions[i].ProviderSessionID = ""
-					d.Sessions[i].Messages = msgs
-					cp := d.Sessions[i]
-					return proto.DeltaPatch{Session: &cp}
-				}
-			}
-			return proto.DeltaPatch{}
-		})
-		if promptText != "" || len(prevAtt) > 0 {
-			s.Engine.SendChat(ctx, orchestrator.ChatSendParams{
-				SessionID:      p.SessionID,
-				Text:           promptText,
-				UserMessageID:  prevUserID,
-				AssistantMsgID: targetAsstID,
-				Attachments:    prevAtt,
-				Behavior:       "interrupt",
-			})
+		current := s.chatForMutation(p.SessionID, true)
+		if current == nil || current.IsLocked || current.IsArchived {
+			return reply(nil, "session not editable")
 		}
-		return reply(map[string]any{"assistantMessageId": targetAsstID}, "")
+		target := -1
+		for j := len(current.Messages) - 1; j >= 0; j-- {
+			m := current.Messages[j]
+			if !m.IsUser && (p.AssistantMessageID == "" || m.ID == p.AssistantMessageID) {
+				target = j
+				break
+			}
+		}
+		if target < 1 || current.Messages[target].ID == "" {
+			return reply(nil, "no user prompt for regeneration")
+		}
+		prompt := current.Messages[target-1]
+		if !prompt.IsUser || prompt.ID == "" || (strings.TrimSpace(prompt.Text) == "" && len(prompt.Attachments) == 0) {
+			return reply(nil, "no user prompt for regeneration")
+		}
+		if current.IsRunning {
+			s.Engine.StopChat(p.SessionID)
+		}
+		_, asstID := s.Engine.SendChat(ctx, orchestrator.ChatSendParams{
+			SessionID: p.SessionID, Text: prompt.Text, Attachments: prompt.Attachments,
+			UserMessageID: prompt.ID, AssistantMsgID: current.Messages[target].ID,
+			ReplaceFromID: current.Messages[target].ID, Behavior: "interrupt",
+		})
+		if asstID == "" {
+			return reply(nil, "session changed during regeneration")
+		}
+		return reply(map[string]any{"assistantMessageId": asstID}, "")
 
 	case "chat.editResend":
 		var p struct {
@@ -3161,60 +3256,33 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			Attachments        []proto.Attachment `json:"attachments,omitempty"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
-		targetFound := false
-		s.Store.Read(func(d *store.DiskState) {
-			for _, sess := range d.Sessions {
-				if sess.ID == p.SessionID {
-					for _, m := range sess.Messages {
-						if m.ID == p.UserMessageID && m.IsUser {
-							targetFound = true
-							break
-						}
-					}
-					break
-				}
+		current := s.chatForMutation(p.SessionID, true)
+		if current == nil || current.IsLocked || current.IsArchived || p.UserMessageID == "" {
+			return reply(nil, "session not editable")
+		}
+		for _, m := range current.Messages {
+			if m.ID != p.UserMessageID || !m.IsUser {
+				continue
 			}
-		})
-		if !targetFound {
-			return reply(nil, "target user message not found")
-		}
-		s.Engine.StopChat(p.SessionID)
-		var keptAtt []proto.Attachment
-		mutated := false
-		s.Store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
-			for i := range d.Sessions {
-				if d.Sessions[i].ID == p.SessionID {
-					for mi, m := range d.Sessions[i].Messages {
-						if m.ID == p.UserMessageID && m.IsUser {
-							keptAtt = m.Attachments
-							d.Sessions[i].Messages = d.Sessions[i].Messages[:mi]
-							d.Sessions[i].ProviderSessionID = ""
-							mutated = true
-							cp := d.Sessions[i]
-							return proto.DeltaPatch{Session: &cp}
-						}
-					}
-					return proto.DeltaPatch{}
-				}
+			if len(p.Attachments) == 0 {
+				p.Attachments = m.Attachments
 			}
-			return proto.DeltaPatch{}
-		})
-		if !mutated {
-			return reply(nil, "target user message not found")
+			if strings.TrimSpace(p.NewText) == "" && len(p.Attachments) == 0 {
+				return reply(nil, "empty prompt")
+			}
+			if current.IsRunning {
+				s.Engine.StopChat(p.SessionID)
+			}
+			sess, asstID := s.Engine.SendChat(ctx, orchestrator.ChatSendParams{
+				SessionID: p.SessionID, Text: p.NewText, UserMessageID: p.NewUserMessageID, AssistantMsgID: p.AssistantMessageID,
+				Attachments: p.Attachments, Behavior: "interrupt", ReplaceFromID: p.UserMessageID,
+			})
+			if asstID == "" {
+				return reply(nil, "session changed during edit")
+			}
+			return reply(map[string]any{"sessionId": sess.ID, "assistantMessageId": asstID}, "")
 		}
-		useAtt := keptAtt
-		if len(p.Attachments) > 0 {
-			useAtt = p.Attachments
-		}
-		sess, asstID := s.Engine.SendChat(ctx, orchestrator.ChatSendParams{
-			SessionID:      p.SessionID,
-			Text:           p.NewText,
-			UserMessageID:  p.NewUserMessageID,
-			AssistantMsgID: p.AssistantMessageID,
-			Attachments:    useAtt,
-			Behavior:       "interrupt",
-		})
-		return reply(map[string]any{"sessionId": sess.ID, "assistantMessageId": asstID}, "")
+		return reply(nil, "target user message not found")
 
 	case "chat.fork":
 		var p struct {
@@ -3281,7 +3349,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		if saved == 0 && p.Saved > 0 {
 			s.Store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 				for i := range d.Sessions {
-					if d.Sessions[i].ID == p.SessionID {
+					if d.Sessions[i].ID == p.SessionID && !d.Sessions[i].IsLocked && !d.Sessions[i].IsRunning {
 						d.Sessions[i].CompactedTokensSaved += p.Saved
 						saved = p.Saved
 						cp := d.Sessions[i]
@@ -3298,10 +3366,17 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			SessionID string `json:"sessionId"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
+		if current := s.chatForMutation(p.SessionID, false); current == nil || current.IsLocked {
+			return reply(nil, "session not editable")
+		}
 		s.Engine.StopChat(p.SessionID)
+		cleared := false
 		s.Store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.Sessions {
-				if d.Sessions[i].ID == p.SessionID {
+				if d.Sessions[i].ID == p.SessionID && !d.Sessions[i].IsLocked {
+					cleared = true
+					d.Sessions[i].QueuedPrompts = nil
+					d.Sessions[i].HasUnreadCompletion = false
 					d.Sessions[i].Messages = []proto.ChatMessage{}
 					d.Sessions[i].CompactedTokensSaved = 0
 					d.Sessions[i].ProviderSessionID = ""
@@ -3312,6 +3387,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			}
 			return proto.DeltaPatch{}
 		})
+		if !cleared {
+			return reply(nil, "session not editable")
+		}
 		return reply(map[string]any{"ok": true}, "")
 
 	case "session.upsert":
@@ -3322,71 +3400,59 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		// Composer drafts are strictly local per-device UI state; never store or echo stale drafts.
 		sess.DraftText = ""
 		store.SanitizeSessionReplayDuplicates(&sess)
-		if sess.IsArchived {
-			shouldStop := false
-			s.Store.Read(func(d *store.DiskState) {
-				for _, existing := range d.Sessions {
-					if existing.ID == sess.ID && existing.IsRunning {
-						shouldStop = true
-						break
-					}
-				}
-			})
-			if shouldStop {
-				s.Engine.StopChat(sess.ID)
+		if prev := s.chatForMutation(sess.ID, false); prev != nil && prev.IsRunning &&
+			(sess.IsArchived || (sess.MessageSeq == prev.MessageSeq && (sess.IsLocked || !strPtrEqual(sess.ProjectID, prev.ProjectID)))) {
+			s.Engine.StopChat(sess.ID)
+			// Stopping advances the message version. Preserve the requested project move.
+			if sess.MessageSeq == prev.MessageSeq {
+				sess.MessageSeq++
+				sess.Messages = nil
 			}
 		}
 		s.Store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.Sessions {
 				if d.Sessions[i].ID == sess.ID {
 					existing := d.Sessions[i]
-					if sess.ProviderSessionID == "" &&
-						len(sess.Messages) > 0 &&
-						strings.EqualFold(strings.TrimSpace(sess.ProviderName), strings.TrimSpace(existing.ProviderName)) {
-						sess.ProviderSessionID = existing.ProviderSessionID
-					}
-					if sess.UpdatedAtMs == 0 && existing.UpdatedAtMs > 0 {
-						sess.UpdatedAtMs = existing.UpdatedAtMs
-					}
-					// Preserve live daemon-owned runtime state so metadata edits (pin/rename/draft) never clobber an active turn.
+					// Only the daemon advances messageSeq. Even a larger version can be
+					// stale (older clients counted streamed chunks as durable revisions).
+					stale := sess.MessageSeq != existing.MessageSeq
+					sess.MessageSeq = existing.MessageSeq
 					sess.IsRunning = existing.IsRunning
 					sess.ActiveMessageID = existing.ActiveMessageID
-					if existing.WorktreePath != "" {
-						sess.WorktreePath = existing.WorktreePath
+					sess.QueuedPrompts = existing.QueuedPrompts
+					sess.ProviderSessionID = existing.ProviderSessionID
+					sess.WorktreePath, sess.WorktreeBranch = existing.WorktreePath, existing.WorktreeBranch
+					sess.DiffFiles, sess.DiffAdded, sess.DiffRemoved = existing.DiffFiles, existing.DiffAdded, existing.DiffRemoved
+					if sess.UpdatedAtMs == 0 || stale {
+						sess.UpdatedAtMs = existing.UpdatedAtMs
 					}
-					if existing.WorktreeBranch != "" && sess.WorktreeBranch == "" {
-						sess.WorktreeBranch = existing.WorktreeBranch
+					if stale {
+						if !strPtrEqual(sess.ProjectID, existing.ProjectID) {
+							sess.GroupLabel = existing.GroupLabel
+						}
+						sess.ProjectID, sess.ParentSessionID = existing.ProjectID, existing.ParentSessionID
+						sess.HasUnreadCompletion, sess.SubagentStatus = existing.HasUnreadCompletion, existing.SubagentStatus
+						sess.CompactedTokensSaved = existing.CompactedTokensSaved
+						sess.IsLocked = existing.IsLocked
 					}
-					if len(sess.DiffFiles) == 0 && len(existing.DiffFiles) > 0 {
-						sess.DiffFiles = existing.DiffFiles
-					}
-					if existing.IsRunning {
+					// Pin, rename and lock requests are metadata-only even if a legacy
+					// client's locally incremented revision happens to match ours.
+					metadataOnly := sess.IsPinned != existing.IsPinned || sess.Title != existing.Title ||
+						sess.IsLocked != existing.IsLocked || sess.IsArchived != existing.IsArchived ||
+						!strPtrEqual(sess.ProjectID, existing.ProjectID)
+					if stale || metadataOnly || existing.IsRunning || existing.IsLocked || sess.Messages == nil {
 						sess.Messages = existing.Messages
-						sess.QueuedPrompts = existing.QueuedPrompts
-						sess.MessageSeq = existing.MessageSeq
-						sess.ProviderSessionID = existing.ProviderSessionID
-					} else {
-						if sess.MessageSeq < existing.MessageSeq {
-							// Stale client copy (another device or a finished turn changed messages since
-							// this client last synced): keep the daemon's messages, apply only metadata.
-							sess.Messages = existing.Messages
-							sess.MessageSeq = existing.MessageSeq
-							if !existing.HasUnreadCompletion && sess.HasUnreadCompletion {
-								sess.HasUnreadCompletion = false
-							}
-							if existing.SubagentStatus == "COMPLETED" && sess.SubagentStatus == "NEEDS_REVIEW" {
-								sess.SubagentStatus = existing.SubagentStatus
-							}
-						} else if !chatMessagesEqual(sess.Messages, existing.Messages) {
-							// Accepted a client-side message edit: bump the version so other devices'
-							// older copies cannot overwrite it later.
-							if sess.MessageSeq <= existing.MessageSeq {
-								sess.MessageSeq = existing.MessageSeq + 1
-							}
-						}
-						if len(existing.QueuedPrompts) > 0 && len(sess.QueuedPrompts) == 0 {
-							sess.QueuedPrompts = existing.QueuedPrompts
-						}
+					} else if !chatMessagesEqual(sess.Messages, existing.Messages) {
+						sess.MessageSeq++
+						sess.ProviderSessionID = ""
+					}
+					if !strings.EqualFold(strings.TrimSpace(sess.ProviderName), strings.TrimSpace(existing.ProviderName)) {
+						sess.ProviderSessionID = ""
+					}
+					if !strPtrEqual(sess.ProjectID, existing.ProjectID) {
+						store.ResetSessionWorkspace(&sess)
+					} else if sess.IsLocked != existing.IsLocked {
+						sess.MessageSeq++
 					}
 					if sess.IsArchived {
 						sess.HasUnreadCompletion = false
@@ -3460,10 +3526,13 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			SessionID string `json:"sessionId"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
+		if current := s.chatForMutation(p.SessionID, false); current == nil || current.IsLocked {
+			return reply(nil, "session not deletable")
+		}
 		var childSessionIDs []string
 		s.Store.Read(func(d *store.DiskState) {
 			for _, x := range d.Sessions {
-				if x.ParentSessionID != nil && *x.ParentSessionID == p.SessionID {
+				if !x.IsLocked && x.ParentSessionID != nil && *x.ParentSessionID == p.SessionID {
 					childSessionIDs = append(childSessionIDs, x.ID)
 				}
 			}
@@ -3477,8 +3546,19 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			wtPath   string
 		}
 		var deletedChildIDs []string
+		deleted := false
 		var disabledTasks []proto.ScheduledTask
 		s.Store.MutateAndEmit("sessionDelete", func(d *store.DiskState) proto.DeltaPatch {
+			var detached []proto.ChatSession
+			for _, sess := range d.Sessions {
+				if sess.ID == p.SessionID && !sess.IsLocked {
+					deleted = true
+					break
+				}
+			}
+			if !deleted {
+				return proto.DeltaPatch{}
+			}
 			projPathMap := map[string]string{}
 			for _, pr := range d.Projects {
 				projPathMap[pr.ID] = pr.WorkspacePath
@@ -3488,6 +3568,13 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			for _, x := range d.Sessions {
 				isParent := x.ID == p.SessionID
 				isChild := x.ParentSessionID != nil && *x.ParentSessionID == p.SessionID
+				if isChild && x.IsLocked {
+					x.ParentSessionID = nil
+					x.MessageSeq++
+					detached = append(detached, x)
+					out = append(out, x)
+					continue
+				}
 				if !isParent && !isChild {
 					out = append(out, x)
 					continue
@@ -3513,8 +3600,11 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					disabledTasks = append(disabledTasks, d.ScheduledTasks[ti])
 				}
 			}
-			return proto.DeltaPatch{DeletedSessionID: p.SessionID}
+			return proto.DeltaPatch{DeletedSessionID: p.SessionID, Sessions: detached}
 		})
+		if !deleted {
+			return reply(nil, "session not deletable")
+		}
 		for _, cid := range deletedChildIDs {
 			cidCopy := cid
 			s.Store.MutateAndEmit("sessionDelete", func(d *store.DiskState) proto.DeltaPatch {
@@ -3542,9 +3632,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			SubagentID string `json:"subagentId"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
-		targetID := strings.TrimSpace(p.SessionID)
+		targetID := strings.TrimSpace(p.SubagentID)
 		if targetID == "" {
-			targetID = strings.TrimSpace(p.SubagentID)
+			targetID = strings.TrimSpace(p.SessionID)
 		}
 		out, err := s.Engine.MergeSubagentWorktree(ctx, targetID)
 		if err != nil {
@@ -3582,6 +3672,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		}
 		diffs, _, _ := gitops.ComputeDualDiffs(ctx, resolvedPath, "")
 		proj.DiffFiles = diffs
+		if prevWorkspace != proj.WorkspacePath {
+			s.stopProjectChats(proj.ID)
+		}
 		var savedProj proto.Project
 		s.Store.MutateAndEmit("projectUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.Projects {
@@ -3600,10 +3693,20 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					if len(proj.DiffFiles) == 0 && len(existing.DiffFiles) > 0 && existing.WorkspacePath == proj.WorkspacePath {
 						proj.DiffFiles = existing.DiffFiles
 					}
+					var changed []proto.ChatSession
+					if existing.WorkspacePath != proj.WorkspacePath {
+						for j := range d.Sessions {
+							x := &d.Sessions[j]
+							if x.ProjectID != nil && *x.ProjectID == proj.ID {
+								store.ResetSessionWorkspace(x)
+								changed = append(changed, *x)
+							}
+						}
+					}
 					d.Projects[i] = proj
 					cp := store.CloneProject(proj)
 					savedProj = cp
-					return proto.DeltaPatch{Project: &cp}
+					return proto.DeltaPatch{Project: &cp, Sessions: changed}
 				}
 			}
 			d.Projects = append([]proto.Project{proj}, d.Projects...)
@@ -3620,6 +3723,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			DeleteInnerSessions bool   `json:"deleteInnerSessions"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
+		s.stopProjectChats(p.ProjectID)
 		var deletedSessionIDs []string
 		var worktreesToRemove []struct {
 			projPath string
@@ -3639,22 +3743,39 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			d.Projects = out
 			purged := map[string]bool{}
 			nextSessions := make([]proto.ChatSession, 0, len(d.Sessions))
+			if p.DeleteInnerSessions {
+				for _, x := range d.Sessions {
+					if x.ProjectID != nil && *x.ProjectID == p.ProjectID && !x.IsLocked {
+						purged[x.ID] = true
+					}
+				}
+			}
 			var updatedSessions []proto.ChatSession
 			for _, sess := range d.Sessions {
-				if sess.ProjectID != nil && *sess.ProjectID == p.ProjectID {
-					if p.DeleteInnerSessions && !sess.IsLocked {
-						purged[sess.ID] = true
-						deletedSessionIDs = append(deletedSessionIDs, sess.ID)
-						if projPath != "" && sess.WorktreePath != "" && sess.WorktreePath != projPath {
-							worktreesToRemove = append(worktreesToRemove, struct {
-								projPath string
-								wtPath   string
-							}{projPath, sess.WorktreePath})
-						}
-						continue
+				if purged[sess.ID] {
+					deletedSessionIDs = append(deletedSessionIDs, sess.ID)
+					if projPath != "" && sess.WorktreePath != "" && sess.WorktreePath != projPath {
+						worktreesToRemove = append(worktreesToRemove, struct {
+							projPath string
+							wtPath   string
+						}{projPath, sess.WorktreePath})
 					}
+					continue
+				}
+				changed := false
+				if sess.ParentSessionID != nil && purged[*sess.ParentSessionID] {
+					sess.ParentSessionID = nil
+					changed = true
+				}
+				if sess.ProjectID != nil && *sess.ProjectID == p.ProjectID {
 					sess.ProjectID = nil
+					store.ResetSessionWorkspace(&sess)
 					sess.GroupLabel = "今天"
+					changed = true
+				} else if changed {
+					sess.MessageSeq++
+				}
+				if changed {
 					updatedSessions = append(updatedSessions, sess)
 				}
 				nextSessions = append(nextSessions, sess)
@@ -3735,6 +3856,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			return reply(nil, err.Error())
 		}
 		conv, bid := s.Engine.SendBotMessage(ctx, p)
+		if conv.ID == "" {
+			return reply(nil, "Bot 会话不存在或归属不匹配")
+		}
 		return reply(map[string]any{"conversationId": conv.ID, "bubbleId": bid}, "")
 
 	case "bot.stop":
@@ -3781,9 +3905,10 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		var p struct {
 			ConversationID string `json:"conversationId"`
 			BubbleID       string `json:"bubbleId"`
+			HandoffValue   string `json:"handoffValue,omitempty"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
-		ok := s.Engine.ResolveTakeover(p.ConversationID, p.BubbleID)
+		ok := s.Engine.ResolveTakeoverWithHandoff(p.ConversationID, p.BubbleID, false, p.HandoffValue)
 		return reply(map[string]any{"ok": ok}, "")
 
 	case "bot.dismissTakeover":
@@ -3919,11 +4044,12 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			ControlMode    string `json:"controlMode"`
 			ConversationID string `json:"conversationId"`
 			BubbleID       string `json:"bubbleId"`
+			HandoffValue   string `json:"handoffValue,omitempty"`
 		}
 		if err := json.Unmarshal(env.Params, &p); err != nil {
 			return reply(nil, err.Error())
 		}
-		st, err := s.Engine.SetBrowserTakeoverControl(ctx, p.SessionID, p.ControlMode, p.ConversationID, p.BubbleID)
+		st, err := s.Engine.SetBrowserTakeoverControlWithHandoff(ctx, p.SessionID, p.ControlMode, p.ConversationID, p.BubbleID, p.HandoffValue)
 		if err != nil {
 			return reply(nil, err.Error())
 		}
@@ -4297,33 +4423,22 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			BotID string `json:"botId"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
-		var affectedConvIDs []string
-		s.Store.Read(func(d *store.DiskState) {
-			for _, c := range d.BotConversations {
-				if c.BotID == p.BotID {
-					affectedConvIDs = append(affectedConvIDs, c.ID)
-				}
-			}
-		})
-		for _, cid := range affectedConvIDs {
-			s.Engine.StopBotRun(cid)
-		}
-		s.Store.MutateAndEmit("botDelete", func(d *store.DiskState) proto.DeltaPatch {
-			out := make([]proto.BotContact, 0, len(d.Bots))
-			for _, b := range d.Bots {
-				if b.ID != p.BotID {
-					out = append(out, b)
-				}
-			}
-			d.Bots = out
-			return proto.DeltaPatch{DeletedBotID: p.BotID}
-		})
+		s.Engine.DeleteBotCascade(p.BotID)
 		return reply(map[string]any{"deleted": true}, "")
 
 	case "botConv.upsert":
 		var conv proto.BotConversation
 		if err := json.Unmarshal(env.Params, &conv); err != nil {
 			return reply(nil, err.Error())
+		}
+		if strings.TrimSpace(conv.ID) == "" {
+			return reply(nil, "Bot 会话 ID 不能为空")
+		}
+		// Provider resume handles are issued by the daemon. A cached client
+		// copy must not attach a different bot's model session to this chat.
+		conv.ProviderSessionID = ""
+		for i := range conv.SideChats {
+			conv.SideChats[i].ProviderSessionID = ""
 		}
 		// Composer drafts are strictly local per-device UI state; never store or echo stale drafts.
 		store.ClearBotConvDrafts(&conv)
@@ -4393,6 +4508,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			for i := range d.BotConversations {
 				if d.BotConversations[i].ID == conv.ID {
 					existing := d.BotConversations[i]
+					if !store.SameBotConversationOwner(existing, conv) {
+						return proto.DeltaPatch{}
+					}
 					var leadBot proto.BotContact
 					for _, b := range d.Bots {
 						if b.ID == conv.BotID || b.ID == existing.BotID {
@@ -4405,7 +4523,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					providerChanged := prevProv != "" && nextProv != "" && !strings.EqualFold(prevProv, nextProv)
 					if providerChanged {
 						conv.ProviderSessionID = ""
-					} else if conv.ProviderSessionID == "" {
+					} else {
 						conv.ProviderSessionID = existing.ProviderSessionID
 					}
 					existingSideByID := make(map[string]proto.BotSideChat, len(existing.SideChats))
@@ -4420,40 +4538,67 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 						existing.RunState == "APPROVAL_PAUSED" ||
 						existing.RunState == "TAKEOVER_REQUIRED" ||
 						existing.RunState == "QUESTION_PENDING"
-					staleMsgCopy := existing.MessageSeq > 0 && conv.MessageSeq < existing.MessageSeq
+					preserveHistory := conv.MessageSeq != existing.MessageSeq ||
+						conv.IsPinned != existing.IsPinned || conv.IsMuted != existing.IsMuted
+					// Scope deletion is a history edit too. A partial, stale list must not
+					// be interpreted as deleting a whole topic or a side conversation.
+					if preserveHistory {
+						conv.Topics = append([]proto.BotGroupTopic(nil), existing.Topics...)
+						conv.SideChats = append([]proto.BotSideChat(nil), existing.SideChats...)
+						conv.ActiveTopicID, conv.ActiveSideChatID = existing.ActiveTopicID, existing.ActiveSideChatID
+						conv.LastTime, conv.OrderSeq = existing.LastTime, existing.OrderSeq
+					} else if isActive {
+						for _, sc := range conv.SideChats {
+							delete(existingSideByID, sc.ID)
+						}
+						for _, sc := range existing.SideChats {
+							if _, missing := existingSideByID[sc.ID]; missing {
+								conv.SideChats = append(conv.SideChats, sc)
+							}
+							existingSideByID[sc.ID] = sc
+						}
+						for _, tp := range conv.Topics {
+							delete(existingTopicByID, tp.ID)
+						}
+						for _, tp := range existing.Topics {
+							if _, missing := existingTopicByID[tp.ID]; missing {
+								conv.Topics = append(conv.Topics, tp)
+							}
+							existingTopicByID[tp.ID] = tp
+						}
+					}
+					preserveRead := preserveHistory || conv.ReadSeq < existing.ReadSeq
+					if preserveRead {
+						conv.ReadSeq, conv.UnreadCount, conv.LastReadBubbleID = existing.ReadSeq, existing.UnreadCount, existing.LastReadBubbleID
+					}
 					staleReadCopy := conv.ReadSeq <= existing.ReadSeq
 					clearedReadViaUpsert := false
 
 					for si := range conv.SideChats {
 						if prevSC, ok := existingSideByID[conv.SideChats[si].ID]; ok {
-							if providerChanged {
+							if providerChanged || (!isActive && !preserveHistory && len(prevSC.Messages) > 0 && len(conv.SideChats[si].Messages) == 0) {
 								conv.SideChats[si].ProviderSessionID = ""
-							} else if conv.SideChats[si].ProviderSessionID == "" {
+							} else {
 								conv.SideChats[si].ProviderSessionID = prevSC.ProviderSessionID
 							}
-							if isActive || staleMsgCopy {
+							if isActive || preserveHistory {
 								conv.SideChats[si].Messages = prevSC.Messages
 							} else {
 								preserveBubbleTakeoverFields(prevSC.Messages, conv.SideChats[si].Messages)
 							}
-							if !prevSC.HasUnread && conv.SideChats[si].HasUnread && staleReadCopy {
+							if preserveRead {
+								conv.SideChats[si].HasUnread = prevSC.HasUnread
+							} else if !prevSC.HasUnread && conv.SideChats[si].HasUnread && staleReadCopy {
 								conv.SideChats[si].HasUnread = false
 							} else if prevSC.HasUnread && !conv.SideChats[si].HasUnread {
 								clearedReadViaUpsert = true
 							}
 						}
 					}
-					if isActive {
-						conv.RunState = existing.RunState
-						conv.LiveStatusText = existing.LiveStatusText
-						conv.LiveEmoji = existing.LiveEmoji
-						conv.LiveAction = existing.LiveAction
-						conv.LiveEye = existing.LiveEye
-						conv.Messages = existing.Messages
-						conv.QueuedPrompts = existing.QueuedPrompts
-						conv.Tickets = existing.Tickets
-						conv.MessageSeq = existing.MessageSeq
-					} else if staleMsgCopy {
+					conv.RunState = existing.RunState
+					conv.LiveStatusText = existing.LiveStatusText
+					conv.LiveEmoji, conv.LiveAction, conv.LiveEye = existing.LiveEmoji, existing.LiveAction, existing.LiveEye
+					if isActive || preserveHistory {
 						conv.Messages = existing.Messages
 						conv.QueuedPrompts = existing.QueuedPrompts
 						conv.Tickets = existing.Tickets
@@ -4480,24 +4625,29 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					}
 					for ti := range conv.Topics {
 						if prevTP, ok := existingTopicByID[conv.Topics[ti].ID]; ok {
-							if isActive || staleMsgCopy {
+							if isActive || preserveHistory {
 								conv.Topics[ti].Messages = prevTP.Messages
 							} else {
 								preserveBubbleTakeoverFields(prevTP.Messages, conv.Topics[ti].Messages)
 							}
-							if !prevTP.HasUnread && conv.Topics[ti].HasUnread && staleReadCopy {
+							if preserveRead {
+								conv.Topics[ti].HasUnread = prevTP.HasUnread
+							} else if !prevTP.HasUnread && conv.Topics[ti].HasUnread && staleReadCopy {
 								conv.Topics[ti].HasUnread = false
 							} else if prevTP.HasUnread && !conv.Topics[ti].HasUnread {
 								clearedReadViaUpsert = true
 							}
 						}
 					}
-					if !isActive && !staleMsgCopy {
+					if !preserveHistory {
 						msgsChanged := !botBubblesEqual(conv.Messages, existing.Messages) ||
 							!botQueuedPromptsEqual(conv.QueuedPrompts, existing.QueuedPrompts) ||
 							!botTopicsEqual(conv.Topics, existing.Topics) ||
 							!botSideChatsEqual(conv.SideChats, existing.SideChats)
-						if msgsChanged && conv.MessageSeq <= existing.MessageSeq {
+						if len(existing.Messages) > 0 && len(conv.Messages) == 0 {
+							conv.ProviderSessionID = ""
+						}
+						if msgsChanged {
 							conv.MessageSeq = existing.MessageSeq + 1
 						}
 					}
@@ -4520,7 +4670,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					} else if conv.LastReadBubbleID == "" && existing.LastReadBubbleID != "" && conv.UnreadCount == 0 {
 						conv.LastReadBubbleID = existing.LastReadBubbleID
 					}
-					if isActive || staleMsgCopy {
+					if isActive || preserveHistory {
 						if existing.UpdatedAtMs > conv.UpdatedAtMs {
 							conv.UpdatedAtMs = existing.UpdatedAtMs
 						}
@@ -4563,6 +4713,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			savedConv = cp
 			return proto.DeltaPatch{BotConv: &cp}
 		})
+		if savedConv.ID == "" {
+			return reply(nil, "Bot 会话归属不匹配")
+		}
 		return reply(savedConv, "")
 
 	case "botConv.markRead":
@@ -5607,6 +5760,48 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			"safetyFingerprint":  safetyFP,
 		}, "")
 
+	case "pair.status":
+		rlKey := "pair_status_rpc:" + callerID
+		if s.pairAttemptBlocked(rlKey) {
+			return reply(nil, "尝试过于频繁，请稍后再试")
+		}
+		var p struct {
+			DeviceID     string `json:"deviceId"`
+			ApprovalCode string `json:"approvalCode"`
+		}
+		_ = json.Unmarshal(env.Params, &p)
+		status, dev, tok, codeMatched := s.Store.GetPendingDeviceStatusDetailed(
+			strings.TrimSpace(p.DeviceID), strings.TrimSpace(p.ApprovalCode),
+		)
+		if status == "APPROVED" && tok != "" && dev != nil {
+			if onDeviceAuth != nil {
+				onDeviceAuth(dev.DeviceID)
+			}
+			info := s.Store.HostInfo()
+			return reply(map[string]any{
+				"ok":                 true,
+				"status":             "APPROVED",
+				"deviceId":           dev.DeviceID,
+				"deviceToken":        tok,
+				"serverId":           info.ServerID,
+				"hostName":           info.Name,
+				"osKind":             info.OSKind,
+				"endpoints":          info.Endpoints,
+				"tailscaleEndpoints": info.TailscaleEndpoints,
+				"tunnelUrl":          info.TunnelURL,
+				"relayUrl":           info.RelayURL,
+				"hostPubKey":         s.pubB64,
+				"safetyFingerprint":  dev.SafetyFingerprint,
+			}, "")
+		}
+		if status == "NOT_FOUND" || !codeMatched {
+			s.notePairFailure(rlKey)
+		}
+		return reply(map[string]any{
+			"ok":     false,
+			"status": status,
+		}, "")
+
 	case "device.list":
 		return reply(map[string]any{
 			"requireDeviceApproval": s.Store.RequireDeviceApproval(),
@@ -5647,18 +5842,26 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 
 	case "device.setApprovalPolicy":
 		var p struct {
-			Require bool `json:"require"`
+			Require               *bool `json:"require"`
+			RequireDeviceApproval *bool `json:"requireDeviceApproval"`
 		}
 		if err := json.Unmarshal(env.Params, &p); err != nil {
 			return reply(nil, err.Error())
 		}
-		hi := s.Store.SetRequireDeviceApproval(p.Require)
+		reqVal := false
+		if p.Require != nil {
+			reqVal = *p.Require
+		} else if p.RequireDeviceApproval != nil {
+			reqVal = *p.RequireDeviceApproval
+		}
+		hi := s.Store.SetRequireDeviceApproval(reqVal)
 		return reply(map[string]any{"ok": true, "requireDeviceApproval": hi.RequireDeviceApproval, "hostInfo": hi}, "")
 
 	case "tunnel.status":
 		return reply(map[string]any{
-			"tunnel":    s.Tunnel.Status(),
-			"tailscale": discovery.DetectTailscaleStatus(s.Store.Port()),
+			"tunnel":            s.Tunnel.Status(),
+			"tailscale":         discovery.DetectTailscaleStatus(s.Store.Port()),
+			"embeddedTailscale": s.EmbeddedTS.CachedStatus(),
 		}, "")
 
 	case "tunnel.start":
@@ -5682,6 +5885,40 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		}
 		s.Store.SetCustomTunnelURL(p.TunnelURL)
 		return reply(s.Tunnel.Status(), "")
+
+	case "tailscale.status":
+		return reply(map[string]any{
+			"system":   discovery.DetectTailscaleStatus(s.Store.Port()),
+			"embedded": s.EmbeddedTS.Status(),
+		}, "")
+
+	case "tailscale.start":
+		var p struct {
+			ControlURL  string `json:"controlUrl"`
+			AuthKey     string `json:"authKey"`
+			Hostname    string `json:"hostname"`
+			Interactive *bool  `json:"interactive"`
+		}
+		_ = json.Unmarshal(env.Params, &p)
+		interactive := true
+		if p.Interactive != nil {
+			interactive = *p.Interactive
+		} else if strings.TrimSpace(p.AuthKey) != "" {
+			interactive = false
+		}
+		snap, err := s.StartEmbeddedTailscale(p.ControlURL, p.AuthKey, p.Hostname, interactive)
+		if err != nil {
+			return reply(snap, err.Error())
+		}
+		return reply(snap, "")
+
+	case "tailscale.stop":
+		snap := s.StopEmbeddedTailscale(true)
+		return reply(snap, "")
+
+	case "tailscale.logout":
+		snap := s.LogoutEmbeddedTailscale()
+		return reply(snap, "")
 
 	default:
 		return reply(nil, "unknown method: "+env.Method)
@@ -5741,4 +5978,36 @@ func (s *Server) resolveProjectWorkdirParam(projectID, workdir string) string {
 func mustJSON(v any) json.RawMessage {
 	b, _ := json.Marshal(v)
 	return b
+}
+
+// Take a stable snapshot before canceling a run. The mutation checks the target again under the write lock.
+func (s *Server) chatForMutation(id string, includeHistory bool) *proto.ChatSession {
+	var snap *proto.ChatSession
+	s.Store.Read(func(d *store.DiskState) {
+		for _, chat := range d.Sessions {
+			if chat.ID == id {
+				cp := proto.ChatSession{IsLocked: chat.IsLocked, IsArchived: chat.IsArchived, IsRunning: chat.IsRunning, MessageSeq: chat.MessageSeq, ProjectID: chat.ProjectID}
+				if includeHistory {
+					cp = store.CloneSession(chat)
+				}
+				snap = &cp
+				break
+			}
+		}
+	})
+	return snap
+}
+
+func (s *Server) stopProjectChats(id string) {
+	var active []string
+	s.Store.Read(func(d *store.DiskState) {
+		for _, x := range d.Sessions {
+			if x.ProjectID != nil && *x.ProjectID == id && x.IsRunning {
+				active = append(active, x.ID)
+			}
+		}
+	})
+	for _, sid := range active {
+		s.Engine.StopChat(sid)
+	}
 }

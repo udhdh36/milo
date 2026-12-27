@@ -18,6 +18,7 @@ import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloRadius
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -81,6 +82,7 @@ object SessionContextMenu {
 
         val anticipationRunnable = Runnable {
             if (!cancelledBeforeTrigger && !isLongPressed && rowView.isAttachedToWindow) {
+                rowView.isPressed = true
                 rowView.animate()
                     .scaleX(0.974f)
                     .scaleY(0.974f)
@@ -93,6 +95,7 @@ object SessionContextMenu {
         val longPressRunnable = Runnable {
             if (!cancelledBeforeTrigger && rowView.isAttachedToWindow) {
                 isLongPressed = true
+                rowView.isPressed = false
                 rowView.parent?.requestDisallowInterceptTouchEvent(true)
                 HapticsEngine.longPressActivate(rowView)
                 rowView.animate().cancel()
@@ -119,6 +122,9 @@ object SessionContextMenu {
                     isLongPressed = false
                     cancelledBeforeTrigger = false
                     activeScrub = null
+                    v.drawableHotspotChanged(ev.x, ev.y)
+                    // Defer pressed veil to 90ms (matching native Android TAP_TIMEOUT / iOS UITableView)
+                    // so scroll starts never flash gray and quick taps launch highlight + push atomically on ACTION_UP.
                     v.postDelayed(anticipationRunnable, 90L)
                     v.postDelayed(longPressRunnable, 350L)
                     true
@@ -133,11 +139,13 @@ object SessionContextMenu {
                         val dist = hypot(ev.rawX - downRawX, ev.rawY - downRawY)
                         if (dist > touchSlop) {
                             cancelledBeforeTrigger = true
+                            v.isPressed = false
                             v.removeCallbacks(anticipationRunnable)
                             v.removeCallbacks(longPressRunnable)
                             v.animate().scaleX(1f).scaleY(1f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                             false
                         } else {
+                            v.drawableHotspotChanged(ev.x, ev.y)
                             true
                         }
                     } else {
@@ -149,12 +157,16 @@ object SessionContextMenu {
                     v.removeCallbacks(anticipationRunnable)
                     v.removeCallbacks(longPressRunnable)
                     if (isLongPressed) {
+                        v.isPressed = false
                         val draggedEnough = hypot(ev.rawX - downRawX, ev.rawY - downRawY) > scrubStartSlop
                         activeScrub?.onRelease(ev.rawX, ev.rawY, draggedEnough)
                         true
                     } else if (!cancelledBeforeTrigger) {
+                        v.drawableHotspotChanged(ev.x, ev.y)
+                        v.isPressed = true
                         v.animate().scaleX(1f).scaleY(1f).setDuration(MiloMotion.PRESS_UP_MS).setInterpolator(MiloMotion.EASE_OUT).start()
                         v.performClick()
+                        v.post { v.isPressed = false }
                         true
                     } else {
                         false
@@ -164,6 +176,7 @@ object SessionContextMenu {
                 MotionEvent.ACTION_CANCEL -> {
                     v.removeCallbacks(anticipationRunnable)
                     v.removeCallbacks(longPressRunnable)
+                    v.isPressed = false
                     cancelledBeforeTrigger = true
                     if (isLongPressed) {
                         isLongPressed = false
@@ -623,6 +636,7 @@ object SessionContextMenu {
                             typeface = fontMedium
                             setTextColor(p.accent)
                             setPadding(context.dp(8f), context.dp(4f), context.dp(8f), context.dp(4f))
+                            applyPressFeedback(p, cornerRadiusDp = 8f)
                             setOnClickListener {
                                 AppStore.toggleSessionArchived(sess.id)
                                 MiloToast.show(context, L("已恢复「${sess.title}」", "Restored \"${sess.title}\""))
@@ -637,6 +651,7 @@ object SessionContextMenu {
                             typeface = fontMedium
                             setTextColor(p.danger)
                             setPadding(context.dp(6f), context.dp(4f), context.dp(2f), context.dp(4f))
+                            applyPressFeedback(p, cornerRadiusDp = 8f)
                             setOnClickListener {
                                 if (sess.isLocked) {
                                     HapticsEngine.destructiveWarning(it)
@@ -767,6 +782,7 @@ object SessionContextMenu {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(context.dp(12f), context.dp(11f), context.dp(12f), context.dp(11f))
+                    applyPressFeedback(p, cornerRadiusDp = 10f)
                     setOnClickListener {
                         dismissPopover()
                         item.onSelect()
@@ -935,6 +951,7 @@ object SessionContextMenu {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(context.dp(8f), context.dp(10f), context.dp(8f), context.dp(10f))
+                    applyPressFeedback(p, cornerRadiusDp = 10f)
                     setOnClickListener {
                         AppStore.moveSessionToProject(session.id, proj.id, keepInBackground = keepInBackground)
                         MiloToast.show(context, L("已添加到项目「${proj.name}」", "Added to project \"${proj.name}\""))
@@ -981,6 +998,7 @@ object SessionContextMenu {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(context.dp(8f), context.dp(11f), context.dp(8f), context.dp(6f))
+                applyPressFeedback(p, cornerRadiusDp = 10f)
                 setOnClickListener {
                     dismissPopover()
                     showCreateAndMoveProjectDialog(context, session, keepInBackground = keepInBackground)
@@ -1162,6 +1180,7 @@ object SessionContextMenu {
                 setTextColor(p.textSecondary)
                 background = roundedBg(p.bgElevated, context.dpF(12f))
                 setPadding(context.dp(10f), context.dp(10f), context.dp(10f), context.dp(10f))
+                applyPressFeedback(p, cornerRadiusDp = 12f)
                 setOnClickListener { dismissPopover() }
             }
             val confirmBtn = TextView(context).apply {
@@ -1172,6 +1191,7 @@ object SessionContextMenu {
                 setTextColor(0xFFFFFFFF.toInt())
                 background = roundedBg(p.danger, context.dpF(12f))
                 setPadding(context.dp(10f), context.dp(10f), context.dp(10f), context.dp(10f))
+                applyPressFeedback(p, cornerRadiusDp = 12f, onDarkSurface = true)
                 setOnClickListener {
                     dismissPopover()
                     onConfirm()

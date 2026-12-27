@@ -7,7 +7,6 @@ public struct ActivityRailView: View {
 
     @State private var dropTargeted = false
     @State private var showUsagePopover = false
-    @Namespace private var activePillNamespace
 
     public init(store: AppStore) {
         self.store = store
@@ -42,9 +41,8 @@ public struct ActivityRailView: View {
             // center line as the 52pt page headers.
             VStack(spacing: 6) {
                 let dockSlice = Array(state.dockItems.prefix(SeedData.maxDockItems))
-                let matchedActiveId = dockSlice.first(where: { isDockItemActive($0) })?.id
                 ForEach(dockSlice) { item in
-                    railDockButton(for: item, isMatchedPillOwner: item.id == matchedActiveId)
+                    railDockButton(for: item)
                 }
 
                 if dropTargeted && state.dockItems.count < SeedData.maxDockItems {
@@ -142,9 +140,6 @@ public struct ActivityRailView: View {
         .frame(width: 52)
         .frame(maxHeight: .infinity)
         .background(railBackgroundColor.ignoresSafeArea(.container, edges: .top))
-        .animation(MiloMotion.snappySpring, value: state.activeDockId)
-        .animation(MiloMotion.snappySpring, value: state.chatSubPage)
-        .animation(MiloMotion.snappySpring, value: state.searchModalOpen)
         .contentShape(Rectangle())
         .onDrop(of: [.utf8PlainText, .plainText, .text], isTargeted: $dropTargeted) { providers in
             handleRailDrop(providers)
@@ -181,7 +176,7 @@ public struct ActivityRailView: View {
     }
 
     @ViewBuilder
-    private func railDockButton(for item: DockBarItem, isMatchedPillOwner: Bool) -> some View {
+    private func railDockButton(for item: DockBarItem) -> some View {
         let isCore = item.kind == .CORE_CHAT || item.kind == .CORE_BOT || item.kind == .CORE_PANEL
         let isActive = isDockItemActive(item)
 
@@ -231,12 +226,10 @@ public struct ActivityRailView: View {
             item: item,
             chiefAvatar: chiefAvatar,
             isActive: isActive,
-            isMatchedPillOwner: isMatchedPillOwner,
             isCore: isCore,
             activity: activity,
             unreadBadgeCount: unreadBadge,
             badgeCutoutColor: railBackgroundColor,
-            activePillNamespace: activePillNamespace,
             helpText: tip,
             onSelect: { store.selectDockItem(item.id) },
             onUnpin: { store.unpinDockItem(item.id) },
@@ -294,12 +287,10 @@ private struct RailDockItemButton: View {
     let item: DockBarItem
     var chiefAvatar: (style: BotAvatarStyle, color: String)? = nil
     let isActive: Bool
-    let isMatchedPillOwner: Bool
     let isCore: Bool
     let activity: ActivityIndicatorState
     let unreadBadgeCount: Int
     let badgeCutoutColor: Color
-    let activePillNamespace: Namespace.ID
     let helpText: String
     let onSelect: () -> Void
     let onUnpin: () -> Void
@@ -330,10 +321,6 @@ private struct RailDockItemButton: View {
                                 RoundedRectangle(cornerRadius: 12, style: .circular)
                                     .stroke(palette.accent, lineWidth: 1.2)
                             )
-                    } else if isActive && isMatchedPillOwner {
-                        RoundedRectangle(cornerRadius: 12, style: .circular)
-                            .fill(borderlessActivePillFill)
-                            .matchedGeometryEffect(id: "miloRailActivePill", in: activePillNamespace)
                     } else if isActive {
                         RoundedRectangle(cornerRadius: 12, style: .circular)
                             .fill(borderlessActivePillFill)
@@ -376,7 +363,7 @@ private struct RailDockItemButton: View {
             .frame(width: 38, height: 38)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .circular))
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloDock)
         .onHover { isHovered = $0 }
         .help(helpText)
 
@@ -440,7 +427,7 @@ private struct RailShortcutButton: View {
             .frame(width: 38, height: 38)
             .contentShape(RoundedRectangle(cornerRadius: 12, style: .circular))
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloDock)
         .onHover { isHovered = $0 }
         .help(helpText)
     }
@@ -468,7 +455,7 @@ private struct RailQuotaButton: View {
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .circular))
                 .animation(MiloMotion.hover, value: isHovered)
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloPlain(cornerRadius: 12))
         .onHover { isHovered = $0 }
         .help(helpText)
     }
@@ -493,7 +480,7 @@ private struct RailAvatarSettingsButton: View {
                 .contentShape(RoundedRectangle(cornerRadius: 12, style: .circular))
                 .animation(MiloMotion.hover, value: isHovered)
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloPlain(cornerRadius: 12))
         .onHover { isHovered = $0 }
         .help(helpText)
     }

@@ -1,6 +1,9 @@
 package com.nexusai.app
 
+import com.nexusai.app.core.GestureHapticGate
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.ui.bot.voiceSlideToEdit
+import com.nexusai.app.ui.components.pullReady
 import com.nexusai.app.core.TurnHapticCue
 import com.nexusai.app.core.TurnHapticOrchestrator
 import com.nexusai.app.core.TurnHapticSnapshot
@@ -52,6 +55,87 @@ class TurnHapticOrchestratorTest {
             }
             nowMs = target
         }
+    }
+
+    @Test
+    fun pullAndVoiceKeepTheirModeThroughFingerJitter() {
+        for (density in listOf(1f, 2.625f, 4f)) {
+            var ready = false
+            var ticks = 0
+            for (distance in listOf(87, 88, 86, 89, 87, 76)) {
+                val next = pullReady(distance * density, 88f * density, ready)
+                if (next && !ready) ticks++
+                ready = next
+            }
+            assertTrue(ready)
+            assertEquals(1, ticks)
+            assertFalse(pullReady(75f * density, 88f * density, ready))
+        }
+        assertFalse(voiceSlideToEdit(41f, false))
+        assertTrue(voiceSlideToEdit(43f, false))
+        assertTrue(voiceSlideToEdit(36f, true))
+        assertFalse(voiceSlideToEdit(31f, true))
+    }
+
+    @Test
+    fun fastScrubsAreBoundedWithoutDelayingTheFirstDetent() {
+        val gate = GestureHapticGate()
+        assertTrue(gate.acceptTick(0))
+        assertFalse(gate.acceptTick(47))
+        assertTrue(gate.acceptTick(48))
+        assertTrue(gate.acceptLongPress(100))
+        assertFalse(gate.acceptLongPress(109))
+        assertFalse(gate.acceptTick(156))
+        assertTrue(gate.acceptTick(180))
+        assertTrue(gate.acceptLongPress(420))
+    }
+
+    @Test
+    fun pendingCardWinsOverProgressAndCancelsDelayedTicks() {
+        val sched = FakeScheduler()
+        val cues = mutableListOf<TurnHapticCue>()
+        val orch = TurnHapticOrchestrator({ sched.nowMs }, sched::schedule, { true }, cues::add)
+        orch.trackTurn("card")
+        val waiting = TurnHapticSnapshot("card", true, "working", listOf("read"),
+            pendingInterventionKeys = listOf("ap:1"))
+        orch.onTurnSnapshot(waiting)
+        sched.advanceBy(500)
+        orch.onTurnSnapshot(waiting)
+        assertEquals(listOf(TurnHapticCue.INTERVENTION_ALERT), cues)
+
+        orch.trackTurn("delayed", preConnected = true)
+        orch.onTurnSnapshot(TurnHapticSnapshot("delayed", true, "working"))
+        sched.advanceBy(70)
+        orch.onTurnSnapshot(waiting.copy(turnId = "delayed"))
+        sched.advanceBy(1000)
+        assertEquals(listOf(TurnHapticCue.MODEL_CONNECTED, TurnHapticCue.INTERVENTION_ALERT), cues.takeLast(2))
+        orch.onTurnSnapshot(waiting.copy(turnId = "delayed", pendingInterventionKeys = emptyList(),
+            answerText = "answer", nonWarningStepKeys = listOf("read", "finish")))
+        assertEquals(TurnHapticCue.REASONING_TO_ANSWER, cues.last())
+    }
+
+    @Test
+    fun stopCancelsTimersAndIgnoresPartialResultsAndLateConnectionUntilRestart() {
+        val sched = FakeScheduler()
+        val cues = mutableListOf<TurnHapticCue>()
+        val orch = TurnHapticOrchestrator({ sched.nowMs }, sched::schedule, { true }, cues::add)
+        orch.receiveConnected("a")
+        assertTrue(orch.needsSnapshot("a"))
+        orch.onTurnSnapshot(TurnHapticSnapshot("a", true, "working"))
+        orch.cancelActiveTurns()
+        assertFalse(orch.needsSnapshot("a"))
+        orch.onTurnSnapshot(TurnHapticSnapshot("a", false, "working", answerText = "partial"))
+        orch.receiveConnected("a")
+        sched.advanceBy(1000)
+        assertEquals(listOf(TurnHapticCue.MODEL_CONNECTED), cues)
+        orch.trackTurn("a")
+        assertTrue(orch.needsSnapshot("a"))
+        assertEquals(1, cues.size)
+        orch.receiveConnected("a")
+        assertEquals(2, cues.size)
+        orch.onTurnSnapshot(TurnHapticSnapshot("a", false, isErrorText = true, isInterruptedText = true))
+        orch.onTurnSnapshot(TurnHapticSnapshot("a", false, answerText = "late"))
+        assertEquals(2, cues.size)
     }
 
     @Test
@@ -389,5 +473,96 @@ class TurnHapticOrchestratorTest {
         assertTrue(interactionBlock.contains("HapticConnectStyle.entries"))
         assertFalse("Interaction settings should stay concise without rowSubtitle clutter", interactionBlock.contains("rowSubtitle"))
         assertFalse("Interaction settings should stay concise without footer wall-of-text", interactionBlock.contains("addSectionFooter"))
+    }
+
+    @Test
+    fun reasoningConclusionReliablyFiresAcrossShortReasoningToolSpacerSeededAndRegeneratedTurns() {
+        val sched = FakeScheduler()
+        val emitted = mutableListOf<TurnHapticCue>()
+        val orch = TurnHapticOrchestrator(
+            clockMs = { sched.nowMs },
+            scheduleDelayed = sched::schedule,
+            canEmit = { true },
+            onEmit = { emitted.add(it) },
+        )
+
+        // 1. Short reasoning (< 1.5s) -> conclusion fires REASONING_TO_ANSWER, finish fires TURN_COMPLETE (< 4s)
+        orch.trackTurn("quick_r", preConnected = true)
+        sched.advanceBy(300L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "quick_r", isRunning = true, thinkingText = "快速分析"))
+        sched.advanceBy(600L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "quick_r", isRunning = true, thinkingText = "快速分析", answerText = "结论：方案 A"))
+        assertEquals(
+            listOf(
+                TurnHapticCue.MODEL_CONNECTED,
+                TurnHapticCue.REASONING_ENTER,
+                TurnHapticCue.REASONING_TO_ANSWER,
+            ),
+            emitted,
+        )
+        sched.advanceBy(800L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "quick_r", isRunning = false, thinkingText = "快速分析", answerText = "结论：方案 A。"))
+        assertEquals(
+            listOf(
+                TurnHapticCue.MODEL_CONNECTED,
+                TurnHapticCue.REASONING_ENTER,
+                TurnHapticCue.REASONING_TO_ANSWER,
+                TurnHapticCue.TURN_COMPLETE,
+            ),
+            emitted,
+        )
+
+        // 2. Tool step 100ms before conclusion defers REASONING_TO_ANSWER instead of swallowing it
+        emitted.clear()
+        orch.trackTurn("tool_r", preConnected = true)
+        sched.advanceBy(300L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "tool_r", isRunning = true, nonWarningStepKeys = listOf("s1")))
+        sched.advanceBy(500L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "tool_r", isRunning = true, nonWarningStepKeys = listOf("s1", "s2")))
+        assertEquals(
+            listOf(TurnHapticCue.MODEL_CONNECTED, TurnHapticCue.REASONING_ENTER, TurnHapticCue.REASONING_STEP_MICRO),
+            emitted,
+        )
+        sched.advanceBy(100L)
+        orch.onTurnSnapshot(
+            TurnHapticSnapshot(
+                turnId = "tool_r",
+                isRunning = true,
+                nonWarningStepKeys = listOf("s1", "s2"),
+                answerText = "最终结论",
+            ),
+        )
+        assertEquals(3, emitted.size)
+        sched.advanceBy(TurnHapticOrchestrator.MIN_CUE_SPACER_MS)
+        assertEquals(
+            listOf(
+                TurnHapticCue.MODEL_CONNECTED,
+                TurnHapticCue.REASONING_ENTER,
+                TurnHapticCue.REASONING_STEP_MICRO,
+                TurnHapticCue.REASONING_TO_ANSWER,
+            ),
+            emitted,
+        )
+
+        // 3. Seeded in-progress reasoning turn fires REASONING_TO_ANSWER immediately on conclusion
+        emitted.clear()
+        orch.seedExistingTurn(TurnHapticSnapshot(turnId = "seeded_r", isRunning = true, thinkingText = "持续推理中"))
+        sched.advanceBy(200L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "seeded_r", isRunning = true, thinkingText = "持续推理中", answerText = "结论已出"))
+        assertEquals(listOf(TurnHapticCue.REASONING_TO_ANSWER), emitted)
+
+        // 4. Regenerated message reusing same turnId resets finished state; brief 1-line finish avoids double-buzz
+        emitted.clear()
+        orch.trackTurn("quick_r", preConnected = true)
+        sched.advanceBy(300L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "quick_r", isRunning = true, thinkingText = "重新推理"))
+        sched.advanceBy(400L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "quick_r", isRunning = true, thinkingText = "重新推理", answerText = "新结论"))
+        sched.advanceBy(120L)
+        orch.onTurnSnapshot(TurnHapticSnapshot(turnId = "quick_r", isRunning = false, thinkingText = "重新推理", answerText = "新结论。"))
+        assertEquals(
+            listOf(TurnHapticCue.MODEL_CONNECTED, TurnHapticCue.REASONING_ENTER, TurnHapticCue.REASONING_TO_ANSWER),
+            emitted,
+        )
     }
 }

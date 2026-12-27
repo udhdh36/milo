@@ -1,5 +1,6 @@
 package com.nexusai.app.ui.components
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
@@ -21,6 +22,10 @@ import com.nexusai.app.core.roundedBg
 import com.nexusai.app.state.AppStore
 import kotlin.math.abs
 
+/** The hint, tactile detent and release must use the same latched threshold. */
+internal fun pullReady(rawPx: Float, thresholdPx: Float, wasReady: Boolean): Boolean =
+    rawPx >= if (wasReady) thresholdPx * (76f / 88f) else thresholdPx
+
 /**
  * Pull-down reveal container driven by C++20 rubber-band & spring physics.
  */
@@ -29,7 +34,8 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
     var isPullEnabled: Boolean = true
         set(value) {
             field = value
-            if (!value && isOpen) {
+            if (!value && (isOpen || isDragging || springAnimator.isRunning)) {
+                resetDrag()
                 close(animate = false)
             }
         }
@@ -117,8 +123,8 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
         private set
 
     private val springAnimator = ChoreographerSpringAnimator(
-        stiffness = 380f,
-        dampingRatio = 0.88f,
+        stiffness = 460f,
+        dampingRatio = 0.94f,
         onUpdate = { offsetPx -> applyVisualOffset(offsetPx) },
         onSettle = {
             if (!isOpen && contentHost.translationY <= 0.5f) {
@@ -180,7 +186,7 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
         dotsIndicator.visibility = View.GONE
         applySoftShadow(contentHost, 12f)
         onOpenStateChanged?.invoke(true)
-        if (animate) {
+        if (animate && ValueAnimator.areAnimatorsEnabled()) {
             springAnimator.animateTo(contentHost.translationY, revealHeight)
         } else {
             springAnimator.snapTo(revealHeight)
@@ -191,7 +197,7 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
         isOpen = false
         closeHandleTouchArea.visibility = View.GONE
         onOpenStateChanged?.invoke(false)
-        if (animate) {
+        if (animate && ValueAnimator.areAnimatorsEnabled()) {
             springAnimator.animateTo(contentHost.translationY, 0f)
         } else {
             springAnimator.snapTo(0f)
@@ -223,6 +229,13 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
         return false
     }
 
+    private fun resetDrag() {
+        activePointerId = MotionEvent.INVALID_POINTER_ID
+        isDragging = false
+        crossedThreshold = false
+        currentRawPullPx = 0f
+    }
+
     private fun handleSecondaryPointerUp(ev: MotionEvent) {
         val actionIndex = ev.actionIndex
         val pointerId = ev.getPointerId(actionIndex)
@@ -231,7 +244,8 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
             if (newIndex < ev.pointerCount) {
                 activePointerId = ev.getPointerId(newIndex)
                 downX = ev.getX(newIndex)
-                downY = ev.getY(newIndex)
+                // A replacement finger inherits the distance already pulled.
+                downY = ev.getY(newIndex) - if (isDragging && !draggingFromOpen) currentRawPullPx + touchSlop else 0f
                 startOffsetOnDrag = contentHost.translationY
             } else {
                 activePointerId = MotionEvent.INVALID_POINTER_ID
@@ -244,11 +258,10 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
 
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
+                resetDrag()
                 activePointerId = ev.getPointerId(0)
                 downX = ev.x
                 downY = ev.y
-                isDragging = false
-                crossedThreshold = false
                 startOffsetOnDrag = contentHost.translationY
                 draggingFromOpen = isOpen
                 if (isOpen && ev.y > contentHost.translationY) {
@@ -278,6 +291,8 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
                     springAnimator.stop()
                     revealContainer.visibility = View.VISIBLE
                     dotsIndicator.visibility = View.VISIBLE
+                    // Android sends this first intercepted MOVE to the child as CANCEL.
+                    updatePull(dy)
                     return true
                 }
             }
@@ -286,13 +301,41 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
                 val pIdx = if (activePointerId != MotionEvent.INVALID_POINTER_ID) ev.findPointerIndex(activePointerId) else 0
                 val curY = if (pIdx >= 0) ev.getY(pIdx) else ev.y
                 activePointerId = MotionEvent.INVALID_POINTER_ID
-                if (isOpen && !isDragging && downY > contentHost.translationY + dp(4f) && abs(curY - downY) < touchSlop) {
+                if (ev.actionMasked == MotionEvent.ACTION_UP && isOpen && !isDragging && downY > contentHost.translationY + dp(4f) && abs(curY - downY) < touchSlop) {
                     close(animate = true)
                     return true
                 }
             }
         }
         return super.onInterceptTouchEvent(ev)
+    }
+
+    private fun updatePull(dy: Float) {
+        currentRawPullPx = (dy - touchSlop).coerceAtLeast(0f)
+        val dotState = NativePhysicsEngine.computePullDots(currentRawPullPx, triggerThresholdPx)
+        contentHost.translationY = dotState.dampedOffsetPx
+
+        val progress = (dotState.dampedOffsetPx / measureRevealHeight()).coerceIn(0f, 1f)
+        revealContainer.alpha = (progress * 0.65f).coerceIn(0f, 1f)
+        onOffsetChanged?.invoke(dotState.dampedOffsetPx, progress)
+
+        val isReady = pullReady(currentRawPullPx, triggerThresholdPx, crossedThreshold)
+        if (isReady != crossedThreshold) {
+            crossedThreshold = isReady
+            if (isReady) {
+                HapticsEngine.gestureDetent(this)
+            }
+        }
+
+        dotsIndicator.visibility = View.VISIBLE
+        dotsIndicator.updatePull(
+            containerHeightPx = dotState.dampedOffsetPx,
+            spread = dotState.dotSpread,
+            centerScale = dotState.centerScale,
+            hint = if (isReady) hintReadyText else hintIdleText,
+            alphaFraction = ((currentRawPullPx / (triggerThresholdPx * 0.45f)).coerceIn(0f, 1f)) *
+                (1f - progress * 0.7f),
+        )
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -314,38 +357,14 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
                     applyVisualOffset(nextOffset)
                     return true
                 } else {
-                    currentRawPullPx = (dy - touchSlop).coerceAtLeast(0f)
-                    val dotState = NativePhysicsEngine.computePullDots(currentRawPullPx, triggerThresholdPx)
-                    contentHost.translationY = dotState.dampedOffsetPx
-
-                    val progress = (dotState.dampedOffsetPx / measureRevealHeight()).coerceIn(0f, 1f)
-                    revealContainer.alpha = (progress * 0.65f).coerceIn(0f, 1f)
-                    onOffsetChanged?.invoke(dotState.dampedOffsetPx, progress)
-
-                    val isReady = currentRawPullPx >= triggerThresholdPx
-                    if (isReady != crossedThreshold) {
-                        crossedThreshold = isReady
-                        if (isReady) {
-                            HapticsEngine.gestureDetent(this)
-                        }
-                    }
-
-                    dotsIndicator.visibility = View.VISIBLE
-                    dotsIndicator.updatePull(
-                        containerHeightPx = dotState.dampedOffsetPx,
-                        spread = dotState.dotSpread,
-                        centerScale = dotState.centerScale,
-                        hint = if (isReady) hintReadyText else hintIdleText,
-                        alphaFraction = ((currentRawPullPx / (triggerThresholdPx * 0.45f)).coerceIn(0f, 1f)) *
-                            (1f - ((dotState.dampedOffsetPx / measureRevealHeight()) * 0.7f).coerceIn(0f, 0.7f)),
-                    )
+                    updatePull(dy)
                     return true
                 }
             }
 
             MotionEvent.ACTION_UP -> {
-                activePointerId = MotionEvent.INVALID_POINTER_ID
-                isDragging = false
+                val ready = crossedThreshold
+                resetDrag()
                 if (draggingFromOpen) {
                     val revealH = measureRevealHeight()
                     if (contentHost.translationY < revealH * 0.72f) {
@@ -354,21 +373,14 @@ class PullDownRevealLayout(context: Context) : FrameLayout(context) {
                         open(animate = true)
                     }
                 } else {
-                    if (currentRawPullPx >= triggerThresholdPx) {
-                        open(animate = true)
-                    } else {
-                        close(animate = true)
-                    }
-                    currentRawPullPx = 0f
+                    if (ready) open(animate = true) else close(animate = true)
                 }
                 return true
             }
 
             MotionEvent.ACTION_CANCEL -> {
-                activePointerId = MotionEvent.INVALID_POINTER_ID
-                isDragging = false
-                currentRawPullPx = 0f
-                close(animate = true)
+                resetDrag()
+                if (draggingFromOpen) open(animate = true) else close(animate = true)
                 return true
             }
         }

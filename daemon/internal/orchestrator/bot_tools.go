@@ -24,23 +24,49 @@ import (
 // BotToolContext carries the runtime scope for executing unified Bot tools cleanly in-process
 // (from HTTP drivers) OR over local UDS/HTTP (from CLI `milo mcp-orchestrator` in bot mode).
 type BotToolContext struct {
-	Bot        proto.BotContact
-	Conv       proto.BotConversation
-	TopicID    *string
-	SideChatID *string
-	BubbleID   string
-	Workdir    string
-	Permission string
-	Plugins    []proto.PluginItem
-	Depth      int
-	ViaMCP     bool
+	Bot          proto.BotContact
+	Conv         proto.BotConversation
+	TopicID      *string
+	SideChatID   *string
+	BubbleID     string
+	Workdir      string
+	Permission   string
+	Plugins      []proto.PluginItem
+	Depth        int
+	ViaMCP       bool
+	AllowedTools []string
+}
+
+func requiredPluginForBotTool(name string) string {
+	switch strings.TrimSpace(name) {
+	case "memory_search", "memory_upsert", "memory_forget", "user_profile_update":
+		return "pl_memory"
+	case "browser_open", "browser_snapshot", "browser_act", "browser_request_takeover":
+		return "pl_browser"
+	case "git_status", "git_diff", "gh_list_prs", "gh_list_issues":
+		return "pl_mcp_gh"
+	case "workspace_rag_search":
+		return "pl_rag"
+	case "workspace_scripts_list", "workspace_script_run", "sandbox_eval":
+		return "pl_code_exec"
+	case "routine_list", "routine_upsert", "routine_delete", "proactive_config_get", "proactive_config_update", "proactive_preview_now":
+		return "pl_bot_schedule"
+	case "external_mcp_list", "external_mcp_call":
+		return "pl_mcp"
+	default:
+		return ""
+	}
 }
 
 func (e *Engine) miloBotMCPConfig(bot proto.BotContact, conv proto.BotConversation, workdir, perm string) *providers.MiloMCPConfig {
-	return e.miloBotMCPConfigWithScope(bot, conv, workdir, perm, "", 0)
+	return e.miloBotMCPConfigWithAllowed(bot, conv, workdir, perm, "", 0, nil)
 }
 
 func (e *Engine) miloBotMCPConfigWithScope(bot proto.BotContact, conv proto.BotConversation, workdir, perm, bubbleID string, depth int) *providers.MiloMCPConfig {
+	return e.miloBotMCPConfigWithAllowed(bot, conv, workdir, perm, bubbleID, depth, nil)
+}
+
+func (e *Engine) miloBotMCPConfigWithAllowed(bot proto.BotContact, conv proto.BotConversation, workdir, perm, bubbleID string, depth int, allowedTools []string) *providers.MiloMCPConfig {
 	bin, base, sock := e.resolveMCPTransport()
 	if bin == "" || (base == "" && sock == "") {
 		return nil
@@ -50,12 +76,23 @@ func (e *Engine) miloBotMCPConfigWithScope(bot proto.BotContact, conv proto.BotC
 		"MILO_BOT_ID":      bot.ID,
 		"MILO_BOT_CONV_ID": conv.ID,
 		"MILO_BOT_WORKDIR": workdir,
-		"MILO_BOT_PERM":    perm,
+		"MILO_BOT_PERM":    normalizeBotPermission(perm),
 		"MILO_DATA_DIR":    e.store.DataDir(),
 		"MILO_BOT_DEPTH":   fmt.Sprintf("%d", depth),
 	}
 	if strings.TrimSpace(bubbleID) != "" {
 		env["MILO_BOT_BUBBLE_ID"] = strings.TrimSpace(bubbleID)
+	}
+	if len(allowedTools) > 0 {
+		var clean []string
+		for _, t := range allowedTools {
+			if nt := strings.TrimSpace(t); nt != "" {
+				clean = append(clean, nt)
+			}
+		}
+		if len(clean) > 0 {
+			env["MILO_BOT_ALLOWED_TOOLS"] = strings.Join(clean, ",")
+		}
 	}
 	if base != "" {
 		env["MILO_DAEMON_URL"] = base
@@ -80,14 +117,27 @@ func (e *Engine) BuildBotToolSpecs(tctx BotToolContext) ([]providers.CustomToolS
 	codeExecOn := e.isPluginEnabled(tctx.Plugins, "pl_code_exec")
 	schedOn := e.isPluginEnabled(tctx.Plugins, "pl_bot_schedule")
 	mcpOn := e.isPluginEnabled(tctx.Plugins, "pl_mcp")
-	readOnly := strings.EqualFold(strings.TrimSpace(tctx.Permission), "READ_ONLY")
+	normPerm := normalizeBotPermission(tctx.Permission)
+	readOnly := normPerm == "READ_ONLY"
+	var allowedSet map[string]bool
+	if len(tctx.AllowedTools) > 0 {
+		allowedSet = make(map[string]bool, len(tctx.AllowedTools))
+		for _, name := range tctx.AllowedTools {
+			if clean := strings.TrimSpace(name); clean != "" {
+				allowedSet[clean] = true
+			}
+		}
+	}
 
 	var specs []providers.CustomToolSpec
 	add := func(s providers.CustomToolSpec) {
+		if len(allowedSet) > 0 && !allowedSet[s.Name] {
+			return
+		}
 		if readOnly && (s.IsMutating || s.RequiresShell) {
 			return
 		}
-		if s.RequiresShell && !strings.EqualFold(strings.TrimSpace(tctx.Permission), "FULL_ACCESS") && !strings.EqualFold(strings.TrimSpace(tctx.Permission), "APPROVAL") {
+		if s.RequiresShell && normPerm != "FULL_ACCESS" && normPerm != "APPROVAL" {
 			return
 		}
 		specs = append(specs, s)
@@ -291,7 +341,7 @@ func (e *Engine) BuildBotToolSpecs(tctx BotToolContext) ([]providers.CustomToolS
 		})
 	}
 
-	// 4. Web Search & Real Browser
+	// 4. Web Search, Read-Only Web Fetch & Real Browser
 	add(providers.CustomToolSpec{
 		Name:        "web_search",
 		Description: "Search the live public web for documentation, breaking news, or facts without needing an exact URL.",
@@ -302,6 +352,18 @@ func (e *Engine) BuildBotToolSpecs(tctx BotToolContext) ([]providers.CustomToolS
 				"max_results": map[string]any{"type": "integer"},
 			},
 			"required": []string{"query"},
+		},
+	})
+	add(providers.CustomToolSpec{
+		Name:        "web_fetch",
+		Description: "Fetch and extract readable plain text from a public HTTP/HTTPS webpage (SSRF-safe, read-only) to verify facts beyond search snippets.",
+		Parameters: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"url":       map[string]any{"type": "string", "description": "Public http:// or https:// URL to read."},
+				"max_chars": map[string]any{"type": "integer", "description": "Optional character cap (default 6000, max 16000)."},
+			},
+			"required": []string{"url"},
 		},
 	})
 	if browserOn {
@@ -704,13 +766,31 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 		return res, step, true
 	}
 
-	allowWrite := tctx.Permission != "READ_ONLY"
-	allowShell := tctx.Permission == "FULL_ACCESS" || tctx.Permission == "APPROVAL"
+	normPerm := normalizeBotPermission(tctx.Permission)
+	if normPerm == "" {
+		normPerm = "AUTO_EDIT"
+	}
+	allowWrite := normPerm != "READ_ONLY"
+	allowShell := normPerm == "FULL_ACCESS" || normPerm == "APPROVAL"
+	isApproval := normPerm == "APPROVAL"
 
-	requireMCPApproval := func(title, risk string) error {
-		if !tctx.ViaMCP || tctx.Permission != "APPROVAL" {
-			return nil
+	if len(tctx.AllowedTools) > 0 {
+		allowed := false
+		for _, name := range tctx.AllowedTools {
+			if strings.TrimSpace(name) == cleanName {
+				allowed = true
+				break
+			}
 		}
+		if !allowed {
+			return makeStep("已拦截 · "+cleanName, "", fmt.Errorf("当前执行上下文未开放工具 %s", cleanName))
+		}
+	}
+	if reqPlugin := requiredPluginForBotTool(cleanName); reqPlugin != "" && !e.isPluginEnabled(tctx.Plugins, reqPlugin) {
+		return makeStep("已拦截 · "+cleanName, "", fmt.Errorf("插件 %s 未启用，已拒绝调用工具 %s", reqPlugin, cleanName))
+	}
+
+	requestApprovalCard := func(title, risk string) error {
 		bubbleID := strings.TrimSpace(tctx.BubbleID)
 		topicID := tctx.TopicID
 		sideID := tctx.SideChatID
@@ -745,6 +825,23 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 			return fmt.Errorf("用户拒绝了此操作（或审批超时）")
 		}
 		return nil
+	}
+	// requireMCPApproval prompts only for CLI MCP calls on statically mutating tools (HTTP API drivers
+	// already prompt via OnPermissionRequest when CustomToolSpec.IsMutating/RequiresShell is true).
+	requireMCPApproval := func(title, risk string) error {
+		if !tctx.ViaMCP || !isApproval {
+			return nil
+		}
+		return requestApprovalCard(title, risk)
+	}
+	// requireDynamicApproval prompts in APPROVAL mode for BOTH HTTP API and CLI MCP when a tool's
+	// CustomToolSpec stays non-mutating (so read-only variants work in READ_ONLY) but this specific
+	// invocation mutates external state or spawns a local process.
+	requireDynamicApproval := func(title, risk string) error {
+		if !isApproval {
+			return nil
+		}
+		return requestApprovalCard(title, risk)
 	}
 
 	switch cleanName {
@@ -951,6 +1048,9 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 		return makeStep("查询可用跨模型池", string(b), nil)
 
 	case "cross_model_debate":
+		if tctx.Depth >= maxTeammateCallDepth {
+			return makeStep("跨模型盲审辩论", "", fmt.Errorf("已达最大嵌套深度 %d，禁止继续发起跨模型辩论", maxTeammateCallDepth))
+		}
 		topic := strArg("topic")
 		reqModels := strSliceArg("models")
 		if topic == "" || len(reqModels) < 2 {
@@ -982,6 +1082,7 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 				mctx, mcancel := context.WithTimeout(ctx, 90*time.Second)
 				defer mcancel()
 				res := providers.RunTurn(mctx, providers.TurnRequest{
+					BotID:        tctx.Bot.ID,
 					Provider:     resolved.Provider,
 					Model:        resolved.Name,
 					Permission:   "READ_ONLY",
@@ -1012,6 +1113,21 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 		out, err := providers.WebSearch(ctx, strArg("query"), intArg("max_results", 6))
 		return makeStep("联网搜索 · "+truncateOneLine(strArg("query"), 24), out, err)
 
+	case "web_fetch":
+		targetURL := strArg("url")
+		out, err := providers.FetchWebSnippet(ctx, targetURL)
+		if err == nil {
+			capChars := intArg("max_chars", 6000)
+			if capChars <= 0 {
+				capChars = 6000
+			}
+			if capChars > 16000 {
+				capChars = 16000
+			}
+			out = truncateRunes(out, capChars)
+		}
+		return makeStep("读取网页正文 · "+truncateOneLine(targetURL, 32), out, err)
+
 	case "browser_open":
 		out, err := e.BotBrowserOpen(ctx, tctx.Bot.ID, strArg("url"), boolArg("screenshot", false))
 		if err == nil && boolArg("screenshot", false) {
@@ -1033,7 +1149,7 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 			return makeStep("浏览器操作 · "+actLower, "", fmt.Errorf("只读模式禁止执行修改网页状态的交互操作"))
 		}
 		if isMutatingAct {
-			if err := requireMCPApproval("网页交互 · "+actLower, "操作网页元素"); err != nil {
+			if err := requireDynamicApproval("网页交互 · "+actLower, "操作网页元素"); err != nil {
 				return makeStep("浏览器操作 · "+actLower, "", err)
 			}
 		}
@@ -1044,7 +1160,7 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 		return makeStep("浏览器操作 · "+strArg("action"), out, err)
 
 	case "browser_request_takeover":
-		out, err := e.BotBrowserRequestTakeover(ctx, tctx.Bot.ID, strArg("title"), strArg("detail"), strArg("url"))
+		out, err := e.BotBrowserRequestTakeoverForScope(ctx, tctx.Bot.ID, tctx.Conv.ID, tctx.BubbleID, strArg("title"), strArg("detail"), strArg("url"))
 		return makeStep("推送竖屏实时网页接管", out, err)
 
 	case "workspace_rollback":
@@ -1197,6 +1313,9 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 		if !allowWrite {
 			return makeStep("更新主动脉搏配置", "", fmt.Errorf("只读模式禁止修改主动脉搏配置"))
 		}
+		if err := requireMCPApproval("更新主动脉搏配置", "修改主动提醒配置"); err != nil {
+			return makeStep("更新主动脉搏配置", "", err)
+		}
 		patch := ProactiveUpdatePatch{
 			AppendLike:    strArg("append_like"),
 			AppendDislike: strArg("append_dislike"),
@@ -1263,6 +1382,9 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 	case "proactive_preview_now":
 		if !allowWrite {
 			return makeStep("试发主动脉搏", "", fmt.Errorf("只读模式禁止触发主动推送"))
+		}
+		if err := requireMCPApproval("立即试发主动脉搏", "触发主动巡检与推送"); err != nil {
+			return makeStep("试发主动脉搏", "", err)
 		}
 		res, err := e.TriggerBotProactiveNow(ctx, tctx.Bot.ID, true)
 		b, _ := json.MarshalIndent(res, "", "  ")
@@ -1359,7 +1481,7 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 			return makeStep("HTTP 请求", "", fmt.Errorf("只读模式禁止发送 %s 请求", method))
 		}
 		if isMutatingMethod {
-			if err := requireMCPApproval("发送 HTTP "+method+" 请求", "外部网络写入请求"); err != nil {
+			if err := requireDynamicApproval("发送 HTTP "+method+" 请求", "外部网络写入请求"); err != nil {
 				return makeStep("HTTP 请求", "", err)
 			}
 		}
@@ -1391,6 +1513,9 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 		if target != "" {
 			if !allowShell {
 				return makeStep("列出外部 MCP 工具", "", fmt.Errorf("当前权限模式不允许启动外部本地 MCP 进程"))
+			}
+			if err := requireDynamicApproval("列出外部 MCP 工具 · "+target, "启动本地 MCP 进程"); err != nil {
+				return makeStep("列出外部 MCP 工具", "", err)
 			}
 			for _, srv := range servers {
 				if strings.EqualFold(srv.Name, target) {

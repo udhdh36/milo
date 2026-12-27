@@ -3,6 +3,7 @@ package com.nexusai.app.model
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.NotificationTextSanitizer
 import com.nexusai.app.core.ResolvedLanguage
 import java.util.Locale
 import kotlin.math.abs
@@ -76,6 +77,8 @@ enum class BotRunState(
     QUESTION_PENDING(3, "待回答", "Question"),
     APPROVAL_PAUSED(4, "待批准", "Approval"),
     TAKEOVER_REQUIRED(5, "需接管", "Takeover");
+
+    val canStop: Boolean get() = this == RUNNING || this == APPROVAL_PAUSED
 
     val label: String get() = L(labelZh, labelEn)
 }
@@ -1150,7 +1153,10 @@ data class ComposerAttachment(
         AttachmentUploadStatus.UPLOADING -> {
             val pct = (uploadProgress.coerceIn(0f, 1f) * 100f).toInt()
             val total = sizeBytes ?: 0L
-            if (total > 0L && uploadedBytes > 0L) {
+            if (total <= 0L) {
+                if (uploadedBytes > 0L) L("已传 ${formatByteCount(uploadedBytes)}", "Sent ${formatByteCount(uploadedBytes)}")
+                else L("上传中…", "Uploading…")
+            } else if (uploadedBytes > 0L) {
                 "$pct% · ${formatByteCount(uploadedBytes)}/${formatByteCount(total)}"
             } else {
                 L("上传中 $pct%", "Uploading $pct%")
@@ -1294,7 +1300,16 @@ data class ChatSession(
     val queuedPrompts: List<BotQueuedPrompt> = emptyList(),
     val providerSessionId: String? = null,
     val sectionName: String? = null,
-)
+    // Local render invalidation only. messageSeq belongs to the daemon and is persisted verbatim.
+    val renderRevision: Long = 0L,
+) {
+    fun canRegenerateAt(index: Int): Boolean {
+        if (isLocked || isArchived || index !in 1 until messages.size) return false
+        val prompt = messages[index - 1]
+        return !messages[index].isUser && prompt.isUser &&
+            (prompt.text.isNotBlank() || prompt.attachments.isNotEmpty())
+    }
+}
 
 enum class BotAvatarCategory(private val labelZh: String, private val labelEn: String) {
     WOODLAND("萌宠森林", "Woodland"),
@@ -1482,6 +1497,123 @@ data class BotContact(
     val proactiveLastSentAtMs: Long = 0L,
     val proactiveLastStatus: String = "",
 )
+
+const val MILO_REF_CONTEXT_OPEN = "<milo_ref_context>"
+const val MILO_REF_CONTEXT_CLOSE = "</milo_ref_context>"
+
+/**
+ * Strips any hidden `<milo_ref_context>...</milo_ref_context>` header attached when talking to
+ * an older un-upgraded `milod` host, so user bubbles and conversation previews render pure text.
+ */
+fun stripMiloRefContext(raw: String): String {
+    val trimmed = raw.trim()
+    val steerPrefix = "[引导当前任务] "
+    val hasSteer = trimmed.startsWith(steerPrefix)
+    val rest = if (hasSteer) trimmed.removePrefix(steerPrefix).trim() else trimmed
+    if (!rest.startsWith(MILO_REF_CONTEXT_OPEN)) return raw
+    val endIdx = rest.indexOf(MILO_REF_CONTEXT_CLOSE)
+    if (endIdx < 0) return raw
+    val after = rest.substring(endIdx + MILO_REF_CONTEXT_CLOSE.length).trim()
+    return if (hasSteer && after.isNotEmpty() && !after.startsWith(steerPrefix)) {
+        "$steerPrefix$after"
+    } else {
+        after
+    }
+}
+
+/**
+ * Zero-Regex O(maxChars) single-line preview extractor.
+ * Peels any leading `<milo_ref_context>...</milo_ref_context>` envelope without copying huge tails,
+ * strips inline `**` / `` ` `` markers, collapses whitespace runs, and caps output to [maxChars]
+ * so 400KB messages never trigger full-string regexes or 400KB single-line TextView HarfBuzz shaping.
+ */
+fun compactSingleLinePreview(raw: String, maxChars: Int = 240): String {
+    if (raw.isEmpty() || maxChars <= 0) return ""
+    val n = raw.length
+    var i = 0
+    while (i < n && raw[i].isWhitespace()) i++
+    val steerPrefix = "[引导当前任务] "
+    var prependSteer = false
+    if (raw.regionMatches(i, steerPrefix, 0, steerPrefix.length)) {
+        val afterSteer = i + steerPrefix.length
+        var j = afterSteer
+        while (j < n && raw[j].isWhitespace()) j++
+        if (raw.regionMatches(j, MILO_REF_CONTEXT_OPEN, 0, MILO_REF_CONTEXT_OPEN.length)) {
+            val closeIdx = raw.indexOf(MILO_REF_CONTEXT_CLOSE, j + MILO_REF_CONTEXT_OPEN.length)
+            if (closeIdx >= 0) {
+                i = closeIdx + MILO_REF_CONTEXT_CLOSE.length
+                while (i < n && raw[i].isWhitespace()) i++
+                if (i < n && !raw.regionMatches(i, steerPrefix, 0, steerPrefix.length)) {
+                    prependSteer = true
+                }
+            }
+        }
+    } else if (raw.regionMatches(i, MILO_REF_CONTEXT_OPEN, 0, MILO_REF_CONTEXT_OPEN.length)) {
+        val closeIdx = raw.indexOf(MILO_REF_CONTEXT_CLOSE, i + MILO_REF_CONTEXT_OPEN.length)
+        if (closeIdx >= 0) {
+            i = closeIdx + MILO_REF_CONTEXT_CLOSE.length
+            while (i < n && raw[i].isWhitespace()) i++
+        }
+    }
+    if (i >= n) return ""
+    val windowLen = maxOf(maxChars * 3, 4_096)
+    val windowEnd = minOf(n, i + windowLen).let { rawEnd ->
+        if (rawEnd < n && rawEnd > i && Character.isLowSurrogate(raw[rawEnd])) rawEnd - 1 else rawEnd
+    }
+    val slice = if (windowEnd - i > 2_048 && raw.indexOf("://", i) in i until windowEnd) {
+        com.nexusai.app.ui.chat.ChatMarkdownRenderer.sanitizeRunawayInlineUrlsInProse(raw.substring(i, windowEnd))
+    } else {
+        raw.substring(i, windowEnd)
+    }
+    val sn = slice.length
+    var si = 0
+    val out = StringBuilder(minOf(maxChars + 16, sn + 16))
+    if (prependSteer) {
+        out.append(steerPrefix)
+    }
+    var pendingSpace = false
+    while (si < sn && out.length < maxChars) {
+        val ch = slice[si]
+        if (ch == '`') {
+            si++
+            continue
+        }
+        if (ch == '*' && si + 1 < sn && slice[si + 1] == '*') {
+            si += 2
+            continue
+        }
+        if (ch.isWhitespace()) {
+            if (out.isNotEmpty()) pendingSpace = true
+            si++
+            continue
+        }
+        if (pendingSpace) {
+            out.append(' ')
+            pendingSpace = false
+            if (out.length >= maxChars) break
+        }
+        if (Character.isHighSurrogate(ch) && si + 1 < sn && Character.isLowSurrogate(slice[si + 1])) {
+            if (out.length + 2 > maxChars) break
+            out.append(ch).append(slice[si + 1])
+            si += 2
+            continue
+        }
+        out.append(ch)
+        si++
+    }
+    return out.toString().trim()
+}
+
+fun isMiloVersionAtLeast(raw: String?, minMajor: Int, minMinor: Int, minPatch: Int): Boolean {
+    val clean = raw?.trim()?.removePrefix("v")?.removePrefix("V").orEmpty()
+    if (clean.isEmpty()) return false
+    val parts = clean.split('.', '-').take(3).mapNotNull { it.toIntOrNull() }
+    if (parts.size < 3) return false
+    val (maj, min, pat) = Triple(parts[0], parts[1], parts[2])
+    if (maj != minMajor) return maj > minMajor
+    if (min != minMinor) return min > minMinor
+    return pat >= minPatch
+}
 
 data class BotReplyQuote(
     val bubbleId: String,
@@ -1811,12 +1943,7 @@ data class BotConversation(
                 MiloL10n.localize(last.takeoverCard.title)
             last.questionCard != null && last.questionCard.selectedOption == null ->
                 last.questionCard.question
-            else -> last.text
-                .replace("**", "")
-                .replace("`", "")
-                .replace('\n', ' ')
-                .replace(Regex("""\s+"""), " ")
-                .trim()
+            else -> NotificationTextSanitizer.stripMarkdownForNotification(compactSingleLinePreview(last.text, maxChars = 480))
                 .ifEmpty {
                     last.attachments.firstOrNull()?.let { "[${it.kind.label}] ${it.name}" }
                         ?: L("轻触开始对话", "Tap to start chatting")

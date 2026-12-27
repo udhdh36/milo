@@ -1,5 +1,6 @@
 package com.nexusai.app.ui.chat
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
@@ -32,6 +33,7 @@ import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ProviderLogoDrawable
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -148,7 +150,7 @@ class SessionDrawerView(
         isClickable = false
         isFocusable = false
         featherHeightDp = 46f
-        maxAlpha = 0.88f
+        maxAlpha = 1f
     }
 
     private val floatingFooterRow = LinearLayout(context).apply {
@@ -309,7 +311,12 @@ class SessionDrawerView(
     internal fun applyMorphProgress(state: DrawerMorphState) {
         lastFooterAlpha = state.footerAlpha
         lastFooterTy = state.footerTranslationY
+        val reduceMotion = !ValueAnimator.areAnimatorsEnabled()
+        val bloomScale = if (reduceMotion) 1f else 0.96f + 0.04f * state.footerAlpha
+        drawerBottomScrimView.alpha = state.footerAlpha
         floatingFooterRow.alpha = state.footerAlpha
+        floatingFooterRow.scaleX = bloomScale
+        floatingFooterRow.scaleY = bloomScale
         floatingFooterRow.translationY = state.footerTranslationY
     }
 
@@ -420,8 +427,12 @@ class SessionDrawerView(
             rebuildActionButtons()
         }
         syncTopScrimFade()
+        val bloomScale = if (!ValueAnimator.areAnimatorsEnabled()) 1f else 0.96f + 0.04f * lastFooterAlpha
+        drawerBottomScrimView.alpha = lastFooterAlpha
         floatingFooterRow.visibility = View.VISIBLE
         floatingFooterRow.alpha = lastFooterAlpha
+        floatingFooterRow.scaleX = bloomScale
+        floatingFooterRow.scaleY = bloomScale
         floatingFooterRow.translationY = lastFooterTy
 
         val oldRows = rows
@@ -438,8 +449,8 @@ class SessionDrawerView(
         applySoftShadow(newFreeSessionBtn, 10f)
         newFreeSessionBtn.addView(
             ImageView(context).apply {
-                layoutParams = LayoutParams(dp(16f), dp(16f)).apply { marginEnd = dp(7f) }
-                setImageDrawable(AppIconDrawable(AppIcon.NEW_CHAT, p.onAccent, dpF(2.0f)))
+                layoutParams = LayoutParams(dp(17f), dp(17f)).apply { marginEnd = dp(7f) }
+                setImageDrawable(AppIconDrawable(AppIcon.NEW_CHAT, p.onAccent, dpF(1.75f)))
             },
         )
         newFreeSessionBtn.addView(
@@ -817,6 +828,7 @@ class SessionDrawerView(
             }
             val refreshBtn = FrameLayout(context).apply {
                 contentDescription = L("刷新用量", "Refresh usage")
+                applyPressFeedback(p, isCircle = true)
                 setOnClickListener {
                     refreshIcon.animate().cancel()
                     refreshIcon.rotation = 0f
@@ -867,6 +879,7 @@ class SessionDrawerView(
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(44f)
                 setPadding(dp(2f), dp(10f), dp(2f), dp(6f))
+                applyPressFeedback(p, cornerRadiusDp = 10f)
                 setOnClickListener {
                     dismiss()
                     AppStore.openSettings(SettingsRoute.SUBSCRIPTIONS)
@@ -940,6 +953,7 @@ class SessionDrawerView(
                         dpF(9f),
                     )
                     setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+                    applyPressFeedback(p, cornerRadiusDp = 9f)
                     setOnClickListener {
                         dismiss()
                         MonochromeDialog.showManualAddressDialog(context) { endpoint ->
@@ -967,6 +981,7 @@ class SessionDrawerView(
                     if (dev.isCurrent) {
                         background = roundedBg(p.accentSoft, dpF(11f))
                     } else {
+                        applyPressFeedback(p, cornerRadiusDp = 11f)
                         setOnClickListener {
                             if (AppStore.selectHostDevice(dev.id)) {
                                 dismiss()
@@ -1054,6 +1069,7 @@ class SessionDrawerView(
                     orientation = HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(8f), dp(9f), dp(8f), dp(9f))
+                    applyPressFeedback(p, cornerRadiusDp = 10f)
                     setOnClickListener {
                         HapticsEngine.destructiveWarning(it)
                         dismiss()
@@ -1261,6 +1277,7 @@ class SessionDrawerView(
         fun bind(row: DrawerRow.NavEntryRow) {
             val p = AppStore.palette
             root.background = if (row.isActive) activeRowBackground() else null
+            root.applyPressFeedback(p, cornerRadiusDp = 15f)
             iconView.setImageDrawable(AppIconDrawable(row.icon, p.textPrimary, dpF(1.9f)))
             titleView.text = row.title
             titleView.typeface = if (row.isActive) fontSemibold else fontMedium
@@ -1273,6 +1290,7 @@ class SessionDrawerView(
             if (row.id == "nav_projects") {
                 quickCreateBtn.visibility = View.VISIBLE
                 quickCreateBtn.contentDescription = L("新建项目", "New Project")
+                quickCreateBtn.applyPressFeedback(p, isCircle = true)
                 quickCreateBubble.background = roundedBg(
                     ColorUtils.setAlphaComponent(p.textPrimary, if (p.isDark) 20 else 12),
                     dpF(15f),
@@ -1414,6 +1432,8 @@ class SessionDrawerView(
             root.scaleX = 1f
             root.scaleY = 1f
             root.background = if (row.isActive) activeRowBackground() else null
+            root.applyPressFeedback(p, cornerRadiusDp = 15f)
+            moreBtn.applyPressFeedback(p, isCircle = true)
             folderView.setImageDrawable(AppIconDrawable(AppIcon.FOLDER, proj.accentColor, dpF(1.85f)))
             nameView.text = proj.name
             nameView.typeface = if (row.isActive) fontSemibold else fontRegular
@@ -1584,6 +1604,8 @@ class SessionDrawerView(
             root.scaleX = 1f
             root.scaleY = 1f
             root.background = if (row.isActive) activeRowBackground() else null
+            root.applyPressFeedback(p, cornerRadiusDp = 15f)
+            moreBtn.applyPressFeedback(p, isCircle = true)
 
             titleView.text = sess.title
             titleView.typeface = if (row.isActive) fontSemibold else fontRegular

@@ -6,7 +6,52 @@ import Security
 
 @MainActor
 public enum MiloDesktopHaptics {
+    public enum Cue: String, Equatable, Sendable {
+        case reasoningToAnswer
+        case turnComplete
+        case reaction
+    }
+
+    // One physical cue per batch, even if the first token, final snapshot and
+    // a reaction arrive together. Navigation and row reuse never enter here.
+    static func preferredCue(in cues: [Cue]) -> Cue? {
+        if cues.contains(.reasoningToAnswer) { return .reasoningToAnswer }
+        if cues.contains(.turnComplete) { return .turnComplete }
+        return cues.first
+    }
+
+    static func hasNewBotReaction(previous: [BotChatBubble], current: [BotChatBubble]) -> Bool {
+        let reacted = current.filter { $0.reactions.contains { !$0.isFromUser && !$0.emoji.isEmpty } }
+        guard !reacted.isEmpty else { return false }
+        var oldById: [String: [BotBubbleReaction]] = [:]
+        for bubble in previous { oldById[bubble.id] = bubble.reactions }
+        return reacted.contains { bubble in
+            guard let old = oldById[bubble.id] else { return false }
+            return bubble.reactions.contains { reaction in
+                !reaction.isFromUser && !reaction.emoji.isEmpty && !old.contains {
+                    !$0.isFromUser && $0.actorId == reaction.actorId && $0.emoji == reaction.emoji
+                }
+            }
+        }
+    }
+
     public static var isEnabled: Bool = true
+    /// Optional test observer capturing emitted macOS Force Touch haptic cues.
+    public static var onEmitForTesting: ((Cue) -> Void)?
+
+    public static func emit(_ cue: Cue) {
+        guard isEnabled else { return }
+        onEmitForTesting?(cue)
+        guard NSApp != nil, NSApp.isActive else { return }
+        switch cue {
+        case .reasoningToAnswer:
+            NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+        case .turnComplete:
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+        case .reaction:
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        }
+    }
 }
 
 public struct StudioArtworkItem: Identifiable, Equatable, Sendable {
@@ -70,10 +115,13 @@ public extension Notification.Name {
 public final class AppStore {
     public var state: AppState {
         didSet {
-            invalidateDerivedStateCaches()
-            syncDerivedThemeAndLanguage()
+            if !suppressStateDidSetDerivedWork {
+                invalidateDerivedStateCaches()
+                syncDerivedThemeAndLanguage()
+            }
         }
     }
+    @ObservationIgnored private var suppressStateDidSetDerivedWork: Bool = false
     public private(set) var systemIsDark: Bool = false {
         didSet {
             syncDerivedThemeAndLanguage()
@@ -158,9 +206,16 @@ public final class AppStore {
     public var recentSearches: [String] = []
     public var pendingPanelPreviewTileId: String? = nil
     public var pendingInChatSearchQuery: String? = nil
+    public var pendingInChatSearchSessionId: String? = nil
+    private var explicitlyViewingArchivedSessionId: String? = nil
     public private(set) var isDaemonConnected: Bool = false
     public private(set) var liveOfferExpiresAtUnix: Int64 = 0
-    public private(set) var liveModelCatalog: [ModelOption] = []
+    public private(set) var liveModelCatalog: [ModelOption] = [] {
+        didSet {
+            modelOptionLookupCache = nil
+        }
+    }
+    private var modelOptionLookupCache: (byProviderAndKey: [String: ModelOption], byKey: [String: ModelOption])? = nil
     public var modelCatalog: [ModelOption] {
         liveModelCatalog.isEmpty ? SeedData.modelCatalog : liveModelCatalog
     }
@@ -184,6 +239,7 @@ public final class AppStore {
     public private(set) var liveTunnelURL: String = ""
     public private(set) var liveTunnelStatus: String = "stopped"
     public private(set) var liveTailscaleEndpoints: [String] = []
+    public private(set) var embeddedTailscaleStatus = MiloDaemonClient.EmbeddedTailscaleStatusPayload()
     public private(set) var liveHostLANEndpoints: [String] = []
     public var pendingDeepLinkOfferURI: String? = nil
     public var pendingDeepLinkOfferPayload: WirePairingOfferPayload? = nil
@@ -203,6 +259,10 @@ public final class AppStore {
     private var workspaceConnectionGeneration = 0
     private var loadedWorkspaceHostId: String? = nil
     private var activeConnectedURLString: String? = nil
+    private var disconnectNoticeTask: Task<Void, Never>? = nil
+    private var hasNotifiedConnectionFailure: Bool = false
+    private var suppressDisconnectToastUntilConnected: Bool = false
+    internal var disconnectToastGraceNanoseconds: UInt64 = 3_500_000_000
     private struct CachedAttachmentUpload: Sendable {
         let localPath: String
         let downloadPath: String
@@ -623,26 +683,111 @@ public final class AppStore {
         return copy
     }
 
-    private func commit(_ mutate: (inout AppState) -> Void, persist: Bool = true, syncBadge: Bool = true) {
+    private func commit(
+        _ mutate: (inout AppState) -> Void,
+        persist: Bool = true,
+        syncBadge: Bool = true,
+        skipDerivedInvalidation: Bool = false
+    ) {
         var next = state
         mutate(&next)
-        state = syncBadge ? Self.syncBotBadge(in: next) : next
+        if skipDerivedInvalidation {
+            suppressStateDidSetDerivedWork = true
+            state = syncBadge ? Self.syncBotBadge(in: next) : next
+            suppressStateDidSetDerivedWork = false
+        } else {
+            state = syncBadge ? Self.syncBotBadge(in: next) : next
+        }
         if persist {
             schedulePersistState()
         }
     }
 
     public func setAppActive(_ active: Bool) {
+        let wasActive = isAppActive
         isAppActive = active
+        if !active {
+            disconnectNoticeTask?.cancel()
+            disconnectNoticeTask = nil
+        } else {
+            if !wasActive {
+                disconnectNoticeTask?.cancel()
+                disconnectNoticeTask = nil
+                hasNotifiedConnectionFailure = false
+                if !isDaemonConnected && !suppressDisconnectToastUntilConnected && (!inMemory || liveDaemonURL != nil) {
+                    scheduleDisconnectFailureNotice()
+                }
+            }
+            markActiveVisibleTargetsReadIfNeeded()
+        }
     }
 
     public func showToast(_ message: String) {
-        let item = ToastItem(id: nextUid("toast"), message: MiloL10n.localize(message))
-        toasts = Array(toasts.suffix(2)) + [item]
+        let localized = MiloL10n.localize(message)
+        let item = ToastItem(id: nextUid("toast"), message: localized)
+        let deduped = toasts.filter { $0.navigationTarget != nil || $0.message != localized }
+        toasts = Array(deduped.suffix(2)) + [item]
         let toastId = item.id
         Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(2.8))
             self?.dismissToast(toastId)
+        }
+    }
+
+    private func formatNotConnectedToast() -> String {
+        if let remoteId = selectedRemoteHostId,
+           let name = state.connectedDevices.first(where: { $0.id == remoteId })?.name.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return L("未连接到「\(name)」", "Not connected to \"\(name)\"")
+        }
+        return L("未连接到本地守护进程", "Not connected to local daemon")
+    }
+
+    private func emitConnectionFailureToastOnce() {
+        guard !isDaemonConnected,
+              !suppressDisconnectToastUntilConnected,
+              !hasNotifiedConnectionFailure,
+              isAppActive else { return }
+        hasNotifiedConnectionFailure = true
+        showToast(formatNotConnectedToast())
+    }
+
+    private func scheduleDisconnectFailureNotice() {
+        guard disconnectNoticeTask == nil else { return }
+        let grace = disconnectToastGraceNanoseconds
+        disconnectNoticeTask = Task { @MainActor [weak self] in
+            if grace > 0 {
+                try? await Task.sleep(nanoseconds: grace)
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.disconnectNoticeTask = nil
+            self.emitConnectionFailureToastOnce()
+        }
+    }
+
+    /// Handles daemon/remote connection transitions: silent on connect (no "已连接" toast),
+    /// and emits a single warning toast if connection remains unavailable past the grace window.
+    internal func handleDaemonConnectionStateChange(
+        connected: Bool,
+        hostInfo: WireHostInfo?,
+        allowFailureNoticeInTests: Bool = false
+    ) {
+        isDaemonConnected = connected
+        if let hostInfo {
+            applyHostInfo(hostInfo)
+        } else if let sc = daemonClient.currentSafetyCode {
+            liveSafetyCode = sc
+        }
+        if connected {
+            disconnectNoticeTask?.cancel()
+            disconnectNoticeTask = nil
+            hasNotifiedConnectionFailure = false
+            suppressDisconnectToastUntilConnected = false
+            flushPendingBotMarkReads()
+        } else if !suppressDisconnectToastUntilConnected,
+                  !hasNotifiedConnectionFailure,
+                  (allowFailureNoticeInTests || !inMemory || liveDaemonURL != nil) {
+            scheduleDisconnectFailureNotice()
         }
     }
 
@@ -728,9 +873,33 @@ public final class AppStore {
         return "\(tokens)"
     }
 
+    private func resolvedModelOptionLookup() -> (byProviderAndKey: [String: ModelOption], byKey: [String: ModelOption]) {
+        if let cached = modelOptionLookupCache {
+            return cached
+        }
+        let catalog = modelCatalog
+        var byProviderAndKey: [String: ModelOption] = [:]
+        var byKey: [String: ModelOption] = [:]
+        byProviderAndKey.reserveCapacity(catalog.count * 2)
+        byKey.reserveCapacity(catalog.count * 2)
+        for opt in catalog {
+            let pnKey = opt.provider + "\u{0}" + opt.name
+            if byProviderAndKey[pnKey] == nil { byProviderAndKey[pnKey] = opt }
+            if byKey[opt.name] == nil { byKey[opt.name] = opt }
+            if let slug = opt.slug, !slug.isEmpty {
+                let psKey = opt.provider + "\u{0}" + slug
+                if byProviderAndKey[psKey] == nil { byProviderAndKey[psKey] = opt }
+                if byKey[slug] == nil { byKey[slug] = opt }
+            }
+        }
+        let built = (byProviderAndKey: byProviderAndKey, byKey: byKey)
+        modelOptionLookupCache = built
+        return built
+    }
+
     public func modelOptionFor(providerName: String, modelName: String) -> ModelOption? {
-        modelCatalog.first { $0.provider == providerName && ($0.name == modelName || $0.slug == modelName) }
-            ?? modelCatalog.first { $0.name == modelName || $0.slug == modelName }
+        let lookup = resolvedModelOptionLookup()
+        return lookup.byProviderAndKey[providerName + "\u{0}" + modelName] ?? lookup.byKey[modelName]
     }
 
     public func modelSupportsManualEffort(providerName: String, modelName: String) -> Bool {
@@ -867,6 +1036,16 @@ public final class AppStore {
         state.sessions.first { $0.id == state.activeSessionId }
             ?? state.sessions.first { !$0.isArchived && $0.parentSessionId == nil }
             ?? state.sessions.first { !$0.isArchived }
+    }
+
+    private func reconcileViewedArchive(in s: inout AppState) {
+        guard let id = explicitlyViewingArchivedSessionId else { return }
+        let viewed = s.sessions.first { $0.id == id && $0.id == s.activeSessionId }
+        if viewed?.isArchived == true { return }
+        if let viewed, viewed.projectId == nil, viewed.parentSessionId == nil {
+            s.lastStandaloneSessionId = viewed.id
+        }
+        explicitlyViewingArchivedSessionId = nil
     }
 
     public func rootStandaloneSession() -> ChatSession? {
@@ -1148,6 +1327,45 @@ public final class AppStore {
         state.providerSubscriptions.first { $0.provider == provider }?.isEnabled ?? true
     }
 
+    public func isProviderConfigured(_ provider: String) -> Bool {
+        if let cfg = providerConfigs[provider],
+           cfg.hasApiKey
+            || !cfg.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !cfg.customModels.isEmpty {
+            return true
+        }
+        return state.providerSubscriptions.contains { sub in
+            sub.provider == provider
+                && (sub.authenticated
+                    || sub.hasApiKey
+                    || !sub.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+    }
+
+    /// Configured & enabled providers shown in the model selector popover (1:1 parity with Android & Linux).
+    public func configuredProvidersForSelector(including activeProvider: String? = nil) -> [String] {
+        var all = availableProviders
+        for p in state.providerSubscriptions.map(\.provider) where !all.contains(p) {
+            all.append(p)
+        }
+        let configured = all.filter { isProviderConfigured($0) }
+        var result: [String]
+        if configured.isEmpty {
+            let enabledDefaults = SeedData.providers.filter { isProviderEnabled($0) }
+            result = enabledDefaults.isEmpty ? SeedData.providers : enabledDefaults
+        } else {
+            let enabledConfigured = configured.filter { isProviderEnabled($0) }
+            result = enabledConfigured.isEmpty ? configured : enabledConfigured
+        }
+        if let active = activeProvider?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !active.isEmpty,
+           !result.contains(active),
+           all.contains(active) {
+            result.append(active)
+        }
+        return result
+    }
+
     public func botById(_ botId: String) -> BotContact? {
         if botsByIdCache == nil {
             var map: [String: BotContact] = [:]
@@ -1182,7 +1400,13 @@ public final class AppStore {
         if (conv.hasCustomTitle || multiForSame) && !conv.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return conv.title
         }
-        return primary?.name ?? conv.title
+        if let name = primary?.name, !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return name
+        }
+        if !conv.hasCustomTitle && (conv.title == "幕僚长总控" || conv.title == "幕僚长 · 总控") {
+            return "幕僚长"
+        }
+        return conv.title
     }
 
     private func activeMessages(of conv: BotConversation) -> [BotChatBubble] {
@@ -1242,7 +1466,7 @@ public final class AppStore {
         if last.deliveryStatus == .REPLYING && last.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             if let act = last.activityLabel, !act.isEmpty { return act }
             if let prev = msgs.dropLast().last {
-                let prevText = botBubblePlainText(prev)
+                let prevText = botBubblePreviewText(prev, maxChars: 240)
                 if !prevText.isEmpty { return prevText }
             }
             return "正在输入…"
@@ -1251,7 +1475,23 @@ public final class AppStore {
         if let app = last.approvalCard, app.decision == .PENDING { return app.title }
         if let tk = last.takeoverCard, !tk.isResolved { return tk.title }
         if let q = last.questionCard, q.selectedOption == nil { return q.question }
-        return botBubblePlainText(last)
+        return botBubblePreviewText(last, maxChars: 240)
+    }
+
+    public func botBubblePreviewText(_ bubble: BotChatBubble, maxChars: Int = 240) -> String {
+        if let fw = bubble.forwardRecord { return "[聊天记录] \(fw.title)" }
+        let stripped = stripMiloRefContext(bubble.text)
+        let prefixWindow = max(maxChars * 3, 4_096)
+        let boundedPrefix = stripped.count > prefixWindow ? String(stripped.prefix(prefixWindow)) : stripped
+        let plain = sanitizeRunawayMarkdownURLs(boundedPrefix)
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !plain.isEmpty {
+            return plain.count > maxChars ? String(plain.prefix(maxChars)) : plain
+        }
+        return botBubblePlainText(bubble)
     }
 
     public func botBubbleSenderName(conv: BotConversation, bubble: BotChatBubble) -> String {
@@ -1262,11 +1502,7 @@ public final class AppStore {
 
     public func botBubblePlainText(_ bubble: BotChatBubble) -> String {
         if let fw = bubble.forwardRecord { return "[聊天记录] \(fw.title)" }
-        let plain = bubble.text
-            .replacingOccurrences(of: "**", with: "")
-            .replacingOccurrences(of: "`", with: "")
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let plain = NotificationTextSanitizer.stripMarkdownForNotification(sanitizeRunawayMarkdownURLs(stripMiloRefContext(bubble.text)))
         if !plain.isEmpty { return plain }
         if let app = bubble.approvalCard { return "[审批] \(app.title)" }
         if let q = bubble.questionCard { return "[待确认] \(q.question)" }
@@ -1647,12 +1883,32 @@ public final class AppStore {
         }
     }
 
-    public func consumePendingInChatSearchQuery() -> String? {
+    public func setPendingInChatSearch(sessionId: String, query: String) {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            pendingInChatSearchQuery = nil
+            pendingInChatSearchSessionId = nil
+            return
+        }
+        pendingInChatSearchSessionId = sessionId
+        pendingInChatSearchQuery = trimmed
+    }
+
+    public func consumePendingInChatSearchQuery(forSessionId sessionId: String? = nil) -> String? {
         guard let q = pendingInChatSearchQuery?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty else {
             pendingInChatSearchQuery = nil
+            pendingInChatSearchSessionId = nil
+            return nil
+        }
+        if let targetSid = pendingInChatSearchSessionId, let sid = sessionId, targetSid != sid {
+            if !state.sessions.contains(where: { $0.id == targetSid }) {
+                pendingInChatSearchQuery = nil
+                pendingInChatSearchSessionId = nil
+            }
             return nil
         }
         pendingInChatSearchQuery = nil
+        pendingInChatSearchSessionId = nil
         return q
     }
 
@@ -2460,6 +2716,7 @@ public final class AppStore {
         scheduleSheetTask = nil
         scheduleSheetDefaultSessionId = nil
         s.settingsOpen = false
+        s.settingsSubRoute = .NONE
         s.settingsEditingProjectId = nil
         s.searchModalOpen = false
         s.pairHostModalOpen = false
@@ -2488,21 +2745,55 @@ public final class AppStore {
             dismissCompetingSheets(in: &s)
             s.settingsOpen = true
             s.settingsCategory = category
+            s.settingsSubRoute = .NONE
+            s.settingsEditingProjectId = nil
         }
     }
 
     public func closeSettings() {
         commit { s in
             s.settingsOpen = false
+            s.settingsSubRoute = .NONE
             s.settingsEditingProjectId = nil
         }
+        markActiveVisibleTargetsReadIfNeeded()
     }
 
     public func setSettingsCategory(_ category: SettingsCategory) {
         commit { s in
             s.settingsCategory = category
+            s.settingsSubRoute = .NONE
             s.settingsEditingProjectId = nil
         }
+    }
+
+    public func openSettingsSubRoute(_ subRoute: SettingsSubRoute) {
+        commit { s in
+            switch subRoute {
+            case .WORKTREE_LOCATION, .PROJECT_DETAIL:
+                s.settingsCategory = .PROJECT_MANAGEMENT
+            case .DEFAULT_MODEL, .DEFAULT_PERMISSION:
+                s.settingsCategory = .EXECUTION
+            case .ARCHIVED_SESSIONS:
+                s.settingsCategory = .DATA_STORAGE
+            case .NONE:
+                break
+            }
+            s.settingsSubRoute = subRoute
+            if subRoute != .PROJECT_DETAIL {
+                s.settingsEditingProjectId = nil
+            }
+        }
+    }
+
+    @discardableResult
+    public func popSettingsSubRoute() -> Bool {
+        guard state.settingsSubRoute != .NONE || state.settingsEditingProjectId != nil else { return false }
+        commit { s in
+            s.settingsSubRoute = .NONE
+            s.settingsEditingProjectId = nil
+        }
+        return true
     }
 
     public func openSettingsProjectDetail(_ projectId: String) {
@@ -2510,6 +2801,7 @@ public final class AppStore {
             dismissCompetingSheets(in: &s)
             s.settingsOpen = true
             s.settingsCategory = .PROJECT_MANAGEMENT
+            s.settingsSubRoute = .PROJECT_DETAIL
             s.settingsEditingProjectId = projectId
         }
     }
@@ -2521,6 +2813,9 @@ public final class AppStore {
             }
             s.searchModalOpen = open
         }
+        if !open {
+            markActiveVisibleTargetsReadIfNeeded()
+        }
     }
 
     public func setPairHostModalOpen(_ open: Bool) {
@@ -2529,6 +2824,9 @@ public final class AppStore {
                 dismissCompetingSheets(in: &s)
             }
             s.pairHostModalOpen = open
+        }
+        if !open {
+            markActiveVisibleTargetsReadIfNeeded()
         }
     }
 
@@ -2583,6 +2881,7 @@ public final class AppStore {
 
     public func selectDockItem(_ dockId: String) {
         guard let item = state.dockItems.first(where: { $0.id == dockId }) else { return }
+        markActiveVisibleTargetsReadIfNeeded()
         if item.kind == .PINNED_PROJECT {
             openProjectOverview(item.targetId, fromProjectsHub: false, dockIdOverride: dockId)
             return
@@ -2738,6 +3037,7 @@ public final class AppStore {
             s.chatSubPage = .CHAT
             s.viewingProjectId = nil
             s.activeSessionId = target.id
+            explicitlyViewingArchivedSessionId = target.isArchived ? target.id : nil
             if target.projectId == nil && target.parentSessionId == nil && !target.isArchived {
                 s.lastStandaloneSessionId = target.id
             }
@@ -2859,7 +3159,7 @@ public final class AppStore {
         daemonClient.fireRPC(method: "botConv.upsert", params: WireBotConversation(domain: conv))
     }
 
-    private struct BotConvReadWatermark: Codable, Equatable {
+    internal struct BotConvReadWatermark: Codable, Equatable {
         var lastReadBubbleId: String = ""
         var seenReadSeq: Int64 = 0
         var pendingMarkRead: Bool = false
@@ -2878,7 +3178,7 @@ public final class AppStore {
         let unreadCount: Int
     }
 
-    private var botReadWatermarks: [String: BotConvReadWatermark] = [:]
+    internal private(set) var botReadWatermarks: [String: BotConvReadWatermark] = [:]
     private var pendingBotMarkReads: [String: BotMarkReadRPCParams] = [:]
 
     private var botReadWatermarksURL: URL? {
@@ -3016,20 +3316,37 @@ public final class AppStore {
         return copy
     }
 
-    internal static func isBotConversationActivelyViewed(in s: AppState, _ conversationId: String) -> Bool {
-        s.activeDockId == SeedData.coreBotId
-            && s.botViewMode == .CHAT
-            && s.activeBotConversationId == conversationId
-            && s.activeMiniProgram == nil
+    nonisolated internal static func activelyViewedBotConversationId(in s: AppState, isAppActive: Bool = true) -> String? {
+        guard isAppActive,
+              s.activeMiniProgram == nil,
+              !s.settingsOpen,
+              !s.searchModalOpen,
+              !s.pairHostModalOpen else {
+            return nil
+        }
+        if s.activeDockId == SeedData.coreBotId && s.botViewMode == .CHAT {
+            return s.activeBotConversationId
+        }
+        if let activeItem = s.dockItems.first(where: { $0.id == s.activeDockId }),
+           activeItem.kind == .PINNED_FEATURE,
+           activeItem.targetId == "feat_chief" || activeItem.targetId == "bot_chief" || activeItem.targetId == "bconv_chief" || activeItem.targetId == "bconv_chief_main" {
+            return s.botConversations.first(where: { $0.kind == .DISPATCHER })?.id
+        }
+        return nil
     }
 
-    internal static func isBotConversationScopeActivelyViewed(
+    nonisolated internal static func isBotConversationActivelyViewed(in s: AppState, _ conversationId: String, isAppActive: Bool = true) -> Bool {
+        activelyViewedBotConversationId(in: s, isAppActive: isAppActive) == conversationId
+    }
+
+    nonisolated internal static func isBotConversationScopeActivelyViewed(
         in s: AppState,
         _ conversationId: String,
         topicId: String = "",
-        sideChatId: String = ""
+        sideChatId: String = "",
+        isAppActive: Bool = true
     ) -> Bool {
-        guard isBotConversationActivelyViewed(in: s, conversationId), !s.settingsOpen else {
+        guard isBotConversationActivelyViewed(in: s, conversationId, isAppActive: isAppActive) else {
             return false
         }
         guard let conv = s.botConversations.first(where: { $0.id == conversationId }) else {
@@ -3044,13 +3361,105 @@ public final class AppStore {
         return activeSide == sideChatId
     }
 
-    internal static func isSessionActivelyViewed(in s: AppState, _ sessionId: String) -> Bool {
-        !sessionId.isEmpty
+    nonisolated internal static func isSessionActivelyViewed(in s: AppState, _ sessionId: String, isAppActive: Bool = true) -> Bool {
+        isAppActive
+            && !sessionId.isEmpty
             && s.activeDockId == SeedData.coreChatId
             && s.chatSubPage == .CHAT
+            && s.viewingProjectId == nil
             && s.activeSessionId == sessionId
             && s.activeMiniProgram == nil
             && !s.settingsOpen
+            && !s.searchModalOpen
+            && !s.pairHostModalOpen
+    }
+
+    @discardableResult
+    public func markActiveVisibleTargetsReadIfNeeded() -> Bool {
+        var clearedAny = false
+        if let activeConvId = Self.activelyViewedBotConversationId(in: state, isAppActive: isAppActive) {
+            var cleared = false
+            var watermarkAdvanced = false
+            var topicIdToSync: String? = nil
+            var sideIdToSync: String? = nil
+            commit { s in
+                guard let i = s.botConversations.firstIndex(where: { $0.id == activeConvId }) else { return }
+                if s.botConversations[i].unreadCount > 0 {
+                    s.botConversations[i].unreadCount = 0
+                    cleared = true
+                }
+                if s.botConversations[i].kind == .GROUP {
+                    let targetIdx: Int? = {
+                        if let activeTid = s.botConversations[i].activeTopicId,
+                           let idx = s.botConversations[i].topics.firstIndex(where: { $0.id == activeTid }) {
+                            return idx
+                        }
+                        return s.botConversations[i].topics.isEmpty ? nil : 0
+                    }()
+                    if let ti = targetIdx {
+                        topicIdToSync = s.botConversations[i].topics[ti].id
+                        if s.botConversations[i].topics[ti].hasUnread {
+                            s.botConversations[i].topics[ti].hasUnread = false
+                            cleared = true
+                        }
+                    }
+                } else {
+                    sideIdToSync = s.botConversations[i].activeSideChatId
+                    if let activeSid = sideIdToSync,
+                       let si = s.botConversations[i].sideChats.firstIndex(where: { $0.id == activeSid }),
+                       s.botConversations[i].sideChats[si].hasUnread {
+                        s.botConversations[i].sideChats[si].hasUnread = false
+                        cleared = true
+                    }
+                }
+                let latestId = Self.latestBotConvBubbleId(s.botConversations[i])
+                if !latestId.isEmpty {
+                    if s.botConversations[i].lastReadBubbleId != latestId
+                        || botReadWatermarks[activeConvId]?.lastReadBubbleId != latestId {
+                        watermarkAdvanced = true
+                    }
+                    s.botConversations[i].lastReadBubbleId = latestId
+                }
+            }
+            if cleared || watermarkAdvanced,
+               let conv = state.botConversations.first(where: { $0.id == activeConvId }) {
+                recordBotConvReadWatermark(
+                    conv,
+                    topicId: topicIdToSync,
+                    sideChatId: sideIdToSync,
+                    pendingMarkRead: true
+                )
+                sendBotConvMarkRead(activeConvId, topicId: topicIdToSync, sideChatId: sideIdToSync)
+                MiloSystemNotificationCenter.shared.removeDelivered(
+                    identifier: Self.buildNotificationIdentifier(
+                        targetType: "bot",
+                        targetId: activeConvId,
+                        topicId: conv.kind == .GROUP ? (topicIdToSync ?? "") : "",
+                        sideChatId: conv.kind != .GROUP ? (sideIdToSync ?? "") : ""
+                    )
+                )
+                if cleared { clearedAny = true }
+            }
+        }
+        let activeSessId = state.activeSessionId
+        if Self.isSessionActivelyViewed(in: state, activeSessId, isAppActive: isAppActive),
+           let sIdx = state.sessions.firstIndex(where: { $0.id == activeSessId }),
+           !state.sessions[sIdx].isRunning && state.sessions[sIdx].hasUnreadCompletion {
+            commit { s in
+                if let idx = s.sessions.firstIndex(where: { $0.id == activeSessId }) {
+                    s.sessions[idx].hasUnreadCompletion = false
+                }
+            }
+            if daemonClient.isConnected {
+                struct MarkReadParams: Encodable, Sendable { let sessionId: String }
+                daemonClient.fireRPC(method: "session.markRead", params: MarkReadParams(sessionId: activeSessId))
+            }
+            MiloSystemNotificationCenter.shared.removeDelivered(
+                identifier: Self.buildNotificationIdentifier(targetType: "session", targetId: activeSessId)
+            )
+            clearedAny = true
+        }
+        return clearedAny
     }
 
     private func recordBotConvReadWatermark(
@@ -3069,10 +3478,13 @@ public final class AppStore {
             if let tid = topicId, !tid.isEmpty { scopeSet.insert("topic:\(tid)") }
             if let sid = sideChatId, !sid.isEmpty { scopeSet.insert("side:\(sid)") }
         }
+        let nextBubbleId = !latestId.isEmpty ? latestId : (prev?.lastReadBubbleId ?? "")
+        let keepPending = (prev?.pendingMarkRead == true)
+            && (latestId.isEmpty || prev?.lastReadBubbleId == nextBubbleId)
         botReadWatermarks[conv.id] = BotConvReadWatermark(
-            lastReadBubbleId: !latestId.isEmpty ? latestId : (prev?.lastReadBubbleId ?? ""),
+            lastReadBubbleId: nextBubbleId,
             seenReadSeq: max(prev?.seenReadSeq ?? 0, conv.readSeq),
-            pendingMarkRead: pendingMarkRead,
+            pendingMarkRead: pendingMarkRead || keepPending,
             readScopeIds: Array(scopeSet).sorted()
         )
         persistBotReadWatermarks()
@@ -3123,55 +3535,91 @@ public final class AppStore {
         }
     }
 
+    private static func sanitizeBotBubbleListRunawayURLs(_ msgs: inout [BotChatBubble]) {
+        for idx in msgs.indices where !msgs[idx].isFromUser && !msgs[idx].isContextResetMarker && msgs[idx].text.utf8.count > 2_048 {
+            let cleaned = sanitizeRunawayMarkdownURLs(msgs[idx].text)
+            if cleaned != msgs[idx].text {
+                msgs[idx].text = cleaned
+            }
+        }
+    }
+
     private func reconcileIncomingBotConversation(
         _ incoming: BotConversation,
         in s: AppState,
         markReadOut: inout [BotMarkReadRPCParams]
     ) -> BotConversation {
+        let rawIncomingUnread = max(0, incoming.unreadCount)
+        let rawUnreadTopicIds = Set(incoming.topics.filter(\.hasUnread).map(\.id))
+        let rawUnreadSideIds = Set(incoming.sideChats.filter(\.hasUnread).map(\.id))
         var dom = incoming
+        Self.sanitizeBotBubbleListRunawayURLs(&dom.messages)
+        for ti in dom.topics.indices {
+            Self.sanitizeBotBubbleListRunawayURLs(&dom.topics[ti].messages)
+        }
+        for si in dom.sideChats.indices {
+            Self.sanitizeBotBubbleListRunawayURLs(&dom.sideChats[si].messages)
+        }
         if dom.unreadCount < 0 { dom.unreadCount = 0 }
         let latestId = Self.latestBotConvBubbleId(dom)
         var shouldSyncMarkRead = false
         var syncTopicId: String? = nil
         var syncSideChatId: String? = nil
         var syncClearAllScopes = false
+        var clearedFg = false
+        var suppressedSelf = false
 
         // 1. Actively viewed Bot conversation in foreground must never show unread badge.
-        if Self.isBotConversationActivelyViewed(in: s, dom.id) {
-            var clearedFg = false
+        if Self.isBotConversationActivelyViewed(in: s, dom.id, isAppActive: isAppActive) {
             if dom.unreadCount > 0 {
                 dom.unreadCount = 0
                 clearedFg = true
             }
-            if dom.kind == .GROUP,
-               let tid = dom.activeTopicId,
-               let ti = dom.topics.firstIndex(where: { $0.id == tid }),
-               dom.topics[ti].hasUnread {
-                dom.topics[ti].hasUnread = false
-                syncTopicId = tid
-                clearedFg = true
-            } else if dom.kind != .GROUP,
-                      let sid = dom.activeSideChatId,
+            if dom.kind == .GROUP {
+                let targetIdx: Int? = {
+                    if let tid = dom.activeTopicId,
+                       let idx = dom.topics.firstIndex(where: { $0.id == tid }) {
+                        return idx
+                    }
+                    return dom.topics.isEmpty ? nil : 0
+                }()
+                if let ti = targetIdx, dom.topics[ti].hasUnread {
+                    dom.topics[ti].hasUnread = false
+                    syncTopicId = dom.topics[ti].id
+                    clearedFg = true
+                }
+            } else if let sid = dom.activeSideChatId,
                       let si = dom.sideChats.firstIndex(where: { $0.id == sid }),
                       dom.sideChats[si].hasUnread {
                 dom.sideChats[si].hasUnread = false
                 syncSideChatId = sid
                 clearedFg = true
             }
+            let fgTopicId = dom.kind == .GROUP ? (syncTopicId ?? dom.activeTopicId ?? dom.topics.first?.id) : nil
+            let fgSideId = dom.kind != .GROUP ? dom.activeSideChatId : nil
             if clearedFg {
                 if !latestId.isEmpty { dom.lastReadBubbleId = latestId }
                 recordBotConvReadWatermark(
                     dom,
-                    topicId: dom.kind == .GROUP ? dom.activeTopicId : nil,
-                    sideChatId: dom.kind != .GROUP ? dom.activeSideChatId : nil,
+                    topicId: fgTopicId,
+                    sideChatId: fgSideId,
                     pendingMarkRead: true
                 )
                 shouldSyncMarkRead = true
+                MiloSystemNotificationCenter.shared.removeDelivered(
+                    identifier: Self.buildNotificationIdentifier(
+                        targetType: "bot",
+                        targetId: dom.id,
+                        topicId: fgTopicId ?? "",
+                        sideChatId: fgSideId ?? ""
+                    )
+                )
             } else if !latestId.isEmpty && botReadWatermarks[dom.id]?.lastReadBubbleId != latestId {
+                dom.lastReadBubbleId = latestId
                 recordBotConvReadWatermark(
                     dom,
-                    topicId: dom.kind == .GROUP ? dom.activeTopicId : nil,
-                    sideChatId: dom.kind != .GROUP ? dom.activeSideChatId : nil,
+                    topicId: fgTopicId,
+                    sideChatId: fgSideId,
                     pendingMarkRead: false
                 )
             }
@@ -3180,11 +3628,12 @@ public final class AppStore {
         // 2. Self-inconsistent stale snapshot where lastReadBubbleId already matches latest bubble.
         if dom.unreadCount > 0 && !dom.lastReadBubbleId.isEmpty && dom.lastReadBubbleId == latestId {
             dom.unreadCount = 0
+            suppressedSelf = true
             shouldSyncMarkRead = true
         }
 
         // 3. Persistent local read watermark blocks stale unread resurrection across reconnects & restarts.
-        if let wm = botReadWatermarks[dom.id] {
+        if let wm = botReadWatermarks[dom.id], !clearedFg {
             let noNewBubble = latestId.isEmpty || latestId == wm.lastReadBubbleId
             let explicitRemoteManualUnread =
                 dom.unreadCount > 0
@@ -3198,7 +3647,8 @@ public final class AppStore {
                 let scopes = Set(wm.readScopeIds)
                 let clearAll = scopes.contains("*")
                 var suppressedStale = false
-                if dom.unreadCount > 0 && noNewBubble && (wm.pendingMarkRead || dom.readSeq <= wm.seenReadSeq) {
+                if dom.unreadCount > 0 && noNewBubble
+                    && (wm.pendingMarkRead || dom.readSeq <= wm.seenReadSeq || !dom.lastReadBubbleId.isEmpty) {
                     dom.unreadCount = 0
                     suppressedStale = true
                 }
@@ -3216,9 +3666,11 @@ public final class AppStore {
                     if !latestId.isEmpty { dom.lastReadBubbleId = latestId }
                     shouldSyncMarkRead = true
                     if clearAll { syncClearAllScopes = true }
-                } else if dom.unreadCount == 0
-                    && !dom.topics.contains(where: { $0.hasUnread && (clearAll || scopes.contains("topic:\($0.id)")) })
-                    && !dom.sideChats.contains(where: { $0.hasUnread && (clearAll || scopes.contains("side:\($0.id)")) }) {
+                } else if !suppressedSelf
+                    && rawIncomingUnread == 0
+                    && dom.readSeq >= wm.seenReadSeq
+                    && rawUnreadTopicIds.allSatisfy({ !clearAll && !scopes.contains("topic:\($0)") })
+                    && rawUnreadSideIds.allSatisfy({ !clearAll && !scopes.contains("side:\($0)") }) {
                     let nextSeq = max(wm.seenReadSeq, dom.readSeq)
                     if wm.pendingMarkRead || nextSeq != wm.seenReadSeq {
                         var updatedWm = wm
@@ -3562,6 +4014,13 @@ public final class AppStore {
 
         commit { s in
             for i in s.sessions.indices {
+                guard s.sessions[i].id == sessionId || (!detached && s.sessions[i].parentSessionId == sessionId) else { continue }
+                if s.sessions[i].projectId != targetProj?.id {
+                    s.sessions[i].providerSessionId = nil
+                    s.sessions[i].diffFiles = []
+                    s.sessions[i].diffAdded = 0
+                    s.sessions[i].diffRemoved = 0
+                }
                 if s.sessions[i].id == sessionId {
                     s.sessions[i].projectId = targetProj?.id
                     s.sessions[i].groupLabel = targetProj?.name ?? "今天"
@@ -3569,7 +4028,7 @@ public final class AppStore {
                         s.sessions[i].parentSessionId = nil
                         s.sessions[i].forkedFromLabel = s.sessions[i].forkedFromLabel ?? "分离自 · \(parentTitle ?? "父代理")"
                     }
-                } else if !detached && s.sessions[i].parentSessionId == sessionId {
+                } else {
                     s.sessions[i].projectId = targetProj?.id
                     s.sessions[i].groupLabel = targetProj?.name ?? "今天"
                     affectedIds.append(s.sessions[i].id)
@@ -3633,6 +4092,7 @@ public final class AppStore {
                     }
                 }
             }
+            reconcileViewedArchive(in: &s)
             if nextArchived && targetIds.contains(s.activeSessionId) {
                 let parent = old.parentSessionId.flatMap { pid in s.sessions.first { $0.id == pid && !$0.isArchived } }
                 let fallback = parent ?? s.sessions.first { !$0.isArchived && $0.parentSessionId == nil } ?? s.sessions.first { !$0.isArchived }
@@ -3896,7 +4356,7 @@ public final class AppStore {
         let sid = sessionId ?? state.activeSessionId
         guard let session = state.sessions.first(where: { $0.id == sid }), !session.isLocked else { return false }
         let removedSubIds = state.sessions.filter { $0.parentSessionId == sid && !$0.isLocked }.map(\.id)
-        if session.messages.isEmpty && removedSubIds.isEmpty && !session.isRunning { return false }
+        if session.messages.isEmpty && session.queuedPrompts.isEmpty && removedSubIds.isEmpty && !session.isRunning { return false }
         pendingReplyTasks[sid]?.cancel()
         pendingReplyTasks.removeValue(forKey: sid)
         pendingReplyFinishers.removeValue(forKey: sid)
@@ -3904,12 +4364,14 @@ public final class AppStore {
             s.sessions = s.sessions.filter { !($0.parentSessionId == sid && !$0.isLocked) }
             if let i = s.sessions.firstIndex(where: { $0.id == sid }) {
                 s.sessions[i].messages = []
+                s.sessions[i].providerSessionId = nil
+                s.sessions[i].queuedPrompts = []
                 s.sessions[i].compactedTokensSaved = 0
                 s.sessions[i].updatedAt = "刚刚"
                 s.sessions[i].isRunning = false
                 s.sessions[i].activeMessageId = nil
                 s.sessions[i].hasUnreadCompletion = false
-                s.sessions[i].messageSeq += 1
+                if !daemonClient.isConnected { s.sessions[i].messageSeq += 1 }
             }
         }
         if daemonClient.isConnected {
@@ -4096,32 +4558,43 @@ public final class AppStore {
         return (cleanTitle, cadence, timeLabel)
     }
 
+    public var isActiveWorkspaceReadyForSend: Bool {
+        if (!inMemory || liveDaemonURL != nil) && !daemonClient.isConnected {
+            return false
+        }
+        return workspaceConnectionGeneration == 0
+            || (isDaemonConnected && loadedWorkspaceHostId == (selectedRemoteHostId ?? localHostId))
+    }
+
+    @discardableResult
     public func sendChatMessage(
         _ text: String,
         attachments: [ComposerAttachment] = [],
         overrideModelName: String? = nil,
         targetSessionId: String? = nil,
         behavior: String = "auto"
-    ) {
+    ) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
         if hasFailedAttachments(attachments) {
             showToast(L("有附件上传失败，请点击重试或移除后再发送", "Some attachments failed to upload. Retry or remove them before sending."))
-            return
+            return false
         }
         if hasUploadingAttachments(attachments) {
             showToast(L("附件正在上传中，请等待上传完成后再发送", "Attachments are still uploading. Wait for them to finish before sending."))
-            return
+            return false
         }
-        if workspaceConnectionGeneration > 0 &&
-            (!isDaemonConnected || loadedWorkspaceHostId != (selectedRemoteHostId ?? localHostId)) {
-            showToast(L("请先连接当前电脑", "Connect to the active host first"))
-            return
+        if !isActiveWorkspaceReadyForSend {
+            showToast(L("未连接到电脑，未发送，已保留内容和附件", "Not connected to host; not sent — draft and attachments preserved"))
+            return false
         }
         let sid = targetSessionId ?? activeSession()?.id ?? state.activeSessionId
         guard let sessionSnapshot = state.sessions.first(where: { $0.id == sid }),
-              !sessionSnapshot.isLocked, !sessionSnapshot.isArchived else { return }
-        if sessionSnapshot.isRunning && !daemonClient.isConnected { return }
+              !sessionSnapshot.isLocked, !sessionSnapshot.isArchived else { return false }
+        if sessionSnapshot.isRunning && !daemonClient.isConnected {
+            showToast(L("未连接到电脑，未发送，已保留内容和附件", "Not connected to host; not sent — draft and attachments preserved"))
+            return false
+        }
 
         let userMsg = ChatMessage(
             id: nextUid("msg_u"),
@@ -4201,7 +4674,6 @@ public final class AppStore {
                     }
                     s.sessions[idx].draftText = ""
                     s.sessions[idx].stagedAttachments = []
-                    s.sessions[idx].messageSeq += 1
                     updatedSessionCopy = s.sessions[idx]
                 }
             }
@@ -4245,33 +4717,13 @@ public final class AppStore {
                     ))
                 }
             }
-            return
+            return true
         }
 
-        // Production runtime: never generate canned fake replies when daemon is disconnected.
+        // Production runtime: preserve draft & attachments when daemon is disconnected.
         if !inMemory || liveDaemonURL != nil {
-            let offlineNotice = ChatMessage(
-                id: nextUid("msg_err"),
-                isUser: false,
-                text: "**尚未连接到 milod 宿主机守护进程**：无法执行本机模型与工具调用。请前往 `设置 -> 宿主机` 检查 `milod` 状态或点击 `+ 配对宿主` 重连。",
-                timestamp: "刚刚",
-                modelTag: "系统提示"
-            )
-            commit { s in
-                if let idx = s.sessions.firstIndex(where: { $0.id == sid }) {
-                    if isFirst && !s.sessions[idx].hasCustomTitle {
-                        s.sessions[idx].title = autoTitle
-                    }
-                    s.sessions[idx].messages.append(contentsOf: [userMsg, offlineNotice])
-                    s.sessions[idx].draftText = ""
-                    s.sessions[idx].stagedAttachments = []
-                    s.sessions[idx].isRunning = false
-                    s.sessions[idx].updatedAt = "未连接"
-                    s.sessions[idx].messageSeq += 1
-                }
-            }
-            showToast(L("守护进程未连接，请先连接主机", "Daemon disconnected. Connect to a host first."))
-            return
+            showToast(L("未连接到电脑，未发送，已保留内容和附件", "Not connected to host; not sent — draft and attachments preserved"))
+            return false
         }
 
         commit { s in
@@ -4308,6 +4760,7 @@ public final class AppStore {
                 run()
             }
         }
+        return true
     }
 
     private func completeChatMessageSimulation(
@@ -4511,6 +4964,36 @@ public final class AppStore {
         }
     }
 
+    public static func fullCopyText(for msg: ChatMessage) -> String {
+        guard let rawSnippet = msg.codeSnippet,
+              !rawSnippet.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return msg.text
+        }
+        let lang = msg.codeLanguage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fenced = "```\(lang)\n\(rawSnippet)\n```"
+        if msg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return fenced
+        }
+        return "\(msg.text)\n\n\(fenced)"
+    }
+
+    public static func hasValidPrecedingUserPrompt(in messages: [ChatMessage], forAssistantAt idx: Int) -> Bool {
+        guard idx > 0, idx < messages.count, !messages[idx].isUser else { return false }
+        guard let prevUser = messages.prefix(idx).last(where: { $0.isUser }) else { return false }
+        return !prevUser.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !prevUser.attachments.isEmpty
+    }
+
+    public func canRegenerateAssistantMessage(_ session: ChatSession, assistantMessageId: String? = nil) -> Bool {
+        guard !session.isLocked, !session.isArchived, !session.messages.isEmpty else { return false }
+        let targetIdx: Int? = if let mid = assistantMessageId {
+            session.messages.firstIndex { $0.id == mid && !$0.isUser }
+        } else {
+            session.messages.lastIndex { !$0.isUser }
+        }
+        guard let idx = targetIdx else { return false }
+        return Self.hasValidPrecedingUserPrompt(in: session.messages, forAssistantAt: idx)
+    }
+
     @discardableResult
     public func regenerateAssistantMessage(_ sessionId: String, assistantMessageId: String? = nil) -> Bool {
         guard let session = state.sessions.first(where: { $0.id == sessionId }),
@@ -4520,7 +5003,8 @@ public final class AppStore {
         } else {
             session.messages.lastIndex { !$0.isUser }
         }
-        guard let idx = targetIdx else { return false }
+        guard let idx = targetIdx,
+              Self.hasValidPrecedingUserPrompt(in: session.messages, forAssistantAt: idx) else { return false }
         if !inMemory || liveDaemonURL != nil {
             guard daemonClient.isConnected,
                   workspaceConnectionGeneration == 0 || (isDaemonConnected && loadedWorkspaceHostId == (selectedRemoteHostId ?? localHostId)) else {
@@ -4530,30 +5014,18 @@ public final class AppStore {
         }
         if daemonClient.isConnected {
             let asstId = session.messages[idx].id
-            let effortText = formattedEffortLabel(provider: session.providerName, model: session.modelName, effort: session.reasoningEffort)
-            let regenTag = formattedModelTag(provider: session.providerName, model: session.modelName, effort: session.reasoningEffort)
-            commit { s in
-                if let si = s.sessions.firstIndex(where: { $0.id == sessionId }) {
-                    s.sessions[si].isRunning = true
-                    s.sessions[si].activeMessageId = asstId
-                    s.sessions[si].updatedAt = "进行中"
-                    s.sessions[si].messageSeq += 1
-                    s.sessions[si].messages[idx].text = ""
-                    s.sessions[si].messages[idx].thinkingText = nil
-                    s.sessions[si].messages[idx].processSteps = []
-                    s.sessions[si].messages[idx].approvalCard = nil
-                    s.sessions[si].messages[idx].runDiffCard = nil
-                    s.sessions[si].messages[idx].providerName = session.providerName
-                    s.sessions[si].messages[idx].modelName = session.modelName
-                    s.sessions[si].messages[idx].effortLabel = effortText
-                    s.sessions[si].messages[idx].modelTag = regenTag
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let res = await self.daemonClient.regenerateChat(sessionId: sessionId, assistantMessageId: asstId)
+                if !res.ok {
+                    let detail = res.error?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    self.showToast(
+                        detail.isEmpty
+                            ? L("重新生成失败，已保留原回复", "Regenerate failed; original reply preserved")
+                            : L("重新生成失败：\(detail)", "Regenerate failed: \(detail)")
+                    )
                 }
             }
-            struct RegenParams: Encodable, Sendable {
-                let sessionId: String
-                let assistantMessageId: String
-            }
-            daemonClient.fireRPC(method: "chat.regenerate", params: RegenParams(sessionId: sessionId, assistantMessageId: asstId))
             return true
         }
         let prevUser = session.messages.prefix(idx).last { $0.isUser }
@@ -4600,61 +5072,20 @@ public final class AppStore {
         pendingReplyTasks.removeValue(forKey: sessionId)
         pendingReplyFinishers.removeValue(forKey: sessionId)
         if daemonClient.isConnected {
-            let newUserMsg = ChatMessage(id: nextUid("msg_u"), isUser: true, text: clean, timestamp: "刚刚", attachments: origAttachments)
-            let effortText = formattedEffortLabel(provider: session.providerName, model: session.modelName, effort: session.reasoningEffort)
-            let asstPlaceholder = ChatMessage(
-                id: nextUid("msg_a"),
-                isUser: false,
-                text: "",
-                timestamp: "刚刚",
-                modelTag: formattedModelTag(provider: session.providerName, model: session.modelName, effort: session.reasoningEffort),
-                attachments: [],
-                providerName: session.providerName,
-                modelName: session.modelName,
-                effortLabel: effortText
-            )
-            commit { s in
-                if let si = s.sessions.firstIndex(where: { $0.id == sessionId }) {
-                    s.sessions[si].messages = Array(s.sessions[si].messages.prefix(msgIdx)) + [newUserMsg, asstPlaceholder]
-                    s.sessions[si].isRunning = true
-                    s.sessions[si].activeMessageId = asstPlaceholder.id
-                    s.sessions[si].updatedAt = "进行中"
-                    s.sessions[si].messageSeq += 1
-                }
-            }
-            let resolvedAtt = origAttachments
-            let userMsgId = newUserMsg.id
-            let asstMsgId = asstPlaceholder.id
+            let userMsgId = nextUid("msg_u")
+            let asstMsgId = nextUid("msg_a")
             Task { @MainActor [weak self, workspace = workspaceConnectionGeneration] in
                 guard let self, self.workspaceConnectionGeneration == workspace else { return }
-                let uploaded = await self.uploadAttachmentsIfNeeded(resolvedAtt)
-                guard self.workspaceConnectionGeneration == workspace else { return }
-                guard let latestSession = self.applyUploadedAttachments(
-                    sessionId: sessionId,
-                    messageId: userMsgId,
-                    uploaded: uploaded
-                ), latestSession.messages.contains(where: { $0.id == userMsgId }) else {
-                    return
-                }
-                struct EditResendParams: Encodable, Sendable {
-                    let sessionId: String
-                    let userMessageId: String
-                    let newText: String
-                    let newUserMessageId: String
-                    let assistantMessageId: String
-                    let attachments: [WireAttachment]
-                }
-                self.daemonClient.fireRPC(
-                    method: "chat.editResend",
-                    params: EditResendParams(
-                        sessionId: sessionId,
-                        userMessageId: userMessageId,
-                        newText: clean,
-                        newUserMessageId: userMsgId,
-                        assistantMessageId: asstMsgId,
-                        attachments: uploaded.map(WireAttachment.fromDomain)
-                    )
+                let uploaded = await self.uploadAttachmentsIfNeeded(origAttachments)
+                guard self.workspaceConnectionGeneration == workspace,
+                      !uploaded.contains(where: { $0.uploadStatus == .failed }) else { return }
+                let ok = await self.daemonClient.editResendChat(
+                    sessionId: sessionId, userMessageId: userMessageId, newText: clean,
+                    newUserMessageId: userMsgId, assistantMessageId: asstMsgId, attachments: uploaded
                 )
+                if !ok && self.workspaceConnectionGeneration == workspace {
+                    self.showToast(L("未能确认重发，请检查对话", "Resend unconfirmed. Check the conversation."))
+                }
             }
             return true
         }
@@ -4672,7 +5103,7 @@ public final class AppStore {
     @discardableResult
     public func deleteChatMessage(_ sessionId: String, messageId: String) -> Bool {
         guard let si = state.sessions.firstIndex(where: { $0.id == sessionId }),
-              !state.sessions[si].isLocked else { return false }
+              !state.sessions[si].isLocked, !state.sessions[si].isArchived, !state.sessions[si].isRunning else { return false }
         let before = state.sessions[si].messages.count
         let kept = state.sessions[si].messages.filter { $0.id != messageId }
         guard kept.count != before else { return false }
@@ -4680,7 +5111,7 @@ public final class AppStore {
             if let idx = s.sessions.firstIndex(where: { $0.id == sessionId }) {
                 s.sessions[idx].messages = kept
                 s.sessions[idx].updatedAt = "刚刚"
-                s.sessions[idx].messageSeq += 1
+                if !daemonClient.isConnected { s.sessions[idx].messageSeq += 1 }
             }
         }
         syncSessionToDaemon(sessionId)
@@ -5064,9 +5495,16 @@ public final class AppStore {
     ) -> ChatSession? {
         let trimmed = firstMessageText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty || !attachments.isEmpty else { return nil }
-        if workspaceConnectionGeneration > 0 &&
-            (!isDaemonConnected || loadedWorkspaceHostId != (selectedRemoteHostId ?? localHostId)) {
-            showToast(L("请先连接当前电脑", "Connect to the active host first"))
+        if hasFailedAttachments(attachments) {
+            showToast(L("有附件上传失败，请点击重试或移除后再发送", "Some attachments failed to upload. Retry or remove them before sending."))
+            return nil
+        }
+        if hasUploadingAttachments(attachments) {
+            showToast(L("附件正在上传中，请等待上传完成后再发送", "Attachments are still uploading. Wait for them to finish before sending."))
+            return nil
+        }
+        if !isActiveWorkspaceReadyForSend {
+            showToast(L("未连接到电脑，未发送，已保留内容和附件", "Not connected to host; not sent — draft and attachments preserved"))
             return nil
         }
         commit { s in
@@ -5074,7 +5512,7 @@ public final class AppStore {
             s.projectAttachments.removeValue(forKey: projectId)
         }
         createSession(projectId: projectId)
-        sendChatMessage(trimmed, attachments: attachments)
+        _ = sendChatMessage(trimmed, attachments: attachments)
         return activeSession()
     }
 
@@ -5353,7 +5791,12 @@ public final class AppStore {
             if purgedIds.contains(s.lastStandaloneSessionId) {
                 s.lastStandaloneSessionId = s.sessions.first { !$0.isArchived && $0.projectId == nil && $0.parentSessionId == nil }?.id ?? s.activeSessionId
             }
-            if s.settingsEditingProjectId == projectId { s.settingsEditingProjectId = nil }
+            if s.settingsEditingProjectId == projectId {
+                s.settingsEditingProjectId = nil
+                if s.settingsSubRoute == .PROJECT_DETAIL {
+                    s.settingsSubRoute = .NONE
+                }
+            }
         }
         for pid in purgedIds {
             NotificationCenter.default.post(name: Self.sessionDeletedNotification, object: nil, userInfo: ["sessionId": pid])
@@ -5630,6 +6073,10 @@ public final class AppStore {
         forceScope: Bool = false
     ) {
         guard state.botConversations.contains(where: { $0.id == conversationId }) else { return }
+        if let prevViewed = Self.activelyViewedBotConversationId(in: state, isAppActive: isAppActive),
+           prevViewed != conversationId {
+            markActiveVisibleTargetsReadIfNeeded()
+        }
         botNavStack.removeAll()
         if highlightBubbleId == nil {
             botEntryScrollSeq += 1
@@ -5713,6 +6160,7 @@ public final class AppStore {
 
     public func openBotProfile(_ botId: String, pushHistory: Bool = true) {
         guard state.bots.contains(where: { $0.id == botId }) else { return }
+        markActiveVisibleTargetsReadIfNeeded()
         if pushHistory && state.botViewMode == .GROUP_PROFILE, let gid = state.viewingGroupProfileConvId {
             botNavStack.append(.groupProfile(conversationId: gid))
         } else if pushHistory && state.botViewMode == .PROFILE, let prevBot = state.viewingBotProfileId, prevBot != botId {
@@ -5730,6 +6178,7 @@ public final class AppStore {
 
     public func openBotGroupProfile(_ conversationId: String, pushHistory: Bool = false) {
         guard state.botConversations.contains(where: { $0.id == conversationId && $0.kind == .GROUP }) else { return }
+        markActiveVisibleTargetsReadIfNeeded()
         if !pushHistory {
             botNavStack.removeAll()
         }
@@ -5742,6 +6191,7 @@ public final class AppStore {
     }
 
     public func openCreateBotPage() {
+        markActiveVisibleTargetsReadIfNeeded()
         botNavStack.removeAll()
         commit { s in
             s.activeDockId = SeedData.coreBotId
@@ -5750,6 +6200,7 @@ public final class AppStore {
     }
 
     public func openCreateGroupPage() {
+        markActiveVisibleTargetsReadIfNeeded()
         botNavStack.removeAll()
         commit { s in
             s.activeDockId = SeedData.coreBotId
@@ -5761,6 +6212,7 @@ public final class AppStore {
         if toRoot {
             botNavStack.removeAll()
             commit { $0.botViewMode = .CHAT }
+            markActiveVisibleTargetsReadIfNeeded()
             return
         }
         while let prev = botNavStack.popLast() {
@@ -5772,6 +6224,7 @@ public final class AppStore {
                         s.activeBotConversationId = cid
                     }
                 }
+                markActiveVisibleTargetsReadIfNeeded()
                 return
             case .botProfile(let bid):
                 if state.bots.contains(where: { $0.id == bid }) {
@@ -5802,10 +6255,12 @@ public final class AppStore {
                     s.activeBotSubTab = .CONTACTS
                     s.botViewMode = .CHAT
                 }
+                markActiveVisibleTargetsReadIfNeeded()
                 return
             }
         }
         commit { $0.botViewMode = .CHAT }
+        markActiveVisibleTargetsReadIfNeeded()
     }
 
     public func openBotChat(_ botId: String) {
@@ -5817,7 +6272,7 @@ public final class AppStore {
     public func resolveChiefBotId() -> String? {
         if let chief = state.bots.first(where: { $0.id == "bot_chief" }) { return chief.id }
         if let disp = state.bots.first(where: { $0.roleKind == .DISPATCHER }) { return disp.id }
-        return state.bots.first?.id
+        return nil
     }
 
     public func resolveChiefBot() -> BotContact? {
@@ -6116,6 +6571,7 @@ public final class AppStore {
     public func selectGroupTopic(_ conversationId: String, topicId: String) {
         var scopeChanged = false
         var clearedUnread = false
+        var watermarkAdvanced = false
         commit { s in
             if let i = s.botConversations.firstIndex(where: { $0.id == conversationId && $0.kind == .GROUP }),
                let ti = s.botConversations[i].topics.firstIndex(where: { $0.id == topicId }) {
@@ -6128,13 +6584,21 @@ public final class AppStore {
                 s.botConversations[i].activeTopicId = topicId
                 s.botConversations[i].topics[ti].hasUnread = false
                 s.botConversations[i].unreadCount = 0
+                let latestId = Self.latestBotConvBubbleId(s.botConversations[i])
+                if !latestId.isEmpty {
+                    if s.botConversations[i].lastReadBubbleId != latestId
+                        || botReadWatermarks[conversationId]?.lastReadBubbleId != latestId {
+                        watermarkAdvanced = true
+                    }
+                    s.botConversations[i].lastReadBubbleId = latestId
+                }
             }
         }
         if let conv = state.botConversations.first(where: { $0.id == conversationId }) {
-            recordBotConvReadWatermark(conv, topicId: topicId, pendingMarkRead: clearedUnread)
+            recordBotConvReadWatermark(conv, topicId: topicId, pendingMarkRead: clearedUnread || watermarkAdvanced)
         }
         if scopeChanged { syncBotConversationToDaemon(conversationId) }
-        if clearedUnread { sendBotConvMarkRead(conversationId, topicId: topicId) }
+        if clearedUnread || watermarkAdvanced { sendBotConvMarkRead(conversationId, topicId: topicId) }
         MiloSystemNotificationCenter.shared.removeDelivered(
             identifier: Self.buildNotificationIdentifier(targetType: "bot", targetId: conversationId, topicId: topicId)
         )
@@ -6205,6 +6669,7 @@ public final class AppStore {
     public func selectBotSideChat(_ conversationId: String, sideChatId: String?) {
         var scopeChanged = false
         var clearedUnread = false
+        var watermarkAdvanced = false
         commit { s in
             if let i = s.botConversations.firstIndex(where: { $0.id == conversationId && $0.kind != .GROUP }) {
                 if let sid = sideChatId, let scIdx = s.botConversations[i].sideChats.firstIndex(where: { $0.id == sid }) {
@@ -6227,13 +6692,21 @@ public final class AppStore {
                     s.botConversations[i].activeSideChatId = nil
                     s.botConversations[i].unreadCount = 0
                 }
+                let latestId = Self.latestBotConvBubbleId(s.botConversations[i])
+                if !latestId.isEmpty {
+                    if s.botConversations[i].lastReadBubbleId != latestId
+                        || botReadWatermarks[conversationId]?.lastReadBubbleId != latestId {
+                        watermarkAdvanced = true
+                    }
+                    s.botConversations[i].lastReadBubbleId = latestId
+                }
             }
         }
-        if let conv = state.botConversations.first(where: { $0.id == conversationId }), clearedUnread {
+        if let conv = state.botConversations.first(where: { $0.id == conversationId }), clearedUnread || watermarkAdvanced {
             recordBotConvReadWatermark(conv, sideChatId: sideChatId, pendingMarkRead: true)
         }
         if scopeChanged { syncBotConversationToDaemon(conversationId) }
-        if clearedUnread { sendBotConvMarkRead(conversationId, sideChatId: sideChatId) }
+        if clearedUnread || watermarkAdvanced { sendBotConvMarkRead(conversationId, sideChatId: sideChatId) }
         MiloSystemNotificationCenter.shared.removeDelivered(
             identifier: Self.buildNotificationIdentifier(targetType: "bot", targetId: conversationId, sideChatId: sideChatId ?? "")
         )
@@ -6576,7 +7049,7 @@ public final class AppStore {
             c.liveAction = nil
             c.liveEye = nil
             c.lastTime = "刚刚"
-            c.messageSeq += 1
+            if !daemonClient.isConnected { c.messageSeq += 1 }
             c.tickets = c.tickets.map { t in
                 var tc = t
                 if tc.status == .RUNNING {
@@ -6585,14 +7058,19 @@ public final class AppStore {
                 }
                 return tc
             }
+            func rejectPending(_ messages: inout [BotChatBubble]) {
+                for i in messages.indices where messages[i].approvalCard?.decision == .PENDING {
+                    messages[i].approvalCard?.decision = .REJECTED
+                }
+            }
+            rejectPending(&c.messages)
+            for i in c.topics.indices { rejectPending(&c.topics[i].messages) }
+            for i in c.sideChats.indices { rejectPending(&c.sideChats[i].messages) }
             c = updateActiveMessages(of: c) { msgs in
                 var list = msgs.map { b in
                     var bc = b
                     if bc.reactions.contains(where: { !$0.isFromUser }) {
                         bc.reactions = bc.reactions.filter { $0.isFromUser }
-                    }
-                    if bc.approvalCard?.decision == .PENDING {
-                        bc.approvalCard?.decision = .REJECTED
                     }
                     return bc
                 }
@@ -6609,11 +7087,11 @@ public final class AppStore {
                 return list
             }
             s.botConversations[i] = c
-            for bi in s.bots.indices where s.bots[bi].runState == .RUNNING {
+            for bi in s.bots.indices where s.bots[bi].runState == .RUNNING || s.bots[bi].runState == .APPROVAL_PAUSED {
                 let bid = s.bots[bi].id
                 if bid == c.botId || (c.kind == .GROUP && c.memberBotIds.contains(bid)) {
                     let busyElsewhere = s.botConversations.contains { o in
-                        o.id != c.id && o.runState == .RUNNING && (o.botId == bid || (o.kind == .GROUP && o.memberBotIds.contains(bid)))
+                        o.id != c.id && (o.runState == .RUNNING || o.runState == .APPROVAL_PAUSED) && (o.botId == bid || (o.kind == .GROUP && o.memberBotIds.contains(bid)))
                     }
                     if !busyElsewhere {
                         s.bots[bi].runState = s.bots[bi].cronLabel != nil ? .SCHEDULED_WATCH : .IDLE
@@ -6694,6 +7172,211 @@ public final class AppStore {
         }
     }
 
+    public func remoteHostSupportsNativeBotQuoteContext() -> Bool {
+        isMiloVersionAtLeast(daemonClient.currentHostInfo?.version, 2, 35, 14)
+    }
+
+    private func isOutOfBandBotBubble(_ b: BotChatBubble) -> Bool {
+        if let pk = b.proactiveKind, !pk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        let id = b.id.trimmingCharacters(in: .whitespacesAndNewlines)
+        if id.hasPrefix("ba_pr") || id.hasPrefix("ba_rt") || id.hasPrefix("ba_tk") || id.hasPrefix("ba_btk") || id.hasPrefix("bu_fw") {
+            return true
+        }
+        return b.forwardRecord != nil
+    }
+
+    private func isProactiveNegativeReplyOption(_ text: String) -> Bool {
+        let lower = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("少推这类") || lower.contains("少发这类") ||
+            lower.contains("别推这类") || lower.contains("不感兴趣") ||
+            lower.contains("less like this")
+    }
+
+    private func cleanupOrphanedReplyingBubbles(_ msgs: [BotChatBubble], keepBubbleId: String? = nil) -> [BotChatBubble] {
+        msgs.compactMap { b in
+            guard !b.isFromUser && b.id != keepBubbleId && b.deliveryStatus == .REPLYING else {
+                return b
+            }
+            let hasContent = !b.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                !(b.thinkingText?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) ||
+                !b.processSteps.isEmpty ||
+                !b.attachments.isEmpty ||
+                b.approvalCard != nil ||
+                b.questionCard != nil ||
+                b.takeoverCard != nil ||
+                b.runDiffCard != nil
+            if !hasContent {
+                return nil
+            }
+            var copy = b
+            copy.deliveryStatus = .INTERRUPTED
+            copy.activityLabel = nil
+            return copy
+        }
+    }
+
+    internal func formatBotBubbleBodyForModel(_ b: BotChatBubble) -> String {
+        var body = stripMiloRefContext(b.text).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let fw = b.forwardRecord, !fw.lines.isEmpty {
+            let title = fw.title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "聊天记录" : fw.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let linesText = fw.lines.prefix(30).compactMap { l -> String? in
+                let t = l.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t.isEmpty ? nil : "- \(t)"
+            }.joined(separator: "\n")
+            let suffix = fw.lines.count > 30 ? "\n…（共 \(fw.lines.count) 条）" : ""
+            let fwBlock = String("[转发聊天记录 · \(title)]\n\(linesText)\(suffix)".prefix(1800))
+            body = (body.isEmpty || body == "[聊天记录] \(title)") ? fwBlock : "\(body)\n\n\(fwBlock)"
+        }
+        if !b.isFromUser, let qc = b.questionCard, !qc.question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            let opts = qc.options.isEmpty ? "" : "（选项：\(qc.options.joined(separator: " / "))）"
+            let chosen = (qc.selectedOption?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : "，用户已选：\($0)" } ?? ""
+            let qLine = "[附确认问题：\(qc.question.trimmingCharacters(in: .whitespacesAndNewlines))\(opts)\(chosen)]"
+            body = body.isEmpty ? qLine : "\(body)\n\(qLine)"
+        }
+        if body.isEmpty && !b.attachments.isEmpty {
+            let names = b.attachments.map(\.name).filter { !$0.isEmpty }
+            if !names.isEmpty {
+                body = "[附件：\(names.joined(separator: "、"))]"
+            }
+        }
+        return body
+    }
+
+    internal func formatBotQuoteBlockForModel(_ rq: BotReplyQuote, in conv: BotConversation, scopeMsgs: [BotChatBubble]) -> String {
+        let target = scopeMsgs.last(where: { $0.id == rq.bubbleId }) ?? findBotBubble(in: conv, bubbleId: rq.bubbleId)
+        let rawSender = rq.senderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender: String = {
+            if rawSender == "我" || rawSender.lowercased() == "me" { return "用户" }
+            if !rawSender.isEmpty { return rawSender }
+            if let t = target {
+                if t.isFromUser { return "用户" }
+                return botBubbleSenderName(conv: conv, bubble: t)
+            }
+            return ""
+        }()
+        let originTag: String = {
+            guard let t = target else { return "" }
+            if let pk = t.proactiveKind, !pk.isEmpty {
+                let badge = localizedProactiveKindBadge(pk) ?? "主动消息"
+                return "（主动消息 · \(badge)）"
+            }
+            if t.id.hasPrefix("ba_pr") { return "（主动消息）" }
+            if t.id.hasPrefix("ba_rt") { return "（定时巡检消息）" }
+            return ""
+        }()
+        let quotedText: String = {
+            guard let t = target else { return rq.excerpt.trimmingCharacters(in: .whitespacesAndNewlines) }
+            let full = String(formatBotBubbleBodyForModel(t).prefix(2400))
+            let exc = rq.excerpt.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normFull = full.replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            let normExc = exc.trimmingCharacters(in: CharacterSet(charactersIn: "….")).replacingOccurrences(of: "**", with: "").replacingOccurrences(of: "`", with: "")
+            if !normExc.isEmpty && !normFull.contains(normExc) {
+                return full.isEmpty ? exc : "\(full)\n[引用焦点：\(exc)]"
+            }
+            return full
+        }()
+        if quotedText.isEmpty && sender.isEmpty { return "" }
+        var lines: [String] = []
+        lines.append(sender.isEmpty ? "[引用回复原文\(originTag)]" : "[引用回复 \(sender)\(originTag) 的原文]")
+        if !quotedText.isEmpty {
+            for line in quotedText.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+                lines.append("> \(line)")
+            }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    internal func buildLegacyRemoteRefContextEnvelope(
+        userText: String,
+        conv: BotConversation,
+        scopeMsgs: [BotChatBubble],
+        excludeUserBubbleId: String? = nil,
+        excludeBotBubbleId: String? = nil,
+        replyQuote: BotReplyQuote? = nil
+    ) -> String {
+        let cleanUser = stripMiloRefContext(userText).trimmingCharacters(in: .whitespacesAndNewlines)
+        var blocks: [String] = []
+        var endIdx = scopeMsgs.count
+        if let uid = excludeUserBubbleId, let found = scopeMsgs.lastIndex(where: { $0.id == uid }) {
+            endIdx = found
+        }
+        let quotedId = replyQuote?.bubbleId.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        var oob: [BotChatBubble] = []
+        for i in stride(from: endIdx - 1, through: 0, by: -1) {
+            let b = scopeMsgs[i]
+            if b.id == excludeUserBubbleId || b.id == excludeBotBubbleId { continue }
+            if b.isContextResetMarker { break }
+            if !b.isFromUser && !isOutOfBandBotBubble(b) && b.deliveryStatus == .REPLIED { break }
+            if isOutOfBandBotBubble(b) || b.isFromUser {
+                if !quotedId.isEmpty && b.id == quotedId { continue }
+                oob.append(b)
+                if oob.count >= 8 { break }
+            }
+        }
+        if !oob.isEmpty {
+            oob.reverse()
+            let botName = state.bots.first(where: { $0.id == conv.botId })?.name ?? (conv.title.isEmpty ? "助手" : conv.title)
+            var out: [String] = [
+                "[会话增量上下文同步：以下消息是在上一轮已完成会话之后新增的主动消息、转发记录或尚未完成的提问，当前会话历史尚未包含其原文，请结合这些原文回应用户]"
+            ]
+            var hasEntry = false
+            for b in oob {
+                var body = String(formatBotBubbleBodyForModel(b).prefix(2000))
+                if b.isFromUser, let brq = b.replyQuote, brq.bubbleId != quotedId {
+                    let qb = formatBotQuoteBlockForModel(brq, in: conv, scopeMsgs: scopeMsgs)
+                    if !qb.isEmpty {
+                        body = String("\(qb)\n\n\(body)".prefix(2400))
+                    }
+                }
+                guard !body.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+                hasEntry = true
+                if b.isFromUser && (b.forwardRecord != nil || b.id.hasPrefix("bu_fw")) {
+                    out.append("- 用户刚才转发进对话的记录：")
+                } else if b.isFromUser {
+                    out.append("- 用户上一条尚未执行完的消息：")
+                } else if (b.proactiveKind?.isEmpty == false) || b.id.hasPrefix("ba_pr") {
+                    let badge = localizedProactiveKindBadge(b.proactiveKind) ?? "主动消息"
+                    out.append("- 你（\(botName)）刚才主动发给用户的消息（\(badge)）：")
+                } else if b.id.hasPrefix("ba_rt") {
+                    out.append("- 你（\(botName)）刚才发送给用户的定时巡检提醒：")
+                } else {
+                    out.append("- 你（\(botName)）刚才发送的系统消息：")
+                }
+                for line in body.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n") {
+                    out.append("  > \(line)")
+                }
+            }
+            if hasEntry {
+                blocks.append(out.joined(separator: "\n"))
+            }
+        }
+        if let rq = replyQuote {
+            let qb = formatBotQuoteBlockForModel(rq, in: conv, scopeMsgs: scopeMsgs)
+            if !qb.isEmpty {
+                blocks.append(qb)
+            }
+        }
+        if blocks.isEmpty { return cleanUser }
+        let header = "\(miloRefContextOpenTag)\n\(blocks.joined(separator: "\n\n"))\n\(miloRefContextCloseTag)"
+        return cleanUser.isEmpty ? header : "\(header)\n\(cleanUser)"
+    }
+
+    public func findBotBubble(in conv: BotConversation, bubbleId: String) -> BotChatBubble? {
+        let bid = bubbleId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !bid.isEmpty else { return nil }
+        if let found = activeMessages(of: conv).last(where: { $0.id == bid }) { return found }
+        if let found = conv.messages.last(where: { $0.id == bid }) { return found }
+        for tp in conv.topics {
+            if let found = tp.messages.last(where: { $0.id == bid }) { return found }
+        }
+        for sc in conv.sideChats {
+            if let found = sc.messages.last(where: { $0.id == bid }) { return found }
+        }
+        return nil
+    }
+
     private func appendBotReplies(
         in s: AppState,
         conv: BotConversation,
@@ -6706,7 +7389,17 @@ public final class AppStore {
         replyQuote: BotReplyQuote?
     ) -> (replies: [BotChatBubble], newTickets: [BotTicketItem]?) {
         let bot = s.bots.first { $0.id == conv.botId }
-        let quoteHint = replyQuote != nil ? "关于你引用的「\(replyQuote!.senderName)：\(String(replyQuote!.excerpt.prefix(22)))」，" : ""
+        let resolvedQuotedExcerpt: String = {
+            guard let rq = replyQuote else { return "" }
+            if let target = findBotBubble(in: conv, bubbleId: rq.bubbleId) {
+                let fullPlain = botBubblePlainText(target)
+                if !fullPlain.isEmpty && fullPlain != "消息" {
+                    return String(fullPlain.prefix(80))
+                }
+            }
+            return String(rq.excerpt.prefix(80))
+        }()
+        let quoteHint = replyQuote != nil ? "关于你引用的「\(replyQuote!.senderName)：\(resolvedQuotedExcerpt)」，" : ""
 
         if conv.kind == .GROUP {
             let members = conv.memberBotIds.compactMap { bid in s.bots.first { $0.id == bid } }
@@ -6724,7 +7417,7 @@ public final class AppStore {
                     replies.append(BotChatBubble(
                         id: nextUid("ba"),
                         isFromUser: false,
-                        text: "收到点名，针对 **\(effectivePrompt)** 从 `\(m.roleTag)` 视角补充建议如下。",
+                        text: "\(quoteHint)收到点名，针对 **\(effectivePrompt)** 从 `\(m.roleTag)` 视角补充建议如下。",
                         timestamp: "刚刚",
                         speakerBotId: m.id,
                         engineBadge: m.model
@@ -6736,7 +7429,7 @@ public final class AppStore {
                     replies.append(BotChatBubble(
                         id: nextUid("ba"),
                         isFromUser: false,
-                        text: "**[\(m.roleTag)]** 独立结论：围绕 **\(effectivePrompt)**，建议优先确保 `\(m.skills.first ?? m.roleTag)` 边界稳定。",
+                        text: "**[\(m.roleTag)]** \(quoteHint)独立结论：围绕 **\(effectivePrompt)**，建议优先确保 `\(m.skills.first ?? m.roleTag)` 边界稳定。",
                         timestamp: "刚刚",
                         speakerBotId: m.id,
                         engineBadge: m.model
@@ -6745,7 +7438,7 @@ public final class AppStore {
             case .ROUNDTABLE:
                 for (idx, m) in members.enumerated() {
                     let prevName = idx > 0 ? members[idx - 1].name : nil
-                    let prefix = prevName != nil ? "承接 **@\(prevName!)** 的意见，" : "首轮切入："
+                    let prefix = prevName != nil ? "承接 **@\(prevName!)** 的意见，" : "首轮切入：\(quoteHint)"
                     replies.append(BotChatBubble(
                         id: nextUid("ba"),
                         isFromUser: false,
@@ -6770,7 +7463,7 @@ public final class AppStore {
                     replies.append(BotChatBubble(
                         id: nextUid("ba"),
                         isFromUser: false,
-                        text: "**[独立盲评 · 首轮]** 未参考其他成员输出，对 **\(effectivePrompt)** 给出独立评估：边界清晰，可执行。",
+                        text: "**[独立盲评 · 首轮]** \(quoteHint)未参考其他成员输出，对 **\(effectivePrompt)** 给出独立评估：边界清晰，可执行。",
                         timestamp: "刚刚",
                         speakerBotId: m.id,
                         engineBadge: m.model
@@ -6841,6 +7534,7 @@ public final class AppStore {
         ], nil)
     }
 
+    @discardableResult
     public func sendBotConversationMessage(
         _ conversationId: String,
         text: String,
@@ -6848,27 +7542,32 @@ public final class AppStore {
         asSteer: Bool = false,
         attachments: [ComposerAttachment] = [],
         replyQuote: BotReplyQuote? = nil
-    ) {
+    ) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return false }
         if hasFailedAttachments(attachments) {
             showToast(L("有附件上传失败，请点击重试或移除后再发送", "Some attachments failed to upload. Retry or remove them before sending."))
-            return
+            return false
         }
         if hasUploadingAttachments(attachments) {
             showToast(L("附件正在上传中，请等待上传完成后再发送", "Attachments are still uploading. Wait for them to finish before sending."))
-            return
+            return false
+        }
+        if !isActiveWorkspaceReadyForSend || ((!inMemory || liveDaemonURL != nil) && !daemonClient.isConnected) {
+            showToast(L("未连接到电脑，未发送，已保留内容和附件", "Not connected to host; not sent — draft and attachments preserved"))
+            return false
         }
         if attachments.isEmpty && trimmed.lowercased() == "/reset" {
             updateBotConversationDraft(conversationId, draft: "")
             resetBotConversationContext(conversationId)
-            return
+            return true
         }
         if attachments.isEmpty && trimmed.lowercased() == "/stop" {
             updateBotConversationDraft(conversationId, draft: "")
             _ = stopBotConversationRun(conversationId)
-            return
+            return true
         }
+        guard state.botConversations.contains(where: { $0.id == conversationId }) else { return false }
 
         commit { s in
             guard let ci = s.botConversations.firstIndex(where: { $0.id == conversationId }) else { return }
@@ -6911,7 +7610,7 @@ public final class AppStore {
                 cleared.queuedPrompts.append(queuedItem)
                 cleared.lastTime = "刚刚"
                 cleared.orderSeq = nextBotOrderSeq()
-                cleared.messageSeq += 1
+                if !daemonClient.isConnected { cleared.messageSeq += 1 }
                 s.botConversations[ci] = updateActiveMessages(of: cleared) { $0 + [queuedBubble] }
                 let updatedQueuedConv = s.botConversations[ci]
                 if daemonClient.isConnected {
@@ -6934,10 +7633,19 @@ public final class AppStore {
                             let attachments: [WireAttachment]
                             let replyQuote: BotReplyQuote?
                         }
+                        let queuedWireText = self.remoteHostSupportsNativeBotQuoteContext()
+                            ? trimmed
+                            : self.buildLegacyRemoteRefContextEnvelope(
+                                userText: trimmed,
+                                conv: latestConv,
+                                scopeMsgs: self.activeMessages(of: latestConv),
+                                excludeUserBubbleId: qbId,
+                                replyQuote: replyQuote
+                            )
                         self.daemonClient.fireRPC(method: "bot.send", params: BotQueueSendParams(
                             conversationId: conversationId,
                             conversation: WireBotConversation(domain: latestConv),
-                            text: trimmed,
+                            text: queuedWireText,
                             userBubbleId: qbId,
                             topicId: latestConv.kind == .GROUP ? latestConv.activeTopicId : nil,
                             sideChatId: latestConv.kind != .GROUP ? latestConv.activeSideChatId : nil,
@@ -6990,9 +7698,9 @@ public final class AppStore {
                 base.lastTime = "刚刚"
                 base.unreadCount = 0
                 base.orderSeq = nextBotOrderSeq()
-                base.messageSeq += 1
                 let updatedConv = updateActiveMessages(of: base) { msgs in
-                    base.kind == .GROUP ? (msgs + [userBubble]) : (msgs + [userBubble, placeholder])
+                    let cleaned = self.cleanupOrphanedReplyingBubbles(msgs)
+                    return base.kind == .GROUP ? (cleaned + [userBubble]) : (cleaned + [userBubble, placeholder])
                 }
                 s.botConversations[ci] = updatedConv
                 recordBotConvReadWatermark(
@@ -7023,10 +7731,20 @@ public final class AppStore {
                         let attachments: [WireAttachment]
                         let replyQuote: BotReplyQuote?
                     }
+                    let wireSendText = self.remoteHostSupportsNativeBotQuoteContext()
+                        ? trimmed
+                        : self.buildLegacyRemoteRefContextEnvelope(
+                            userText: trimmed,
+                            conv: latestConv,
+                            scopeMsgs: self.activeMessages(of: latestConv),
+                            excludeUserBubbleId: userBubble.id,
+                            excludeBotBubbleId: botBubbleId,
+                            replyQuote: replyQuote
+                        )
                     self.daemonClient.fireRPC(method: "bot.send", params: BotSendParams(
                         conversationId: conversationId,
                         conversation: WireBotConversation(domain: latestConv),
-                        text: trimmed,
+                        text: wireSendText,
                         userBubbleId: userBubble.id,
                         botBubbleId: botBubbleId,
                         topicId: latestConv.kind == .GROUP ? latestConv.activeTopicId : nil,
@@ -7103,6 +7821,7 @@ public final class AppStore {
                 }
             }
         }
+        return true
     }
 
     @discardableResult
@@ -7115,7 +7834,7 @@ public final class AppStore {
                 s.botConversations[i] = updateActiveMessages(of: s.botConversations[i]) { $0.filter { $0.id != bubbleId } }
             }
         }
-        let stripped = stripSteerPrefix(failed.text)
+        let stripped = stripSteerPrefix(stripMiloRefContext(failed.text))
         let isSteer = stripped.isSteer
         let body = stripped.body
         sendBotConversationMessage(conversationId, text: body, miniProgramTag: failed.miniProgramTag, asSteer: isSteer, attachments: failed.attachments, replyQuote: failed.replyQuote)
@@ -7130,7 +7849,7 @@ public final class AppStore {
         let target = msgs[idx]
         guard !target.isFromUser, (target.deliveryStatus == .INTERRUPTED || target.deliveryStatus == .FAILED) else { return false }
         guard let prompt = msgs.prefix(idx).last(where: { $0.isFromUser && !$0.isContextResetMarker }) else { return false }
-        let stripped = stripSteerPrefix(prompt.text)
+        let stripped = stripSteerPrefix(stripMiloRefContext(prompt.text))
         let isSteer = stripped.isSteer
         let body = stripped.body.trimmingCharacters(in: .whitespacesAndNewlines)
         let attachSummary = prompt.attachments.map { "\($0.kind.localizedLabel)「\($0.name)」" }.joined(separator: "、")
@@ -7154,7 +7873,6 @@ public final class AppStore {
                 base.runState = .RUNNING
                 base.lastTime = "刚刚"
                 base.orderSeq = nextBotOrderSeq()
-                base.messageSeq += 1
                 let updatedConv = updateActiveMessages(of: base) { msgs in
                     let filtered = msgs.filter { $0.id != bubbleId }
                     return base.kind == .GROUP ? filtered : (filtered + [placeholder])
@@ -7186,10 +7904,20 @@ public final class AppStore {
                         let attachments: [WireAttachment]
                         let replyQuote: BotReplyQuote?
                     }
+                    let wireRetryText = self.remoteHostSupportsNativeBotQuoteContext()
+                        ? body
+                        : self.buildLegacyRemoteRefContextEnvelope(
+                            userText: body,
+                            conv: latestConv,
+                            scopeMsgs: self.activeMessages(of: latestConv),
+                            excludeUserBubbleId: promptBubbleId,
+                            excludeBotBubbleId: botBubbleId,
+                            replyQuote: promptQuote
+                        )
                     self.daemonClient.fireRPC(method: "bot.send", params: BotRetryParams(
                         conversationId: conversationId,
                         conversation: WireBotConversation(domain: latestConv),
-                        text: body,
+                        text: wireRetryText,
                         userBubbleId: promptBubbleId,
                         botBubbleId: botBubbleId,
                         topicId: latestConv.kind == .GROUP ? latestConv.activeTopicId : nil,
@@ -7322,9 +8050,12 @@ public final class AppStore {
     @discardableResult
     public func answerBotQuestion(_ conversationId: String, bubbleId: String, option: String) -> Bool {
         guard let conv = state.botConversations.first(where: { $0.id == conversationId }),
-              let card = activeMessages(of: conv).first(where: { $0.id == bubbleId })?.questionCard,
+              let targetBubble = activeMessages(of: conv).first(where: { $0.id == bubbleId }),
+              let card = targetBubble.questionCard,
               card.selectedOption == nil else { return false }
         let isLive = daemonClient.isConnected
+        let nativeQuoteSupported = remoteHostSupportsNativeBotQuoteContext()
+        var syncedConvForLegacy: BotConversation?
         commit { s in
             guard let ci = s.botConversations.firstIndex(where: { $0.id == conversationId }) else { return }
             let bot = s.bots.first { $0.id == conv.botId }
@@ -7332,6 +8063,9 @@ public final class AppStore {
             if updated.runState == .QUESTION_PENDING { updated.runState = .IDLE }
             updated.lastTime = "刚刚"
             updated.orderSeq = nextBotOrderSeq()
+            if isLive && !nativeQuoteSupported {
+                updated.messageSeq += 1
+            }
             updated = updateActiveMessages(of: updated) { msgs in
                 let mapped = msgs.map { m in
                     var copy = m
@@ -7352,6 +8086,7 @@ public final class AppStore {
                 return mapped + [reply]
             }
             s.botConversations[ci] = updated
+            syncedConvForLegacy = updated
             if let bi = s.bots.firstIndex(where: { $0.id == conv.botId }), conv.runState == .QUESTION_PENDING {
                 s.bots[bi].runState = .IDLE
                 let hName = s.connectedDevices.first { $0.id == s.bots[bi].hostId }?.name ?? "Mac"
@@ -7362,18 +8097,39 @@ public final class AppStore {
             }
         }
         if isLive {
-            struct AnswerParams: Encodable, Sendable {
-                let conversationId: String
-                let bubbleId: String
-                let option: String
+            if nativeQuoteSupported {
+                struct AnswerParams: Encodable, Sendable {
+                    let conversationId: String
+                    let bubbleId: String
+                    let option: String
+                }
+                daemonClient.fireRPC(method: "bot.answerQuestion", params: AnswerParams(conversationId: conversationId, bubbleId: bubbleId, option: option))
+            } else {
+                if let latestConv = syncedConvForLegacy {
+                    daemonClient.fireRPC(method: "botConv.upsert", params: WireBotConversation(domain: latestConv))
+                }
+                let cleanOpt = option.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanOpt.isEmpty {
+                    let speakerName = botBubbleSenderName(conv: conv, bubble: targetBubble)
+                    let excerpt = String(botBubblePlainText(targetBubble).prefix(56))
+                    let replyText = isProactiveNegativeReplyOption(cleanOpt)
+                        ? "我选择：「\(cleanOpt)」。"
+                        : "我确认选择：「\(cleanOpt)」，请按此方案继续推进。"
+                    let wasBusy = conv.kind != .GROUP && conv.runState == .RUNNING
+                    sendBotConversationMessage(
+                        conversationId,
+                        text: replyText,
+                        asSteer: wasBusy,
+                        replyQuote: BotReplyQuote(bubbleId: targetBubble.id, senderName: speakerName, excerpt: excerpt)
+                    )
+                }
             }
-            daemonClient.fireRPC(method: "bot.answerQuestion", params: AnswerParams(conversationId: conversationId, bubbleId: bubbleId, option: option))
         }
         return true
     }
 
     @discardableResult
-    public func resolveBotTakeover(_ conversationId: String, bubbleId: String) -> Bool {
+    public func resolveBotTakeover(_ conversationId: String, bubbleId: String, handoffValue: String? = nil) -> Bool {
         guard let conv = state.botConversations.first(where: { $0.id == conversationId }),
               let tk = activeMessages(of: conv).first(where: { $0.id == bubbleId })?.takeoverCard,
               !tk.isResolved else { return false }
@@ -7412,8 +8168,20 @@ public final class AppStore {
             }
         }
         if isLive {
-            struct TakeoverParams: Encodable, Sendable { let conversationId: String; let bubbleId: String }
-            daemonClient.fireRPC(method: "bot.resolveTakeover", params: TakeoverParams(conversationId: conversationId, bubbleId: bubbleId))
+            struct TakeoverParams: Encodable, Sendable {
+                let conversationId: String
+                let bubbleId: String
+                let handoffValue: String?
+            }
+            let cleanHandoff = handoffValue?.trimmingCharacters(in: .whitespacesAndNewlines)
+            daemonClient.fireRPC(
+                method: "bot.resolveTakeover",
+                params: TakeoverParams(
+                    conversationId: conversationId,
+                    bubbleId: bubbleId,
+                    handoffValue: (cleanHandoff?.isEmpty == false) ? cleanHandoff : nil
+                )
+            )
         }
         return true
     }
@@ -7480,7 +8248,7 @@ public final class AppStore {
             if let ci = s.botConversations.firstIndex(where: { $0.id == conversationId }) {
                 let item = s.botConversations[ci].queuedPrompts.remove(at: idx)
                 s.botConversations[ci].queuedPrompts.insert(item, at: target)
-                s.botConversations[ci].messageSeq += 1
+                if !daemonClient.isConnected { s.botConversations[ci].messageSeq += 1 }
             }
         }
         if daemonClient.isConnected {
@@ -7519,7 +8287,7 @@ public final class AppStore {
                     s.botConversations[ci].messages[mi].text = clean
                 }
             }
-            s.botConversations[ci].messageSeq += 1
+            if !daemonClient.isConnected { s.botConversations[ci].messageSeq += 1 }
         }
         if daemonClient.isConnected {
             struct QueueEditParams: Encodable, Sendable {
@@ -7551,7 +8319,7 @@ public final class AppStore {
                     s.botConversations[ci].messages.removeAll { $0.id == bid }
                 }
             }
-            s.botConversations[ci].messageSeq += 1
+            if !daemonClient.isConnected { s.botConversations[ci].messageSeq += 1 }
         }
         if daemonClient.isConnected {
             struct QueueCancelParams: Encodable, Sendable {
@@ -7833,6 +8601,7 @@ public final class AppStore {
             if let i = s.botConversations.firstIndex(where: { $0.id == conversationId }) {
                 s.botConversations[i].queuedPrompts.removeAll { $0.bubbleId != nil && idSet.contains($0.bubbleId!) }
                 s.botConversations[i] = updateActiveMessages(of: s.botConversations[i]) { $0.filter { !idSet.contains($0.id) } }
+                s.botConversations[i].messageSeq += 1
                 reconcileBotConversationRunState(in: &s, conversationIndex: i)
             }
         }
@@ -8206,6 +8975,12 @@ public final class AppStore {
             if let focus {
                 s.bots[i].proactiveFocus = focus.trimmingCharacters(in: .whitespacesAndNewlines)
             }
+            if s.bots[i].proactiveMode != .OFF {
+                let oldSt = s.bots[i].proactiveLastStatus.trimmingCharacters(in: .whitespacesAndNewlines)
+                if oldSt.hasPrefix("跳过：") || oldSt.hasPrefix("静默：") || oldSt.contains("休眠") || oldSt.hasPrefix("侦察阶段失败") || oldSt.hasPrefix("成稿失败") {
+                    s.bots[i].proactiveLastStatus = "已就绪 · 等待下次检查"
+                }
+            }
         }
         syncBotToDaemon(botId)
         return true
@@ -8527,7 +9302,10 @@ public final class AppStore {
             s.activeMiniProgram = item
         }
     }
-    public func closeMiniProgram() { commit { $0.activeMiniProgram = nil } }
+    public func closeMiniProgram() {
+        commit { $0.activeMiniProgram = nil }
+        markActiveVisibleTargetsReadIfNeeded()
+    }
 
     public func togglePlugin(_ pluginId: String) {
         var nextState = false
@@ -8591,10 +9369,17 @@ public final class AppStore {
 
     private func connectWorkspace(at url: URL, remoteHostId: String?) {
         workspaceConnectionGeneration += 1
+        disconnectNoticeTask?.cancel()
+        disconnectNoticeTask = nil
+        hasNotifiedConnectionFailure = false
+        suppressDisconnectToastUntilConnected = false
         daemonClient.stop()
         configureWorkspaceCallbacks()
         isDaemonConnected = false
         selectedRemoteHostId = remoteHostId
+        pendingInChatSearchQuery = nil
+        pendingInChatSearchSessionId = nil
+        explicitlyViewingArchivedSessionId = nil
         livePairingOfferURI = ""
         liveOfferExpiresAtUnix = 0
         applyHostInfo(.emptyFallback)
@@ -8873,40 +9658,40 @@ public final class AppStore {
 
     @discardableResult
     public func removeSessionQueuedPrompt(sessionId: String, promptId: String) -> Bool {
-        guard let si = state.sessions.firstIndex(where: { $0.id == sessionId }),
-              state.sessions[si].queuedPrompts.contains(where: { $0.id == promptId }) else { return false }
+        changeChatQueue(sessionId: sessionId, promptId: promptId, promote: false)
+    }
+
+    @discardableResult
+    public func promoteSessionQueuedPromptToSteer(sessionId: String, promptId: String) -> Bool {
+        changeChatQueue(sessionId: sessionId, promptId: promptId, promote: true)
+    }
+
+    private func changeChatQueue(sessionId: String, promptId: String, promote: Bool) -> Bool {
+        guard let session = state.sessions.first(where: { $0.id == sessionId }),
+              !session.isLocked, !session.isArchived,
+              let item = session.queuedPrompts.first(where: { $0.id == promptId }) else { return false }
+        guard isActiveWorkspaceReadyForSend else {
+            showToast(L("未连接电脑，队列未更改，请重新连接", "Reconnect to the computer to change the queue."))
+            return false
+        }
+        if daemonClient.isConnected {
+            Task { @MainActor [weak self, workspace = workspaceConnectionGeneration] in
+                guard let self, self.workspaceConnectionGeneration == workspace else { return }
+                let ok = await self.daemonClient.changeChatQueue(sessionId: sessionId, promptId: promptId, promote: promote)
+                if !ok && self.workspaceConnectionGeneration == workspace {
+                    self.showToast(L("未能确认操作，请检查最新队列", "Action unconfirmed. Check the latest queue."))
+                }
+            }
+            return true
+        }
+        // In-memory previews have no daemon to publish a session update.
+        guard inMemory && liveDaemonURL == nil else { return false }
         commit { s in
             if let idx = s.sessions.firstIndex(where: { $0.id == sessionId }) {
                 s.sessions[idx].queuedPrompts.removeAll { $0.id == promptId }
             }
         }
-        if daemonClient.isConnected {
-            struct Params: Encodable, Sendable { let sessionId: String; let promptId: String }
-            daemonClient.fireRPC(method: "chat.queueRemove", params: Params(sessionId: sessionId, promptId: promptId))
-        }
-        return true
-    }
-
-    @discardableResult
-    public func promoteSessionQueuedPromptToSteer(sessionId: String, promptId: String) -> Bool {
-        guard let si = state.sessions.firstIndex(where: { $0.id == sessionId }),
-              let item = state.sessions[si].queuedPrompts.first(where: { $0.id == promptId }) else { return false }
-        if daemonClient.isConnected {
-            commit { s in
-                if let idx = s.sessions.firstIndex(where: { $0.id == sessionId }) {
-                    s.sessions[idx].queuedPrompts.removeAll { $0.id == promptId }
-                }
-            }
-            struct PromoteParams: Encodable, Sendable {
-                let sessionId: String
-                let promptId: String
-            }
-            daemonClient.fireRPC(method: "chat.queuePromoteSteer", params: PromoteParams(sessionId: sessionId, promptId: promptId))
-            return true
-        }
-        _ = removeSessionQueuedPrompt(sessionId: sessionId, promptId: promptId)
-        sendChatMessage(item.text, attachments: item.attachments, targetSessionId: sessionId, behavior: "steer")
-        return true
+        return !promote || sendChatMessage(item.text, attachments: item.attachments, targetSessionId: sessionId, behavior: "steer")
     }
 
     public func setDefaultPermission(_ permission: ModelPermission) {
@@ -8961,6 +9746,9 @@ public final class AppStore {
         MiloDesktopHaptics.isEnabled = enabled
         commit { $0.hapticsEnabled = enabled }
     }
+    public func setHapticConnectStyle(_ style: HapticConnectStyle) {
+        commit { $0.hapticConnectStyle = style }
+    }
     public func setNotifyOnApprovalRequired(_ enabled: Bool) { commit { $0.notifyOnApprovalRequired = enabled } }
     public func setNotifyOnTaskComplete(_ enabled: Bool) { commit { $0.notifyOnTaskComplete = enabled } }
     public func setKeepBackgroundStreamAlive(_ enabled: Bool) { commit { $0.keepBackgroundStreamAlive = enabled } }
@@ -9007,6 +9795,9 @@ public final class AppStore {
     // MARK: - Live Daemon Runtime & Incremental Sync
 
     public func stopLiveRuntime() {
+        disconnectNoticeTask?.cancel()
+        disconnectNoticeTask = nil
+        suppressDisconnectToastUntilConnected = true
         daemonClient.stop()
         isDaemonConnected = false
     }
@@ -9101,15 +9892,7 @@ public final class AppStore {
             onConnectionChanged: { [weak self] connected, hostInfo in
                 Task { @MainActor [weak self] in
                     guard let self, self.workspaceConnectionGeneration == generation else { return }
-                    self.isDaemonConnected = connected
-                    if let hostInfo {
-                        self.applyHostInfo(hostInfo)
-                    } else if let sc = self.daemonClient.currentSafetyCode {
-                        self.liveSafetyCode = sc
-                    }
-                    if connected {
-                        self.flushPendingBotMarkReads()
-                    }
+                    self.handleDaemonConnectionStateChange(connected: connected, hostInfo: hostInfo)
                 }
             },
             seedProvider: { nil }
@@ -9426,6 +10209,10 @@ public final class AppStore {
 
     internal func applyRemoteSnapshot(_ snap: WireWorkspaceSnapshot) {
         isDaemonConnected = true
+        disconnectNoticeTask?.cancel()
+        disconnectNoticeTask = nil
+        hasNotifiedConnectionFailure = false
+        suppressDisconnectToastUntilConnected = false
         let sameWorkspace = loadedWorkspaceHostId == nil || loadedWorkspaceHostId == snap.hostInfo.serverId
         if !snap.hostInfo.serverId.isEmpty { loadedWorkspaceHostId = snap.hostInfo.serverId }
         if !sameWorkspace {
@@ -9463,7 +10250,11 @@ public final class AppStore {
                     Self.sanitizeSessionReplayDuplicates(&d)
                     return d
                 }
-                if !s.sessions.contains(where: { $0.id == s.activeSessionId && !$0.isArchived }) {
+                reconcileViewedArchive(in: &s)
+                let activeAllowed = s.sessions.contains(where: {
+                    $0.id == s.activeSessionId && (!$0.isArchived || $0.id == self.explicitlyViewingArchivedSessionId)
+                })
+                if !activeAllowed {
                     let activeParentId = s.sessions.first(where: { $0.id == s.activeSessionId })?.parentSessionId
                     let fallback = activeParentId.flatMap { pid in s.sessions.first { $0.id == pid && !$0.isArchived } }
                         ?? s.sessions.first { !$0.isArchived && $0.parentSessionId == nil }
@@ -9472,6 +10263,7 @@ public final class AppStore {
                     if let fallback {
                         s.activeSessionId = fallback.id
                     }
+                    explicitlyViewingArchivedSessionId = nil
                 }
                 if s.activeDockId == SeedData.coreChatId && s.chatSubPage == .CHAT && s.viewingProjectId == nil {
                     let activeId = s.activeSessionId
@@ -9607,6 +10399,12 @@ public final class AppStore {
     }
 
     static func sanitizeSessionReplayDuplicates(_ sess: inout ChatSession) {
+        for idx in sess.messages.indices where !sess.messages[idx].isUser && sess.messages[idx].text.utf8.count > 2_048 {
+            let cleaned = sanitizeRunawayMarkdownURLs(sess.messages[idx].text)
+            if cleaned != sess.messages[idx].text {
+                sess.messages[idx].text = cleaned
+            }
+        }
         guard sess.messages.count >= 2 else { return }
 
         struct PriorTurn {
@@ -9777,7 +10575,9 @@ public final class AppStore {
             if !step.outputLog.isEmpty { steps[i].outputLog = step.outputLog }
             if step.isWarning { steps[i].isWarning = true }
             if !step.status.isEmpty { steps[i].status = step.status }
-            if !step.toolKind.isEmpty { steps[i].toolKind = step.toolKind }
+            if !step.toolKind.isEmpty && (steps[i].toolKind.isEmpty || steps[i].toolKind == "tool" || step.toolKind != "tool") {
+                steps[i].toolKind = step.toolKind
+            }
             if !step.toolName.isEmpty { steps[i].toolName = step.toolName }
             if !step.target.isEmpty { steps[i].target = step.target }
             if !step.argsSummary.isEmpty { steps[i].argsSummary = step.argsSummary }
@@ -9798,26 +10598,40 @@ public final class AppStore {
         bubbleId: String,
         mutate: (inout BotChatBubble) -> Void
     ) {
-        func applyTo(_ msgs: inout [BotChatBubble]) {
+        func applyTo(_ msgs: inout [BotChatBubble]) -> Bool {
             if let last = msgs.indices.last, msgs[last].id == bubbleId {
                 mutate(&msgs[last])
-                return
+                return true
             }
             if let idx = msgs.lastIndex(where: { $0.id == bubbleId }) {
                 mutate(&msgs[idx])
+                return true
+            }
+            return false
+        }
+        if let sid = sideChatId, !sid.isEmpty,
+           let idx = conv.sideChats.firstIndex(where: { $0.id == sid }),
+           applyTo(&conv.sideChats[idx].messages) {
+            return
+        }
+        if let tid = topicId, !tid.isEmpty,
+           let idx = conv.topics.firstIndex(where: { $0.id == tid }),
+           applyTo(&conv.topics[idx].messages) {
+            return
+        }
+        if applyTo(&conv.messages) {
+            return
+        }
+        for idx in conv.sideChats.indices {
+            if applyTo(&conv.sideChats[idx].messages) {
+                return
             }
         }
-        if conv.kind == .GROUP, let tid = topicId ?? conv.activeTopicId,
-           let idx = conv.topics.firstIndex(where: { $0.id == tid }) {
-            applyTo(&conv.topics[idx].messages)
-            return
+        for idx in conv.topics.indices {
+            if applyTo(&conv.topics[idx].messages) {
+                return
+            }
         }
-        if conv.kind != .GROUP, let sid = sideChatId ?? conv.activeSideChatId,
-           let idx = conv.sideChats.firstIndex(where: { $0.id == sid }) {
-            applyTo(&conv.sideChats[idx].messages)
-            return
-        }
-        applyTo(&conv.messages)
     }
 
     private func sessionIndex(for sessionId: String, in sessions: [ChatSession]) -> Int? {
@@ -9858,7 +10672,9 @@ public final class AppStore {
         var pendingMergedArtworks: [WireStudioArtwork] = []
         var pendingDeletedArtworkIds: [String] = []
         var latestHostInfo: WireHostInfo? = nil
+        var pendingDesktopHapticCues: [MiloDesktopHaptics.Cue] = []
 
+        let appActiveNow = isAppActive
         commit({ s in
             let isChatForeground = s.activeDockId == SeedData.coreChatId && s.chatSubPage == .CHAT && s.viewingProjectId == nil
             func isActivelyViewedIn(_ state: AppState, _ sid: String) -> Bool {
@@ -9867,14 +10683,22 @@ public final class AppStore {
                 let active = state.sessions.first { $0.id == state.activeSessionId && !$0.isArchived }
                 return active?.parentSessionId == sid
             }
+            func isActivelyViewedBotIn(_ state: AppState, _ cid: String) -> Bool {
+                Self.isBotConversationActivelyViewed(in: state, cid, isAppActive: appActiveNow)
+            }
+            func isInterruptedStopText(_ text: String) -> Bool {
+                let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                return t == "_（已停止生成）_" || t == "_（已中断生成）_" || t == "_(Generation stopped)_" || t == "_(Interrupted)_"
+            }
             @MainActor
             func applyIncomingSession(_ ws: WireChatSession) {
                 var dom = ws.toDomain()
                 if let idx = s.sessions.firstIndex(where: { $0.id == dom.id }) {
-                    dom = Self.preservingSessionAttachments(dom, existing: s.sessions[idx])
-                    dom.draftText = s.sessions[idx].draftText
-                    if dom.stagedAttachments.isEmpty && !s.sessions[idx].stagedAttachments.isEmpty {
-                        dom.stagedAttachments = s.sessions[idx].stagedAttachments
+                    let prevSess = s.sessions[idx]
+                    dom = Self.preservingSessionAttachments(dom, existing: prevSess)
+                    dom.draftText = prevSess.draftText
+                    if dom.stagedAttachments.isEmpty && !prevSess.stagedAttachments.isEmpty {
+                        dom.stagedAttachments = prevSess.stagedAttachments
                     }
                     Self.sanitizeSessionReplayDuplicates(&dom)
                     let viewed = isActivelyViewedIn(s, dom.id)
@@ -9885,6 +10709,16 @@ public final class AppStore {
                         if clearUnread { dom.hasUnreadCompletion = false }
                         if clearReview { dom.subagentStatus = .COMPLETED }
                         markReadSessionIds.append(dom.id)
+                    }
+                    if viewed && prevSess.isRunning && !dom.isRunning,
+                       let tail = dom.messages.last(where: { !$0.isUser }),
+                       !isInterruptedStopText(tail.text) {
+                        let hadReasoning = !(tail.thinkingText ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            || tail.processSteps.contains(where: { !$0.isWarning })
+                        let hasAnswer = !tail.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        if hadReasoning || hasAnswer {
+                            pendingDesktopHapticCues.append(.turnComplete)
+                        }
                     }
                     s.sessions[idx] = dom
                 } else {
@@ -9907,15 +10741,29 @@ public final class AppStore {
                 if delta.kind == "messageChunk",
                    let sid = delta.sessionId,
                    let mid = delta.messageId,
-                   let appendText = delta.textAppend,
-                   !appendText.isEmpty,
+                   let chunkText = delta.textReplace ?? delta.textAppend,
+                   delta.textReplace != nil || !chunkText.isEmpty,
                    let si = sessionIndex(for: sid, in: s.sessions) {
-                    if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
-                        s.sessions[si].messages[last].text += appendText
+                    let targetIdx: Int? = if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
+                        last
+                    } else {
+                        s.sessions[si].messages.lastIndex(where: { $0.id == mid })
+                    }
+                    if let mi = targetIdx {
+                        let wasEmptyAnswer = s.sessions[si].messages[mi].text.allSatisfy(\.isWhitespace)
+                        let hadReasoning = !(s.sessions[si].messages[mi].thinkingText ?? "").allSatisfy(\.isWhitespace)
+                            || s.sessions[si].messages[mi].processSteps.contains(where: { !$0.isWarning })
+                        if let replacement = delta.textReplace {
+                            s.sessions[si].messages[mi].text = replacement
+                        } else {
+                            s.sessions[si].messages[mi].text += chunkText
+                        }
                         s.sessions[si].updatedAt = "进行中"
-                    } else if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
-                        s.sessions[si].messages[mi].text += appendText
-                        s.sessions[si].updatedAt = "进行中"
+                        if wasEmptyAnswer && hadReasoning
+                            && !chunkText.allSatisfy(\.isWhitespace)
+                            && isActivelyViewedIn(s, sid) {
+                            pendingDesktopHapticCues.append(.reasoningToAnswer)
+                        }
                     }
                     continue
                 }
@@ -9923,14 +10771,14 @@ public final class AppStore {
                 if delta.kind == "thinkingChunk",
                    let sid = delta.sessionId,
                    let mid = delta.messageId,
-                   let appendText = delta.textAppend,
-                   !appendText.isEmpty,
+                   let chunkText = delta.textReplace ?? delta.textAppend,
+                   delta.textReplace != nil || !chunkText.isEmpty,
                    let si = sessionIndex(for: sid, in: s.sessions) {
                     if let last = s.sessions[si].messages.indices.last, s.sessions[si].messages[last].id == mid {
-                        s.sessions[si].messages[last].thinkingText = (s.sessions[si].messages[last].thinkingText ?? "") + appendText
+                        s.sessions[si].messages[last].thinkingText = delta.textReplace ?? ((s.sessions[si].messages[last].thinkingText ?? "") + chunkText)
                         s.sessions[si].updatedAt = "进行中"
                     } else if let mi = s.sessions[si].messages.lastIndex(where: { $0.id == mid }) {
-                        s.sessions[si].messages[mi].thinkingText = (s.sessions[si].messages[mi].thinkingText ?? "") + appendText
+                        s.sessions[si].messages[mi].thinkingText = delta.textReplace ?? ((s.sessions[si].messages[mi].thinkingText ?? "") + chunkText)
                         s.sessions[si].updatedAt = "进行中"
                     }
                     continue
@@ -9972,11 +10820,11 @@ public final class AppStore {
                 if delta.kind == "botThinkingChunk",
                    let cid = delta.botConvId,
                    let bid = delta.bubbleId,
-                   let appendText = delta.textAppend,
-                   !appendText.isEmpty {
+                   let chunkText = delta.textReplace ?? delta.textAppend,
+                   delta.textReplace != nil || !chunkText.isEmpty {
                     if let ci = s.botConversations.firstIndex(where: { $0.id == cid }) {
                         mutateBotBubbleInPlace(in: &s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId, bubbleId: bid) { bubble in
-                            bubble.thinkingText = (bubble.thinkingText ?? "") + appendText
+                            bubble.thinkingText = delta.textReplace ?? ((bubble.thinkingText ?? "") + chunkText)
                         }
                     }
                     continue
@@ -10010,12 +10858,30 @@ public final class AppStore {
                 if delta.kind == "botBubbleChunk",
                    let cid = delta.botConvId,
                    let bid = delta.bubbleId,
-                   let appendText = delta.textAppend,
-                   !appendText.isEmpty {
+                   let chunkText = delta.textReplace ?? delta.textAppend,
+                   delta.textReplace != nil || !chunkText.isEmpty {
                     if let ci = s.botConversations.firstIndex(where: { $0.id == cid }) {
+                        let viewedBot = !s.botConversations[ci].isMuted && Self.isBotConversationScopeActivelyViewed(
+                            in: s, cid, topicId: delta.topicId ?? "", sideChatId: delta.sideChatId ?? "", isAppActive: appActiveNow
+                        )
+                        let hasChunkContent = !chunkText.allSatisfy(\.isWhitespace)
+                        var transitionedFromReasoning = false
                         mutateBotBubbleInPlace(in: &s.botConversations[ci], topicId: delta.topicId, sideChatId: delta.sideChatId, bubbleId: bid) { bubble in
-                            bubble.text += appendText
+                            let wasEmptyAnswer = bubble.text.allSatisfy(\.isWhitespace)
+                            let hadReasoning = !(bubble.thinkingText ?? "").allSatisfy(\.isWhitespace)
+                                || bubble.processSteps.contains(where: { !$0.isWarning })
+                            if let replacement = delta.textReplace {
+                                bubble.text = replacement
+                            } else {
+                                bubble.text += chunkText
+                            }
                             if bubble.activityLabel != nil { bubble.activityLabel = nil }
+                            if viewedBot && wasEmptyAnswer && hadReasoning && hasChunkContent {
+                                transitionedFromReasoning = true
+                            }
+                        }
+                        if transitionedFromReasoning {
+                            pendingDesktopHapticCues.append(.reasoningToAnswer)
                         }
                     }
                     continue
@@ -10074,18 +10940,28 @@ public final class AppStore {
                     hadSessionUpdate = true
                     sessionIndexCacheRev = -1
                 }
-                if hadSessionUpdate && !s.sessions.contains(where: { $0.id == s.activeSessionId && !$0.isArchived }) {
-                    let activeParentId = s.sessions.first(where: { $0.id == s.activeSessionId })?.parentSessionId
-                    let fallback = activeParentId.flatMap { pid in s.sessions.first { $0.id == pid && !$0.isArchived } }
-                        ?? s.sessions.first { !$0.isArchived && $0.parentSessionId == nil }
-                        ?? s.sessions.first { !$0.isArchived }
-                        ?? s.sessions.first
-                    if let fallback {
-                        s.activeSessionId = fallback.id
+                if hadSessionUpdate {
+                    reconcileViewedArchive(in: &s)
+                    let activeAllowed = s.sessions.contains(where: {
+                        $0.id == s.activeSessionId && (!$0.isArchived || $0.id == self.explicitlyViewingArchivedSessionId)
+                    })
+                    if !activeAllowed {
+                        let activeParentId = s.sessions.first(where: { $0.id == s.activeSessionId })?.parentSessionId
+                        let fallback = activeParentId.flatMap { pid in s.sessions.first { $0.id == pid && !$0.isArchived } }
+                            ?? s.sessions.first { !$0.isArchived && $0.parentSessionId == nil }
+                            ?? s.sessions.first { !$0.isArchived }
+                            ?? s.sessions.first
+                        if let fallback {
+                            s.activeSessionId = fallback.id
+                        }
+                        explicitlyViewingArchivedSessionId = nil
                     }
                 }
                 if let delSid = delta.deletedSessionId, !delSid.isEmpty {
-                    s.sessions.removeAll { $0.id == delSid || $0.parentSessionId == delSid }
+                    s.sessions.removeAll { $0.id == delSid || ($0.parentSessionId == delSid && !$0.isLocked) }
+                    for i in s.sessions.indices where s.sessions[i].parentSessionId == delSid {
+                        s.sessions[i].parentSessionId = nil
+                    }
                     if s.activeSessionId == delSid || !s.sessions.contains(where: { $0.id == s.activeSessionId }) {
                         s.activeSessionId = s.sessions.first { !$0.isArchived && $0.parentSessionId == nil }?.id
                             ?? s.sessions.first?.id
@@ -10140,6 +11016,20 @@ public final class AppStore {
                         dom = Self.preservingLiveBotBubbleTimestamps(dom, existing: prev)
                         dom = Self.preservingBotConvDrafts(dom, existing: prev)
                         dom = self.reconcileIncomingBotConversation(dom, in: s, markReadOut: &markReadBotParams)
+                        if !dom.isMuted && isActivelyViewedBotIn(s, dom.id),
+                           dom.activeTopicId == prev.activeTopicId, dom.activeSideChatId == prev.activeSideChatId {
+                            let before = self.activeMessages(of: prev)
+                            let after = self.activeMessages(of: dom)
+                            if MiloDesktopHaptics.hasNewBotReaction(previous: before, current: after) {
+                                pendingDesktopHapticCues.append(.reaction)
+                            }
+                            if prev.runState == .RUNNING && dom.runState != .RUNNING {
+                                let replyingIds = Set(before.filter { !$0.isFromUser && $0.deliveryStatus == .REPLYING }.map(\.id))
+                                if after.contains(where: { replyingIds.contains($0.id) && $0.deliveryStatus == .REPLIED && !isInterruptedStopText($0.text) }) {
+                                    pendingDesktopHapticCues.append(.turnComplete)
+                                }
+                            }
+                        }
                         s.botConversations[idx] = dom
                     } else {
                         dom = Self.preservingBotConvDrafts(dom, existing: nil)
@@ -10191,7 +11081,11 @@ public final class AppStore {
                     latestHostInfo = hi
                 }
             }
-        }, persist: !allPureStreaming, syncBadge: !allPureStreaming)
+        }, persist: !allPureStreaming, syncBadge: !allPureStreaming, skipDerivedInvalidation: allPureStreaming)
+
+        if let cue = MiloDesktopHaptics.preferredCue(in: pendingDesktopHapticCues) {
+            MiloDesktopHaptics.emit(cue)
+        }
 
         guard !allPureStreaming else { return }
 
@@ -10297,6 +11191,13 @@ public final class AppStore {
         return body
     }
 
+    private static func matchesBotNotification(_ conv: BotConversation, senderId: String, kind: String) -> Bool {
+        if conv.kind == .GROUP {
+            return kind != "proactive_spark" && kind != "proactive_status" && kind != "routine_alert"
+        }
+        return senderId.isEmpty || senderId == conv.botId
+    }
+
     @discardableResult
     public func openNotificationTarget(_ target: NotificationNavigationTarget) -> Bool {
         guard target.isNavigable else { return false }
@@ -10315,16 +11216,16 @@ public final class AppStore {
             return true
         }
         if resolvedType == "bot" {
-            let conv = state.botConversations.first(where: { $0.id == target.targetId })
-                ?? (!target.senderId.isEmpty
-                    ? state.botConversations.first(where: { $0.kind != .GROUP && $0.botId == target.senderId })
-                    : nil)
-            guard let conv else {
-                pendingNotificationTarget = target
-                pendingNotificationTargetAt = Date()
+            // A sender may have several chats. Wait for the exact target at cold start.
+            guard let conv = state.botConversations.first(where: { $0.id == target.targetId }) else {
+                if pendingNotificationTarget != target {
+                    pendingNotificationTarget = target
+                    pendingNotificationTargetAt = Date()
+                }
                 return false
             }
             pendingNotificationTarget = nil
+            guard Self.matchesBotNotification(conv, senderId: target.senderId, kind: target.kind) else { return false }
             commit { s in dismissCompetingSheets(in: &s) }
             openBotConversation(
                 conv.id,
@@ -10383,11 +11284,10 @@ public final class AppStore {
         )
 
         let matchedConv: BotConversation? = (targetType == "bot")
-            ? (state.botConversations.first(where: { $0.id == note.targetId })
-                ?? (!noteSenderId.isEmpty
-                    ? state.botConversations.first(where: { $0.kind != .GROUP && $0.botId == noteSenderId })
-                    : nil))
+            ? state.botConversations.first(where: { $0.id == note.targetId })
             : nil
+        if let matchedConv,
+           !Self.matchesBotNotification(matchedConv, senderId: noteSenderId, kind: note.kind) { return }
         let matchedSession: ChatSession? = (targetType == "session" && !note.targetId.isEmpty)
             ? state.sessions.first(where: { $0.id == note.targetId })
             : nil
@@ -10482,6 +11382,13 @@ public final class AppStore {
                     osSubtitle = L("需要审批", "Approval required")
                 } else if note.kind == "routine_alert" {
                     osSubtitle = L("定时提醒", "Routine alert")
+                } else if note.kind == "proactive_spark" {
+                    if let sep = cleanTitle.range(of: " · ") {
+                        let tail = String(cleanTitle[sep.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                        osSubtitle = tail.isEmpty ? L("主动消息", "Proactive") : MiloL10n.localize(tail)
+                    } else {
+                        osSubtitle = L("主动消息", "Proactive")
+                    }
                 } else {
                     osSubtitle = ""
                 }
@@ -10559,26 +11466,110 @@ public final class AppStore {
         }
     }
 
-    private static func normalizeWSURL(from raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
-        if trimmed.hasPrefix("ws://") || trimmed.hasPrefix("wss://") {
-            if let u = URL(string: trimmed) {
-                return u.path.isEmpty ? u.appendingPathComponent("ws") : u
-            }
-            return nil
+    nonisolated internal static func normalizeWSURL(from raw: String) -> URL? {
+        var sanitized = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while sanitized.count >= 2,
+              ((sanitized.hasPrefix("\"") && sanitized.hasSuffix("\""))
+               || (sanitized.hasPrefix("'") && sanitized.hasSuffix("'"))
+               || (sanitized.hasPrefix("“") && sanitized.hasSuffix("”"))) {
+            sanitized.removeFirst()
+            sanitized.removeLast()
+            sanitized = sanitized.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
-            let swapped = trimmed
-                .replacingOccurrences(of: "https://", with: "wss://")
-                .replacingOccurrences(of: "http://", with: "ws://")
-            if let u = URL(string: swapped) {
-                return u.path.isEmpty ? u.appendingPathComponent("ws") : u
+        sanitized = sanitized
+            .replacingOccurrences(of: "：", with: ":")
+            .replacingOccurrences(of: "。", with: ".")
+            .replacingOccurrences(of: "．", with: ".")
+            .replacingOccurrences(of: "／", with: "/")
+            .replacingOccurrences(of: "［", with: "[")
+            .replacingOccurrences(of: "］", with: "]")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !sanitized.isEmpty else { return nil }
+
+        func isValidSingleLabel(_ host: String) -> Bool {
+            guard !host.isEmpty, host.count <= 63,
+                  !host.contains("."), !host.contains(":"), !host.contains("/"),
+                  !host.hasPrefix("-"), !host.hasSuffix("-") else { return false }
+            var hasLetter = false
+            for scalar in host.unicodeScalars {
+                let v = scalar.value
+                if (65...90).contains(v) || (97...122).contains(v) {
+                    hasLetter = true
+                } else if (48...57).contains(v) || v == 45 {
+                    continue
+                } else {
+                    return false
+                }
             }
-            return nil
+            return hasLetter
         }
-        if trimmed.contains(".") || trimmed.contains(":") || trimmed == "localhost" {
-            let withPort = trimmed.contains(":") ? trimmed : "\(trimmed):8787"
+
+        func isPrivateOrTailscale(_ rawHost: String) -> Bool {
+            let h = rawHost.trimmingCharacters(in: CharacterSet(charactersIn: "[]")).lowercased()
+            if h == "localhost" || h == "127.0.0.1" || h == "::1" || isValidSingleLabel(h) { return true }
+            if h.hasSuffix(".local") || h.hasSuffix(".lan") || h.hasSuffix(".ts.net") || h.hasSuffix(".tailscale.net") {
+                return true
+            }
+            let parts = h.split(separator: ".").compactMap { Int($0) }
+            if parts.count == 4, parts.allSatisfy({ (0...255).contains($0) }) {
+                if parts[0] == 10 || parts[0] == 127 { return true }
+                if parts[0] == 192 && parts[1] == 168 { return true }
+                if parts[0] == 172 && (16...31).contains(parts[1]) { return true }
+                if parts[0] == 100 && (64...127).contains(parts[1]) { return true }
+            }
+            if h.contains(":") && (h.hasPrefix("fd") || h.hasPrefix("fc") || h.hasPrefix("fe80:")) {
+                return true
+            }
+            return false
+        }
+
+        let lower = sanitized.lowercased()
+        if lower.hasPrefix("ws://") || lower.hasPrefix("wss://") || lower.hasPrefix("http://") || lower.hasPrefix("https://") {
+            let schemePrefix: String
+            let rest: Substring
+            if lower.hasPrefix("wss://") {
+                schemePrefix = "wss://"
+                rest = sanitized.dropFirst(6)
+            } else if lower.hasPrefix("https://") {
+                schemePrefix = "wss://"
+                rest = sanitized.dropFirst(8)
+            } else if lower.hasPrefix("ws://") {
+                schemePrefix = "ws://"
+                rest = sanitized.dropFirst(5)
+            } else {
+                schemePrefix = "ws://"
+                rest = sanitized.dropFirst(7)
+            }
+            guard var comps = URLComponents(string: schemePrefix + rest), let host = comps.host, !host.isEmpty else {
+                return nil
+            }
+            if comps.scheme == "ws", comps.port == nil, isPrivateOrTailscale(host) {
+                comps.port = 8787
+            }
+            if comps.path.isEmpty || comps.path == "/" {
+                comps.path = "/ws"
+            }
+            return comps.url
+        }
+
+        var hostPortRaw = sanitized
+        while hostPortRaw.hasSuffix("/") { hostPortRaw.removeLast() }
+        if hostPortRaw.lowercased().hasSuffix("/ws") {
+            hostPortRaw = String(hostPortRaw.dropLast(3))
+        }
+        guard !hostPortRaw.isEmpty else { return nil }
+        let colonCount = hostPortRaw.filter { $0 == ":" }.count
+        if hostPortRaw.contains(".") || colonCount > 0 || hostPortRaw.lowercased() == "localhost" || isValidSingleLabel(hostPortRaw) {
+            let withPort: String
+            if hostPortRaw.hasPrefix("[") {
+                withPort = hostPortRaw.contains("]:") ? hostPortRaw : "\(hostPortRaw):8787"
+            } else if colonCount > 1 {
+                withPort = "[\(hostPortRaw)]:8787"
+            } else if colonCount == 1 {
+                withPort = hostPortRaw
+            } else {
+                withPort = "\(hostPortRaw):8787"
+            }
             return URL(string: "ws://\(withPort)/ws")
         }
         return nil
@@ -10960,7 +11951,8 @@ public final class AppStore {
                 guard shouldEmit else { return }
                 let ratio = total > 0 ? min(1.0, max(0.02, Double(sent) / Double(total))) : 0.05
                 Task { @MainActor [weak self] in
-                    guard let self, self.workspaceConnectionGeneration == workspace else { return }
+                    guard let self, self.workspaceConnectionGeneration == workspace,
+                          self.activeAttachmentUploadIDs[attID] == uploadID else { return }
                     self.mutateStagedAttachment(attachmentId: attID, sessionId: sessionId, viewingProjId: viewingProjId, botScopeKey: botScopeKey) { cur in
                         guard cur.uploadStatus == .uploading || cur.uploadStatus == .preparing else { return }
                         cur.uploadProgress = ratio
@@ -10969,6 +11961,7 @@ public final class AppStore {
                     }
                 }
             }
+            guard self.activeAttachmentUploadIDs[attID] == uploadID else { return }
             self.activeAttachmentUploadTasks.removeValue(forKey: attID)
             self.activeAttachmentUploadIDs.removeValue(forKey: attID)
             guard self.workspaceConnectionGeneration == workspace else { return }
@@ -11279,6 +12272,52 @@ public final class AppStore {
     public func configureCustomTunnel(tunnelUrl: String) async -> (ok: Bool, publicWsUrl: String, error: String) {
         guard daemonClient.isConnected else { return (false, "", "守护进程未连接") }
         return await daemonClient.configureCustomTunnel(tunnelUrl: tunnelUrl)
+    }
+
+    public func refreshEmbeddedTailscaleStatus() async {
+        guard daemonClient.isConnected else { return }
+        if let st = await daemonClient.fetchEmbeddedTailscaleStatus() {
+            embeddedTailscaleStatus = st
+        }
+    }
+
+    public func startEmbeddedTailscale(
+        controlUrl: String = "",
+        authKey: String = "",
+        hostname: String = "",
+        interactive: Bool = true
+    ) async -> (ok: Bool, status: MiloDaemonClient.EmbeddedTailscaleStatusPayload?, error: String) {
+        guard daemonClient.isConnected else {
+            return (false, nil, L("守护进程未连接", "Daemon disconnected"))
+        }
+        let res = await daemonClient.startEmbeddedTailscale(
+            controlUrl: controlUrl,
+            authKey: authKey,
+            hostname: hostname,
+            interactive: interactive
+        )
+        if let st = res.status {
+            embeddedTailscaleStatus = st
+        }
+        return res
+    }
+
+    public func stopEmbeddedTailscale() async -> Bool {
+        guard daemonClient.isConnected else { return false }
+        if let st = await daemonClient.stopEmbeddedTailscale() {
+            embeddedTailscaleStatus = st
+            return true
+        }
+        return false
+    }
+
+    public func logoutEmbeddedTailscale() async -> Bool {
+        guard daemonClient.isConnected else { return false }
+        if let st = await daemonClient.logoutEmbeddedTailscale() {
+            embeddedTailscaleStatus = st
+            return true
+        }
+        return false
     }
 
     public func configureProvider(provider: String, apiKey: String?, baseUrl: String?, defaultModel: String?, customModels: [String], clearApiKey: Bool = false) async -> Bool {

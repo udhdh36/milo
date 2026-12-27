@@ -7,25 +7,236 @@ import PDFKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-public struct MiloInteractiveButtonStyle: ButtonStyle {
-    public var scaleOnPress: CGFloat
+/// Shape of the pure-neutral pressed shading overlay rendered by `MiloInteractiveButtonStyle`.
+public enum MiloPressHighlightShape: Equatable, Sendable {
+    case none
+    case rect(CGFloat)
+    case capsule
+    case circle
+}
 
-    public init(scaleOnPress: CGFloat = 0.97) {
+/// Tactile Quiet Luxury button style for macOS with instant 0ms press-in highlight onset,
+/// pure-neutral monochrome shading (`14%` Light / `16%` Dark), fast-click commit hold,
+/// and silky 240ms ease-out release dissolve.
+public struct MiloInteractiveButtonStyle: PrimitiveButtonStyle {
+    public var scaleOnPress: CGFloat
+    public var pressedOpacity: Double
+    public var highlightShape: MiloPressHighlightShape
+    public var onDarkSurface: Bool
+
+    public init(
+        scaleOnPress: CGFloat = 0.975,
+        pressedOpacity: Double = 0.94,
+        highlightShape: MiloPressHighlightShape = .rect(8),
+        onDarkSurface: Bool = false
+    ) {
         self.scaleOnPress = scaleOnPress
+        self.pressedOpacity = pressedOpacity
+        self.highlightShape = highlightShape
+        self.onDarkSurface = onDarkSurface
     }
 
     public func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .contentShape(Rectangle())
-            .opacity(configuration.isPressed ? 0.74 : 1.0)
-            .scaleEffect(configuration.isPressed ? scaleOnPress : 1.0)
-            .animation(MiloMotion.press, value: configuration.isPressed)
+        MiloInteractiveButtonBody(
+            configuration: configuration,
+            scaleOnPress: scaleOnPress,
+            pressedOpacity: pressedOpacity,
+            highlightShape: highlightShape,
+            onDarkSurface: onDarkSurface
+        )
     }
 }
 
-public extension ButtonStyle where Self == MiloInteractiveButtonStyle {
-    static var miloPlain: MiloInteractiveButtonStyle { MiloInteractiveButtonStyle(scaleOnPress: 0.97) }
-    static var miloRow: MiloInteractiveButtonStyle { MiloInteractiveButtonStyle(scaleOnPress: 1.0) }
+private struct MiloInteractiveTrackingInnerStyle: ButtonStyle {
+    let scaleOnPress: CGFloat
+    let pressedOpacity: Double
+    let reduceMotion: Bool
+    let onPressedChanged: (Bool) -> Void
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? pressedOpacity : 1.0)
+            .scaleEffect((configuration.isPressed && !reduceMotion) ? scaleOnPress : 1.0)
+            .animation(reduceMotion ? nil : MiloMotion.press, value: configuration.isPressed)
+            .onChange(of: configuration.isPressed) { _, pressed in
+                onPressedChanged(pressed)
+            }
+    }
+}
+
+private struct MiloInteractiveButtonBody: View {
+    @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let configuration: PrimitiveButtonStyleConfiguration
+    let scaleOnPress: CGFloat
+    let pressedOpacity: Double
+    let highlightShape: MiloPressHighlightShape
+    let onDarkSurface: Bool
+
+    @State private var isCurrentlyPressed: Bool = false
+    @State private var shadeAlpha: Double = 0
+    @State private var isClickCommittedHold: Bool = false
+    @State private var fadeWork: DispatchWorkItem? = nil
+
+    private var pressedShadeColor: Color {
+        (palette.isDark || onDarkSurface)
+            ? Color.white.opacity(0.16)
+            : Color(hex: "#0D0D0D").opacity(0.14)
+    }
+
+    @ViewBuilder
+    private var highlightOverlay: some View {
+        switch highlightShape {
+        case .none:
+            EmptyView()
+        case .rect(let radius):
+            if radius <= 0 {
+                Rectangle().fill(pressedShadeColor)
+            } else {
+                RoundedRectangle(cornerRadius: radius, style: .circular).fill(pressedShadeColor)
+            }
+        case .capsule:
+            Capsule(style: .circular).fill(pressedShadeColor)
+        case .circle:
+            Circle().fill(pressedShadeColor)
+        }
+    }
+
+    private func setShadeImmediate(_ value: Double) {
+        withTransaction(Transaction(animation: nil)) {
+            shadeAlpha = value
+        }
+    }
+
+    private func fadeOutShade(duration: Double) {
+        if reduceMotion {
+            setShadeImmediate(0)
+        } else {
+            withAnimation(.easeOut(duration: duration)) {
+                shadeAlpha = 0
+            }
+        }
+    }
+
+    private func handlePressedChanged(_ pressed: Bool) {
+        guard highlightShape != .none else { return }
+        isCurrentlyPressed = pressed
+        if pressed {
+            fadeWork?.cancel()
+            fadeWork = nil
+            setShadeImmediate(1.0)
+        } else {
+            guard !isClickCommittedHold else { return }
+            guard shadeAlpha > 0.001 else { return }
+            fadeWork?.cancel()
+            let work = DispatchWorkItem {
+                fadeWork = nil
+                guard !isCurrentlyPressed && !isClickCommittedHold else { return }
+                fadeOutShade(duration: 0.11)
+            }
+            fadeWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.016, execute: work)
+        }
+    }
+
+    private func handleCommittedClick() {
+        guard highlightShape != .none else { return }
+        fadeWork?.cancel()
+        fadeWork = nil
+        setShadeImmediate(1.0)
+        isClickCommittedHold = true
+        let work = DispatchWorkItem {
+            fadeWork = nil
+            isClickCommittedHold = false
+            guard !isCurrentlyPressed else { return }
+            fadeOutShade(duration: 0.16)
+        }
+        fadeWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.025, execute: work)
+    }
+
+    var body: some View {
+        Button(role: configuration.role) {
+            handleCommittedClick()
+            configuration.trigger()
+        } label: {
+            configuration.label
+                .contentShape(Rectangle())
+                .overlay {
+                    highlightOverlay
+                        .opacity(shadeAlpha)
+                        .allowsHitTesting(false)
+                }
+        }
+        .buttonStyle(
+            MiloInteractiveTrackingInnerStyle(
+                scaleOnPress: scaleOnPress,
+                pressedOpacity: pressedOpacity,
+                reduceMotion: reduceMotion,
+                onPressedChanged: handlePressedChanged
+            )
+        )
+        .onDisappear {
+            fadeWork?.cancel()
+            fadeWork = nil
+        }
+    }
+}
+
+public extension PrimitiveButtonStyle where Self == MiloInteractiveButtonStyle {
+    static var miloPlain: MiloInteractiveButtonStyle {
+        MiloInteractiveButtonStyle(scaleOnPress: 0.975, pressedOpacity: 0.94, highlightShape: .rect(8))
+    }
+
+    static func miloPlain(cornerRadius: CGFloat, onDarkSurface: Bool = false) -> MiloInteractiveButtonStyle {
+        MiloInteractiveButtonStyle(
+            scaleOnPress: 0.975,
+            pressedOpacity: 0.94,
+            highlightShape: .rect(cornerRadius),
+            onDarkSurface: onDarkSurface
+        )
+    }
+
+    static func miloPlain(shape: MiloPressHighlightShape, onDarkSurface: Bool = false) -> MiloInteractiveButtonStyle {
+        MiloInteractiveButtonStyle(
+            scaleOnPress: 0.975,
+            pressedOpacity: 0.94,
+            highlightShape: shape,
+            onDarkSurface: onDarkSurface
+        )
+    }
+
+    static var miloRow: MiloInteractiveButtonStyle {
+        MiloInteractiveButtonStyle(scaleOnPress: 1.0, pressedOpacity: 1.0, highlightShape: .rect(8))
+    }
+
+    static func miloRow(cornerRadius: CGFloat, onDarkSurface: Bool = false) -> MiloInteractiveButtonStyle {
+        MiloInteractiveButtonStyle(
+            scaleOnPress: 1.0,
+            pressedOpacity: 1.0,
+            highlightShape: .rect(cornerRadius),
+            onDarkSurface: onDarkSurface
+        )
+    }
+
+    static func miloCard(cornerRadius: CGFloat = MiloRadius.md, onDarkSurface: Bool = false) -> MiloInteractiveButtonStyle {
+        MiloInteractiveButtonStyle(
+            scaleOnPress: 0.98,
+            pressedOpacity: 1.0,
+            highlightShape: .rect(cornerRadius),
+            onDarkSurface: onDarkSurface
+        )
+    }
+
+    static var miloIcon: MiloInteractiveButtonStyle {
+        MiloInteractiveButtonStyle(scaleOnPress: 0.95, pressedOpacity: 0.94, highlightShape: .capsule)
+    }
+
+    /// Direct, zero-trail button style for selectable Activity Rail navigation slots (no scale bounce or post-click shade fade).
+    static var miloDock: MiloInteractiveButtonStyle {
+        MiloInteractiveButtonStyle(scaleOnPress: 1.0, pressedOpacity: 1.0, highlightShape: .none)
+    }
 }
 
 public struct MiloSwitch: View {
@@ -60,7 +271,7 @@ public struct MiloSwitch: View {
             .contentShape(Capsule(style: .circular))
             .animation(MiloMotion.snappySpring, value: isOn)
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloPlain(shape: .none))
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(L("开关", "Toggle"))
         .accessibilityValue(isOn ? L("已开启", "On") : L("已关闭", "Off"))
@@ -68,46 +279,229 @@ public struct MiloSwitch: View {
     }
 }
 
+// MARK: - Quiet Luxury Shimmer & Breathing Kinematics (1:1 Android / iOS parity)
+
+public enum MiloShimmerMath {
+    /// Full left-to-right silk shimmer cycle duration matching Android `ShimmerTextView` (`2800ms`).
+    public static let periodSeconds: Double = 2.8
+    /// Full serene cosine breath duration matching Android `ReasoningOrbitalView` (`2400ms`).
+    public static let orbitalPeriodSeconds: Double = 2.4
+    public static let minSpanBaseWidth: CGFloat = 160.0
+    public static let spanFactor: CGFloat = 0.85
+    public static let trailingOvershootFactor: CGFloat = 0.35
+
+    public struct SweepGeometry: Equatable, Sendable {
+        public let phase: CGFloat
+        public let span: CGFloat
+        public let offsetX: CGFloat
+
+        public init(phase: CGFloat, span: CGFloat, offsetX: CGFloat) {
+            self.phase = phase
+            self.span = span
+            self.offsetX = offsetX
+        }
+    }
+
+    public static func normalizedPhase(timeSeconds: Double, period: Double = periodSeconds) -> CGFloat {
+        guard period > 0, timeSeconds.isFinite else { return 0 }
+        let rem = timeSeconds.truncatingRemainder(dividingBy: period)
+        let positive = rem < 0 ? rem + period : rem
+        return CGFloat(positive / period)
+    }
+
+    public static func sweepGeometry(timeSeconds: Double, textWidth: CGFloat) -> SweepGeometry {
+        let safeWidth = max(textWidth.isFinite ? textWidth : 1.0, 1.0)
+        let span = max(safeWidth, minSpanBaseWidth) * spanFactor
+        let travelStart = -span
+        let travelEnd = safeWidth + span * trailingOvershootFactor
+        let phase = normalizedPhase(timeSeconds: timeSeconds, period: periodSeconds)
+        let offsetX = travelStart + (travelEnd - travelStart) * phase
+        return SweepGeometry(phase: phase, span: span, offsetX: offsetX)
+    }
+
+    public static func orbitalBreath(timeSeconds: Double) -> CGFloat {
+        let phase = normalizedPhase(timeSeconds: timeSeconds, period: orbitalPeriodSeconds)
+        return 0.5 - 0.5 * cos(phase * 2.0 * .pi)
+    }
+
+    /// Pure neutral `R = G = B` 5-stop silk shimmer palette matching Android `ColorUtils.blendARGB`.
+    public static func shimmerHexTriplet(isDark: Bool) -> (base: String, mid: String, highlight: String) {
+        if isDark {
+            return (base: "#9F9F9F", mid: "#BABABA", highlight: "#DCDCDC")
+        }
+        return (base: "#747474", mid: "#505050", highlight: "#232323")
+    }
+
+    public static func shimmerColors(isDark: Bool) -> (base: Color, mid: Color, highlight: Color) {
+        let hex = shimmerHexTriplet(isDark: isDark)
+        return (
+            base: Color(hex: hex.base),
+            mid: Color(hex: hex.mid),
+            highlight: Color(hex: hex.highlight)
+        )
+    }
+}
+
+public struct MiloShimmerTitle: View {
+    @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public let text: String
+    public let isShimmering: Bool
+    public var isFatalError: Bool = false
+    public var isWarning: Bool = false
+    public var isExpanded: Bool = false
+    public var fontSize: CGFloat = MiloTypography.xs
+    public var fontWeight: Font.Weight = .medium
+    public var fixedTimeSeconds: Double? = nil
+
+    public init(
+        text: String,
+        isShimmering: Bool,
+        isFatalError: Bool = false,
+        isWarning: Bool = false,
+        isExpanded: Bool = false,
+        fontSize: CGFloat = MiloTypography.xs,
+        fontWeight: Font.Weight = .medium,
+        fixedTimeSeconds: Double? = nil
+    ) {
+        self.text = text
+        self.isShimmering = isShimmering
+        self.isFatalError = isFatalError
+        self.isWarning = isWarning
+        self.isExpanded = isExpanded
+        self.fontSize = fontSize
+        self.fontWeight = fontWeight
+        self.fixedTimeSeconds = fixedTimeSeconds
+    }
+
+    private var effectiveFontSize: CGFloat {
+        max(MiloTypography.xs, fontSize)
+    }
+
+    private var shouldAnimate: Bool {
+        guard isShimmering && !isFatalError else { return false }
+        if fixedTimeSeconds != nil { return true }
+        return !reduceMotion
+    }
+
+    private var staticForegroundColor: Color {
+        if isFatalError { return palette.danger }
+        if isWarning { return palette.warning }
+        if isShimmering {
+            return MiloShimmerMath.shimmerColors(isDark: palette.isDark).base
+        }
+        return isExpanded ? palette.textPrimary : palette.textSecondary
+    }
+
+    @ViewBuilder
+    private func shimmerStrip(
+        timeSeconds: Double,
+        size: CGSize,
+        colors: (base: Color, mid: Color, highlight: Color)
+    ) -> some View {
+        let sweep = MiloShimmerMath.sweepGeometry(timeSeconds: timeSeconds, textWidth: size.width)
+        ZStack(alignment: .leading) {
+            colors.base
+            LinearGradient(
+                stops: [
+                    .init(color: colors.base, location: 0.00),
+                    .init(color: colors.mid, location: 0.28),
+                    .init(color: colors.highlight, location: 0.50),
+                    .init(color: colors.mid, location: 0.72),
+                    .init(color: colors.base, location: 1.00)
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(width: sweep.span, height: size.height)
+            .offset(x: sweep.offsetX)
+        }
+        .frame(width: size.width, height: size.height, alignment: .leading)
+        .clipped()
+    }
+
+    public var body: some View {
+        if shouldAnimate {
+            let colors = MiloShimmerMath.shimmerColors(isDark: palette.isDark)
+            Text(text)
+                .font(.system(size: effectiveFontSize, weight: fontWeight))
+                .foregroundStyle(.clear)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .contentTransition(.opacity)
+                .overlay {
+                    GeometryReader { geo in
+                        if let fixed = fixedTimeSeconds {
+                            shimmerStrip(timeSeconds: fixed, size: geo.size, colors: colors)
+                        } else {
+                            TimelineView(.animation(minimumInterval: nil, paused: false)) { context in
+                                shimmerStrip(
+                                    timeSeconds: context.date.timeIntervalSinceReferenceDate,
+                                    size: geo.size,
+                                    colors: colors
+                                )
+                            }
+                        }
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                    .mask(alignment: .leading) {
+                        Text(text)
+                            .font(.system(size: effectiveFontSize, weight: fontWeight))
+                            .foregroundStyle(Color.black)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .contentTransition(.opacity)
+                    }
+                }
+        } else {
+            Text(text)
+                .font(.system(size: effectiveFontSize, weight: fontWeight))
+                .foregroundStyle(staticForegroundColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+}
+
 public struct ActivityDotView: View {
     @Environment(\.miloPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
     public let activity: ActivityIndicatorState
     public var size: CGFloat = 8
-
-    @State private var breathing = false
 
     public init(activity: ActivityIndicatorState, size: CGFloat = 8) {
         self.activity = activity
         self.size = size
     }
 
+    @ViewBuilder
+    private func runningDot(breath: CGFloat) -> some View {
+        let haloSize = max(12, size + 4)
+        let dotSize = max(5.5, min(7.5, size * 0.85))
+        ZStack {
+            Circle()
+                .fill(palette.accent.opacity(0.06 + 0.10 * Double(breath)))
+                .frame(width: haloSize, height: haloSize)
+                .scaleEffect(0.78 + 0.22 * breath)
+            Circle()
+                .fill(palette.accent.opacity(0.42 + 0.48 * Double(breath)))
+                .frame(width: dotSize, height: dotSize)
+                .scaleEffect(0.88 + 0.12 * breath)
+        }
+        .frame(width: haloSize, height: haloSize)
+    }
+
     public var body: some View {
         if activity == .RUNNING {
-            let haloSize = max(12, size + 4)
-            let dotSize = max(5.5, min(7.5, size * 0.85))
-            ZStack {
-                Circle()
-                    .fill(palette.accent.opacity(breathing ? 0.16 : 0.06))
-                    .frame(width: haloSize, height: haloSize)
-                    .scaleEffect(breathing ? 1.0 : 0.78)
-                Circle()
-                    .fill(palette.accent.opacity(breathing ? 0.90 : 0.42))
-                    .frame(width: dotSize, height: dotSize)
-                    .scaleEffect(breathing ? 1.0 : 0.88)
-            }
-            .frame(width: haloSize, height: haloSize)
-            .onAppear {
-                guard !reduceMotion else {
-                    breathing = true
-                    return
+            if reduceMotion || controlActiveState == .inactive {
+                runningDot(breath: 0.5)
+            } else {
+                TimelineView(.animation(minimumInterval: nil, paused: controlActiveState == .inactive)) { context in
+                    runningDot(breath: MiloShimmerMath.orbitalBreath(timeSeconds: context.date.timeIntervalSinceReferenceDate))
                 }
-                breathing = false
-                withAnimation(MiloMotion.ambientBreath) {
-                    breathing = true
-                }
-            }
-            .onDisappear {
-                breathing = false
             }
         } else {
             let color: Color = switch activity {
@@ -124,12 +518,8 @@ public struct ActivityDotView: View {
 }
 
 public struct MiloLiveStreamingStatusView: View {
-    @Environment(\.miloPalette) private var palette
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let label: String
     public var fontSize: CGFloat = MiloTypography.sm
-
-    @State private var pulse = false
 
     public init(label: String, fontSize: CGFloat = MiloTypography.sm) {
         self.label = label
@@ -140,23 +530,12 @@ public struct MiloLiveStreamingStatusView: View {
         HStack(spacing: 8) {
             ActivityDotView(activity: .RUNNING, size: 7)
 
-            Text(MiloL10n.localize(label))
-                .font(.system(size: max(MiloTypography.xs, fontSize), weight: .medium))
-                .foregroundStyle(palette.textSecondary.opacity(reduceMotion ? 0.88 : (pulse ? 0.92 : 0.58)))
-                .lineLimit(1)
-        }
-        .onAppear {
-            guard !reduceMotion else {
-                pulse = true
-                return
-            }
-            pulse = false
-            withAnimation(MiloMotion.ambientBreath) {
-                pulse = true
-            }
-        }
-        .onDisappear {
-            pulse = false
+            MiloShimmerTitle(
+                text: MiloL10n.localize(label),
+                isShimmering: true,
+                fontSize: max(MiloTypography.xs, fontSize),
+                fontWeight: .medium
+            )
         }
     }
 }
@@ -207,11 +586,17 @@ public enum MiloProcessTraceHelper {
                 .trimmingCharacters(in: .whitespaces)
         }
 
-        s = s.replacingOccurrences(of: #"(?i)^run_command\s+"#, with: "", options: .regularExpression)
-            .replacingOccurrences(of: #"\$\{?HOME\}?"#, with: "~", options: .regularExpression)
+        s = s.replacingOccurrences(of: #"(?i)^(?:run_command|run_shell)\s+"#, with: "", options: .regularExpression)
+        if s.hasPrefix("Bash ") {
+            s = String(s.dropFirst(5)).trimmingCharacters(in: .whitespaces)
+        }
+        s = s.replacingOccurrences(of: #"\$\{?HOME\}?"#, with: "~", options: .regularExpression)
             .replacingOccurrences(of: #"/(?:Users|home)/[^/\s"']+"#, with: "~", options: .regularExpression)
             .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
             .trimmingCharacters(in: .whitespaces)
+        if ["bash", "run_command", "run_shell"].contains(s.lowercased()) {
+            return ""
+        }
 
         if maxChars >= 4 && s.count > maxChars {
             let prefix = String(s.prefix(maxChars - 1)).trimmingCharacters(in: .whitespaces)
@@ -246,6 +631,34 @@ public enum MiloProcessTraceHelper {
             return cleaned
         }
         return ""
+    }
+
+    public static func shouldShowInlineTarget(kind: String, actionTitle: String, targetText: String) -> Bool {
+        guard kind != "shell" else { return false }
+        let target = targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let action = actionTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !target.isEmpty else { return false }
+        if action.isEmpty { return true }
+        let normAction = action.lowercased()
+        let normTarget = target.lowercased()
+        if normAction.contains(normTarget) || normTarget.contains(normAction) {
+            return false
+        }
+        let strippedTarget = normTarget
+            .trimmingCharacters(in: CharacterSet(charactersIn: "\"'`"))
+            .replacingOccurrences(of: "~/", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if !strippedTarget.isEmpty && normAction.contains(strippedTarget) {
+            return false
+        }
+        let cleanCore = strippedTarget.trimmingCharacters(in: CharacterSet(charactersIn: ".… "))
+        if cleanCore.count >= 8, normAction.contains(String(cleanCore.prefix(12))) {
+            return false
+        }
+        if action.count > 24 {
+            return false
+        }
+        return true
     }
 
     public static func formatStreamingStepSummary(_ step: BotProcessStep) -> String {
@@ -398,9 +811,17 @@ public enum MiloProcessTraceHelper {
 
     public static func effectiveToolKind(_ step: BotProcessStep) -> String {
         let raw = step.toolKind.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if !raw.isEmpty { return raw }
-        let n = step.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let t = step.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !raw.isEmpty && raw != "tool" { return raw }
+        let rawTitle = step.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        var n = step.toolName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if n.isEmpty {
+            if rawTitle.hasPrefix("调用工具 · ") {
+                n = String(rawTitle.dropFirst("调用工具 · ".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            } else if rawTitle.hasPrefix("内置工具 · ") {
+                n = String(rawTitle.dropFirst("内置工具 · ".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            }
+        }
+        let t = rawTitle.lowercased()
         let c = step.command.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if n == "todowrite" || n == "todo_write" || t.contains("执行计划") { return "plan" }
         if ["agent", "task", "invoke_subagent", "delegate_subagent", "delegate_subagents"].contains(n)
@@ -434,13 +855,25 @@ public enum MiloProcessTraceHelper {
         return "tool"
     }
 
+    static func canFoldSteps(_ steps: ArraySlice<BotProcessStep>) -> Bool {
+        steps.allSatisfy { !$0.isWarning && effectiveStepStatus($0, parentIsStreaming: true) == "completed" }
+    }
+
+    static func previewsReads(_ steps: [BotProcessStep], streaming: Bool) -> Bool {
+        !streaming && steps.count > 1 && steps.allSatisfy { step in
+            !step.isWarning && ["completed", "done", "success"].contains(step.status.lowercased())
+                && effectiveToolKind(step) == "read" && !step.target.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !["ls", "list_dir", "list_directory", "list_files"].contains(step.toolName.lowercased())
+        }
+    }
+
     public static func effectiveStepStatus(_ step: BotProcessStep, parentIsStreaming: Bool) -> String {
         let explicit = step.status.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let resolved: String
         switch explicit {
         case "running", "in_progress", "pending", "active":
             resolved = "running"
-        case "blocked", "rejected", "denied":
+        case "blocked", "rejected", "denied", "waiting", "approval", "paused":
             resolved = "blocked"
         case "failed", "error", "cancelled", "canceled":
             resolved = "failed"
@@ -482,9 +915,27 @@ public enum MiloProcessTraceHelper {
         }
     }
 
+    public static func sanitizeSingleLineTitle(_ raw: String, maxChars: Int = 96) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        var firstLine = ""
+        for part in trimmed.split(whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let collapsed = part.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+            if !collapsed.isEmpty {
+                firstLine = collapsed
+                break
+            }
+        }
+        if firstLine.isEmpty {
+            firstLine = trimmed.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        }
+        guard maxChars > 1, firstLine.count > maxChars else { return firstLine }
+        return String(firstLine.prefix(maxChars - 1)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
     public static func actionTitle(for step: BotProcessStep) -> String {
         let kind = effectiveToolKind(step)
-        let rawTitle = step.title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawTitle = sanitizeSingleLineTitle(step.title, maxChars: 96)
         let isGeneric = rawTitle.isEmpty
             || rawTitle.hasPrefix("调用工具 · ")
             || rawTitle.hasPrefix("内置工具 · ")
@@ -653,6 +1104,43 @@ public enum MiloProcessTraceHelper {
         return steps.filter { !isSyntheticThoughtUsageStep($0) }
     }
 
+    /// Content-sensitive revision key for `MiloAccordionReveal` so expanded accordions always
+    /// re-measure when step statuses, commands, outputs, or live/collapse flags change in place
+    /// (even when `steps.count` stays constant).
+    public static func accordionContentRevision(
+        steps: [BotProcessStep],
+        thinkingCharCount: Int = 0,
+        showFullThinking: Bool = false,
+        showAllSteps: Bool = false,
+        isLive: Bool = false
+    ) -> Int {
+        var h = Hasher()
+        h.combine(thinkingCharCount)
+        h.combine(showFullThinking)
+        h.combine(showAllSteps)
+        h.combine(isLive)
+        h.combine(steps.count)
+        for st in steps {
+            h.combine(st.uid)
+            h.combine(st.title)
+            h.combine(st.status)
+            h.combine(st.toolKind)
+            h.combine(st.toolName)
+            h.combine(st.target)
+            h.combine(st.command)
+            h.combine(st.durationLabel)
+            h.combine(st.durationMs)
+            h.combine(st.isWarning)
+            h.combine(st.outputLog)
+            h.combine(st.argsSummary.count)
+            for arg in st.argsSummary {
+                h.combine(arg.key)
+                h.combine(arg.value)
+            }
+        }
+        return h.finalize()
+    }
+
     public static func resolveBottomStreamingHint(
         isStreaming: Bool,
         displayedText: String,
@@ -793,6 +1281,33 @@ public enum MiloProcessTraceHelper {
     }
 }
 
+struct MiloReadPreview: View {
+    @Environment(\.miloPalette) private var palette
+    let steps: [BotProcessStep]
+    let expand: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(0..<min(2, steps.count), id: \.self) { index in
+                HStack(spacing: 8) {
+                    MiloIconView(.CHECK, size: 13).foregroundStyle(palette.success)
+                    Text(steps[index].target)
+                        .font(.system(size: MiloTypography.xs, design: .monospaced))
+                        .foregroundStyle(palette.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(steps[index].target)
+                }
+            }
+            Button(L("查看全部 \(steps.count) 步", "Show all \(steps.count) steps"), action: expand)
+                .buttonStyle(.miloPlain)
+                .font(.system(size: MiloTypography.xs, weight: .medium))
+                .foregroundStyle(palette.textSecondary)
+                .padding(.leading, 21)
+        }
+    }
+}
+
 public struct MiloToolTimelineStepRow: View {
     @Environment(\.miloPalette) private var palette
     public let step: BotProcessStep
@@ -830,7 +1345,7 @@ public struct MiloToolTimelineStepRow: View {
         let mutedCompleted = isLiveGroup && !isRunning && !isFailed && !isBlocked
         let action = MiloProcessTraceHelper.actionTitle(for: step)
         let target = MiloProcessTraceHelper.targetText(for: step)
-        let showInlineTarget = !target.isEmpty && kind != "shell" && !action.localizedCaseInsensitiveContains(target)
+        let showInlineTarget = MiloProcessTraceHelper.shouldShowInlineTarget(kind: kind, actionTitle: action, targetText: target)
         let rawDur = MiloProcessTraceHelper.formatStepDuration(step, parentIsStreaming: parentIsStreaming, nowWallMs: nowMs)
         let durText: String = {
             if isFailed && !isFatalError && (rawDur == "失败" || rawDur.lowercased() == "failed") {
@@ -841,7 +1356,86 @@ public struct MiloToolTimelineStepRow: View {
         let showDetails = isRunning || !isLiveGroup || isFailed || isBlocked
         let showDanger = isFailed && (isFatalError || !step.isWarning || step.status.lowercased() == "failed" || step.status.lowercased() == "error")
 
-        HStack(alignment: .top, spacing: 8) {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 6) {
+                MiloIconView(MiloProcessTraceHelper.iconForToolKind(kind), size: 13)
+                    .foregroundStyle(mutedCompleted ? palette.textMuted : palette.textSecondary)
+                Text(action)
+                    .font(.system(size: MiloTypography.xs, weight: mutedCompleted ? .regular : .medium))
+                    .foregroundStyle(
+                        showDanger
+                            ? palette.danger
+                            : (isBlocked ? palette.warning : ((isFailed || mutedCompleted) ? palette.textSecondary : palette.textPrimary))
+                    )
+                    .lineLimit(1)
+                    .layoutPriority(1)
+                if showInlineTarget {
+                    Text(target)
+                        .font(.system(size: MiloTypography.xs, design: .monospaced))
+                        .foregroundStyle(palette.textMuted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: 6)
+                if !durText.isEmpty {
+                    Text(durText)
+                        .font(.system(size: MiloTypography.xs, weight: isRunning ? .medium : .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(
+                            showDanger
+                                ? palette.danger
+                                : ((isFailed || isBlocked) ? palette.warning : (isRunning ? palette.textPrimary : palette.textMuted))
+                        )
+                }
+            }
+
+            if showDetails {
+                if kind == "shell" {
+                    let cmd = MiloProcessTraceHelper.cleanCommandPreview(step.command.isEmpty ? target : step.command, maxChars: 140)
+                    if !cmd.isEmpty {
+                        Text("$ \(cmd)")
+                            .font(.system(size: MiloTypography.mono, design: .monospaced))
+                            .foregroundStyle(palette.codeText)
+                            .lineLimit(2)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 7, style: .circular))
+                    }
+                } else if !step.argsSummary.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(Array(step.argsSummary.prefix(3).enumerated()), id: \.offset) { _, arg in
+                                HStack(spacing: 4) {
+                                    Text(arg.key)
+                                        .font(.system(size: MiloTypography.xs))
+                                        .foregroundStyle(palette.textMuted)
+                                    Text(arg.value)
+                                        .font(.system(size: MiloTypography.xs, design: .monospaced))
+                                        .foregroundStyle(palette.textPrimary)
+                                        .lineLimit(1)
+                                }
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .circular))
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .circular).stroke(palette.border, lineWidth: 1))
+                            }
+                        }
+                    }
+                }
+
+                if !step.outputLog.isEmpty && (!isLiveGroup || isFailed || isBlocked) {
+                    MiloExpandableStepOutputView(
+                        rawOutput: step.outputLog,
+                        showDanger: showDanger,
+                        selectionEnabled: selectionEnabled
+                    )
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 18, alignment: .topLeading)
+        .padding(.leading, 22)
+        .overlay(alignment: .topLeading) {
             VStack(spacing: 3) {
                 if isRunning {
                     ActivityDotView(activity: .RUNNING)
@@ -863,91 +1457,523 @@ public struct MiloToolTimelineStepRow: View {
                     Rectangle()
                         .fill(palette.border)
                         .frame(width: 1)
-                        .frame(minHeight: 12, maxHeight: .infinity)
+                        .frame(maxHeight: .infinity)
                 }
             }
+            .frame(width: 14)
+            .frame(maxHeight: .infinity, alignment: .top)
             .padding(.top, 2)
+        }
+    }
+}
 
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    MiloIconView(MiloProcessTraceHelper.iconForToolKind(kind), size: 13)
-                        .foregroundStyle(mutedCompleted ? palette.textMuted : palette.textSecondary)
-                    Text(action)
-                        .font(.system(size: MiloTypography.xs, weight: mutedCompleted ? .regular : .medium))
-                        .foregroundStyle(
-                            showDanger
-                                ? palette.danger
-                                : (isBlocked ? palette.warning : ((isFailed || mutedCompleted) ? palette.textSecondary : palette.textPrimary))
-                        )
-                        .lineLimit(1)
-                        .layoutPriority(1)
-                    if showInlineTarget {
-                        Text(target)
-                            .font(.system(size: MiloTypography.xs, design: .monospaced))
-                            .foregroundStyle(palette.textMuted)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Spacer(minLength: 6)
-                    if !durText.isEmpty {
-                        Text(durText)
-                            .font(.system(size: MiloTypography.xs, weight: isRunning ? .medium : .regular))
-                            .monospacedDigit()
-                            .foregroundStyle(
-                                showDanger
-                                    ? palette.danger
-                                    : ((isFailed || isBlocked) ? palette.warning : (isRunning ? palette.textPrimary : palette.textMuted))
-                            )
-                    }
+public struct MiloExpandableStepOutputView: View {
+    @Environment(\.miloPalette) private var palette
+    public let rawOutput: String
+    public let showDanger: Bool
+    public let selectionEnabled: Bool
+
+    @State private var isExpanded: Bool = false
+
+    nonisolated public static func isTruncatedInline(_ trimmed: String) -> Bool {
+        if trimmed.count > 180 { return true }
+        var newlineCount = 0
+        for ch in trimmed where ch == "\n" {
+            newlineCount += 1
+            if newlineCount >= 3 { return true }
+        }
+        return false
+    }
+
+    public var body: some View {
+        let trimmed = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let needsToggle = Self.isTruncatedInline(trimmed)
+        VStack(alignment: .leading, spacing: 4) {
+            if isExpanded {
+                ScrollView(.vertical, showsIndicators: true) {
+                    Text(trimmed)
+                        .font(.system(size: MiloTypography.xs, design: .monospaced))
+                        .foregroundStyle(showDanger ? palette.danger : palette.textSecondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
                 }
+                .frame(maxHeight: 260)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .background(palette.bgElevated.opacity(0.6), in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                .overlay(
+                    RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
+                        .stroke(palette.border, lineWidth: 1)
+                )
+            } else if selectionEnabled {
+                Text(trimmed)
+                    .font(.system(size: MiloTypography.xs, design: .monospaced))
+                    .foregroundStyle(showDanger ? palette.danger : palette.textSecondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+            } else {
+                Text(trimmed)
+                    .font(.system(size: MiloTypography.xs, design: .monospaced))
+                    .foregroundStyle(showDanger ? palette.danger : palette.textSecondary)
+                    .lineLimit(3)
+            }
 
-                if showDetails {
-                    if kind == "shell" {
-                        let cmd = MiloProcessTraceHelper.cleanCommandPreview(step.command.isEmpty ? target : step.command, maxChars: 140)
-                        if !cmd.isEmpty {
-                            Text("$ \(cmd)")
-                                .font(.system(size: MiloTypography.mono, design: .monospaced))
-                                .foregroundStyle(palette.codeText)
-                                .lineLimit(2)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(palette.codeBg, in: RoundedRectangle(cornerRadius: 7, style: .circular))
+            if needsToggle {
+                Button {
+                    isExpanded.toggle()
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(isExpanded ? L("收起完整日志", "Collapse full log") : L("查看完整日志", "View full log"))
+                            .font(.system(size: MiloTypography.xs, weight: .medium))
+                        MiloIconView(isExpanded ? .CHEVRON_UP : .CHEVRON_RIGHT, size: 11)
+                    }
+                    .foregroundStyle(palette.textSecondary)
+                    .padding(.vertical, 2)
+                }
+                .buttonStyle(.miloPlain)
+            }
+        }
+    }
+}
+
+public struct MiloExecutionLogPopoverButton: View {
+    @Environment(\.miloPalette) private var palette
+    public let steps: [BotProcessStep]
+    public var thinkingText: String = ""
+
+    @State private var showLogPopover: Bool = false
+    @State private var copiedFeedback: Bool = false
+
+    public init(steps: [BotProcessStep], thinkingText: String = "") {
+        self.steps = steps
+        self.thinkingText = thinkingText
+    }
+
+    nonisolated public static func buildFullLogReport(steps: [BotProcessStep], thinkingText: String) -> String {
+        var parts: [String] = []
+        let trimmedThink = thinkingText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedThink.isEmpty {
+            parts.append("[\(L("思考过程", "Thinking Process"))]\n\(trimmedThink)")
+        }
+        for (idx, st) in steps.enumerated() {
+            let title = MiloProcessTraceHelper.actionTitle(for: st)
+            let target = MiloProcessTraceHelper.targetText(for: st)
+            let dur = st.durationLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            var header = "#\(idx + 1) \(title)"
+            if !target.isEmpty && !title.localizedCaseInsensitiveContains(target) {
+                header += " · \(target)"
+            }
+            if !dur.isEmpty {
+                header += " (\(dur))"
+            }
+            var lines: [String] = [header]
+            let cmd = st.command.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cmd.isEmpty {
+                lines.append("$ \(cmd)")
+            }
+            let out = st.outputLog.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !out.isEmpty {
+                lines.append(out)
+            }
+            parts.append(lines.joined(separator: "\n"))
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    public var body: some View {
+        let hasContent = !steps.isEmpty || !thinkingText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        if hasContent {
+            Button {
+                showLogPopover = true
+            } label: {
+                HStack(spacing: 4) {
+                    Text(L("查看完整日志", "View full log"))
+                        .font(.system(size: MiloTypography.xs, weight: .medium))
+                    MiloIconView(.CHEVRON_RIGHT, size: 11)
+                }
+                .foregroundStyle(palette.textSecondary)
+                .padding(.vertical, 3)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.miloPlain)
+            .popover(isPresented: $showLogPopover, arrowEdge: .bottom) {
+                let fullReport = Self.buildFullLogReport(steps: steps, thinkingText: thinkingText)
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 8) {
+                        Text(L("执行日志", "Execution Log"))
+                            .font(.system(size: MiloTypography.base, weight: .semibold))
+                            .foregroundStyle(palette.textPrimary)
+                        if !steps.isEmpty {
+                            Text(L("\(steps.count) 步", "\(steps.count) steps"))
+                                .font(.system(size: MiloTypography.xs))
+                                .monospacedDigit()
+                                .foregroundStyle(palette.textMuted)
                         }
-                    } else if !step.argsSummary.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(Array(step.argsSummary.prefix(3).enumerated()), id: \.offset) { _, arg in
-                                    HStack(spacing: 4) {
-                                        Text(arg.key)
-                                            .font(.system(size: MiloTypography.xs))
-                                            .foregroundStyle(palette.textMuted)
-                                        Text(arg.value)
-                                            .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                            .foregroundStyle(palette.textPrimary)
-                                            .lineLimit(1)
-                                    }
-                                    .padding(.horizontal, 7)
-                                    .padding(.vertical, 3)
-                                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: 6, style: .circular))
-                                    .overlay(RoundedRectangle(cornerRadius: 6, style: .circular).stroke(palette.border, lineWidth: 1))
+                        Spacer()
+                        Button {
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.setString(fullReport, forType: .string)
+                            copiedFeedback = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                copiedFeedback = false
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                MiloIconView(copiedFeedback ? .CHECK : .COPY, size: 12)
+                                Text(copiedFeedback ? L("已复制", "Copied") : L("复制全部", "Copy all"))
+                                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                            }
+                            .foregroundStyle(copiedFeedback ? palette.success : palette.textSecondary)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                        }
+                        .buttonStyle(.miloPlain)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+
+                    Rectangle()
+                        .fill(palette.border)
+                        .frame(height: 1)
+
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            let trimmedThink = thinkingText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !trimmedThink.isEmpty {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(L("思考过程", "Thinking Process"))
+                                        .font(.system(size: MiloTypography.xs, weight: .semibold))
+                                        .foregroundStyle(palette.textMuted)
+                                    Text(trimmedThink)
+                                        .font(.system(size: MiloTypography.sm))
+                                        .foregroundStyle(palette.textSecondary)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .textSelection(.enabled)
                                 }
+                                .padding(10)
+                                .background(palette.bgElevated.opacity(0.45), in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                            }
+
+                            ForEach(Array(steps.enumerated()), id: \.offset) { idx, st in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        MiloIconView(MiloProcessTraceHelper.iconForToolKind(MiloProcessTraceHelper.effectiveToolKind(st)), size: 13)
+                                            .foregroundStyle(st.isWarning ? palette.warning : palette.textSecondary)
+                                        Text("#\(idx + 1) \(MiloProcessTraceHelper.actionTitle(for: st))")
+                                            .font(.system(size: MiloTypography.sm, weight: .medium))
+                                            .foregroundStyle(palette.textPrimary)
+                                        Spacer()
+                                        if !st.durationLabel.isEmpty {
+                                            Text(st.durationLabel)
+                                                .font(.system(size: MiloTypography.xs))
+                                                .monospacedDigit()
+                                                .foregroundStyle(st.isWarning ? palette.warning : palette.textMuted)
+                                        }
+                                    }
+                                    let cmd = st.command.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !cmd.isEmpty {
+                                        Text("$ \(cmd)")
+                                            .font(.system(size: MiloTypography.mono, design: .monospaced))
+                                            .foregroundStyle(palette.codeText)
+                                            .padding(.horizontal, 8)
+                                            .padding(.vertical, 5)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .background(palette.codeBg, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                                            .textSelection(.enabled)
+                                    }
+                                    let out = st.outputLog.trimmingCharacters(in: .whitespacesAndNewlines)
+                                    if !out.isEmpty {
+                                        Text(out)
+                                            .font(.system(size: MiloTypography.mono, design: .monospaced))
+                                            .foregroundStyle(st.isWarning ? palette.danger : palette.textSecondary)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .textSelection(.enabled)
+                                    }
+                                }
+                                .padding(10)
+                                .background(palette.bgElevated.opacity(0.45), in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
+                                        .stroke(palette.border, lineWidth: 1)
+                                )
                             }
                         }
+                        .padding(14)
                     }
+                }
+                .frame(width: 560, height: 440)
+                .background(palette.bgSurface)
+            }
+        }
+    }
+}
 
-                    if !step.outputLog.isEmpty && (!isLiveGroup || isFailed || isBlocked) {
-                        if selectionEnabled {
-                            Text(step.outputLog.trimmingCharacters(in: .whitespacesAndNewlines))
-                                .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                .foregroundStyle(showDanger ? palette.danger : palette.textSecondary)
-                                .lineLimit(3)
-                                .textSelection(.enabled)
-                        } else {
-                            Text(step.outputLog.trimmingCharacters(in: .whitespacesAndNewlines))
-                                .font(.system(size: MiloTypography.xs, design: .monospaced))
-                                .foregroundStyle(showDanger ? palette.danger : palette.textSecondary)
-                                .lineLimit(3)
+/// Pixel-aligned geometry & optical choreography math shared with iOS `MiloAccordionMath`.
+public enum MiloAccordionMath {
+    @inline(__always)
+    public static func pixelAlignedHeight(
+        naturalHeight: CGFloat,
+        fraction: CGFloat,
+        displayScale: CGFloat
+    ) -> CGFloat {
+        guard naturalHeight.isFinite, naturalHeight > 0 else { return 0 }
+        let clamped = min(1, max(0, fraction.isFinite ? fraction : 0))
+        if clamped <= 0.0005 { return 0 }
+        if clamped >= 0.9995 { return naturalHeight }
+        let scale = (displayScale.isFinite && displayScale >= 1) ? displayScale : 2.0
+        let raw = naturalHeight * clamped
+        return min(naturalHeight, max(0, (raw * scale).rounded() / scale))
+    }
+
+    @inline(__always)
+    public static func contentOffsetY(
+        for fraction: CGFloat,
+        maxTravel: CGFloat = 6.0,
+        displayScale: CGFloat = 2.0
+    ) -> CGFloat {
+        let clamped = min(1, max(0, fraction.isFinite ? fraction : 0))
+        if clamped <= 0.0005 || clamped >= 0.9995 { return 0 }
+        let inv = 1.0 - clamped
+        let raw = -maxTravel * inv * inv
+        let scale = (displayScale.isFinite && displayScale >= 1) ? displayScale : 2.0
+        return (raw * scale).rounded() / scale
+    }
+}
+
+private struct MiloDesktopAccordionRevealLayout: Layout, Animatable, Sendable {
+    var revealFraction: CGFloat
+    var contentRevision: Int
+    var displayScale: CGFloat = 2.0
+
+    var animatableData: CGFloat {
+        get { revealFraction }
+        set { revealFraction = newValue }
+    }
+
+    struct Cache {
+        var width: CGFloat = -1
+        var contentRevision: Int = 0
+        var naturalHeight: CGFloat = 0
+        var valid: Bool = false
+    }
+
+    func makeCache(subviews: Subviews) -> Cache {
+        Cache()
+    }
+
+    func updateCache(_ cache: inout Cache, subviews: Subviews) {
+        if revealFraction <= 0.001 || revealFraction >= 0.999 {
+            if cache.contentRevision != contentRevision {
+                cache.valid = false
+            }
+        }
+    }
+
+    private func resolveNaturalHeight(
+        for child: LayoutSubview,
+        width: CGFloat?,
+        cache: inout Cache
+    ) -> (width: CGFloat, naturalHeight: CGFloat) {
+        let clamped = min(1, max(0, revealFraction))
+        if let w = width,
+           cache.valid,
+           abs(cache.width - w) <= 0.5,
+           clamped > 0.001,
+           clamped < 0.999 {
+            return (w, cache.naturalHeight)
+        }
+        if let w = width,
+           cache.valid,
+           abs(cache.width - w) <= 0.5,
+           cache.contentRevision == contentRevision {
+            return (w, cache.naturalHeight)
+        }
+        let ideal = child.sizeThatFits(ProposedViewSize(width: width, height: nil))
+        let resolvedW = width ?? (ideal.width.isFinite ? max(0, ideal.width) : 0)
+        let idealH = ideal.height.isFinite ? max(0, ideal.height) : 0
+        cache.width = resolvedW
+        cache.contentRevision = contentRevision
+        cache.naturalHeight = idealH
+        cache.valid = true
+        return (resolvedW, idealH)
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let clamped = min(1, max(0, revealFraction))
+        let childWidth: CGFloat? = {
+            guard let w = proposal.width, w.isFinite else { return nil }
+            return max(0, w)
+        }()
+        let resolved = resolveNaturalHeight(for: child, width: childWidth, cache: &cache)
+        return CGSize(
+            width: resolved.width,
+            height: MiloAccordionMath.pixelAlignedHeight(
+                naturalHeight: resolved.naturalHeight,
+                fraction: clamped,
+                displayScale: displayScale
+            )
+        )
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout Cache
+    ) {
+        guard let child = subviews.first else { return }
+        let resolved = resolveNaturalHeight(for: child, width: bounds.width, cache: &cache)
+        let clamped = min(1, max(0, revealFraction))
+        let shiftY = MiloAccordionMath.contentOffsetY(for: clamped, displayScale: displayScale)
+        child.place(
+            at: CGPoint(x: bounds.origin.x, y: bounds.origin.y + shiftY),
+            anchor: .topLeading,
+            proposal: ProposedViewSize(width: bounds.width, height: resolved.naturalHeight)
+        )
+    }
+}
+
+/// Zero-body-rebuild accordion disclosure reveal matching iOS/Android Quiet Luxury motion.
+public struct MiloAccordionReveal<Content: View>: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
+    public let isExpanded: Bool
+    public var contentRevision: Int = 0
+    @ViewBuilder public let content: () -> Content
+
+    @State private var isMounted: Bool
+    @State private var revealFraction: CGFloat
+    @State private var contentVisible: Bool
+    @State private var unmountGen: UInt64 = 0
+    @State private var idleUnmountTask: Task<Void, Never>? = nil
+    @State private var needsReconcileOnAppear: Bool = false
+
+    public init(
+        isExpanded: Bool,
+        contentRevision: Int = 0,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.isExpanded = isExpanded
+        self.contentRevision = contentRevision
+        self.content = content
+        _isMounted = State(initialValue: isExpanded)
+        _revealFraction = State(initialValue: isExpanded ? 1 : 0)
+        _contentVisible = State(initialValue: isExpanded)
+    }
+
+    public var body: some View {
+        Group {
+            if isMounted {
+                MiloDesktopAccordionRevealLayout(
+                    revealFraction: revealFraction,
+                    contentRevision: contentRevision,
+                    displayScale: displayScale
+                ) {
+                    content()
+                }
+                .clipped()
+                .contentShape(Rectangle())
+                .opacity(contentVisible ? 1 : 0)
+                .allowsHitTesting(isExpanded)
+                .accessibilityHidden(!isExpanded)
+            }
+        }
+        .onAppear {
+            guard needsReconcileOnAppear else { return }
+            needsReconcileOnAppear = false
+            if isExpanded && (!isMounted || revealFraction < 0.99 || !contentVisible) {
+                unmountGen &+= 1
+                idleUnmountTask?.cancel()
+                idleUnmountTask = nil
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    isMounted = true
+                    revealFraction = 1
+                    contentVisible = true
+                }
+            } else if !isExpanded && (revealFraction > 0.01 || contentVisible) {
+                unmountGen &+= 1
+                idleUnmountTask?.cancel()
+                idleUnmountTask = nil
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    isMounted = false
+                    revealFraction = 0
+                    contentVisible = false
+                }
+            }
+        }
+        .onDisappear {
+            needsReconcileOnAppear = true
+            idleUnmountTask?.cancel()
+            idleUnmountTask = nil
+        }
+        .onChange(of: isExpanded) { _, expanded in
+            needsReconcileOnAppear = false
+            unmountGen &+= 1
+            idleUnmountTask?.cancel()
+            idleUnmountTask = nil
+            if reduceMotion {
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    isMounted = expanded
+                    revealFraction = expanded ? 1 : 0
+                    contentVisible = expanded
+                }
+                return
+            }
+            if expanded {
+                if !isMounted {
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        revealFraction = 0
+                        contentVisible = false
+                        isMounted = true
+                    }
+                    let gen = unmountGen
+                    DispatchQueue.main.async {
+                        guard unmountGen == gen, isExpanded else { return }
+                        withAnimation(MiloMotion.accordionSpring) {
+                            revealFraction = 1
+                        }
+                        withAnimation(MiloMotion.accordionOpacityIn) {
+                            contentVisible = true
+                        }
+                    }
+                } else {
+                    withAnimation(MiloMotion.accordionSpring) {
+                        revealFraction = 1
+                    }
+                    withAnimation(MiloMotion.accordionOpacityIn) {
+                        contentVisible = true
+                    }
+                }
+            } else {
+                let gen = unmountGen
+                withAnimation(MiloMotion.accordionOpacityOut) {
+                    contentVisible = false
+                }
+                withAnimation(MiloMotion.accordionSpring, completionCriteria: .removed) {
+                    revealFraction = 0
+                } completion: {
+                    guard unmountGen == gen, !isExpanded else { return }
+                    idleUnmountTask = Task { @MainActor in
+                        try? await Task.sleep(for: .seconds(3.5))
+                        guard !Task.isCancelled, unmountGen == gen else { return }
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            isMounted = false
                         }
                     }
                 }
@@ -958,12 +1984,14 @@ public struct MiloToolTimelineStepRow: View {
 
 public struct MiloInlineToolGroupCardView: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let groupKey: String
     public let steps: [BotProcessStep]
     public let parentIsStreaming: Bool
     public let isExpanded: Bool
     public let selectionEnabled: Bool
     public let onToggle: () -> Void
+    @State private var showAllSteps: Bool = false
 
     public init(
         groupKey: String,
@@ -1000,6 +2028,11 @@ public struct MiloInlineToolGroupCardView: View {
             let summary = MiloProcessTraceHelper.summarizeToolGroup(steps, parentIsStreaming: parentIsStreaming)
             let headerDur = headerDurationText(nowMs: nowMs)
             let cardShape = RoundedRectangle(cornerRadius: 12, style: .circular)
+            let revealRevision = MiloProcessTraceHelper.accordionContentRevision(
+                steps: steps,
+                showAllSteps: showAllSteps,
+                isLive: isLive
+            )
 
             VStack(alignment: .leading, spacing: 0) {
                 Button(action: onToggle) {
@@ -1011,15 +2044,15 @@ public struct MiloInlineToolGroupCardView: View {
                         } else {
                             ActivityDotView(activity: .COMPLETED_DOT)
                         }
-                        Text(summary)
-                            .font(.system(size: MiloTypography.xs, weight: .medium))
-                            .foregroundStyle(
-                                hasIssue
-                                    ? palette.warning
-                                    : ((isLive || isExpanded) ? palette.textPrimary : palette.textSecondary)
-                            )
-                            .lineLimit(1)
-                            .truncationMode(.tail)
+                        MiloShimmerTitle(
+                            text: summary,
+                            isShimmering: isLive,
+                            isFatalError: false,
+                            isWarning: hasIssue,
+                            isExpanded: isExpanded,
+                            fontSize: MiloTypography.xs,
+                            fontWeight: .medium
+                        )
                         Spacer(minLength: 8)
                         if !headerDur.isEmpty {
                             Text(headerDur)
@@ -1031,6 +2064,7 @@ public struct MiloInlineToolGroupCardView: View {
                         MiloIconView(.CHEVRON_DOWN, size: 12)
                             .foregroundStyle(palette.textMuted)
                             .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                            .animation(reduceMotion ? nil : MiloMotion.accordionSpring, value: isExpanded)
                     }
                     .padding(.horizontal, 12)
                     .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
@@ -1038,49 +2072,81 @@ public struct MiloInlineToolGroupCardView: View {
                 }
                 .buttonStyle(.miloPlain)
 
-                if isExpanded {
-                    let hiddenEarlyCount = (isLive && steps.count > 3) ? (steps.count - 3) : 0
-                    let visibleSteps = hiddenEarlyCount > 0 ? Array(steps.suffix(3)) : steps
+                MiloAccordionReveal(isExpanded: isExpanded, contentRevision: revealRevision) {
+                    // Monotonic collapse window independent of transient `isLive` flips between consecutive tool calls
+                    // so the expanded card never bounces between 3 rows and 7 rows mid-stream.
+                    let foldMiddle = !showAllSteps && steps.count > 7 &&
+                        MiloProcessTraceHelper.canFoldSteps(steps.dropFirst(2).dropLast(4))
+                    let collapsedMidCount = foldMiddle ? steps.count - 6 : 0
+                    let indexedSteps = Array(steps.enumerated())
+                    let visibleSteps: [(origIdx: Int, step: BotProcessStep)] = collapsedMidCount > 0
+                        ? (Array(indexedSteps.prefix(2)) + Array(indexedSteps.suffix(4))).map { (origIdx: $0.offset, step: $0.element) }
+                        : indexedSteps.map { (origIdx: $0.offset, step: $0.element) }
 
-                    Rectangle()
-                        .fill(palette.border)
-                        .frame(height: 1)
-                        .padding(.horizontal, 12)
+                    VStack(alignment: .leading, spacing: 0) {
+                        Rectangle()
+                            .fill(palette.border)
+                            .frame(height: 1)
+                            .padding(.horizontal, 12)
 
-                    VStack(alignment: .leading, spacing: 8) {
-                        if hiddenEarlyCount > 0 {
-                            Text(L("已完成前 \(hiddenEarlyCount) 步", "Completed earlier \(hiddenEarlyCount) steps"))
-                                .font(.system(size: MiloTypography.xs))
-                                .foregroundStyle(palette.textMuted)
+                        VStack(alignment: .leading, spacing: 8) {
+                            if !showAllSteps && MiloProcessTraceHelper.previewsReads(steps, streaming: parentIsStreaming) {
+                                MiloReadPreview(steps: steps, expand: { showAllSteps = true })
+                            } else {
+                                ForEach(Array(visibleSteps.enumerated()), id: \.element.origIdx) { idx, entry in
+                                    if collapsedMidCount > 0 && idx == 2 {
+                                        Button {
+                                            showAllSteps = true
+                                        } label: {
+                                            HStack(alignment: .center, spacing: 3) {
+                                                Text(L("展开中间 \(collapsedMidCount) 步", "… \(collapsedMidCount) middle steps collapsed · Show all"))
+                                                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                                                MiloIconView(.CHEVRON_DOWN, size: 10)
+                                            }
+                                            .foregroundStyle(palette.textSecondary)
+                                            .padding(.leading, 22)
+                                            .padding(.vertical, 2)
+                                        }
+                                        .buttonStyle(.miloPlain)
+                                    }
+                                    MiloToolTimelineStepRow(
+                                        step: entry.step,
+                                        isLast: idx == visibleSteps.count - 1,
+                                        isLiveGroup: isLive,
+                                        parentIsStreaming: parentIsStreaming,
+                                        isFatalError: hasIssue,
+                                        nowMs: nowMs,
+                                        selectionEnabled: selectionEnabled
+                                    )
+                                }
+                            }
+                            MiloExecutionLogPopoverButton(steps: steps)
                                 .padding(.leading, 22)
                         }
-
-                        ForEach(Array(visibleSteps.enumerated()), id: \.offset) { idx, st in
-                            MiloToolTimelineStepRow(
-                                step: st,
-                                isLast: idx == visibleSteps.count - 1,
-                                isLiveGroup: isLive,
-                                parentIsStreaming: parentIsStreaming,
-                                isFatalError: hasIssue,
-                                nowMs: nowMs,
-                                selectionEnabled: selectionEnabled
-                            )
-                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isExpanded ? palette.bgElevated.opacity(0.45) : Color.clear, in: cardShape)
+            .background(
+                cardShape
+                    .fill(palette.bgElevated.opacity(0.45))
+                    .opacity(isExpanded ? 1 : 0)
+                    .animation(reduceMotion ? nil : MiloMotion.accordionSpring, value: isExpanded)
+            )
+            .clipShape(cardShape)
             .overlay(
-                cardShape.stroke(
-                    hasIssue
-                        ? palette.warning.opacity(0.36)
-                        : (isExpanded ? palette.border.opacity(0.72) : Color.clear),
-                    lineWidth: 1
-                )
+                cardShape
+                    .stroke(
+                        hasIssue
+                            ? palette.warning.opacity(0.36)
+                            : palette.border.opacity(0.72),
+                        lineWidth: 1
+                    )
+                    .opacity((isExpanded || hasIssue) ? 1 : 0)
+                    .animation(reduceMotion ? nil : MiloMotion.accordionSpring, value: isExpanded)
             )
         }
     }
@@ -1175,7 +2241,7 @@ public struct MiloIconButton: View {
                 .contentShape(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
                 .animation(MiloMotion.hover, value: hovering)
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloPlain(cornerRadius: MiloRadius.sm))
         .disabled(isDisabled)
         .onHover { hovering = $0 }
 
@@ -1228,7 +2294,7 @@ public struct MiloPillButton: View {
             .contentShape(Capsule(style: .circular))
             .animation(MiloMotion.hover, value: hovering)
         }
-        .buttonStyle(.miloPlain)
+        .buttonStyle(.miloPlain(shape: .capsule))
         .onHover { hovering = $0 }
     }
 }
@@ -1881,20 +2947,25 @@ public final class MiloAttachmentResolver {
         let sampleW = 24
         let sampleH = 24
         var rgba = [UInt8](repeating: 0, count: sampleW * sampleH * 4)
-        guard let cs = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                data: &rgba,
-                width: sampleW,
-                height: sampleH,
-                bitsPerComponent: 8,
-                bytesPerRow: sampleW * 4,
-                space: cs,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-              ) else {
-            return (0, false)
+        let rendered = rgba.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let cs = CGColorSpace(name: CGColorSpace.sRGB),
+                  let ctx = CGContext(
+                    data: base,
+                    width: sampleW,
+                    height: sampleH,
+                    bitsPerComponent: 8,
+                    bytesPerRow: sampleW * 4,
+                    space: cs,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                  ) else {
+                return false
+            }
+            ctx.interpolationQuality = .low
+            ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+            return true
         }
-        ctx.interpolationQuality = .low
-        ctx.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleW, height: sampleH))
+        guard rendered else { return (0, false) }
         var sum = 0.0
         var sumSq = 0.0
         let count = Double(sampleW * sampleH)

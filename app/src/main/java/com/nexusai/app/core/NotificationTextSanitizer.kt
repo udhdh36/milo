@@ -9,9 +9,22 @@ package com.nexusai.app.core
 // even when connected to an older daemon or receiving legacy truncated strings.
 object NotificationTextSanitizer {
 
+    private const val MAX_SANITIZE_INPUT_CHARS = 16_384
+    private const val MAX_INLINE_SCAN_SPAN = 2_048
+
+    private fun capInputLength(raw: String): String {
+        if (raw.length <= MAX_SANITIZE_INPUT_CHARS) return raw
+        var end = MAX_SANITIZE_INPUT_CHARS
+        if (end > 0 && Character.isHighSurrogate(raw[end - 1])) {
+            end -= 1
+        }
+        return raw.substring(0, end)
+    }
+
     fun stripMarkdownForNotification(raw: String): String {
-        if (raw.isBlank()) return ""
-        val normalized = raw.replace("\r\n", "\n").replace('\r', '\n')
+        val bounded = capInputLength(raw)
+        if (bounded.isBlank()) return ""
+        val normalized = bounded.replace("\r\n", "\n").replace('\r', '\n')
         val lines = normalized.split('\n')
         val outParts = ArrayList<String>(lines.size)
 
@@ -73,12 +86,42 @@ object NotificationTextSanitizer {
     private fun isTableDataRow(s: String): Boolean =
         s.contains('|') && (s.startsWith('|') || s.endsWith('|'))
 
-    private fun flattenTableDataRow(s: String): String =
-        s.trim('|')
-            .split('|')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-            .joinToString(" ")
+    private fun flattenTableDataRow(s: String): String {
+        var trimmed = s.trim()
+        if (trimmed.startsWith('|')) trimmed = trimmed.substring(1)
+        if (trimmed.endsWith('|') && !trimmed.endsWith("\\|")) trimmed = trimmed.substring(0, trimmed.length - 1)
+        val parts = mutableListOf<String>()
+        val cur = StringBuilder()
+        var inCode = false
+        var escaped = false
+        for (ch in trimmed) {
+            if (escaped) {
+                if (ch == '|') cur.append('|') else cur.append('\\').append(ch)
+                escaped = false
+                continue
+            }
+            if (ch == '\\' && !inCode) {
+                escaped = true
+                continue
+            }
+            if (ch == '`') {
+                inCode = !inCode
+                cur.append(ch)
+                continue
+            }
+            if (ch == '|' && !inCode) {
+                val c = cur.toString().trim()
+                if (c.isNotEmpty()) parts.add(c)
+                cur.setLength(0)
+            } else {
+                cur.append(ch)
+            }
+        }
+        if (escaped) cur.append('\\')
+        val tail = cur.toString().trim()
+        if (tail.isNotEmpty()) parts.add(tail)
+        return parts.joinToString(" ")
+    }
 
     private fun stripBlockPrefixes(input: String): String {
         var s = input
@@ -312,7 +355,7 @@ object NotificationTextSanitizer {
     }
 
     private fun findClosingBackticks(s: String, start: Int, tickLen: Int): Int {
-        val n = s.length
+        val n = minOf(s.length, start + MAX_INLINE_SCAN_SPAN)
         var j = start
         while (j < n) {
             if (s[j] != '`') {
@@ -320,7 +363,7 @@ object NotificationTextSanitizer {
                 continue
             }
             var k = j
-            while (k < n && s[k] == '`') k++
+            while (k < s.length && s[k] == '`') k++
             if (k - j == tickLen) return j
             j = k
         }
@@ -328,7 +371,7 @@ object NotificationTextSanitizer {
     }
 
     private fun findMatchingBracket(s: String, start: Int): Int {
-        val n = s.length
+        val n = minOf(s.length, start + MAX_INLINE_SCAN_SPAN)
         var depth = 1
         var j = start
         while (j < n) {
@@ -348,7 +391,7 @@ object NotificationTextSanitizer {
     }
 
     private fun findBalancedCloseParen(s: String, openIdx: Int): Int {
-        val n = s.length
+        val n = minOf(s.length, openIdx + 1 + MAX_INLINE_SCAN_SPAN)
         var depth = 1
         var j = openIdx + 1
         while (j < n) {
@@ -389,8 +432,9 @@ object NotificationTextSanitizer {
 
     private fun findClosingStarRun(s: String, start: Int, runLen: Int): Int {
         val n = s.length
+        val limit = minOf(n, start + MAX_INLINE_SCAN_SPAN)
         var j = start
-        while (j + runLen <= n) {
+        while (j + runLen <= limit) {
             if (s[j] == '\\' && j + 1 < n) {
                 j += 2
                 continue
@@ -428,8 +472,9 @@ object NotificationTextSanitizer {
     private fun findClosingUnderscoreRun(s: String, start: Int, runLen: Int): Int {
         val n = s.length
         if (start >= n || s[start].isWhitespace()) return -1
+        val limit = minOf(n, start + MAX_INLINE_SCAN_SPAN)
         var j = start
-        while (j + runLen <= n) {
+        while (j + runLen <= limit) {
             if (s[j] == '\\' && j + 1 < n) {
                 j += 2
                 continue
@@ -458,8 +503,9 @@ object NotificationTextSanitizer {
 
     private fun findClosingSingleEmphasis(s: String, start: Int, marker: Char): Int {
         val n = s.length
+        val limit = minOf(n, start + MAX_INLINE_SCAN_SPAN)
         var j = start
-        while (j < n) {
+        while (j < limit) {
             if (s[j] == '\\' && j + 1 < n) {
                 j += 2
                 continue

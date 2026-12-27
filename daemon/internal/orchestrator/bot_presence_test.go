@@ -198,6 +198,7 @@ func TestDirectSendAtomicallyCreatesUserAndReplyingBotBubble(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.New: %v", err)
 	}
+	defer st.Close()
 	eng := New(st)
 	botID := "bot_atomic"
 	st.MutateAndEmit("seed", func(d *store.DiskState) proto.DeltaPatch {
@@ -222,7 +223,15 @@ func TestDirectSendAtomicallyCreatesUserAndReplyingBotBubble(t *testing.T) {
 		UserBubbleID:   "bu_atomic",
 		BotBubbleID:    "ba_atomic",
 	})
-	defer eng.StopBotRun("conv_atomic")
+	defer func() {
+		eng.StopBotRun("conv_atomic")
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(15 * time.Millisecond) {
+			snap := st.Snapshot()
+			if len(snap.BotConversations) == 0 || snap.BotConversations[0].RunState == "IDLE" {
+				break
+			}
+		}
+	}()
 
 	if bID != "ba_atomic" {
 		t.Fatalf("expected bot bubble id ba_atomic, got %q", bID)

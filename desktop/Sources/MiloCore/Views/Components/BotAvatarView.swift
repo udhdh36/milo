@@ -962,13 +962,25 @@ public enum BotAvatarZooGeometry {
 
 // MARK: - Matte Color Adaptation (1:1 Port of Android BotAvatarDrawable.kt)
 
-private struct BotMascotColors {
+private struct BotMascotColors: @unchecked Sendable {
     let highlight: Color
     let base: Color
     let shade: Color
     let eyes: Color
+    let bodyGradient: Gradient
+
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cache: [String: BotMascotColors] = [:]
 
     static func resolve(hex: String, isDark: Bool) -> BotMascotColors {
+        let key = isDark ? "1|\(hex)" : "0|\(hex)"
+        cacheLock.lock()
+        if let hit = cache[key] {
+            cacheLock.unlock()
+            return hit
+        }
+        cacheLock.unlock()
+
         let rgb = parseHexRGB(hex)
         let luminance = relativeLuminance(rgb)
         let usePorcelain = isDark && luminance < 0.08
@@ -988,21 +1000,43 @@ private struct BotMascotColors {
         let highlightRGB = blend(baseRGB, (255.0, 255.0, 255.0), t: 0.16)
         let shadeRGB = blend(baseRGB, (9.0, 11.0, 20.0), t: 0.18) // #090B14
 
-        return BotMascotColors(
-            highlight: srgb(highlightRGB),
-            base: srgb(baseRGB),
-            shade: srgb(shadeRGB),
-            eyes: usePorcelain ? Color(hex: "#15171E") : .white
+        let highlightColor = srgb(highlightRGB)
+        let baseColor = srgb(baseRGB)
+        let shadeColor = srgb(shadeRGB)
+        let resolved = BotMascotColors(
+            highlight: highlightColor,
+            base: baseColor,
+            shade: shadeColor,
+            eyes: usePorcelain ? Color(hex: "#15171E") : .white,
+            bodyGradient: Gradient(stops: [
+                .init(color: highlightColor, location: 0.0),
+                .init(color: baseColor, location: 0.62),
+                .init(color: shadeColor, location: 1.0)
+            ])
         )
+        cacheLock.lock()
+        if cache.count > 256 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = resolved
+        cacheLock.unlock()
+        return resolved
     }
 
     private static func parseHexRGB(_ hex: String) -> (Double, Double, Double) {
-        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
-        var int: UInt64 = 0
-        Scanner(string: cleaned).scanHexInt64(&int)
-        let r = Double((int >> 16) & 0xFF)
-        let g = Double((int >> 8) & 0xFF)
-        let b = Double(int & 0xFF)
+        var val: UInt64 = 0
+        var digits = 0
+        for byte in hex.utf8 {
+            let d: UInt64
+            if byte >= 48 && byte <= 57 { d = UInt64(byte - 48) }
+            else if byte >= 65 && byte <= 70 { d = UInt64(byte - 55) }
+            else if byte >= 97 && byte <= 102 { d = UInt64(byte - 87) }
+            else { continue }
+            val = (val &<< 4) | d
+            digits += 1
+            if digits == 8 { break }
+        }
+        let r = Double((val >> 16) & 0xFF)
+        let g = Double((val >> 8) & 0xFF)
+        let b = Double(val & 0xFF)
         return (r, g, b)
     }
 
@@ -1070,9 +1104,16 @@ public struct BotAvatarView: View {
     public var punctuationPulse: BotAvatarPunctuationPulse? = nil
     public var onPokeAction: ((BotAvatarAction) -> Void)? = nil
 
+    private final class HeldPoseBox {
+        var pose: BotAvatarPose = .neutral
+        var hasValue: Bool = false
+    }
+
     @State private var motion = BotAvatarMotionState()
+    @State private var heldPoseBox = HeldPoseBox()
     @State private var isBurstTimelineActive = false
     @State private var burstSleepTask: Task<Void, Never>?
+    @State private var lastConsumedBurstId: Int? = nil
 
     public init(
         style: BotAvatarStyle,
@@ -1116,19 +1157,22 @@ public struct BotAvatarView: View {
             && controlActiveState != .inactive
             && (mood != .idle || resolvedDirectAction != nil || isBurstTimelineActive)
             && (!isPassiveIdleOnly || controlActiveState == .key)
-        // Drive active mascot animations at native ProMotion 120Hz DisplayLink cadence;
-        // cap passive idle ambient breathing to 30Hz (and pause when window isn't key) to save CPU/GPU.
+        // Drive all animating mascots at native ProMotion 120Hz DisplayLink cadence
+        // (zero 30Hz/60Hz throttling); pauses to 0Hz whenever inactive or idle.
         Group {
             if !shouldAnimate {
                 renderMascot(geometry: geometry, colors: colors, pose: .neutral)
-            } else if isPassiveIdleOnly {
-                TimelineView(.periodic(from: .now, by: 1.0 / 30.0)) { context in
-                    let pose = sampleCurrentPose(at: context.date)
-                    renderMascot(geometry: geometry, colors: colors, pose: pose)
-                }
             } else {
                 TimelineView(.animation(minimumInterval: nil)) { context in
-                    let pose = sampleCurrentPose(at: context.date)
+                    let pose: BotAvatarPose = {
+                        if isPassiveIdleOnly && MiloScrollActivityTracker.shared.isScrolling, heldPoseBox.hasValue {
+                            return heldPoseBox.pose
+                        }
+                        let sampled = sampleCurrentPose(at: context.date)
+                        heldPoseBox.pose = sampled
+                        heldPoseBox.hasValue = true
+                        return sampled
+                    }()
                     renderMascot(geometry: geometry, colors: colors, pose: pose)
                 }
             }
@@ -1139,12 +1183,21 @@ public struct BotAvatarView: View {
             motion.applyPhaseSeed(phaseSeed)
             motion.syncLiveExpression(action: resolvedDirectAction, eye: resolvedDirectEye)
             motion.syncMood(mood)
+            consumeBurstIfNeeded(burstTrigger)
+        }
+        .onChange(of: shouldAnimate) { _, animating in
+            if !animating {
+                motion.resetAfterPause()
+            }
         }
         .onChange(of: mood) { _, newMood in
             motion.syncMood(newMood)
             if newMood == .idle && resolvedDirectAction == nil && !reduceMotion && motion.isActivelyAnimating {
                 keepTimelineAwake(for: 0.45)
             }
+        }
+        .onChange(of: phaseSeed) { _, newSeed in
+            motion.applyPhaseSeed(newSeed)
         }
         .onChange(of: liveAction) { _, _ in
             motion.syncLiveExpression(action: resolvedDirectAction, eye: resolvedDirectEye)
@@ -1156,9 +1209,7 @@ public struct BotAvatarView: View {
             motion.syncLiveExpression(action: resolvedDirectAction, eye: resolvedDirectEye)
         }
         .onChange(of: burstTrigger) { _, next in
-            guard let next, !reduceMotion else { return }
-            motion.triggerOneShot(next.action, durationSec: next.durationSec, eyeOverride: next.eyeOverride)
-            keepTimelineAwake(for: next.durationSec + 0.45)
+            consumeBurstIfNeeded(next)
         }
         .onChange(of: punctuationPulse) { _, next in
             guard let next, !reduceMotion else { return }
@@ -1167,6 +1218,7 @@ public struct BotAvatarView: View {
         .onDisappear {
             burstSleepTask?.cancel()
             burstSleepTask = nil
+            motion.resetAfterPause()
         }
         .modifier(OptionalPokeModifier(enabled: onPokeAction != nil) {
             guard !reduceMotion else { return }
@@ -1176,40 +1228,56 @@ public struct BotAvatarView: View {
         })
     }
 
+    private func consumeBurstIfNeeded(_ next: BotAvatarBurstTrigger?) {
+        guard let next, !reduceMotion else { return }
+        guard lastConsumedBurstId != next.id else { return }
+        lastConsumedBurstId = next.id
+        motion.triggerOneShot(next.action, durationSec: next.durationSec, eyeOverride: next.eyeOverride)
+        keepTimelineAwake(for: next.durationSec + 0.45)
+    }
+
     private func keepTimelineAwake(for seconds: Double) {
         isBurstTimelineActive = true
         burstSleepTask?.cancel()
-        let nanos = UInt64(max(0.3, seconds) * 1_000_000_000)
+        let initialNanos = UInt64(max(0.3, seconds) * 1_000_000_000)
         burstSleepTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: nanos)
-            guard !Task.isCancelled else { return }
-            if mood == .idle && resolvedDirectAction == nil && !motion.isActivelyAnimating {
+            try? await Task.sleep(nanoseconds: initialNanos)
+            for _ in 0..<24 {
+                guard !Task.isCancelled else { return }
+                if !motion.hasActiveOneShot && (mood != .idle || resolvedDirectAction != nil || !motion.isActivelyAnimating) {
+                    isBurstTimelineActive = false
+                    return
+                }
+                try? await Task.sleep(nanoseconds: 250_000_000)
+            }
+            if !Task.isCancelled {
                 isBurstTimelineActive = false
             }
         }
     }
 
     private func sampleCurrentPose(at date: Date) -> BotAvatarPose {
-        motion.applyPhaseSeed(phaseSeed)
-        motion.syncLiveExpression(action: resolvedDirectAction, eye: resolvedDirectEye)
-        motion.syncMood(mood)
-        return motion.samplePose(at: date)
+        motion.samplePose(at: date)
     }
 
     private func renderMascot(geometry: BotAvatarGeometryPair, colors: BotMascotColors, pose: BotAvatarPose) -> some View {
-        Canvas { ctx, canvasSize in
-            drawMascot(ctx: &ctx, canvasSize: canvasSize, geometry: geometry, colors: colors, pose: pose)
+        let bleed = max(4.0, ceil(size * 0.14))
+        return Canvas { ctx, canvasSize in
+            drawMascot(ctx: &ctx, canvasSize: canvasSize, logicalSide: size, geometry: geometry, colors: colors, pose: pose)
         }
+        .frame(width: size + bleed * 2, height: size + bleed * 2)
+        .allowsHitTesting(false)
     }
 
     private func drawMascot(
         ctx: inout GraphicsContext,
         canvasSize: CGSize,
+        logicalSide: CGFloat,
         geometry: BotAvatarGeometryPair,
         colors: BotMascotColors,
         pose: BotAvatarPose
     ) {
-        let side = min(canvasSize.width, canvasSize.height)
+        let side = min(logicalSide, min(canvasSize.width, canvasSize.height))
         guard side > 0 else { return }
         let scale = side / 100.0
         let ox = (canvasSize.width - side) * 0.5
@@ -1234,22 +1302,20 @@ public struct BotAvatarView: View {
             .concatenating(CGAffineTransform(scaleX: scale, y: scale))
             .concatenating(CGAffineTransform(translationX: ox, y: oy))
 
-        let body = geometry.bodyPath.applying(fullBodyXf)
-
         let gradCenter = CGPoint(x: 36.0, y: 28.0).applying(fullBodyXf)
-        ctx.fill(
-            body,
+        let savedTransform = ctx.transform
+        var bodyCtx = ctx
+        bodyCtx.concatenate(fullBodyXf)
+        bodyCtx.clip(to: geometry.bodyPath, style: FillStyle(eoFill: false))
+        bodyCtx.transform = savedTransform
+        bodyCtx.fill(
+            Path(CGRect(origin: .zero, size: canvasSize)),
             with: .radialGradient(
-                Gradient(stops: [
-                    .init(color: colors.highlight, location: 0.0),
-                    .init(color: colors.base, location: 0.62),
-                    .init(color: colors.shade, location: 1.0)
-                ]),
+                colors.bodyGradient,
                 center: gradCenter,
                 startRadius: 0,
                 endRadius: 64.0 * scale * max(pose.bodyScaleX, pose.bodyScaleY)
-            ),
-            style: FillStyle(eoFill: false)
+            )
         )
 
         let eyeDx = min(max(pose.eyeDx * amp, -6.5), 6.5)
@@ -1340,7 +1406,9 @@ public struct BotAvatarView: View {
             .concatenating(CGAffineTransform(rotationAngle: rotDeg * .pi / 180.0))
             .concatenating(CGAffineTransform(translationX: originCx + dx, y: originCy + dy))
             .concatenating(bodyXf)
-        ctx.fill(eyePath.applying(localEye), with: .color(color))
+        var eyeCtx = ctx
+        eyeCtx.concatenate(localEye)
+        eyeCtx.fill(eyePath, with: .color(color))
     }
 
     private func drawHappyArcEye(
@@ -1616,6 +1684,7 @@ public struct GroupMosaicAvatarView: View {
         }
         .frame(width: size, height: size)
         .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: corner, style: .circular))
+        .clipShape(RoundedRectangle(cornerRadius: corner, style: .circular))
         .overlay(
             RoundedRectangle(cornerRadius: corner, style: .circular)
                 .stroke(palette.border, lineWidth: 1)

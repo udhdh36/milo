@@ -495,7 +495,10 @@ class LiveBrowserTakeoverTest {
             )
             assertTrue(latch1.await(3, TimeUnit.SECONDS))
 
-            // Simulate remote tab/daemon restarting sequence at seq=1: live stream frame MUST NOT be dropped!
+            // Simulate remote tab/daemon restarting sequence at seq=9 (>3, e.g. second bot session after milod restart):
+            // authoritative live stream frames (shouldAck=true) MUST NEVER be dropped!
+            assertFalse(LiveBrowserManager.shouldDropOutOfOrderFrame(shouldAck = true, nextSeq = 9L, prevSeq = 850L))
+            assertTrue(LiveBrowserManager.shouldDropOutOfOrderFrame(shouldAck = false, nextSeq = 9L, prevSeq = 850L))
             LiveBrowserManager.onIncomingBinaryFrame(
                 JSONObject().put("sessionId", sid).put("seq", 1L).put("pageUrl", "https://mail.qq.com/cgi-bin/frame_html"),
                 ByteArray(12),
@@ -568,5 +571,100 @@ class LiveBrowserTakeoverTest {
         } finally {
             LiveBrowserManager.clearSessionCache(sid)
         }
+    }
+
+    @Test
+    fun blankDataUrlDetectionAndEncryptedTakeoverHandoff() {
+        assertTrue(LiveBrowserManager.isBlankPageUrl(""))
+        assertTrue(LiveBrowserManager.isBlankPageUrl("about:blank"))
+        assertTrue(LiveBrowserManager.isBlankPageUrl("data:text/html,<html><head><title>milo-init-boot</title></head></html>"))
+        assertFalse(LiveBrowserManager.isBlankPageUrl("https://app.monid.ai/access/api-keys"))
+    }
+
+    @Test
+    fun rapidBurstBinaryFramesCoalesceCleanlyToLatestSequence() {
+        val sid = "bot_burst_coalesce"
+        LiveBrowserManager.clearSessionCache(sid)
+        try {
+            val dummyJpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xD9.toByte())
+            for (seq in 1L..12L) {
+                val meta = JSONObject().apply {
+                    put("sessionId", sid)
+                    put("seq", seq)
+                    put("width", 390)
+                    put("height", 760)
+                    put("viewportWidth", 390)
+                    put("viewportHeight", 760)
+                    put("viewportMode", "MOBILE")
+                    put("controlMode", "USER")
+                    if (seq == 1L) put("pageUrl", "https://app.monid.ai/access/api-keys")
+                }
+                LiveBrowserManager.onIncomingBinaryFrame(meta, dummyJpeg, 0, dummyJpeg.size)
+            }
+            val deadline = System.currentTimeMillis() + 1500L
+            while (System.currentTimeMillis() < deadline && LiveBrowserManager.latestFrame(sid)?.seq != 12L) {
+                Thread.sleep(10L)
+            }
+            assertEquals(12L, LiveBrowserManager.latestFrame(sid)?.seq)
+            assertEquals("https://app.monid.ai/access/api-keys", LiveBrowserManager.latestFrame(sid)?.pageUrl)
+        } finally {
+            LiveBrowserManager.clearSessionCache(sid)
+        }
+    }
+
+    @Test
+    fun sentinelImeBackspaceAndZeroWidthStrip() {
+        val sentinel = LiveBrowserManager.IME_SENTINEL
+        assertEquals(4, sentinel.length)
+
+        // 1. Pressing Backspace on a pre-filled webpage input when local buffer only holds the sentinel
+        val (b1, a1) = LiveBrowserManager.computeImeDelta(sentinel, sentinel.dropLast(1))
+        assertEquals(1, b1)
+        assertEquals("", a1)
+
+        // 2. Clearing entire sentinel buffer emits 4 backspaces
+        val (b4, a4) = LiveBrowserManager.computeImeDelta(sentinel, "")
+        assertEquals(4, b4)
+        assertEquals("", a4)
+
+        // 3. Typing Chinese / ASCII after sentinel never leaks \u200B
+        val (bType, aType) = LiveBrowserManager.computeImeDelta(sentinel, sentinel + "探长ok")
+        assertEquals(0, bType)
+        assertEquals("探长ok", aType)
+
+        // 4. Deleting one typed char after sentinel emits 1 backspace
+        val (bDel, aDel) = LiveBrowserManager.computeImeDelta(sentinel + "探长ok", sentinel + "探长o")
+        assertEquals(1, bDel)
+        assertEquals("", aDel)
+
+        // 5. Any embedded \u200B in added text is stripped cleanly
+        val (bClean, aClean) = LiveBrowserManager.computeImeDelta("", sentinel + "abc\u200B123")
+        assertEquals(0, bClean)
+        assertEquals("abc123", aClean)
+    }
+
+    @Test
+    fun touchSlopHonorsHighDpiCalibrationAndTapGuardsAgainstDragHijackAndDanglingTouch() {
+        // High-DPI devices (e.g. 3.5x density where scaledTouchSlop=42px > 12dp=42px or 4x=48px)
+        // must NOT clamp down to 10dp, while compact/low-slop devices still respect the 12dp floor.
+        assertEquals(48f, LiveBrowserManager.computeEffectiveTouchSlopPx(48f, 36f), 0.001f)
+        assertEquals(36f, LiveBrowserManager.computeEffectiveTouchSlopPx(20f, 36f), 0.001f)
+
+        val sheetFile = listOf(
+            java.io.File("src/main/java/com/nexusai/app/ui/bot/LiveBrowserTakeoverSheet.kt"),
+            java.io.File("app/src/main/java/com/nexusai/app/ui/bot/LiveBrowserTakeoverSheet.kt"),
+        ).first { it.isFile }
+        val sheetSrc = sheetFile.readText()
+        assertFalse(
+            "touchSlop must not clamp ViewConfiguration.scaledTouchSlop down via minOf(..., dpF(10f))",
+            sheetSrc.contains("minOf(viewConfig.scaledTouchSlop"),
+        )
+        assertTrue(sheetSrc.contains("LiveBrowserManager.computeEffectiveTouchSlopPx"))
+        val canvasBlock = sheetSrc.substringAfter("class LiveBrowserCanvasView(").substringBefore("class InlineBrowserTakeoverCardView(")
+        val detachBlock = canvasBlock.substringAfter("override fun onDetachedFromWindow()").substringBefore("}")
+        assertTrue(
+            "onDetachedFromWindow must cancel any in-flight touch/mouse drag so milod is never left with dangling touchActive=true",
+            detachBlock.contains("cancelInFlightMouseDrag()"),
+        )
     }
 }

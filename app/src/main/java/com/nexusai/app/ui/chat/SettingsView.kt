@@ -23,7 +23,12 @@ import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloSwitchView
 import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.ProviderLogoDrawable
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
+import com.nexusai.app.core.clearPressSelectionImmediate
+import com.nexusai.app.core.fadeOutPressSelection
+import com.nexusai.app.core.latchPressSelection
+import com.nexusai.app.core.setPressSelectionFraction
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.fontMedium
@@ -48,8 +53,10 @@ import com.nexusai.app.model.WorkspaceIsolationMode
 import com.nexusai.app.model.bubbleNeedsContrastOutline
 import com.nexusai.app.model.computeBubbleRelativeLuminance
 import com.nexusai.app.MainActivity
+import com.nexusai.app.runtime.BuiltInTailscaleStatus
 import com.nexusai.app.runtime.MiloHostDiscovery
 import com.nexusai.app.runtime.MiloOfferCodec
+import com.nexusai.app.runtime.MiloTailscaleManager
 import android.content.Intent
 import android.net.Uri
 import com.nexusai.app.model.ProviderSubscriptionState
@@ -74,6 +81,8 @@ class SettingsView(context: Context) : FrameLayout(context) {
     private var lastNavBottom = 0
     private var currentRoute: SettingsRoute = SettingsRoute.ROOT
     private val savedScrollByRoute = EnumMap<SettingsRoute, Int>(SettingsRoute::class.java)
+    private val latchedRowKeyByRoute = EnumMap<SettingsRoute, String>(SettingsRoute::class.java)
+    private var latchedRowView: View? = null
     private var nearbyHosts: List<NearbyHostCandidate> = emptyList()
     private var isScanningNearby = false
     private var lastNearbyScanAtMs = 0L
@@ -124,6 +133,25 @@ class SettingsView(context: Context) : FrameLayout(context) {
         bindRoute(currentRoute, resetScroll = false)
     }
 
+    fun setLatchedSelectionProgress(fraction: Float) {
+        latchedRowView?.setPressSelectionFraction(fraction)
+    }
+
+    fun clearLatchedSelection() {
+        latchedRowKeyByRoute.remove(currentRoute)
+        latchedRowView?.clearPressSelectionImmediate()
+        latchedRowView = null
+    }
+
+    fun fadeOutLatchedSelection(
+        durationMs: Long = com.nexusai.app.core.MiloMotion.SELECTION_FADE_OUT_MS,
+        startDelayMs: Long = 0L,
+    ) {
+        latchedRowKeyByRoute.remove(currentRoute)
+        latchedRowView?.fadeOutPressSelection(durationMs, startDelayMs)
+        latchedRowView = null
+    }
+
     fun bindRoute(route: SettingsRoute, resetScroll: Boolean = false) {
         if (currentRoute != route) {
             savedScrollByRoute[currentRoute] = scrollView.scrollY
@@ -171,11 +199,38 @@ class SettingsView(context: Context) : FrameLayout(context) {
         val raw = AppStore.activeTransportLabel.trim()
         if (raw.isEmpty()) return ""
         return when {
-            raw.contains("SSH", ignoreCase = true) -> "SSH"
-            raw.contains("USB", ignoreCase = true) -> "USB"
+            raw.contains("Tailscale", ignoreCase = true) -> L("Tailscale 组网", "Tailscale")
+            raw.contains("中继") || raw.contains("Relay", ignoreCase = true) -> L("加密中继", "Relay")
+            raw.contains("SSH", ignoreCase = true) -> L("SSH 隧道", "SSH")
+            raw.contains("Cloudflare", ignoreCase = true) || raw.contains("隧道") || raw.contains("Tunnel", ignoreCase = true) -> L("Cloudflare 隧道", "Tunnel")
+            raw.contains("USB", ignoreCase = true) || raw.contains("本机") || raw.contains("Local", ignoreCase = true) -> "USB"
             raw.contains("局域网") || raw.contains("LAN", ignoreCase = true) || raw.contains("Wi-Fi", ignoreCase = true) -> "Wi-Fi"
             else -> L("远程", "Remote")
         }
+    }
+
+    private var lastTailscaleRunningState: Boolean = false
+    private val tailscaleUiListener: (BuiltInTailscaleStatus) -> Unit = { st ->
+        post {
+            val becameRunning = st.running && !lastTailscaleRunningState
+            lastTailscaleRunningState = st.running
+            if (becameRunning) {
+                triggerNearbyHostScan(force = true)
+            } else if (currentRoute == SettingsRoute.HOSTS) {
+                rebuildContent()
+            }
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        lastTailscaleRunningState = MiloTailscaleManager.currentStatus.running
+        MiloTailscaleManager.addListener(tailscaleUiListener)
+    }
+
+    override fun onDetachedFromWindow() {
+        MiloTailscaleManager.removeListener(tailscaleUiListener)
+        super.onDetachedFromWindow()
     }
 
     private var cachedClipboardOffer: Pair<String, com.nexusai.app.runtime.ParsedPairingOffer>? = null
@@ -185,6 +240,11 @@ class SettingsView(context: Context) : FrameLayout(context) {
         super.onWindowFocusChanged(hasWindowFocus)
         if (hasWindowFocus) {
             clipboardCheckedInHostsVisit = false
+            // Only poll Tailscale JNI status when this SettingsView instance is actually visible on the HOSTS page
+            // (preventing hidden settingsEvenView/settingsOddView from polling on every Chat IME/dialog focus change).
+            if (visibility == View.VISIBLE && isShown && currentRoute == SettingsRoute.HOSTS && MiloTailscaleManager.isEnabled) {
+                MiloTailscaleManager.refreshStatusAsync()
+            }
         }
     }
 
@@ -252,7 +312,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     text = sectionTitle
                     textSize = 12f
                     typeface = fontSemibold
-                    setTextColor(p.textMuted)
+                    setTextColor(p.textSecondary)
                     setPadding(dp(6f), dp(topDp), dp(6f), dp(7f))
                 },
                 LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
@@ -265,7 +325,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     text = caption
                     textSize = 12f
                     typeface = fontRegular
-                    setTextColor(p.textMuted)
+                    setTextColor(p.textSecondary)
                     setLineSpacing(dpF(3f), 1f)
                     setPadding(dp(6f), dp(8f), dp(6f), dp(2f))
                 },
@@ -281,6 +341,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 strokeWidthPx = dp(0.5f).coerceAtLeast(1),
                 strokeColor = p.borderStrong,
             )
+            clipToOutline = true
         }
 
         fun addNavRow(
@@ -299,8 +360,20 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                applyPressFeedback(p)
+                if (latchedRowKeyByRoute[currentRoute] == rowTitle) {
+                    latchPressSelection()
+                    latchedRowView = this
+                }
                 setOnClickListener {
+                    val beforeRoute = AppStore.settingsRoute
+                    latchedRowKeyByRoute[currentRoute] = rowTitle
+                    latchedRowView = this
+                    latchPressSelection()
                     onClick()
+                    if (AppStore.settingsRoute == beforeRoute) {
+                        postDelayed({ fadeOutLatchedSelection(durationMs = 160L, startDelayMs = 0L) }, 50L)
+                    }
                 }
             }
             val iconTile = FrameLayout(context).apply {
@@ -338,7 +411,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = rowSubtitle
                         textSize = 12f
                         typeface = fontRegular
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
                     },
@@ -354,7 +427,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = valueLabel
                         textSize = 13f
                         typeface = fontRegular
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                         maxLines = 1
                         maxWidth = dp(148f)
                         ellipsize = TextUtils.TruncateAt.END
@@ -396,6 +469,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                applyPressFeedback(p)
                 setOnClickListener {
                     onSelect()
                 }
@@ -446,7 +520,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = rowSubtitle
                         textSize = 12f
                         typeface = fontRegular
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                         setLineSpacing(dpF(2f), 1f)
                     },
                     LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
@@ -514,6 +588,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                applyPressFeedback(p)
                 setOnClickListener {
                     val next = !switchView.isChecked
                     switchView.setChecked(next, animate = true)
@@ -535,7 +610,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = rowSubtitle
                         textSize = 12f
                         typeface = fontRegular
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                         setLineSpacing(dpF(2f), 1f)
                     },
                     LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
@@ -594,6 +669,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     setTextColor(if (isSelected) p.textPrimary else p.textMuted)
                     setPadding(dp(4f), dp(7f), dp(4f), dp(7f))
                     background = if (isSelected) roundedBg(p.segmentedActiveBg, dpF(MiloRadius.SM)) else null
+                    applyPressFeedback(p, cornerRadiusDp = MiloRadius.SM)
                     setOnClickListener {
                         onSelect(value)
                     }
@@ -632,7 +708,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     text = valLabel
                     textSize = 13f
                     typeface = fontRegular
-                    setTextColor(p.textMuted)
+                    setTextColor(p.textSecondary)
                     maxLines = 1
                     ellipsize = TextUtils.TruncateAt.END
                 },
@@ -768,6 +844,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         strokeColor = p.border,
                     )
                     setPadding(dp(8f), dp(11f), dp(8f), dp(11f))
+                    applyPressFeedback(p, cornerRadiusDp = 12f, onDarkSurface = primary && !p.isDark)
                     setOnClickListener {
                         onClick()
                     }
@@ -896,6 +973,181 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 heroCard.addView(actionsRow)
                 listCol.addView(heroCard)
 
+                // 1.5 Built-in Userspace Tailscale Card (zero VpnService, coexists with Clash / Sing-box)
+                val tsSt = MiloTailscaleManager.currentStatus
+                val tsSaved = MiloTailscaleManager.loadSavedConfig()
+                val tsSwitchChecked = tsSt.enabled || tsSaved.enabled
+                val tsCard = makeCard()
+                val tsRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    minimumHeight = dp(58f)
+                    setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                    setOnClickListener {
+                        MonochromeDialog.showBuiltInTailscaleDialog(
+                            context = context,
+                            onConnectEndpoint = { ep -> connectOfferOrEndpoint(ep) },
+                            onStateChanged = {
+                                if (currentRoute == SettingsRoute.HOSTS) rebuildContent()
+                            },
+                        )
+                    }
+                }
+                val tsIconBox = FrameLayout(context).apply {
+                    background = roundedBg(p.bgElevated, dpF(9.5f), dp(0.5f).coerceAtLeast(1), p.border)
+                    addView(
+                        ImageView(context).apply {
+                            layoutParams = FrameLayout.LayoutParams(dp(17f), dp(17f), Gravity.CENTER)
+                            setImageDrawable(
+                                AppIconDrawable(
+                                    AppIcon.GLOBE,
+                                    if (tsSt.running) p.success else p.textPrimary,
+                                    dpF(1.85f),
+                                ),
+                            )
+                        },
+                    )
+                }
+                tsRow.addView(tsIconBox, LinearLayout.LayoutParams(dp(34f), dp(34f)).apply { marginEnd = dp(11f) })
+
+                val tsCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+                tsCol.addView(
+                    TextView(context).apply {
+                        text = L("内置 Tailscale", "Built-in Tailscale")
+                        textSize = 14.5f
+                        typeface = fontMedium
+                        setTextColor(p.textPrimary)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                )
+                val tsMetaRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                if (tsSt.running || tsSwitchChecked) {
+                    tsMetaRow.addView(
+                        View(context).apply {
+                            background = roundedBg(if (tsSt.running) p.success else p.warning, dpF(3.5f))
+                        },
+                        LinearLayout.LayoutParams(dp(6f), dp(6f)).apply { marginEnd = dp(5f) },
+                    )
+                }
+                tsMetaRow.addView(
+                    TextView(context).apply {
+                        text = when {
+                            tsSt.running -> tsSt.selfIp.ifBlank { L("已就绪", "Ready") }
+                            tsSwitchChecked && tsSt.authUrl.isNotBlank() -> L("待登录授权", "Sign-in required")
+                            tsSwitchChecked -> L("正在连接组网…", "Connecting…")
+                            else -> L("免开 VPN · 不影响已打开的代理", "No system VPN · Keeps active proxy")
+                        }
+                        textSize = 12f
+                        typeface = fontRegular
+                        setTextColor(p.textMuted)
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    },
+                )
+                tsCol.addView(
+                    tsMetaRow,
+                    LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(2f)
+                    },
+                )
+                tsRow.addView(tsCol, LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
+
+                if (tsSwitchChecked && !tsSt.running && tsSt.authUrl.isNotBlank()) {
+                    tsRow.addView(
+                        TextView(context).apply {
+                            text = L("去登录", "Sign In")
+                            textSize = 12f
+                            typeface = fontSemibold
+                            setTextColor(p.onAccent)
+                            background = roundedBg(p.accent, dpF(8.5f))
+                            setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
+                            contentDescription = L("登录内置 Tailscale", "Sign in to built-in Tailscale")
+                            setOnClickListener {
+                                runCatching {
+                                    context.startActivity(
+                                        Intent(Intent.ACTION_VIEW, Uri.parse(tsSt.authUrl)).apply {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        },
+                                    )
+                                }.onFailure {
+                                    MonochromeDialog.showBuiltInTailscaleDialog(
+                                        context = context,
+                                        onConnectEndpoint = { ep -> connectOfferOrEndpoint(ep) },
+                                        onStateChanged = { if (currentRoute == SettingsRoute.HOSTS) rebuildContent() },
+                                    )
+                                }
+                            }
+                        },
+                        LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                            marginEnd = dp(10f)
+                        },
+                    )
+                }
+
+                val tsSwitch = MiloSwitchView(context).apply {
+                    applyPalette(p)
+                    setChecked(tsSwitchChecked, animate = false)
+                    contentDescription = L("内置 Tailscale 开关", "Built-in Tailscale Toggle")
+                }
+                val tsSwitchHit = FrameLayout(context).apply {
+                    minimumWidth = dp(48f)
+                    minimumHeight = dp(44f)
+                    contentDescription = L("内置 Tailscale 开关", "Built-in Tailscale Toggle")
+                    addView(
+                        tsSwitch,
+                        FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER_VERTICAL or Gravity.END),
+                    )
+                    setOnClickListener {
+                        val next = !tsSwitch.isChecked
+                        tsSwitch.setChecked(next, animate = true)
+                        if (next) {
+                            MiloToast.show(context, L("正在启动内置 Tailscale…", "Starting built-in Tailscale…"))
+                            MiloTailscaleManager.startAsync(
+                                context = context,
+                                config = MiloTailscaleManager.loadSavedConfig().copy(enabled = true),
+                                interactiveLogin = true,
+                            ) { ok, st, err ->
+                                post {
+                                    if (currentRoute == SettingsRoute.HOSTS) rebuildContent()
+                                    when {
+                                        st.running -> {
+                                            MiloToast.show(context, L("内置 Tailscale 已连接 (${st.selfIp})", "Tailscale connected (${st.selfIp})"))
+                                            triggerNearbyHostScan(force = true)
+                                        }
+                                        st.authUrl.isNotBlank() -> {
+                                            MonochromeDialog.showBuiltInTailscaleDialog(
+                                                context = context,
+                                                onConnectEndpoint = { ep -> connectOfferOrEndpoint(ep) },
+                                                onStateChanged = { if (currentRoute == SettingsRoute.HOSTS) rebuildContent() },
+                                            )
+                                        }
+                                        !ok && err.isNotBlank() -> MiloToast.show(context, err)
+                                    }
+                                }
+                            }
+                        } else {
+                            MiloTailscaleManager.stopAsync {
+                                post {
+                                    if (currentRoute == SettingsRoute.HOSTS) rebuildContent()
+                                }
+                            }
+                            MiloToast.show(context, L("已关闭内置 Tailscale", "Built-in Tailscale stopped"))
+                        }
+                    }
+                }
+                tsRow.addView(tsSwitchHit)
+                tsCard.addView(tsRow)
+                listCol.addView(
+                    tsCard,
+                    LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                        topMargin = dp(12f)
+                    },
+                )
+
                 // 2. Smart Clipboard Banner (shown ONLY when clipboard holds a valid link)
                 val clipOffer = readClipboardPairingOffer()
                 if (clipOffer != null) {
@@ -929,6 +1181,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             setTextColor(p.onAccent)
                             background = roundedBg(p.accent, dpF(9f))
                             setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
+                            applyPressFeedback(p, cornerRadiusDp = 9f, onDarkSurface = !p.isDark)
                             setOnClickListener {
                                 connectOfferOrEndpoint(clipRaw)
                             }
@@ -954,7 +1207,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = L("附近电脑", "Nearby Computers")
                         textSize = 12f
                         typeface = fontSemibold
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                     },
                     LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
                 )
@@ -966,6 +1219,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         setTextColor(if (isScanningNearby) p.textMuted else p.accent)
                         contentDescription = L("刷新附近电脑", "Refresh nearby computers")
                         setPadding(dp(8f), dp(4f), dp(4f), dp(4f))
+                        applyPressFeedback(p, cornerRadiusDp = 8f)
                         setOnClickListener {
                             triggerNearbyHostScan(force = true)
                             rebuildContent()
@@ -978,10 +1232,14 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 if (nearbyHosts.isEmpty()) {
                     nearbyCard.addView(
                         TextView(context).apply {
-                            text = if (isScanningNearby) L("正在搜索附近电脑…", "Searching nearby computers…") else L("暂未发现同 Wi-Fi 电脑", "No computers found on this Wi-Fi")
+                            text = when {
+                                isScanningNearby -> L("正在搜索附近电脑…", "Searching nearby computers…")
+                                MiloTailscaleManager.isRunning -> L("暂未发现同 Wi-Fi 或 Tailscale 电脑", "No computers found on Wi-Fi or Tailscale")
+                                else -> L("暂未发现同 Wi-Fi 电脑", "No computers found on this Wi-Fi")
+                            }
                             textSize = 13.5f
                             typeface = fontRegular
-                            setTextColor(p.textMuted)
+                            setTextColor(p.textSecondary)
                             setPadding(dp(14f), dp(14f), dp(14f), dp(14f))
                         },
                     )
@@ -994,6 +1252,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             orientation = LinearLayout.HORIZONTAL
                             gravity = Gravity.CENTER_VERTICAL
                             setPadding(dp(14f), dp(12f), dp(12f), dp(12f))
+                            applyPressFeedback(p)
                             setOnClickListener {
                                 connectOfferOrEndpoint(host.wsUrl)
                             }
@@ -1029,10 +1288,10 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         )
                         wifiSub.addView(
                             TextView(context).apply {
-                                text = "Wi-Fi"
+                                text = host.transportBadge.ifBlank { "Wi-Fi" }
                                 textSize = 12f
                                 typeface = fontRegular
-                                setTextColor(p.textMuted)
+                                setTextColor(p.textSecondary)
                             },
                         )
                         tCol.addView(
@@ -1132,6 +1391,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     gravity = Gravity.CENTER_VERTICAL
                     minimumHeight = dp(48f)
                     setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
+                    applyPressFeedback(p)
                     setOnClickListener {
                         advancedConnectionExpanded = !advancedConnectionExpanded
                         rebuildContent()
@@ -1172,6 +1432,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             gravity = Gravity.CENTER_VERTICAL
                             minimumHeight = dp(46f)
                             setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                            applyPressFeedback(p)
                             setOnClickListener {
                                 onClick()
                             }
@@ -1193,7 +1454,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                     text = valueText
                                     textSize = 13f
                                     typeface = fontRegular
-                                    setTextColor(p.textMuted)
+                                    setTextColor(p.textSecondary)
                                     maxLines = 1
                                     maxWidth = dp(140f)
                                     ellipsize = TextUtils.TruncateAt.END
@@ -1268,6 +1529,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             gravity = Gravity.CENTER_VERTICAL
                             minimumHeight = dp(46f)
                             setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                            applyPressFeedback(p)
                             setOnClickListener {
                                 HapticsEngine.destructiveWarning(it)
                                 MonochromeDialog.showConfirmDestructive(
@@ -1455,12 +1717,8 @@ class SettingsView(context: Context) : FrameLayout(context) {
             SettingsRoute.APPEARANCE -> {
                 addSectionTitle(L("主题模式", "Theme Mode"), topDp = 4f)
                 val themeCard = makeCard()
-                val themeRows = listOf(
-                    ThemeMode.SYSTEM to L("跟随系统外观", "Match system appearance"),
-                    ThemeMode.LIGHT to L("明亮浅色界面", "Light canvas"),
-                    ThemeMode.DARK to L("低眩光深色界面", "Low-glare dark canvas"),
-                )
-                themeRows.forEachIndexed { idx, (mode, desc) ->
+                val themeRows = listOf(ThemeMode.SYSTEM, ThemeMode.LIGHT, ThemeMode.DARK)
+                themeRows.forEachIndexed { idx, mode ->
                     val badge = if (mode == ThemeMode.SYSTEM && AppStore.themeMode == ThemeMode.SYSTEM) {
                         if (AppStore.isDarkMode) L("当前深色", "Now Dark") else L("当前浅色", "Now Light")
                     } else {
@@ -1469,7 +1727,6 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     addOptionCheckRow(
                         card = themeCard,
                         rowTitle = mode.label,
-                        rowSubtitle = desc,
                         selected = mode == AppStore.themeMode,
                         rightBadge = badge,
                         showDividerAbove = idx > 0,
@@ -1507,7 +1764,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 )
                 previewStatusRow.addView(
                     TextView(context).apply {
-                        text = L("未读提醒 · 推理中", "Unread · Reasoning")
+                        text = L("已整理好", "Summary ready")
                         textSize = 12f
                         typeface = fontMedium
                         setTextColor(p.accent)
@@ -1525,7 +1782,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 )
                 previewStatusRow.addView(
                     TextView(context).apply {
-                        text = android.text.SpannableString(L("引用链接.swift", "ReferenceLink.swift")).apply {
+                        text = android.text.SpannableString(L("查看摘要", "View summary")).apply {
                             setSpan(android.text.style.UnderlineSpan(), 0, length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                         }
                         textSize = 12.5f
@@ -1540,7 +1797,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     },
                 )
                 val userPreviewPill = TextView(context).apply {
-                    text = L("我的发送气泡", "My Bubble")
+                    text = L("帮我整理一下", "Summarize this")
                     textSize = 14f
                     typeface = fontRegular
                     setTextColor(p.userChatBubbleText)
@@ -1599,6 +1856,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                     strokeColor = p.borderStrong,
                                 )
                             }
+                            applyPressFeedback(p, cornerRadiusDp = 11f)
                             setOnClickListener {
                                 if (preset == UserBubblePreset.CUSTOM) {
                                     MonochromeDialog.showCustomBubbleColorDialog(
@@ -1676,7 +1934,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = L("排版预览 · ${AppStore.chatFontScale.label}", "Preview · ${AppStore.chatFontScale.label}")
                         textSize = 11f
                         typeface = fontMedium
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                     },
                     LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
                         bottomMargin = dp(5f)
@@ -1687,8 +1945,8 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = ChatMarkdownRenderer.formatUserText(
                             context = context,
                             text = L(
-                                "已应用 **${AppStore.chatFontScale.label}** 字号；行内代码 `git worktree` 与 Markdown 列表将按此比例缩放。",
-                                "Applied **${AppStore.chatFontScale.label}** size; inline code `git worktree` and Markdown lists scale accordingly.",
+                                "用 `git worktree` 为**新功能**创建独立工作区。",
+                                "Use `git worktree` to create a workspace for a **new feature**.",
                             ),
                             highlightQuery = null,
                             textColor = p.textPrimary,
@@ -1803,6 +2061,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
+                    applyPressFeedback(p)
                     setOnClickListener {
                         val cleared = AppStore.clearMobileLocalCache()
                         MiloToast.show(
@@ -1831,7 +2090,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = L("仅清除图片缩略图与临时渲染缓存", "Clears only thumbnails and temporary render caches")
                         textSize = 12f
                         typeface = fontRegular
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                     },
                 )
                 cacheRow.addView(cacheCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -1840,7 +2099,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = AppStore.localCacheSizeLabel
                         textSize = 13f
                         typeface = fontMedium
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                     },
                 )
                 cacheCard.addView(cacheRow)
@@ -1859,7 +2118,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             textSize = 13.5f
                             typeface = fontRegular
                             gravity = Gravity.CENTER
-                            setTextColor(p.textMuted)
+                            setTextColor(p.textSecondary)
                             setLineSpacing(dpF(4f), 1f)
                             setPadding(dp(20f), dp(26f), dp(20f), dp(26f))
                         },
@@ -1891,7 +2150,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                 text = L("$lockTag${sess.groupLabel} · ${sess.messages.size} 条消息", "$lockTag${MiloL10n.localize(sess.groupLabel)} · ${sess.messages.size} msgs")
                                 textSize = 12f
                                 typeface = fontRegular
-                                setTextColor(p.textMuted)
+                                setTextColor(p.textSecondary)
                             },
                         )
                         row.addView(infoCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -1904,6 +2163,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                     setTextColor(p.textSecondary)
                                     background = roundedBg(p.bgElevated, dpF(8f), dp(0.5f).coerceAtLeast(1), p.border)
                                     setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
+                                    applyPressFeedback(p, cornerRadiusDp = 8f)
                                     setOnClickListener {
                                         AppStore.toggleSessionLocked(sess.id)
                                         MiloToast.show(context, L("已解除「${sess.title}」锁定", "Unlocked \"${sess.title}\""))
@@ -1926,6 +2186,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                     dpF(8f),
                                 )
                                 setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+                                applyPressFeedback(p, cornerRadiusDp = 8f)
                                 setOnClickListener {
                                     AppStore.toggleSessionArchived(sess.id)
                                     MiloToast.show(context, L("已恢复「${sess.title}」", "Restored \"${sess.title}\""))
@@ -1947,6 +2208,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                                     dpF(8f),
                                 )
                                 setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+                                applyPressFeedback(p, cornerRadiusDp = 8f)
                                 setOnClickListener {
                                     if (sess.isLocked) {
                                         HapticsEngine.destructiveWarning(it)
@@ -2059,6 +2321,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(dp(14f), dp(12f), dp(14f), dp(12f))
+                        applyPressFeedback(p)
                         setOnClickListener {
                             AppStore.openSettingsProjectDetail(proj.id)
                         }
@@ -2095,7 +2358,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             text = "$resolvedPath · ${proj.branch}"
                             textSize = 12f
                             typeface = fontRegular
-                            setTextColor(p.textMuted)
+                            setTextColor(p.textSecondary)
                             maxLines = 1
                             ellipsize = TextUtils.TruncateAt.MIDDLE
                         },
@@ -2140,6 +2403,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER
                     setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
+                    applyPressFeedback(p)
                     setOnClickListener {
                         MonochromeDialog.showCreateProject(context) { name, desc ->
                             val created = AppStore.createProjectRecordOnly(name = name, subtitle = desc)
@@ -2195,7 +2459,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             textSize = 14f
                             typeface = fontRegular
                             gravity = Gravity.CENTER
-                            setTextColor(p.textMuted)
+                            setTextColor(p.textSecondary)
                             setPadding(dp(20f), dp(28f), dp(20f), dp(28f))
                         },
                     )
@@ -2311,6 +2575,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         orientation = LinearLayout.HORIZONTAL
                         gravity = Gravity.CENTER_VERTICAL
                         setPadding(dp(14f), dp(13f), dp(14f), dp(13f))
+                        applyPressFeedback(p)
                         setOnClickListener {
                             HapticsEngine.destructiveWarning(it)
                             MonochromeDialog.showConfirmDestructive(
@@ -2370,7 +2635,12 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     addView(
                         ImageView(context).apply {
                             scaleType = ImageView.ScaleType.FIT_CENTER
-                            setImageDrawable(BotAvatarDrawable(BotAvatarStyle.WISE_OWL, 0xFF171717.toInt()))
+                            setImageDrawable(
+                                BotAvatarDrawable(
+                                    BotAvatarStyle.WISE_OWL,
+                                    if (p.isDark) 0xFFECECEC.toInt() else 0xFF171717.toInt(),
+                                ),
+                            )
                         },
                         FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT),
                     )
@@ -2390,7 +2660,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 )
                 brandCol.addView(
                     TextView(context).apply {
-                        text = L("版本 v2.35.10 (Build 81)", "Version v2.35.10 (Build 81)")
+                        text = L("版本 v2.35.20 (Build 91)", "Version v2.35.20 (Build 91)")
                         textSize = 12.5f
                         typeface = fontRegular
                         setTextColor(p.textSecondary)
@@ -2463,6 +2733,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = dp(44f)
                 contentDescription = L("展开或收起 ${sub.provider} 详情", "Toggle ${sub.provider} details")
+                applyPressFeedback(p, cornerRadiusDp = 10f)
                 setOnClickListener {
                     expandedSubscriptionProvider = if (expandedSubscriptionProvider == sub.provider) null else sub.provider
                     pendingConfirmUpdateProvider = null
@@ -2491,7 +2762,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         textSize = 14f
                         typeface = fontRegular
                         includeFontPadding = false
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                         maxLines = 1
                         ellipsize = TextUtils.TruncateAt.END
                     },
@@ -2521,6 +2792,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
             }
             val actionIconBtn = FrameLayout(context).apply {
                 contentDescription = L("管理 ${sub.provider}", "Manage ${sub.provider}")
+                applyPressFeedback(p, isCircle = true)
                 setOnClickListener {
                     if (isApiOnly && !sub.authenticated) {
                         MonochromeDialog.showProviderConfigDialog(context, sub.provider)
@@ -2639,6 +2911,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         minimumHeight = dp(42f)
                         contentDescription = L("切换统计周期：${period.label}", "Change period: ${period.label}")
                         setPadding(0, 0, dp(10f), 0)
+                        applyPressFeedback(p, cornerRadiusDp = 8f)
                         setOnClickListener { anchor ->
                             showUsagePeriodPopup(anchor, sub.provider, period)
                         }
@@ -2677,7 +2950,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             textSize = 12.5f
                             typeface = fontRegular
                             includeFontPadding = false
-                            setTextColor(p.textMuted)
+                            setTextColor(p.textSecondary)
                         },
                     )
                     if (isPaidApi) {
@@ -2714,6 +2987,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         minimumHeight = dp(42f)
                         setPadding(dp(14f), 0, dp(12f), 0)
                         background = roundedBg(trackColor, dpF(10f))
+                        applyPressFeedback(p, cornerRadiusDp = 10f)
                         contentDescription = "$statusText，$actionText"
                         setOnClickListener {
                             if (isApiOnly) {
@@ -2730,7 +3004,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             textSize = 13.5f
                             typeface = fontRegular
                             includeFontPadding = false
-                            setTextColor(p.textMuted)
+                            setTextColor(p.textSecondary)
                         },
                         LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
                     )
@@ -2785,6 +3059,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 gravity = Gravity.CENTER
                 minimumHeight = dp(44f)
                 contentDescription = L("添加自定义 OpenAI 兼容通道", "Add Custom OpenAI-Compatible Provider")
+                applyPressFeedback(p, cornerRadiusDp = 10f)
                 setOnClickListener {
                     MonochromeDialog.showProviderConfigDialog(context, "Custom")
                 }
@@ -2800,7 +3075,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     text = L("添加自定义 OpenAI 兼容通道", "Add Custom OpenAI-Compatible Provider")
                     textSize = 13f
                     typeface = fontMedium
-                    setTextColor(p.textMuted)
+                    setTextColor(p.textSecondary)
                 },
             )
             listCol.addView(
@@ -2841,7 +3116,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     text = label
                     textSize = 13.5f
                     typeface = fontRegular
-                    setTextColor(p.textMuted)
+                    setTextColor(p.textSecondary)
                 },
                 LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
             )
@@ -2874,6 +3149,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 alpha = if (enabled) 1f else 0.5f
                 isEnabled = enabled
                 contentDescription = title
+                applyPressFeedback(p, cornerRadiusDp = 8f)
                 setOnClickListener {
                     onClick()
                 }
@@ -2963,6 +3239,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         minimumHeight = dp(40f)
                         setTextColor(p.textSecondary)
                         background = roundedBg(p.bgElevated, dpF(10f))
+                        applyPressFeedback(p, cornerRadiusDp = 10f)
                         contentDescription = L("断开 ${sub.provider} API 连接", "Disconnect ${sub.provider}")
                         setOnClickListener {
                             HapticsEngine.destructiveWarning(it)
@@ -3002,6 +3279,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         minimumHeight = dp(40f)
                         setTextColor(p.onAccent)
                         background = roundedBg(p.accent, dpF(10f))
+                        applyPressFeedback(p, cornerRadiusDp = 10f, onDarkSurface = !p.isDark)
                         contentDescription = L("配置 ${sub.provider} API 密钥", "Configure ${sub.provider} API Key")
                         setOnClickListener {
                             MonochromeDialog.showProviderConfigDialog(context, sub.provider)
@@ -3060,7 +3338,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                 textSize = 12.5f
                 typeface = fontRegular
                 fontFeatureSettings = "tnum"
-                setTextColor(p.textMuted)
+                setTextColor(p.textSecondary)
             },
             LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
         )
@@ -3082,7 +3360,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = L("检测中…", "Checking…")
                         textSize = 12.5f
                         typeface = fontRegular
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                     },
                 )
             }
@@ -3095,6 +3373,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         setTextColor(p.textPrimary)
                         setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
                         background = roundedBg(p.bgElevated, dpF(14f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
+                        applyPressFeedback(p, cornerRadiusDp = 14f)
                         contentDescription = L("更新 $cliName", "Update $cliName")
                         setOnClickListener {
                             pendingConfirmUpdateProvider = if (showConfirm) null else sub.provider
@@ -3108,6 +3387,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     minimumHeight = dp(36f)
+                    applyPressFeedback(p, cornerRadiusDp = 8f)
                     contentDescription = L("$cliName 已是最新，点击重新检测", "$cliName is up to date, tap to recheck")
                     setOnClickListener {
                         triggerCheckProviderUpdate(sub.provider)
@@ -3135,8 +3415,9 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         text = L("待检测", "Check")
                         textSize = 12.5f
                         typeface = fontRegular
-                        setTextColor(p.textMuted)
+                        setTextColor(p.textSecondary)
                         setPadding(dp(8f), dp(6f), 0, dp(6f))
+                        applyPressFeedback(p, cornerRadiusDp = 8f)
                         contentDescription = L("检测 $cliName 更新", "Check $cliName update")
                         setOnClickListener {
                             triggerCheckProviderUpdate(sub.provider)
@@ -3164,7 +3445,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     textSize = 12.5f
                     typeface = fontRegular
                     fontFeatureSettings = "tnum"
-                    setTextColor(p.textMuted)
+                    setTextColor(p.textSecondary)
                 },
                 LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f),
             )
@@ -3176,6 +3457,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     setTextColor(p.textSecondary)
                     setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
                     background = roundedBg(p.bgElevated, dpF(8f))
+                    applyPressFeedback(p, cornerRadiusDp = 8f)
                     contentDescription = L("取消更新", "Cancel update")
                     setOnClickListener {
                         pendingConfirmUpdateProvider = null
@@ -3194,6 +3476,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     setTextColor(p.onAccent)
                     setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
                     background = roundedBg(p.accent, dpF(8f))
+                    applyPressFeedback(p, cornerRadiusDp = 8f, onDarkSurface = !p.isDark)
                     contentDescription = L("确认更新 $cliName", "Confirm update $cliName")
                     setOnClickListener {
                         triggerUpdateProviderCli(sub.provider)
@@ -3237,6 +3520,7 @@ class SettingsView(context: Context) : FrameLayout(context) {
                     if (selected) {
                         background = roundedBg(p.bgElevated, dpF(MiloRadius.SM))
                     }
+                    applyPressFeedback(p, cornerRadiusDp = MiloRadius.SM)
                     contentDescription = opt.label
                     setOnClickListener {
                         usagePeriodByProvider[provider] = opt

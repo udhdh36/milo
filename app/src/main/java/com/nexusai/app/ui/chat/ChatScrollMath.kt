@@ -65,6 +65,25 @@ object ChatScrollMath {
             !canScrollDown
 
     /**
+     * Decides whether [snapToBottomImmediate] should schedule another layout pass after calling
+     * [RecyclerView.scrollBy] toward the bottom.
+     *
+     * Never requests layout when the list can no longer scroll downward (`!canScrollDownAfter`) or
+     * when `scrollBy` made zero progress (`remainingAfterPx >= remainingBeforePx`), preventing
+     * infinite `OnPreDrawListener` -> `scrollToPositionWithOffset` -> `requestLayout()` loops.
+     */
+    fun shouldRequestLayoutAfterBottomScroll(
+        canScrollDownAfter: Boolean,
+        remainingBeforePx: Int,
+        remainingAfterPx: Int,
+        hasLastViewAfter: Boolean,
+    ): Boolean {
+        if (!canScrollDownAfter || remainingAfterPx <= 1) return false
+        if (!hasLastViewAfter) return true
+        return remainingAfterPx < remainingBeforePx
+    }
+
+    /**
      * Deterministically snaps a vertical [RecyclerView] to the true bottom of its last item.
      * Returns [BottomSnapResult.NOT_READY] while the view is hidden or unmeasured,
      * [BottomSnapResult.REQUESTED_LAYOUT] when a layout pass was scheduled to materialize the tail,
@@ -90,6 +109,9 @@ object ChatScrollMath {
         val viewportBottom = (recyclerView.height - recyclerView.paddingBottom).coerceAtLeast(0)
         val rem = (lm.getDecoratedBottom(lastView) - viewportBottom).coerceAtLeast(0)
         if (rem > 0) {
+            if (!recyclerView.canScrollVertically(1)) {
+                return BottomSnapResult.SETTLED_AT_BOTTOM
+            }
             recyclerView.scrollBy(0, rem)
             val updatedLastView = lm.findViewByPosition(lastIdx)
             val remainingAfter = if (updatedLastView != null) {
@@ -97,7 +119,13 @@ object ChatScrollMath {
             } else {
                 computeDistanceFromBottomPx(recyclerView, itemCount, fallbackRowHeightPx)
             }
-            if (remainingAfter > 1) {
+            if (shouldRequestLayoutAfterBottomScroll(
+                    canScrollDownAfter = recyclerView.canScrollVertically(1),
+                    remainingBeforePx = rem,
+                    remainingAfterPx = remainingAfter,
+                    hasLastViewAfter = updatedLastView != null,
+                )
+            ) {
                 lm.scrollToPositionWithOffset(lastIdx, BOTTOM_PIN_OFFSET_PX)
                 return BottomSnapResult.REQUESTED_LAYOUT
             }
@@ -177,6 +205,54 @@ object ChatScrollMath {
             distanceFromBottomPx > thresholdPx
 
     /**
+     * Resolves whether the reader has manually detached from bottom auto-follow during streaming:
+     * - Any user-driven upward scroll (`dy < -1` while dragging or flinging) immediately detaches,
+     *   without a near-bottom deadzone that could trap short upward thumb flicks under 120Hz pacing.
+     * - Re-attaches ONLY on downward movement (`dy > 0`) into [reattachThresholdPx], so programmatic
+     *   content shrinkage (e.g., auto-collapsing thinking trace) never clears user detach state.
+     */
+    fun resolveUserDetachedOnScroll(
+        currentlyDetached: Boolean,
+        dy: Int,
+        isUserGestureOrFling: Boolean,
+        distanceFromBottomPx: Int,
+        reattachThresholdPx: Int,
+    ): Boolean {
+        if (dy < -1 && isUserGestureOrFling) {
+            return true
+        }
+        if (dy > 0 && distanceFromBottomPx <= reattachThresholdPx) {
+            return false
+        }
+        return currentlyDetached
+    }
+
+    /**
+     * Pure lift-scale rule for 1:1 IME-open + composer-expand feed translation across Chat and Bot:
+     * - Long list at or within [nearBottomThresholdPx] of the bottom: returns `1f` so the tail rides up
+     *   1:1 with the rising keyboard + expanding composer with zero occlusion.
+     * - Long list scrolled away from the bottom (`distanceFromBottomPx > nearBottomThresholdPx`): returns `0f`
+     *   so the reader's top reading position stays anchored instead of jumping upward.
+     * - Short / medium list (`!canScrollDown`): remains motionless through [freeSpaceAboveRestComposerPx]
+     *   and picks up smoothly on contact so the bottom item is never occluded.
+     */
+    fun computeImeOpenLiftScale(
+        targetDeltaPx: Int,
+        itemCount: Int,
+        canScrollDown: Boolean,
+        distanceFromBottomPx: Int,
+        nearBottomThresholdPx: Int,
+        freeSpaceAboveRestComposerPx: Int = 0,
+    ): Float {
+        if (targetDeltaPx <= 0 || itemCount <= 0) return 0f
+        if (canScrollDown) {
+            return if (distanceFromBottomPx <= nearBottomThresholdPx.coerceAtLeast(0)) 1f else 0f
+        }
+        val free = freeSpaceAboveRestComposerPx.coerceAtLeast(0)
+        return ((targetDeltaPx - free).toFloat() / targetDeltaPx.toFloat()).coerceIn(0f, 1f)
+    }
+
+    /**
      * Computes the maximum downward scroll delta (in pixels) allowed while auto-following an active
      * streaming turn, matching ChatGPT / Gemini / Claude mobile behavior:
      * - Allows the newly started turn to rise into view until its anchor reaches [topAnchorLimitPx].
@@ -193,9 +269,55 @@ object ChatScrollMath {
         return minOf(distanceFromBottomPx, availableHeadroom)
     }
 
+    const val MAX_STAGE_USER_VIEWPORT_RATIO: Float = 0.72f
+
+    /**
+     * Computes dynamic trailing stage spacer height below a newly sent Chat turn so the user bubble
+     * glides cleanly to the top of the viewport and the assistant reply pours downward with zero
+     * scroll jump, shrinking 1:1 to `0` once the turn fills the viewport. (Chat ONLY, never Bot.)
+     */
+    fun computeSendStageSpacerPx(
+        usableViewportHeightPx: Int,
+        activeTurnHeightPx: Int,
+        userBubbleHeightPx: Int,
+        longPromptContextPeekPx: Int,
+    ): Int {
+        if (usableViewportHeightPx <= 1) return 0
+        val safeTurn = activeTurnHeightPx.coerceAtLeast(0)
+        val safeUser = userBubbleHeightPx.coerceAtLeast(0)
+        val maxUserStageH = (usableViewportHeightPx * MAX_STAGE_USER_VIEWPORT_RATIO).toInt()
+        if (safeUser <= maxUserStageH) {
+            return (usableViewportHeightPx - safeTurn).coerceAtLeast(0)
+        }
+        val clippedAbove = (safeUser - longPromptContextPeekPx.coerceAtLeast(0)).coerceAtLeast(0)
+        val visibleTurnTail = (safeTurn - clippedAbove).coerceAtLeast(0)
+        return (usableViewportHeightPx - visibleTurnTail).coerceAtLeast(0)
+    }
+
+    /**
+     * Computes the target decorated top Y (in RecyclerView coordinates) where a newly sent Chat
+     * user message should land (`topAnchorLimitPx` normally, or shifted up for ultra-long pastes
+     * so the bottom `longPromptContextPeekPx` context + assistant reply stay in view).
+     */
+    fun computeSendStageTargetDecoratedTopPx(
+        userBubbleHeightPx: Int,
+        topAnchorLimitPx: Int,
+        usableViewportHeightPx: Int,
+        longPromptContextPeekPx: Int,
+    ): Int {
+        val safeUser = userBubbleHeightPx.coerceAtLeast(0)
+        val maxUserStageH = (usableViewportHeightPx * MAX_STAGE_USER_VIEWPORT_RATIO).toInt()
+        if (usableViewportHeightPx > 1 && safeUser > maxUserStageH) {
+            return topAnchorLimitPx - (safeUser - longPromptContextPeekPx.coerceAtLeast(0)).coerceAtLeast(0)
+        }
+        return topAnchorLimitPx
+    }
+
     fun scrollToBottomSmoothly(recyclerView: RecyclerView, itemCount: Int) {
         val lastIdx = itemCount - 1
         if (lastIdx < 0) return
+        // Explicit scroll-to-bottom tap strictly outranks any active upward fling/deceleration.
+        recyclerView.stopScroll()
         val lm = recyclerView.layoutManager as? LinearLayoutManager ?: run {
             recyclerView.smoothScrollToPosition(lastIdx)
             return
@@ -224,25 +346,53 @@ object ChatScrollMath {
         lm.startSmoothScroll(scroller)
     }
 
+    /**
+     * Advances the streaming reveal cursor by natural semantic micro-phrases (whole words / CJK
+     * 3-6 char clusters / punctuation boundaries) instead of mechanical 1-char typewriter ticks,
+     * pairing with [StreamingInkTextAnimator]'s 120Hz 0% -> 100% ink-dissolve for silk rendering.
+     */
     fun computeNextStreamCursor(
         currentLen: Int,
         targetText: String,
-        dtMs: Float = 8.33f,
+        dtMs: Float = 32f,
     ): Int {
         val total = targetText.length
         if (total == 0) return 0
         val safeCur = currentLen.coerceIn(0, total)
         if (safeCur >= total) return total
         val backlog = total - safeCur
-        val frameScale = (dtMs / 8.33f).coerceIn(0.5f, 3.0f)
-        // Organic velocity-damped glide: gentle 1-5 char cadence for normal streaming so words flow
-        // smoothly onto the page, accelerating seamlessly if a large burst builds up.
-        val step = when {
-            backlog <= 4 -> kotlin.math.ceil(1.2f * frameScale).toInt().coerceAtLeast(1)
-            backlog <= 32 -> kotlin.math.ceil(backlog * 0.16f * frameScale).toInt().coerceIn(2, 6)
-            else -> maxOf(4, kotlin.math.ceil(backlog * 0.24f * frameScale).toInt())
+        val frameScale = (dtMs / 16.67f).coerceIn(0.6f, 3.5f)
+        // Release natural phrase waves (3-10 chars for steady flow; fast catch-up for bursts)
+        // so the 300ms per-wave ink-dissolve blooms across phrases instead of stuttering char-by-char.
+        val rawStep = when {
+            backlog <= 8 -> backlog
+            backlog <= 48 -> kotlin.math.ceil(maxOf(4f, backlog * 0.28f) * frameScale).toInt().coerceIn(4, 18)
+            else -> maxOf(10, kotlin.math.ceil(backlog * 0.36f * frameScale).toInt())
         }
-        var next = (safeCur + step).coerceAtMost(total)
+        var next = (safeCur + rawStep).coerceAtMost(total)
+        // Snap forward up to 12 chars (or back to preceding space for ultra-long tokens) to complete
+        // an English/ASCII word or natural punctuation boundary so words materialize intact rather
+        // than slicing mid-word like a mechanical typewriter.
+        if (next < total && backlog > 8) {
+            val prevCh = targetText[next - 1]
+            if (prevCh.isLetterOrDigit() && prevCh.code < 0x2E80 && targetText[next].isLetterOrDigit()) {
+                val snapLimit = minOf(total, next + 12)
+                var scan = next
+                var snapped = false
+                while (scan < snapLimit) {
+                    val c = targetText[scan]
+                    if (c.isWhitespace() || !c.isLetterOrDigit()) {
+                        next = if (c == ' ') scan + 1 else scan
+                        snapped = true
+                        break
+                    }
+                    scan++
+                }
+                if (!snapped && snapLimit == total) {
+                    next = total
+                }
+            }
+        }
         if (next in 1 until total && Character.isHighSurrogate(targetText[next - 1])) {
             next += 1
         }

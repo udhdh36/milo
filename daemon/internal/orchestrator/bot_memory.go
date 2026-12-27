@@ -1457,6 +1457,7 @@ func (e *Engine) invokeLLMReflector(ctx context.Context, bot proto.BotContact, u
 	rctx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	res := providers.RunTurn(rctx, providers.TurnRequest{
+		BotID:         bot.ID,
 		Provider:      prov,
 		Model:         mod,
 		Permission:    "READ_ONLY",

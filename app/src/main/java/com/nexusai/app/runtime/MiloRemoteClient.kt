@@ -90,6 +90,7 @@ interface MiloSyncListener {
     fun onStandbySnapshotReceived(snapshot: WireSnapshotPayload) {}
     fun onStandbyStateChanged() {}
     fun onSyncCatchUpCompleted(serverId: String?) {}
+    fun onAutoConnectFailed(hostName: String?) {}
 }
 
 /**
@@ -462,7 +463,8 @@ object MiloRemoteClient {
     private val botChunkBuf = linkedMapOf<String, StringBuilder>()
 
     @Volatile
-    private var flushScheduled = false
+    private var pendingChunkFlush: Runnable? = null
+    private var bufferedRevision = 0L
 
     val isConnected: Boolean
         get() = connected.get()
@@ -494,6 +496,7 @@ object MiloRemoteClient {
             }
         }
         explicitSeeds = savedSeeds
+        MiloTailscaleManager.init(ctx)
         MiloHostDiscovery.startNsdDiscovery(ctx)
         registerNetworkCallback(ctx)
 
@@ -1135,11 +1138,14 @@ object MiloRemoteClient {
         val connectUrl = if (normalizedWs.contains("e2ee=")) normalizedWs else "${normalizedWs}${sep}e2ee=1"
         val openLatch = CountDownLatch(1)
         val upgLatch = CountDownLatch(1)
-        val exLatch = CountDownLatch(1)
+        val pendingReplyId = java.util.concurrent.atomic.AtomicReference<String>(
+            "m_pair_ex_${reqCounter.incrementAndGet()}",
+        )
+        val pendingReplyRef = java.util.concurrent.atomic.AtomicReference<JSONObject?>(null)
+        val pendingReplyLatch = java.util.concurrent.atomic.AtomicReference<CountDownLatch>(CountDownLatch(1))
         val upgRef = java.util.concurrent.atomic.AtomicReference<JSONObject?>(null)
-        val exRef = java.util.concurrent.atomic.AtomicReference<JSONObject?>(null)
         val upgId = "m_pair_upg_${reqCounter.incrementAndGet()}"
-        val exId = "m_pair_ex_${reqCounter.incrementAndGet()}"
+        val exId = pendingReplyId.get()
         val stS2c = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
         val stWin = java.util.concurrent.atomic.AtomicReference<CounterReplayWindow?>(null)
         val established = AtomicBoolean(false)
@@ -1169,19 +1175,19 @@ object MiloRemoteClient {
                         }
                     } else null
                     val env = if (plain != null) runCatching { JSONObject(String(plain, Charsets.UTF_8)) }.getOrNull() else null
-                    if (env != null && env.optString("id", "") == exId) {
-                        exRef.set(env)
-                        exLatch.countDown()
+                    if (env != null && env.optString("id", "") == pendingReplyId.get()) {
+                        pendingReplyRef.set(env)
+                        pendingReplyLatch.get().countDown()
                     } else if (env == null) {
                         ws.close()
-                        exLatch.countDown()
+                        pendingReplyLatch.get().countDown()
                     }
                 }
             },
             onClosed = {
                 openLatch.countDown()
                 upgLatch.countDown()
-                exLatch.countDown()
+                pendingReplyLatch.get().countDown()
             },
             onBinary = { pkt ->
                 if (established.get()) {
@@ -1193,20 +1199,20 @@ object MiloRemoteClient {
                         }
                     } else null
                     val env = if (plain != null) decodeBinaryEnvelopeJson(plain) else null
-                    if (env != null && env.optString("id", "") == exId) {
-                        exRef.set(env)
-                        exLatch.countDown()
+                    if (env != null && env.optString("id", "") == pendingReplyId.get()) {
+                        pendingReplyRef.set(env)
+                        pendingReplyLatch.get().countDown()
                     }
                 }
             },
         )
         ws.connect(connectTimeoutMs = 4500)
+        var c2s: ByteArray? = null
         try {
             if (!runCatching { openLatch.await(5000L, TimeUnit.MILLISECONDS) }.getOrDefault(false) || !ws.isOpen) {
                 return null
             }
             val kp = generateX25519KeyPairOrNull() ?: return null
-            val c2s: ByteArray
             val binEnv: Boolean
             try {
                 val ephemPubB64 = Base64.getEncoder().encodeToString(kp.pub32)
@@ -1252,7 +1258,27 @@ object MiloRemoteClient {
                 kp.priv32.fill(0)
             }
 
-            val exPlain = JSONObject().apply {
+            val c2sKey = c2s ?: return null
+            var sendSeq = 1L
+            fun callEncryptedPairRpc(reqId: String, payloadJson: String, timeoutMs: Long): JSONObject? {
+                val latch = CountDownLatch(1)
+                pendingReplyRef.set(null)
+                pendingReplyId.set(reqId)
+                pendingReplyLatch.set(latch)
+                val sealed = NativePhysicsEngine.sessionSealCounter(
+                    c2sKey,
+                    NativePhysicsEngine.DIR_CLIENT_TO_SERVER,
+                    sendSeq++,
+                    payloadJson.toByteArray(Charsets.UTF_8),
+                ) ?: return null
+                val sent = if (binEnv) ws.sendBinary(sealed) else ws.sendText("{\"e2ee2\":\"" + Base64.getEncoder().encodeToString(sealed) + "\"}")
+                if (!sent || !runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
+                    return null
+                }
+                return pendingReplyRef.get()
+            }
+
+            val exPayload = JSONObject().apply {
                 put("id", exId)
                 put("method", "pair.exchange")
                 put("params", JSONObject().apply {
@@ -1264,14 +1290,8 @@ object MiloRemoteClient {
                     put("deviceId", deviceId)
                     put("transport", transport.name)
                 })
-            }.toString().toByteArray(Charsets.UTF_8)
-            val sealed = NativePhysicsEngine.sessionSealCounter(c2s, NativePhysicsEngine.DIR_CLIENT_TO_SERVER, 1L, exPlain) ?: return null
-            val sent = if (binEnv) ws.sendBinary(sealed) else ws.sendText("{\"e2ee2\":\"" + Base64.getEncoder().encodeToString(sealed) + "\"}")
-            c2s.fill(0)
-            if (!sent || !runCatching { exLatch.await(6000L, TimeUnit.MILLISECONDS) }.getOrDefault(false)) {
-                return null
-            }
-            val exEnv = exRef.get() ?: return null
+            }.toString()
+            val exEnv = callEncryptedPairRpc(exId, exPayload, 6000L) ?: return null
             val res = exEnv.optJSONObject("result")
             if (res != null && res.optBoolean("pendingApproval", false)) {
                 val approvalCode = res.optString("approvalCode", "")
@@ -1279,10 +1299,52 @@ object MiloRemoteClient {
                 val srvId = res.optString("serverId", "")
                 val targetName = res.optString("hostName", fallbackHostName).ifBlank { L("电脑", "Computer") }
                 onPendingApproval?.let { cb -> postMain { cb(targetName) } }
-                val httpBase = MiloHostDiscovery.toHTTPBase(normalizedWs)
                 if (pollApprovalMs > 0L) {
-                    ws.close()
-                    return pollPairApprovalBlocking(httpBase, pendingDevId, approvalCode, normalizedWs, transport, pollApprovalMs)
+                    // Poll pair.status strictly inside the already-established Noise_NK-v2 E2EE WebSocket
+                    // so approvalCode and newly issued deviceToken never traverse cleartext HTTP on LAN.
+                    val deadline = System.currentTimeMillis() + pollApprovalMs
+                    while (System.currentTimeMillis() < deadline && ws.isOpen) {
+                        val stId = "m_pair_st_${reqCounter.incrementAndGet()}"
+                        val stPayload = JSONObject().apply {
+                            put("id", stId)
+                            put("method", "pair.status")
+                            put("params", JSONObject().apply {
+                                put("deviceId", pendingDevId)
+                                put("approvalCode", approvalCode)
+                            })
+                        }.toString()
+                        val stEnv = callEncryptedPairRpc(stId, stPayload, 4000L)
+                        if (stEnv != null) {
+                            val stRes = stEnv.optJSONObject("result")
+                            val status = stRes?.optString("status", "").orEmpty()
+                            if (status == "APPROVED" && stRes != null && stRes.optBoolean("ok", false)) {
+                                ws.close()
+                                return finalizeHttpPairSuccess(stRes, normalizedWs, transport)
+                            }
+                            if (status == "REVOKED") {
+                                ws.close()
+                                return PairExchangeResult(ok = false, error = L("电脑端已拒绝此连接请求", "Connection request declined by computer"))
+                            }
+                            if (!stEnv.optBoolean("ok", true) && canUseDirectHttpTransport(normalizedWs)) {
+                                // Legacy daemon without pair.status RPC: fallback only permitted on TLS/loopback.
+                                val httpBase = MiloHostDiscovery.toHTTPBase(normalizedWs)
+                                ws.close()
+                                return pollPairApprovalBlocking(httpBase, pendingDevId, approvalCode, normalizedWs, transport, maxOf(1000L, deadline - System.currentTimeMillis()))
+                            }
+                        }
+                        Thread.sleep(750L)
+                    }
+                    return PairExchangeResult(
+                        ok = false,
+                        hostId = srvId.ifBlank { pendingDevId },
+                        hostName = targetName,
+                        wsUrl = normalizedWs,
+                        serverId = srvId,
+                        pendingApproval = true,
+                        approvalCode = approvalCode,
+                        error = L("等待电脑端点击「允许」超时，请重试", "Timed out waiting for approval on computer. Please retry."),
+                        transport = transport,
+                    )
                 }
                 return PairExchangeResult(
                     ok = false,
@@ -1307,6 +1369,7 @@ object MiloRemoteClient {
             return finalizeHttpPairSuccess(res, normalizedWs, transport)
         } finally {
             ws.close()
+            c2s?.fill(0)
             stS2c.get()?.fill(0)
         }
     }
@@ -1587,6 +1650,12 @@ object MiloRemoteClient {
         persistPairedHostsList(listOf(record) + existing)
     }
 
+    // JVM tests have no main Looper. Serialize a UI action with incoming postMain callbacks.
+    internal fun <T> runOnInlineMainForTests(action: () -> T): T {
+        check(mainHandler == null)
+        return synchronized(inlineMainLock, action)
+    }
+
     internal fun clearInMemorySessionForTests() {
         memDeviceToken = null
         memPinnedPubKey = null
@@ -1750,11 +1819,17 @@ object MiloRemoteClient {
         if (target.tunnelUrl.isNotBlank()) add(target.tunnelUrl)
     }.filterNot { u -> isLoopbackWsUrl(u) && !MiloSshTunnelManager.isSshTunnelUrl(u) }.distinct()
 
+    internal fun lastAppliedRev(): Long = lastRev.get()
+
     /**
      * Attempts a synchronous < 1ms hot-swap to a pre-warmed E2EE standby connection for [idOrUrl].
      * Returns true iff promoted immediately (caller needs zero network wait); false if cold dial is needed.
      */
-    fun tryInstantSelectPairedHost(idOrUrl: String, requireFullSnapshot: Boolean = false): Boolean {
+    fun tryInstantSelectPairedHost(
+        idOrUrl: String,
+        requireFullSnapshot: Boolean = false,
+        expectedRev: Long? = null,
+    ): Boolean {
         val target = getSavedPairedHosts().firstOrNull {
             it.id == idOrUrl || it.serverId == idOrUrl || it.wsUrl == idOrUrl
         } ?: return false
@@ -1765,8 +1840,11 @@ object MiloRemoteClient {
         if (connected.get() && activeServerId == targetSid && socket?.isOpen == true) {
             hostSwitchGeneration.incrementAndGet()
             preferredServerId = targetSid
-            lastHotSwapNeedsSync = requireFullSnapshot
-            if (requireFullSnapshot) {
+            val revMismatch = expectedRev != null && expectedRev > 0L && lastRev.get() != expectedRev
+            val effectiveRequireFull = requireFullSnapshot || revMismatch
+            lastHotSwapNeedsSync = effectiveRequireFull
+            if (effectiveRequireFull) {
+                lastRev.set(0L)
                 fireRPC(
                     "hello",
                     JSONObject().apply {
@@ -1842,10 +1920,13 @@ object MiloRemoteClient {
         }
         drainOutboundQueue()
         LiveBrowserManager.onTransportReconnected()
-        lastHotSwapNeedsSync = requireFullSnapshot || promoted.hasPendingDeltas
-        // Send a single catch-up hello: full snapshot when caller has no local cache,
+        val revMismatch = expectedRev != null && expectedRev > 0L && promoted.lastRev.get() != expectedRev
+        val effectiveRequireFull = requireFullSnapshot || revMismatch
+        lastHotSwapNeedsSync = effectiveRequireFull || promoted.hasPendingDeltas
+        // Send a single catch-up hello: full snapshot when caller has no local cache or rev disagrees,
         // or incremental catch-up when background deltas happened while parked.
-        if (requireFullSnapshot) {
+        if (effectiveRequireFull) {
+            lastRev.set(0L)
             fireRPC(
                 "hello",
                 JSONObject().apply {
@@ -1868,15 +1949,19 @@ object MiloRemoteClient {
         return true
     }
 
-    fun selectPairedHost(idOrUrl: String): Boolean {
-        if (tryInstantSelectPairedHost(idOrUrl)) return true
+    fun selectPairedHost(idOrUrl: String, forceFullSnapshot: Boolean = false): Boolean {
+        if (tryInstantSelectPairedHost(idOrUrl, requireFullSnapshot = forceFullSnapshot)) return true
         val target = getSavedPairedHosts().firstOrNull {
             it.id == idOrUrl || it.serverId == idOrUrl || it.wsUrl == idOrUrl
         } ?: return false
-        return reconnectSavedHost(target.id)
+        return reconnectSavedHost(target.id, forceFullSnapshot = forceFullSnapshot)
     }
 
-    fun reconnectSavedHost(idOrServerId: String? = null, forceRelay: Boolean = false): Boolean {
+    fun reconnectSavedHost(
+        idOrServerId: String? = null,
+        forceRelay: Boolean = false,
+        forceFullSnapshot: Boolean = false,
+    ): Boolean {
         val hosts = getSavedPairedHosts()
         val target = if (idOrServerId.isNullOrBlank()) {
             hosts.firstOrNull()
@@ -1884,7 +1969,7 @@ object MiloRemoteClient {
             hosts.firstOrNull { it.id == idOrServerId || it.serverId == idOrServerId || it.wsUrl == idOrServerId }
         } ?: return false
 
-        if (!forceRelay && tryInstantSelectPairedHost(target.serverId.ifBlank { target.id })) {
+        if (!forceRelay && tryInstantSelectPairedHost(target.serverId.ifBlank { target.id }, requireFullSnapshot = forceFullSnapshot)) {
             return true
         }
 
@@ -1895,6 +1980,9 @@ object MiloRemoteClient {
             if (target.deviceToken.isNotBlank()) saveDeviceToken(target.deviceToken)
             savePinnedPubKey(target.hostPubKey.ifBlank { null })
             started.set(true)
+            if (forceFullSnapshot) {
+                lastRev.set(0L)
+            }
 
             val shouldParkExisting = !forceRelay && activeServerId != null && activeServerId != target.serverId
             if (activeServerId != null && activeServerId != target.serverId) {
@@ -2430,6 +2518,21 @@ object MiloRemoteClient {
     }
 
     /**
+     * Lazy fire-and-forget RPC overload that executes [buildParams] off the Android UI thread on
+     * [rpcWriteExecutor] so large `session.upsert` payloads (hundreds of processSteps / messages)
+     * never stall main-thread taps or animations.
+     */
+    fun fireRPC(method: String, buildParams: () -> JSONObject) {
+        val targetServer = activeServerId
+        rpcWriteExecutor.execute {
+            val params = buildParams()
+            if (!connected.get() || !sendRPCNoWait(method, params)) {
+                outboundQueue.add(Triple(targetServer, method, params))
+            }
+        }
+    }
+
+    /**
      * Sends a lightweight ephemeral RPC (such as browser screencast ack or live touch input)
      * strictly when connected, never enqueueing stale interactive events into offline outboundQueue.
      */
@@ -2578,9 +2681,13 @@ object MiloRemoteClient {
                         Thread.sleep(2000L)
                         continue
                     }
+                    val savedHosts = getSavedPairedHosts()
+                    val preferredTarget = preferredServerId?.takeIf { it.isNotBlank() }?.let { pid ->
+                        savedHosts.firstOrNull { it.serverId == pid || it.id == pid }
+                    } ?: savedHosts.firstOrNull()
                     val combined = buildList {
                         addAll(explicitSeeds)
-                        getSavedPairedHosts().forEach { h ->
+                        savedHosts.forEach { h ->
                             addAll(h.endpoints)
                             addAll(h.tailscaleEndpoints)
                             if (h.tunnelUrl.isNotBlank()) add(h.tunnelUrl)
@@ -2615,10 +2722,20 @@ object MiloRemoteClient {
                         )
                         backoffMs = 1000L
                         Thread.sleep(3000L)
+                        if (started.get() && !connected.get() && !handshaking.get() && manualConnectInFlight.get() == 0 && preferredTarget != null) {
+                            val failName = matchedRec?.name?.takeIf { it.isNotBlank() } ?: preferredTarget.name
+                            postMain { listener?.onAutoConnectFailed(failName) }
+                        }
                     } else if (reconnectSavedHost(idOrServerId = preferredServerId, forceRelay = true)) {
                         backoffMs = 1500L
                         Thread.sleep(4000L)
+                        if (started.get() && !connected.get() && !handshaking.get() && manualConnectInFlight.get() == 0 && preferredTarget != null) {
+                            postMain { listener?.onAutoConnectFailed(preferredTarget.name) }
+                        }
                     } else {
+                        if (started.get() && !connected.get() && !handshaking.get() && manualConnectInFlight.get() == 0 && preferredTarget != null) {
+                            postMain { listener?.onAutoConnectFailed(preferredTarget.name) }
+                        }
                         Thread.sleep(backoffMs)
                         backoffMs = (backoffMs * 2L).coerceAtMost(8000L)
                     }
@@ -3224,10 +3341,16 @@ object MiloRemoteClient {
                     val proto = res?.optString("protocol", "") ?: ""
                     val serverNonce = res?.optString("serverNonce", "") ?: ""
                     val binEnvelopes = res?.optBoolean("binaryEnvelopes", false) == true
+                    val daemonTransport = res?.optString("transport", "")?.trim()?.uppercase().orEmpty()
                     // Reject silent nk-v2 -> v1 downgrade, missing serverNonce, and empty host keys.
                     if (!proto.equals("nk-v2", ignoreCase = true) || hostPubB64.isBlank() || serverId.isBlank() || serverNonce.isBlank()) {
                         if (socket === ws) ws.close()
                         return
+                    }
+                    if (daemonTransport == "TAILSCALE" && activeTransportKind == TransportKind.LAN) {
+                        activeTransportKind = TransportKind.TAILSCALE
+                    } else if (daemonTransport == "TUNNEL" && activeTransportKind == TransportKind.LAN) {
+                        activeTransportKind = TransportKind.TUNNEL
                     }
                     if (expectedTargetServerId.isNotBlank() && expectedTargetServerId != serverId) {
                         onDirectConnectDone?.let { cb ->
@@ -3627,6 +3750,7 @@ object MiloRemoteClient {
                         }
                     }
                 }
+                flushChunksNowSync()
                 val batchSid = activeServerId
                 val batchUrl = activeWsUrl
                 val firstConn = !connected.getAndSet(true)
@@ -3648,6 +3772,7 @@ object MiloRemoteClient {
             }
 
             "notify" -> {
+                flushChunksNowSync()
                 val n = env.optJSONObject("notify") ?: return
                 val tsMs = env.optLong("timestampMs", 0L).takeIf { it > 0L } ?: System.currentTimeMillis()
                 val event = WireNotifyEvent(
@@ -3767,11 +3892,12 @@ object MiloRemoteClient {
             }
         }
 
-        // Coalesce high-rate token chunks into 24ms frames
-        if (delta.kind == "thinkingChunk" && delta.sessionId != null && delta.messageId != null && !delta.textAppend.isNullOrEmpty()) {
+        // Coalesce high-rate token chunks into 12ms frames
+        if (delta.kind == "thinkingChunk" && delta.sessionId != null && delta.messageId != null && delta.textReplace == null && !delta.textAppend.isNullOrEmpty()) {
             synchronized(chunkLock) {
                 val key = delta.sessionId to delta.messageId
                 sessionThinkingBuf.getOrPut(key) { StringBuilder() }.append(delta.textAppend)
+                bufferedRevision = delta.rev
                 scheduleChunkFlushLocked()
             }
             return true
@@ -3780,14 +3906,16 @@ object MiloRemoteClient {
             synchronized(chunkLock) {
                 val key = delta.sessionId to delta.messageId
                 sessionChunkBuf.getOrPut(key) { StringBuilder() }.append(delta.textAppend)
+                bufferedRevision = delta.rev
                 scheduleChunkFlushLocked()
             }
             return true
         }
-        if (delta.kind == "botThinkingChunk" && delta.botConvId != null && delta.bubbleId != null && !delta.textAppend.isNullOrEmpty()) {
+        if (delta.kind == "botThinkingChunk" && delta.botConvId != null && delta.bubbleId != null && delta.textReplace == null && !delta.textAppend.isNullOrEmpty()) {
             synchronized(chunkLock) {
                 val key = "${delta.botConvId}\u0000${delta.topicId.orEmpty()}\u0000${delta.sideChatId.orEmpty()}\u0000${delta.bubbleId}"
                 botThinkingBuf.getOrPut(key) { StringBuilder() }.append(delta.textAppend)
+                bufferedRevision = delta.rev
                 scheduleChunkFlushLocked()
             }
             return true
@@ -3796,6 +3924,7 @@ object MiloRemoteClient {
             synchronized(chunkLock) {
                 val key = "${delta.botConvId}\u0000${delta.topicId.orEmpty()}\u0000${delta.sideChatId.orEmpty()}\u0000${delta.bubbleId}"
                 botChunkBuf.getOrPut(key) { StringBuilder() }.append(delta.textAppend)
+                bufferedRevision = delta.rev
                 scheduleChunkFlushLocked()
             }
             return true
@@ -3803,13 +3932,20 @@ object MiloRemoteClient {
 
         // Flush any buffered text chunks first so final messages stay in strict causal order
         flushChunksNowSync()
-        postMain { listener?.onDeltaReceived(delta) }
+        val serverId = activeServerId
+        postMain {
+            if (serverId != activeServerId) return@postMain
+            listener?.onDeltaReceived(delta)
+        }
         return true
     }
 
+    @Volatile private var lastChunkFlushElapsedMs: Long = 0L
+
     private fun clearChunkBuffers() {
         synchronized(chunkLock) {
-            flushScheduled = false
+            pendingChunkFlush = null
+            lastChunkFlushElapsedMs = 0L
             sessionThinkingBuf.clear()
             sessionChunkBuf.clear()
             botThinkingBuf.clear()
@@ -3818,23 +3954,38 @@ object MiloRemoteClient {
     }
 
     private fun scheduleChunkFlushLocked() {
-        if (flushScheduled) return
-        flushScheduled = true
+        if (pendingChunkFlush != null) return
         val h = mainHandler
-        if (h != null) {
-            h.postDelayed({ flushChunksNowSync() }, 24L)
-        } else {
+        if (h == null) {
             flushChunksNowSync()
+            return
+        }
+        // A timer invalidated by a snapshot or a final event must not drain a later batch.
+        val task = object : Runnable {
+            override fun run() = flushChunksNowSync(this)
+        }
+        pendingChunkFlush = task
+        val nowMs = System.nanoTime() / 1_000_000L
+        if (lastChunkFlushElapsedMs == 0L || nowMs - lastChunkFlushElapsedMs >= 12L) {
+            h.post(task)
+        } else {
+            h.postDelayed(task, 12L)
         }
     }
 
-    private fun flushChunksNowSync() {
+    private fun flushChunksNowSync(expected: Runnable? = null) {
+        val batchRev: Long
+        val serverId: String?
         val thinkingBatches: List<Pair<Pair<String, String>, String>>
         val sessBatches: List<Pair<Pair<String, String>, String>>
         val botThinkBatches: List<Pair<String, String>>
         val botBatches: List<Pair<String, String>>
         synchronized(chunkLock) {
-            flushScheduled = false
+            if (expected != null && pendingChunkFlush !== expected) return
+            pendingChunkFlush = null
+            batchRev = bufferedRevision
+            serverId = activeServerId
+            lastChunkFlushElapsedMs = System.nanoTime() / 1_000_000L
             thinkingBatches = sessionThinkingBuf.entries.map { it.key to it.value.toString() }
             sessionThinkingBuf.clear()
             sessBatches = sessionChunkBuf.entries.map { it.key to it.value.toString() }
@@ -3846,10 +3997,11 @@ object MiloRemoteClient {
         }
         if (thinkingBatches.isEmpty() && sessBatches.isEmpty() && botThinkBatches.isEmpty() && botBatches.isEmpty()) return
         postMain {
+            if (serverId != activeServerId) return@postMain
             thinkingBatches.forEach { (k, text) ->
                 listener?.onDeltaReceived(
                     WireDeltaPayload(
-                        rev = lastRev.get(),
+                        rev = batchRev,
                         kind = "thinkingChunk",
                         session = null,
                         sessions = emptyList(),
@@ -3880,7 +4032,7 @@ object MiloRemoteClient {
             sessBatches.forEach { (k, text) ->
                 listener?.onDeltaReceived(
                     WireDeltaPayload(
-                        rev = lastRev.get(),
+                        rev = batchRev,
                         kind = "messageChunk",
                         session = null,
                         sessions = emptyList(),
@@ -3916,7 +4068,7 @@ object MiloRemoteClient {
                 val bId = parts.getOrElse(3) { "" }
                 listener?.onDeltaReceived(
                     WireDeltaPayload(
-                        rev = lastRev.get(),
+                        rev = batchRev,
                         kind = "botThinkingChunk",
                         session = null,
                         sessions = emptyList(),
@@ -3952,7 +4104,7 @@ object MiloRemoteClient {
                 val bId = parts.getOrElse(3) { "" }
                 listener?.onDeltaReceived(
                     WireDeltaPayload(
-                        rev = lastRev.get(),
+                        rev = batchRev,
                         kind = "botBubbleChunk",
                         session = null,
                         sessions = emptyList(),
@@ -4161,8 +4313,13 @@ object MiloRemoteClient {
         return MiloHostDiscovery.isLoopbackHost(host)
     }
 
-    private fun canUseDirectHttpTransport(wsUrl: String): Boolean =
-        wsUrl.startsWith("wss://", ignoreCase = true) || isLoopbackWsUrl(wsUrl)
+    private fun canUseDirectHttpTransport(wsUrl: String): Boolean {
+        val host = runCatching { URL(MiloHostDiscovery.toHTTPBase(wsUrl)).host }.getOrNull().orEmpty()
+        if (host.isNotEmpty() && MiloTailscaleManager.shouldRouteThroughBuiltIn(host)) {
+            return false
+        }
+        return wsUrl.startsWith("wss://", ignoreCase = true) || isLoopbackWsUrl(wsUrl)
+    }
 
     private fun buildAuthHeaders(wsUrl: String, explicitToken: String? = null): Map<String, String> {
         // Never leak host Bearer tokens in cleartext HTTP WS upgrade headers over Relay or non-loopback ws://.
@@ -4577,9 +4734,9 @@ object MiloRemoteClient {
                             }
                             out.write(buf, 0, n)
                             val now = System.currentTimeMillis()
-                            if (now - lastReportMs >= 80L || (totalHint > 0L && totalSent >= totalHint)) {
+                            if (now - lastReportMs >= 80L || (totalHint > 0L && totalSent == totalHint)) {
                                 lastReportMs = now
-                                onProgress?.invoke(totalSent, maxOf(totalHint, totalSent))
+                                onProgress?.invoke(totalSent, totalHint)
                             }
                         }
                         if (!cancelled && terminalFailure == null) {
@@ -4628,114 +4785,105 @@ object MiloRemoteClient {
 
         val chunkSource = openAttachmentInputStream(context, raw)
             ?: return UploadAttachmentOutcome.Failure(L("无法读取附件或文件超过 512 MB 限制", "Cannot read attachment or file exceeds 512 MB limit"))
-        val totalHint = chunkSource.second.takeIf { it > 0L } ?: (att.sizeBytes ?: 0L)
-        return chunkSource.first.use { inp ->
-            val buf = ByteArray(WS_UPLOAD_CHUNK_BYTES)
-            var offset = 0L
-            var pendingBuf: ByteArray? = null
-            var pendingLen = 0
-            while (true) {
-                if (cancelFlag.get()) {
-                    abortAttachmentUploadAsync(uploadId)
-                    return@use UploadAttachmentOutcome.Cancelled
-                }
-                val curBuf: ByteArray
-                val curLen: Int
-                if (pendingBuf != null) {
-                    curBuf = pendingBuf
-                    curLen = pendingLen
-                    pendingBuf = null
-                    pendingLen = 0
-                } else {
-                    curBuf = buf
-                    var filled = 0
-                    while (filled < curBuf.size) {
-                        val r = inp.read(curBuf, filled, curBuf.size - filled)
-                        if (r <= 0) break
-                        filled += r
-                    }
-                    curLen = filled
-                }
-
-                val nextBuf = ByteArray(WS_UPLOAD_CHUNK_BYTES)
-                var nextLen = 0
-                if (curLen > 0) {
-                    while (nextLen < nextBuf.size) {
-                        val r = inp.read(nextBuf, nextLen, nextBuf.size - nextLen)
-                        if (r <= 0) break
-                        nextLen += r
-                    }
-                }
-                val eof = nextLen == 0
-                if (offset + curLen > MAX_ATTACHMENT_BYTES) {
-                    abortAttachmentUploadAsync(uploadId)
-                    return@use UploadAttachmentOutcome.Failure(L("附件超过 512 MB 大小上限", "Attachment exceeds 512 MB limit"))
-                }
-                if (cancelFlag.get()) {
-                    abortAttachmentUploadAsync(uploadId)
-                    return@use UploadAttachmentOutcome.Cancelled
-                }
-                val slice = if (curLen == curBuf.size) curBuf else curBuf.copyOf(curLen)
-                val b64 = Base64.getEncoder().encodeToString(slice)
-                val resp = callRPCBlocking(
-                    "attachment.uploadChunk",
-                    JSONObject().apply {
-                        put("uploadId", uploadId)
-                        put("name", att.name)
-                        put("kind", att.kind.name)
-                        put("offset", offset)
-                        put("dataBase64", b64)
-                        put("eof", eof)
-                    },
-                    45000L,
-                )
-                if (cancelFlag.get()) {
-                    abortAttachmentUploadAsync(uploadId)
-                    return@use UploadAttachmentOutcome.Cancelled
-                }
-                if (resp == null) {
-                    abortAttachmentUploadAsync(uploadId)
-                    return@use UploadAttachmentOutcome.Failure(L("上传超时或连接已断开", "Upload timed out or connection lost"))
-                }
-                if (!resp.optBoolean("ok", false)) {
-                    abortAttachmentUploadAsync(uploadId)
-                    val err = resp.optString("error", "").trim().ifEmpty { L("宿主机拒绝接收附件", "Host rejected attachment") }
-                    return@use UploadAttachmentOutcome.Failure(err)
-                }
-                val res = resp.optJSONObject("result")
-                    ?: return@use UploadAttachmentOutcome.Failure(L("宿主机返回格式异常", "Malformed response from host"))
-                val nextOffset = offset + curLen
-                onProgress?.invoke(nextOffset, maxOf(totalHint, nextOffset))
-                if (eof || res.optBoolean("done", false)) {
-                    val lp = res.optString("localPath", "")
-                    if (lp.isBlank()) return@use UploadAttachmentOutcome.Failure(L("宿主机未返回附件路径", "Host did not return attachment path"))
-                    val fn = res.optString("fileName", att.name)
-                    val finalSize = res.optLong("sizeBytes", nextOffset)
-                    onProgress?.invoke(finalSize, finalSize)
-                    return@use UploadAttachmentOutcome.Success(
-                        UploadedAttachmentInfo(
-                            fileName = fn,
-                            localPath = lp,
-                            downloadPath = res.optString("downloadPath", "/v1/attachments/$fn"),
-                            sizeBytes = finalSize,
-                            mimeType = res.optString("mimeType", att.mimeType.orEmpty()),
-                        ),
-                    )
-                }
-                offset = nextOffset
-                if (!eof) {
-                    pendingBuf = nextBuf
-                    pendingLen = nextLen
-                } else {
-                    return@use UploadAttachmentOutcome.Failure(L("上传提前结束", "Upload ended prematurely"))
-                }
-            }
-            @Suppress("UNREACHABLE_CODE")
-            UploadAttachmentOutcome.Failure(L("上传中断", "Upload interrupted"))
+        return uploadChunks(chunkSource.first, chunkSource.second, att, cancelFlag, onProgress,
+            abort = { abortAttachmentUploadAsync(uploadId) },
+        ) { offset, b64, eof ->
+            callRPCBlocking(
+                "attachment.uploadChunk",
+                JSONObject().apply {
+                    put("uploadId", uploadId)
+                    put("name", att.name)
+                    put("kind", att.kind.name)
+                    put("offset", offset)
+                    put("dataBase64", b64)
+                    put("eof", eof)
+                },
+                45000L,
+            )
         }
     }
 
-    /** Streams a local attachment to the connected daemon over HTTP, falling back to chunked WS RPC. */
+    internal fun uploadChunks(
+        source: InputStream,
+        length: Long,
+        att: ComposerAttachment,
+        cancelFlag: AtomicBoolean,
+        onProgress: ((Long, Long) -> Unit)?,
+        abort: () -> Unit,
+        send: (Long, String, Boolean) -> JSONObject?,
+    ): UploadAttachmentOutcome {
+        var started = false
+        var completed = false
+        try {
+            source.use { input ->
+                val totalHint = if (length >= 0) length else att.sizeBytes ?: 0L
+                // One byte of lookahead distinguishes an exact chunk boundary from EOF.
+                val buffer = ByteArray(WS_UPLOAD_CHUNK_BYTES)
+                var carry = -1
+                var offset = 0L
+                while (true) {
+                    if (cancelFlag.get()) return UploadAttachmentOutcome.Cancelled
+                    var count = 0
+                    if (carry >= 0) buffer[count++] = carry.toByte()
+                    while (count < buffer.size) {
+                        if (cancelFlag.get()) return UploadAttachmentOutcome.Cancelled
+                        val n = input.read(buffer, count, buffer.size - count)
+                        if (n < 0) break
+                        if (n == 0) throw java.io.IOException("No read progress")
+                        count += n
+                    }
+                    if (cancelFlag.get()) return UploadAttachmentOutcome.Cancelled
+                    carry = if (count == buffer.size) input.read() else -1
+                    val eof = carry < 0
+                    val next = offset + count
+                    if (next > MAX_ATTACHMENT_BYTES || (!eof && next == MAX_ATTACHMENT_BYTES)) {
+                        return UploadAttachmentOutcome.Failure(L("附件超过 512 MB 大小上限", "Attachment exceeds 512 MB limit"))
+                    }
+                    if (length >= 0 && (next > length || eof != (next == length))) {
+                        return UploadAttachmentOutcome.Failure(L("附件大小已变化，请重新选择", "Attachment size changed. Select it again."))
+                    }
+                    if (count == 0) return UploadAttachmentOutcome.Failure(L("附件为空", "Empty attachment"))
+                    if (cancelFlag.get()) return UploadAttachmentOutcome.Cancelled
+                    val bytes = if (count == buffer.size) buffer else buffer.copyOf(count)
+                    started = true
+                    val resp = send(offset, Base64.getEncoder().encodeToString(bytes), eof)
+                    if (cancelFlag.get()) return UploadAttachmentOutcome.Cancelled
+                    if (resp == null) return UploadAttachmentOutcome.Failure(L("上传超时或连接已断开", "Upload timed out or connection lost"))
+                    if (!resp.optBoolean("ok", false)) {
+                        val err = resp.optString("error", "").trim().ifEmpty { L("宿主机拒绝接收附件", "Host rejected attachment") }
+                        return UploadAttachmentOutcome.Failure(err)
+                    }
+                    val res = resp.optJSONObject("result")
+                    if (res == null || !res.optBoolean("ok", true) ||
+                        res.optBoolean("done", eof) != eof || res.optLong("sizeBytes", next) != next) {
+                        return UploadAttachmentOutcome.Failure(L("宿主机返回格式异常", "Malformed response from host"))
+                    }
+                    offset = next
+                    if (eof) {
+                        val lp = res.optString("localPath", "")
+                        if (lp.isBlank()) return UploadAttachmentOutcome.Failure(L("宿主机未返回附件路径", "Host did not return attachment path"))
+                        val fn = res.optString("fileName", att.name)
+                        completed = true
+                        onProgress?.invoke(next, next)
+                        return UploadAttachmentOutcome.Success(UploadedAttachmentInfo(
+                            fileName = fn,
+                            localPath = lp,
+                            downloadPath = res.optString("downloadPath", "/v1/attachments/$fn"),
+                            sizeBytes = next,
+                            mimeType = res.optString("mimeType", att.mimeType.orEmpty()),
+                        ))
+                    }
+                    onProgress?.invoke(next, totalHint)
+                }
+            }
+        } catch (_: Exception) {
+            if (cancelFlag.get()) return UploadAttachmentOutcome.Cancelled
+            return UploadAttachmentOutcome.Failure(L("附件传输中断，请重试", "Attachment transfer interrupted. Please retry."))
+        } finally {
+            if (started && !completed) abort()
+        }
+    }
+
     fun uploadAttachmentBlocking(context: Context, att: ComposerAttachment): UploadedAttachmentInfo? =
         (uploadAttachmentWithProgress(context, att) as? UploadAttachmentOutcome.Success)?.info
 

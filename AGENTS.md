@@ -38,3 +38,16 @@
 2. **[QUALITY_STANDARD.md](QUALITY_STANDARD.md)**、**[DESIGN_SYSTEM.md](DESIGN_SYSTEM.md)**：全栈质量门禁和双主题界面规范。
 
 如果你的修改和 `REVIEW_FIXES.md` 有冲突，先停下来向用户说明，不要直接改。
+
+---
+
+## 死规矩三：严禁擅自修改顶部遮罩（零例外，除非用户明确要求）
+
+**顶部遮罩是严格冻结的视觉基线，任何情况下都绝对禁止修改，除非用户在当前请求中明确要求修改顶部遮罩**：
+
+- **冻结范围（全端）**：
+  - Android：`app/src/main/java/com/nexusai/app/core/UiKit.kt` 中的 `computeTopAtmosphericAlpha`、`buildTopAtmosphericGradientStops`；`app/src/main/java/com/nexusai/app/ui/chat/SessionTabView.kt` 中的 `TopFadeScrimView`（AGSL 着色器、渐变公式 `pow(sin((1 - t) * π/2), 2.35)`、`topSolidPx`、`maxAlpha` 及各页面 `topScrimView`/`topScrim`/`drawerTopScrimView` 的高度、透明度与调用参数）。
+  - iOS：`ios/Sources/MiloCore/Views/Components/MobileChromeComponents.swift` 中的 `MiloTopFadeScrim` 与同源顶部渐变算法。
+  - macOS / Linux 对应顶栏渐隐遮罩。
+- **严禁行为**：不得以"审美优化"、"防止顶栏按钮透字"、"提高对比度"、"增加实色保护段（如 `protectChatHeader` / `t*t*t`）"或任何未获用户点名的理由修改顶部遮罩的数学曲线、着色器、透明度、高度或调用参数。
+- **测试锁定**：`app/src/test/java/com/nexusai/app/VisualPolishTest.kt`（`topFadeScrimKeepsOriginalOpticalCurveLocked`）与 `app/src/test/java/com/nexusai/app/AppStoreAndPhysicsTest.kt` 锁定原光学曲线，严禁删除或放宽。

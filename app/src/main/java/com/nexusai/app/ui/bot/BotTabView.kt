@@ -39,6 +39,7 @@ import com.nexusai.app.core.BotAvatarMood
 import com.nexusai.app.core.BotAvatarMotionEngine
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.setMiloLongClickListener
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.LiquidGlassLinearLayout
@@ -49,9 +50,14 @@ import com.nexusai.app.core.MiloTypography
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.PinyinIndexer
 import com.nexusai.app.core.applyLiquidGlass
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
+import com.nexusai.app.core.clearPressSelectionImmediate
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
+import com.nexusai.app.core.fadeOutPressSelection
+import com.nexusai.app.core.latchPressSelection
+import com.nexusai.app.core.setPressSelectionFraction
 import com.nexusai.app.core.fontMedium
 import com.nexusai.app.core.fontRegular
 import com.nexusai.app.core.fontSemibold
@@ -131,7 +137,63 @@ class BotTabView(
     private var pagerLayersActive = false
     private var topSafeInsetPx = 0
     private var bottomSafeInsetPx = 0
+    private var latchedConvId: String? = null
+    private var latchedContactId: String? = null
     var onPageBackgroundChanged: ((Int) -> Unit)? = null
+
+    fun setLatchedSelectionProgress(fraction: Float) {
+        if (latchedConvId != null) {
+            for (i in 0 until msgRecycler.childCount) {
+                val child = msgRecycler.getChildAt(i)
+                val dr = child?.foreground as? com.nexusai.app.core.MiloPressRippleDrawable
+                if (dr != null && (dr.isSelectionActive || fraction > 0.004f)) {
+                    val holder = msgRecycler.getChildViewHolder(child)
+                    if (holder is MessagesFeedAdapter.ConvHolder && holder.boundConvId == latchedConvId) {
+                        child.setPressSelectionFraction(fraction)
+                    }
+                }
+            }
+        }
+        if (latchedContactId != null) {
+            for (i in 0 until contactsRecycler.childCount) {
+                val child = contactsRecycler.getChildAt(i)
+                val holder = child?.let { contactsRecycler.getChildViewHolder(it) }
+                val matches = when (holder) {
+                    is ContactsAdapter.ContactRowHolder -> holder.boundContactKey == latchedContactId
+                    is ContactsAdapter.ActionEntryHolder -> holder.boundActionKey == latchedContactId
+                    else -> false
+                }
+                if (matches) {
+                    child.setPressSelectionFraction(fraction)
+                }
+            }
+        }
+    }
+
+    fun clearLatchedSelection() {
+        latchedConvId = null
+        latchedContactId = null
+        for (i in 0 until msgRecycler.childCount) {
+            msgRecycler.getChildAt(i)?.clearPressSelectionImmediate()
+        }
+        for (i in 0 until contactsRecycler.childCount) {
+            contactsRecycler.getChildAt(i)?.clearPressSelectionImmediate()
+        }
+    }
+
+    fun fadeOutLatchedSelection(
+        durationMs: Long = MiloMotion.SELECTION_FADE_OUT_MS,
+        startDelayMs: Long = 0L,
+    ) {
+        latchedConvId = null
+        latchedContactId = null
+        for (i in 0 until msgRecycler.childCount) {
+            msgRecycler.getChildAt(i)?.fadeOutPressSelection(durationMs, startDelayMs)
+        }
+        for (i in 0 until contactsRecycler.childCount) {
+            contactsRecycler.getChildAt(i)?.fadeOutPressSelection(durationMs, startDelayMs)
+        }
+    }
     var onDarkShelfVisibilityChanged: (() -> Unit)? = null
     var onSearchExpandedChanged: ((Boolean) -> Unit)? = null
     val isDarkShelfOpen: Boolean get() = pullRevealLayout.isDarkShelfVisible
@@ -528,6 +590,7 @@ class BotTabView(
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(11f), dp(10.5f), dp(11f), dp(10.5f))
                     background = roundedBg(Color.TRANSPARENT, dpF(12f))
+                    applyPressFeedback(p, cornerRadiusDp = 12f)
                     setOnClickListener {
                         dismiss()
                         onTap()
@@ -589,6 +652,7 @@ class BotTabView(
                         setTextColor(if (isSel) p.bgSurface else p.textSecondary)
                         setPadding(dp(6f), dp(5f), dp(6f), dp(5f))
                         background = roundedBg(if (isSel) p.textPrimary else p.bgElevated, dpF(10f))
+                        applyPressFeedback(p, cornerRadiusDp = 10f, onDarkSurface = isSel && !p.isDark)
                         setOnClickListener {
                             AppStore.selectBotSubTab(BotSubTab.MESSAGES)
                             AppStore.setBotListFilter(f)
@@ -803,6 +867,10 @@ class BotTabView(
                 ((frameTimeNanos - listAvatarLastNanos) / 1_000_000_000.0).toFloat().coerceIn(0.001f, 0.06f)
             }
             listAvatarLastNanos = frameTimeNanos
+            val isActivelyScrollingOrSwiping = isDraggingPager
+                || pagerSpring.isRunning
+                || msgRecycler.scrollState != RecyclerView.SCROLL_STATE_IDLE
+                || contactsRecycler.scrollState != RecyclerView.SCROLL_STATE_IDLE
             var anyStepped = false
             val iter = animatedListAvatars.entries.iterator()
             while (iter.hasNext()) {
@@ -812,8 +880,14 @@ class BotTabView(
                     continue
                 }
                 if (iv.isAttachedToWindow && iv.isShown && dr.isAnimating) {
-                    dr.stepFrame(dtSec)
-                    anyStepped = true
+                    if (isActivelyScrollingOrSwiping && dr.mood == BotAvatarMood.ALIVE_IDLE) {
+                        // Keep callback alive so passive idle resumes immediately once scroll/fling settles,
+                        // while skipping per-frame Drawable invalidations during 120Hz list motion.
+                        anyStepped = true
+                    } else {
+                        dr.stepFrame(dtSec)
+                        anyStepped = true
+                    }
                 }
             }
             if (!anyStepped) {
@@ -1284,6 +1358,7 @@ class BotTabView(
                 typeface = fontMedium
                 setTextColor(0x99FFFFFF.toInt())
                 setPadding(dp(10f), dp(4f), dp(10f), dp(4f))
+                applyPressFeedback(p, cornerRadiusDp = 10f, onDarkSurface = true)
                 setOnClickListener { pullRevealLayout.close(true) }
             },
         )
@@ -1305,6 +1380,7 @@ class BotTabView(
                         gravity = Gravity.CENTER
                         layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
                         setPadding(dp(4f), dp(6f), dp(4f), dp(8f))
+                        applyPressFeedback(p, cornerRadiusDp = 14f, onDarkSurface = true)
                         setOnClickListener {
                             pullRevealLayout.close(true)
                             onLaunchMiniProgram(mp)
@@ -1481,6 +1557,7 @@ class BotTabView(
                 labelView.setTextColor(p.textMuted)
                 resetView.text = L("显示全部", "Show All")
                 resetView.setTextColor(p.accent)
+                resetView.applyPressFeedback(p, cornerRadiusDp = 8f)
             }
         }
 
@@ -1515,6 +1592,7 @@ class BotTabView(
         }
 
         inner class ConvHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+            var boundConvId: String? = null
             private val rowMain = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -1579,12 +1657,20 @@ class BotTabView(
             }
 
             fun bind(conv: BotConversation, isLast: Boolean, displayTime: String) {
+                boundConvId = conv.id
                 val p = AppStore.palette
-                val bot = AppStore.botById(conv.botId) ?: AppStore.bots.firstOrNull()
-                if (conv.kind != BotConvKind.GROUP && bot == null) return
+                // A conversation delta may arrive before its contact. Always clear
+                // the recycled row and only bind an avatar for the actual owner.
+                val bot = AppStore.botById(conv.botId)
                 root.setBackgroundColor(
                     if (conv.isPinned) ColorUtils.setAlphaComponent(p.bgElevated, if (p.isDark) 90 else 120) else p.bgChat,
                 )
+                root.applyPressFeedback(p)
+                if (conv.id == latchedConvId) {
+                    root.latchPressSelection()
+                } else {
+                    root.clearPressSelectionImmediate()
+                }
 
                 avatarHolder.removeAllViews()
                 if (conv.kind == BotConvKind.GROUP) {
@@ -1657,9 +1743,17 @@ class BotTabView(
                 divider.visibility = if (isLast) View.GONE else View.VISIBLE
 
                 root.setOnClickListener {
-                    onOpenBotConversation(conv.id)
+                    if (conv.kind == BotConvKind.GROUP || AppStore.botById(conv.botId) != null) {
+                        latchedConvId = conv.id
+                        latchedContactId = null
+                        root.latchPressSelection()
+                        onOpenBotConversation(conv.id)
+                        if (!AppStore.isBotPushedActive) {
+                            postDelayed({ fadeOutLatchedSelection(durationMs = 160L, startDelayMs = 0L) }, 50L)
+                        }
+                    }
                 }
-                root.setOnLongClickListener { view ->
+                root.setMiloLongClickListener { view ->
                     HapticsEngine.longPressActivate(view)
                     showConversationContextPopover(view, conv)
                     true
@@ -1787,6 +1881,7 @@ class BotTabView(
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
+                    applyPressFeedback(p, cornerRadiusDp = 10f)
                     setOnClickListener {
                         dismiss()
                         onTap()
@@ -1880,6 +1975,7 @@ class BotTabView(
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(10f), dp(9f), dp(10f), dp(9f))
+                    applyPressFeedback(p, cornerRadiusDp = 10f)
                     setOnClickListener {
                         dismiss()
                         onTap()
@@ -2045,6 +2141,7 @@ class BotTabView(
         }
 
         inner class ActionEntryHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+            var boundActionKey: String? = null
             private val rowMain = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -2075,7 +2172,15 @@ class BotTabView(
 
             fun bind(entry: ContactRow.ActionEntry) {
                 val p = AppStore.palette
+                val actionKey = "action:${entry.title}"
+                boundActionKey = actionKey
                 root.setBackgroundColor(p.bgSurface)
+                root.applyPressFeedback(p)
+                if (actionKey == latchedContactId) {
+                    root.latchPressSelection()
+                } else {
+                    root.clearPressSelectionImmediate()
+                }
                 iconBox.background = roundedBg(p.bgElevated, dpF(11f), dp(0.5f).coerceAtLeast(1), p.border)
                 iconView.setImageDrawable(AppIconDrawable(entry.icon, p.textPrimary, dpF(1.85f)))
                 titleView.text = entry.title
@@ -2084,7 +2189,13 @@ class BotTabView(
                 divider.setBackgroundColor(p.border)
                 divider.visibility = if (entry.isLast) View.GONE else View.VISIBLE
                 root.setOnClickListener {
+                    latchedContactId = actionKey
+                    latchedConvId = null
+                    root.latchPressSelection()
                     entry.onTap()
+                    if (!AppStore.isBotPushedActive) {
+                        postDelayed({ fadeOutLatchedSelection(durationMs = 160L, startDelayMs = 0L) }, 50L)
+                    }
                 }
             }
         }
@@ -2107,6 +2218,7 @@ class BotTabView(
         }
 
         inner class ContactRowHolder(val root: LinearLayout) : RecyclerView.ViewHolder(root) {
+            var boundContactKey: String? = null
             private val rowMain = LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
@@ -2140,8 +2252,15 @@ class BotTabView(
             }
 
             fun bind(bot: BotContact, isLastInSection: Boolean, remoteHostLabel: String?) {
+                boundContactKey = bot.id
                 val p = AppStore.palette
                 root.setBackgroundColor(p.bgSurface)
+                root.applyPressFeedback(p)
+                if (bot.id == latchedContactId) {
+                    root.latchPressSelection()
+                } else {
+                    root.clearPressSelectionImmediate()
+                }
 
                 val existing = avatarView.drawable as? BotAvatarDrawable
                 val dr = if (existing != null && existing.style == bot.avatarStyle && existing.accentColor == bot.avatarColor) {
@@ -2170,9 +2289,15 @@ class BotTabView(
                 divider.visibility = if (isLastInSection) View.GONE else View.VISIBLE
 
                 root.setOnClickListener {
+                    latchedContactId = bot.id
+                    latchedConvId = null
+                    root.latchPressSelection()
                     onOpenBotProfile(bot.id)
+                    if (!AppStore.isBotPushedActive) {
+                        postDelayed({ fadeOutLatchedSelection(durationMs = 160L, startDelayMs = 0L) }, 50L)
+                    }
                 }
-                root.setOnLongClickListener { view ->
+                root.setMiloLongClickListener { view ->
                     HapticsEngine.longPressActivate(view)
                     showContactContextPopover(view, bot)
                     true
@@ -2203,7 +2328,7 @@ class BotTabView(
 }
 
 /**
- * WeChat-style vertical A-Z / # quick index sidebar with 120Hz haptic ticks.
+ * WeChat-style vertical A-Z / # quick index sidebar with rate-limited haptic ticks.
  */
 private class AlphabetSideBarView(
     context: Context,
@@ -2263,8 +2388,8 @@ private class AlphabetSideBarView(
                     activeIndex = idx
                     HapticsEngine.gestureDetent(this)
                     invalidate()
+                    onLetterChanged(letters[idx])
                 }
-                onLetterChanged(letters[idx])
                 return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
@@ -2353,6 +2478,8 @@ private class LiquidSegmentedTabsView(
         currentSubTab = if (activeMsg) BotSubTab.MESSAGES else BotSubTab.CONTACTS
         msgLabel.text = if (unreadTotal > 0) L("消息 · $unreadTotal", "Chats · $unreadTotal") else L("消息", "Chats")
         contactLabel.text = L("联系人", "Contacts")
+        msgLabel.applyPressFeedback(p, cornerRadiusDp = 16f)
+        contactLabel.applyPressFeedback(p, cornerRadiusDp = 16f)
         applyLabelColorsForProgress(springPos.coerceIn(0f, 1f))
         invalidate()
     }
@@ -2380,6 +2507,8 @@ private class LiquidSegmentedTabsView(
 
         msgLabel.text = if (unreadTotal > 0) L("消息 · $unreadTotal", "Chats · $unreadTotal") else L("消息", "Chats")
         contactLabel.text = L("联系人", "Contacts")
+        msgLabel.applyPressFeedback(p, cornerRadiusDp = 16f)
+        contactLabel.applyPressFeedback(p, cornerRadiusDp = 16f)
         applyLabelColorsForProgress(if (subTab == BotSubTab.MESSAGES) 0f else 1f)
         invalidate()
     }

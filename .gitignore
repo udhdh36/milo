@@ -29,11 +29,18 @@
 *.apk
 *.aab
 
-# macOS / Swift / Release bundles
+# macOS / iOS / Swift / Release bundles
+/dist/
 /desktop/.build/
 /desktop/build/
 /desktop/.swiftpm/
+/ios/.build/
+/ios/.swiftpm/
+/ios/dist/
+*.ipa
 *.xcuserdata
+xcuserdata/
+*.xcuserstate
 DerivedData/
 *.app/
 *.dmg

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"milo.nexusai/daemon/internal/gitops"
 	"milo.nexusai/daemon/internal/proto"
@@ -38,17 +40,27 @@ const (
 	maxProactiveHistoryEntries     = 120
 	proactiveTopicCooldownDuration = 7 * 24 * time.Hour
 	proactiveDelightCooldown       = 7 * 24 * time.Hour
-	proactiveIgnoreGraceWindow     = 6 * time.Hour
-	proactiveBackoffSlowThreshold  = 3
-	proactiveBackoffPauseThreshold = 4
-	proactiveHeartbeatIntervalMins = 15
-	proactiveAutoCheckDebounce     = 12 * time.Minute
-	proactiveScoutRetryBaseWindow  = 25 * time.Minute
+	proactiveIgnoreGraceWindow        = 6 * time.Hour
+	proactiveBackoffSlowThreshold     = 3
+	proactiveBackoffPauseThreshold    = 4
+	proactiveBackoffAutoRecoverWindow = 24 * time.Hour
+	proactiveHeartbeatIntervalMins    = 15
+	proactiveStartupGrace             = 45 * time.Second
+	proactiveAutoCheckDebounce        = 12 * time.Minute
+	proactiveScoutRetryBaseWindow     = 25 * time.Minute
+	proactiveScoutErrorRetryWindow    = 10 * time.Minute
+	proactiveScoutTimeout             = 3 * time.Minute
+	proactiveScoutRepairTimeout       = 30 * time.Second
+	proactiveActionableCardMaxAge     = 48 * time.Hour
+	proactiveSessionErrorMaxAge       = 24 * time.Hour
+	proactiveReadyStatusText          = "已就绪 · 等待下次检查"
+	proactiveLegacyMutedStatusText    = "跳过：会话已静音"
 )
 
 var (
-	proactiveURLRe       = regexp.MustCompile(`https?://[^\s\)\]"'<>]+`)
-	proactiveCodeFenceRe = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+	proactiveURLRe           = regexp.MustCompile(`https?://[^\s\)\]"'<>]+`)
+	proactiveCodeFenceRe     = regexp.MustCompile("(?s)```(?:json)?\\s*(\\{.*?\\})\\s*```")
+	proactiveTrailingCommaRe = regexp.MustCompile(`,\s*([}\]])`)
 )
 
 // ProactiveConfig models ~/.milo/bots/<botId>/PROACTIVE.md (Muse-inspired standing preference file).
@@ -113,14 +125,16 @@ type ProactiveConfigView struct {
 
 // ProactiveScoutProposal is the strict structured output from Stage 1 read-only Scout evaluation.
 type ProactiveScoutProposal struct {
-	ShouldSend      bool     `json:"should_send"`
-	Bucket          string   `json:"bucket"` // ceo_radar | memory_echo | serendipity | delight
-	TopicKey        string   `json:"topic_key"`
-	UsefulnessScore int      `json:"usefulness_score"`
-	FunScore        int      `json:"fun_score"`
-	Evidence        []string `json:"evidence,omitempty"`
-	Angle           string   `json:"angle"`
-	Reason          string   `json:"reason,omitempty"`
+	ShouldSend       bool     `json:"should_send"`
+	Bucket           string   `json:"bucket"` // ceo_radar | memory_echo | serendipity | delight
+	TopicKey         string   `json:"topic_key"`
+	UsefulnessScore  int      `json:"usefulness_score"`
+	FunScore         int      `json:"fun_score"`
+	Evidence         []string `json:"evidence,omitempty"`
+	Angle            string   `json:"angle"`
+	DraftMessage     string   `json:"draft_message,omitempty"`
+	SuggestedActions []string `json:"suggested_actions,omitempty"`
+	Reason           string   `json:"reason,omitempty"`
 }
 
 // ProactiveTriggerResult reports the outcome of a single proactive pulse run.
@@ -509,7 +523,7 @@ func (e *Engine) loadProactiveHistoryLocked(botID string) []ProactiveHistoryEntr
 			continue
 		}
 		var entry ProactiveHistoryEntry
-		if json.Unmarshal([]byte(line), &entry) == nil && entry.ID != "" {
+		if json.Unmarshal([]byte(line), &entry) == nil && entry.ID != "" && (entry.BotID == "" || entry.BotID == botID) {
 			out = append(out, entry)
 		}
 	}
@@ -581,6 +595,22 @@ func latestProactiveHistoryMs(hist []ProactiveHistoryEntry) int64 {
 	return maxMs
 }
 
+func isStaleProactiveStatus(status string) bool {
+	s := strings.TrimSpace(status)
+	return strings.HasPrefix(s, "跳过：") ||
+		strings.HasPrefix(s, "静默：") ||
+		strings.Contains(s, "休眠") ||
+		strings.HasPrefix(s, "侦察阶段失败") ||
+		strings.HasPrefix(s, "成稿失败")
+}
+
+func isProactiveTransientFailureStatus(status string) bool {
+	s := strings.TrimSpace(status)
+	return strings.HasPrefix(s, "侦察阶段失败") ||
+		strings.HasPrefix(s, "成稿失败") ||
+		strings.Contains(s, "侦察结果格式无法解析")
+}
+
 func (e *Engine) resetProactiveBackoffLocked(botID string) {
 	hist := e.loadProactiveHistoryLocked(botID)
 	st := e.loadProactiveStateLocked(botID)
@@ -596,6 +626,18 @@ func (e *Engine) resetProactiveBackoffLocked(botID string) {
 	}
 	if latestMs > st.BackoffResetAtMs {
 		st.BackoffResetAtMs = latestMs
+		changed = true
+	}
+	if st.LastAutoCheckAtMs != 0 {
+		st.LastAutoCheckAtMs = 0
+		changed = true
+	}
+	if st.LastScoutRunAtMs != 0 {
+		st.LastScoutRunAtMs = 0
+		changed = true
+	}
+	if isStaleProactiveStatus(st.LastStatus) {
+		st.LastStatus = proactiveReadyStatusText
 		changed = true
 	}
 	if changed {
@@ -652,6 +694,12 @@ func (e *Engine) HydrateProactiveTelemetry() {
 		cfg := e.loadProactiveConfigLocked(bot)
 		hist := e.loadProactiveHistoryLocked(bot.ID)
 		st := e.loadProactiveStateLocked(bot.ID)
+		// Clear obsolete legacy muted-skip status (muted conversations now receive silent proactive delivery).
+		if strings.TrimSpace(st.LastStatus) == proactiveLegacyMutedStatusText {
+			st.LastStatus = proactiveReadyStatusText
+			st.LastAutoCheckAtMs = 0
+			e.saveProactiveStateLocked(bot.ID, st)
+		}
 		e.proactiveMu.Unlock()
 
 		todaySent := countProactiveSentToday(hist, now)
@@ -761,14 +809,30 @@ func (e *Engine) SyncBotProactiveFromContact(bot proto.BotContact) {
 		cfg.Focus = nextFocus
 		changed = true
 	}
+	var mirrorStatus string
+	var mirrorToday int
+	var mirrorLastSent int64
+	shouldMirror := false
 	if changed {
 		_ = e.saveProactiveConfigLocked(bot.ID, cfg)
-		// Turning proactive back on or adjusting budget/focus clears previous backoff pause & history watermark.
+		// Turning proactive back on or adjusting budget/focus clears previous backoff pause & stale skip status.
 		if cfg.Mode != proactiveModeOff {
 			e.resetProactiveBackoffLocked(bot.ID)
+			st := e.loadProactiveStateLocked(bot.ID)
+			hist := e.loadProactiveHistoryLocked(bot.ID)
+			mirrorStatus = st.LastStatus
+			mirrorToday = countProactiveSentToday(hist, time.Now())
+			mirrorLastSent = st.LastSentAtMs
+			if lm := latestProactiveHistoryMs(hist); lm > mirrorLastSent {
+				mirrorLastSent = lm
+			}
+			shouldMirror = true
 		}
 	}
 	e.proactiveMu.Unlock()
+	if shouldMirror {
+		e.mirrorProactiveTelemetry(bot.ID, mirrorToday, mirrorLastSent, mirrorStatus)
+	}
 }
 
 // GetBotProactiveConfigView returns the full proactive configuration, live counters, and recent history.
@@ -913,8 +977,10 @@ func (e *Engine) UpdateBotProactiveConfig(botID string, patch ProactiveUpdatePat
 	}
 
 	err := e.saveProactiveConfigLocked(bot.ID, cfg)
+	var latestStatus string
 	if err == nil && cfg.Mode != proactiveModeOff && positiveUpdate {
 		e.resetProactiveBackoffLocked(bot.ID)
+		latestStatus = e.loadProactiveStateLocked(bot.ID).LastStatus
 	}
 	e.proactiveMu.Unlock()
 	if err != nil {
@@ -934,6 +1000,9 @@ func (e *Engine) UpdateBotProactiveConfig(botID string, patch ProactiveUpdatePat
 				d.Bots[i].ProactiveScoutFastMode = cfg.ScoutFastMode
 				d.Bots[i].ProactiveQuietHours = cfg.QuietHours
 				d.Bots[i].ProactiveFocus = cfg.Focus
+				if latestStatus != "" {
+					d.Bots[i].ProactiveLastStatus = latestStatus
+				}
 				cp := store.CloneBotContact(d.Bots[i])
 				return proto.DeltaPatch{Bot: &cp}
 			}
@@ -1078,11 +1147,11 @@ func effectiveProactiveIdleWindow(cfg ProactiveConfig) time.Duration {
 	case limit >= 8:
 		autoIdle = 15 * time.Minute
 	case limit >= 5:
-		autoIdle = 20 * time.Minute
+		autoIdle = 15 * time.Minute
 	case limit >= 3:
-		autoIdle = 30 * time.Minute
+		autoIdle = 20 * time.Minute
 	default:
-		autoIdle = 45 * time.Minute
+		autoIdle = 25 * time.Minute
 	}
 	if cfg.IdleAfterChatMin < 0 || cfg.IdleAfterChatMin == defaultProactiveIdleAfterChat {
 		return autoIdle
@@ -1173,8 +1242,12 @@ func lastUserInteractionMs(conv proto.BotConversation) int64 {
 	return maxMs
 }
 
+func splitProactiveSlugDelimiters(s string) string {
+	return strings.NewReplacer("-", " ", "_", " ", "/", " ", ":", " ", ".", " ").Replace(strings.ToLower(strings.TrimSpace(s)))
+}
+
 func isTopicRecentlyCovered(hist []ProactiveHistoryEntry, topicKey string, now time.Time, window time.Duration) bool {
-	tk := strings.ToLower(strings.TrimSpace(topicKey))
+	tk := splitProactiveSlugDelimiters(topicKey)
 	if tk == "" {
 		return false
 	}
@@ -1183,15 +1256,41 @@ func isTopicRecentlyCovered(hist []ProactiveHistoryEntry, topicKey string, now t
 		if it.CreatedAtMs < cutoff {
 			continue
 		}
-		prev := strings.ToLower(strings.TrimSpace(it.TopicKey))
+		prev := splitProactiveSlugDelimiters(it.TopicKey)
 		if prev == "" {
 			continue
 		}
-		if prev == tk || tokenJaccard(prev, tk) >= 0.62 {
+		if prev == tk || tokenJaccard(prev, tk) >= 0.45 {
 			return true
 		}
 	}
 	return false
+}
+
+// isProposalRecentlyCovered prevents both exact/slug TopicKey repeats over 7 days and
+// same-day thematic rehashing (e.g., sending 2-3 back-to-back Tailscale/VPS/Mesh tips).
+func isProposalRecentlyCovered(hist []ProactiveHistoryEntry, proposal ProactiveScoutProposal, now time.Time, window time.Duration) (bool, string) {
+	if isTopicRecentlyCovered(hist, proposal.TopicKey, now, window) {
+		return true, truncateOneLine(proposal.TopicKey, 36)
+	}
+	candText := splitProactiveSlugDelimiters(proposal.TopicKey + " " + proposal.Angle)
+	if candText == "" {
+		return false, ""
+	}
+	sameDayCutoff := now.Add(-24 * time.Hour).UnixMilli()
+	for _, it := range hist {
+		if it.CreatedAtMs < sameDayCutoff {
+			continue
+		}
+		prevText := splitProactiveSlugDelimiters(it.TopicKey + " " + it.Summary)
+		if prevText == "" {
+			continue
+		}
+		if tokenJaccard(prevText, candText) >= 0.24 {
+			return true, truncateOneLine(it.TopicKey, 36)
+		}
+	}
+	return false, ""
 }
 
 func wasDelightSentRecently(hist []ProactiveHistoryEntry, now time.Time) bool {
@@ -1205,29 +1304,15 @@ func wasDelightSentRecently(hist []ProactiveHistoryEntry, now time.Time) bool {
 }
 
 func selectAllowedProactiveBuckets(cfg ProactiveConfig, hist []ProactiveHistoryEntry, now time.Time, force bool) []string {
-	var base []string
+	_ = hist
+	_ = now
+	_ = force
 	if cfg.Mode == proactiveModeImportantOnly {
-		base = []string{proactiveBucketCeoRadar, proactiveBucketMemoryEcho}
-	} else {
-		base = []string{proactiveBucketCeoRadar, proactiveBucketMemoryEcho, proactiveBucketSerendipity}
-		if force || !wasDelightSentRecently(hist, now) {
-			base = append(base, proactiveBucketDelight)
-		}
+		return []string{proactiveBucketCeoRadar, proactiveBucketMemoryEcho}
 	}
-	if len(hist) == 0 || force {
-		return base
-	}
-	lastKind := hist[len(hist)-1].Kind
-	filtered := make([]string, 0, len(base))
-	for _, b := range base {
-		if b != lastKind {
-			filtered = append(filtered, b)
-		}
-	}
-	if len(filtered) == 0 {
-		return base
-	}
-	return filtered
+	// Focus strictly on the 3 high-utility tracks (never force-ban repeating a useful bucket
+	// or push low-value fluff/delight filler just to rotate categories; topic_key handles dedup).
+	return []string{proactiveBucketCeoRadar, proactiveBucketMemoryEcho, proactiveBucketSerendipity}
 }
 
 func normalizeProactiveBucket(raw string, allowed []string) (string, bool) {
@@ -1270,16 +1355,25 @@ func evaluateProactiveGate(
 	if cfg.Mode == proactiveModeOff {
 		return false, "已关闭主动消息"
 	}
-	if conv.IsMuted {
-		return false, "会话已静音"
-	}
+	// Note: conv.IsMuted means "Mute Notifications" (suppress notification popups/badges on clients),
+	// NOT "disable proactive messages". Muted conversations still receive quiet in-chat delivery.
 	if isWithinQuietHours(cfg.QuietHours, now) {
 		return false, "免打扰时段 (" + cfg.QuietHours + ")"
 	}
 
+	todaySent := countProactiveSentToday(hist, now)
 	ignored := countConsecutiveIgnoredSince(hist, st.BackoffResetAtMs, now)
 	if st.PausedByBackoff || ignored >= proactiveBackoffPauseThreshold {
-		return false, fmt.Sprintf("连续 %d 条未读未互动，已自动静默休眠（打开对话或回复自动恢复）", ignored)
+		// Low-frequency auto-recovery: after 24h quiet cooldown with 0 sent today, allow a single
+		// high-value probe instead of locking the Bot into permanent silence forever.
+		lastSentMs := latestProactiveHistoryMs(hist)
+		if st.LastSentAtMs > lastSentMs {
+			lastSentMs = st.LastSentAtMs
+		}
+		cooledDown := lastSentMs > 0 && now.Sub(time.UnixMilli(lastSentMs)) >= proactiveBackoffAutoRecoverWindow && todaySent == 0
+		if !cooledDown {
+			return false, fmt.Sprintf("连续 %d 条未读未互动，已进入 24 小时低频休眠冷却（打开对话或回复立即恢复）", ignored)
+		}
 	}
 
 	effDailyLimit := clampProactiveDailyLimit(cfg.DailyLimit)
@@ -1292,7 +1386,6 @@ func evaluateProactiveGate(
 		}
 	}
 
-	todaySent := countProactiveSentToday(hist, now)
 	if todaySent >= effDailyLimit {
 		return false, fmt.Sprintf("今日已达上限 (%d/%d)", todaySent, effDailyLimit)
 	}
@@ -1388,15 +1481,119 @@ func proactiveSchedulePluginEnabled(plugins []proto.PluginItem) bool {
 	return true
 }
 
+func formatProactiveAgeTag(tsMs int64, now time.Time) string {
+	if tsMs <= 0 {
+		return ""
+	}
+	t := time.UnixMilli(tsMs)
+	d := now.Sub(t)
+	if d < 0 {
+		d = 0
+	}
+	switch {
+	case d < time.Minute:
+		return "[刚刚]"
+	case d < time.Hour:
+		return fmt.Sprintf("[%d分钟前]", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("[%d小时前 %s]", int(d.Hours()), t.Format("15:04"))
+	default:
+		days := int(d.Hours() / 24)
+		if days < 1 {
+			days = 1
+		}
+		return fmt.Sprintf("[%d天前 %s]", days, t.Format("01-02"))
+	}
+}
+
+// isProactiveCardFreshAndActive returns true only if an unresolved Approval/Takeover/Question card
+// is both recent (within 48h when timestamped) AND has not already been superseded by a newer user message.
+func isProactiveCardFreshAndActive(msgs []proto.BotChatBubble, idx int, now time.Time) bool {
+	if idx < 0 || idx >= len(msgs) {
+		return false
+	}
+	for j := idx + 1; j < len(msgs); j++ {
+		if msgs[j].IsFromUser && !msgs[j].IsContextResetMarker {
+			return false
+		}
+	}
+	ts := msgs[idx].CreatedAtMs
+	if ts > 0 && now.Sub(time.UnixMilli(ts)) > proactiveActionableCardMaxAge {
+		return false
+	}
+	return true
+}
+
+func (e *Engine) hasProactiveHighSignal(bot proto.BotContact, snap proto.WorkspaceSyncSnapshot, sinceMs int64) bool {
+	now := time.Now()
+	isDisp := isDispatcherBot(bot)
+	// 1. Fresh, unsuperseded pending approval / takeover cards across visible conversations.
+	for _, c := range snap.BotConversations {
+		if !isDisp && c.BotID != bot.ID {
+			continue
+		}
+		for i := len(c.Messages) - 1; i >= 0 && i >= len(c.Messages)-6; i-- {
+			m := c.Messages[i]
+			if m.CreatedAtMs <= sinceMs && sinceMs > 0 {
+				continue
+			}
+			if !isProactiveCardFreshAndActive(c.Messages, i, now) {
+				continue
+			}
+			if m.ApprovalCard != nil && (strings.EqualFold(m.ApprovalCard.Decision, "PENDING") || strings.TrimSpace(m.ApprovalCard.Decision) == "") {
+				return true
+			}
+			if m.TakeoverCard != nil && !m.TakeoverCard.IsResolved {
+				return true
+			}
+		}
+	}
+	// 2. Unread completed or recently errored (<24h) coding sessions (visible to dispatcher).
+	if isDisp {
+		errCutoff := now.Add(-proactiveSessionErrorMaxAge).UnixMilli()
+		for _, s := range snap.Sessions {
+			if s.IsArchived || (s.ParentSessionID != nil && strings.TrimSpace(*s.ParentSessionID) != "") {
+				continue
+			}
+			if s.UpdatedAtMs <= sinceMs && sinceMs > 0 {
+				continue
+			}
+			if s.HasUnreadCompletion {
+				return true
+			}
+			if len(s.Messages) > 0 && (s.UpdatedAtMs == 0 || s.UpdatedAtMs >= errCutoff) {
+				last := s.Messages[len(s.Messages)-1]
+				if !last.IsUser && isProactiveErrorNoise(last.Text) {
+					return true
+				}
+			}
+		}
+	}
+	// 3. Recently failed scheduled tasks or bot routines.
+	routineCutoff := now.Add(-proactiveActionableCardMaxAge).UnixMilli()
+	for _, t := range snap.ScheduledTasks {
+		if t.IsEnabled && t.LastRunLabel != nil && strings.Contains(*t.LastRunLabel, "失败") {
+			return true
+		}
+	}
+	for _, r := range e.ListBotRoutines(bot.ID) {
+		if r.Enabled && r.LastRunAtMs > sinceMs && r.LastRunAtMs >= routineCutoff && strings.Contains(r.LastStatus, "失败") {
+			return true
+		}
+	}
+	return false
+}
+
 func (e *Engine) tickBotProactivePulse(prevTick, now time.Time, snap proto.WorkspaceSyncSnapshot) {
 	if !proactiveSchedulePluginEnabled(snap.Plugins) {
 		return
 	}
-	onBeat := now.Minute()%proactiveHeartbeatIntervalMins == 0
+	e.mu.Lock()
+	startedAt := e.startedAt
+	e.mu.Unlock()
+
 	wakeCatchup := !prevTick.IsZero() && now.Sub(prevTick) >= proactiveHeartbeatIntervalMins*time.Minute
-	if !onBeat && !wakeCatchup {
-		return
-	}
+	minBeatGap := proactiveHeartbeatIntervalMins * time.Minute
 
 	for _, bot := range snap.Bots {
 		e.proactiveMu.Lock()
@@ -1407,21 +1604,39 @@ func (e *Engine) tickBotProactivePulse(prevTick, now time.Time, snap proto.Works
 		if cfg.Mode == proactiveModeOff {
 			continue
 		}
-		// Prevent firing more than once within 12 minutes on automatic ticks (manual previews do not block auto ticks).
-		if st.LastAutoCheckAtMs > 0 && now.Sub(time.UnixMilli(st.LastAutoCheckAtMs)) < proactiveAutoCheckDebounce {
-			continue
+		// Never miss pulses just because the host wasn't awake on :00/:15/:30/:45:
+		// trigger whenever >= 15m have elapsed since LastAutoCheckAtMs (or first run after startup grace).
+		if st.LastAutoCheckAtMs == 0 {
+			if !startedAt.IsZero() && now.Sub(startedAt) < proactiveStartupGrace && !wakeCatchup {
+				continue
+			}
+		} else {
+			sinceAuto := now.Sub(time.UnixMilli(st.LastAutoCheckAtMs))
+			if !wakeCatchup && sinceAuto < minBeatGap {
+				continue
+			}
+			if sinceAuto < proactiveAutoCheckDebounce {
+				continue
+			}
 		}
-		// If Scout recently ran without sending, back off retries briefly so we don't spam the LLM every 15m.
+		// If Scout recently ran without sending, back off briefly unless a fresh high-priority signal arrived.
+		// Transient parse/network failures recover faster than genuine "nothing worth sending" silences.
 		if st.LastScoutRunAtMs > 0 && st.LastScoutRunAtMs > st.LastSentAtMs {
 			retryGap := proactiveScoutRetryBaseWindow
-			if halfGap := effectiveProactiveMinGap(cfg) / 2; halfGap < retryGap {
-				retryGap = halfGap
-			}
-			if retryGap < 15*time.Minute {
-				retryGap = 15 * time.Minute
+			if isProactiveTransientFailureStatus(st.LastStatus) {
+				retryGap = proactiveScoutErrorRetryWindow
+			} else {
+				if halfGap := effectiveProactiveMinGap(cfg) / 2; halfGap < retryGap {
+					retryGap = halfGap
+				}
+				if retryGap < 15*time.Minute {
+					retryGap = 15 * time.Minute
+				}
 			}
 			if now.Sub(time.UnixMilli(st.LastScoutRunAtMs)) < retryGap {
-				continue
+				if !e.hasProactiveHighSignal(bot, snap, st.LastScoutRunAtMs) {
+					continue
+				}
 			}
 		}
 		e.LaunchBotProactiveAsync(bot.ID, false)
@@ -1458,11 +1673,56 @@ func (e *Engine) TriggerBotProactiveNow(ctx context.Context, botID string, force
 
 func (e *Engine) findMainConvForBot(snap proto.WorkspaceSyncSnapshot, botID string) proto.BotConversation {
 	for _, c := range snap.BotConversations {
-		if c.BotID == botID && !strings.EqualFold(c.Kind, "GROUP") {
+		if isBotReportTarget(c, botID) {
 			return c
 		}
 	}
 	return proto.BotConversation{}
+}
+
+// ensureMainConvForBot creates a clean primary direct conversation for a Bot that has proactive
+// messaging enabled (or triggered manually) but has never been opened in chat before.
+func (e *Engine) ensureMainConvForBot(bot proto.BotContact) proto.BotConversation {
+	if safeIdentifier(bot.ID) == "" {
+		return proto.BotConversation{}
+	}
+	var resolved proto.BotConversation
+	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
+		for _, c := range d.BotConversations {
+			if c.BotID == bot.ID && !strings.EqualFold(c.Kind, "GROUP") {
+				resolved = store.CloneBotConv(c)
+				return proto.DeltaPatch{}
+			}
+		}
+		kind := "DIRECT"
+		if isDispatcherBot(bot) {
+			kind = "DISPATCHER"
+		}
+		title := strings.TrimSpace(bot.Name)
+		if title == "" {
+			title = bot.ID
+		}
+		nowMs := time.Now().UnixMilli()
+		created := proto.BotConversation{
+			ID:             e.store.NextID("bconv"),
+			BotID:          bot.ID,
+			Title:          title,
+			Kind:           kind,
+			MemberBotIDs:   []string{bot.ID},
+			HostID:         d.ServerID,
+			LastTime:       "就绪",
+			RunState:       "IDLE",
+			DiscussionMode: "MENTION_ONLY",
+			OrderSeq:       e.store.NextBotOrderSeq(),
+			UpdatedAtMs:    nowMs,
+			Messages:       []proto.BotChatBubble{},
+		}
+		d.BotConversations = append(d.BotConversations, created)
+		resolved = store.CloneBotConv(created)
+		cp := store.CloneBotConv(created)
+		return proto.DeltaPatch{BotConv: &cp}
+	})
+	return resolved
 }
 
 func hasSource(sources []string, target string) bool {
@@ -1474,22 +1734,195 @@ func hasSource(sources []string, target string) bool {
 	return false
 }
 
+func sanitizeRelaxedProactiveJSON(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	// Strip BOM and normalize smart double quotes that occasionally leak from prose/Chinese keyboards.
+	s = strings.TrimPrefix(s, "\uFEFF")
+	s = strings.NewReplacer("\u201c", `"`, "\u201d", `"`).Replace(s)
+	// Escape raw literal newlines/carriage returns inside double-quoted JSON strings.
+	var sb strings.Builder
+	sb.Grow(len(s) + 16)
+	inStr := false
+	esc := false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if esc {
+				sb.WriteByte(ch)
+				esc = false
+				continue
+			}
+			switch ch {
+			case '\\':
+				sb.WriteByte(ch)
+				esc = true
+			case '"':
+				sb.WriteByte(ch)
+				inStr = false
+			case '\n':
+				sb.WriteString(`\n`)
+			case '\r':
+				// drop bare CR inside strings
+			case '\t':
+				sb.WriteString(`\t`)
+			default:
+				sb.WriteByte(ch)
+			}
+			continue
+		}
+		if ch == '"' {
+			inStr = true
+		}
+		sb.WriteByte(ch)
+	}
+	cleaned := proactiveTrailingCommaRe.ReplaceAllString(sb.String(), "$1")
+	return cleaned
+}
+
+func unmarshalProactiveProposalFlexible(rawJSON string) (ProactiveScoutProposal, bool) {
+	var m map[string]any
+	attempt := rawJSON
+	if err := json.Unmarshal([]byte(attempt), &m); err != nil || len(m) == 0 {
+		attempt = sanitizeRelaxedProactiveJSON(rawJSON)
+		if err2 := json.Unmarshal([]byte(attempt), &m); err2 != nil || len(m) == 0 {
+			return ProactiveScoutProposal{}, false
+		}
+	}
+	var p ProactiveScoutProposal
+	_ = json.Unmarshal([]byte(attempt), &p)
+
+	pickBool := func(keys ...string) (bool, bool) {
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				switch b := v.(type) {
+				case bool:
+					return b, true
+				case string:
+					ls := strings.ToLower(strings.TrimSpace(b))
+					if ls == "true" || ls == "1" || ls == "yes" {
+						return true, true
+					}
+					if ls == "false" || ls == "0" || ls == "no" {
+						return false, true
+					}
+				}
+			}
+		}
+		return false, false
+	}
+	pickStr := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				if s, ok2 := v.(string); ok2 && strings.TrimSpace(s) != "" {
+					return strings.TrimSpace(s)
+				}
+			}
+		}
+		return ""
+	}
+	pickInt := func(keys ...string) int {
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				switch n := v.(type) {
+				case float64:
+					return int(n)
+				case int:
+					return n
+				case string:
+					if parsed, err := strconv.Atoi(strings.TrimSpace(n)); err == nil {
+						return parsed
+					}
+				}
+			}
+		}
+		return 0
+	}
+	pickStrSlice := func(keys ...string) []string {
+		for _, k := range keys {
+			if v, ok := m[k]; ok {
+				switch arr := v.(type) {
+				case []any:
+					var out []string
+					for _, it := range arr {
+						if s, ok2 := it.(string); ok2 && strings.TrimSpace(s) != "" {
+							out = append(out, strings.TrimSpace(s))
+						}
+					}
+					if len(out) > 0 {
+						return out
+					}
+				case string:
+					if strings.TrimSpace(arr) != "" {
+						return []string{strings.TrimSpace(arr)}
+					}
+				}
+			}
+		}
+		return nil
+	}
+
+	if b, ok := pickBool("should_send", "shouldSend", "send"); ok {
+		p.ShouldSend = b
+	}
+	if p.Bucket == "" {
+		p.Bucket = pickStr("bucket", "kind", "category")
+	}
+	if p.TopicKey == "" {
+		p.TopicKey = pickStr("topic_key", "topicKey", "topic")
+	}
+	if p.UsefulnessScore == 0 {
+		p.UsefulnessScore = pickInt("usefulness_score", "usefulnessScore", "score", "value_score")
+	}
+	if p.FunScore == 0 {
+		p.FunScore = pickInt("fun_score", "funScore", "interest_score")
+	}
+	if len(p.Evidence) == 0 {
+		p.Evidence = pickStrSlice("evidence", "sources", "urls", "links")
+	}
+	if p.Angle == "" {
+		p.Angle = pickStr("angle", "summary", "content", "finding")
+	}
+	if p.DraftMessage == "" {
+		p.DraftMessage = pickStr("draft_message", "draftMessage", "message", "draft")
+	}
+	if len(p.SuggestedActions) == 0 {
+		p.SuggestedActions = pickStrSlice("suggested_actions", "suggestedActions", "next_actions", "actions")
+	}
+	if p.Reason == "" {
+		p.Reason = pickStr("reason", "rationale")
+	}
+	_, hasSendKey := pickBool("should_send", "shouldSend", "send")
+	if !hasSendKey && strings.TrimSpace(p.Angle) != "" && strings.TrimSpace(p.Bucket) != "" && (p.UsefulnessScore >= 6 || p.FunScore >= 6) {
+		p.ShouldSend = true
+		hasSendKey = true
+	}
+	if !hasSendKey && strings.TrimSpace(p.Reason) == "" && strings.TrimSpace(p.Angle) == "" && strings.TrimSpace(p.Bucket) == "" && strings.TrimSpace(p.DraftMessage) == "" {
+		return ProactiveScoutProposal{}, false
+	}
+	return p, true
+}
+
 func extractProactiveProposalJSON(raw string) (ProactiveScoutProposal, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return ProactiveScoutProposal{}, false
 	}
 	// 1. Direct JSON object
-	var direct ProactiveScoutProposal
-	if strings.HasPrefix(trimmed, "{") && json.Unmarshal([]byte(trimmed), &direct) == nil {
-		return direct, true
+	if strings.HasPrefix(trimmed, "{") {
+		if direct, ok := unmarshalProactiveProposalFlexible(trimmed); ok {
+			return direct, true
+		}
 	}
 	// 2. Fenced ```json { ... } ``` blocks (prefer the last valid block)
 	if matches := proactiveCodeFenceRe.FindAllStringSubmatch(trimmed, -1); len(matches) > 0 {
 		for i := len(matches) - 1; i >= 0; i-- {
-			var p ProactiveScoutProposal
-			if len(matches[i]) >= 2 && json.Unmarshal([]byte(strings.TrimSpace(matches[i][1])), &p) == nil {
-				return p, true
+			if len(matches[i]) >= 2 {
+				if p, ok := unmarshalProactiveProposalFlexible(strings.TrimSpace(matches[i][1])); ok {
+					return p, true
+				}
 			}
 		}
 	}
@@ -1534,18 +1967,358 @@ func extractProactiveProposalJSON(raw string) (ProactiveScoutProposal, bool) {
 		}
 	}
 	for i := len(candidates) - 1; i >= 0; i-- {
-		var p ProactiveScoutProposal
-		if json.Unmarshal([]byte(candidates[i]), &p) == nil {
-			if p.ShouldSend || strings.TrimSpace(p.Reason) != "" || strings.TrimSpace(p.Angle) != "" || strings.TrimSpace(p.Bucket) != "" {
-				return p, true
-			}
+		if p, ok := unmarshalProactiveProposalFlexible(candidates[i]); ok {
+			return p, true
 		}
 	}
 	return ProactiveScoutProposal{}, false
 }
 
+func isProactiveErrorNoise(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return true
+	}
+	lower := strings.ToLower(t)
+	return strings.HasPrefix(t, "执行失败：") ||
+		strings.HasPrefix(t, "已停止生成") ||
+		strings.Contains(lower, "exited: exit status") ||
+		strings.Contains(lower, "context deadline exceeded")
+}
+
+func isProactiveScoutRefusalText(text string) bool {
+	t := strings.TrimSpace(text)
+	if t == "" {
+		return false
+	}
+	return strings.HasPrefix(t, "未执行以下操作（已被拒绝）") ||
+		strings.Contains(t, "当前模式只允许读取。如需修改或执行")
+}
+
+func expandHomePathForProactive(raw string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		return ""
+	}
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
+// buildProactiveWorkspacesBrief inspects the Bot's bound workspace PLUS all registered user
+// projects, subordinate Bot workspaces (for dispatcher), immediate child Git repos under
+// workspace roots, and recently active coding session workspaces, sorted by latest commit time
+// so the user's genuinely active repository always surfaces first.
+func buildProactiveWorkspacesBrief(ctx context.Context, bot proto.BotContact, snap proto.WorkspaceSyncSnapshot) string {
+	var rawPaths []string
+	seenDir := make(map[string]bool)
+	addDir := func(raw string) {
+		if p := expandHomePathForProactive(raw); p != "" {
+			clean := filepath.Clean(p)
+			if !seenDir[clean] {
+				seenDir[clean] = true
+				rawPaths = append(rawPaths, clean)
+			}
+		}
+	}
+	addDir(bot.WorkspacePath)
+	if isDispatcherBot(bot) {
+		for _, b := range snap.Bots {
+			addDir(b.WorkspacePath)
+		}
+	}
+	projPathByID := make(map[string]string, len(snap.Projects))
+	for _, proj := range snap.Projects {
+		if p := expandHomePathForProactive(proj.WorkspacePath); p != "" {
+			projPathByID[proj.ID] = p
+			addDir(p)
+		}
+	}
+	// Include directories of recent non-archived sessions (most recently updated first).
+	sessions := make([]proto.ChatSession, 0, len(snap.Sessions))
+	for _, s := range snap.Sessions {
+		if s.IsArchived || (s.ParentSessionID != nil && strings.TrimSpace(*s.ParentSessionID) != "") {
+			continue
+		}
+		sessions = append(sessions, s)
+	}
+	sort.Slice(sessions, func(i, j int) bool { return sessions[i].UpdatedAtMs > sessions[j].UpdatedAtMs })
+	for i, s := range sessions {
+		if i >= 6 {
+			break
+		}
+		if s.ProjectID != nil {
+			addDir(projPathByID[*s.ProjectID])
+		}
+		if strings.TrimSpace(s.WorktreePath) != "" {
+			addDir(s.WorktreePath)
+		}
+	}
+	// Also scan immediate child directories (1 level deep, bounded) for nested Git repos
+	// so registering a parent folder like ~/Documents or ~/Workspace still discovers active project repos.
+	baseSnapshot := append([]string(nil), rawPaths...)
+	childScanned := 0
+	for _, parent := range baseSnapshot {
+		if childScanned >= 12 {
+			break
+		}
+		entries, err := os.ReadDir(parent)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if childScanned >= 12 {
+				break
+			}
+			if !ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+				continue
+			}
+			childPath := filepath.Join(parent, ent.Name())
+			if _, err := os.Stat(filepath.Join(childPath, ".git")); err == nil {
+				addDir(childPath)
+				childScanned++
+			}
+		}
+	}
+
+	type repoBrief struct {
+		lastCommitUnix int64
+		text           string
+	}
+	seenRepo := make(map[string]bool)
+	var briefs []repoBrief
+	for _, clean := range rawPaths {
+		if len(briefs) >= 8 {
+			break
+		}
+		if _, err := os.Stat(clean); err != nil {
+			continue
+		}
+		wctx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+		st := gitops.InspectRepoStatus(wctx, clean)
+		if !st.IsRepo || st.RepoDir == "" || seenRepo[st.RepoDir] {
+			cancel()
+			continue
+		}
+		seenRepo[st.RepoDir] = true
+		var sb strings.Builder
+		riskTag := ""
+		if st.DirtyCount >= 5 {
+			riskTag = " [注意：有多处未提交改动]"
+		} else if st.Ahead > 0 {
+			riskTag = " [注意：有未推送提交]"
+		} else if st.Behind > 0 {
+			riskTag = " [注意：落后远端]"
+		}
+		fmt.Fprintf(&sb, "- 仓库「%s」（分支：%s，未提交改动：%d，领先远端：%d，落后远端：%d）%s\n",
+			filepath.Base(st.RepoDir), st.Branch, st.DirtyCount, st.Ahead, st.Behind, riskTag)
+		var lastCommitUnix int64
+		if tsOut, err := exec.CommandContext(wctx, "git", "-C", st.RepoDir, "log", "-1", "--pretty=format:%ct").Output(); err == nil {
+			if parsed, perr := strconv.ParseInt(strings.TrimSpace(string(tsOut)), 10, 64); perr == nil {
+				lastCommitUnix = parsed
+			}
+		}
+		if st.DirtyCount > 0 {
+			if stOut, err := exec.CommandContext(wctx, "git", "-C", st.RepoDir, "status", "--short").Output(); err == nil {
+				var dirtyFiles []string
+				for _, ln := range strings.Split(strings.TrimSpace(string(stOut)), "\n") {
+					t := strings.TrimSpace(ln)
+					if t != "" {
+						dirtyFiles = append(dirtyFiles, truncateOneLine(t, 64))
+						if len(dirtyFiles) >= 5 {
+							break
+						}
+					}
+				}
+				if len(dirtyFiles) > 0 {
+					fmt.Fprintf(&sb, "  · 变动文件样本：%s\n", strings.Join(dirtyFiles, " | "))
+				}
+			}
+		}
+		cmd := exec.CommandContext(wctx, "git", "-C", st.RepoDir, "log", "-n", "3", "--pretty=format:%h %s (%cr)")
+		if out, err := cmd.Output(); err == nil {
+			for _, ln := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+				if t := strings.TrimSpace(ln); t != "" {
+					fmt.Fprintf(&sb, "  * %s\n", truncateOneLine(t, 110))
+				}
+			}
+		}
+		cancel()
+		briefs = append(briefs, repoBrief{
+			lastCommitUnix: lastCommitUnix,
+			text:           strings.TrimSpace(sb.String()),
+		})
+	}
+	sort.SliceStable(briefs, func(i, j int) bool {
+		return briefs[i].lastCommitUnix > briefs[j].lastCommitUnix
+	})
+	if len(briefs) > 4 {
+		briefs = briefs[:4]
+	}
+	parts := make([]string, 0, len(briefs))
+	for _, b := range briefs {
+		parts = append(parts, b.text)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// buildProactiveActionableSignals extracts concrete, FRESH open loops & blockers (unsuperseded
+// pending approvals/takeovers/questions within 48h, unread completed or recently failed <24h
+// coding sessions, recently failed routines/tasks) so proactive messages bring real actionable
+// value instead of regurgitating week-old stale cards.
+func (e *Engine) buildProactiveActionableSignals(bot proto.BotContact, snap proto.WorkspaceSyncSnapshot, now time.Time) string {
+	isDisp := isDispatcherBot(bot)
+	var signals []string
+	addSignal := func(s string) {
+		if len(signals) < 8 && strings.TrimSpace(s) != "" {
+			signals = append(signals, "- "+strings.TrimSpace(s))
+		}
+	}
+
+	// 1. Fresh, unsuperseded pending approvals / takeovers / unresolved questions across visible Bot conversations.
+	for _, c := range snap.BotConversations {
+		if !isDisp && c.BotID != bot.ID {
+			continue
+		}
+		title := strings.TrimSpace(c.Title)
+		if title == "" {
+			title = c.ID
+		}
+		for i := len(c.Messages) - 1; i >= 0 && i >= len(c.Messages)-6; i-- {
+			m := c.Messages[i]
+			if !isProactiveCardFreshAndActive(c.Messages, i, now) {
+				continue
+			}
+			age := formatProactiveAgeTag(m.CreatedAtMs, now)
+			if age != "" {
+				age = " " + age
+			}
+			if m.ApprovalCard != nil && (strings.EqualFold(m.ApprovalCard.Decision, "PENDING") || strings.TrimSpace(m.ApprovalCard.Decision) == "") {
+				addSignal(fmt.Sprintf("[待审批]%s Bot「%s」有待确认操作：%s", age, title, truncateOneLine(m.ApprovalCard.Title, 60)))
+				break
+			}
+			if m.TakeoverCard != nil && !m.TakeoverCard.IsResolved {
+				addSignal(fmt.Sprintf("[待人工接管]%s Bot「%s」等待接管：%s", age, title, truncateOneLine(m.TakeoverCard.Title, 60)))
+				break
+			}
+			if m.QuestionCard != nil && (m.QuestionCard.SelectedOption == nil || strings.TrimSpace(*m.QuestionCard.SelectedOption) == "") && m.ProactiveKind == "" {
+				addSignal(fmt.Sprintf("[待拍板]%s Bot「%s」等待决策：%s", age, title, truncateOneLine(m.QuestionCard.Question, 60)))
+				break
+			}
+		}
+		for _, tk := range c.Tickets {
+			if strings.EqualFold(tk.Status, "FAILED") || strings.EqualFold(tk.Status, "WAITING_APPROVAL") {
+				addSignal(fmt.Sprintf("[工单异常] 「%s」状态 %s：%s", truncateOneLine(tk.Title, 36), tk.Status, truncateOneLine(tk.Summary, 60)))
+			}
+		}
+	}
+
+	// 2. Unread completed (<=72h) or recently failed (<=24h) coding ChatSessions.
+	recentCutoff := now.Add(-72 * time.Hour).UnixMilli()
+	errCutoff := now.Add(-proactiveSessionErrorMaxAge).UnixMilli()
+	sessions := make([]proto.ChatSession, 0, len(snap.Sessions))
+	for _, s := range snap.Sessions {
+		if s.IsArchived || (s.ParentSessionID != nil && strings.TrimSpace(*s.ParentSessionID) != "") {
+			continue
+		}
+		if s.UpdatedAtMs > 0 && s.UpdatedAtMs < recentCutoff {
+			continue
+		}
+		sessions = append(sessions, s)
+	}
+	sort.Slice(sessions, func(i, j int) bool { return sessions[i].UpdatedAtMs > sessions[j].UpdatedAtMs })
+	for _, s := range sessions {
+		if len(signals) >= 8 {
+			break
+		}
+		var lastUser, lastAI string
+		for i := len(s.Messages) - 1; i >= 0; i-- {
+			txt := strings.TrimSpace(s.Messages[i].Text)
+			if txt == "" {
+				continue
+			}
+			if s.Messages[i].IsUser && lastUser == "" {
+				lastUser = truncateOneLine(txt, 80)
+			} else if !s.Messages[i].IsUser && lastAI == "" {
+				lastAI = truncateOneLine(txt, 90)
+			}
+			if lastUser != "" && lastAI != "" {
+				break
+			}
+		}
+		age := formatProactiveAgeTag(s.UpdatedAtMs, now)
+		if age != "" {
+			age = " " + age
+		}
+		if s.HasUnreadCompletion {
+			addSignal(fmt.Sprintf("[未读编码成果]%s 会话「%s」已跑完等待验收（需求：%s）", age, truncateOneLine(s.Title, 40), lastUser))
+		} else if lastAI != "" && isProactiveErrorNoise(lastAI) && (s.UpdatedAtMs == 0 || s.UpdatedAtMs >= errCutoff) {
+			addSignal(fmt.Sprintf("[中断/出错会话]%s 会话「%s」上次执行中断（需求：%s）", age, truncateOneLine(s.Title, 40), lastUser))
+		}
+	}
+
+	// 3. Recently failed scheduled tasks / bot routines (<=48h).
+	routineCutoff := now.Add(-proactiveActionableCardMaxAge).UnixMilli()
+	for _, t := range snap.ScheduledTasks {
+		if t.IsEnabled && t.LastRunLabel != nil && strings.Contains(*t.LastRunLabel, "失败") {
+			addSignal(fmt.Sprintf("[定时任务失败] 「%s」最近状态：%s", truncateOneLine(t.Title, 36), truncateOneLine(*t.LastRunLabel, 60)))
+		}
+	}
+	for _, r := range e.ListBotRoutines(bot.ID) {
+		if r.Enabled && strings.Contains(r.LastStatus, "失败") && (r.LastRunAtMs == 0 || r.LastRunAtMs >= routineCutoff) {
+			addSignal(fmt.Sprintf("[例程巡检失败] 「%s」最近状态：%s", truncateOneLine(r.Title, 36), truncateOneLine(r.LastStatus, 60)))
+		}
+	}
+
+	return strings.Join(signals, "\n")
+}
+
+func buildFallbackProactiveQuestionCard(e *Engine, proposal ProactiveScoutProposal) *proto.BotQuestionCard {
+	var opts []string
+	seen := make(map[string]bool)
+	addOpt := func(raw string) {
+		clean := truncateOneLine(strings.TrimSpace(raw), 18)
+		if clean == "" || seen[clean] || len(opts) >= 3 {
+			return
+		}
+		seen[clean] = true
+		opts = append(opts, clean)
+	}
+	for _, a := range proposal.SuggestedActions {
+		if len(opts) >= 2 {
+			break
+		}
+		addOpt(a)
+	}
+	if len(opts) == 0 {
+		switch proposal.Bucket {
+		case proactiveBucketCeoRadar:
+			addOpt("帮我直接推进")
+			addOpt("展开看详情")
+		case proactiveBucketMemoryEcho:
+			addOpt("继续把这件事做完")
+			addOpt("先记进待办")
+		default:
+			addOpt("深挖一手细节")
+			addOpt("评估能否用上")
+		}
+	}
+	addOpt("以后少推这类")
+	return &proto.BotQuestionCard{
+		ID:       e.store.NextID("qc_pr"),
+		Question: "下一步要怎么处理？",
+		Options:  opts,
+	}
+}
+
 func buildProactiveWorkspaceBrief(ctx context.Context, workdir string) string {
-	dir := strings.TrimSpace(workdir)
+	dir := expandHomePathForProactive(workdir)
 	if dir == "" {
 		return ""
 	}
@@ -1573,7 +2346,7 @@ func buildProactiveWorkspaceBrief(ctx context.Context, workdir string) string {
 	return strings.TrimSpace(sb.String())
 }
 
-func buildProactiveSessionsBrief(snap proto.WorkspaceSyncSnapshot, limit int) string {
+func buildProactiveSessionsBrief(snap proto.WorkspaceSyncSnapshot, limit int, now time.Time) string {
 	if len(snap.Sessions) == 0 || limit <= 0 {
 		return ""
 	}
@@ -1612,10 +2385,14 @@ func buildProactiveSessionsBrief(snap proto.WorkspaceSyncSnapshot, limit int) st
 	}
 	var sb strings.Builder
 	for _, it := range items {
+		ageTag := formatProactiveAgeTag(it.updated, now)
+		if ageTag != "" {
+			ageTag += " "
+		}
 		if it.snippet != "" {
-			fmt.Fprintf(&sb, "- 「%s」最近提问：%s\n", it.title, it.snippet)
+			fmt.Fprintf(&sb, "- %s「%s」最近提问：%s\n", ageTag, it.title, it.snippet)
 		} else {
-			fmt.Fprintf(&sb, "- 「%s」\n", it.title)
+			fmt.Fprintf(&sb, "- %s「%s」\n", ageTag, it.title)
 		}
 	}
 	return strings.TrimSpace(sb.String())
@@ -1670,8 +2447,6 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 	if !ok {
 		return ProactiveTriggerResult{Status: "未找到 Bot"}, fmt.Errorf("bot not found: %s", botID)
 	}
-	conv := e.findMainConvForBot(snap, bot.ID)
-
 	e.proactiveMu.Lock()
 	cfg := e.loadProactiveConfigLocked(bot)
 	hist := e.loadProactiveHistoryLocked(bot.ID)
@@ -1682,19 +2457,26 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 	}
 	e.proactiveMu.Unlock()
 
+	conv := e.findMainConvForBot(snap, bot.ID)
+	if conv.ID == "" && (force || cfg.Mode != proactiveModeOff) {
+		conv = e.ensureMainConvForBot(bot)
+		snap = e.store.Snapshot()
+	}
+
 	allow, gateReason := evaluateProactiveGate(cfg, conv, hist, st, now, force)
-	recordState := func(status string, sent bool, ranScout bool, ignored int, curHist []ProactiveHistoryEntry) {
+	recordState := func(status string, sent bool, ranScout bool, ignored int, curHist []ProactiveHistoryEntry, sentAtMs int64) {
 		if ctx != nil && ctx.Err() != nil {
 			return
 		}
+		checkMs := time.Now().UnixMilli()
 		e.proactiveMu.Lock()
 		cur := e.loadProactiveStateLocked(bot.ID)
-		cur.LastCheckAtMs = now.UnixMilli()
+		cur.LastCheckAtMs = checkMs
 		if !force {
-			cur.LastAutoCheckAtMs = now.UnixMilli()
+			cur.LastAutoCheckAtMs = checkMs
 		}
 		if ranScout {
-			cur.LastScoutRunAtMs = now.UnixMilli()
+			cur.LastScoutRunAtMs = checkMs
 		}
 		cur.LastStatus = status
 		cur.ConsecutiveIgnored = ignored
@@ -1702,14 +2484,17 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 			cur.PausedByBackoff = true
 		}
 		if sent {
-			cur.LastSentAtMs = now.UnixMilli()
+			if sentAtMs <= 0 {
+				sentAtMs = checkMs
+			}
+			cur.LastSentAtMs = sentAtMs
 			cur.PausedByBackoff = false
 		}
 		e.saveProactiveStateLocked(bot.ID, cur)
 		lastSentMs := cur.LastSentAtMs
 		e.proactiveMu.Unlock()
 
-		todayCnt := countProactiveSentToday(curHist, now)
+		todayCnt := countProactiveSentToday(curHist, time.Now())
 		if lm := latestProactiveHistoryMs(curHist); lm > lastSentMs {
 			lastSentMs = lm
 		}
@@ -1741,7 +2526,7 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 
 	ignoredCount := countConsecutiveIgnoredSince(hist, st.BackoffResetAtMs, now)
 	if !allow {
-		recordState("跳过："+gateReason, false, false, ignoredCount, hist)
+		recordState("跳过："+gateReason, false, false, ignoredCount, hist, 0)
 		notifyManualFailure(gateReason)
 		return ProactiveTriggerResult{Sent: false, Status: gateReason}, nil
 	}
@@ -1756,7 +2541,8 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 	proposal, scoutModelUsed, err := e.runProactiveScout(ctx, bot, conv, cfg, allowedBuckets, teamBrief, hist, snap, now, force)
 	if err != nil {
 		status := "侦察阶段失败：" + truncateOneLine(err.Error(), 80)
-		recordState(status, false, true, ignoredCount, hist)
+		log.Printf("[proactive] bot=%s force=%v scout=%s failed: %v", bot.ID, force, scoutModelUsed, err)
+		recordState(status, false, true, ignoredCount, hist, 0)
 		notifyManualFailure(status)
 		return ProactiveTriggerResult{Sent: false, Status: status, ScoutModel: scoutModelUsed}, err
 	}
@@ -1767,7 +2553,8 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 		if strings.TrimSpace(proposal.Reason) != "" {
 			msg = "静默：" + truncateOneLine(proposal.Reason, 70)
 		}
-		recordState(msg, false, true, ignoredCount, hist)
+		log.Printf("[proactive] bot=%s force=%v scout=%s silent: %s", bot.ID, force, scoutModelUsed, msg)
+		recordState(msg, false, true, ignoredCount, hist, 0)
 		notifyManualFailure(msg)
 		return ProactiveTriggerResult{Sent: false, Status: msg, ScoutModel: scoutModelUsed}, nil
 	}
@@ -1778,12 +2565,12 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 		proposal.Bucket = allowedBuckets[0]
 	} else {
 		msg := "静默：选题类别不在当前允许范围 (" + proposal.Bucket + ")"
-		recordState(msg, false, true, ignoredCount, hist)
+		recordState(msg, false, true, ignoredCount, hist, 0)
 		notifyManualFailure(msg)
 		return ProactiveTriggerResult{Sent: false, Status: msg, ScoutModel: scoutModelUsed}, nil
 	}
 	// If model set should_send=true with a substantive angle but omitted numeric score fields, treat as passing default.
-	if proposal.UsefulnessScore == 0 && proposal.FunScore == 0 && strings.TrimSpace(proposal.Angle) != "" {
+	if proposal.UsefulnessScore == 0 && proposal.FunScore == 0 && (strings.TrimSpace(proposal.Angle) != "" || strings.TrimSpace(proposal.DraftMessage) != "") {
 		proposal.UsefulnessScore = 6
 	}
 	minScore := 6
@@ -1792,33 +2579,50 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 	}
 	if proposal.UsefulnessScore < minScore && proposal.FunScore < minScore {
 		msg := fmt.Sprintf("静默：价值分未达标（实用=%d / 趣味=%d，需>=%d）", proposal.UsefulnessScore, proposal.FunScore, minScore)
-		recordState(msg, false, true, ignoredCount, hist)
+		recordState(msg, false, true, ignoredCount, hist, 0)
 		notifyManualFailure(msg)
 		return ProactiveTriggerResult{Sent: false, Status: msg, ScoutModel: scoutModelUsed}, nil
 	}
-	if !force && isTopicRecentlyCovered(hist, proposal.TopicKey, now, proactiveTopicCooldownDuration) {
-		msg := "静默：近 7 天已聊过同类话题 (" + truncateOneLine(proposal.TopicKey, 36) + ")"
-		recordState(msg, false, true, ignoredCount, hist)
-		return ProactiveTriggerResult{Sent: false, Status: msg, ScoutModel: scoutModelUsed}, nil
+	if !force {
+		if covered, matchedKey := isProposalRecentlyCovered(hist, proposal, now, proactiveTopicCooldownDuration); covered {
+			msg := "静默：近期已聊过同类话题 (" + matchedKey + ")"
+			log.Printf("[proactive] bot=%s scout=%s deduped topic=%s matched=%s", bot.ID, scoutModelUsed, proposal.TopicKey, matchedKey)
+			recordState(msg, false, true, ignoredCount, hist, 0)
+			return ProactiveTriggerResult{Sent: false, Status: msg, ScoutModel: scoutModelUsed}, nil
+		}
 	}
 	if proposal.Bucket == proactiveBucketSerendipity && len(proposal.Evidence) == 0 && !force {
-		if urls := proactiveURLRe.FindAllString(proposal.Angle, 3); len(urls) > 0 {
+		if urls := proactiveURLRe.FindAllString(proposal.Angle+" "+proposal.DraftMessage, 3); len(urls) > 0 {
 			proposal.Evidence = urls
 		} else {
 			msg := "静默：灵感火花缺少真实查证依据，已拦截防幻觉"
-			recordState(msg, false, true, ignoredCount, hist)
+			recordState(msg, false, true, ignoredCount, hist, 0)
 			return ProactiveTriggerResult{Sent: false, Status: msg, ScoutModel: scoutModelUsed}, nil
 		}
 	}
 
-	// Stage 2: Writer Composes Natural Message
+	// Stage 2: Writer Composes Natural Message (gracefully falls back to Scout draft_message if Writer errors)
 	rawDraft, writerModelUsed, err := e.runProactiveWriter(ctx, bot, conv, cfg, proposal, teamBrief, snap, now)
+	if (err != nil || strings.TrimSpace(rawDraft) == "") && strings.TrimSpace(proposal.DraftMessage) != "" {
+		e.mu.Lock()
+		hasWriterHook := e.proactiveWriterFn != nil
+		e.mu.Unlock()
+		if !hasWriterHook {
+			log.Printf("[proactive] bot=%s writer failed (%v), using Scout draft_message fallback", bot.ID, err)
+			rawDraft = strings.TrimSpace(proposal.DraftMessage)
+			if writerModelUsed == "" {
+				writerModelUsed = scoutModelUsed
+			}
+			err = nil
+		}
+	}
 	if err != nil || strings.TrimSpace(rawDraft) == "" {
 		status := "成稿阶段未产出内容"
 		if err != nil {
 			status = "成稿失败：" + truncateOneLine(err.Error(), 80)
 		}
-		recordState(status, false, true, ignoredCount, hist)
+		log.Printf("[proactive] bot=%s force=%v writer=%s failed: %s", bot.ID, force, writerModelUsed, status)
+		recordState(status, false, true, ignoredCount, hist, 0)
 		notifyManualFailure(status)
 		return ProactiveTriggerResult{Sent: false, Status: status, ScoutModel: scoutModelUsed, WriterModel: writerModelUsed}, err
 	}
@@ -1826,47 +2630,40 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 	cleanedText, qCard, _ := extractInteractiveTags(rawDraft)
 	cleanedText = strings.TrimSpace(cleanedText)
 	if cleanedText == "" || strings.Contains(cleanedText, "[SILENT_OK]") {
-		recordState("静默：成稿阶段主动放弃发送", false, true, ignoredCount, hist)
+		recordState("静默：成稿阶段主动放弃发送", false, true, ignoredCount, hist, 0)
 		notifyManualFailure("成稿阶段未找到足够具体的内容")
 		return ProactiveTriggerResult{Sent: false, Status: "静默：成稿阶段主动放弃发送", ScoutModel: scoutModelUsed, WriterModel: writerModelUsed}, nil
+	}
+	if qCard == nil {
+		qCard = buildFallbackProactiveQuestionCard(e, proposal)
+	}
+
+	if repeatsTeammateReport(snap, bot.ID, cleanedText) {
+		const status = "主动消息与其他助手的汇报重复，未推送"
+		recordState(status, false, true, ignoredCount, hist, 0)
+		notifyManualFailure(status)
+		return ProactiveTriggerResult{Status: status, ScoutModel: scoutModelUsed, WriterModel: writerModelUsed}, nil
 	}
 
 	nowMs := time.Now().UnixMilli()
 	bubbleID := e.store.NextID("ba_pr")
-	botIDCopy := bot.ID
 	modCopy := writerModelUsed
 	if modCopy == "" {
 		modCopy = bot.Model
 	}
-
-	// Always append to main conversation messages (NEVER pollute an active SideChat sandbox).
-	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
-		for i := range d.BotConversations {
-			if d.BotConversations[i].ID == conv.ID {
-				c := d.BotConversations[i]
-				c.Messages = append(c.Messages, proto.BotChatBubble{
-					ID:             bubbleID,
-					IsFromUser:     false,
-					Text:           cleanedText,
-					Timestamp:      "刚刚",
-					SpeakerBotID:   &botIDCopy,
-					EngineBadge:    &modCopy,
-					DeliveryStatus: "REPLIED",
-					QuestionCard:   qCard,
-					ProactiveKind:  proposal.Bucket,
-					CreatedAtMs:    nowMs,
-				})
-				c.LastTime = "刚刚"
-				c.UpdatedAtMs = nowMs
-				c.OrderSeq = e.store.NextBotOrderSeq()
-				c.MessageSeq++
-				store.BumpBotConvUnread(&c, nil, nil)
-				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
-			}
-		}
-		return proto.DeltaPatch{}
-	})
+	deliveredMuted := conv.IsMuted
+	if !e.appendBotReport(bot.ID, conv.ID, proto.BotChatBubble{
+		ID:            bubbleID,
+		Text:          cleanedText,
+		EngineBadge:   &modCopy,
+		QuestionCard:  qCard,
+		ProactiveKind: proposal.Bucket,
+		CreatedAtMs:   nowMs,
+	}) {
+		const status = "原会话已失效，未推送"
+		recordState(status, false, true, ignoredCount, hist, 0)
+		return ProactiveTriggerResult{Status: status, ScoutModel: scoutModelUsed, WriterModel: writerModelUsed}, nil
+	}
 
 	entry := ProactiveHistoryEntry{
 		ID:              e.store.NextID("pr"),
@@ -1887,7 +2684,11 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 	e.proactiveMu.Unlock()
 
 	sentStatus := "已发送 · " + proactiveKindLabel(proposal.Bucket)
-	recordState(sentStatus, true, true, ignoredCount, latestHist)
+	if deliveredMuted {
+		sentStatus += "（免打扰静默送达）"
+	}
+	log.Printf("[proactive] bot=%s force=%v delivered kind=%s topic=%s muted=%v scout=%s writer=%s", bot.ID, force, proposal.Bucket, entry.TopicKey, deliveredMuted, scoutModelUsed, writerModelUsed)
+	recordState(sentStatus, true, true, ignoredCount, latestHist, nowMs)
 
 	e.store.BroadcastEnvelope(proto.RpcEnvelope{
 		Type: proto.EventNotify,
@@ -1919,6 +2720,34 @@ func (e *Engine) RunBotProactivePulse(ctx context.Context, botID string, force b
 	}, nil
 }
 
+// A chief can synthesize a teammate's findings. A verbatim replay of a
+// recent report in another DM must not be presented as a fresh pulse.
+func repeatsTeammateReport(snap proto.WorkspaceSyncSnapshot, botID, draft string) bool {
+	text := normalizeQuoteCompareText(draft)
+	if text == "" {
+		return false
+	}
+	for _, c := range snap.BotConversations {
+		if c.BotID == botID || !isBotReportTarget(c, c.BotID) {
+			continue
+		}
+		for i := len(c.Messages) - 1; i >= 0 && i >= len(c.Messages)-12; i-- {
+			m := c.Messages[i]
+			if m.IsContextResetMarker {
+				break
+			}
+			if m.IsFromUser || (m.ProactiveKind == "" && !strings.HasPrefix(m.ID, "ba_pr") &&
+				!strings.HasPrefix(m.ID, "ba_rt") && !(i > 0 && c.Messages[i-1].IsFromUser && isBotScheduledPrompt(c.Messages[i-1].Text))) {
+				continue
+			}
+			if normalizeQuoteCompareText(m.Text) == text {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (e *Engine) buildProactiveScoutToolSpecs(tctx BotToolContext, sources []string) []providers.CustomToolSpec {
 	perm := normalizeProactiveScoutPermission(tctx.Permission)
 	tctx.Permission = perm
@@ -1932,23 +2761,26 @@ func (e *Engine) buildProactiveScoutToolSpecs(tctx BotToolContext, sources []str
 	if hasSource(sources, "memory") {
 		allowedNames["memory_search"] = true
 		if perm != "READ_ONLY" {
-			allowedNames["memory_save"] = true
+			allowedNames["memory_upsert"] = true
+			allowedNames["memory_forget"] = true
+			allowedNames["user_profile_update"] = true
 		}
 	}
 	if hasSource(sources, "workspace") {
 		allowedNames["git_status"] = true
+		allowedNames["git_diff"] = true
 		allowedNames["gh_list_prs"] = true
 		allowedNames["gh_list_issues"] = true
 		allowedNames["workspace_rag_search"] = true
-		if perm == "AUTO_EDIT" || perm == "APPROVAL" || perm == "FULL_ACCESS" {
-			allowedNames["workspace_write_file"] = true
-		}
+		allowedNames["workspace_scripts_list"] = true
 		if perm == "APPROVAL" || perm == "FULL_ACCESS" {
-			allowedNames["run_shell"] = true
+			allowedNames["workspace_script_run"] = true
+			allowedNames["sandbox_eval"] = true
 		}
 	}
 	if hasSource(sources, "web") {
 		allowedNames["web_search"] = true
+		allowedNames["web_fetch"] = true
 	}
 	if hasSource(sources, "macos_calendar") && runtime.GOOS == "darwin" {
 		allowedNames["macos_local_tool"] = true
@@ -1999,6 +2831,11 @@ func (e *Engine) runProactiveScout(
 		Depth:      0,
 	}
 	scoutTools := e.buildProactiveScoutToolSpecs(toolCtx, cfg.Sources)
+	scoutToolNames := make([]string, 0, len(scoutTools))
+	for _, s := range scoutTools {
+		scoutToolNames = append(scoutToolNames, s.Name)
+	}
+	toolCtx.AllowedTools = scoutToolNames
 	todaySent := countProactiveSentToday(hist, now)
 	dailyLimit := clampProactiveDailyLimit(cfg.DailyLimit)
 
@@ -2011,23 +2848,30 @@ func (e *Engine) runProactiveScout(
 			roleLabel = "AI 协作助手"
 		}
 	}
-	fmt.Fprintf(&sb, "你是「%s」（%s）的后台情报侦察员。当前时间：%s（%s）。今日主动消息进度：%d / %d 条。\n",
+	fmt.Fprintf(&sb, "你是「%s」（%s）的后台情报侦察与前置调研员。当前时间：%s（%s）。今日主动消息进度：%d / %d 条。\n",
 		bot.Name, roleLabel, now.Format("2006-01-02 15:04 (Mon)"), proactiveTimeOfDayLabel(now), todaySent, dailyLimit)
-	sb.WriteString("你的职责：基于用户关注方向、工作区进展、长期记忆、团队动态或实时检索，找到一条**具体、真实、对用户当下有帮助或有启发**的主动消息切入点。\n")
+	if isDispatcherBot(bot) && hasSource(cfg.Sources, "team_intel") {
+		sb.WriteString(dispatcherReportGuidance + "\n")
+	} else {
+		sb.WriteString("只围绕当前助手的职责和关注方向选题，不复述其他助手的汇报，也不接手它们的定时任务。\n")
+	}
+	sb.WriteString("你的核心目标不是写泛泛的科普或闲聊，而是**替用户提前做好一半功课，带着可验证的一手发现或可立即推进的方案来找用户拍板**。\n")
 	sb.WriteString("守则：\n")
 	if force {
-		sb.WriteString("1. 本次是用户手动点击「试发一条」，请务必基于真实上下文或调用一次 web_search 产出一个具体且有价值的切入点，设置 should_send=true（仍须完全基于真实事实，禁止编造）。\n")
+		sb.WriteString("1. 本次是用户手动点击「试发一条」，请务必基于真实上下文、高信号阻塞项，或调用 `web_search`（并用 `web_fetch` 核实关键链接正文）产出一个**有干货、能立刻派上用场**的切入点，设置 should_send=true（绝不编造事实）。\n")
 	} else if dailyLimit >= 4 {
-		sb.WriteString(fmt.Sprintf("1. 用户主动设置了较高频次（每天 %d 条，今日已发 %d 条），期待定时收到有干货、能推动进展或带来新启发的消息。只要能结合真实上下文或 web_search 找到与近 7 天不重复的新切入点，就积极输出 should_send=true；仅在确实完全无新角度时返回 should_send=false。\n", dailyLimit, todaySent))
+		sb.WriteString(fmt.Sprintf("1. 用户主动设置了高频推送（每天 %d 条，今日已发 %d 条），期待持续收到紧贴其工作/关注方向的实用进展、未闭环提醒或一手深度情报。只要有与近 7 天不重复的真实新切入点，就积极输出 should_send=true；仅在确实完全无新角度时返回 should_send=false。\n", dailyLimit, todaySent))
 	} else {
-		sb.WriteString("1. 保持高信噪比：有具体线索、未闭环推进点或真凭实据的新鲜发现时输出 should_send=true；若完全没有新内容再输出 should_send=false。\n")
+		sb.WriteString("1. 保持高实用密度：优先抓取「待处理阻塞/风险」「未闭环问题的前置答案」或「紧扣用户关注方向的一手最新情报」并输出 should_send=true；绝不为了发消息而发无用寒暄或鸡汤，确实无新内容时返回 should_send=false。\n")
 	}
-	sb.WriteString("2. 绝不编造新闻、项目、链接或事实。若选 serendipity（灵感火花），先调用 web_search 查证真实新鲜来源，并在 evidence 中填写真实标题或 URL；如果当前环境无法联网搜索，改选 ceo_radar 或 memory_echo 并基于已有真实上下文切入。\n")
-	sb.WriteString("3. 本轮允许选择的类别（bucket 必须取其一）：" + strings.Join(allowedBuckets, " | ") + "\n")
-	sb.WriteString("   - ceo_radar：项目/工作区改动与风险提醒、跨 Bot 进展汇总、未收尾任务的下一步建议\n")
-	sb.WriteString("   - memory_echo：从记忆/近期对话中翻出用户之前提过但没收尾的想法，给出具体推进建议或补充思路\n")
-	sb.WriteString("   - serendipity：结合用户关注方向与技术栈，通过 web_search 挖一个新鲜实用的开源工具、技术动态或反直觉洞察\n")
-	sb.WriteString("   - delight：结合近期进展的轻量阶段性复盘或让人会心一笑的小启发\n")
+	sb.WriteString("2. **先查证再提案**：绝不编造新闻、数据、项目、代码或链接。若选 serendipity（定向深度情报），先调用 `web_search`（在搜索词中尽量带上 " + now.Format("2006") + " 年近期时间锚点）查最新一手动态，并尽量对最核心的 1 条链接调 `web_fetch` 读正文提炼硬核事实，把真实 URL 写入 evidence；如果无法联网，请改选 ceo_radar 或 memory_echo，优先围绕下方的真实待处理信号/活跃代码仓库改动/近期未闭环话题切入。\n")
+	sb.WriteString("3. **时间诚实与反炒冷饭铁律**：每条上下文都标注了时间标签（如 `[6天前 12-03]`）。**严禁**把超过 24 小时的旧对话称为「你刚问的/刚测通的」，也**严禁**重复提醒已过期的旧报错；引用多日前关注过的方向时，必须带来**今天新核实的一手新动态/新方案**。\n")
+	sb.WriteString("4. **主题轮换铁律**：仔细检查下方 `[近 7 天已发主动话题]`。如果近 24–72 小时已经发过某个主题（例如已发过一次组网/VPS/DERP），本轮**严禁**继续围绕同一旧聊或同类工具衍生连发，必须主动切换到全新高价值维度（例如用户当前正在改的代码仓库进展、关注方向或下属 Bot 领域的今日一手新动态、或真实待处理事项）。\n")
+	sb.WriteString("5. **紧扣定位与关注方向**：如果用户指定了「主动关注方向」或本助手有明确专职定位（SOUL.md），最高优先级围绕该方向深挖实用增量；不要偏题发无关小彩蛋。\n")
+	sb.WriteString("6. 本轮允许选择的类别（bucket 必须取其一）：" + strings.Join(allowedBuckets, " | ") + "\n")
+	sb.WriteString("   - ceo_radar：当前活跃代码仓库的实质进展/具体改动文件风险、48 小时内真实待审批/待接管/未读编码成果、跨 Bot 进展汇总与下一步推进建议\n")
+	sb.WriteString("   - memory_echo：揪出用户近期提过/问过/卡住但尚未收尾且近 7 天未重复聊过的事，先做好前置调研或方案对比，直接给可执行结论\n")
+	sb.WriteString("   - serendipity：紧扣用户关注方向/助手专职领域/跨 Bot 兴趣主题，经 web_search + web_fetch 核实的最新一手动态、新工具、关键数据或反直觉洞察\n")
 
 	if focus := normalizeProactiveFocus(cfg.Focus); focus != "" {
 		fmt.Fprintf(&sb, "\n[用户明确指定的主动关注方向（最高优先级）]\n%s\n", focus)
@@ -2039,73 +2883,98 @@ func (e *Engine) runProactiveScout(
 		fmt.Fprintf(&sb, "\n[全局用户画像 USER.md]\n%s\n", truncateRunes(up, 800))
 	}
 	if mm := strings.TrimSpace(bot.MemoryMarkdown); mm != "" {
-		fmt.Fprintf(&sb, "\n[%s 长期记忆 MEMORY.md]\n%s\n", bot.Name, truncateRunes(mm, 800))
+		fmt.Fprintf(&sb, "\n[%s 长期记忆 MEMORY.md]\n%s\n", bot.Name, truncateRunes(mm, 900))
+	}
+	if actionable := e.buildProactiveActionableSignals(bot, snap, now); actionable != "" {
+		fmt.Fprintf(&sb, "\n[当前实时待处理与未闭环高信号（优先核查）]\n%s\n", actionable)
 	}
 	if teamBrief != "" {
 		fmt.Fprintf(&sb, "\n[团队动态与跨助手记忆雷达]\n%s\n", teamBrief)
 	} else if hasSource(cfg.Sources, "workspace") || hasSource(cfg.Sources, "memory") {
-		if sessBrief := buildProactiveSessionsBrief(snap, 4); sessBrief != "" {
+		if sessBrief := buildProactiveSessionsBrief(snap, 5, now); sessBrief != "" {
 			fmt.Fprintf(&sb, "\n[用户近期活跃对话]\n%s\n", sessBrief)
 		}
 	}
 	if hasSource(cfg.Sources, "workspace") {
-		if wsBrief := buildProactiveWorkspaceBrief(ctx, workdir); wsBrief != "" {
-			fmt.Fprintf(&sb, "\n[绑定工作区最新 Git 动态]\n%s\n", wsBrief)
+		if wsBrief := buildProactiveWorkspacesBrief(ctx, bot, snap); wsBrief != "" {
+			fmt.Fprintf(&sb, "\n[近期活跃工作区与 Git 动态]\n%s\n", wsBrief)
 		}
 	}
 	if strings.TrimSpace(cfg.NotesMarkdown) != "" {
 		fmt.Fprintf(&sb, "\n[主动消息偏好与雷区 PROACTIVE.md]\n%s\n", truncateRunes(cfg.NotesMarkdown, 600))
 	}
-	// Recent main-chat snippets for context continuity.
+	// Recent main-chat snippets with explicit relative age tags so Scout never misdates old threads.
 	if len(conv.Messages) > 0 {
-		start := len(conv.Messages) - 8
-		if start < 0 {
-			start = 0
-		}
-		fmt.Fprintf(&sb, "\n[%s 近期主对话摘要]\n", bot.Name)
-		for _, m := range conv.Messages[start:] {
-			if m.IsContextResetMarker || strings.TrimSpace(m.Text) == "" {
+		var lines []string
+		for i := len(conv.Messages) - 1; i >= 0 && len(lines) < 8; i-- {
+			m := conv.Messages[i]
+			if m.IsContextResetMarker || isProactiveErrorNoise(m.Text) || (!m.IsFromUser && m.SpeakerBotID != nil && *m.SpeakerBotID != "" && *m.SpeakerBotID != bot.ID) {
 				continue
 			}
 			who := bot.Name
 			if m.IsFromUser {
 				who = "用户"
 			}
-			fmt.Fprintf(&sb, "- %s: %s\n", who, truncateOneLine(m.Text, 90))
+			ageTag := formatProactiveAgeTag(m.CreatedAtMs, now)
+			if ageTag != "" {
+				ageTag += " "
+			}
+			lines = append(lines, fmt.Sprintf("- %s%s: %s", ageTag, who, truncateOneLine(m.Text, 180)))
+		}
+		if len(lines) > 0 {
+			for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+				lines[i], lines[j] = lines[j], lines[i]
+			}
+			fmt.Fprintf(&sb, "\n[%s 近期主对话脉络]\n%s\n", bot.Name, strings.Join(lines, "\n"))
 		}
 	}
-	// Last 7-day history for topic deduplication.
+	// Last 7-day history with age + summary snippets for strict thematic deduplication.
 	cutoff := now.Add(-proactiveTopicCooldownDuration).UnixMilli()
 	var recentTopics []string
 	for _, it := range hist {
 		if it.CreatedAtMs >= cutoff {
-			recentTopics = append(recentTopics, fmt.Sprintf("[%s] %s (%s)", it.Kind, it.TopicKey, it.Feedback))
+			ageTag := formatProactiveAgeTag(it.CreatedAtMs, now)
+			fb := it.Feedback
+			if fb == "" {
+				fb = "未回复"
+			}
+			sum := truncateOneLine(it.Summary, 68)
+			if sum != "" {
+				recentTopics = append(recentTopics, fmt.Sprintf("%s [%s] %s (%s) — %s", ageTag, it.Kind, it.TopicKey, fb, sum))
+			} else {
+				recentTopics = append(recentTopics, fmt.Sprintf("%s [%s] %s (%s)", ageTag, it.Kind, it.TopicKey, fb))
+			}
 		}
 	}
 	if len(recentTopics) > 0 {
-		fmt.Fprintf(&sb, "\n[近 7 天已发主动话题（避免重复）]\n- %s\n", strings.Join(recentTopics, "\n- "))
+		fmt.Fprintf(&sb, "\n[近 7 天已发主动话题（严禁重复或同题衍生）]\n- %s\n", strings.Join(recentTopics, "\n- "))
 	}
 
-	sb.WriteString("\n最后请**只输出一段合法 JSON**（不要输出多余解释）：\n")
-	sb.WriteString(`{"should_send": true, "bucket": "ceo_radar|memory_echo|serendipity|delight", "topic_key": "简短主题去重键", "usefulness_score": 1-10, "fun_score": 1-10, "evidence": ["查证依据或URL"], "angle": "准备给用户讲的核心发现与切入角度（100-260字）", "reason": "判断理由"}`)
+	sb.WriteString("\n最后请**只输出一段合法 JSON**（不要输出多余解释，注意 JSON 字符串内换行写 \\n、不要尾随逗号）：\n")
+	sb.WriteString(`{"should_send": true, "bucket": "ceo_radar|memory_echo|serendipity", "topic_key": "简短主题去重键", "usefulness_score": 1-10, "fun_score": 1-10, "evidence": ["查证依据或真实URL"], "angle": "直接给出已完成的前置发现、关键数据/代码事实与明确结论（120-280字）", "draft_message": "可选：按搭档口吻写好的3-5句高密度消息草稿（不带模板寒暄）", "suggested_actions": ["贴合本条的具体一键行动1（<=12字）", "贴合本条的具体一键行动2（<=12字）"], "reason": "判断理由"}`)
 
 	promptStr := sb.String()
 	runScoutTurn := func(pProv, pModel, pEff, pPerm string, pFast bool, fallbackModel string) providers.TurnResult {
-		sctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		sctx, cancel := context.WithTimeout(ctx, proactiveScoutTimeout)
 		defer cancel()
+		var scoutMCP *providers.MiloMCPConfig
+		if len(scoutToolNames) > 0 {
+			scoutMCP = e.miloBotMCPConfigWithAllowed(bot, conv, workdir, pPerm, "", 0, scoutToolNames)
+		}
 		return providers.RunTurn(sctx, providers.TurnRequest{
+			BotID:              bot.ID,
 			Provider:           pProv,
 			Model:              pModel,
 			ReasoningEffort:    pEff,
 			Permission:         pPerm,
 			FastMode:           pFast,
-			SystemPrompt:       "你是高效的情报侦察与选题引擎。需要核实时可调用工具，最终只返回一段合法 JSON 对象。",
+			SystemPrompt:       "你是高效的情报侦察与选题引擎。需要核实时优先调用已授权只读工具（切勿尝试执行终端命令或改文件），最终只返回一段合法 JSON 对象。",
 			Prompt:             promptStr,
 			Workdir:            workdir,
 			UploadsDir:         e.store.UploadsDir(),
 			AllowFallback:      true,
 			FallbackModel:      fallbackModel,
-			MiloMCP:            e.miloBotMCPConfig(bot, conv, workdir, pPerm),
+			MiloMCP:            scoutMCP,
 			ExternalMCPServers: e.externalMCPServersIfEnabled(snap.Plugins),
 			CustomTools:        scoutTools,
 			ExecuteCustomTool: func(tctx2 context.Context, name, rawArgs string) (string, proto.BotProcessStep, bool) {
@@ -2115,13 +2984,21 @@ func (e *Engine) runProactiveScout(
 	}
 
 	res := runScoutTurn(prov, model, eff, perm, fast, bot.Model)
-	// If the chosen lightweight Scout model errored out, automatically retry once using the Bot's own primary engine.
-	if res.Error != nil && strings.TrimSpace(res.FullText) == "" && (ctx == nil || ctx.Err() == nil) {
+	prop, parsed := extractProactiveProposalJSON(res.FullText)
+
+	// Retry once on the Bot's primary engine whenever Scout failed, timed out before emitting valid JSON,
+	// or ended with a read-only refusal stub.
+	if !parsed && (res.Error != nil || strings.TrimSpace(res.FullText) == "" || isProactiveScoutRefusalText(res.FullText)) && (ctx == nil || ctx.Err() == nil) {
 		pProv, pMod, pEff, _, pFast := resolveBotConvEngine(bot, conv, snap.ProviderSubscriptions, snap.ModelCatalog)
 		if !strings.EqualFold(pProv, prov) || !strings.EqualFold(pMod, model) {
+			log.Printf("[proactive] bot=%s scout=%s/%s retry with primary=%s/%s (err=%v refusal=%v)", bot.ID, prov, model, pProv, pMod, res.Error, isProactiveScoutRefusalText(res.FullText))
 			retryRes := runScoutTurn(pProv, pMod, pEff, perm, pFast, bot.FallbackModel)
-			if retryRes.Error == nil || strings.TrimSpace(retryRes.FullText) != "" {
+			retryProp, retryParsed := extractProactiveProposalJSON(retryRes.FullText)
+			if retryParsed || (retryRes.Error == nil && strings.TrimSpace(retryRes.FullText) != "") {
 				res = retryRes
+				prop = retryProp
+				parsed = retryParsed
+				prov = pProv
 				model = pMod
 			}
 		}
@@ -2131,14 +3008,55 @@ func (e *Engine) runProactiveScout(
 	if res.ModelUsed != "" {
 		usedMod = res.ModelUsed
 	}
-	if res.Error != nil && strings.TrimSpace(res.FullText) == "" {
+	if parsed {
+		return prop, usedMod, nil
+	}
+	// Never mask a real timeout/provider error as a JSON parse failure just because partial text was streamed.
+	if res.Error != nil {
 		return ProactiveScoutProposal{}, usedMod, res.Error
 	}
-	prop, parsed := extractProactiveProposalJSON(res.FullText)
-	if !parsed {
-		return ProactiveScoutProposal{ShouldSend: false, Reason: "侦察结果格式无法解析"}, usedMod, nil
+	// If Scout completed rich research in prose/Markdown without JSON wrapping, run a fast tool-free
+	// JSON structuring pass instead of throwing away the research.
+	trimmedRaw := strings.TrimSpace(res.FullText)
+	if utf8.RuneCountInString(trimmedRaw) >= 40 && !isProactiveScoutRefusalText(trimmedRaw) && (ctx == nil || ctx.Err() == nil) {
+		if repaired, okRepair := e.repairProactiveProposalJSON(ctx, prov, model, allowedBuckets, trimmedRaw); okRepair {
+			log.Printf("[proactive] bot=%s scout=%s repaired prose output into structured proposal (send=%v bucket=%s)", bot.ID, usedMod, repaired.ShouldSend, repaired.Bucket)
+			return repaired, usedMod, nil
+		}
 	}
-	return prop, usedMod, nil
+	log.Printf("[proactive] bot=%s scout=%s unparseable output sample=%q", bot.ID, usedMod, truncateOneLine(trimmedRaw, 180))
+	return ProactiveScoutProposal{ShouldSend: false, Reason: "侦察结果格式无法解析"}, usedMod, nil
+}
+
+func (e *Engine) repairProactiveProposalJSON(
+	ctx context.Context,
+	prov, model string,
+	allowedBuckets []string,
+	rawProse string,
+) (ProactiveScoutProposal, bool) {
+	rctx, cancel := context.WithTimeout(ctx, proactiveScoutRepairTimeout)
+	defer cancel()
+	repairPrompt := fmt.Sprintf(
+		"请把下面这段调研侦察结论严格整理为一个合法 JSON 对象（不要输出任何解释或多余文字）。\n"+
+			"字段：{\"should_send\": bool, \"bucket\": \"%s\", \"topic_key\": \"简短英文或中文去重键\", \"usefulness_score\": 1-10, \"fun_score\": 1-10, \"evidence\": [\"保留原文中真实URL或依据，切勿编造\"], \"angle\": \"提炼核心发现与事实（120-260字）\", \"draft_message\": \"3-5句高信息密度搭档口吻草稿\", \"suggested_actions\": [\"具体行动1\", \"具体行动2\"], \"reason\": \"简短理由\"}\n\n"+
+			"[原始侦察输出]\n%s",
+		strings.Join(allowedBuckets, "|"),
+		truncateRunes(rawProse, 2800),
+	)
+	res := providers.RunTurn(rctx, providers.TurnRequest{
+		Provider:      prov,
+		Model:         model,
+		Permission:    "READ_ONLY",
+		SystemPrompt:  "你是严格的 JSON 结构化提取器，只输出单个合法 JSON 对象，绝不编造事实或链接。",
+		Prompt:        repairPrompt,
+		QuickDirect:   true,
+		MaxTokens:     900,
+		AllowFallback: true,
+	}, providers.StreamCallbacks{})
+	if strings.TrimSpace(res.FullText) == "" {
+		return ProactiveScoutProposal{}, false
+	}
+	return extractProactiveProposalJSON(res.FullText)
 }
 
 func (e *Engine) runProactiveWriter(
@@ -2168,6 +3086,7 @@ func (e *Engine) runProactiveWriter(
 		EffectivePermission: perm,
 		UserProfileMD:       e.ReadUserProfileMD(),
 		TeamIntelBrief:      teamBrief,
+		BackgroundReport:    true,
 		MemoryEnabled:       e.isPluginEnabled(snap.Plugins, "pl_memory"),
 		Now:                 now,
 	})
@@ -2186,6 +3105,9 @@ func (e *Engine) runProactiveWriter(
 	if len(proposal.Evidence) > 0 {
 		fmt.Fprintf(&wb, "已核实依据：\n- %s\n", strings.Join(proposal.Evidence, "\n- "))
 	}
+	if len(proposal.SuggestedActions) > 0 {
+		fmt.Fprintf(&wb, "建议的一键后续动作：%s\n", strings.Join(proposal.SuggestedActions, " / "))
+	}
 	if focus := normalizeProactiveFocus(cfg.Focus); focus != "" {
 		fmt.Fprintf(&wb, "用户关注方向：%s\n", focus)
 	}
@@ -2193,14 +3115,15 @@ func (e *Engine) runProactiveWriter(
 		fmt.Fprintf(&wb, "\n用户偏好参考：\n%s\n", truncateRunes(cfg.NotesMarkdown, 450))
 	}
 	wb.WriteString("\n写作要求：\n")
-	fmt.Fprintf(&wb, "1. 用%s自然、敏锐、直接给干货的口吻，像高段位搭档随手发来一条消息（3–6 句话，直奔重点、有具体信息量、不啰嗦）。\n", personaDesc)
-	wb.WriteString("2. **严禁**加上「⏱ 主动巡检提醒」「早安！」「尊敬的用户」等机器人模板开头。\n")
-	wb.WriteString("3. 给出明确的上下文/依据或可执行建议，有核实链接就自然附上。\n")
-	wb.WriteString("4. 如适合给用户一个零摩擦的下一步，可在末尾附一行 `<milo_question>{\"question\":\"要怎么处理这条？\",\"options\":[\"展开聊聊\",\"帮我推进\",\"以后少推这类\"]}</milo_question>`（选项按实际语境精简为 2-3 个短语）。\n")
+	fmt.Fprintf(&wb, "1. 用%s直接、敏锐、能干活的搭档口吻写（3–6 句话，高信息密度，禁止废话和鸡汤）。\n", personaDesc)
+	wb.WriteString("2. **结构明确、时间诚实**：第一句直接甩核心结论或刚发现的新变化；紧接着给出 2–3 个具体事实/数据/仓库位置/真实链接；最后一句告诉用户你现在就能直接帮他推进什么。切勿把多日前的旧对话说成「你刚问的/刚测通的」。\n")
+	wb.WriteString("3. **严禁**加上「⏱ 主动巡检提醒」「早安！」「尊敬的用户」「顺手分享一个」等机器人模板开头。\n")
+	wb.WriteString("4. **必须**在末尾附一行贴合本条具体内容的快捷行动卡，让用户点一下就能直接驱动你执行或调教偏好，例如：`<milo_question>{\"question\":\"要怎么处理这条？\",\"options\":[\"具体行动A\",\"具体行动B\",\"以后少推这类\"]}</milo_question>`（前 2 个选项必须换成针对本条内容的具体动词短语，不超过 12 字）。\n")
 
 	wctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	res := providers.RunTurn(wctx, providers.TurnRequest{
+		BotID:           bot.ID,
 		Provider:        prov,
 		Model:           model,
 		ReasoningEffort: eff,
@@ -2292,47 +3215,92 @@ func (e *Engine) RecordProactiveConvRead(convID string) {
 	if safeIdentifier(botID) == "" {
 		return
 	}
+	now := time.Now()
 	e.proactiveMu.Lock()
 	e.resetProactiveBackoffLocked(botID)
+	st := e.loadProactiveStateLocked(botID)
+	hist := e.loadProactiveHistoryLocked(botID)
 	e.proactiveMu.Unlock()
+
+	lastSentMs := st.LastSentAtMs
+	if lm := latestProactiveHistoryMs(hist); lm > lastSentMs {
+		lastSentMs = lm
+	}
+	if st.LastStatus != "" {
+		e.mirrorProactiveTelemetry(botID, countProactiveSentToday(hist, now), lastSentMs, st.LastStatus)
+	}
+}
+
+func isProactiveNegativeReplyCue(replyText string) bool {
+	lower := strings.ToLower(strings.TrimSpace(replyText))
+	return strings.Contains(lower, "少推这类") || strings.Contains(lower, "少发这类") ||
+		strings.Contains(lower, "别推这类") || strings.Contains(lower, "不感兴趣") ||
+		strings.Contains(lower, "less like this")
 }
 
 // RecordProactiveUserReply is invoked whenever the user sends a message in a Bot's main conversation.
 // It clears any backoff pause, marks an unanswered proactive bubble as replied, and captures
-// explicit "少推这类" opt-out signals automatically.
-func (e *Engine) RecordProactiveUserReply(botID, convID, replyText string) {
+// explicit "少推这类" opt-out signals automatically (preferring an explicitly quoted proactive bubble).
+func (e *Engine) RecordProactiveUserReply(botID, convID, replyText string, quotedBubbleIDs ...string) {
 	if safeIdentifier(botID) == "" || strings.TrimSpace(convID) == "" {
 		return
 	}
+	quotedBubbleID := ""
+	if len(quotedBubbleIDs) > 0 {
+		quotedBubbleID = strings.TrimSpace(quotedBubbleIDs[0])
+	}
 	now := time.Now()
 	nowMs := now.UnixMilli()
-	lower := strings.ToLower(strings.TrimSpace(replyText))
-	isNegativeCue := strings.Contains(lower, "少推这类") || strings.Contains(lower, "少发这类") ||
-		strings.Contains(lower, "别推这类") || strings.Contains(lower, "不感兴趣") ||
-		strings.Contains(lower, "less like this")
+	isNegativeCue := isProactiveNegativeReplyCue(replyText)
 
 	e.proactiveMu.Lock()
 	hist := e.loadProactiveHistoryLocked(botID)
 	var negativeTopic *ProactiveHistoryEntry
 	if len(hist) > 0 {
-		last := &hist[len(hist)-1]
-		if last.ConvID == convID && last.Feedback == "" {
+		targetIdx := -1
+		if quotedBubbleID != "" {
+			for i := len(hist) - 1; i >= 0; i-- {
+				if hist[i].BubbleID == quotedBubbleID && hist[i].ConvID == convID {
+					targetIdx = i
+					break
+				}
+			}
+		}
+		if targetIdx < 0 {
+			lastIdx := len(hist) - 1
+			if hist[lastIdx].ConvID == convID && hist[lastIdx].Feedback == "" {
+				targetIdx = lastIdx
+			}
+		}
+		if targetIdx >= 0 && (hist[targetIdx].Feedback == "" || isNegativeCue) {
 			if isNegativeCue {
-				last.Feedback = "negative"
-				cp := *last
+				hist[targetIdx].Feedback = "negative"
+				cp := hist[targetIdx]
 				negativeTopic = &cp
 			} else {
-				last.Feedback = "replied"
+				hist[targetIdx].Feedback = "replied"
 			}
-			last.FeedbackAtMs = nowMs
+			hist[targetIdx].FeedbackAtMs = nowMs
 			_ = e.saveProactiveHistoryLocked(botID, hist)
 		}
 	}
+	var mirroredStatus string
+	var mirroredLastSent int64
 	if !isNegativeCue {
 		e.resetProactiveBackoffLocked(botID)
+		st := e.loadProactiveStateLocked(botID)
+		mirroredStatus = st.LastStatus
+		mirroredLastSent = st.LastSentAtMs
+		if lm := latestProactiveHistoryMs(hist); lm > mirroredLastSent {
+			mirroredLastSent = lm
+		}
 	}
+	todayCnt := countProactiveSentToday(hist, now)
 	e.proactiveMu.Unlock()
 
+	if !isNegativeCue && mirroredStatus != "" {
+		e.mirrorProactiveTelemetry(botID, todayCnt, mirroredLastSent, mirroredStatus)
+	}
 	if negativeTopic != nil {
 		note := fmt.Sprintf("[%s] %s", proactiveKindLabel(negativeTopic.Kind), negativeTopic.TopicKey)
 		_, _ = e.UpdateBotProactiveConfig(botID, ProactiveUpdatePatch{AppendDislike: note})

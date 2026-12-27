@@ -19,6 +19,7 @@ import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.ShimmerTextView
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -225,7 +226,7 @@ internal class BotTypingDotsView(
 internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
 
     private val dotsView = BotTypingDotsView(context, dotDiameterDp = 5.8f)
-    private val statusTv = TextView(context).apply {
+    private val statusTv = ShimmerTextView(context).apply {
         textSize = 13.5f
         typeface = fontMedium
         maxLines = 1
@@ -348,6 +349,7 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
 
         if (!showActivityStage) {
             dotsView.tintColor = p.textSecondary
+            statusTv.setShimmerState(false, p.textPrimary, p.textPrimary)
             statusTv.visibility = View.GONE
             timerTv.visibility = View.GONE
             chevronIv.visibility = View.GONE
@@ -364,7 +366,9 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
             }
             statusTv.visibility = View.VISIBLE
             statusTv.text = label
-            statusTv.setTextColor(p.textPrimary)
+            val shimmerBase = ColorUtils.blendARGB(p.textMuted, p.textSecondary, 0.45f)
+            val shimmerHighlight = ColorUtils.blendARGB(p.textSecondary, p.textPrimary, 0.72f)
+            statusTv.setShimmerState(!isReduceMotionEnabled(context), shimmerBase, shimmerHighlight)
             if (boundMaxWidthPx > 0) {
                 statusTv.maxWidth = (boundMaxWidthPx - dp(92f)).coerceAtLeast(dp(110f))
             }
@@ -405,6 +409,8 @@ internal class BotLivePresenceView(context: Context) : LinearLayout(context) {
         tickScheduled = false
         tickHandler.removeCallbacks(tickRunnable)
         dotsView.stopAnim()
+        val p = AppStore.palette
+        statusTv.setShimmerState(false, p.textPrimary, p.textPrimary)
     }
 
     override fun onAttachedToWindow() {

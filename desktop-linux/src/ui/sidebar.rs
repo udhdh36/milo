@@ -264,6 +264,17 @@ fn populate_chat_sidebar_list(ctrl: &Rc<AppController>, list_box: &GtkBox) {
             || s.provider_name.to_lowercase().contains(&query)
     };
 
+    let mut children_by_parent: std::collections::HashMap<&str, Vec<&SidebarSessionMeta>> =
+        std::collections::HashMap::new();
+    for s in &sessions {
+        if !show_archived && s.is_archived {
+            continue;
+        }
+        if let Some(pid) = s.parent_session_id.as_deref() {
+            children_by_parent.entry(pid).or_default().push(s);
+        }
+    }
+
     // Pinned sessions first
     let pinned: Vec<&SidebarSessionMeta> = sessions
         .iter()
@@ -275,7 +286,7 @@ fn populate_chat_sidebar_list(ctrl: &Rc<AppController>, list_box: &GtkBox) {
         sec.set_xalign(0.0);
         list_box.append(&sec);
         for s in pinned {
-            append_session_and_children(ctrl, list_box, s, &sessions, &active_sid);
+            append_session_and_children(ctrl, list_box, s, &children_by_parent, &active_sid);
         }
     }
 
@@ -342,7 +353,7 @@ fn populate_chat_sidebar_list(ctrl: &Rc<AppController>, list_box: &GtkBox) {
         list_box.append(&p_row);
 
         for s in proj_sessions {
-            append_session_and_children(ctrl, list_box, s, &sessions, &active_sid);
+            append_session_and_children(ctrl, list_box, s, &children_by_parent, &active_sid);
         }
     }
 
@@ -357,7 +368,7 @@ fn populate_chat_sidebar_list(ctrl: &Rc<AppController>, list_box: &GtkBox) {
         sec.set_xalign(0.0);
         list_box.append(&sec);
         for s in standalone {
-            append_session_and_children(ctrl, list_box, s, &sessions, &active_sid);
+            append_session_and_children(ctrl, list_box, s, &children_by_parent, &active_sid);
         }
     }
 
@@ -373,15 +384,14 @@ fn append_session_and_children(
     ctrl: &Rc<AppController>,
     container: &GtkBox,
     s: &SidebarSessionMeta,
-    all_sessions: &[SidebarSessionMeta],
+    children_by_parent: &std::collections::HashMap<&str, Vec<&SidebarSessionMeta>>,
     active_sid: &str,
 ) {
     container.append(&build_session_row(ctrl, s, active_sid, false));
-    for child in all_sessions
-        .iter()
-        .filter(|c| c.parent_session_id.as_deref() == Some(s.id.as_str()))
-    {
-        container.append(&build_session_row(ctrl, child, active_sid, true));
+    if let Some(children) = children_by_parent.get(s.id.as_str()) {
+        for child in children {
+            container.append(&build_session_row(ctrl, child, active_sid, true));
+        }
     }
 }
 
@@ -643,15 +653,31 @@ fn build_session_actions_popover(ctrl: &Rc<AppController>, session_id: &str) -> 
     });
     menu.append(&arch_btn);
 
-    // Delete (with confirmation dialog)
+    // Delete (with locked guard + confirmation dialog)
     let del_btn = Button::with_label(t("删除对话…", "Delete Chat…"));
     del_btn.add_css_class("milo-sidebar-row");
+    del_btn.set_sensitive(!is_locked);
     let c4 = ctrl.clone();
     let sid4 = session_id.to_string();
     let p4 = pop.downgrade();
     del_btn.connect_clicked(move |_| {
         if let Some(p) = p4.upgrade() {
             p.popdown();
+        }
+        let locked_now = c4
+            .state
+            .borrow()
+            .sessions
+            .iter()
+            .find(|s| s.id == sid4)
+            .map(|s| s.is_locked)
+            .unwrap_or(false);
+        if locked_now {
+            c4.show_toast(t(
+                "该聊天已锁定，请先解锁后再删除",
+                "This chat is locked; unlock it before deleting",
+            ));
+            return;
         }
         let label_title = if title_snapshot.trim().is_empty() {
             t("该对话", "this chat").to_string()
@@ -670,6 +696,9 @@ fn build_session_actions_popover(ctrl: &Rc<AppController>, session_id: &str) -> 
             },
             t("删除", "Delete"),
             move || {
+                if !c_del.state.borrow().can_remove_history(&sid_del) {
+                    return;
+                }
                 c_del
                     .daemon
                     .fire_rpc("session.delete", json!({ "sessionId": sid_del }));
@@ -850,6 +879,7 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
     add_bot.set_child(Some(&icon_widget(MiloIcon::Plus, 16, None, 1.9)));
     let c_ab = ctrl.clone();
     add_bot.connect_clicked(move |_| {
+        c_ab.mark_active_visible_targets_read();
         c_ab.state.borrow_mut().bot_view_mode = BotViewMode::CreateBot;
         c_ab.refresh_stage();
     });
@@ -862,6 +892,7 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
     add_grp.set_child(Some(&icon_widget(MiloIcon::Users, 16, None, 1.85)));
     let c_ag = ctrl.clone();
     add_grp.connect_clicked(move |_| {
+        c_ag.mark_active_visible_targets_read();
         c_ag.state.borrow_mut().bot_view_mode = BotViewMode::CreateGroup;
         c_ag.refresh_stage();
     });
@@ -920,7 +951,7 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
                 };
                 SidebarBotConvMeta {
                     id: conv.id.clone(),
-                    title: conv.title.clone(),
+                    title: st.conversation_display_name(conv),
                     kind: conv.kind.clone(),
                     bot_id: conv.bot_id.clone(),
                     member_bot_ids: conv.member_bot_ids.clone(),
@@ -1048,6 +1079,7 @@ fn build_bot_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
             let c = ctrl.clone();
             let bid = bot.id.clone();
             btn.connect_clicked(move |_| {
+                c.mark_active_visible_targets_read();
                 {
                     let mut st = c.state.borrow_mut();
                     st.viewing_bot_profile_id = Some(bid.clone());
@@ -1142,16 +1174,20 @@ fn build_bot_conv_actions_popover(ctrl: &Rc<AppController>, conv_id: &str) -> Po
     });
     menu.append(&mute_btn);
 
-    if unread > 0 {
-        let read_btn = Button::with_label(t("标为已读", "Mark as Read"));
-        read_btn.add_css_class("milo-sidebar-row");
-        let c3 = ctrl.clone();
-        let cid3 = conv_id.to_string();
-        let p3 = pop.downgrade();
-        read_btn.connect_clicked(move |_| {
-            if let Some(p) = p3.upgrade() {
-                p.popdown();
-            }
+    let read_btn = Button::with_label(if unread > 0 {
+        t("标为已读", "Mark as Read")
+    } else {
+        t("标为未读", "Mark as Unread")
+    });
+    read_btn.add_css_class("milo-sidebar-row");
+    let c3 = ctrl.clone();
+    let cid3 = conv_id.to_string();
+    let p3 = pop.downgrade();
+    read_btn.connect_clicked(move |_| {
+        if let Some(p) = p3.upgrade() {
+            p.popdown();
+        }
+        if unread > 0 {
             let snap = {
                 let mut st = c3.state.borrow_mut();
                 let mut out = None;
@@ -1162,6 +1198,10 @@ fn build_bot_conv_actions_popover(ctrl: &Rc<AppController>, conv_id: &str) -> Po
                     }
                     for sc in &mut cv.side_chats {
                         sc.has_unread = false;
+                    }
+                    let latest = crate::state::latest_bot_conv_bubble_id(cv);
+                    if !latest.is_empty() {
+                        cv.last_read_bubble_id = latest;
                     }
                     out = Some(cv.clone());
                 }
@@ -1180,9 +1220,24 @@ fn build_bot_conv_actions_popover(ctrl: &Rc<AppController>, conv_id: &str) -> Po
                 c3.refresh_rail();
                 c3.refresh_sidebar();
             }
-        });
-        menu.append(&read_btn);
-    }
+        } else {
+            {
+                let mut st = c3.state.borrow_mut();
+                if let Some(cv) = st.bot_conversations.iter_mut().find(|x| x.id == cid3) {
+                    cv.unread_count = 1;
+                    cv.last_read_bubble_id.clear();
+                }
+                st.clear_bot_read_watermark(&cid3);
+            }
+            c3.daemon.fire_rpc(
+                "botConv.setUnread",
+                json!({ "conversationId": cid3, "unreadCount": 1 }),
+            );
+            c3.refresh_rail();
+            c3.refresh_sidebar();
+        }
+    });
+    menu.append(&read_btn);
 
     let del_btn = Button::with_label(t("删除会话…", "Delete Conversation…"));
     del_btn.add_css_class("milo-sidebar-row");

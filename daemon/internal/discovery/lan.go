@@ -71,6 +71,7 @@ type tailscaleRawState struct {
 	selfIP    string
 	dnsName   string
 	ips       []string
+	ipv6s     []string
 }
 
 type addrRawState struct {
@@ -122,6 +123,11 @@ func WarmAsync() {
 	}
 }
 
+func wsEndpointForHostPort(host string, port int) string {
+	clean := strings.Trim(strings.TrimSpace(host), "[]")
+	return fmt.Sprintf("ws://%s/ws", net.JoinHostPort(clean, fmt.Sprintf("%d", port)))
+}
+
 func formatTailscaleInfo(raw tailscaleRawState, port int) TailscaleInfo {
 	out := TailscaleInfo{
 		Installed: raw.installed,
@@ -130,13 +136,16 @@ func formatTailscaleInfo(raw tailscaleRawState, port int) TailscaleInfo {
 		DNSName:   raw.dnsName,
 	}
 	if raw.running {
-		eps := make([]string, 0, len(raw.ips)+1)
+		eps := make([]string, 0, len(raw.ips)+len(raw.ipv6s)+1)
 		for _, ip := range raw.ips {
-			eps = append(eps, fmt.Sprintf("ws://%s:%d/ws", ip, port))
+			eps = append(eps, wsEndpointForHostPort(ip, port))
 		}
 		if raw.dnsName != "" {
 			// Prefer direct daemon port over unverified port-443 Tailscale Serve.
-			eps = append(eps, fmt.Sprintf("ws://%s:%d/ws", raw.dnsName, port))
+			eps = append(eps, wsEndpointForHostPort(raw.dnsName, port))
+		}
+		for _, ip6 := range raw.ipv6s {
+			eps = append(eps, wsEndpointForHostPort(ip6, port))
 		}
 		out.Endpoints = eps
 	}
@@ -181,13 +190,21 @@ func probeTailscaleRaw() tailscaleRawState {
 				if out.running {
 					for _, ipStr := range doc.Self.TailscaleIPs {
 						ip := net.ParseIP(strings.TrimSpace(ipStr))
-						if ip != nil && ip.To4() != nil {
-							s := ip.String()
+						if ip == nil {
+							continue
+						}
+						if ip4 := ip.To4(); ip4 != nil {
+							s := ip4.String()
 							if out.selfIP == "" {
 								out.selfIP = s
 							}
 							out.ips = append(out.ips, s)
+						} else if tailscaleULAIPv6 != nil && tailscaleULAIPv6.Contains(ip) {
+							out.ipv6s = append(out.ipv6s, ip.String())
 						}
+					}
+					if out.selfIP == "" && len(out.ipv6s) > 0 {
+						out.selfIP = out.ipv6s[0]
 					}
 					dns := strings.TrimSuffix(strings.TrimSpace(doc.Self.DNSName), ".")
 					if dns != "" {
@@ -247,6 +264,11 @@ func IsLoopbackListenAddr(addr string) bool {
 
 var tailscaleCGNAT = func() *net.IPNet {
 	_, n, _ := net.ParseCIDR("100.64.0.0/10")
+	return n
+}()
+
+var tailscaleULAIPv6 = func() *net.IPNet {
+	_, n, _ := net.ParseCIDR("fd7a:115c:a1e0::/48")
 	return n
 }()
 

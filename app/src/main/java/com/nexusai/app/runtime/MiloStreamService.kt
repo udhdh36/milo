@@ -52,11 +52,11 @@ class MiloStreamService : Service() {
         val connected = intent?.getBooleanExtra(EXTRA_CONNECTED, MiloRemoteClient.isConnected) ?: MiloRemoteClient.isConnected
         val hostLabel = intent?.getStringExtra(EXTRA_HOST_LABEL).orEmpty()
         if (!connected && !MiloRemoteClient.isConnected) {
-            isServiceActive = false
+            clearStreamNotificationTracking()
             stopSelf(startId)
             return START_NOT_STICKY
         }
-        isServiceActive = true
+        recordStreamNotificationState(active = true, connected = connected, hostLabel = hostLabel)
         val notif = buildStreamNotification(this, connected, hostLabel)
 
         runCatching {
@@ -70,12 +70,12 @@ class MiloStreamService : Service() {
     }
 
     override fun onDestroy() {
-        isServiceActive = false
+        clearStreamNotificationTracking()
         super.onDestroy()
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        isServiceActive = false
+        clearStreamNotificationTracking()
         stopSelf(startId)
     }
 
@@ -150,8 +150,43 @@ class MiloStreamService : Service() {
         private const val NOTIF_ID_SPAN = 900_000
         private const val MAX_HISTORY_PER_CONVERSATION = 6
 
+        private val streamStateLock = Any()
+
         @Volatile
         private var isServiceActive: Boolean = false
+
+        @Volatile
+        private var lastStreamNotifConnected: Boolean? = null
+
+        @Volatile
+        private var lastStreamNotifHostLabel: String? = null
+
+        internal fun shouldDispatchStreamNotificationUpdate(
+            isActive: Boolean,
+            lastConnected: Boolean?,
+            lastHostLabel: String?,
+            nextConnected: Boolean,
+            nextHostLabel: String,
+        ): Boolean {
+            if (!isActive) return true
+            return lastConnected != nextConnected || lastHostLabel != nextHostLabel.trim()
+        }
+
+        private fun recordStreamNotificationState(active: Boolean, connected: Boolean, hostLabel: String) {
+            synchronized(streamStateLock) {
+                isServiceActive = active
+                lastStreamNotifConnected = connected
+                lastStreamNotifHostLabel = hostLabel.trim()
+            }
+        }
+
+        private fun clearStreamNotificationTracking() {
+            synchronized(streamStateLock) {
+                isServiceActive = false
+                lastStreamNotifConnected = null
+                lastStreamNotifHostLabel = null
+            }
+        }
 
         private val alertHistory = ConcurrentHashMap<String, MutableList<AlertHistoryEntry>>()
         private val activeKeysByTarget = ConcurrentHashMap<String, MutableSet<String>>()
@@ -187,17 +222,37 @@ class MiloStreamService : Service() {
                 .setContentText(text)
                 .setSmallIcon(R.drawable.ic_launcher_monochrome)
                 .setOngoing(true)
+                .setOnlyAlertOnce(true)
                 .setContentIntent(openIntent)
                 .build()
         }
 
         fun updateConnectionState(context: Context, connected: Boolean, hostLabel: String = "") {
-            if (!isServiceActive) return
+            val cleanLabel = hostLabel.trim()
+            val shouldUpdate = synchronized(streamStateLock) {
+                if (!isServiceActive) {
+                    false
+                } else if (!shouldDispatchStreamNotificationUpdate(
+                        isActive = true,
+                        lastConnected = lastStreamNotifConnected,
+                        lastHostLabel = lastStreamNotifHostLabel,
+                        nextConnected = connected,
+                        nextHostLabel = cleanLabel,
+                    )
+                ) {
+                    false
+                } else {
+                    lastStreamNotifConnected = connected
+                    lastStreamNotifHostLabel = cleanLabel
+                    true
+                }
+            }
+            if (!shouldUpdate) return
             val appCtx = context.applicationContext
             ensureChannels(appCtx)
             val nm = appCtx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             runCatching {
-                nm.notify(NOTIF_ID_STREAM, buildStreamNotification(appCtx, connected, hostLabel))
+                nm.notify(NOTIF_ID_STREAM, buildStreamNotification(appCtx, connected, cleanLabel))
             }
         }
 
@@ -222,19 +277,33 @@ class MiloStreamService : Service() {
 
         fun setRunning(context: Context, running: Boolean, hostLabel: String = "") {
             val appCtx = context.applicationContext
+            val cleanLabel = hostLabel.trim()
+            val shouldRun = running && MiloRemoteClient.isConnected
+            if (shouldRun) {
+                val skipRedundant = synchronized(streamStateLock) {
+                    isServiceActive && !shouldDispatchStreamNotificationUpdate(
+                        isActive = true,
+                        lastConnected = lastStreamNotifConnected,
+                        lastHostLabel = lastStreamNotifHostLabel,
+                        nextConnected = true,
+                        nextHostLabel = cleanLabel,
+                    )
+                }
+                if (skipRedundant) return
+            }
             val intent = Intent(appCtx, MiloStreamService::class.java).apply {
                 putExtra(EXTRA_CONNECTED, MiloRemoteClient.isConnected)
-                if (hostLabel.isNotBlank()) putExtra(EXTRA_HOST_LABEL, hostLabel)
+                if (cleanLabel.isNotBlank()) putExtra(EXTRA_HOST_LABEL, cleanLabel)
             }
             runCatching {
-                if (running && MiloRemoteClient.isConnected) {
+                if (shouldRun) {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         appCtx.startForegroundService(intent)
                     } else {
                         appCtx.startService(intent)
                     }
                 } else {
-                    isServiceActive = false
+                    clearStreamNotificationTracking()
                     appCtx.stopService(intent)
                 }
             }
@@ -477,6 +546,7 @@ class MiloStreamService : Service() {
             if (spec.topicId.isNotBlank()) parts += "topicId=${encodeUriPart(spec.topicId)}"
             if (spec.sideChatId.isNotBlank()) parts += "sideChatId=${encodeUriPart(spec.sideChatId)}"
             if (spec.bubbleId.isNotBlank()) parts += "bubbleId=${encodeUriPart(spec.bubbleId)}"
+            if (spec.senderId.isNotBlank()) parts += "senderId=${encodeUriPart(spec.senderId)}"
             if (spec.kind.isNotBlank()) parts += "kind=${encodeUriPart(spec.kind)}"
             val query = if (parts.isEmpty()) "" else "?${parts.joinToString("&")}"
             return "milo://notify/${encodeUriPart(type)}/${encodeUriPart(id)}$query"
@@ -516,6 +586,7 @@ class MiloStreamService : Service() {
                     topicId = data.getQueryParameter("topicId").orEmpty(),
                     sideChatId = data.getQueryParameter("sideChatId").orEmpty(),
                     bubbleId = data.getQueryParameter("bubbleId").orEmpty(),
+                    senderId = data.getQueryParameter("senderId").orEmpty(),
                     kind = uKind,
                 )
                 return if (target.isNavigable) target else null

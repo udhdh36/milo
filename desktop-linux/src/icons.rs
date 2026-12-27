@@ -27,6 +27,9 @@ mod cached_paint {
     pub struct MiloCachedPaintInner {
         pub content_size: Cell<i32>,
         pub resolver: RefCell<Option<TextureResolver>>,
+        /// Per-widget memoized texture keyed by `(side, scale, quantized widget CSS RGBA)`
+        /// so steady-state GTK4 snapshot frames avoid heap String/Vec keys and HashMap lookups.
+        pub last_tex: RefCell<Option<(i32, i32, (u8, u8, u8, u8), gdk::MemoryTexture)>>,
     }
 
     #[glib::object_subclass]
@@ -53,12 +56,31 @@ mod cached_paint {
             }
             let side = w.min(h).max(1);
             let scale = obj.scale_factor().clamp(1, 4);
-            let tex = {
-                let resolver = self.resolver.borrow();
-                resolver
+            let c = obj.color();
+            let rgba = (
+                (c.red().clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.green().clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.blue().clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.alpha().clamp(0.0, 1.0) * 255.0).round() as u8,
+            );
+            let cached_tex = {
+                let guard = self.last_tex.borrow();
+                guard
                     .as_ref()
-                    .and_then(|f| f(obj.upcast_ref::<gtk4::Widget>(), side, scale))
+                    .and_then(|(s, sc, col, t)| (*s == side && *sc == scale && *col == rgba).then(|| t.clone()))
             };
+            let tex = cached_tex.or_else(|| {
+                let resolved = {
+                    let resolver = self.resolver.borrow();
+                    resolver
+                        .as_ref()
+                        .and_then(|f| f(obj.upcast_ref::<gtk4::Widget>(), side, scale))
+                };
+                if let Some(ref t) = resolved {
+                    *self.last_tex.borrow_mut() = Some((side, scale, rgba, t.clone()));
+                }
+                resolved
+            });
             if let Some(tex) = tex {
                 let ox = ((w - side) as f32) * 0.5;
                 let oy = ((h - side) as f32) * 0.5;
@@ -242,7 +264,13 @@ fn cached_provider_texture(
     size: i32,
     scale: i32,
 ) -> Option<gdk::MemoryTexture> {
-    let uses_fg = matches!(kind, ProviderLogoKind::ChatGpt | ProviderLogoKind::OpenCode);
+    let uses_fg = matches!(
+        kind,
+        ProviderLogoKind::ChatGpt
+            | ProviderLogoKind::OpenCode
+            | ProviderLogoKind::Ollama
+            | ProviderLogoKind::Custom
+    );
     let key_rgba = if uses_fg { rgba } else { (0, 0, 0, 0) };
     let key = IconTexKey::Provider {
         kind,
@@ -315,6 +343,7 @@ pub enum MiloIcon {
     MoreDots,
     MoreVertical,
     CloseCircle,
+    ClearCircle,
     ThemeToggle,
     Check,
     ChevronUp,
@@ -343,6 +372,9 @@ pub enum MiloIcon {
     Plan,
     Close,
     Refresh,
+    PointerHand,
+    ClipboardPaste,
+    Keyboard,
     PanelLeft,
     PanelRight,
     ListFilter,
@@ -363,7 +395,7 @@ impl MiloIcon {
             Self::Bot => "M 12,8 V 4 H 8 M 6,8 H 18 A 2,2 0 0,1 20,10 V 18 A 2,2 0 0,1 18,20 H 6 A 2,2 0 0,1 4,18 V 10 A 2,2 0 0,1 6,8 Z M 2,14 H 4 M 20,14 H 22 M 15,13 V 15 M 9,13 V 15",
             Self::Panel => "M 4.5,3 H 8.5 A 1.5,1.5 0 0,1 10,4.5 V 8.5 A 1.5,1.5 0 0,1 8.5,10 H 4.5 A 1.5,1.5 0 0,1 3,8.5 V 4.5 A 1.5,1.5 0 0,1 4.5,3 Z M 15.5,3 H 19.5 A 1.5,1.5 0 0,1 21,4.5 V 8.5 A 1.5,1.5 0 0,1 19.5,10 H 15.5 A 1.5,1.5 0 0,1 14,8.5 V 4.5 A 1.5,1.5 0 0,1 15.5,3 Z M 4.5,14 H 8.5 A 1.5,1.5 0 0,1 10,15.5 V 19.5 A 1.5,1.5 0 0,1 8.5,21 H 4.5 A 1.5,1.5 0 0,1 3,19.5 V 15.5 A 1.5,1.5 0 0,1 4.5,14 Z M 15.5,14 H 19.5 A 1.5,1.5 0 0,1 21,15.5 V 19.5 A 1.5,1.5 0 0,1 19.5,21 H 15.5 A 1.5,1.5 0 0,1 14,19.5 V 15.5 A 1.5,1.5 0 0,1 15.5,14 Z",
             Self::Sidebar => "M 4,9.5 H 20 M 4,15.5 H 13.5",
-            Self::NewChat => "M 12,3 H 5 A 2,2 0 0,0 3,5 V 19 A 2,2 0 0,0 5,21 H 19 A 2,2 0 0,0 21,19 V 12 M 18.375,2.625 A 2.121,2.121 0 1,1 21.375,5.625 L 12.362,14.639 A 2,2 0 0,1 11.504,15.145 L 8.63,15.99 A 0.5,0.5 0 0,1 8.01,15.37 L 8.855,12.496 A 2,2 0 0,1 9.361,11.638 Z",
+            Self::NewChat => "M 11.5,3.5 H 5.5 A 2,2 0 0,0 3.5,5.5 V 18.5 A 2,2 0 0,0 5.5,20.5 H 18.5 A 2,2 0 0,0 20.5,18.5 V 12.5 M 17.6,3.2 A 2.2627,2.2627 0 0,1 20.8,6.4 L 12.3,14.9 L 8.0,16.0 L 9.1,11.7 Z",
             Self::SendUp => "M 12,19 V 5 M 5,12 L 12,5 L 19,12",
             Self::Plus => "M 12,5 V 19 M 5,12 H 19",
             Self::Search => "M 4,11 a 7,7 0 1,0 14,0 a 7,7 0 1,0 -14,0 M 21,21 L 16.65,16.65",
@@ -382,6 +414,7 @@ impl MiloIcon {
             Self::MoreDots => "M 5,12 H 5.01 M 12,12 H 12.01 M 19,12 H 19.01",
             Self::MoreVertical => "M 12,5 V 5.01 M 12,12 V 12.01 M 12,19 V 19.01",
             Self::CloseCircle => "M 3,12 a 9,9 0 1,0 18,0 a 9,9 0 1,0 -18,0 M 15,9 L 9,15 M 9,9 L 15,15",
+            Self::ClearCircle => "M 3,12 a 9,9 0 1,0 18,0 a 9,9 0 1,0 -18,0 M 15,9 L 9,15 M 9,9 L 15,15",
             Self::ThemeToggle => "M 12,3 A 6,6 0 0,0 21,12 A 9,9 0 1,1 12,3 Z",
             Self::Check => "M 20,6 L 9,17 L 4,12",
             Self::ChevronUp => "M 18,15 L 12,9 L 6,15",
@@ -390,7 +423,7 @@ impl MiloIcon {
             Self::Unlink => "M 18.84,12.25 L 20.56,10.53 A 5,5 0 0,0 13.49,3.46 L 11.77,5.18 M 5.16,11.75 L 3.44,13.47 A 5,5 0 0,0 10.51,20.54 L 12.23,18.82 M 8,2 V 5 M 2,8 H 5 M 16,19 V 22 M 19,16 H 22",
             Self::Users => "M 16,21 V 19 A 4,4 0 0,0 12,15 H 6 A 4,4 0 0,0 2,19 V 21 M 5,7 a 4,4 0 1,0 8,0 a 4,4 0 1,0 -8,0 M 22,21 V 19 A 4,4 0 0,0 19,15.13 M 16,3.13 A 4,4 0 0,1 16,10.87",
             Self::Copy => "M 10,8 H 20 A 2,2 0 0,1 22,10 V 20 A 2,2 0 0,1 20,22 H 10 A 2,2 0 0,1 8,20 V 10 A 2,2 0 0,1 10,8 Z M 4,16 C 2.9,16 2,15.1 2,14 V 4 C 2,2.9 2.9,2 4,2 H 14 C 15.1,2 16,2.9 16,4",
-            Self::Fork => "M 6,3 V 15 M 15,6 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 3,18 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 18,9 A 9,9 0 0,1 9,18",
+            Self::Fork => "M 6,8 V 16 M 6,16 C 6,11 18,13 18,8 M 3.5,5.5 a 2.5,2.5 0 1,0 5,0 a 2.5,2.5 0 1,0 -5,0 M 15.5,5.5 a 2.5,2.5 0 1,0 5,0 a 2.5,2.5 0 1,0 -5,0 M 3.5,18.5 a 2.5,2.5 0 1,0 5,0 a 2.5,2.5 0 1,0 -5,0",
             Self::Edit => "M 17,3 A 2.85,2.85 0 1,1 21,7 L 7.5,20.5 L 2,22 L 3.5,16.5 Z M 15,5 L 19,9",
             Self::Archive => "M 3,4 H 21 V 8 H 3 Z M 5,8 V 19 A 2,2 0 0,0 7,21 H 17 A 2,2 0 0,0 19,19 V 8 M 10,12 H 14",
             Self::Lock => "M 5,11 H 19 A 2,2 0 0,1 21,13 V 20 A 2,2 0 0,1 19,22 H 5 A 2,2 0 0,1 3,20 V 13 A 2,2 0 0,1 5,11 Z M 7,11 V 7 A 5,5 0 0,1 17,7 V 11",
@@ -398,7 +431,7 @@ impl MiloIcon {
             Self::Share => "M 15,5 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 3,12 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 15,19 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 8.59,13.51 L 15.42,17.49 M 15.41,6.51 L 8.59,10.49",
             Self::Reply => "M 9,14 L 4,9 L 9,4 M 20,20 V 13 A 4,4 0 0,0 16,9 H 4",
             Self::Stop => "M 6,8 A 2,2 0 0,1 8,6 H 16 A 2,2 0 0,1 18,8 V 16 A 2,2 0 0,1 16,18 H 8 A 2,2 0 0,1 6,16 Z",
-            Self::Zap => "M 4,14 A 1,1 0 0,1 3.22,12.37 L 13.22,2.37 A 0.5,0.5 0 0,1 14.08,2.93 L 12.16,9.72 A 1,1 0 0,0 13.12,11 H 20 A 1,1 0 0,1 20.78,12.63 L 10.78,22.63 A 0.5,0.5 0 0,1 9.92,22.07 L 11.84,15.28 A 1,1 0 0,0 10.88,14 Z",
+            Self::Zap => "M 4,13.5 A 1,1 0 0,1 3.22,11.87 L 12.82,2.27 A 0.5,0.5 0 0,1 13.68,2.83 L 11.84,9.22 A 1,1 0 0,0 12.8,10.5 H 20 A 1,1 0 0,1 20.78,12.13 L 11.18,21.73 A 0.5,0.5 0 0,1 10.32,21.17 L 12.16,14.78 A 1,1 0 0,0 11.2,13.5 Z",
             Self::Clock => "M 3,12 a 9,9 0 1,0 18,0 a 9,9 0 1,0 -18,0 M 12,7 V 12 L 15.5,14",
             Self::Play => "M 6,4 L 20,12 L 6,20 Z",
             Self::Pause => "M 7,4 H 10 V 20 H 7 Z M 14,4 H 17 V 20 H 14 Z",
@@ -410,6 +443,9 @@ impl MiloIcon {
             Self::Plan => "M 3,6.5 L 4.5,8 L 7.5,5 M 11,6 H 20 M 3,12.5 L 4.5,14 L 7.5,11 M 11,12 H 20 M 3,18.5 L 4.5,20 L 7.5,17 M 11,18 H 20",
             Self::Close => "M 18,6 L 6,18 M 6,6 L 18,18",
             Self::Refresh => "M 21,12 A 9,9 0 1,1 18.36,5.64 L 21,8 M 21,3 V 8 H 16",
+            Self::PointerHand => "M 22,14 A 8,8 0 0,1 6,14 M 18,11 V 6 A 2,2 0 0,0 14,6 M 14,10 V 4 A 2,2 0 0,0 10,4 V 10 M 10,9.5 V 4 A 2,2 0 0,0 6,4 V 14 M 18,11 A 2,2 0 1,1 22,11 V 14",
+            Self::ClipboardPaste => "M 9,2 H 15 A 1,1 0 0,1 16,3 V 5 A 1,1 0 0,1 15,6 H 9 A 1,1 0 0,1 8,5 V 3 A 1,1 0 0,1 9,2 Z M 16,4 H 18 A 2,2 0 0,1 20,6 V 20 A 2,2 0 0,1 18,22 H 6 A 2,2 0 0,1 4,20 V 6 A 2,2 0 0,1 6,4 H 8 M 9,12 H 15 M 9,16 H 13",
+            Self::Keyboard => "M 4,6 H 20 A 2,2 0 0,1 22,8 V 16 A 2,2 0 0,1 20,18 H 4 A 2,2 0 0,1 2,16 V 8 A 2,2 0 0,1 4,6 Z M 6,10 H 6.01 M 10,10 H 10.01 M 14,10 H 14.01 M 18,10 H 18.01 M 8,14 H 16",
             Self::PanelLeft => "M 5,3 H 19 A 2,2 0 0,1 21,5 V 19 A 2,2 0 0,1 19,21 H 5 A 2,2 0 0,1 3,19 V 5 A 2,2 0 0,1 5,3 Z M 9,3 V 21",
             Self::PanelRight => "M 5,3 H 19 A 2,2 0 0,1 21,5 V 19 A 2,2 0 0,1 19,21 H 5 A 2,2 0 0,1 3,19 V 5 A 2,2 0 0,1 5,3 Z M 15,3 V 21",
             Self::ListFilter => "M 3,6 H 21 M 7,12 H 17 M 10,18 H 14",
@@ -418,7 +454,7 @@ impl MiloIcon {
             Self::BellOff => "M 8.7,3 A 6,6 0 0,1 18,8 C 18,11.09 18.83,13.06 19.65,14.23 M 17,17 H 4 C 5.5,15.5 6,13.5 6,8 A 6,6 0 0,1 6.3,6.1 M 10.3,21 A 1.94,1.94 0 0,0 13.7,21 M 2,2 L 22,22",
             Self::User => "M 20,21 V 19 A 4,4 0 0,0 16,15 H 8 A 4,4 0 0,0 4,19 V 21 M 8,7 a 4,4 0 1,0 8,0 a 4,4 0 1,0 -8,0",
             Self::Sliders => "M 4,7 H 10 M 14,7 H 20 M 10,7 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0 M 4,17 H 12 M 16,17 H 20 M 12,17 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0",
-            Self::Key => "M 21,2 L 19,4 M 11.39,11.61 A 5.5,5.5 0 1,1 7.78,7.78 A 5.5,5.5 0 0,1 11.39,11.61 Z M 11.39,11.61 L 15.5,7.5 M 15.5,7.5 L 18.5,10.5 M 18,5 L 21,8",
+            Self::Key => "M 2.5,15.5 a 5,5 0 1,0 10,0 a 5,5 0 1,0 -10,0 M 11.04,11.96 L 20.5,2.5 M 15.5,7.5 L 18.2,10.2 M 18.2,4.8 L 20.9,7.5",
             Self::SwitchHorizontal => "M 16,3 L 20,7 L 16,11 M 20,7 H 4 M 8,21 L 4,17 L 8,13 M 4,17 H 20",
             Self::LogIn => "M 15,3 H 19 A 2,2 0 0,1 21,5 V 19 A 2,2 0 0,1 19,21 H 15 M 10,17 L 15,12 L 10,7 M 15,12 H 3",
         }
@@ -524,31 +560,11 @@ fn draw_provider_logo(cr: &cairo::Context, kind: ProviderLogoKind, side: f64, fg
         ProviderLogoKind::Ollama => {
             let scale = side / 24.0;
             cr.scale(scale, scale);
-            let (r, g, b, a) = parse_hex_rgba_f64("#0F766E");
-            cr.set_source_rgba(r, g, b, a);
-            // Draw head + ears first, then punch eyes using EvenOdd on a combined path
-            let add_ellipse = |cr: &cairo::Context, x: f64, y: f64, w: f64, h: f64| {
-                let cx = x + w * 0.5;
-                let cy = y + h * 0.5;
-                let rx = w * 0.5;
-                let ry = h * 0.5;
-                let k = 0.552_284_749_8;
-                cr.new_sub_path();
-                cr.move_to(cx + rx, cy);
-                cr.curve_to(cx + rx, cy + ry * k, cx + rx * k, cy + ry, cx, cy + ry);
-                cr.curve_to(cx - rx * k, cy + ry, cx - rx, cy + ry * k, cx - rx, cy);
-                cr.curve_to(cx - rx, cy - ry * k, cx - rx * k, cy - ry, cx, cy - ry);
-                cr.curve_to(cx + rx * k, cy - ry, cx + rx, cy - ry * k, cx + rx, cy);
-                cr.close_path();
-            };
-            // Ears first (solid), then head with EvenOdd eye cutouts so ears never cut into head
-            add_ellipse(cr, 5.5, 2.5, 4.0, 5.5);
-            add_ellipse(cr, 14.5, 2.5, 4.0, 5.5);
-            let _ = cr.fill();
-            cr.set_fill_rule(cairo::FillRule::EvenOdd);
-            rounded_rect_path(cr, 4.0, 6.0, 16.0, 14.0, 7.0);
-            add_ellipse(cr, 8.2, 11.2, 2.2, 2.2);
-            add_ellipse(cr, 13.6, 11.2, 2.2, 2.2);
+            cr.set_source_rgba(fg_rgba.0, fg_rgba.1, fg_rgba.2, fg_rgba.3);
+            apply_svg_path(
+                cr,
+                "M12 2.2c-2.6 0-4.6 1.5-5.4 3.8C5.3 4.4 4.1 3.3 3.2 3.3c-1.1 0-1.6 1.4-1.3 3.2.2 1.2.8 2.4 1.6 3.3-.6 1.2-.9 2.5-.9 4 0 4.5 3.9 8 9.4 8s9.4-3.5 9.4-8c0-1.5-.3-2.8-.9-4 .8-.9 1.4-2.1 1.6-3.3.3-1.8-.2-3.2-1.3-3.2-.9 0-2.1 1.1-3.4 2.7-.8-2.3-2.8-3.8-5.4-3.8zm-3.1 9.5a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zm6.2 0a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zm-3.1 2.9c1.2 0 2.1.7 2.1 1.5s-.9 1.4-2.1 1.4-2.1-.6-2.1-1.4.9-1.5 2.1-1.5z",
+            );
             let _ = cr.fill();
         }
         ProviderLogoKind::OpenCode => {
@@ -564,18 +580,11 @@ fn draw_provider_logo(cr: &cairo::Context, kind: ProviderLogoKind, side: f64, fg
         ProviderLogoKind::Custom => {
             let scale = side / 24.0;
             cr.scale(scale, scale);
-            let (r, g, b, a) = parse_hex_rgba_f64("#6D28D9");
-            cr.set_source_rgba(r, g, b, a);
-            cr.set_fill_rule(cairo::FillRule::EvenOdd);
-            cr.move_to(12.0, 2.0);
-            cr.line_to(21.0, 7.0);
-            cr.line_to(21.0, 17.0);
-            cr.line_to(12.0, 22.0);
-            cr.line_to(3.0, 17.0);
-            cr.line_to(3.0, 7.0);
-            cr.close_path();
-            cr.new_sub_path();
-            cr.arc(12.0, 12.0, 3.0, 0.0, 2.0 * PI);
+            cr.set_source_rgba(fg_rgba.0, fg_rgba.1, fg_rgba.2, fg_rgba.3);
+            apply_svg_path(
+                cr,
+                "M12 2L4.5 6.3v11.4L12 22l7.5-4.3V6.3L12 2zm0 2.3l5.3 3.1v6.2L12 16.7l-5.3-3.1V7.4L12 4.3zm0 2.7L8.8 8.9v3.8L12 14.6l3.2-1.9V8.9L12 7z",
+            );
             let _ = cr.fill();
         }
     }
@@ -1403,5 +1412,41 @@ mod tests {
         let _ = small.get_or_insert_with(2u8, || render_to_memory_texture(8, 1, |_, _| {}));
         let _ = small.get_or_insert_with(3u8, || render_to_memory_texture(8, 1, |_, _| {}));
         assert_eq!(small.len(), 2);
+    }
+
+    #[test]
+    fn key_new_chat_and_zap_icons_render_unclipped_inside_24x24_canvas() {
+        for icon in [MiloIcon::NewChat, MiloIcon::Key, MiloIcon::Zap] {
+            let px = 48usize;
+            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, px as i32, px as i32).unwrap();
+            {
+                let cr = cairo::Context::new(&surf).unwrap();
+                let s = px as f64 / 24.0;
+                cr.scale(s, s);
+                cr.set_source_rgba(1.0, 1.0, 1.0, 1.0);
+                cr.set_line_width(2.0);
+                cr.set_line_cap(cairo::LineCap::Round);
+                cr.set_line_join(cairo::LineJoin::Round);
+                apply_svg_path(&cr, icon.svg_path());
+                let _ = cr.stroke();
+            }
+            surf.flush();
+            let stride = surf.stride() as usize;
+            let data = surf.data().unwrap();
+            let alpha_at = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+            let mut visible_pixels = 0usize;
+            for y in 0..px {
+                for x in 0..px {
+                    let a = alpha_at(x, y);
+                    if a > 64 {
+                        visible_pixels += 1;
+                    }
+                    if x == 0 || y == 0 || x == px - 1 || y == px - 1 {
+                        assert_eq!(a, 0, "{icon:?} must not clip against outer canvas boundary at ({x}, {y})");
+                    }
+                }
+            }
+            assert!(visible_pixels > 80, "{icon:?} must render crisp non-empty stroke geometry");
+        }
     }
 }

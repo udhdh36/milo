@@ -1,4 +1,5 @@
 import AppKit
+import ImageIO
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -475,9 +476,9 @@ public struct BotWorkspaceView: View {
                     store: store,
                     context: ctx,
                     onClose: { activeBrowserTakeover = nil },
-                    onResolve: {
+                    onResolve: { handoff in
                         if !ctx.bubbleId.isEmpty {
-                            store.resolveBotTakeover(ctx.conversationId, bubbleId: ctx.bubbleId)
+                            store.resolveBotTakeover(ctx.conversationId, bubbleId: ctx.bubbleId, handoffValue: handoff)
                         }
                         activeBrowserTakeover = nil
                     }
@@ -980,7 +981,7 @@ public struct BotWorkspaceView: View {
             return L("\(members.count) 位队友 · \(SeedData.groupDiscussionMeta(conv.discussionMode).label)", "\(members.count) members · \(SeedData.groupDiscussionMeta(conv.discussionMode).label)")
         }
         if let primaryBot {
-            let role = primaryBot.roleKind == .DISPATCHER ? L("幕僚长总控", "Chief Dispatcher") : MiloL10n.localize(primaryBot.roleTag)
+            let role = primaryBot.roleKind == .DISPATCHER ? L("幕僚长", "Chief of Staff") : MiloL10n.localize(primaryBot.roleTag)
             return "\(role) · \(primaryBot.handle)"
         }
         return L("助手对话", "Bot Chat")
@@ -1905,6 +1906,17 @@ private struct BotMessageFeedView: View, Equatable {
             return h.finalize()
         }()
 
+        let turnAnchors = MiloAnchoredStreamScrollMath.resolveTurnAnchorCandidates(
+            items: messages.map {
+                MiloAnchoredStreamScrollMath.TimelineDescriptor(
+                    id: $0.id,
+                    isUser: $0.isFromUser,
+                    isResetMarker: $0.isContextResetMarker
+                )
+            },
+            mode: .bot
+        )
+
         MiloVirtualizedScrollView(
             scopeKey: scopeKey,
             items: items,
@@ -1917,6 +1929,8 @@ private struct BotMessageFeedView: View, Equatable {
             newMessageScrollToken: messages.count,
             streamPinToken: streamToken,
             isStreamingPinEnabled: convRunState == .RUNNING && pendingJump == nil,
+            streamAnchorUserRowId: turnAnchors.userId,
+            streamAnchorReplyRowId: turnAnchors.replyId,
             scrollToBottomTrigger: scrollToBottomTrigger,
             showsScrollToBottomButton: true,
             jumpRequest: jumpRequest,
@@ -2114,23 +2128,28 @@ private struct BotComposerDockView: View {
             store.showToast(L("附件正在上传中，请等待上传完成后再发送", "Attachments are still uploading; please wait before sending"))
             return
         }
-        draftSyncTask?.cancel()
-        draftSyncTask = nil
         let payload = draftText
-        draftText = ""
-        store.updateBotConversationDraft(
-            conv.id,
-            draft: "",
-            explicitTopicId: conv.activeTopicId,
-            explicitSideChatId: conv.activeSideChatId,
-            useExplicitScope: true
-        )
-        store.setBotScopeAttachments([], scopeKey: currentKey)
-        onSentMessage()
-        store.sendBotConversationMessage(conv.id, text: payload, asSteer: asSteer, attachments: outgoingAttachments, replyQuote: replyQuote)
-        attachments = []
-        replyQuote = nil
-        showMentionTray = false
+        let shouldStageScroll = conv.runState != .RUNNING
+        let sent = store.sendBotConversationMessage(conv.id, text: payload, asSteer: asSteer, attachments: outgoingAttachments, replyQuote: replyQuote)
+        if sent {
+            draftSyncTask?.cancel()
+            draftSyncTask = nil
+            draftText = ""
+            store.updateBotConversationDraft(
+                conv.id,
+                draft: "",
+                explicitTopicId: conv.activeTopicId,
+                explicitSideChatId: conv.activeSideChatId,
+                useExplicitScope: true
+            )
+            store.setBotScopeAttachments([], scopeKey: currentKey)
+            if shouldStageScroll {
+                onSentMessage()
+            }
+            attachments = []
+            replyQuote = nil
+            showMentionTray = false
+        }
     }
 
     private func trailingMentionAtIndex(in draft: String) -> String.Index? {
@@ -2573,7 +2592,8 @@ private struct BotComposerDockView: View {
                                 } onClose: {
                                     showModelPopover = false
                                 }
-                                .miloPopoverChrome()
+                                .environment(\.miloPalette, palette)
+                                .environment(\.miloLanguage, store.effectiveLanguage)
                             }
                         }
 
@@ -2916,7 +2936,7 @@ private struct BotBubbleRowView: View, Equatable {
                 Button(L("复制文本", "Copy Text"), action: onCopyText)
                 Button(L("引用回复", "Quote & Reply"), action: onReplyQuote)
                 Button(L("转发消息", "Forward"), action: onForwardSingle)
-                if !bubble.isFromUser && activeSideChatId != nil && !bubble.text.isEmpty {
+                if activeSideChatId != nil && !bubble.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Button(L("记入 MEMORY.md", "Save to MEMORY.md"), action: onDistillToMemory)
                 }
                 Button(L("多选管理", "Select Multiple"), action: onEnterMultiSelect)
@@ -2968,6 +2988,7 @@ private struct BotBubbleRowView: View, Equatable {
 
 private struct BotBubbleDisplayView: View, Equatable {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     let bubble: BotChatBubble
     let senderName: String
     let speaker: BotContact?
@@ -3084,13 +3105,14 @@ private struct BotBubbleDisplayView: View, Equatable {
                                 .offset(x: -6, y: -11)
                         }
                     }
-            } else if !bubble.text.isEmpty {
+            } else if !stripMiloRefContext(bubble.text).isEmpty {
+                let cleanUserText = stripMiloRefContext(bubble.text)
                 let needsOutline = MiloColorMath.bubbleNeedsContrastOutline(
                     bubbleHex: palette.userBubbleHex,
                     canvasHex: palette.bgChatHex
                 )
                 MarkdownContentView(
-                    text: bubble.text,
+                    text: cleanUserText,
                     codeWordWrap: codeWordWrap,
                     fontScale: fontScale,
                     textColorOverride: palette.wechatBubbleOutText,
@@ -3311,7 +3333,8 @@ private struct BotBubbleDisplayView: View, Equatable {
                         accentHex: palette.accentHex,
                         isDark: palette.isDark,
                         selectionEnabled: selectionEnabled,
-                        isStreaming: isReplying
+                        isStreaming: isReplying,
+                        streamId: "bot:\(bubble.id)"
                     ) { code in
                         onCopyCode(code)
                     }
@@ -3421,6 +3444,7 @@ private struct BotBubbleDisplayView: View, Equatable {
                     MiloIconView(.CHEVRON_DOWN, size: 12)
                         .foregroundStyle(palette.textMuted)
                         .rotationEffect(.degrees(bubble.isProcessExpanded ? 180 : 0))
+                        .animation(reduceMotion ? nil : MiloMotion.accordionSpring, value: bubble.isProcessExpanded)
                 }
                 .padding(.horizontal, 12)
                 .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
@@ -3428,50 +3452,87 @@ private struct BotBubbleDisplayView: View, Equatable {
             }
             .buttonStyle(.miloPlain)
 
-            if bubble.isProcessExpanded {
-                Rectangle()
-                    .fill(palette.border)
-                    .frame(height: 1)
-                    .padding(.horizontal, 12)
+            let botTraceRev = MiloProcessTraceHelper.accordionContentRevision(
+                steps: visibleSteps,
+                thinkingCharCount: trimmedThinking.utf8.count,
+                isLive: bubble.deliveryStatus == .REPLYING
+            )
+            MiloAccordionReveal(isExpanded: bubble.isProcessExpanded, contentRevision: botTraceRev) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Rectangle()
+                        .fill(palette.border)
+                        .frame(height: 1)
+                        .padding(.horizontal, 12)
 
-                VStack(alignment: .leading, spacing: 10) {
-                    if hasThinking {
-                        VStack(alignment: .leading, spacing: 4) {
-                            if hasSteps {
-                                Text(L("思考过程", "Thinking Process"))
-                                    .font(.system(size: MiloTypography.xs, weight: .semibold))
-                                    .foregroundStyle(palette.textMuted)
-                            }
-                            HStack(alignment: .top, spacing: 8) {
-                                RoundedRectangle(cornerRadius: 1.5, style: .circular)
-                                    .fill(palette.borderStrong)
-                                    .frame(width: 2.5)
-                                Text(trimmedThinking)
-                                    .font(.system(size: MiloTypography.xs))
-                                    .foregroundStyle(palette.textSecondary)
-                                    .lineSpacing(4)
-                                    .lineLimit(16)
+                    VStack(alignment: .leading, spacing: 10) {
+                        if hasThinking {
+                            VStack(alignment: .leading, spacing: 4) {
+                                if hasSteps {
+                                    Text(L("思考过程", "Thinking Process"))
+                                        .font(.system(size: MiloTypography.xs, weight: .semibold))
+                                        .foregroundStyle(palette.textMuted)
+                                }
+                                let isReplying = bubble.deliveryStatus == .REPLYING
+                                let botThinkKey = "bot-think:\(bubble.id)"
+                                let useBotThinkInk = isReplying || MiloStreamingInkRegistry.shared.hasActiveWaves(for: botThinkKey)
+                                Group {
+                                    if useBotThinkInk {
+                                        let thinkAttr: AttributedString = {
+                                            var a = AttributedString(trimmedThinking)
+                                            a.font = .system(size: MiloTypography.xs)
+                                            a.foregroundColor = palette.textSecondary
+                                            return a
+                                        }()
+                                        MiloStreamingInkTextView(
+                                            attributed: thinkAttr,
+                                            plainText: trimmedThinking,
+                                            baseColor: palette.textSecondary,
+                                            lineSpacing: 4,
+                                            lineLimit: 16,
+                                            fillMaxWidth: true,
+                                            selectionEnabled: !isReplying && selectionEnabled,
+                                            streamKey: botThinkKey
+                                        )
+                                    } else {
+                                        Text(trimmedThinking)
+                                            .font(.system(size: MiloTypography.xs))
+                                            .foregroundStyle(palette.textSecondary)
+                                            .lineSpacing(4)
+                                            .lineLimit(16)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                }
+                                .padding(.leading, 10.5)
+                                .overlay(alignment: .leading) {
+                                    RoundedRectangle(cornerRadius: 1.5, style: .circular)
+                                        .fill(palette.borderStrong)
+                                        .frame(width: 2.5)
+                                }
                             }
                         }
-                    }
-                    if hasSteps {
-                        VStack(alignment: .leading, spacing: 6) {
-                            ForEach(Array(visibleSteps.enumerated()), id: \.element.id) { idx, st in
-                                MiloToolTimelineStepRow(
-                                    step: st,
-                                    isLast: idx == visibleSteps.count - 1,
-                                    isLiveGroup: false,
-                                    parentIsStreaming: false,
-                                    isFatalError: false,
-                                    nowMs: 0,
-                                    selectionEnabled: selectionEnabled
-                                )
+                        if hasSteps {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(Array(visibleSteps.enumerated()), id: \.element.id) { idx, st in
+                                    MiloToolTimelineStepRow(
+                                        step: st,
+                                        isLast: idx == visibleSteps.count - 1,
+                                        isLiveGroup: false,
+                                        parentIsStreaming: false,
+                                        isFatalError: false,
+                                        nowMs: 0,
+                                        selectionEnabled: selectionEnabled
+                                    )
+                                }
                             }
                         }
+                        if hasSteps || hasThinking {
+                            MiloExecutionLogPopoverButton(steps: visibleSteps, thinkingText: trimmedThinking)
+                                .padding(.leading, hasSteps ? 22 : 11)
+                        }
                     }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 10)
                 }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 10)
             }
         }
         .frame(maxWidth: 620, alignment: .leading)
@@ -3854,12 +3915,14 @@ private struct BotGhostActionBtn: View {
 
 private struct BotHeaderLiveDot: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
     let color: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
-            let alpha = reduceMotion ? 0.9 : (0.45 + 0.55 * (0.5 + 0.5 * sin(t * 3.4)))
+        let isPaused = reduceMotion || controlActiveState == .inactive
+        TimelineView(.animation(minimumInterval: nil, paused: isPaused)) { context in
+            let t = isPaused ? 0.0 : context.date.timeIntervalSinceReferenceDate
+            let alpha = isPaused ? 0.9 : (0.45 + 0.55 * (0.5 + 0.5 * sin(t * 3.4)))
             Circle()
                 .fill(color.opacity(alpha))
                 .frame(width: 6, height: 6)
@@ -3869,18 +3932,20 @@ private struct BotHeaderLiveDot: View {
 
 private struct BotTypingDotsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
     var dotSize: CGFloat = 6
     var tint: Color
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: nil, paused: reduceMotion)) { context in
-            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
+        let isPaused = reduceMotion || controlActiveState == .inactive
+        TimelineView(.animation(minimumInterval: nil, paused: isPaused)) { context in
+            let t = isPaused ? 0.0 : context.date.timeIntervalSinceReferenceDate
             HStack(spacing: max(4, dotSize * 0.65)) {
                 ForEach(0..<3, id: \.self) { idx in
                     let phase = t * 5.2 - Double(idx) * 0.72
-                    let wave = reduceMotion ? 0.5 : max(0.0, sin(phase))
+                    let wave = isPaused ? 0.5 : max(0.0, sin(phase))
                     let opacity = 0.34 + 0.62 * wave
-                    let offsetY = reduceMotion ? 0.0 : -wave * 3.0
+                    let offsetY = isPaused ? 0.0 : -wave * 3.0
                     Circle()
                         .fill(tint.opacity(opacity))
                         .frame(width: dotSize, height: dotSize)
@@ -3952,10 +4017,12 @@ private struct BotLivePresenceBubbleView: View {
                 } label: {
                     HStack(spacing: 9) {
                         BotTypingDotsView(dotSize: 5.5, tint: palette.accent)
-                        Text(primaryLabel)
-                            .font(.system(size: MiloTypography.sm, weight: .medium))
-                            .foregroundStyle(palette.textPrimary)
-                            .lineLimit(1)
+                        MiloShimmerTitle(
+                            text: primaryLabel,
+                            isShimmering: true,
+                            fontSize: MiloTypography.sm,
+                            fontWeight: .medium
+                        )
                         if !timerText.isEmpty {
                             Text(timerText)
                                 .font(.system(size: MiloTypography.xs, design: .monospaced))
@@ -3963,8 +4030,10 @@ private struct BotLivePresenceBubbleView: View {
                                 .monospacedDigit()
                         }
                         if canExpandTrace {
-                            MiloIconView(isExpanded ? .CHEVRON_DOWN : .CHEVRON_RIGHT, size: 13)
+                            MiloIconView(.CHEVRON_DOWN, size: 13)
                                 .foregroundStyle(palette.textMuted)
+                                .rotationEffect(.degrees(isExpanded ? 180 : 0))
+                                .animation(reduceMotion ? nil : MiloMotion.accordionSpring, value: isExpanded)
                         }
                     }
                     .padding(.horizontal, 14)
@@ -4111,9 +4180,6 @@ private struct BotReactionCornerBadgeView: View {
             } else {
                 appeared = true
             }
-            if MiloDesktopHaptics.isEnabled && reactions.contains(where: { !$0.isFromUser }) {
-                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-            }
         }
     }
 }
@@ -4157,14 +4223,226 @@ private struct DesktopBrowserTakeoverContext: Identifiable, Equatable {
     let previewBase64: String?
 }
 
+private final class DesktopBrowserFrameDecodePipeline: @unchecked Sendable {
+    struct UncheckedCGImage: @unchecked Sendable {
+        let image: CGImage?
+    }
+
+    private let lock = NSLock()
+    private var latestEvent: WireBrowserFrameEvent? = nil
+    private var workerRunning = false
+    private let queue = DispatchQueue(label: "com.milo.desktop.browser.decode", qos: .userInteractive)
+
+    func enqueue(_ ev: WireBrowserFrameEvent, onDecoded: @escaping @Sendable (WireBrowserFrameEvent, CGImage?) -> Void) {
+        let shouldStart: Bool = lock.withLock {
+            var merged = ev
+            if let prev = latestEvent {
+                if merged.pageUrl.isEmpty && !prev.pageUrl.isEmpty {
+                    merged.pageUrl = prev.pageUrl
+                }
+                if merged.pageTitle.isEmpty && !prev.pageTitle.isEmpty {
+                    merged.pageTitle = prev.pageTitle
+                }
+                if merged.rawJpegData == nil && merged.data == nil {
+                    merged.rawJpegData = prev.rawJpegData
+                    merged.data = prev.data
+                }
+            }
+            latestEvent = merged
+            if workerRunning { return false }
+            workerRunning = true
+            return true
+        }
+        guard shouldStart else { return }
+        queue.async { [weak self] in
+            while true {
+                guard let self else { return }
+                let nextOpt: WireBrowserFrameEvent? = self.lock.withLock {
+                    if let item = self.latestEvent {
+                        self.latestEvent = nil
+                        return item
+                    }
+                    self.workerRunning = false
+                    return nil
+                }
+                guard let item = nextOpt else { break }
+                let rawData: Data?
+                if let bin = item.rawJpegData, !bin.isEmpty {
+                    rawData = bin
+                } else if let b64 = item.data, !b64.isEmpty {
+                    rawData = Data(base64Encoded: b64, options: .ignoreUnknownCharacters)
+                } else {
+                    rawData = nil
+                }
+                let cg = rawData.flatMap(Self.decodeEagerCGImage(from:))
+                let box = UncheckedCGImage(image: cg)
+                onDecoded(item, box.image)
+            }
+        }
+    }
+
+    nonisolated static func decodeEagerCGImage(from data: Data) -> CGImage? {
+        guard !data.isEmpty,
+              let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let opts: [CFString: Any] = [
+            kCGImageSourceShouldCache: true,
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let img = CGImageSourceCreateImageAtIndex(src, 0, opts as CFDictionary) else { return nil }
+        let w = img.width
+        let h = img.height
+        guard w > 0, h > 0, w <= 2560, h <= 2560 else { return img }
+        let info = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        guard let ctx = CGContext(
+            data: nil,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: info
+        ) else { return img }
+        ctx.interpolationQuality = .none
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: w, height: h))
+        return ctx.makeImage() ?? img
+    }
+}
+
+private final class DesktopBrowserScrollCoalescer {
+    private var pendingDx: Double = 0
+    private var pendingDy: Double = 0
+    private var lastX: Double = 0.5
+    private var lastY: Double = 0.5
+    private var lastFlushNs: UInt64 = 0
+    private var flushTask: Task<Void, Never>? = nil
+
+    @MainActor
+    func push(sessionId: String, nx: Double, ny: Double, dxCss: Double, dyCss: Double) {
+        guard abs(dxCss) > 0.05 || abs(dyCss) > 0.05 else { return }
+        let minCadenceNs: UInt64 = 8_000_000 // 120Hz ProMotion frame cadence
+        let nowNs = DispatchTime.now().uptimeNanoseconds
+        if flushTask == nil && pendingDx == 0 && pendingDy == 0 && (lastFlushNs == 0 || nowNs &- lastFlushNs >= minCadenceNs) {
+            lastFlushNs = nowNs
+            Task {
+                _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(
+                    sessionId: sessionId,
+                    action: "scroll",
+                    x: nx,
+                    y: ny,
+                    deltaX: dxCss,
+                    deltaY: dyCss,
+                    fireAndForget: true
+                )
+            }
+            return
+        }
+        lastX = nx
+        lastY = ny
+        pendingDx += dxCss
+        pendingDy += dyCss
+        guard flushTask == nil else { return }
+        let elapsed = nowNs >= lastFlushNs ? (nowNs &- lastFlushNs) : minCadenceNs
+        let waitNs = elapsed >= minCadenceNs ? 1_000_000 : (minCadenceNs &- elapsed)
+        flushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: waitNs)
+            guard let self, !Task.isCancelled else { return }
+            self.flushTask = nil
+            let dx = self.pendingDx
+            let dy = self.pendingDy
+            let fx = self.lastX
+            let fy = self.lastY
+            self.pendingDx = 0
+            self.pendingDy = 0
+            guard abs(dx) > 0.05 || abs(dy) > 0.05 else { return }
+            self.lastFlushNs = DispatchTime.now().uptimeNanoseconds
+            Task {
+                _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(
+                    sessionId: sessionId,
+                    action: "scroll",
+                    x: fx,
+                    y: fy,
+                    deltaX: dx,
+                    deltaY: dy,
+                    fireAndForget: true
+                )
+            }
+        }
+    }
+
+    func cancel() {
+        flushTask?.cancel()
+        flushTask = nil
+    }
+}
+
+private struct DesktopBrowserWheelOverlay: NSViewRepresentable {
+    let viewportWidth: Double
+    let viewportHeight: Double
+    let onScroll: (Double, Double, Double, Double) -> Void
+
+    final class WheelNSView: NSView {
+        var viewportWidth: Double = 390
+        var viewportHeight: Double = 780
+        var onScroll: ((Double, Double, Double, Double) -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            // Pass left-clicks/drags down to SwiftUI gesture layer while still receiving scrollWheel via responder chain
+            return nil
+        }
+    }
+
+    final class Coordinator {
+        var monitor: Any?
+        weak var hostView: WheelNSView?
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> WheelNSView {
+        let v = WheelNSView()
+        v.viewportWidth = viewportWidth
+        v.viewportHeight = viewportHeight
+        v.onScroll = onScroll
+        context.coordinator.hostView = v
+        context.coordinator.monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak v] event in
+            guard let v, let win = v.window, event.window === win else { return event }
+            let localPt = v.convert(event.locationInWindow, from: nil)
+            guard v.bounds.width > 1, v.bounds.height > 1, v.bounds.contains(localPt) else { return event }
+            let nx = Double(min(max(localPt.x / v.bounds.width, 0), 1))
+            let ny = Double(min(max((v.isFlipped ? localPt.y : (v.bounds.height - localPt.y)) / v.bounds.height, 0), 1))
+            let mult: Double = event.hasPreciseScrollingDeltas ? 1.0 : 32.0
+            let scaleX = v.viewportWidth / Double(max(v.bounds.width, 1))
+            let scaleY = v.viewportHeight / Double(max(v.bounds.height, 1))
+            let dxCss = -Double(event.scrollingDeltaX) * mult * scaleX
+            let dyCss = -Double(event.scrollingDeltaY) * mult * scaleY
+            v.onScroll?(nx, ny, dxCss, dyCss)
+            return nil
+        }
+        return v
+    }
+
+    func updateNSView(_ nsView: WheelNSView, context: Context) {
+        nsView.viewportWidth = viewportWidth
+        nsView.viewportHeight = viewportHeight
+        nsView.onScroll = onScroll
+    }
+}
+
 private struct DesktopBrowserTakeoverSheet: View {
     @Environment(\.miloPalette) private var palette
     let store: AppStore
     let context: DesktopBrowserTakeoverContext
     let onClose: () -> Void
-    let onResolve: () -> Void
+    let onResolve: (String?) -> Void
 
     @State private var frameImage: NSImage? = nil
+    @State private var decodePipeline = DesktopBrowserFrameDecodePipeline()
+    @State private var scrollCoalescer = DesktopBrowserScrollCoalescer()
     @State private var viewportWidth: Double = 390
     @State private var viewportHeight: Double = 780
     @State private var pageUrl: String = ""
@@ -4183,6 +4461,8 @@ private struct DesktopBrowserTakeoverSheet: View {
     @State private var credUsername: String = ""
     @State private var credPassword: String = ""
     @State private var credOtp: String = ""
+    @State private var keyMonitorToken: Any? = nil
+    @State private var attachWatchdogTask: Task<Void, Never>? = nil
 
     private static func normalizeAddress(_ raw: String) -> String {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4214,6 +4494,52 @@ private struct DesktopBrowserTakeoverSheet: View {
                 }
                 Spacer()
 
+                if !pageUrl.isEmpty && pageUrl != "about:blank" && !pageUrl.lowercased().hasPrefix("data:text/html,") {
+                    Button {
+                        if let u = URL(string: pageUrl) {
+                            NSWorkspace.shared.open(u)
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            MiloIconView(.GLOBE, size: 13)
+                            Text(L("本机打开", "Open Locally"))
+                                .font(.system(size: MiloTypography.xs, weight: .semibold))
+                        }
+                        .foregroundStyle(palette.textPrimary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 30)
+                        .background(palette.bgElevated, in: Capsule(style: .circular))
+                        .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.miloPlain)
+                    .help(L("在本机默认浏览器打开", "Open in local system browser"))
+                }
+
+                if !context.bubbleId.isEmpty {
+                    Button {
+                        let clip = (NSPasteboard.general.string(forType: .string) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !clip.isEmpty else {
+                            store.showToast(L("剪贴板为空，请先复制密钥或回调链接", "Clipboard is empty; copy key or callback link first"))
+                            return
+                        }
+                        store.showToast(L("已加密回传凭证并交回给 Bot", "Sent token via E2EE & handed back"))
+                        onResolve(clip)
+                    } label: {
+                        HStack(spacing: 5) {
+                            MiloIconView(.KEY, size: 13)
+                            Text(L("粘贴凭证交回", "Paste Token"))
+                                .font(.system(size: MiloTypography.xs, weight: .semibold))
+                        }
+                        .foregroundStyle(palette.textPrimary)
+                        .padding(.horizontal, 11)
+                        .frame(height: 30)
+                        .background(palette.bgElevated, in: Capsule(style: .circular))
+                        .overlay(Capsule(style: .circular).stroke(palette.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.miloPlain)
+                    .help(L("经端到端加密将剪贴板密钥回传给 Bot", "Send clipboard token to Bot via E2EE"))
+                }
+
                 if hasPasswordField {
                     Button {
                         showCredentialPopover.toggle()
@@ -4234,7 +4560,9 @@ private struct DesktopBrowserTakeoverSheet: View {
                     }
                 }
 
-                Button(action: onResolve) {
+                Button {
+                    onResolve(nil)
+                } label: {
                     Text(L("已完成，交回 Bot", "Done, hand back to Bot"))
                         .font(.system(size: MiloTypography.sm, weight: .semibold))
                         .foregroundStyle(palette.onAccent)
@@ -4327,12 +4655,29 @@ private struct DesktopBrowserTakeoverSheet: View {
                     palette.bgChat
 
                     if let img = frameImage {
-                        let canvasSize = fittedRect(in: geo.size, imgW: max(viewportWidth, 320), imgH: max(viewportHeight, 480))
+                        let actualW = img.size.width > 1 ? Double(img.size.width) : max(viewportWidth, 320)
+                        let actualH = img.size.height > 1 ? Double(img.size.height) : max(viewportHeight, 480)
+                        let canvasSize = fittedRect(in: geo.size, imgW: actualW, imgH: actualH)
                         Image(nsImage: img)
                             .resizable()
                             .interpolation(.high)
                             .frame(width: canvasSize.width, height: canvasSize.height)
                             .clipShape(RoundedRectangle(cornerRadius: 10, style: .circular))
+                            .overlay(
+                                DesktopBrowserWheelOverlay(
+                                    viewportWidth: viewportWidth,
+                                    viewportHeight: viewportHeight,
+                                    onScroll: { nx, ny, dxCss, dyCss in
+                                        scrollCoalescer.push(
+                                            sessionId: context.sessionId,
+                                            nx: nx,
+                                            ny: ny,
+                                            dxCss: dxCss,
+                                            dyCss: dyCss
+                                        )
+                                    }
+                                )
+                            )
                             .overlay(RoundedRectangle(cornerRadius: 10, style: .circular).stroke(palette.borderStrong, lineWidth: 1))
                             .gesture(
                                 DragGesture(minimumDistance: 0)
@@ -4342,24 +4687,20 @@ private struct DesktopBrowserTakeoverSheet: View {
                                         let startNx = Double(min(max(val.startLocation.x / max(canvasSize.width, 1), 0), 1))
                                         let startNy = Double(min(max(val.startLocation.y / max(canvasSize.height, 1), 0), 1))
                                         let dist = hypot(val.location.x - val.startLocation.x, val.location.y - val.startLocation.y)
-                                        if !isDraggingOnCanvas && dist >= 5 {
+                                        if !isDraggingOnCanvas && dist >= 8 {
                                             isDraggingOnCanvas = true
                                             dragStartNorm = CGPoint(x: startNx, y: startNy)
-                                            Task {
-                                                _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(
-                                                    sessionId: context.sessionId, action: "touchStart", x: startNx, y: startNy, fireAndForget: true
-                                                )
-                                            }
+                                            MiloDaemonClient.shared.sendBrowserTakeoverInputTransient(
+                                                sessionId: context.sessionId, action: "touchStart", x: startNx, y: startNy
+                                            )
                                         }
                                         if isDraggingOnCanvas {
                                             let now = Int64(Date().timeIntervalSince1970 * 1000)
-                                            if now - lastDragSendMs >= 20 {
+                                            if now - lastDragSendMs >= 8 {
                                                 lastDragSendMs = now
-                                                Task {
-                                                    _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(
-                                                        sessionId: context.sessionId, action: "touchMove", x: nx, y: ny, fireAndForget: true
-                                                    )
-                                                }
+                                                MiloDaemonClient.shared.sendBrowserTakeoverInputTransient(
+                                                    sessionId: context.sessionId, action: "touchMove", x: nx, y: ny
+                                                )
                                             }
                                         }
                                     }
@@ -4368,17 +4709,16 @@ private struct DesktopBrowserTakeoverSheet: View {
                                         let ny = Double(min(max(val.location.y / max(canvasSize.height, 1), 0), 1))
                                         if isDraggingOnCanvas {
                                             isDraggingOnCanvas = false
-                                            Task {
-                                                _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(
-                                                    sessionId: context.sessionId, action: "touchEnd", x: nx, y: ny
-                                                )
-                                            }
+                                            MiloDaemonClient.shared.sendBrowserTakeoverInputTransient(
+                                                sessionId: context.sessionId, action: "touchEnd", x: nx, y: ny
+                                            )
                                         } else {
-                                            Task {
-                                                _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(
-                                                    sessionId: context.sessionId, action: "tap", x: nx, y: ny
-                                                )
+                                            if NSApp.keyWindow?.firstResponder is NSTextView {
+                                                NSApp.keyWindow?.makeFirstResponder(nil)
                                             }
+                                            MiloDaemonClient.shared.sendBrowserTakeoverInputTransient(
+                                                sessionId: context.sessionId, action: "tap", x: nx, y: ny
+                                            )
                                         }
                                     }
                             )
@@ -4399,7 +4739,7 @@ private struct DesktopBrowserTakeoverSheet: View {
 
             HStack(spacing: 8) {
                 Button {
-                    Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: context.sessionId, action: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: -360, fireAndForget: true) }
+                    MiloDaemonClient.shared.sendBrowserTakeoverInputTransient(sessionId: context.sessionId, action: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: -360)
                 } label: {
                     MiloIconView(.CHEVRON_UP, size: 14)
                         .foregroundStyle(palette.textSecondary)
@@ -4410,7 +4750,7 @@ private struct DesktopBrowserTakeoverSheet: View {
                 .help(L("向上滚动页面", "Scroll Up"))
 
                 Button {
-                    Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: context.sessionId, action: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 360, fireAndForget: true) }
+                    MiloDaemonClient.shared.sendBrowserTakeoverInputTransient(sessionId: context.sessionId, action: "scroll", x: 0.5, y: 0.5, deltaX: 0, deltaY: 360)
                 } label: {
                     MiloIconView(.CHEVRON_DOWN, size: 14)
                         .foregroundStyle(palette.textSecondary)
@@ -4482,9 +4822,26 @@ private struct DesktopBrowserTakeoverSheet: View {
             }
             pageUrl = context.initialUrl
             addressInput = context.initialUrl
+            installDirectCanvasKeyMonitor()
             startStream()
         }
         .onDisappear {
+            attachWatchdogTask?.cancel()
+            attachWatchdogTask = nil
+            if isDraggingOnCanvas {
+                isDraggingOnCanvas = false
+                MiloDaemonClient.shared.sendBrowserTakeoverInputTransient(
+                    sessionId: context.sessionId,
+                    action: "touchCancel",
+                    x: Double(dragStartNorm.x),
+                    y: Double(dragStartNorm.y)
+                )
+            }
+            if let tok = keyMonitorToken {
+                NSEvent.removeMonitor(tok)
+                keyMonitorToken = nil
+            }
+            scrollCoalescer.cancel()
             MiloDaemonClient.shared.removeBrowserFrameListener(listenerToken)
             listenerToken = nil
             MiloDaemonClient.shared.detachBrowserTakeover(sessionId: context.sessionId)
@@ -4603,41 +4960,76 @@ private struct DesktopBrowserTakeoverSheet: View {
         }
     }
 
-    private func startStream() {
+    private func installDirectCanvasKeyMonitor() {
+        if let tok = keyMonitorToken {
+            NSEvent.removeMonitor(tok)
+            keyMonitorToken = nil
+        }
         let sid = context.sessionId
-        listenerToken = MiloDaemonClient.shared.addBrowserFrameListener { ev in
-            guard ev.sessionId == sid else { return }
-            if ev.seq > 0 {
-                MiloDaemonClient.shared.ackBrowserTakeoverFrame(sessionId: sid, seq: ev.seq)
+        keyMonitorToken = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { ev in
+            // Let native TextFields (address bar, bottom input box, credential popover) handle keys normally when focused.
+            if showCredentialPopover || (NSApp.keyWindow?.firstResponder is NSTextView) {
+                return ev
             }
-            var decodedImg: NSImage? = nil
-            if let b64 = ev.data, !b64.isEmpty,
-               let raw = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
-                decodedImg = NSImage(data: raw)
-            }
-            Task { @MainActor in
-                if let decodedImg {
-                    frameImage = decodedImg
-                }
-                viewportWidth = Double(max(ev.viewportWidth, 320))
-                viewportHeight = Double(max(ev.viewportHeight, 460))
-                if !ev.pageUrl.isEmpty && ev.pageUrl != "about:blank" {
-                    pageUrl = ev.pageUrl
-                    if addressInput.isEmpty || addressInput == "about:blank" {
-                        addressInput = ev.pageUrl
+            let flags = ev.modifierFlags.intersection(.deviceIndependentFlagsMask)
+            if flags.contains(.command) {
+                if ev.charactersIgnoringModifiers?.lowercased() == "v" {
+                    let clip = NSPasteboard.general.string(forType: .string) ?? ""
+                    if !clip.isEmpty {
+                        Task {
+                            _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "paste", text: clip, fireAndForget: true)
+                        }
+                        return nil
                     }
                 }
-                canGoBack = ev.canGoBack
-                canGoForward = ev.canGoForward
-                isLoading = ev.isLoading
-                hasPasswordField = ev.hasPasswordField
+                return ev
             }
+            switch ev.keyCode {
+            case 51: // Backspace
+                Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "key", key: "Backspace", fireAndForget: true) }
+                return nil
+            case 117: // Forward Delete
+                Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "key", key: "Delete", fireAndForget: true) }
+                return nil
+            case 36, 76: // Return / Keypad Enter
+                Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "key", key: "Enter", fireAndForget: true) }
+                return nil
+            case 48: // Tab
+                Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "key", key: "Tab", fireAndForget: true) }
+                return nil
+            case 123:
+                Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "key", key: "ArrowLeft", fireAndForget: true) }
+                return nil
+            case 124:
+                Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "key", key: "ArrowRight", fireAndForget: true) }
+                return nil
+            case 125:
+                Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "key", key: "ArrowDown", fireAndForget: true) }
+                return nil
+            case 126:
+                Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "key", key: "ArrowUp", fireAndForget: true) }
+                return nil
+            default:
+                break
+            }
+            if !flags.contains(.control), let chars = ev.characters, !chars.isEmpty {
+                let filtered = String(chars.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
+                if !filtered.isEmpty {
+                    Task { _ = await MiloDaemonClient.shared.sendBrowserTakeoverInput(sessionId: sid, action: "text", text: filtered, fireAndForget: true) }
+                    return nil
+                }
+            }
+            return ev
         }
+    }
+
+    private func sendAttachOnce() {
+        let sid = context.sessionId
         Task {
             switch await MiloDaemonClient.shared.attachBrowserTakeover(
                 sessionId: sid,
                 mode: "fullscreen",
-                url: context.initialUrl,
+                url: pageUrl.isEmpty ? context.initialUrl : pageUrl,
                 viewportMode: "MOBILE",
                 width: 390,
                 height: 780,
@@ -4650,10 +5042,11 @@ private struct DesktopBrowserTakeoverSheet: View {
                     initialImg = NSImage(data: raw)
                 }
                 await MainActor.run {
+                    statusBanner = nil
                     if let initialImg { frameImage = initialImg }
                     viewportWidth = Double(max(st.viewportWidth, 320))
                     viewportHeight = Double(max(st.viewportHeight, 460))
-                    if !st.pageUrl.isEmpty && st.pageUrl != "about:blank" {
+                    if !st.pageUrl.isEmpty && st.pageUrl != "about:blank" && !st.pageUrl.lowercased().hasPrefix("data:text/html,") {
                         pageUrl = st.pageUrl
                         addressInput = st.pageUrl
                     }
@@ -4666,6 +5059,47 @@ private struct DesktopBrowserTakeoverSheet: View {
                 await MainActor.run { statusBanner = err }
             case .disconnected(let err):
                 await MainActor.run { statusBanner = err }
+            }
+        }
+    }
+
+    private func startStream() {
+        let sid = context.sessionId
+        let pipeline = decodePipeline
+        listenerToken = MiloDaemonClient.shared.addBrowserFrameListener { ev in
+            guard ev.sessionId == sid else { return }
+            // Pipeline ACK immediately on the WS reader queue before JPEG decode!
+            if ev.seq > 0 {
+                MiloDaemonClient.shared.ackBrowserTakeoverFrame(sessionId: sid, seq: ev.seq)
+            }
+            pipeline.enqueue(ev) { item, cg in
+                let box = DesktopBrowserFrameDecodePipeline.UncheckedCGImage(image: cg)
+                Task { @MainActor in
+                    if let cgImg = box.image {
+                        frameImage = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+                    }
+                    viewportWidth = Double(max(item.viewportWidth, 320))
+                    viewportHeight = Double(max(item.viewportHeight, 460))
+                    if !item.pageUrl.isEmpty && item.pageUrl != "about:blank" && !item.pageUrl.lowercased().hasPrefix("data:text/html,") {
+                        pageUrl = item.pageUrl
+                        if addressInput.isEmpty || addressInput == "about:blank" || addressInput.lowercased().hasPrefix("data:text/html,") {
+                            addressInput = item.pageUrl
+                        }
+                    }
+                    canGoBack = item.canGoBack
+                    canGoForward = item.canGoForward
+                    isLoading = item.isLoading
+                    hasPasswordField = item.hasPasswordField
+                }
+            }
+        }
+        sendAttachOnce()
+        attachWatchdogTask?.cancel()
+        attachWatchdogTask = Task { @MainActor in
+            for delayMs in [1400, 2200] {
+                try? await Task.sleep(for: .milliseconds(delayMs))
+                if Task.isCancelled || frameImage != nil { return }
+                sendAttachOnce()
             }
         }
     }

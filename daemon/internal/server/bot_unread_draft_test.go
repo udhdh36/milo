@@ -350,3 +350,46 @@ func TestBotConvTimestampBackfillOnReloadAndUpsertPreservation(t *testing.T) {
 		t.Fatalf("expected reloaded botConv UpdatedAtMs=%d, got %d", topicMs, reloaded.BotConversations[0].UpdatedAtMs)
 	}
 }
+
+func TestClearBotConvUnreadFallsBackToFirstGroupTopicAndMonotonicMaxTs(t *testing.T) {
+	conv := proto.BotConversation{
+		ID:          "bconv_grp_default_topic",
+		BotID:       "bot_1",
+		Kind:        "GROUP",
+		UnreadCount: 1,
+		Topics: []proto.BotGroupTopic{
+			{
+				ID:        "tp_first",
+				Title:     "主话题",
+				HasUnread: true,
+				Messages: []proto.BotChatBubble{
+					{ID: "u1", IsFromUser: true, Text: "hi", DeliveryStatus: "READ", CreatedAtMs: 5000},
+					{ID: "a1", IsFromUser: false, Text: "hello", DeliveryStatus: "REPLIED", CreatedAtMs: 6000},
+				},
+			},
+			{
+				ID:        "tp_other",
+				Title:     "其它话题",
+				HasUnread: true,
+			},
+		},
+	}
+	if maxTs := store.MaxBotConvBubbleCreatedAtMs(conv); maxTs != 6000 {
+		t.Fatalf("expected MaxBotConvBubbleCreatedAtMs=6000, got %d", maxTs)
+	}
+	if !store.ClearBotConvUnread(&conv, nil, nil, false) {
+		t.Fatalf("expected ClearBotConvUnread to report changed")
+	}
+	if conv.UnreadCount != 0 {
+		t.Fatalf("expected UnreadCount=0, got %d", conv.UnreadCount)
+	}
+	if conv.Topics[0].HasUnread {
+		t.Fatalf("expected default first group topic HasUnread cleared when ActiveTopicID is nil")
+	}
+	if !conv.Topics[1].HasUnread {
+		t.Fatalf("expected non-default second topic HasUnread preserved when clearAllScopes=false")
+	}
+	if conv.LastReadBubbleID != "a1" {
+		t.Fatalf("expected LastReadBubbleID=a1, got %q", conv.LastReadBubbleID)
+	}
+}

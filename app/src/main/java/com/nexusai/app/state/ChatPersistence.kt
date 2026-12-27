@@ -124,7 +124,7 @@ object ChatPersistence {
         if (!file.exists() || file.length() <= 0L) return
         val loaded = try {
             FileInputStream(file).use { fis ->
-                loadFromStream(BufferedInputStream(fis))
+                loadFromStream(BufferedInputStream(fis, 64 * 1024))
             }
         } catch (_: Throwable) {
             null
@@ -188,22 +188,32 @@ object ChatPersistence {
     }
 
     fun captureCurrentSnapshot(): Snapshot {
-        val projectsSnap = AppStore.projects.map { it.copy() }
-        val sessionsSnap = AppStore.sessions.map { s ->
-            s.copy(
-                messages = s.messages.map { m ->
-                    m.copy(
-                        attachments = m.attachments.toList(),
-                        processSteps = m.processSteps.toList(),
-                        approvalCard = m.approvalCard?.copy(),
-                        runDiffCard = m.runDiffCard?.let { it.copy(files = it.files.toList()) },
+        val projectsSnap = ArrayList(AppStore.projects)
+        val sessionsSnap = ArrayList<ChatSession>(AppStore.sessions.size).apply {
+            for (s in AppStore.sessions) {
+                val msgsSnap = ArrayList<ChatMessage>(s.messages.size)
+                for (m in s.messages) {
+                    // ChatMessage fields (including attachments, processSteps, runDiffCard) are deeply immutable vals;
+                    // only BotApprovalCard carries a mutable `decision` var.
+                    msgsSnap.add(
+                        if (m.approvalCard == null) m else m.copy(approvalCard = m.approvalCard.copy()),
                     )
-                }.toMutableList(),
-                stagedAttachments = s.stagedAttachments.toList(),
-                queuedPrompts = s.queuedPrompts.toList(),
-            )
+                }
+                val queuedSnap = if (s.queuedPrompts.isEmpty()) {
+                    emptyList()
+                } else {
+                    s.queuedPrompts.map { qp -> qp.copy(replyQuote = qp.replyQuote?.copy()) }
+                }
+                add(
+                    s.copy(
+                        messages = msgsSnap,
+                        stagedAttachments = if (s.stagedAttachments.isEmpty()) emptyList() else ArrayList(s.stagedAttachments),
+                        queuedPrompts = queuedSnap,
+                    ),
+                )
+            }
         }
-        val tasksSnap = AppStore.scheduledTasks.map { it.copy() }
+        val tasksSnap = ArrayList(AppStore.scheduledTasks)
         return Snapshot(
             projects = projectsSnap,
             sessions = sessionsSnap,
@@ -248,7 +258,7 @@ object ChatPersistence {
             file.parentFile?.mkdirs()
             val tmp = File(file.parentFile, "$FILE_NAME.tmp")
             FileOutputStream(tmp).use { fos ->
-                val bos = BufferedOutputStream(fos)
+                val bos = BufferedOutputStream(fos, 64 * 1024)
                 saveToStream(bos, snapshot)
                 bos.flush()
                 try {

@@ -2,6 +2,10 @@
 -keepclassmembers class com.nexusai.app.core.NativePhysicsEngine {
     native <methods>;
 }
+-keep class com.nexusai.app.runtime.MiloTailscaleBridge { *; }
+-keepclassmembers class com.nexusai.app.runtime.MiloTailscaleBridge {
+    native <methods>;
+}
 -keep class com.nexusai.app.runtime.** { *; }
 -keep class com.jcraft.jsch.** { *; }
 -dontwarn org.bouncycastle.**

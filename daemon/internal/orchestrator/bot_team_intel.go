@@ -57,17 +57,19 @@ func (e *Engine) BuildTeamIntelBrief(dispatcher proto.BotContact, snap proto.Wor
 		convByBot[c.BotID] = append(convByBot[c.BotID], c)
 	}
 
+	now := time.Now()
 	var items []botIntelItem
 	for _, b := range snap.Bots {
 		if b.ID == dispatcher.ID {
 			continue
 		}
 		it := botIntelItem{bot: b}
-		// Extract high-value L1 MEMORY.md bullets (prioritizing decisions & lessons first).
+		// Extract high-value L1 MEMORY.md bullets (preferring newest entries inside each section
+		// so recent interests & lessons surface ahead of older setup logs).
 		_, secs := parseMemoryMarkdown(b.MemoryMarkdown)
 		for _, sec := range secs {
-			for _, bullet := range sec.Items {
-				clean := truncateOneLine(bullet, 72)
+			for bi := len(sec.Items) - 1; bi >= 0; bi-- {
+				clean := truncateOneLine(sec.Items[bi], 72)
 				if clean == "" {
 					continue
 				}
@@ -83,19 +85,24 @@ func (e *Engine) BuildTeamIntelBrief(dispatcher proto.BotContact, snap proto.Wor
 			if c.OrderSeq > it.orderSeq {
 				it.orderSeq = c.OrderSeq
 			}
-			for _, m := range c.Messages {
-				if m.IsContextResetMarker {
+			for mi, m := range c.Messages {
+				// A scheduled instruction is for its owner. Share the result,
+				// never the trigger or a bubble attributed to another DM.
+				if m.IsContextResetMarker || (m.IsFromUser && isBotScheduledPrompt(m.Text)) ||
+					(!m.IsFromUser && m.SpeakerBotID != nil && *m.SpeakerBotID != "" && *m.SpeakerBotID != b.ID) {
 					continue
 				}
 				if m.CreatedAtMs > it.lastActMs {
 					it.lastActMs = m.CreatedAtMs
 				}
-				if m.ApprovalCard != nil && (strings.EqualFold(m.ApprovalCard.Decision, "PENDING") || strings.TrimSpace(m.ApprovalCard.Decision) == "") {
-					it.pendingNote = "待审批: " + truncateOneLine(m.ApprovalCard.Title, 40)
-				} else if m.QuestionCard != nil && (m.QuestionCard.SelectedOption == nil || strings.TrimSpace(*m.QuestionCard.SelectedOption) == "") {
-					it.pendingNote = "待拍板: " + truncateOneLine(m.QuestionCard.Question, 40)
-				} else if m.TakeoverCard != nil && !m.TakeoverCard.IsResolved {
-					it.pendingNote = "待人工接管: " + truncateOneLine(m.TakeoverCard.Title, 40)
+				if isProactiveCardFreshAndActive(c.Messages, mi, now) {
+					if m.ApprovalCard != nil && (strings.EqualFold(m.ApprovalCard.Decision, "PENDING") || strings.TrimSpace(m.ApprovalCard.Decision) == "") {
+						it.pendingNote = "待审批: " + truncateOneLine(m.ApprovalCard.Title, 40)
+					} else if m.QuestionCard != nil && (m.QuestionCard.SelectedOption == nil || strings.TrimSpace(*m.QuestionCard.SelectedOption) == "") && m.ProactiveKind == "" {
+						it.pendingNote = "待拍板: " + truncateOneLine(m.QuestionCard.Question, 40)
+					} else if m.TakeoverCard != nil && !m.TakeoverCard.IsResolved {
+						it.pendingNote = "待人工接管: " + truncateOneLine(m.TakeoverCard.Title, 40)
+					}
 				}
 				if strings.TrimSpace(m.Text) != "" {
 					latestMsgs = append(latestMsgs, m)
@@ -254,6 +261,10 @@ func (e *Engine) BuildTeamIntelBrief(dispatcher proto.BotContact, snap proto.Wor
 			} else if s.HasUnreadCompletion {
 				stateTag = " (有新完成结果)"
 			}
+			ageTag := ""
+			if age := formatRelativeAge(s.UpdatedAtMs); age != "" {
+				ageTag = " [" + age + "]"
+			}
 			lastSnippet := ""
 			for mi := len(s.Messages) - 1; mi >= 0; mi-- {
 				if txt := strings.TrimSpace(s.Messages[mi].Text); txt != "" {
@@ -265,7 +276,7 @@ func (e *Engine) BuildTeamIntelBrief(dispatcher proto.BotContact, snap proto.Wor
 					break
 				}
 			}
-			fmt.Fprintf(&sb, "- %s%s%s%s\n", projTag, truncateOneLine(s.Title, 42), stateTag, lastSnippet)
+			fmt.Fprintf(&sb, "- %s%s%s%s%s\n", projTag, truncateOneLine(s.Title, 42), ageTag, stateTag, lastSnippet)
 		}
 	}
 

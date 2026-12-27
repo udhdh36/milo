@@ -1,4 +1,6 @@
 import AppKit
+import Observation
+import QuartzCore
 import SwiftUI
 
 // MARK: - Shared Menu Row & Unified Model Trigger Pill
@@ -155,10 +157,157 @@ public struct MiloModelTriggerPill: View {
     }
 }
 
+// MARK: - Unified Model Selector Metrics & 120Hz Critically Damped Height Spring
+
+public enum ModelSelectorLayoutMetrics {
+    public static let popoverWidth: CGFloat = 376
+    public static let contentPadding: CGFloat = 12
+    public static let trackInset: CGFloat = 3
+    public static let trackCornerRadius: CGFloat = MiloRadius.md
+    public static let pillCornerRadius: CGFloat = MiloRadius.sm
+    public static let cardCornerRadius: CGFloat = MiloRadius.lg
+    public static let rowHeight: CGFloat = 54
+    public static let dividerHeight: CGFloat = 1
+    public static let maxVisibleListHeight: CGFloat = 274 // 5 rows + 4 dividers
+    public static let maxVisibleScoutListHeight: CGFloat = 219 // 4 rows + 3 dividers
+    public static let minEmptyListHeight: CGFloat = 54
+
+    public static func providerSlotWidth(providerCount: Int, maxVisibleSlots: Int = 4) -> CGFloat {
+        let innerTrackWidth = popoverWidth - contentPadding * 2 - trackInset * 2
+        let cols = CGFloat(max(1, min(providerCount, max(1, maxVisibleSlots))))
+        return floor(innerTrackWidth / cols)
+    }
+
+    public static func naturalListHeight(modelCount: Int) -> CGFloat {
+        guard modelCount > 0 else { return minEmptyListHeight }
+        let count = CGFloat(modelCount)
+        return count * rowHeight + max(0, count - 1) * dividerHeight
+    }
+
+    public static func targetListHeight(modelCount: Int, maxHeight: CGFloat = maxVisibleListHeight) -> CGFloat {
+        min(naturalListHeight(modelCount: modelCount), maxHeight)
+    }
+}
+
+/// Pure critically damped spring integrator + 120Hz frame driver for smooth popover height morphing
+/// without SwiftUI/AppKit `NSPopover` frame-snap fights.
+@MainActor
+@Observable
+public final class ModelSelectorHeightSpring {
+    public private(set) var currentHeight: CGFloat
+    private var targetHeight: CGFloat
+    private var velocity: CGFloat = 0
+    private var timer: Timer?
+    private var lastTick: CFTimeInterval = 0
+
+    public nonisolated static let defaultStiffness: CGFloat = 440
+    public nonisolated static let defaultDampingRatio: CGFloat = 0.94
+
+    public init(initialHeight: CGFloat) {
+        self.currentHeight = initialHeight
+        self.targetHeight = initialHeight
+    }
+
+    public nonisolated static func stepPhysics(
+        position: CGFloat,
+        velocity: CGFloat,
+        target: CGFloat,
+        dt: CGFloat,
+        stiffness: CGFloat = defaultStiffness,
+        dampingRatio: CGFloat = defaultDampingRatio
+    ) -> (position: CGFloat, velocity: CGFloat, settled: Bool) {
+        let clampedDt = min(max(dt, 1.0 / 240.0), 1.0 / 30.0)
+        let damping = 2.0 * dampingRatio * sqrt(stiffness)
+        let subSteps = 2
+        let h = clampedDt / CGFloat(subSteps)
+        var pos = position
+        var vel = velocity
+        for _ in 0..<subSteps {
+            let accel = -stiffness * (pos - target) - damping * vel
+            vel += accel * h
+            pos += vel * h
+        }
+        if abs(pos - target) < 0.35 && abs(vel) < 1.0 {
+            return (target, 0, true)
+        }
+        return (pos, vel, false)
+    }
+
+    public func snap(to height: CGFloat) {
+        stop()
+        currentHeight = height
+        targetHeight = height
+        velocity = 0
+    }
+
+    public func animate(to height: CGFloat, reducedMotion: Bool) {
+        targetHeight = height
+        if reducedMotion || abs(currentHeight - height) < 0.5 {
+            snap(to: height)
+            return
+        }
+        if timer == nil {
+            lastTick = CACurrentMediaTime()
+            let t = Timer(timeInterval: 1.0 / 120.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.step()
+                }
+            }
+            RunLoop.main.add(t, forMode: .common)
+            timer = t
+        }
+    }
+
+    public func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+
+    private func step() {
+        let now = CACurrentMediaTime()
+        let dt = CGFloat(now - lastTick)
+        lastTick = now
+        let next = Self.stepPhysics(
+            position: currentHeight,
+            velocity: velocity,
+            target: targetHeight,
+            dt: dt
+        )
+        currentHeight = next.position
+        velocity = next.velocity
+        if next.settled {
+            stop()
+        }
+    }
+}
+
+private extension MiloPalette {
+    /// Recessed track fill inside `bgSurface` popovers: preserves `#EDEDED` in Light mode
+    /// and switches to pure neutral `#212121` (`bgChat`) in Dark mode so tracks remain clearly framed on `#282828` surfaces.
+    var popoverSegmentedTrack: Color {
+        isDark ? bgChat : segmentedTrack
+    }
+}
+
+private struct MiloPopoverSegmentedTrackBackground: View {
+    @Environment(\.miloPalette) private var palette
+    var cornerRadius: CGFloat = ModelSelectorLayoutMetrics.trackCornerRadius
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
+            .fill(palette.popoverSegmentedTrack)
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .circular)
+                    .stroke(palette.isDark ? palette.border : Color.clear, lineWidth: 1)
+            )
+    }
+}
+
 // MARK: - Sleek Instant-Apply Model & Execution Popover
 
 public struct ModelSelectorPopoverView: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let config: SessionModelConfig
     public let store: AppStore
     public let onApply: (String, String, ReasoningEffort, ModelPermission, Bool) -> Void
@@ -169,6 +318,12 @@ public struct ModelSelectorPopoverView: View {
     @State private var effort: ReasoningEffort
     @State private var permission: ModelPermission
     @State private var fastMode: Bool
+    @State private var transitionDirection: CGFloat = 1
+    @State private var heightSpring: ModelSelectorHeightSpring
+
+    @Namespace private var permissionNS
+    @Namespace private var effortNS
+    @Namespace private var providerNS
 
     public init(
         config: SessionModelConfig,
@@ -180,11 +335,26 @@ public struct ModelSelectorPopoverView: View {
         self.store = store
         self.onApply = onApply
         self.onClose = onClose
-        _provider = State(initialValue: config.providerName)
+        let selectable = store.configuredProvidersForSelector(including: config.providerName)
+        let resolvedProvider: String = {
+            if selectable.contains(config.providerName) { return config.providerName }
+            return selectable.first ?? config.providerName
+        }()
+        let initialCount = store.modelCatalog.filter { $0.provider == resolvedProvider }.count
+        _provider = State(initialValue: resolvedProvider)
         _modelName = State(initialValue: config.modelName)
         _effort = State(initialValue: config.reasoningEffort)
         _permission = State(initialValue: config.permission)
         _fastMode = State(initialValue: config.fastMode)
+        _heightSpring = State(
+            initialValue: ModelSelectorHeightSpring(
+                initialHeight: ModelSelectorLayoutMetrics.targetListHeight(modelCount: initialCount)
+            )
+        )
+    }
+
+    private var selectableProviders: [String] {
+        store.configuredProvidersForSelector(including: provider)
     }
 
     private var modelsForProvider: [ModelOption] {
@@ -201,233 +371,391 @@ public struct ModelSelectorPopoverView: View {
         onApply(provider, modelName, effort, permission, fastMode)
     }
 
-    private var availableProviders: [String] {
-        var list = store.availableProviders
-        for p in store.state.providerSubscriptions.map(\.provider) where !list.contains(p) {
-            list.append(p)
+    private func switchProvider(to targetProvider: String) {
+        let enabled = store.isProviderEnabled(targetProvider)
+        if !enabled {
+            store.showToast(
+                L("「\(targetProvider)」通道已停用，可在设置中重新启用", "\"\(targetProvider)\" is disabled. Re-enable it in Settings")
+            )
+            return
         }
-        return list
-    }
+        guard targetProvider != provider else { return }
+        let providers = selectableProviders
+        let oldIdx = providers.firstIndex(of: provider) ?? 0
+        let newIdx = providers.firstIndex(of: targetProvider) ?? 0
+        let prevProvider = provider
+        let prevModel = modelName
+        let nextModels = store.modelCatalog.filter { $0.provider == targetProvider }
+        let nextHeight = ModelSelectorLayoutMetrics.targetListHeight(modelCount: nextModels.count)
 
-    @ViewBuilder
-    private var modelListRows: some View {
-        VStack(spacing: 2) {
-            ForEach(modelsForProvider) { opt in
-                ModelOptionRow(
-                    option: opt,
-                    isSelected: opt.name == modelName
-                ) {
-                    let prevProvider = provider
-                    let prevModel = modelName
-                    modelName = opt.name
-                    effort = store.resolveEffortForModelSwitch(
-                        providerName: provider,
-                        modelName: opt.name,
-                        fromProvider: prevProvider,
-                        fromModel: prevModel,
-                        currentEffort: effort
-                    )
-                    fastMode = fastMode && opt.supportsFastMode
-                    emitLiveChange()
-                }
+        transitionDirection = newIdx >= oldIdx ? 1 : -1
+        heightSpring.animate(to: nextHeight, reducedMotion: reduceMotion)
+
+        let applyState = {
+            provider = targetProvider
+            if let next = nextModels.first {
+                modelName = next.name
+                effort = store.resolveEffortForModelSwitch(
+                    providerName: targetProvider,
+                    modelName: next.name,
+                    fromProvider: prevProvider,
+                    fromModel: prevModel,
+                    currentEffort: effort
+                )
+                fastMode = fastMode && next.supportsFastMode
             }
         }
+        if reduceMotion {
+            applyState()
+        } else {
+            withAnimation(MiloMotion.snappySpring) {
+                applyState()
+            }
+        }
+        emitLiveChange()
     }
 
     @ViewBuilder
-    private func effortPillButton(_ ef: ReasoningEffort, fullWidth: Bool) -> some View {
-        let active = effort == ef
-        Button {
-            effort = ef
-            emitLiveChange()
-        } label: {
-            Text(SeedData.effortLabel(for: ef, provider: provider))
-                .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
-                .lineLimit(1)
-                .padding(.horizontal, fullWidth ? 6 : 11)
-                .frame(maxWidth: fullWidth ? .infinity : nil)
-                .frame(height: 25)
-                .background(
-                    active ? palette.segmentedActive : Color.clear,
-                    in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
-                )
-                .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 1.5, y: 1)
+    private var permissionSegmentedBar: some View {
+        HStack(spacing: 2) {
+            ForEach(ModelPermission.allCases, id: \.self) { perm in
+                let active = permission == perm
+                let meta = SeedData.permissionMeta(perm)
+                Button {
+                    guard permission != perm else { return }
+                    if reduceMotion {
+                        permission = perm
+                    } else {
+                        withAnimation(MiloMotion.snappySpring) {
+                            permission = perm
+                        }
+                    }
+                    emitLiveChange()
+                } label: {
+                    Text(meta.label)
+                        .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? palette.textPrimary : palette.textMuted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.86)
+                        .padding(.horizontal, 4)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .background {
+                            if active {
+                                RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                                    .fill(palette.segmentedActive)
+                                    .shadow(
+                                        color: Color.black.opacity(palette.isDark ? 0.26 : 0.06),
+                                        radius: 2,
+                                        y: 1
+                                    )
+                                    .matchedGeometryEffect(id: "perm_active", in: permissionNS)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular))
+                }
+                .buttonStyle(.miloPlain)
+                .help(meta.hint)
+            }
         }
-        .buttonStyle(.miloPlain)
-        .animation(MiloMotion.quick, value: active)
+        .padding(ModelSelectorLayoutMetrics.trackInset)
+        .background(MiloPopoverSegmentedTrackBackground())
     }
 
-    public var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // 1. Provider Segmented Bar
-            ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 3) {
-                ForEach(availableProviders, id: \.self) { p in
-                    let active = provider == p
-                    let enabled = store.isProviderEnabled(p)
+    @ViewBuilder
+    private var effortAndFastBar: some View {
+        let supportedEfforts = selectedOption?.supportedEfforts ?? [.LOW, .MEDIUM, .HIGH]
+        let showFast = selectedOption?.supportsFastMode == true
+        if !supportedEfforts.isEmpty || showFast {
+            HStack(spacing: 6) {
+                if !supportedEfforts.isEmpty {
+                    HStack(spacing: 2) {
+                        ForEach(supportedEfforts, id: \.self) { ef in
+                            let active = effort == ef
+                            Button {
+                                guard effort != ef else { return }
+                                if reduceMotion {
+                                    effort = ef
+                                } else {
+                                    withAnimation(MiloMotion.snappySpring) {
+                                        effort = ef
+                                    }
+                                }
+                                emitLiveChange()
+                            } label: {
+                                Text(SeedData.effortLabel(for: ef, provider: provider))
+                                    .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? palette.textPrimary : palette.textMuted)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.86)
+                                    .padding(.horizontal, 4)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 30)
+                                    .background {
+                                        if active {
+                                            RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                                                .fill(palette.segmentedActive)
+                                                .shadow(
+                                                    color: Color.black.opacity(palette.isDark ? 0.26 : 0.06),
+                                                    radius: 2,
+                                                    y: 1
+                                                )
+                                                .matchedGeometryEffect(id: "effort_active", in: effortNS)
+                                        }
+                                    }
+                                    .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular))
+                            }
+                            .buttonStyle(.miloPlain)
+                        }
+                    }
+                    .padding(ModelSelectorLayoutMetrics.trackInset)
+                    .background(MiloPopoverSegmentedTrackBackground())
+                }
+
+                if showFast {
                     Button {
-                        let prevProvider = provider
-                        let prevModel = modelName
-                        provider = p
-                        if let next = store.modelCatalog.first(where: { $0.provider == p }) {
-                            modelName = next.name
-                            effort = store.resolveEffortForModelSwitch(
-                                providerName: p,
-                                modelName: next.name,
-                                fromProvider: prevProvider,
-                                fromModel: prevModel,
-                                currentEffort: effort
-                            )
-                            fastMode = fastMode && next.supportsFastMode
+                        if reduceMotion {
+                            fastMode.toggle()
+                        } else {
+                            withAnimation(MiloMotion.snappySpring) {
+                                fastMode.toggle()
+                            }
                         }
                         emitLiveChange()
                     } label: {
                         HStack(spacing: 4) {
-                            ProviderLogoView(provider: p, size: 13)
-                            Text(p)
-                                .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                            MiloIconView(.ZAP, size: 13, lineWidth: 1.9)
+                                .foregroundStyle(fastMode ? palette.accent : palette.textMuted)
+                            Text("Fast")
+                                .font(.system(size: MiloTypography.xs, weight: fastMode ? .semibold : .medium))
+                                .foregroundStyle(fastMode ? palette.accent : palette.textMuted)
                                 .lineLimit(1)
-                                .fixedSize(horizontal: true, vertical: false)
                         }
-                        .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
-                        .opacity(enabled ? 1 : 0.45)
-                        .padding(.horizontal, 9)
+                        .padding(.horizontal, 10)
                         .frame(height: 30)
-                        .background(
-                            active ? palette.segmentedActive : Color.clear,
-                            in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
-                        )
-                        .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 2, y: 1)
+                        .background {
+                            if fastMode {
+                                RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                                    .fill(palette.segmentedActive)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                                            .stroke(palette.accent.opacity(0.45), lineWidth: 1)
+                                    )
+                                    .shadow(
+                                        color: Color.black.opacity(palette.isDark ? 0.26 : 0.06),
+                                        radius: 2,
+                                        y: 1
+                                    )
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular))
                     }
                     .buttonStyle(.miloPlain)
-                    .animation(MiloMotion.quick, value: active)
-                }
-            }
-            }
-            .padding(3)
-            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
-
-            // 2. Clean Model List (instant select, neutral highlight)
-            if modelsForProvider.count > 6 {
-                ScrollView(.vertical, showsIndicators: true) {
-                    modelListRows
-                }
-                .frame(maxHeight: 256)
-            } else {
-                modelListRows
-            }
-
-            Rectangle()
-                .fill(palette.border)
-                .frame(height: 1)
-
-            // 3. Unified Reasoning Effort + Execution Permission + Fast Mode
-            VStack(alignment: .leading, spacing: 11) {
-                if let opt = selectedOption, !opt.supportedEfforts.isEmpty {
-                    if opt.supportedEfforts.count > 4 {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text(L("推理强度", "Reasoning"))
-                                .font(.system(size: MiloTypography.sm, weight: .medium))
-                                .foregroundStyle(palette.textSecondary)
-
-                            HStack(spacing: 2) {
-                                ForEach(opt.supportedEfforts, id: \.self) { ef in
-                                    effortPillButton(ef, fullWidth: true)
-                                }
-                            }
-                            .padding(2.5)
-                            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
-                        }
-                    } else {
-                        HStack(spacing: 10) {
-                            Text(L("推理强度", "Reasoning"))
-                                .font(.system(size: MiloTypography.sm, weight: .medium))
-                                .foregroundStyle(palette.textSecondary)
-
-                            Spacer(minLength: 6)
-
-                            HStack(spacing: 2) {
-                                ForEach(opt.supportedEfforts, id: \.self) { ef in
-                                    effortPillButton(ef, fullWidth: false)
-                                }
-                            }
-                            .padding(2.5)
-                            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
-                        }
-                    }
-                }
-
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(L("执行权限", "Permissions"))
-                            .font(.system(size: MiloTypography.sm, weight: .medium))
-                            .foregroundStyle(palette.textSecondary)
-                        Spacer()
-                        Text(SeedData.permissionMeta(permission).hint)
-                            .font(.system(size: MiloTypography.xs))
-                            .foregroundStyle(palette.textMuted)
-                    }
-
-                    HStack(spacing: 2) {
-                        ForEach(ModelPermission.allCases, id: \.self) { perm in
-                            let active = permission == perm
-                            let isFull = perm == .FULL_ACCESS
-                            let activeFg: Color = isFull ? palette.caution : palette.textPrimary
-                            Button {
-                                permission = perm
-                                emitLiveChange()
-                            } label: {
-                                Text(SeedData.permissionMeta(perm).label)
-                                    .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                                    .foregroundStyle(active ? activeFg : palette.textSecondary)
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: 27)
-                                    .background(
-                                        active ? palette.segmentedActive : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
-                                    )
-                                    .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 1.5, y: 1)
-                            }
-                            .buttonStyle(.miloPlain)
-                            .animation(MiloMotion.quick, value: active)
-                        }
-                    }
-                    .padding(2.5)
-                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
-                }
-
-                if selectedOption?.supportsFastMode == true {
-                    HStack {
-                        HStack(spacing: 6) {
-                            MiloIconView(.ZAP, size: 14)
-                                .foregroundStyle(palette.warning)
-                            Text(L("Fast 极速通道", "Fast Lane"))
-                                .font(.system(size: MiloTypography.sm, weight: .medium))
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                        Spacer()
-                        MiloSwitch(isOn: fastMode) {
-                            fastMode.toggle()
-                            emitLiveChange()
-                        }
-                    }
-                    .padding(.top, 2)
+                    .padding(ModelSelectorLayoutMetrics.trackInset)
+                    .background(MiloPopoverSegmentedTrackBackground())
+                    .help(selectedOption?.fastModeHint ?? L("Fast 极速通道", "Fast Lane"))
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
                 }
             }
         }
-        .padding(13)
-        .frame(width: 396)
+    }
+
+    @ViewBuilder
+    private func providerTabButton(_ p: String, fixedWidth: CGFloat?) -> some View {
+        let active = provider == p
+        let enabled = store.isProviderEnabled(p)
+        Button {
+            switchProvider(to: p)
+        } label: {
+            VStack(spacing: 3) {
+                ProviderLogoView(
+                    provider: p,
+                    size: 16,
+                    monochromeColor: active ? palette.textPrimary : palette.textMuted
+                )
+                Text(p)
+                    .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? palette.textPrimary : palette.textMuted)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+            }
+            .opacity(enabled || active ? 1.0 : 0.48)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: fixedWidth == nil ? .infinity : nil)
+            .frame(width: fixedWidth)
+            .frame(height: 46)
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                        .fill(palette.segmentedActive)
+                        .shadow(
+                            color: Color.black.opacity(palette.isDark ? 0.28 : 0.06),
+                            radius: 2,
+                            y: 1
+                        )
+                        .matchedGeometryEffect(id: "provider_active", in: providerNS)
+                }
+            }
+            .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular))
+        }
+        .buttonStyle(.miloPlain)
+    }
+
+    @ViewBuilder
+    private var providerSegmentedBar: some View {
+        let providers = selectableProviders
+        let scrollableProviders = providers.count > 4
+        if !providers.isEmpty {
+            Group {
+                if scrollableProviders {
+                    let slotW = ModelSelectorLayoutMetrics.providerSlotWidth(providerCount: providers.count)
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 2) {
+                                ForEach(providers, id: \.self) { p in
+                                    providerTabButton(p, fixedWidth: slotW)
+                                        .id(p)
+                                }
+                            }
+                        }
+                        .onAppear {
+                            proxy.scrollTo(provider, anchor: .center)
+                        }
+                        .onChange(of: provider) { _, next in
+                            if reduceMotion {
+                                proxy.scrollTo(next, anchor: .center)
+                            } else {
+                                withAnimation(MiloMotion.quick) {
+                                    proxy.scrollTo(next, anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 2) {
+                        ForEach(providers, id: \.self) { p in
+                            providerTabButton(p, fixedWidth: nil)
+                        }
+                    }
+                }
+            }
+            .padding(ModelSelectorLayoutMetrics.trackInset)
+            .background(MiloPopoverSegmentedTrackBackground())
+        }
+    }
+
+    @ViewBuilder
+    private var modelListCard: some View {
+        let models = modelsForProvider
+        let needsScroll = ModelSelectorLayoutMetrics.naturalListHeight(modelCount: models.count)
+            > ModelSelectorLayoutMetrics.maxVisibleListHeight
+        let slideOffset: CGFloat = reduceMotion ? 0 : 12
+
+        let modelRowsContent = VStack(spacing: 0) {
+            if models.isEmpty {
+                Text(L("暂无可用模型", "No models available"))
+                    .font(.system(size: MiloTypography.sm))
+                    .foregroundStyle(palette.textMuted)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: ModelSelectorLayoutMetrics.minEmptyListHeight)
+            } else {
+                ForEach(Array(models.enumerated()), id: \.element.id) { idx, opt in
+                    ModelOptionRow(
+                        option: opt,
+                        isSelected: opt.name == modelName
+                    ) {
+                        let prevProvider = provider
+                        let prevModel = modelName
+                        let applyModel = {
+                            modelName = opt.name
+                            effort = store.resolveEffortForModelSwitch(
+                                providerName: provider,
+                                modelName: opt.name,
+                                fromProvider: prevProvider,
+                                fromModel: prevModel,
+                                currentEffort: effort
+                            )
+                            fastMode = fastMode && opt.supportsFastMode
+                        }
+                        if reduceMotion {
+                            applyModel()
+                        } else {
+                            withAnimation(MiloMotion.snappySpring) {
+                                applyModel()
+                            }
+                        }
+                        emitLiveChange()
+                    }
+                    if idx < models.count - 1 {
+                        Rectangle()
+                            .fill(palette.border)
+                            .frame(height: ModelSelectorLayoutMetrics.dividerHeight)
+                            .padding(.leading, 12)
+                    }
+                }
+            }
+        }
+
+        ZStack(alignment: .top) {
+            Group {
+                if needsScroll {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        modelRowsContent
+                    }
+                } else {
+                    modelRowsContent
+                }
+            }
+            .id(provider)
+            .transition(
+                reduceMotion
+                    ? .identity
+                    : .asymmetric(
+                        insertion: .opacity.combined(with: .offset(x: transitionDirection * slideOffset)),
+                        removal: .opacity.combined(with: .offset(x: -transitionDirection * slideOffset))
+                    )
+            )
+        }
+        .frame(height: heightSpring.currentHeight, alignment: .top)
+        .background(
+            palette.bgElevated,
+            in: RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular)
+                .stroke(palette.isDark ? palette.border : Color.clear, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular))
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            permissionSegmentedBar
+            effortAndFastBar
+            providerSegmentedBar
+            modelListCard
+        }
+        .padding(ModelSelectorLayoutMetrics.contentPadding)
+        .frame(width: ModelSelectorLayoutMetrics.popoverWidth)
         .miloPopoverChrome()
+        .onChange(of: modelsForProvider.count) { _, newCount in
+            heightSpring.animate(
+                to: ModelSelectorLayoutMetrics.targetListHeight(modelCount: newCount),
+                reducedMotion: reduceMotion
+            )
+        }
+        .onDisappear {
+            heightSpring.stop()
+        }
     }
 }
 
-/// Session-style card popover for choosing a Bot's background Scout model,
-/// reasoning effort, execution permission, and Fast lane:
-/// Auto Fast card on top + Provider segmented bar (with monochrome logos)
-/// + Selected provider's ModelOptionRow list + Effort/Permission/Fast controls.
+/// Session-style boxed card popover for choosing a Bot's background Scout model,
+/// reasoning effort, execution permission, and Fast lane (1:1 visual & motion parity with Android & Linux):
+/// Permission bar + Effort & Fast bar + Auto Fast card + Provider vertical-tab bar + Framed model list card.
 public struct ScoutModelSelectorPopoverView: View {
     @Environment(\.miloPalette) private var palette
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let store: AppStore
     public let currentScoutProvider: String
     public let currentScoutModel: String
@@ -445,6 +773,12 @@ public struct ScoutModelSelectorPopoverView: View {
     @State private var permission: ModelPermission
     @State private var fastMode: Bool
     @State private var isAutoHover = false
+    @State private var transitionDirection: CGFloat = 1
+    @State private var heightSpring: ModelSelectorHeightSpring
+
+    @Namespace private var permissionNS
+    @Namespace private var effortNS
+    @Namespace private var providerNS
 
     public init(
         store: AppStore,
@@ -467,10 +801,9 @@ public struct ScoutModelSelectorPopoverView: View {
         self.onApply = onApply
         self.onClose = onClose
 
-        var providers = store.availableProviders
-        for p in store.state.providerSubscriptions.map(\.provider) where !providers.contains(p) {
-            providers.append(p)
-        }
+        let providers = store.configuredProvidersForSelector(
+            including: currentScoutProvider.isEmpty ? fallbackProvider : currentScoutProvider
+        )
         let resolvedProvider: String
         if !currentScoutProvider.isEmpty, providers.contains(currentScoutProvider) {
             resolvedProvider = currentScoutProvider
@@ -483,20 +816,25 @@ public struct ScoutModelSelectorPopoverView: View {
         } else {
             resolvedProvider = providers.first ?? ""
         }
+        let initialCount = store.modelCatalog.filter { $0.provider == resolvedProvider }.count
         _activeProvider = State(initialValue: resolvedProvider)
         _scoutProvider = State(initialValue: currentScoutProvider)
         _scoutModel = State(initialValue: currentScoutModel)
         _effort = State(initialValue: currentScoutEffort)
         _permission = State(initialValue: currentScoutPermission)
         _fastMode = State(initialValue: currentScoutFastMode)
+        _heightSpring = State(
+            initialValue: ModelSelectorHeightSpring(
+                initialHeight: ModelSelectorLayoutMetrics.targetListHeight(
+                    modelCount: initialCount,
+                    maxHeight: ModelSelectorLayoutMetrics.maxVisibleScoutListHeight
+                )
+            )
+        )
     }
 
-    private var availableProviders: [String] {
-        var list = store.availableProviders
-        for p in store.state.providerSubscriptions.map(\.provider) where !list.contains(p) {
-            list.append(p)
-        }
-        return list
+    private var selectableProviders: [String] {
+        store.configuredProvidersForSelector(including: activeProvider)
     }
 
     private var modelsForProvider: [ModelOption] {
@@ -514,163 +852,385 @@ public struct ScoutModelSelectorPopoverView: View {
         onApply(scoutModel.isEmpty ? "" : scoutProvider, scoutModel, effort, permission, fastMode)
     }
 
-    @ViewBuilder
-    private func scoutEffortPillButton(_ ef: ReasoningEffort, fullWidth: Bool) -> some View {
-        let active = effort == ef
-        let labelProv = scoutModel.isEmpty ? activeProvider : scoutProvider
-        Button {
-            effort = ef
-            emitLiveChange()
-        } label: {
-            Text(SeedData.effortLabel(for: ef, provider: labelProv))
-                .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
-                .lineLimit(1)
-                .padding(.horizontal, fullWidth ? 6 : 11)
-                .frame(maxWidth: fullWidth ? .infinity : nil)
-                .frame(height: 25)
-                .background(
-                    active ? palette.segmentedActive : Color.clear,
-                    in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
-                )
-                .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 1.5, y: 1)
+    private func switchActiveTab(to targetProvider: String) {
+        if !store.isProviderEnabled(targetProvider) {
+            store.showToast(
+                L("「\(targetProvider)」通道已停用，可在设置中重新启用", "\"\(targetProvider)\" is disabled. Re-enable it in Settings")
+            )
+            return
         }
-        .buttonStyle(.miloPlain)
-        .animation(MiloMotion.quick, value: active)
-    }
-
-    @ViewBuilder
-    private var scoutModelListRows: some View {
-        let isAuto = scoutModel.isEmpty
-        VStack(spacing: 2) {
-            ForEach(modelsForProvider) { opt in
-                let isSelected = !isAuto
-                    && opt.name == scoutModel
-                    && (scoutProvider.isEmpty || scoutProvider == opt.provider)
-                ModelOptionRow(
-                    option: opt,
-                    isSelected: isSelected
-                ) {
-                    let prevProv = scoutProvider
-                    let prevMdl = scoutModel
-                    scoutProvider = opt.provider
-                    scoutModel = opt.name
-                    effort = store.resolveEffortForModelSwitch(
-                        providerName: opt.provider,
-                        modelName: opt.name,
-                        fromProvider: prevProv,
-                        fromModel: prevMdl,
-                        currentEffort: effort
-                    )
-                    fastMode = fastMode && opt.supportsFastMode
-                    emitLiveChange()
-                }
+        guard targetProvider != activeProvider else { return }
+        let providers = selectableProviders
+        let oldIdx = providers.firstIndex(of: activeProvider) ?? 0
+        let newIdx = providers.firstIndex(of: targetProvider) ?? 0
+        let nextCount = store.modelCatalog.filter { $0.provider == targetProvider }.count
+        let nextHeight = ModelSelectorLayoutMetrics.targetListHeight(
+            modelCount: nextCount,
+            maxHeight: ModelSelectorLayoutMetrics.maxVisibleScoutListHeight
+        )
+        transitionDirection = newIdx >= oldIdx ? 1 : -1
+        heightSpring.animate(to: nextHeight, reducedMotion: reduceMotion)
+        if reduceMotion {
+            activeProvider = targetProvider
+        } else {
+            withAnimation(MiloMotion.snappySpring) {
+                activeProvider = targetProvider
             }
         }
     }
 
     @ViewBuilder
-    private var scoutEffortSection: some View {
+    private var scoutPermissionBar: some View {
+        HStack(spacing: 2) {
+            ForEach(ModelPermission.allCases, id: \.self) { perm in
+                let active = permission == perm
+                let meta = SeedData.permissionMeta(perm)
+                Button {
+                    guard permission != perm else { return }
+                    if reduceMotion {
+                        permission = perm
+                    } else {
+                        withAnimation(MiloMotion.snappySpring) {
+                            permission = perm
+                        }
+                    }
+                    emitLiveChange()
+                } label: {
+                    Text(meta.label)
+                        .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? palette.textPrimary : palette.textMuted)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.86)
+                        .padding(.horizontal, 4)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 30)
+                        .background {
+                            if active {
+                                RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                                    .fill(palette.segmentedActive)
+                                    .shadow(
+                                        color: Color.black.opacity(palette.isDark ? 0.26 : 0.06),
+                                        radius: 2,
+                                        y: 1
+                                    )
+                                    .matchedGeometryEffect(id: "scout_perm_active", in: permissionNS)
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular))
+                }
+                .buttonStyle(.miloPlain)
+                .help(meta.hint)
+            }
+        }
+        .padding(ModelSelectorLayoutMetrics.trackInset)
+        .background(MiloPopoverSegmentedTrackBackground())
+    }
+
+    @ViewBuilder
+    private var scoutEffortAndFastBar: some View {
         let isAuto = scoutModel.isEmpty
         let efforts: [ReasoningEffort] = isAuto
             ? [.LOW, .MEDIUM, .HIGH, .XHIGH]
             : (selectedOption?.supportedEfforts ?? [.LOW, .MEDIUM, .HIGH])
+        let showFast = isAuto || selectedOption?.supportsFastMode == true
+        let labelProv = isAuto ? activeProvider : scoutProvider
 
-        if !efforts.isEmpty {
-            if efforts.count > 4 {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text(L("推理强度", "Reasoning"))
-                        .font(.system(size: MiloTypography.sm, weight: .medium))
-                        .foregroundStyle(palette.textSecondary)
+        if !efforts.isEmpty || showFast {
+            HStack(spacing: 6) {
+                if !efforts.isEmpty {
                     HStack(spacing: 2) {
                         ForEach(efforts, id: \.self) { ef in
-                            scoutEffortPillButton(ef, fullWidth: true)
+                            let active = effort == ef
+                            Button {
+                                guard effort != ef else { return }
+                                if reduceMotion {
+                                    effort = ef
+                                } else {
+                                    withAnimation(MiloMotion.snappySpring) {
+                                        effort = ef
+                                    }
+                                }
+                                emitLiveChange()
+                            } label: {
+                                Text(SeedData.effortLabel(for: ef, provider: labelProv))
+                                    .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? palette.textPrimary : palette.textMuted)
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.86)
+                                    .padding(.horizontal, 4)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 30)
+                                    .background {
+                                        if active {
+                                            RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                                                .fill(palette.segmentedActive)
+                                                .shadow(
+                                                    color: Color.black.opacity(palette.isDark ? 0.26 : 0.06),
+                                                    radius: 2,
+                                                    y: 1
+                                                )
+                                                .matchedGeometryEffect(id: "scout_effort_active", in: effortNS)
+                                        }
+                                    }
+                                    .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular))
+                            }
+                            .buttonStyle(.miloPlain)
                         }
                     }
-                    .padding(2.5)
-                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                    .padding(ModelSelectorLayoutMetrics.trackInset)
+                    .background(MiloPopoverSegmentedTrackBackground())
                 }
-            } else {
-                HStack(spacing: 10) {
-                    Text(L("推理强度", "Reasoning"))
-                        .font(.system(size: MiloTypography.sm, weight: .medium))
-                        .foregroundStyle(palette.textSecondary)
-                    Spacer(minLength: 6)
-                    HStack(spacing: 2) {
-                        ForEach(efforts, id: \.self) { ef in
-                            scoutEffortPillButton(ef, fullWidth: false)
+
+                if showFast {
+                    Button {
+                        if reduceMotion {
+                            fastMode.toggle()
+                        } else {
+                            withAnimation(MiloMotion.snappySpring) {
+                                fastMode.toggle()
+                            }
                         }
+                        emitLiveChange()
+                    } label: {
+                        HStack(spacing: 4) {
+                            MiloIconView(.ZAP, size: 13, lineWidth: 1.9)
+                                .foregroundStyle(fastMode ? palette.accent : palette.textMuted)
+                            Text("Fast")
+                                .font(.system(size: MiloTypography.xs, weight: fastMode ? .semibold : .medium))
+                                .foregroundStyle(fastMode ? palette.accent : palette.textMuted)
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 10)
+                        .frame(height: 30)
+                        .background {
+                            if fastMode {
+                                RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                                    .fill(palette.segmentedActive)
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                                            .stroke(palette.accent.opacity(0.45), lineWidth: 1)
+                                    )
+                                    .shadow(
+                                        color: Color.black.opacity(palette.isDark ? 0.26 : 0.06),
+                                        radius: 2,
+                                        y: 1
+                                    )
+                            }
+                        }
+                        .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular))
                     }
-                    .padding(2.5)
-                    .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                    .buttonStyle(.miloPlain)
+                    .padding(ModelSelectorLayoutMetrics.trackInset)
+                    .background(MiloPopoverSegmentedTrackBackground())
+                    .transition(.opacity.combined(with: .scale(scale: 0.94, anchor: .trailing)))
                 }
             }
         }
     }
 
     @ViewBuilder
-    private var scoutPermissionSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(L("执行权限", "Permissions"))
-                    .font(.system(size: MiloTypography.sm, weight: .medium))
-                    .foregroundStyle(palette.textSecondary)
-                Spacer()
-                Text(SeedData.permissionMeta(permission).hint)
-                    .font(.system(size: MiloTypography.xs))
-                    .foregroundStyle(palette.textMuted)
+    private func scoutProviderTabButton(_ p: String, fixedWidth: CGFloat?) -> some View {
+        let active = activeProvider == p
+        let enabled = store.isProviderEnabled(p)
+        Button {
+            switchActiveTab(to: p)
+        } label: {
+            VStack(spacing: 3) {
+                ProviderLogoView(
+                    provider: p,
+                    size: 16,
+                    monochromeColor: active ? palette.textPrimary : palette.textMuted
+                )
+                Text(p)
+                    .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                    .foregroundStyle(active ? palette.textPrimary : palette.textMuted)
                     .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
-
-            HStack(spacing: 2) {
-                ForEach(ModelPermission.allCases, id: \.self) { perm in
-                    let active = permission == perm
-                    let isFull = perm == .FULL_ACCESS
-                    let activeFg: Color = isFull ? palette.caution : palette.textPrimary
-                    Button {
-                        permission = perm
-                        emitLiveChange()
-                    } label: {
-                        Text(SeedData.permissionMeta(perm).label)
-                            .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                            .foregroundStyle(active ? activeFg : palette.textSecondary)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 27)
-                            .background(
-                                active ? palette.segmentedActive : Color.clear,
-                                in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
-                            )
-                            .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 1.5, y: 1)
-                    }
-                    .buttonStyle(.miloPlain)
-                    .animation(MiloMotion.quick, value: active)
+            .opacity(enabled || active ? 1.0 : 0.48)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: fixedWidth == nil ? .infinity : nil)
+            .frame(width: fixedWidth)
+            .frame(height: 46)
+            .background {
+                if active {
+                    RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular)
+                        .fill(palette.segmentedActive)
+                        .shadow(
+                            color: Color.black.opacity(palette.isDark ? 0.28 : 0.06),
+                            radius: 2,
+                            y: 1
+                        )
+                        .matchedGeometryEffect(id: "scout_provider_active", in: providerNS)
                 }
             }
-            .padding(2.5)
-            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+            .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.pillCornerRadius, style: .circular))
         }
+        .buttonStyle(.miloPlain)
+    }
+
+    @ViewBuilder
+    private var scoutProviderBar: some View {
+        let providers = selectableProviders
+        let scrollableProviders = providers.count > 4
+        if !providers.isEmpty {
+            Group {
+                if scrollableProviders {
+                    let slotW = ModelSelectorLayoutMetrics.providerSlotWidth(providerCount: providers.count)
+                    ScrollViewReader { proxy in
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 2) {
+                                ForEach(providers, id: \.self) { p in
+                                    scoutProviderTabButton(p, fixedWidth: slotW)
+                                        .id(p)
+                                }
+                            }
+                        }
+                        .onAppear { proxy.scrollTo(activeProvider, anchor: .center) }
+                        .onChange(of: activeProvider) { _, next in
+                            if reduceMotion {
+                                proxy.scrollTo(next, anchor: .center)
+                            } else {
+                                withAnimation(MiloMotion.quick) {
+                                    proxy.scrollTo(next, anchor: .center)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    HStack(spacing: 2) {
+                        ForEach(providers, id: \.self) { p in
+                            scoutProviderTabButton(p, fixedWidth: nil)
+                        }
+                    }
+                }
+            }
+            .padding(ModelSelectorLayoutMetrics.trackInset)
+            .background(MiloPopoverSegmentedTrackBackground())
+        }
+    }
+
+    @ViewBuilder
+    private var scoutModelListCard: some View {
+        let isAuto = scoutModel.isEmpty
+        let models = modelsForProvider
+        let needsScroll = ModelSelectorLayoutMetrics.naturalListHeight(modelCount: models.count)
+            > ModelSelectorLayoutMetrics.maxVisibleScoutListHeight
+        let slideOffset: CGFloat = reduceMotion ? 0 : 12
+
+        let scoutRowsContent = VStack(spacing: 0) {
+            if models.isEmpty {
+                Text(L("暂无可用模型", "No models available"))
+                    .font(.system(size: MiloTypography.sm))
+                    .foregroundStyle(palette.textMuted)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: ModelSelectorLayoutMetrics.minEmptyListHeight)
+            } else {
+                ForEach(Array(models.enumerated()), id: \.element.id) { idx, opt in
+                    let isSelected = !isAuto
+                        && opt.name == scoutModel
+                        && (scoutProvider.isEmpty || scoutProvider == opt.provider)
+                    ModelOptionRow(
+                        option: opt,
+                        isSelected: isSelected
+                    ) {
+                        let prevProv = scoutProvider
+                        let prevMdl = scoutModel
+                        let applyModel = {
+                            scoutProvider = opt.provider
+                            scoutModel = opt.name
+                            effort = store.resolveEffortForModelSwitch(
+                                providerName: opt.provider,
+                                modelName: opt.name,
+                                fromProvider: prevProv,
+                                fromModel: prevMdl,
+                                currentEffort: effort
+                            )
+                            fastMode = fastMode && opt.supportsFastMode
+                        }
+                        if reduceMotion {
+                            applyModel()
+                        } else {
+                            withAnimation(MiloMotion.snappySpring) {
+                                applyModel()
+                            }
+                        }
+                        emitLiveChange()
+                    }
+                    if idx < models.count - 1 {
+                        Rectangle()
+                            .fill(palette.border)
+                            .frame(height: ModelSelectorLayoutMetrics.dividerHeight)
+                            .padding(.leading, 12)
+                    }
+                }
+            }
+        }
+
+        ZStack(alignment: .top) {
+            Group {
+                if needsScroll {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        scoutRowsContent
+                    }
+                } else {
+                    scoutRowsContent
+                }
+            }
+            .id(activeProvider)
+            .transition(
+                reduceMotion
+                    ? .identity
+                    : .asymmetric(
+                        insertion: .opacity.combined(with: .offset(x: transitionDirection * slideOffset)),
+                        removal: .opacity.combined(with: .offset(x: -transitionDirection * slideOffset))
+                    )
+            )
+        }
+        .frame(height: heightSpring.currentHeight, alignment: .top)
+        .background(
+            palette.bgElevated,
+            in: RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular)
+                .stroke(palette.isDark ? palette.border : Color.clear, lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular))
     }
 
     public var body: some View {
         let isAuto = scoutModel.isEmpty
-        VStack(alignment: .leading, spacing: 12) {
-            // 1. Auto Fast (Recommended) Card Row
+        VStack(alignment: .leading, spacing: 10) {
+            scoutPermissionBar
+            scoutEffortAndFastBar
+
+            // Auto Fast (Recommended) Framed Card Row
             Button {
-                scoutProvider = ""
-                scoutModel = ""
+                let applyAuto = {
+                    scoutProvider = ""
+                    scoutModel = ""
+                }
+                if reduceMotion {
+                    applyAuto()
+                } else {
+                    withAnimation(MiloMotion.snappySpring) {
+                        applyAuto()
+                    }
+                }
                 emitLiveChange()
             } label: {
-                HStack(spacing: 9) {
-                    MiloIconView(.SPARKLE, size: 15)
-                        .foregroundStyle(isAuto ? palette.accent : palette.textSecondary)
+                HStack(spacing: 10) {
+                    MiloIconView(.SPARKLE, size: 16)
+                        .foregroundStyle(isAuto ? palette.accent : palette.textMuted)
                         .frame(width: 18, height: 18)
 
-                    VStack(alignment: .leading, spacing: 1.5) {
+                    VStack(alignment: .leading, spacing: 2) {
                         Text(L("自动轻量（推荐）", "Auto Fast (Recommended)"))
                             .font(.system(size: MiloTypography.base, weight: isAuto ? .semibold : .medium))
                             .foregroundStyle(palette.textPrimary)
                             .lineLimit(1)
-                        Text(L("最快轻量模型", "Fastest lightweight model"))
+                        Text(L("自动优选轻量模型", "Auto-pick fast model"))
                             .font(.system(size: MiloTypography.xs))
                             .foregroundStyle(palette.textMuted)
                             .lineLimit(1)
@@ -679,99 +1239,46 @@ public struct ScoutModelSelectorPopoverView: View {
                     Spacer(minLength: 8)
 
                     if isAuto {
-                        MiloIconView(.CHECK, size: 14, lineWidth: 2.1)
+                        MiloIconView(.CHECK, size: 15, lineWidth: 2.1)
                             .foregroundStyle(palette.textPrimary)
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
+                .padding(.horizontal, 12)
+                .frame(height: ModelSelectorLayoutMetrics.rowHeight)
                 .background(
-                    isAuto ? palette.bgActive : (isAutoHover ? palette.bgHover : palette.bgElevated),
-                    in: RoundedRectangle(cornerRadius: 10, style: .circular)
+                    isAutoHover ? palette.bgHover : palette.bgElevated,
+                    in: RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular)
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .circular)
-                        .stroke(isAuto ? palette.accent.opacity(0.65) : palette.border, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular)
+                        .stroke(
+                            isAuto ? palette.accent : (palette.isDark ? palette.border : Color.clear),
+                            lineWidth: 1
+                        )
                 )
-                .contentShape(RoundedRectangle(cornerRadius: 10, style: .circular))
+                .contentShape(RoundedRectangle(cornerRadius: ModelSelectorLayoutMetrics.cardCornerRadius, style: .circular))
             }
             .buttonStyle(.miloPlain)
             .onHover { isAutoHover = $0 }
 
-            // 2. Provider Segmented Bar (identical to ModelSelectorPopoverView)
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 3) {
-                    ForEach(availableProviders, id: \.self) { p in
-                        let active = activeProvider == p
-                        let enabled = store.isProviderEnabled(p)
-                        Button {
-                            activeProvider = p
-                        } label: {
-                            HStack(spacing: 4) {
-                                ProviderLogoView(provider: p, size: 13)
-                                Text(p)
-                                    .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                                    .lineLimit(1)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
-                            .opacity(enabled ? 1 : 0.45)
-                            .padding(.horizontal, 9)
-                            .frame(height: 30)
-                            .background(
-                                active ? palette.segmentedActive : Color.clear,
-                                in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular)
-                            )
-                            .shadow(color: active ? Color.black.opacity(palette.isDark ? 0.26 : 0.05) : .clear, radius: 2, y: 1)
-                        }
-                        .buttonStyle(.miloPlain)
-                        .animation(MiloMotion.quick, value: active)
-                    }
-                }
-            }
-            .padding(3)
-            .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
-
-            // 3. Clean Model List for Selected Provider
-            if modelsForProvider.count > 6 {
-                ScrollView(.vertical, showsIndicators: true) {
-                    scoutModelListRows
-                }
-                .frame(maxHeight: 224)
-            } else {
-                scoutModelListRows
-            }
-
-            Rectangle()
-                .fill(palette.border)
-                .frame(height: 1)
-
-            // 4. Unified Reasoning Effort + Execution Permission + Fast Lane (identical to ModelSelectorPopoverView)
-            VStack(alignment: .leading, spacing: 11) {
-                scoutEffortSection
-                scoutPermissionSection
-                if isAuto || selectedOption?.supportsFastMode == true {
-                    HStack {
-                        HStack(spacing: 6) {
-                            MiloIconView(.ZAP, size: 14)
-                                .foregroundStyle(palette.warning)
-                            Text(L("Fast 极速通道", "Fast Lane"))
-                                .font(.system(size: MiloTypography.sm, weight: .medium))
-                                .foregroundStyle(palette.textSecondary)
-                        }
-                        Spacer()
-                        MiloSwitch(isOn: fastMode) {
-                            fastMode.toggle()
-                            emitLiveChange()
-                        }
-                    }
-                    .padding(.top, 2)
-                }
-            }
+            scoutProviderBar
+            scoutModelListCard
         }
-        .padding(13)
-        .frame(width: 396)
+        .padding(ModelSelectorLayoutMetrics.contentPadding)
+        .frame(width: ModelSelectorLayoutMetrics.popoverWidth)
         .miloPopoverChrome()
+        .onChange(of: modelsForProvider.count) { _, newCount in
+            heightSpring.animate(
+                to: ModelSelectorLayoutMetrics.targetListHeight(
+                    modelCount: newCount,
+                    maxHeight: ModelSelectorLayoutMetrics.maxVisibleScoutListHeight
+                ),
+                reducedMotion: reduceMotion
+            )
+        }
+        .onDisappear {
+            heightSpring.stop()
+        }
     }
 }
 
@@ -785,33 +1292,33 @@ private struct ModelOptionRow: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 9) {
-                if isSelected {
-                    MiloIconView(.CHECK, size: 14, lineWidth: 2.1)
-                        .foregroundStyle(palette.textPrimary)
-                        .frame(width: 16)
-                } else {
-                    Color.clear.frame(width: 16, height: 14)
-                }
+            HStack(spacing: 10) {
+                ProviderLogoView(provider: option.provider, size: 17)
+                    .frame(width: 18, height: 18)
 
-                Text(option.name)
-                    .font(.system(size: MiloTypography.base, weight: isSelected ? .semibold : .regular))
-                    .foregroundStyle(palette.textPrimary)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(option.name)
+                        .font(.system(size: MiloTypography.base, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(palette.textPrimary)
+                        .lineLimit(1)
+
+                    Text(Self.subtitleWithContext(option))
+                        .font(.system(size: MiloTypography.xs))
+                        .foregroundStyle(palette.textMuted)
+                        .lineLimit(1)
+                }
 
                 Spacer(minLength: 8)
 
-                Text(Self.subtitleWithContext(option))
-                    .font(.system(size: MiloTypography.xs))
-                    .foregroundStyle(palette.textMuted)
-                    .lineLimit(1)
+                if isSelected {
+                    MiloIconView(.CHECK, size: 15, lineWidth: 2.1)
+                        .foregroundStyle(palette.textPrimary)
+                }
             }
-            .padding(.horizontal, 8)
-            .frame(height: 34)
-            .background(
-                isSelected ? palette.bgActive : (isHovered ? palette.bgHover : Color.clear),
-                in: RoundedRectangle(cornerRadius: 8, style: .circular)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 8, style: .circular))
+            .padding(.horizontal, 12)
+            .frame(height: ModelSelectorLayoutMetrics.rowHeight)
+            .background(isHovered ? palette.bgHover : Color.clear)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.miloRow)
         .onHover { isHovered = $0 }

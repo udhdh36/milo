@@ -23,7 +23,7 @@ public final class MiloSystemNotificationCenter: NSObject, UNUserNotificationCen
         center.delegate = self
         if !isConfigured {
             isConfigured = true
-            center.requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+            Self.requestAuthorizationOffMain()
         }
     }
 
@@ -35,7 +35,6 @@ public final class MiloSystemNotificationCenter: NSObject, UNUserNotificationCen
         target: NotificationNavigationTarget
     ) {
         guard Self.isBundledApp else { return }
-        let center = UNUserNotificationCenter.current()
         let content = UNMutableNotificationContent()
         content.title = title
         if !subtitle.isEmpty {
@@ -54,7 +53,7 @@ public final class MiloSystemNotificationCenter: NSObject, UNUserNotificationCen
             "kind": target.kind,
         ]
         let req = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
-        center.add(req) { _ in }
+        Self.addNotificationRequestOffMain(req)
     }
 
     public func removeDelivered(identifier: String) {
@@ -64,12 +63,23 @@ public final class MiloSystemNotificationCenter: NSObject, UNUserNotificationCen
 
     public func removeDeliveredWithPrefix(_ prefix: String) {
         guard Self.isBundledApp, !prefix.isEmpty else { return }
-        UNUserNotificationCenter.current().getDeliveredNotifications { list in
+        Self.removeDeliveredWithPrefixOffMain(prefix)
+    }
+
+    private nonisolated static func requestAuthorizationOffMain() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { _, _ in }
+    }
+
+    private nonisolated static func addNotificationRequestOffMain(_ req: UNNotificationRequest) {
+        UNUserNotificationCenter.current().add(req) { _ in }
+    }
+
+    private nonisolated static func removeDeliveredWithPrefixOffMain(_ prefix: String) {
+        let center = UNUserNotificationCenter.current()
+        center.getDeliveredNotifications { list in
             let ids = list.map(\.request.identifier).filter { $0.hasPrefix(prefix) }
             if !ids.isEmpty {
-                Task { @MainActor in
-                    UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
-                }
+                center.removeDeliveredNotifications(withIdentifiers: ids)
             }
         }
     }

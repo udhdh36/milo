@@ -7,7 +7,12 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"io"
 	"net/http"
+	"net/http/httptest"
+	"time"
+
+	"milo.nexusai/daemon/internal/providers"
 	"os"
 	"path/filepath"
 	"strings"
@@ -260,15 +265,28 @@ func TestOrchestratorSendAttachmentAndRegenerateClearsAttachments(t *testing.T) 
 
 	// chat.regenerate must clear prior assistant attachments before starting new generation
 	regenParams, _ := json.Marshal(map[string]any{"sessionId": sessID, "assistantMessageId": asstID})
-	// Clear user prompt text so SendChat isn't triggered against real provider during unit test
-	sNow.Messages[0].Text = ""
-	sNow.Messages[0].Attachments = nil
+	// Use a valid prompt and a local provider so the real replacement path is exercised.
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"new answer\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer mock.Close()
+	providers.SetRuntimeSecrets(map[string]providers.SecretConfig{"Custom": {APIKey: "test", BaseURL: mock.URL}})
+	defer providers.SetRuntimeSecrets(nil)
+	sNow.ProviderName, sNow.ModelName, sNow.Permission = "Custom", "test-model", "READ_ONLY"
 	upsertSession(t, srv, sNow)
 	rRes := srv.executeSyncRPC(proto.RpcEnvelope{ID: "r1", Method: "chat.regenerate", Params: regenParams})
 	if rRes.Error != "" {
 		t.Fatalf("chat.regenerate failed: %s", rRes.Error)
 	}
 	sAfter := sessionByID(srv, sessID)
+	for deadline := time.Now().Add(5 * time.Second); sAfter.IsRunning && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+		sAfter = sessionByID(srv, sessID)
+	}
+	if len(sAfter.Messages) != 2 || sAfter.Messages[1].Text != "new answer" {
+		t.Fatalf("regeneration failed: %+v", sAfter.Messages)
+	}
 	if len(sAfter.Messages[1].Attachments) != 0 {
 		t.Fatalf("expected chat.regenerate to clear old assistant attachments, got %+v", sAfter.Messages[1].Attachments)
 	}

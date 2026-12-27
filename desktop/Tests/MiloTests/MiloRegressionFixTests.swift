@@ -1,9 +1,124 @@
+import AppKit
 import Foundation
 @testable import MiloCore
 import SwiftUI
 import XCTest
 
 final class MiloRegressionFixTests: XCTestCase {
+    @MainActor
+    func testHapticsOnlyForNewBotReactionsAndOneCuePerBatch() {
+        let old = BotChatBubble(id: "msg", isFromUser: true, text: "Hello", timestamp: "now")
+        var current = old
+        current.reactions = [BotBubbleReaction(emoji: "👍", actorId: "me", isFromUser: true)]
+        XCTAssertFalse(MiloDesktopHaptics.hasNewBotReaction(previous: [old], current: [current]))
+        current.reactions.append(BotBubbleReaction(emoji: "👍", actorId: "bot", isFromUser: false))
+        XCTAssertTrue(MiloDesktopHaptics.hasNewBotReaction(previous: [old], current: [current]))
+        XCTAssertFalse(MiloDesktopHaptics.hasNewBotReaction(previous: [], current: [current]))
+        XCTAssertFalse(MiloDesktopHaptics.hasNewBotReaction(previous: [current], current: [current]))
+        XCTAssertFalse(MiloDesktopHaptics.hasNewBotReaction(previous: [current], current: [old]))
+        XCTAssertNil(MiloDesktopHaptics.preferredCue(in: []))
+        XCTAssertEqual(MiloDesktopHaptics.preferredCue(in: [.reaction, .turnComplete, .reasoningToAnswer]), .reasoningToAnswer)
+        XCTAssertEqual(MiloDesktopHaptics.preferredCue(in: [.reaction, .turnComplete]), .turnComplete)
+    }
+
+    func testReadPreviewDoesNotFoldWarningsOrInFlightReads() {
+        let read = BotProcessStep(title: "Read", command: "", durationLabel: "", outputLog: "",
+                                  status: "completed", toolKind: "read", target: "src/report.kt")
+        XCTAssertTrue(MiloProcessTraceHelper.previewsReads([read, read], streaming: false))
+        XCTAssertFalse(MiloProcessTraceHelper.previewsReads([read, read], streaming: true))
+        var other = read
+        other.status = "approval"
+        XCTAssertFalse(MiloProcessTraceHelper.previewsReads([read, other], streaming: false))
+        other.status = "completed"
+        other.isWarning = true
+        XCTAssertFalse(MiloProcessTraceHelper.previewsReads([read, other], streaming: false))
+    }
+
+    @MainActor
+    func testReplacementTakesPriorityAndPreservesLaterChunks() throws {
+        let store = AppStore(inMemory: true)
+        let sid = try XCTUnwrap(store.state.sessions.first?.id)
+        let cid = try XCTUnwrap(store.state.botConversations.first?.id)
+        store.state.sessions[0].messages = [ChatMessage(id: "m", isUser: false, text: "old", timestamp: "")]
+        store.state.botConversations[0].messages = [BotChatBubble(id: "b", isFromUser: false, text: "old", timestamp: "")]
+        for kind in ["messageChunk", "thinkingChunk", "botBubbleChunk", "botThinkingChunk"] {
+            let replacement = kind.contains("hinking") ? "" : "new"
+            store.applyRemoteDeltas([
+                WireDeltaPatch(kind: kind, sessionId: sid, messageId: "m", textAppend: "discard", textReplace: replacement, botConvId: cid, bubbleId: "b"),
+                WireDeltaPatch(kind: kind, sessionId: sid, messageId: "m", textAppend: " +", botConvId: cid, bubbleId: "b")
+            ])
+        }
+        XCTAssertEqual(store.state.sessions[0].messages.first?.text, "new +")
+        XCTAssertEqual(store.state.sessions[0].messages.first?.thinkingText, " +")
+        XCTAssertEqual(store.state.botConversations[0].messages.first?.text, "new +")
+        XCTAssertEqual(store.state.botConversations[0].messages.first?.thinkingText, " +")
+    }
+
+    @MainActor
+    func testMainThreadBotChunksNotDroppedWhileViewingSideChat() throws {
+        let store = AppStore(inMemory: true)
+        let cid = try XCTUnwrap(store.state.botConversations.first?.id)
+        store.state.botConversations[0].kind = .DIRECT
+        store.state.botConversations[0].messages = [BotChatBubble(id: "main_b", isFromUser: false, text: "hi", timestamp: "")]
+        store.state.botConversations[0].sideChats = [
+            BotSideChat(id: "sc_active", title: "Side", messages: [BotChatBubble(id: "side_b", isFromUser: false, text: "side", timestamp: "")])
+        ]
+        store.state.botConversations[0].activeSideChatId = "sc_active"
+
+        store.applyRemoteDeltas([
+            WireDeltaPatch(kind: "botBubbleChunk", textAppend: " there", botConvId: cid, bubbleId: "main_b"),
+            WireDeltaPatch(kind: "botThinkingChunk", textAppend: "plan", botConvId: cid, bubbleId: "main_b")
+        ])
+
+        XCTAssertEqual(store.state.botConversations[0].messages.first?.text, "hi there")
+        XCTAssertEqual(store.state.botConversations[0].messages.first?.thinkingText, "plan")
+        XCTAssertEqual(store.state.botConversations[0].sideChats[0].messages.first?.text, "side")
+    }
+
+    func testWorkspaceEmptyActionsAndAppearancePreview() throws {
+        let views = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore/Views")
+        func source(_ path: String) throws -> String {
+            try String(contentsOf: views.appendingPathComponent(path), encoding: .utf8)
+        }
+        let chat = try source("Chat/ChatWorkspaceView.swift")
+        XCTAssertTrue(chat.contains("[project.name, project.branch].filter"))
+        XCTAssertTrue(chat.contains(".help(project.workspacePath)"))
+        XCTAssertTrue(chat.contains(".accessibilityHint(Text(project.workspacePath))"))
+        let lists = try source("Chat/ProjectsAndTasksViews.swift")
+        XCTAssertTrue(lists.contains("if !store.state.projects.isEmpty {\n                    Button(action: onCreateProject)"))
+        XCTAssertTrue(lists.contains("if !store.state.scheduledTasks.isEmpty {\n                    Button(action: onOpenCreate)"))
+        XCTAssertTrue(lists.contains("MiloPillButton(title: L(\"清空筛选\""))
+        let settings = try source("Modals/SettingsModalView.swift")
+        XCTAssertFalse(settings.contains("明亮浅色界面"))
+        XCTAssertTrue(settings.contains("查看摘要"))
+        XCTAssertFalse(settings.contains("引用链接.swift"))
+    }
+
+    @MainActor
+    func testStoppingBotRejectsPendingApproval() throws {
+        let store = AppStore(inMemory: true)
+        let id = try XCTUnwrap(store.state.botConversations.first?.id)
+        let card = BotApprovalCard(id: "pending", title: "Edit", hostName: "Mac",
+                                   commandPreview: "Edit", riskLabel: "Low", decision: .PENDING)
+        store.state.botConversations[0].messages = [
+            BotChatBubble(id: "approval", isFromUser: false, text: "", timestamp: "", approvalCard: card)
+        ]
+        store.state.botConversations[0].runState = .APPROVAL_PAUSED
+        XCTAssertTrue(store.stopBotConversationRun(id))
+        let stopped = try XCTUnwrap(store.state.botConversations.first(where: { $0.id == id }))
+        XCTAssertEqual(stopped.runState, .IDLE)
+        XCTAssertEqual(stopped.messages.first?.approvalCard?.decision, .REJECTED)
+    }
+
+    func testChunkUploadRejectsPrematureEOFAndGrowth() {
+        XCTAssertTrue(MiloDaemonClient.validUploadRead(count: 1, offset: 2, total: 4))
+        XCTAssertTrue(MiloDaemonClient.validUploadRead(count: 2, offset: 2, total: 4))
+        XCTAssertFalse(MiloDaemonClient.validUploadRead(count: 0, offset: 2, total: 4))
+        XCTAssertFalse(MiloDaemonClient.validUploadRead(count: 3, offset: 2, total: 4))
+    }
+
 
     // MARK: - P0-M1: clearMobileLocalCache must NEVER delete ~/.milo/uploads
 
@@ -100,6 +215,24 @@ final class MiloRegressionFixTests: XCTestCase {
         default:
             XCTFail("Expected .success, got \(prOutcome)")
         }
+    }
+
+    @MainActor
+    func testSummaryRegenerationAndRemoteParentDeletion() throws {
+        let store = AppStore(inMemory: true)
+        var child = store.createSession(projectId: nil, title: "Summary")
+        child.messages = [ChatMessage(id: "summary", isUser: false, text: "summary", timestamp: "now")]
+        child.parentSessionId = "parent"
+        store.applyRemoteDelta(WireDeltaPatch(rev: 1, kind: "sessionUpsert", session: WireChatSession(domain: child)))
+        XCTAssertFalse(store.regenerateAssistantMessage(child.id, assistantMessageId: "summary"))
+        XCTAssertEqual(store.state.sessions.first { $0.id == child.id }?.messages.first?.text, "summary")
+        child.isLocked = true
+        store.applyRemoteDelta(WireDeltaPatch(rev: 2, kind: "sessionUpsert", session: WireChatSession(domain: child)))
+        store.applyRemoteDelta(WireDeltaPatch(rev: 3, kind: "sessionDelete", deletedSessionId: "parent"))
+        let kept = try XCTUnwrap(store.state.sessions.first { $0.id == child.id })
+        XCTAssertNil(kept.parentSessionId)
+        XCTAssertTrue(kept.isLocked)
+        XCTAssertEqual(kept.messages.first?.text, "summary")
     }
 
     // MARK: - P1 #15: applyRemoteSnapshot & applyRemoteDelta sync pinnableTiles
@@ -1024,6 +1157,15 @@ final class MiloRegressionFixTests: XCTestCase {
             store.toasts.last?.message,
             "幕僚长 已回复：收到，这是截至 台北时间今天(12月3日) 16:50 的全员进度汇总： 📋 ..."
         )
+
+        // Huge 240 KB pathological unclosed-delimiter input must stay bounded and fast
+        let hugePathological = String(
+            repeating: "**标题** *unclosed `tick [bracket (paren _under ",
+            count: 5_000
+        )
+        let boundedOut = NotificationTextSanitizer.stripMarkdownForNotification(hugePathological)
+        XCTAssertTrue(boundedOut.hasPrefix("标题"))
+        XCTAssertLessThanOrEqual(boundedOut.unicodeScalars.count, 16_384)
     }
 
     func testPanelFeaturePreviewAndMainStageTransitionContracts() throws {
@@ -1120,15 +1262,29 @@ final class MiloRegressionFixTests: XCTestCase {
             XCTAssertFalse(src.contains("minimumInterval: 1.0 / 24.0"), "\(rel) must not throttle animation to 24Hz")
             XCTAssertFalse(src.contains("minimumInterval: 1.0 / 30.0"), "\(rel) must not throttle animation to 30Hz")
             XCTAssertFalse(src.contains("minimumInterval: 1.0 / 60.0"), "\(rel) must not throttle animation to 60Hz")
+            XCTAssertFalse(src.contains("by: 1.0 / 30.0"), "\(rel) must not throttle periodic timeline to 30Hz")
+            XCTAssertFalse(src.contains("by: 1.0 / 60.0"), "\(rel) must not throttle periodic timeline to 60Hz")
             XCTAssertFalse(src.contains("by: active ? 0.14"), "\(rel) must not throttle voice waveform to 7Hz")
         }
+
+        let panelSrc = try String(contentsOf: coreDir.appendingPathComponent("Views/Panel/PanelAndStudiosView.swift"), encoding: .utf8)
+        XCTAssertTrue(panelSrc.contains(".miloShadow(.card, isDark: palette.isDark)\n                    .overlay("), "Panel cards must attach shadow to the opaque RoundedRectangle shape")
+        XCTAssertGreaterThanOrEqual(
+            panelSrc.components(separatedBy: ".miloSmoothScroll()").count - 1,
+            4,
+            "All vertical Panel & Studio ScrollViews must attach .miloSmoothScroll()"
+        )
 
         let motionSrc = try String(contentsOf: coreDir.appendingPathComponent("Views/Components/BotAvatarMotion.swift"), encoding: .utf8)
         XCTAssertTrue(motionSrc.contains("1.0 / 120.0"), "BotAvatarMotionController must use 120Hz initial dt fallback")
         XCTAssertFalse(motionSrc.contains("dt = 1.0 / 60.0"), "BotAvatarMotionController must not use 60Hz initial dt fallback")
 
         let clientSrc = try String(contentsOf: coreDir.appendingPathComponent("Runtime/MiloDaemonClient.swift"), encoding: .utf8)
-        XCTAssertTrue(clientSrc.contains("deadline: .now() + .milliseconds(24), leeway: .milliseconds(4)"), "MiloDaemonClient chunk flush timer must pace at 24ms coalescing cadence")
+        XCTAssertTrue(
+            clientSrc.contains("deadline: .now() + .milliseconds(12), leeway: .milliseconds(1)")
+                || clientSrc.contains("deadline: .now() + .milliseconds(24), leeway: .milliseconds(4)"),
+            "MiloDaemonClient chunk flush timer must pace at <=24ms coalescing cadence"
+        )
     }
 
     @MainActor
@@ -1249,6 +1405,35 @@ final class MiloRegressionFixTests: XCTestCase {
         store.state.bots.append(fox)
         store.state.botConversations.append(contentsOf: [dmFox, grp])
         store.state.sessions.append(contentsOf: [sessA, sessB])
+
+        // Reports must not switch DMs on sender conflicts or a partial snapshot.
+        let reports = AppStore(inMemory: true)
+        reports.state.bots = [fox]
+        reports.state.botConversations = [dmFox, grp]
+        XCTAssertNil(reports.resolveChiefBotId())
+        XCTAssertFalse(reports.openChiefConversation())
+        reports.setNotifyOnTaskComplete(true)
+        reports.setAppActive(true)
+        let stale = WireNotifyEvent(
+            kind: "proactive_spark", title: "Report", body: "Other bot",
+            targetId: dmFox.id, targetType: "bot", senderId: "bot_other"
+        )
+        reports.handleRemoteNotify(stale)
+        XCTAssertTrue(reports.toasts.isEmpty)
+        XCTAssertFalse(reports.openNotificationTarget(NotificationNavigationTarget(
+            targetType: "bot", targetId: dmFox.id, senderId: "bot_other", kind: "proactive_spark"
+        )))
+        XCTAssertFalse(reports.openNotificationTarget(NotificationNavigationTarget(
+            targetType: "bot", targetId: grp.id, senderId: fox.id, kind: "routine_alert"
+        )))
+        let late = NotificationNavigationTarget(
+            targetType: "bot", targetId: "bconv_later", senderId: fox.id, kind: "routine_alert"
+        )
+        XCTAssertFalse(reports.openNotificationTarget(late))
+        var secondDM = dmFox
+        secondDM.id = late.targetId
+        reports.applyRemoteDelta(WireDeltaPatch(rev: 501, kind: "botConvUpsert", botConv: WireBotConversation(domain: secondDM)))
+        XCTAssertEqual(reports.state.activeBotConversationId, late.targetId)
 
         // Viewing sess_alpha -> sess_alpha notify is suppressed in foreground, sess_beta is NOT.
         store.selectSession("sess_alpha")
@@ -1437,5 +1622,1177 @@ final class MiloRegressionFixTests: XCTestCase {
         XCTAssertTrue(store.pullRequestsByProject.isEmpty, "Host switch must clear stale pullRequestsByProject")
         XCTAssertTrue(store.issuesByProject.isEmpty, "Host switch must clear stale issuesByProject")
         XCTAssertTrue(store.providerConfigs.isEmpty, "Host switch must clear stale providerConfigs when new host has none")
+    }
+
+    func testMarkdownTableCellsRespectSelectionEnabledOnMacOS() throws {
+        let testsFile = URL(fileURLWithPath: #filePath)
+        let desktopRoot = testsFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let mdSrc = try String(
+            contentsOf: desktopRoot.appendingPathComponent("Sources/MiloCore/Views/Components/MarkdownContentView.swift"),
+            encoding: .utf8
+        )
+        let tableStart = try XCTUnwrap(mdSrc.range(of: "private func markdownTableGrid(")?.lowerBound)
+        let bodyStart = try XCTUnwrap(mdSrc.range(of: "public var body: some View {", range: tableStart..<mdSrc.endIndex)?.lowerBound)
+        let tableSection = String(mdSrc[tableStart..<bodyStart])
+        let occurrences = tableSection.components(separatedBy: ".miloSelectable(selectionEnabled)").count - 1
+        XCTAssertGreaterThanOrEqual(occurrences, 2, "Both Markdown table header cells and body cells on macOS must apply .miloSelectable(selectionEnabled)")
+    }
+
+    @MainActor
+    func testMacOSMarkdownEdgeCasesAndBotBubblePlainTextStripSymbols() {
+        let md = """
+        ### 标题 ###
+
+        + [x] 已完成
+        + 列表项
+
+        | 列1 | 列2 |
+        | - | - |
+        | `a | b` | A \\| B<br/>换行 |
+
+        ````markdown
+        ```swift
+        let x = 1
+        ```
+        ````
+
+        ~~~sh
+        echo hi
+        ~~~
+        """
+        let kinds = MiloMarkdownInspector.blockKinds(for: md)
+        XCTAssertTrue(kinds.contains(.heading))
+        XCTAssertTrue(kinds.contains(.checklist))
+        XCTAssertTrue(kinds.contains(.listItem))
+        XCTAssertTrue(kinds.contains(.table))
+        XCTAssertEqual(kinds.filter { $0 == .code }.count, 2, "Both 4-backtick and tilde code fences must parse as code blocks")
+
+        XCTAssertEqual(
+            NotificationTextSanitizer.replaceInlineHtmlBreaksOutsideCode("第一行<br/>第二行 `<br>`"),
+            "第一行\n第二行 `<br>`"
+        )
+
+        let store = AppStore()
+        let bubble = BotChatBubble(
+            id: "b_clean_mac_1",
+            isFromUser: false,
+            text: "### 汇总\n- **要点**：详见 [文档](https://example.com)<br/>补充说明\n---\n| X | Y |\n|---|---|\n| `a | b` | A \\| B |",
+            timestamp: "刚刚"
+        )
+        let plain = store.botBubblePlainText(bubble)
+        XCTAssertFalse(plain.contains("###"), "Heading hashes leaked: \(plain)")
+        XCTAssertFalse(plain.contains("---"), "Rule leaked: \(plain)")
+        XCTAssertFalse(plain.contains("<br"), "HTML br leaked: \(plain)")
+        XCTAssertFalse(plain.contains("https://example.com"), "Raw link URL leaked: \(plain)")
+        XCTAssertTrue(plain.contains("汇总"))
+        XCTAssertTrue(plain.contains("要点：详见 文档"))
+        XCTAssertTrue(plain.contains("a | b"))
+        XCTAssertTrue(plain.contains("A | B"))
+    }
+
+    // MARK: - Reasoning Trace & Vertical Rail Blank-Space Regression (macOS Parity)
+
+    @MainActor
+    func testExpandedTimelineAndQuoteRailsDoNotStretchInsideEnclosingHStack() throws {
+        let steps: [BotProcessStep] = [
+            BotProcessStep(
+                title: "终端命令",
+                command: "ls -la",
+                durationLabel: "1.2s",
+                outputLog: "DONE",
+                uid: "mac_s1",
+                status: "done",
+                toolKind: "shell"
+            ),
+            BotProcessStep(
+                title: "python3",
+                command: "python3 -c 'print(1)'",
+                durationLabel: "30ms",
+                outputLog: "1",
+                uid: "mac_s2",
+                status: "done",
+                toolKind: "shell"
+            )
+        ]
+        let longAnswer = Array(
+            repeating: "Detailed explanation paragraph that should keep its full natural height without losing vertical space to timeline rails.",
+            count: 20
+        ).joined(separator: "\n\n")
+
+        var step0Height: CGFloat = 0
+        var answerHeight: CGFloat = 0
+        let probe = ScrollView {
+            HStack(alignment: .top, spacing: 10) {
+                Circle().fill(Color.gray).frame(width: 32, height: 32)
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 6) {
+                        MiloToolTimelineStepRow(
+                            step: steps[0],
+                            isLast: false,
+                            isLiveGroup: false,
+                            parentIsStreaming: false,
+                            isFatalError: false,
+                            nowMs: 0,
+                            selectionEnabled: false
+                        )
+                        .background(GeometryReader { g in
+                            Color.clear.onAppear { step0Height = g.size.height }
+                        })
+                        MiloToolTimelineStepRow(
+                            step: steps[1],
+                            isLast: true,
+                            isLiveGroup: false,
+                            parentIsStreaming: false,
+                            isFatalError: false,
+                            nowMs: 0,
+                            selectionEnabled: false
+                        )
+                    }
+                    Text(longAnswer)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(GeometryReader { g in
+                            Color.clear.onAppear { answerHeight = g.size.height }
+                        })
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(16)
+        }
+        .frame(width: 680, height: 800)
+
+        let host = NSHostingView(rootView: probe)
+        host.frame = NSRect(x: 0, y: 0, width: 680, height: 800)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertGreaterThan(step0Height, 30)
+        XCTAssertLessThan(step0Height, 130, "Non-last MiloToolTimelineStepRow must stay compact and not stretch into blank voids (got \(step0Height))")
+        XCTAssertGreaterThan(answerHeight, 400, "Sibling answer text must keep full natural height beside timeline rows (got \(answerHeight))")
+
+        // Static gates ensuring vertical rail Shapes use overlays instead of unconstrained HStack siblings
+        let testsFile = URL(fileURLWithPath: #filePath)
+        let desktopRoot = testsFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let viewsRoot = desktopRoot.appendingPathComponent("Sources/MiloCore/Views")
+
+        let sharedSrc = try String(contentsOf: viewsRoot.appendingPathComponent("Components/SharedControls.swift"), encoding: .utf8)
+        XCTAssertFalse(sharedSrc.contains(".frame(minHeight: 12, maxHeight: .infinity)"), "MiloToolTimelineStepRow connector must live in an overlay, not an unconstrained HStack sibling")
+
+        let chatSrc = try String(contentsOf: viewsRoot.appendingPathComponent("Chat/ChatWorkspaceView.swift"), encoding: .utf8)
+        XCTAssertFalse(
+            chatSrc.contains("HStack(alignment: .top, spacing: 11) {\n                                    RoundedRectangle(cornerRadius: 1, style: .circular)"),
+            "ChatProcessTraceCardView thinking rail must be drawn via .overlay(alignment: .leading)"
+        )
+
+        let botSrc = try String(contentsOf: viewsRoot.appendingPathComponent("Bot/BotWorkspaceView.swift"), encoding: .utf8)
+        XCTAssertFalse(
+            botSrc.contains("HStack(alignment: .top, spacing: 8) {\n                                RoundedRectangle(cornerRadius: 1.5, style: .circular)"),
+            "BotWorkspaceView thinking rail must be drawn via .overlay(alignment: .leading)"
+        )
+
+        let mdSrc = try String(contentsOf: viewsRoot.appendingPathComponent("Components/MarkdownContentView.swift"), encoding: .utf8)
+        XCTAssertFalse(
+            mdSrc.contains("HStack(spacing: 0) {\n                        Rectangle()\n                            .fill(quoteAccent)\n                            .frame(width: 3)"),
+            "MarkdownContentView blockquote bar must be drawn via .overlay(alignment: .leading)"
+        )
+    }
+
+    func testCjkEmphasisCommonMarkPunctuationFlankingAndFixedSizeGuards() throws {
+        let samples: [(String, String, [String])] = [
+            (
+                "大白话定调：今天这波跌，核心是**“上面有国安局按着脖子（NSA 管研究）、下面有收入跟不上烧钱（OpenAI 停滞+软银债）”**。",
+                "大白话定调：今天这波跌，核心是“上面有国安局按着脖子（NSA 管研究）、下面有收入跟不上烧钱（OpenAI 停滞+软银债）”。",
+                ["“上面有国安局按着脖子（NSA 管研究）、下面有收入跟不上烧钱（OpenAI 停滞+软银债）”"]
+            ),
+            (
+                "**Blackwell 合约价首次月度下滑：**SemiAnalysis 最新报告显示",
+                "Blackwell 合约价首次月度下滑：SemiAnalysis 最新报告显示",
+                ["Blackwell 合约价首次月度下滑："]
+            ),
+            (
+                "**昨晚的“司法部无罪”为什么没扛住？**市场冷静下来后发现",
+                "昨晚的“司法部无罪”为什么没扛住？市场冷静下来后发现",
+                ["昨晚的“司法部无罪”为什么没扛住？"]
+            ),
+            (
+                "核心是**+15%**涨幅和**-8.5%**跌幅，以及**`NVDA`上涨**了",
+                "核心是+15%涨幅和-8.5%跌幅，以及NVDA上涨了",
+                ["+15%", "-8.5%", "NVDA", "上涨"]
+            ),
+        ]
+        for (raw, expectedPlain, boldSegs) in samples {
+            let attr = try XCTUnwrap(MiloMarkdownInspector.parseInlineMarkdownForTest(raw))
+            let plain = String(attr.characters)
+            XCTAssertEqual(plain, expectedPlain)
+            XCTAssertFalse(plain.contains("\u{2E31}"))
+            let boldRuns = attr.runs
+                .filter { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true }
+                .map { String(attr[$0.range].characters) }
+            for seg in boldSegs {
+                XCTAssertTrue(boldRuns.contains(where: { $0.contains(seg) }), "Missing bold segment '\(seg)' in \(boldRuns)")
+            }
+        }
+
+        let safe = try XCTUnwrap(MiloMarkdownInspector.parseInlineMarkdownForTest(#"逃逸\*\*“星号”\*\*与`核心是**“代码”**`与 **/*.go 与 [链接](https://example.com/a**b)"#))
+        XCTAssertEqual(String(safe.characters), #"逃逸**“星号”**与核心是**“代码”**与 **/*.go 与 链接"#)
+        XCTAssertTrue(safe.runs.contains { $0.link?.absoluteString == "https://example.com/a**b" })
+
+        let testsFile = URL(fileURLWithPath: #filePath)
+        let desktopRoot = testsFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let mdSrc = try String(contentsOf: desktopRoot.appendingPathComponent("Sources/MiloCore/Views/Components/MarkdownContentView.swift"), encoding: .utf8)
+        let fixedCount = mdSrc.components(separatedBy: ".fixedSize(horizontal: false, vertical: true)").count - 1
+        XCTAssertGreaterThanOrEqual(fixedCount, 6, "macOS MarkdownContentView prose blocks must enforce .fixedSize(horizontal: false, vertical: true)")
+    }
+
+    func testDaemonClientRevGapDoesNotApplyOrAdvancePastMissingDelta() {
+        final class PatchCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [WireDeltaPatch] = []
+            func append(_ item: WireDeltaPatch) { lock.withLock { items.append(item) } }
+            func append(contentsOf batch: [WireDeltaPatch]) { lock.withLock { items.append(contentsOf: batch) } }
+            func snapshot() -> [WireDeltaPatch] { lock.withLock { items } }
+        }
+        let client = MiloDaemonClient()
+        defer { client.invalidate() }
+        let collector = PatchCollector()
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func inc() { lock.withLock { value += 1 } }
+            func get() -> Int { lock.withLock { value } }
+        }
+        let snapCounter = Counter()
+        client.configure(
+            onSnapshot: { _ in snapCounter.inc() },
+            onDelta: { p in collector.append(p) },
+            onDeltaBatch: { batch in collector.append(contentsOf: batch) },
+            onNotify: { _ in },
+            onConnectionChanged: { _, _ in },
+            seedProvider: { nil }
+        )
+        let snapJSON = #"{"type":"sync.snapshot","snapshot":{"rev":10,"stateHash":"","hostInfo":{"serverId":"srv1","name":"Mac","platform":"macOS","osKind":"MACOS","listenAddr":"127.0.0.1:8787","port":8787,"endpoints":[],"tailscaleEndpoints":[]},"projects":[],"sessions":[],"bots":[],"botConversations":[],"scheduledTasks":[],"providerSubscriptions":[],"modelCatalog":[],"quota":{"planName":"Pro","remainingPercent":100,"fastRequestsRemaining":50,"fastRequestsTotal":50,"tokenBalanceLabel":"100%","drawingCredits":10,"resetCountdown":"1d","tokensUsed":0},"connectedHosts":[],"settings":{"defaultWorkspaceIsolation":"WORKTREE","defaultProjectsRootPath":"","worktreeLocationMode":"IN_PROJECT","defaultBranchPrefix":"milo/","autoInitGitOnCreate":true,"autoPullBeforeWorktree":false}}}"#
+        client.handleDecodedEnvelope(rawData: Data(snapJSON.utf8))
+        XCTAssertEqual(snapCounter.get(), 1, "Snapshot envelope must decode cleanly and set lastRev = 10")
+
+        // Rev 12 skips rev 11 -> must NOT be applied or advance lastRev past 10
+        let gapChunkJSON = #"{"type":"sync.delta","delta":{"rev":12,"kind":"botBubbleChunk","botConvId":"c1","bubbleId":"b1","textAppend":"SKIPPED_POST_GAP"}}"#
+        client.handleDecodedEnvelope(rawData: Data(gapChunkJSON.utf8))
+
+        // Rev 11 arrives next -> since lastRev stayed at 10, rev 11 is still accepted cleanly!
+        let inOrderJSON = #"{"type":"sync.delta","delta":{"rev":11,"kind":"botActivity","botConvId":"c1","bubbleId":"b1","activityLabel":"ok"}}"#
+        client.handleDecodedEnvelope(rawData: Data(inOrderJSON.utf8))
+
+        let collected = collector.snapshot()
+        XCTAssertFalse(collected.contains(where: { $0.textAppend == "SKIPPED_POST_GAP" }), "Post-gap chunk must not be emitted before missing rev arrives or snapshot resyncs")
+        XCTAssertTrue(collected.contains(where: { $0.rev == 11 && $0.kind == "botActivity" }), "lastRev must stay at 10 across a rev gap so rev 11 is not falsely dropped as stale")
+    }
+
+    @MainActor
+    func testConnectionToastsSilentOnConnectAndSingleNoticeOnFailure() async throws {
+        let store = AppStore(inMemory: true)
+        store.disconnectToastGraceNanoseconds = 20_000_000 // 20ms for deterministic test timing
+        store.toasts.removeAll()
+
+        let hostInfo = try JSONDecoder().decode(
+            WireHostInfo.self,
+            from: Data(#"{"serverId":"srv_local","name":"Studio Mac","platform":"macOS","osKind":"MACOS","listenAddr":"127.0.0.1:8787","port":8787,"endpoints":[],"tailscaleEndpoints":[]}"#.utf8)
+        )
+
+        // 1. Connecting and reconnecting must NEVER emit "已连接" toast
+        store.handleDaemonConnectionStateChange(connected: true, hostInfo: hostInfo, allowFailureNoticeInTests: true)
+        store.handleDaemonConnectionStateChange(connected: true, hostInfo: hostInfo, allowFailureNoticeInTests: true)
+        XCTAssertTrue(store.toasts.isEmpty, "Connected transitions on macOS must stay silent without '已连接' toast")
+
+        // 2. Sustained disconnect past grace emits ONE failure toast; repeated failures do not spam or postpone
+        store.handleDaemonConnectionStateChange(connected: false, hostInfo: nil, allowFailureNoticeInTests: true)
+        store.handleDaemonConnectionStateChange(connected: false, hostInfo: nil, allowFailureNoticeInTests: true)
+        try await Task.sleep(nanoseconds: 60_000_000)
+        XCTAssertEqual(store.toasts.count, 1, "Sustained disconnect must show exactly one failure toast")
+        let msg = store.toasts.first?.message ?? ""
+        XCTAssertTrue(
+            msg.contains("未连接到本地守护进程") || msg.contains("Not connected to local daemon"),
+            "Unexpected macOS disconnect toast: \(msg)"
+        )
+
+        // Additional retry failures in the same episode must stay silent
+        store.toasts.removeAll()
+        store.handleDaemonConnectionStateChange(connected: false, hostInfo: nil, allowFailureNoticeInTests: true)
+        try await Task.sleep(nanoseconds: 45_000_000)
+        XCTAssertTrue(store.toasts.isEmpty, "Repeated retry failures must not spam failure toasts")
+
+        // 3. Reconnecting resets latch silently
+        store.handleDaemonConnectionStateChange(connected: true, hostInfo: hostInfo, allowFailureNoticeInTests: true)
+        XCTAssertTrue(store.toasts.isEmpty, "Reconnecting must remain silent")
+
+        // 4. Duplicate showToast calls collapse instead of stacking identical pills
+        store.showToast("重复测试消息")
+        store.showToast("重复测试消息")
+        XCTAssertEqual(store.toasts.count, 1, "showToast must deduplicate identical active messages")
+    }
+
+    @MainActor
+    func testAnchoredStreamScrollStopsAtTurnTopOnMacOSChatAndBot() throws {
+        // 1. Pure math invariants matching Android / iOS / Linux
+        XCTAssertEqual(
+            MiloAnchoredStreamScrollMath.computeFollowDelta(
+                distanceFromBottom: 900,
+                anchorTopInViewport: 26,
+                topAnchorLimit: 26
+            ),
+            0,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            MiloAnchoredStreamScrollMath.computeFollowDelta(
+                distanceFromBottom: 900,
+                anchorTopInViewport: -120,
+                topAnchorLimit: 26
+            ),
+            0,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            MiloAnchoredStreamScrollMath.computeFollowDelta(
+                distanceFromBottom: 500,
+                anchorTopInViewport: 226,
+                topAnchorLimit: 26
+            ),
+            200,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            MiloAnchoredStreamScrollMath.computeFollowDelta(
+                distanceFromBottom: 80,
+                anchorTopInViewport: 500,
+                topAnchorLimit: 26
+            ),
+            80,
+            accuracy: 0.01
+        )
+        XCTAssertEqual(
+            MiloAnchoredStreamScrollMath.computeFollowDelta(
+                distanceFromBottom: 400,
+                anchorTopInViewport: nil,
+                topAnchorLimit: 26
+            ),
+            0,
+            accuracy: 0.01
+        )
+
+        // 2. Turn anchor selection for Chat & Bot (45% viewport threshold on user prompts)
+        let chatItems: [MiloAnchoredStreamScrollMath.TimelineDescriptor] = [
+            .init(id: "u1", isUser: true),
+            .init(id: "a1", isUser: false),
+            .init(id: "u2", isUser: true),
+            .init(id: "a2", isUser: false)
+        ]
+        XCTAssertEqual(
+            MiloAnchoredStreamScrollMath.selectTurnAnchorId(
+                items: chatItems,
+                viewportHeight: 600,
+                heightForId: { $0 == "u2" ? 80 : 1200 },
+                mode: .chat
+            ),
+            "u2"
+        )
+        XCTAssertEqual(
+            MiloAnchoredStreamScrollMath.selectTurnAnchorId(
+                items: chatItems,
+                viewportHeight: 600,
+                heightForId: { $0 == "u2" ? 360 : 1200 },
+                mode: .chat
+            ),
+            "a2"
+        )
+
+        let botItems: [MiloAnchoredStreamScrollMath.TimelineDescriptor] = [
+            .init(id: "u1", isUser: true),
+            .init(id: "b1", isUser: false),
+            .init(id: "b2", isUser: false)
+        ]
+        XCTAssertEqual(
+            MiloAnchoredStreamScrollMath.selectTurnAnchorId(
+                items: botItems,
+                viewportHeight: 600,
+                heightForId: { $0 == "u1" ? 360 : 900 },
+                mode: .bot
+            ),
+            "b1"
+        )
+
+        // 3. Real headless AppKit NSWindow test: streaming a long reply into a new Chat session must NOT drag the screen down!
+        let store = AppStore(inMemory: true)
+        let sess = store.createSession(projectId: nil, title: "流式锚定回归")
+        let initialPatch: [String: Any] = [
+            "rev": 900,
+            "kind": "session",
+            "session": [
+                "id": sess.id,
+                "title": sess.title,
+                "providerName": "OpenAI",
+                "modelName": "GPT-5.4",
+                "reasoningEffort": "LOW",
+                "isRunning": true,
+                "activeMessageId": "a_stream_1",
+                "messages": [
+                    ["id": "u_stream_1", "isUser": true, "text": "请写一篇非常长的架构总结", "timestamp": "15:00"],
+                    ["id": "a_stream_1", "isUser": false, "text": "第一段开篇内容。", "timestamp": "15:00", "providerName": "OpenAI", "modelName": "GPT-5.4"]
+                ]
+            ]
+        ]
+        store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: JSONSerialization.data(withJSONObject: initialPatch)))
+        store.selectSession(sess.id)
+
+        let palette = MiloPalette.forDark(false)
+        let host = NSHostingView(
+            rootView: MiloRootView(store: store)
+                .frame(width: 1080, height: 680)
+                .environment(\.miloPalette, palette)
+                .preferredColorScheme(.light)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 1080, height: 680)
+        let win = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 1080, height: 680),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        defer {
+            win.contentView = nil
+            win.orderOut(nil)
+        }
+        win.appearance = NSAppearance(named: .aqua)
+        win.contentView = host
+
+        func findVirtualDoc(in view: NSView) -> MiloVirtualDocumentNSView? {
+            if let doc = view as? MiloVirtualDocumentNSView { return doc }
+            for sub in view.subviews {
+                if let found = findVirtualDoc(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func pumpLayout(seconds: TimeInterval = 0.12) {
+            host.layoutSubtreeIfNeeded()
+            let end = Date().addingTimeInterval(seconds)
+            while Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.015))
+                host.layoutSubtreeIfNeeded()
+            }
+        }
+
+        pumpLayout()
+
+        // Stream 36 long paragraphs that overflow the viewport by >1200pt
+        for step in 1...12 {
+            let chunk = (1...3).map { p in
+                "\n\n### 章节 \(step)-\(p)\n这是一段用于验证流式输出不会把屏幕往下拖的长段落，包含多行中文与技术细节，确保视口牢牢停留在当前轮次顶部而不发生自动下拉滚动。"
+            }.joined()
+            let delta: [String: Any] = [
+                "rev": 900 + step,
+                "kind": "messageChunk",
+                "sessionId": sess.id,
+                "messageId": "a_stream_1",
+                "textAppend": chunk
+            ]
+            store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: JSONSerialization.data(withJSONObject: delta)))
+            pumpLayout(seconds: 0.04)
+        }
+
+        let doc = try XCTUnwrap(findVirtualDoc(in: host))
+        let scrollView = try XCTUnwrap(doc.enclosingScrollView)
+        let clip = scrollView.contentView
+        let finalLen = store.activeSession()?.messages.last?.text.count ?? -1
+        XCTAssertGreaterThan(
+            doc.frame.height,
+            clip.bounds.height + 400,
+            "Streamed content must significantly overflow viewport (finalLen=\(finalLen), rows=\(doc.debugRowCount), docH=\(doc.frame.height), clipH=\(clip.bounds.height), originY=\(clip.bounds.origin.y))"
+        )
+        XCTAssertLessThanOrEqual(
+            clip.bounds.origin.y,
+            4.0,
+            "Brand-new streaming turn must stay anchored at top (origin.y=\(clip.bounds.origin.y), docH=\(doc.frame.height), clipH=\(clip.bounds.height))"
+        )
+    }
+
+    func testMacOSPassiveScrollAndInactiveWindowTimelineGating() throws {
+        let coreDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore")
+
+        let avatarSrc = try String(contentsOf: coreDir.appendingPathComponent("Views/Components/BotAvatarView.swift"), encoding: .utf8)
+        XCTAssertTrue(avatarSrc.contains("MiloScrollActivityTracker.shared.isScrolling"), "macOS passive aliveIdle BotAvatarView must freeze pose sampling during active trackpad scrolling")
+
+        let controlsSrc = try String(contentsOf: coreDir.appendingPathComponent("Views/Components/SharedControls.swift"), encoding: .utf8)
+        XCTAssertTrue(controlsSrc.contains("paused: controlActiveState == .inactive"), "ActivityDotView TimelineView must pause when window is inactive")
+
+        let botWorkspaceSrc = try String(contentsOf: coreDir.appendingPathComponent("Views/Bot/BotWorkspaceView.swift"), encoding: .utf8)
+        XCTAssertTrue(botWorkspaceSrc.contains("let isPaused = reduceMotion || controlActiveState == .inactive"), "BotHeaderLiveDot and BotTypingDotsView must pause when window is inactive")
+    }
+
+    func testMacOSScrollToBottomButtonPreemptsMomentumScrollAndStreamingAnchor() throws {
+        let coreDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore")
+
+        let scrollSrc = try String(contentsOf: coreDir.appendingPathComponent("Views/Components/MiloVirtualizedScrollView.swift"), encoding: .utf8)
+        XCTAssertTrue(
+            scrollSrc.contains("var suppressMomentumUntilNewGesture: Bool = false"),
+            "MiloVirtualScrollNSView must support suppressing stale trackpad momentum after clicking scroll-to-bottom"
+        )
+        XCTAssertTrue(
+            scrollSrc.contains("self.scrollView.suppressMomentumUntilNewGesture = true"),
+            "Clicking scrollToBottomButton must suppress lingering trackpad momentum events so the button outranks scrolling"
+        )
+        XCTAssertTrue(
+            scrollSrc.contains("guard !isUserScrolledAwayFromBottom,\n              !isProgrammaticScrollAnimating,"),
+            "Streaming followActiveTurnAnchor must not interrupt an active scroll-to-bottom animation"
+        )
+    }
+
+    @MainActor
+    func testMacOSMarkdownLinkProseRunPreservesCjkHeadingLineHeightAndHeadroom() throws {
+        let palette = MiloPalette.forDark(false)
+        let md = """
+        ### 仅剩的两点待你择机处理
+
+        - **选个方便的时间重启一次**：可一次性让 **512 MB 物理内存释放** + `zram0` **扩容至 12 GiB**（[zram-generator.conf](https://example.com/zram-generator.conf)）生效。
+        """
+        let host = NSHostingView(
+            rootView: MarkdownContentView(
+                text: md,
+                fontScale: .STANDARD,
+                accentHex: palette.accentHex,
+                isDark: false,
+                selectionEnabled: true
+            )
+            .frame(width: 560, alignment: .topLeading)
+            .fixedSize(horizontal: false, vertical: true)
+            .environment(\.miloPalette, palette)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 560, height: 400)
+        host.layoutSubtreeIfNeeded()
+
+        func findNSTextViews(_ v: NSView) -> [NSTextView] {
+            var out: [NSTextView] = []
+            if let tv = v as? NSTextView { out.append(tv) }
+            for s in v.subviews { out.append(contentsOf: findNSTextViews(s)) }
+            return out
+        }
+        let textViews = findNSTextViews(host)
+        XCTAssertFalse(textViews.isEmpty, "Link-bearing proseRun must mount MiloLinkNSTextView")
+
+        let h3Size = MiloTypography.chat(.STANDARD) + 3
+        let h3Font = NSFont.systemFont(ofSize: h3Size, weight: .semibold)
+        let minExpectedH3LineH = h3Font.ascender - h3Font.descender + max(0, h3Font.leading)
+
+        for tv in textViews {
+            XCTAssertGreaterThanOrEqual(tv.textContainerInset.height, 1.5 - 0.01, "MiloLinkNSTextView must reserve vertical glyph headroom")
+            guard let storage = tv.textStorage, let lm = tv.layoutManager, let tc = tv.textContainer else {
+                XCTFail("Missing TextKit 1 stack on MiloLinkNSTextView")
+                continue
+            }
+            lm.ensureLayout(for: tc)
+            storage.enumerateAttributes(in: NSRange(location: 0, length: storage.length), options: []) { attrs, range, _ in
+                let sub = (storage.string as NSString).substring(with: range).replacingOccurrences(of: "\n", with: "\\n")
+                let font = attrs[.font] as? NSFont
+                XCTAssertNotNil(font, "Run '\(sub)' must carry explicit .font")
+                XCTAssertFalse(
+                    font?.fontName.lowercased().contains("helvetica") ?? true,
+                    "ProseRun must never leak unattributed Helvetica newline on '\(sub)'"
+                )
+            }
+            let gr = lm.glyphRange(for: tc)
+            var checkedHeadingLine = false
+            lm.enumerateLineFragments(forGlyphRange: gr) { _, used, _, range, _ in
+                let cr = lm.characterRange(forGlyphRange: range, actualGlyphRange: nil)
+                let sub = (storage.string as NSString).substring(with: cr)
+                if sub.contains("仅剩的两点待你择机处理") {
+                    checkedHeadingLine = true
+                    XCTAssertGreaterThanOrEqual(
+                        used.height,
+                        minExpectedH3LineH - 0.2,
+                        "Pure-CJK H3 heading usedRect.height (\(used.height)) must never collapse below heading lineHeight (\(minExpectedH3LineH))"
+                    )
+                }
+            }
+            XCTAssertTrue(checkedHeadingLine, "Expected to inspect line fragment for pure-CJK H3 heading")
+        }
+    }
+
+    @MainActor
+    func testResolveBotTakeoverWithOptionalEncryptedHandoff() throws {
+        let store = AppStore(inMemory: true)
+        let conv = try XCTUnwrap(store.state.botConversations.first)
+        let bubbleId = "bb_takeover_handoff_1"
+        store.applyRemoteDelta(
+            try JSONDecoder().decode(
+                WireDeltaPatch.self,
+                from: JSONSerialization.data(withJSONObject: [
+                    "rev": 999,
+                    "kind": "botConvUpsert",
+                    "botConv": [
+                        "id": conv.id,
+                        "botId": conv.botId,
+                        "title": conv.title,
+                        "kind": conv.kind.rawValue,
+                        "runState": "TAKEOVER_REQUIRED",
+                        "messages": [
+                            [
+                                "id": bubbleId,
+                                "isFromUser": false,
+                                "text": "请完成网页验证",
+                                "timestamp": "刚刚",
+                                "deliveryStatus": "REPLIED",
+                                "takeoverCard": [
+                                    "id": "tc_1",
+                                    "title": "登录 Monid",
+                                    "hostName": "Eyu",
+                                    "detail": "登录完成后交回",
+                                    "isResolved": false,
+                                    "kind": "BROWSER",
+                                    "pageUrl": "https://app.monid.ai/access/api-keys"
+                                ]
+                            ]
+                        ]
+                    ]
+                ])
+            )
+        )
+        XCTAssertTrue(store.resolveBotTakeover(conv.id, bubbleId: bubbleId, handoffValue: "mn_live_token_abc"))
+        let updatedConv = try XCTUnwrap(store.state.botConversations.first(where: { $0.id == conv.id }))
+        let resolvedCard = try XCTUnwrap(updatedConv.messages.first(where: { $0.id == bubbleId })?.takeoverCard)
+        XCTAssertTrue(resolvedCard.isResolved)
+    }
+
+    @MainActor
+    func testDesktopMarkdownTableWaterFillingAndMultilineScrollHeight() throws {
+        // 1. Water-filling 3-column desktop solver locks narrow columns at natural width and gives prose column the surplus
+        let cols3 = DesktopMarkdownTableLayout.resolveColumnWidths(
+            naturalWidths: [96, 540, 132],
+            availableWidth: 640,
+            fitContainerWidth: true
+        )
+        XCTAssertEqual(cols3.count, 3)
+        XCTAssertEqual(cols3.reduce(0, +), 640, accuracy: 0.5)
+        XCTAssertEqual(cols3[0], 96, accuracy: 0.5)
+        XCTAssertEqual(cols3[2], 132, accuracy: 0.5)
+        XCTAssertEqual(cols3[1], 412, accuracy: 0.5)
+
+        // 2. 5-column scrollable table measures full multi-line wrapped row height without 1-line height collapse
+        let short5ColMd = """
+        | A | B | C | D | E |
+        |---|---|---|---|---|
+        | 1 | 2 | 3 | 4 | 5 |
+        """
+        let wrapped5ColMd = """
+        | A | B | C | D | E |
+        |---|---|---|---|---|
+        | 1 | 这是一段在五列表格横向滚动容器中需要自动折行三行以上并完整保留上下内边距的长说明文本，绝不能只按单行高度裁切 | 3 | 4 | 5 |
+        """
+        let palette = MiloPalette.forDark(false)
+        let shortHost = NSHostingView(
+            rootView: MarkdownContentView(text: short5ColMd)
+                .frame(width: 620)
+                .environment(\.miloPalette, palette)
+        )
+        let wrappedHost = NSHostingView(
+            rootView: MarkdownContentView(text: wrapped5ColMd)
+                .frame(width: 620)
+                .environment(\.miloPalette, palette)
+        )
+        shortHost.frame = NSRect(x: 0, y: 0, width: 620, height: 600)
+        wrappedHost.frame = NSRect(x: 0, y: 0, width: 620, height: 600)
+        XCTAssertGreaterThan(
+            wrappedHost.fittingSize.height,
+            shortHost.fittingSize.height + 28,
+            "Multi-line cells inside horizontally scrolling 4+ column macOS tables must expand row height cleanly"
+        )
+    }
+
+    func testFriendlyDeviceTransportRecognizesTailscaleIPv4IPv6AndDaemonLabels() {
+        XCTAssertTrue(SettingsModalView.friendlyDeviceTransport("TAILSCALE", remoteAddr: "100.124.216.68:51234").contains("Tailscale"))
+        XCTAssertTrue(
+            SettingsModalView.friendlyDeviceTransport("DIRECT", remoteAddr: "100.103.184.60:12160").contains("Tailscale"),
+            "Legacy DIRECT transport from a Tailscale CGNAT peer (e.g. proxy node vps-107) must display as Tailscale"
+        )
+        XCTAssertTrue(SettingsModalView.friendlyDeviceTransport("DIRECT", remoteAddr: "[fd7a:115c:a1e0::99]:54321").contains("Tailscale"))
+        XCTAssertFalse(SettingsModalView.friendlyDeviceTransport("LAN", remoteAddr: "192.168.50.25:51234").contains("Tailscale"))
+    }
+
+    @MainActor
+    func testArchivedSessionSelectionStaysReadOnlyAcrossRefreshAndSearchStaysBound() throws {
+        let store = AppStore(inMemory: true)
+        func makeSess(id: String, title: String, messages: [ChatMessage], isArchived: Bool = false) -> ChatSession {
+            ChatSession(
+                id: id,
+                title: title,
+                projectId: nil,
+                groupLabel: "今天",
+                modelName: "Claude Sonnet 4.6",
+                updatedAt: "10:00",
+                messages: messages,
+                providerName: "Claude",
+                reasoningEffort: .HIGH,
+                permission: .AUTO_EDIT,
+                fastMode: false,
+                planMode: false,
+                multiAgentMode: false,
+                isArchived: isArchived
+            )
+        }
+        let regular = makeSess(
+            id: "sess_reg",
+            title: "月报",
+            messages: [ChatMessage(id: "m_r1", isUser: false, text: "普通月报", timestamp: "10:00")]
+        )
+        let archived = makeSess(
+            id: "sess_atlas_mac",
+            title: "Atlas 设计记录",
+            messages: [
+                ChatMessage(id: "u_a1", isUser: true, text: "整理 Atlas", timestamp: "上周"),
+                ChatMessage(id: "m_a1", isUser: false, text: "Atlas 方案正文", timestamp: "上周")
+            ],
+            isArchived: true
+        )
+        let hostJSON = Data(#"{"serverId":"srv_arch_mac","name":"Mac","platform":"macOS","osKind":"MACOS","listenAddr":"127.0.0.1","port":8787,"endpoints":["http://127.0.0.1:8787"],"tailscaleEndpoints":[]}"#.utf8)
+        let hostInfo = try JSONDecoder().decode(WireHostInfo.self, from: hostJSON)
+        let settingsJSON = Data(#"{"defaultWorkspaceIsolation":"LOCAL","defaultProjectsRootPath":"~/Workspace","worktreeLocationMode":"PROJECT_ADJACENT","defaultBranchPrefix":"feat/","autoInitGitOnCreate":true,"autoPullBeforeWorktree":false}"#.utf8)
+        let settings = try JSONDecoder().decode(WireExecutionSettings.self, from: settingsJSON)
+        store.applyRemoteSnapshot(
+            WireWorkspaceSnapshot(
+                rev: 10,
+                stateHash: "h10",
+                hostInfo: hostInfo,
+                projects: [],
+                sessions: [WireChatSession(domain: regular), WireChatSession(domain: archived)],
+                bots: [],
+                botConversations: [],
+                scheduledTasks: [],
+                providerSubscriptions: [],
+                modelCatalog: [],
+                quota: store.state.quota,
+                connectedHosts: [],
+                settings: settings
+            )
+        )
+
+        store.selectSession(regular.id)
+        store.setPendingInChatSearch(sessionId: archived.id, query: "atlas")
+        store.selectSession(archived.id, allowArchived: true)
+        XCTAssertEqual(store.state.activeSessionId, archived.id)
+        XCTAssertTrue(store.activeSession()?.isArchived ?? false)
+        XCTAssertNil(store.consumePendingInChatSearchQuery(forSessionId: regular.id))
+        XCTAssertEqual(store.consumePendingInChatSearchQuery(forSessionId: archived.id), "atlas")
+
+        // Delta updating another session must NOT jump away from explicitly viewed archived session.
+        var updatedRegular = regular
+        updatedRegular.messages.append(ChatMessage(id: "m_r2", isUser: false, text: "新进展", timestamp: "10:05"))
+        store.applyRemoteDelta(WireDeltaPatch(rev: 11, kind: "sessionUpsert", session: WireChatSession(domain: updatedRegular)))
+        XCTAssertEqual(store.state.activeSessionId, archived.id)
+        XCTAssertTrue(store.activeSession()?.isArchived ?? false)
+
+        // Full snapshot refresh must also preserve explicitly viewed archived session as read-only.
+        store.applyRemoteSnapshot(
+            WireWorkspaceSnapshot(
+                rev: 12,
+                stateHash: "h12",
+                hostInfo: hostInfo,
+                projects: [],
+                sessions: [WireChatSession(domain: updatedRegular), WireChatSession(domain: archived)],
+                bots: [],
+                botConversations: [],
+                scheduledTasks: [],
+                providerSubscriptions: [],
+                modelCatalog: [],
+                quota: store.state.quota,
+                connectedHosts: [],
+                settings: settings
+            )
+        )
+        XCTAssertEqual(store.state.activeSessionId, archived.id)
+        XCTAssertTrue(store.activeSession()?.isArchived ?? false)
+
+        // Archived session must reject send and regenerate.
+        XCTAssertFalse(store.sendChatMessage("写入归档", targetSessionId: archived.id))
+        XCTAssertFalse(store.canRegenerateAssistantMessage(archived, assistantMessageId: "m_a1"))
+        XCTAssertFalse(store.regenerateAssistantMessage(archived.id, assistantMessageId: "m_a1"))
+
+        XCTAssertEqual(store.rootStandaloneSession()?.id, regular.id)
+        XCTAssertFalse(store.toggleSessionArchived(archived.id))
+        XCTAssertEqual(store.activeSession()?.id, archived.id)
+        XCTAssertEqual(store.rootStandaloneSession()?.id, archived.id)
+
+        store.selectSession(regular.id)
+        XCTAssertTrue(store.toggleSessionArchived(archived.id))
+        store.selectSession(archived.id, allowArchived: true)
+        var restored = archived
+        restored.isArchived = false
+        store.applyRemoteDelta(WireDeltaPatch(rev: 13, kind: "sessionUpsert", session: WireChatSession(domain: restored)))
+        XCTAssertEqual(store.activeSession()?.id, archived.id)
+        XCTAssertEqual(store.rootStandaloneSession()?.id, archived.id)
+    }
+
+    @MainActor
+    func testRegenerateGuardsFullCopyWithCodeSnippetAndOfflineDraftPreservation() {
+        let store = AppStore(inMemory: true)
+        let orphan = ChatSession(
+            id: "sess_mac_orphan",
+            title: "Orphan",
+            projectId: nil,
+            groupLabel: "今天",
+            modelName: "Claude Sonnet 4.6",
+            updatedAt: "刚刚",
+            messages: [ChatMessage(id: "a_only", isUser: false, text: "keep me", timestamp: "刚刚")],
+            providerName: "Claude",
+            reasoningEffort: .HIGH,
+            permission: .AUTO_EDIT,
+            fastMode: false,
+            planMode: false,
+            multiAgentMode: false
+        )
+        let attOnly = ChatSession(
+            id: "sess_mac_att",
+            title: "AttOnly",
+            projectId: nil,
+            groupLabel: "今天",
+            modelName: "Claude Sonnet 4.6",
+            updatedAt: "刚刚",
+            messages: [
+                ChatMessage(
+                    id: "u_att",
+                    isUser: true,
+                    text: "",
+                    timestamp: "刚刚",
+                    attachments: [ComposerAttachment(id: "att1", kind: .IMAGE, name: "ui.png")]
+                ),
+                ChatMessage(id: "a_att", isUser: false, text: "old reply", timestamp: "刚刚")
+            ],
+            providerName: "Claude",
+            reasoningEffort: .HIGH,
+            permission: .AUTO_EDIT,
+            fastMode: false,
+            planMode: false,
+            multiAgentMode: false
+        )
+        XCTAssertFalse(store.canRegenerateAssistantMessage(orphan, assistantMessageId: "a_only"))
+        XCTAssertTrue(store.canRegenerateAssistantMessage(attOnly, assistantMessageId: "a_att"))
+
+        // Full copy must include fenced codeSnippet for both text+snippet and snippet-only messages.
+        let combined = ChatMessage(
+            id: "m_code_1",
+            isUser: false,
+            text: "说明文字",
+            timestamp: "刚刚",
+            codeSnippet: "let x = 1",
+            codeLanguage: "swift"
+        )
+        XCTAssertEqual(AppStore.fullCopyText(for: combined), "说明文字\n\n```swift\nlet x = 1\n```")
+        let snippetOnly = ChatMessage(
+            id: "m_code_2",
+            isUser: false,
+            text: "   ",
+            timestamp: "刚刚",
+            codeSnippet: "fn main() {}",
+            codeLanguage: "rust"
+        )
+        XCTAssertEqual(AppStore.fullCopyText(for: snippetOnly), "```rust\nfn main() {}\n```")
+
+        // Offline production-like store (liveDaemonURL set while disconnected) must preserve drafts & attachments.
+        let offlineStore = AppStore(inMemory: true, liveDaemonURL: URL(string: "ws://127.0.0.1:1/ws"))
+        let sid = offlineStore.state.activeSessionId
+        let att = ComposerAttachment(id: "att_off", kind: .IMAGE, name: "draft.png")
+        offlineStore.updateComposerDraftText(sessionId: sid, viewingProjId: nil, text: "离线保留草稿")
+        offlineStore.updateComposerAttachments(sessionId: sid, viewingProjId: nil, attachments: [att])
+        XCTAssertFalse(offlineStore.sendChatMessage("离线保留草稿", attachments: [att], targetSessionId: sid))
+        let sessAfter = offlineStore.state.sessions.first(where: { $0.id == sid })
+        XCTAssertEqual(sessAfter?.draftText, "离线保留草稿")
+        XCTAssertEqual(sessAfter?.stagedAttachments.count, 1)
+        var queued = attOnly
+        queued.queuedPrompts = [BotQueuedPrompt(id: "queued", text: "下一条", createdAt: "刚刚")]
+        offlineStore.state.sessions.append(queued)
+        XCTAssertFalse(offlineStore.removeSessionQueuedPrompt(sessionId: queued.id, promptId: "queued"))
+        XCTAssertFalse(offlineStore.promoteSessionQueuedPromptToSteer(sessionId: queued.id, promptId: "queued"))
+        XCTAssertFalse(offlineStore.editAndResendUserMessage(queued.id, userMessageId: queued.messages[0].id, newText: "重发"))
+        XCTAssertEqual(offlineStore.state.sessions.first { $0.id == queued.id }, queued)
+    }
+
+    func testEmbeddedTailscaleStatusPayloadDecodesCleanly() throws {
+        let json = Data(#"""
+        {
+            "enabled": true,
+            "running": true,
+            "backendState": "Running",
+            "selfIp": "100.64.22.33",
+            "dnsName": "milo-mac.tail99.ts.net",
+            "endpoints": ["ws://100.64.22.33:8787/ws"]
+        }
+        """#.utf8)
+        let decoded = try JSONDecoder().decode(MiloDaemonClient.EmbeddedTailscaleStatusPayload.self, from: json)
+        XCTAssertTrue(decoded.enabled)
+        XCTAssertTrue(decoded.running)
+        XCTAssertEqual(decoded.selfIp, "100.64.22.33")
+        XCTAssertEqual(decoded.dnsName, "milo-mac.tail99.ts.net")
+        XCTAssertEqual(decoded.endpoints, ["ws://100.64.22.33:8787/ws"])
+        XCTAssertEqual(decoded.authUrl, "")
+    }
+
+    @MainActor
+    func testScrollToBottomButtonIsHorizontallyCentered() {
+        let normalBounds = CGRect(x: 0, y: 0, width: 800, height: 600)
+        let frame = MiloVirtualScrollContainerNSView.scrollToBottomButtonFrame(in: normalBounds)
+        XCTAssertEqual(frame.width, 34, accuracy: 0.001)
+        XCTAssertEqual(frame.height, 34, accuracy: 0.001)
+        XCTAssertEqual(frame.midX, normalBounds.midX, accuracy: 0.5, "Scroll-to-bottom button must be horizontally centered")
+        XCTAssertEqual(frame.origin.y, 600 - 16 - 34, accuracy: 0.001)
+
+        let narrowBounds = CGRect(x: 0, y: 0, width: 40, height: 200)
+        let narrowFrame = MiloVirtualScrollContainerNSView.scrollToBottomButtonFrame(in: narrowBounds)
+        XCTAssertEqual(narrowFrame.origin.x, 8, accuracy: 0.001, "Narrow bounds should respect minimum leading inset")
+    }
+
+    @MainActor
+    func testMacStreamingScrollNeverTrapsUserAndZeroMisalignmentOnLinksAndChunkSplit() throws {
+        let store = AppStore(inMemory: true)
+        store.setThemeMode(.DARK)
+        let session = store.createSession(projectId: nil, title: "Streaming Scroll & Layout Regression")
+
+        var seedMessages: [[String: Any]] = (0..<12).map { i in
+            let isUser = (i % 2 == 0)
+            return [
+                "id": "hist_\(i)",
+                "isUser": isUser,
+                "text": isUser
+                    ? "历史问题 #\(i)：请检查流式滚动死区与虚拟行高度同步。"
+                    : "### 历史回答 #\(i)\n- 已验证离屏缓存与视口边界。\n- 保持 120Hz 帧预算与零重叠排版。\n\n| 列1 | 列2 | 列3 | 列4 | 列5 |\n| --- | --- | --- | --- | --- |\n| A | B | C | D | E |",
+                "timestamp": "10:\(String(format: "%02d", i))",
+                "providerName": "Antigravity",
+                "modelName": "Gemini Carbon"
+            ]
+        }
+        seedMessages.append([
+            "id": "u_live",
+            "isUser": true,
+            "text": "开始输出带文件链接与多段代码的长回复",
+            "timestamp": "10:20"
+        ])
+        seedMessages.append([
+            "id": "a_live",
+            "isUser": false,
+            "text": "参考 [MiloVirtualizedScrollView.swift](file:///tmp/MiloVirtualizedScrollView.swift)",
+            "thinkingText": String(repeating: "正在检查流式布局与滚动锚点一致性…\n", count: 8),
+            "timestamp": "10:20",
+            "providerName": "Antigravity",
+            "modelName": "Gemini Carbon"
+        ])
+
+        func applyPatch(_ dict: [String: Any]) throws {
+            let data = try JSONSerialization.data(withJSONObject: dict)
+            store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: data))
+        }
+
+        try applyPatch([
+            "rev": 1001,
+            "kind": "session",
+            "session": [
+                "id": session.id,
+                "title": session.title,
+                "providerName": "Antigravity",
+                "modelName": "Gemini Carbon",
+                "reasoningEffort": "HIGH",
+                "isRunning": true,
+                "activeMessageId": "a_live",
+                "messages": seedMessages
+            ]
+        ])
+        store.selectSession(session.id)
+
+        let palette = MiloPalette.forDark(true)
+        let host = NSHostingView(
+            rootView: MiloRootView(store: store)
+                .frame(width: 1180, height: 720)
+                .environment(\.miloPalette, palette)
+                .preferredColorScheme(.dark)
+        )
+        host.frame = NSRect(x: 0, y: 0, width: 1180, height: 720)
+        let win = NSWindow(
+            contentRect: NSRect(x: -10_000, y: -10_000, width: 1180, height: 720),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        defer {
+            win.contentView = nil
+            win.orderOut(nil)
+        }
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.contentView = host
+
+        func findVirtualDoc(in view: NSView) -> MiloVirtualDocumentNSView? {
+            if let doc = view as? MiloVirtualDocumentNSView { return doc }
+            for sub in view.subviews {
+                if let found = findVirtualDoc(in: sub) { return found }
+            }
+            return nil
+        }
+
+        func pump(_ sec: TimeInterval = 0.06) {
+            host.layoutSubtreeIfNeeded()
+            let end = Date().addingTimeInterval(sec)
+            while Date() < end {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.012))
+                host.layoutSubtreeIfNeeded()
+            }
+        }
+
+        func assertNoMountedFrameDriftOrOverlap(_ contextLabel: String) throws {
+            let doc = try XCTUnwrap(findVirtualDoc(in: host))
+            let mounted = doc.debugMountedRowFrames
+            let metrics = doc.debugMetricFrames
+            XCTAssertFalse(mounted.isEmpty, "\(contextLabel): expected mounted live rows")
+            for (rid, actual) in mounted {
+                let expected = try XCTUnwrap(metrics[rid], "\(contextLabel): mounted row \(rid) missing from metrics")
+                XCTAssertLessThanOrEqual(
+                    abs(actual.minY - expected.minY),
+                    0.5,
+                    "\(contextLabel): row \(rid) minY drift actual=\(actual) expected=\(expected)"
+                )
+                XCTAssertLessThanOrEqual(
+                    abs(actual.height - expected.height),
+                    0.5,
+                    "\(contextLabel): row \(rid) height drift actual=\(actual) expected=\(expected)"
+                )
+            }
+            let sortedFrames = mounted.sorted { $0.value.minY < $1.value.minY }
+            for i in 1..<sortedFrames.count {
+                let prev = sortedFrames[i - 1]
+                let curr = sortedFrames[i]
+                XCTAssertLessThanOrEqual(
+                    prev.value.maxY,
+                    curr.value.minY + 0.5,
+                    "\(contextLabel): overlapping mounted rows \(prev.key) (\(prev.value)) and \(curr.key) (\(curr.value))"
+                )
+            }
+        }
+
+        pump(0.18)
+        let docView = try XCTUnwrap(findVirtualDoc(in: host))
+        let scrollView = try XCTUnwrap(docView.enclosingScrollView)
+        let clipView = scrollView.contentView
+
+        let initialTailHeight = try XCTUnwrap(docView.debugMountedRowFrames["a_live"]?.height)
+        let startMaxY = max(0, docView.frame.height - clipView.bounds.height)
+        XCTAssertGreaterThan(startMaxY, 200)
+        XCTAssertLessThanOrEqual(abs(clipView.bounds.origin.y - startMaxY), 2.0)
+
+        let userUpY = startMaxY - 24.0
+        clipView.scroll(to: NSPoint(x: 0, y: userUpY))
+        scrollView.reflectScrolledClipView(clipView)
+        pump(0.03)
+        XCTAssertTrue(
+            docView.debugIsUserScrolledAwayFromBottom,
+            "A 24pt upward scroll inside the 64pt zone must immediately detach from streaming auto-pin"
+        )
+
+        var revSeq = 1002
+        for chunkIdx in 0..<10 {
+            revSeq += 1
+            let chunkText = " — 补充说明第 \(chunkIdx + 1) 段：详见 [MarkdownContentView.swift](file:///tmp/MarkdownContentView.swift) 与 https://docs.swift.org/guide 验证 `sizeThatFits` 同步刷新。\n\n"
+                + (0..<6).map { line in "- 流式条目 \(chunkIdx).\(line)：确保 `NSHostingView` 精确重算高度。" }.joined(separator: "\n")
+                + "\n\n"
+            try applyPatch([
+                "rev": revSeq,
+                "kind": "messageChunk",
+                "sessionId": session.id,
+                "messageId": "a_live",
+                "textAppend": chunkText
+            ])
+            pump(0.025)
+            XCTAssertEqual(
+                clipView.bounds.origin.y,
+                userUpY,
+                accuracy: 1.0,
+                "Streaming chunk \(chunkIdx) must NOT yank user scroll position back to bottom"
+            )
+            try assertNoMountedFrameDriftOrOverlap("Streaming chunk \(chunkIdx)")
+        }
+
+        let grownTailHeight = try XCTUnwrap(docView.debugMountedRowFrames["a_live"]?.height)
+        XCTAssertGreaterThan(
+            grownTailHeight,
+            initialTailHeight + 900,
+            "Link-bearing streaming tail row must accurately expand height across fast-path chunks"
+        )
+
+        let midStreamMaxY = max(0, docView.frame.height - clipView.bounds.height)
+        let preFinishY = max(0, midStreamMaxY - 140.0)
+        clipView.scroll(to: NSPoint(x: 0, y: preFinishY))
+        scrollView.reflectScrolledClipView(clipView)
+        pump(0.03)
+        let detachedLowerHalfY = max(0, preFinishY - 10.0)
+        clipView.scroll(to: NSPoint(x: 0, y: detachedLowerHalfY))
+        scrollView.reflectScrolledClipView(clipView)
+        pump(0.03)
+        XCTAssertTrue(docView.debugIsUserScrolledAwayFromBottom)
+
+        let finalSessionSnap = try XCTUnwrap(store.state.sessions.first(where: { $0.id == session.id }))
+        let finalMessagesWire: [[String: Any]] = finalSessionSnap.messages.map { m in
+            var d: [String: Any] = [
+                "id": m.id,
+                "isUser": m.isUser,
+                "text": m.text,
+                "timestamp": m.timestamp
+            ]
+            if let th = m.thinkingText { d["thinkingText"] = th }
+            if let pn = m.providerName { d["providerName"] = pn }
+            if let mn = m.modelName { d["modelName"] = mn }
+            return d
+        }
+        revSeq += 1
+        try applyPatch([
+            "rev": revSeq,
+            "kind": "session",
+            "session": [
+                "id": session.id,
+                "title": session.title,
+                "providerName": "Antigravity",
+                "modelName": "Gemini Carbon",
+                "reasoningEffort": "HIGH",
+                "isRunning": false,
+                "messages": finalMessagesWire
+            ]
+        ])
+        pump(0.08)
+
+        XCTAssertGreaterThan(docView.debugRowCount, seedMessages.count, "Completed long reply must split into multiple virtual chunks")
+        try assertNoMountedFrameDriftOrOverlap("Post-completion chunk split while scrolled in lower half")
+
+        var sweepY = clipView.bounds.origin.y
+        for step in 0..<12 {
+            sweepY = max(0, sweepY - 180)
+            clipView.scroll(to: NSPoint(x: 0, y: sweepY))
+            scrollView.reflectScrolledClipView(clipView)
+            host.layoutSubtreeIfNeeded()
+            if !docView.debugMountedRowFrames.isEmpty {
+                try assertNoMountedFrameDriftOrOverlap("Upward sweep step \(step)")
+            }
+        }
+        pump(0.32)
+        try assertNoMountedFrameDriftOrOverlap("Post-sweep settled state")
+
+        let endMaxY = max(0, docView.frame.height - clipView.bounds.height)
+        clipView.scroll(to: NSPoint(x: 0, y: endMaxY))
+        scrollView.reflectScrolledClipView(clipView)
+        pump(0.05)
+        XCTAssertFalse(
+            docView.debugIsUserScrolledAwayFromBottom,
+            "Scrolling downward to the bottom must re-enable bottom auto-follow"
+        )
     }
 }

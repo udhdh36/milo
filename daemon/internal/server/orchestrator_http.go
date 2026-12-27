@@ -452,7 +452,15 @@ func (s *Server) handleOrchestratorBotTools(w http.ResponseWriter, r *http.Reque
 	if rawD := strings.TrimSpace(r.URL.Query().Get("depth")); rawD != "" {
 		_, _ = fmt.Sscanf(rawD, "%d", &depth)
 	}
-	tctx, err := s.Engine.ResolveBotToolContextWithMeta(botID, convID, workdir, perm, bubbleID, depth)
+	var allowedTools []string
+	if rawAllowed := strings.TrimSpace(r.URL.Query().Get("allowedTools")); rawAllowed != "" {
+		for _, item := range strings.Split(rawAllowed, ",") {
+			if clean := strings.TrimSpace(item); clean != "" {
+				allowedTools = append(allowedTools, clean)
+			}
+		}
+	}
+	tctx, err := s.Engine.ResolveBotToolContextWithAllowed(botID, convID, workdir, perm, bubbleID, depth, allowedTools)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return
@@ -473,20 +481,21 @@ func (s *Server) handleOrchestratorBotToolCall(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req struct {
-		BotID     string          `json:"botId"`
-		ConvID    string          `json:"convId"`
-		Workdir   string          `json:"workdir"`
-		Perm      string          `json:"perm"`
-		BubbleID  string          `json:"bubbleId"`
-		Depth     int             `json:"depth"`
-		Name      string          `json:"name"`
-		Arguments json.RawMessage `json:"arguments"`
+		BotID        string          `json:"botId"`
+		ConvID       string          `json:"convId"`
+		Workdir      string          `json:"workdir"`
+		Perm         string          `json:"perm"`
+		BubbleID     string          `json:"bubbleId"`
+		Depth        int             `json:"depth"`
+		AllowedTools []string        `json:"allowedTools,omitempty"`
+		Name         string          `json:"name"`
+		Arguments    json.RawMessage `json:"arguments"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4*1024*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body: " + err.Error()})
 		return
 	}
-	tctx, err := s.Engine.ResolveBotToolContextWithMeta(req.BotID, req.ConvID, req.Workdir, req.Perm, req.BubbleID, req.Depth)
+	tctx, err := s.Engine.ResolveBotToolContextWithAllowed(req.BotID, req.ConvID, req.Workdir, req.Perm, req.BubbleID, req.Depth, req.AllowedTools)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 		return

@@ -158,13 +158,14 @@ func (e *Engine) AskTeammate(
 	if toolCtx.Conv.ID != "" {
 		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.BotConversations {
-				if d.BotConversations[i].ID == toolCtx.Conv.ID {
+				if store.SameBotConversationOwner(d.BotConversations[i], toolCtx.Conv) {
 					c := d.BotConversations[i]
 					c.Tickets = append([]proto.BotTicketItem{tk}, c.Tickets...)
 					setBotLiveExpression(&c, fmt.Sprintf("正在协作 · %s 推进中…", peer.Name), BotExpression{
 						Emoji:  "🤝",
 						Action: "dispatch_conduct",
 					})
+					c.MessageSeq++
 					d.BotConversations[i] = c
 					return proto.DeltaPatch{BotConv: &c}
 				}
@@ -176,27 +177,33 @@ func (e *Engine) AskTeammate(
 	t0 := time.Now()
 	preTree, _ := gitops.CaptureTurnCheckpointWithMode(ctx, peerWorkdir, toolCtx.Conv.ID+"_"+ticketID, peerPerm == "READ_ONLY")
 
+	inSideChat := toolCtx.SideChatID != nil && strings.TrimSpace(*toolCtx.SideChatID) != ""
 	peerToolCtx := BotToolContext{
-		Bot:         peer,
-		Conv:        toolCtx.Conv,
-		TopicID:     toolCtx.TopicID,
-		SideChatID:  toolCtx.SideChatID,
-		BubbleID:    toolCtx.BubbleID,
-		Workdir:     peerWorkdir,
-		Permission:  peerPerm,
-		Plugins:     snap.Plugins,
-		Depth:       toolCtx.Depth + 1,
+		Bot:        peer,
+		Conv:       toolCtx.Conv,
+		TopicID:    toolCtx.TopicID,
+		SideChatID: toolCtx.SideChatID,
+		BubbleID:   toolCtx.BubbleID,
+		Workdir:    peerWorkdir,
+		Permission: peerPerm,
+		Plugins:    snap.Plugins,
+		Depth:      toolCtx.Depth + 1,
 	}
 	peerCustomTools, peerToolNames := e.BuildBotToolSpecs(peerToolCtx)
+	var peerRecalled []string
+	if !inSideChat && e.isPluginEnabled(snap.Plugins, "pl_memory") {
+		peerRecalled = e.RecallRelevantArchiveMemories(peer.ID, task, 4)
+	}
 	peerSys := BuildBotSystemContext(BotPromptContext{
 		Bot:                 peer,
 		Conv:                toolCtx.Conv,
+		InSideChat:          inSideChat,
 		Plugins:             snap.Plugins,
 		Workdir:             peerWorkdir,
 		GitBranch:           gitops.CurrentBranch(peerWorkdir),
 		EffectivePermission: peerPerm,
 		UserProfileMD:       e.ReadUserProfileMD(),
-		RecalledMemories:    e.RecallRelevantArchiveMemories(peer.ID, task, 4),
+		RecalledMemories:    peerRecalled,
 		MatchedSkills:       e.MatchRelevantSkills(peer.ID, task, 2),
 		AvailableToolNames:  peerToolNames,
 		MemoryEnabled:       e.isPluginEnabled(snap.Plugins, "pl_memory"),
@@ -210,7 +217,14 @@ func (e *Engine) AskTeammate(
 
 	cctx, cancel := context.WithTimeout(ctx, 4*time.Minute)
 	defer cancel()
+	var peerCallbacks providers.StreamCallbacks
+	if normalizeBotPermission(peerPerm) == "APPROVAL" && toolCtx.Conv.ID != "" && toolCtx.BubbleID != "" {
+		peerCallbacks.OnPermissionRequest = func(pctx context.Context, r providers.PermissionRequest) bool {
+			return e.requestBotApproval(pctx, toolCtx.Conv.ID, toolCtx.TopicID, toolCtx.SideChatID, toolCtx.BubbleID, peer.Name, r)
+		}
+	}
 	res := providers.RunTurn(cctx, providers.TurnRequest{
+		BotID:              peer.ID,
 		Provider:           prov,
 		Model:              model,
 		ReasoningEffort:    peerEffort,
@@ -227,7 +241,7 @@ func (e *Engine) AskTeammate(
 		ExecuteCustomTool: func(tctx context.Context, name, rawArgs string) (string, proto.BotProcessStep, bool) {
 			return e.ExecuteBotTool(tctx, peerToolCtx, name, rawArgs)
 		},
-	}, providers.StreamCallbacks{})
+	}, peerCallbacks)
 
 	durMs := time.Since(t0).Milliseconds()
 	dur := fmt.Sprintf("%.1fs", float64(durMs)/1000.0)
@@ -235,10 +249,14 @@ func (e *Engine) AskTeammate(
 	cleanedOut, _, _ := StripMoodTags(res.FullText)
 	outText := strings.TrimSpace(cleanedOut)
 	errStr := ""
-	if res.Error != nil && outText == "" {
-		status = "FAILED"
+	if res.Error != nil {
 		errStr = res.Error.Error()
-		outText = "执行失败：" + errStr
+		if outText == "" || cctx.Err() != nil {
+			status = "FAILED"
+			if outText == "" {
+				outText = "执行失败：" + errStr
+			}
+		}
 	}
 
 	e.RecordRoutingOutcome(toolCtx.Bot.ID, peer.ID, task, status == "DONE", durMs)
@@ -261,7 +279,7 @@ func (e *Engine) AskTeammate(
 	if toolCtx.Conv.ID != "" {
 		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.BotConversations {
-				if d.BotConversations[i].ID == toolCtx.Conv.ID {
+				if store.SameBotConversationOwner(d.BotConversations[i], toolCtx.Conv) {
 					c := d.BotConversations[i]
 					for ti := range c.Tickets {
 						if c.Tickets[ti].ID == ticketID {
@@ -270,6 +288,7 @@ func (e *Engine) AskTeammate(
 							break
 						}
 					}
+					c.MessageSeq++
 					d.BotConversations[i] = c
 					return proto.DeltaPatch{BotConv: &c}
 				}
@@ -278,7 +297,7 @@ func (e *Engine) AskTeammate(
 		})
 	}
 
-	if status == "DONE" && peer.AutoUpdateMemory && e.isPluginEnabled(snap.Plugins, "pl_memory") {
+	if !inSideChat && status == "DONE" && peer.AutoUpdateMemory && e.isPluginEnabled(snap.Plugins, "pl_memory") {
 		go e.reflectBotTurn(peer.ID, task, outText)
 	}
 
@@ -380,8 +399,23 @@ func (e *Engine) DispatchTeammatesPipeline(
 	return results
 }
 
-func permissionRank(p string) int {
+func normalizeBotPermission(p string) string {
 	switch strings.ToUpper(strings.TrimSpace(p)) {
+	case "READ_ONLY":
+		return "READ_ONLY"
+	case "APPROVAL":
+		return "APPROVAL"
+	case "AUTO_EDIT":
+		return "AUTO_EDIT"
+	case "FULL_ACCESS":
+		return "FULL_ACCESS"
+	default:
+		return strings.ToUpper(strings.TrimSpace(p))
+	}
+}
+
+func permissionRank(p string) int {
+	switch normalizeBotPermission(p) {
 	case "READ_ONLY":
 		return 0
 	case "APPROVAL":
@@ -396,14 +430,16 @@ func permissionRank(p string) int {
 }
 
 func clampPermissionCeiling(peerPerm, callerPerm string) string {
-	if callerPerm == "" {
-		return peerPerm
+	normPeer := normalizeBotPermission(peerPerm)
+	normCaller := normalizeBotPermission(callerPerm)
+	if normCaller == "" {
+		return normPeer
 	}
-	if peerPerm == "" {
-		return callerPerm
+	if normPeer == "" {
+		return normCaller
 	}
-	if permissionRank(peerPerm) > permissionRank(callerPerm) {
-		return callerPerm
+	if permissionRank(normPeer) > permissionRank(normCaller) {
+		return normCaller
 	}
-	return peerPerm
+	return normPeer
 }

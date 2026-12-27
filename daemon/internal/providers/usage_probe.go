@@ -656,7 +656,7 @@ func probeCodexUsage(ctx context.Context, bin string) codexUsageResult {
 	}()
 
 	reqs := []string{
-		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"milo","version":"2.35.10"}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"milo","version":"2.35.21"}}}`,
 		`{"jsonrpc":"2.0","method":"initialized","params":{}}`,
 		`{"jsonrpc":"2.0","id":2,"method":"account/read","params":{"refreshToken":false}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"account/rateLimits/read","params":{}}`,
@@ -1216,7 +1216,7 @@ func probeAgyACP(ctx context.Context, agyBin string) agyACPInfo {
 			cwd = "/tmp"
 		}
 	}
-	_, _ = io.WriteString(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"milo","version":"2.35.10"}}}`+"\n")
+	_, _ = io.WriteString(stdin, `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientInfo":{"name":"milo","version":"2.35.21"}}}`+"\n")
 	req2, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,

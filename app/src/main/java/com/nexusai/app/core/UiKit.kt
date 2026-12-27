@@ -70,6 +70,9 @@ val fontBold: Typeface by lazy {
 
 fun TextView.applyReadableBodyStyle(letterSpacingEm: Float = 0.006f) {
     includeFontPadding = false
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        isFallbackLineSpacing = true
+    }
     letterSpacing = letterSpacingEm
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
         breakStrategy = LineBreaker.BREAK_STRATEGY_HIGH_QUALITY
@@ -191,6 +194,9 @@ class AutoFitSingleLineTextView(
         isSingleLine = true
         ellipsize = TextUtils.TruncateAt.END
         includeFontPadding = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            isFallbackLineSpacing = true
+        }
         super.setTextSize(TypedValue.COMPLEX_UNIT_SP, maxTextSizeSp)
         lastAppliedSp = maxTextSizeSp
     }
@@ -262,9 +268,14 @@ class AutoFitSingleLineTextView(
     }
 }
 
+internal inline fun fittingModelLabel(full: String, compact: String, fits: (String) -> Boolean): String = when {
+    fits(full) -> full
+    fits(compact) -> compact
+    else -> compact.substringAfterLast(' ').takeIf { it.isNotBlank() && fits(it) }.orEmpty()
+}
+
 /**
- * Compact model trigger pill that guarantees the provider logo and chevron remain intact
- * while automatically shrinking the single-line model label down to minTextSizeSp when constrained.
+ * Keep the full model name accessible when only a short label or the logo fits.
  */
 class ModelTriggerCapsuleLayout(context: Context) : ViewGroup(context) {
     val logoView = ImageView(context)
@@ -283,6 +294,27 @@ class ModelTriggerCapsuleLayout(context: Context) : ViewGroup(context) {
         addView(logoView)
         addView(labelView)
         addView(chevronView)
+    }
+
+    private var fullLabel = ""
+    private var compactLabel = ""
+
+    fun setModelLabel(label: String, provider: String, model: String) {
+        val compact = model.removePrefix("$provider ").ifBlank { model }
+        val description = L("选择模型，$label", "Choose model, $label")
+        if (fullLabel == label && compactLabel == compact && contentDescription == description) return
+        fullLabel = label
+        compactLabel = compact
+        contentDescription = description
+        tooltipText = label
+        labelView.text = label
+        requestLayout()
+    }
+
+    fun setCapsuleColor(color: Int) {
+        background = android.graphics.drawable.InsetDrawable(roundedBg(color, dpF(14f)), 0, dp(6f), 0, dp(6f))
+        // InsetDrawable supplies its own padding. Restore the horizontal space around the logo and chevron.
+        setPadding(dp(10f), dp(6f), dp(8f), dp(6f))
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -308,6 +340,12 @@ class ModelTriggerCapsuleLayout(context: Context) : ViewGroup(context) {
         )
 
         val maxLabelW = if (maxTotalW == Int.MAX_VALUE) Int.MAX_VALUE else (maxTotalW - fixedW).coerceAtLeast(0)
+        if (fullLabel.isNotEmpty()) {
+            val minPx = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, labelView.minTextSizeSp, resources.displayMetrics)
+            fun fits(value: String) = labelView.paint.measureText(value) * minPx / labelView.textSize <= maxLabelW
+            val display = fittingModelLabel(fullLabel, compactLabel, ::fits)
+            if (labelView.text != display) labelView.text = display
+        }
         val labelWSpec = if (maxLabelW == Int.MAX_VALUE) {
             MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
         } else {
@@ -320,7 +358,8 @@ class ModelTriggerCapsuleLayout(context: Context) : ViewGroup(context) {
         }
         labelView.measure(labelWSpec, labelHSpec)
 
-        val desiredW = fixedW + labelView.measuredWidth
+        val iconOnly = labelView.text.isEmpty()
+        val desiredW = if (iconOnly) dp(44f) else fixedW + labelView.measuredWidth
         val finalW = when (wMode) {
             MeasureSpec.EXACTLY -> MeasureSpec.getSize(widthMeasureSpec)
             MeasureSpec.AT_MOST -> desiredW.coerceAtMost(maxTotalW)
@@ -339,6 +378,13 @@ class ModelTriggerCapsuleLayout(context: Context) : ViewGroup(context) {
         var x = paddingLeft
 
         val logoTop = centerY - logoSizePx / 2
+        if (labelView.text.isEmpty()) {
+            val left = ((r - l) - logoSizePx) / 2
+            logoView.layout(left, logoTop, left + logoSizePx, logoTop + logoSizePx)
+            labelView.layout(0, 0, 0, 0)
+            chevronView.layout(0, 0, 0, 0)
+            return
+        }
         logoView.layout(x, logoTop, x + logoSizePx, logoTop + logoSizePx)
         x += logoSizePx + logoGapPx
 
@@ -397,7 +443,12 @@ class ComposerMiddleTriggerHost(context: Context) : ViewGroup(context) {
                 else -> MeasureSpec.makeMeasureSpec(availH, MeasureSpec.AT_MOST)
             }
             trail.measure(twSpec, thSpec)
-            trailReserve = trail.measuredWidth + gapPx
+            // On very small displays keep the model picker tappable even with all send controls visible.
+            if (innerW < trail.measuredWidth + gapPx + dp(44f)) {
+                trail.measure(MeasureSpec.makeMeasureSpec(0, MeasureSpec.EXACTLY), thSpec)
+            } else {
+                trailReserve = trail.measuredWidth + gapPx
+            }
             maxChildH = maxOf(maxChildH, trail.measuredHeight)
         }
 
@@ -731,8 +782,8 @@ class AppIconDrawable(
                 "M 4,9.5 H 20 M 4,15.5 H 13.5"
 
             AppIcon.NEW_CHAT ->
-                "M 12,3 H 5 A 2,2 0 0,0 3,5 V 19 A 2,2 0 0,0 5,21 H 19 A 2,2 0 0,0 21,19 V 12 " +
-                    "M 18.375,2.625 A 2.121,2.121 0 1,1 21.375,5.625 L 12.362,14.639 A 2,2 0 0,1 11.504,15.145 L 8.63,15.99 A 0.5,0.5 0 0,1 8.01,15.37 L 8.855,12.496 A 2,2 0 0,1 9.361,11.638 Z"
+                "M 11.5,3.5 H 5.5 A 2,2 0 0,0 3.5,5.5 V 18.5 A 2,2 0 0,0 5.5,20.5 H 18.5 A 2,2 0 0,0 20.5,18.5 V 12.5 " +
+                    "M 17.6,3.2 A 2.2627,2.2627 0 0,1 20.8,6.4 L 12.3,14.9 L 8.0,16.0 L 9.1,11.7 Z"
 
             AppIcon.SEND_UP ->
                 "M 12,19 V 5 M 5,12 L 12,5 L 19,12"
@@ -819,7 +870,7 @@ class AppIconDrawable(
                 "M 10,8 H 20 A 2,2 0 0,1 22,10 V 20 A 2,2 0 0,1 20,22 H 10 A 2,2 0 0,1 8,20 V 10 A 2,2 0 0,1 10,8 Z M 4,16 C 2.9,16 2,15.1 2,14 V 4 C 2,2.9 2.9,2 4,2 H 14 C 15.1,2 16,2.9 16,4"
 
             AppIcon.FORK ->
-                "M 6,3 V 15 M 15,6 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 3,18 a 3,3 0 1,0 6,0 a 3,3 0 1,0 -6,0 M 18,9 A 9,9 0 0,1 9,18"
+                "M 6,8 V 16 M 6,16 C 6,11 18,13 18,8 M 3.5,5.5 a 2.5,2.5 0 1,0 5,0 a 2.5,2.5 0 1,0 -5,0 M 15.5,5.5 a 2.5,2.5 0 1,0 5,0 a 2.5,2.5 0 1,0 -5,0 M 3.5,18.5 a 2.5,2.5 0 1,0 5,0 a 2.5,2.5 0 1,0 -5,0"
 
             AppIcon.EDIT ->
                 "M 17,3 A 2.85,2.85 0 1,1 21,7 L 7.5,20.5 L 2,22 L 3.5,16.5 Z M 15,5 L 19,9"
@@ -852,13 +903,13 @@ class AppIconDrawable(
                 "M 3,7 L 5,9 L 9,5 M 3,17 L 5,19 L 9,15 M 13,6 H 21 M 13,12 H 21 M 13,18 H 21"
 
             AppIcon.SELECT_TEXT ->
-                "M 17,22 H 16 A 4,4 0 0,1 12,18 V 6 A 4,4 0 0,1 16,2 H 17 M 7,22 H 8 A 4,4 0 0,0 12,18 M 7,2 H 8 A 4,4 0 0,1 12,6 M 5,8 H 3 A 1,1 0 0,0 2,9 V 15 A 1,1 0 0,0 3,16 H 5 M 19,8 H 21 A 1,1 0 0,1 22,9 V 15 A 1,1 0 0,1 21,16 H 19"
+                "M 8,3 H 16 M 12,3 V 21 M 8,21 H 16 M 6,7 H 3 V 17 H 6 M 18,7 H 21 V 17 H 18"
 
             AppIcon.STOP ->
                 "M 6,6 H 18 V 18 H 6 Z"
 
             AppIcon.ZAP ->
-                "M 4,14 A 1,1 0 0,1 3.22,12.37 L 13.22,2.37 A 0.5,0.5 0 0,1 14.08,2.93 L 12.16,9.72 A 1,1 0 0,0 13.12,11 H 20 A 1,1 0 0,1 20.78,12.63 L 10.78,22.63 A 0.5,0.5 0 0,1 9.92,22.07 L 11.84,15.28 A 1,1 0 0,0 10.88,14 Z"
+                "M 4,13.5 A 1,1 0 0,1 3.22,11.87 L 12.82,2.27 A 0.5,0.5 0 0,1 13.68,2.83 L 11.84,9.22 A 1,1 0 0,0 12.8,10.5 H 20 A 1,1 0 0,1 20.78,12.13 L 11.18,21.73 A 0.5,0.5 0 0,1 10.32,21.17 L 12.16,14.78 A 1,1 0 0,0 11.2,13.5 Z"
 
             AppIcon.CLOCK ->
                 "M 3,12 a 9,9 0 1,0 18,0 a 9,9 0 1,0 -18,0 M 12,7 V 12 L 15.5,14"
@@ -915,7 +966,7 @@ class AppIconDrawable(
                 "M 4,7 H 10 M 14,7 H 20 M 10,7 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0 M 4,17 H 12 M 16,17 H 20 M 12,17 a 2,2 0 1,0 4,0 a 2,2 0 1,0 -4,0"
 
             AppIcon.KEY ->
-                "M 21,2 L 19,4 M 11.39,11.61 A 5.5,5.5 0 1,1 7.78,7.78 A 5.5,5.5 0 0,1 11.39,11.61 Z M 11.39,11.61 L 15.5,7.5 M 15.5,7.5 L 18.5,10.5 M 18,5 L 21,8"
+                "M 2.5,15.5 a 5,5 0 1,0 10,0 a 5,5 0 1,0 -10,0 M 11.04,11.96 L 20.5,2.5 M 15.5,7.5 L 18.2,10.2 M 18.2,4.8 L 20.9,7.5"
 
             AppIcon.SWITCH_HORIZONTAL ->
                 "M 16,3 L 20,7 L 16,11 M 20,7 H 4 M 8,21 L 4,17 L 8,13 M 4,17 H 20"
@@ -1292,7 +1343,7 @@ class ActivityStatusView(context: Context) : View(context) {
                 ringPaint.color = ColorUtils.setAlphaComponent(accentColor, 58)
                 canvas.drawArc(oval, 0f, 360f, false, ringPaint)
 
-                val phase = (SystemClock.uptimeMillis() % 960L) / 960f
+                val phase = (SystemClock.uptimeMillis() % 1100L) / 1100f
                 ringPaint.color = accentColor
                 canvas.drawArc(oval, phase * 360f - 90f, 250f, false, ringPaint)
 
@@ -1367,6 +1418,10 @@ class ReasoningOrbitalView(context: Context) : View(context) {
         strokeJoin = Paint.Join.ROUND
     }
     private val checkPath = Path()
+
+    init {
+        DisplayRefreshRateHelper.applyHighFrameRate(this)
+    }
 
     fun bind(state: ReasoningVisualState, palette: ThemePalette) {
         val changed = this.state != state ||
@@ -1476,6 +1531,10 @@ open class ShimmerTextView(context: Context) : AppCompatTextView(context) {
     private val shimmerMatrix = Matrix()
     private var lastShaderSpan: Float = 0f
 
+    init {
+        DisplayRefreshRateHelper.applyHighFrameRate(this)
+    }
+
     fun setShimmerState(enabled: Boolean, baseColor: Int, highlightColor: Int) {
         val changed = shimmerEnabled != enabled ||
             baseTextColor != baseColor ||
@@ -1579,6 +1638,10 @@ class StreamingWaveDotsView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
 
+    init {
+        DisplayRefreshRateHelper.applyHighFrameRate(this)
+    }
+
     fun bind(color: Int, isActive: Boolean) {
         val changed = dotColor != color || active != isActive
         dotColor = color
@@ -1643,6 +1706,9 @@ class LiveStreamingStatusRow(context: Context) : LinearLayout(context) {
     private val labelView = ShimmerTextView(context).apply {
         typeface = fontMedium
         includeFontPadding = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            isFallbackLineSpacing = true
+        }
         maxLines = 1
         ellipsize = TextUtils.TruncateAt.END
     }

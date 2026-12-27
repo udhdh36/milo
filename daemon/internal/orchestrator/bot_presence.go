@@ -226,6 +226,9 @@ func emitBotActivityWithExpr(st *store.Store, convID string, topicID, sideID *st
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				c := d.BotConversations[i]
+				if c.RunState != "RUNNING" {
+					return proto.DeltaPatch{}
+				}
 				changed := false
 				if c.LiveStatusText != statusCopy {
 					c.LiveStatusText = statusCopy
@@ -369,6 +372,7 @@ func (e *Engine) updateUserBubblePresence(
 				if !changed {
 					return proto.DeltaPatch{}
 				}
+				c.MessageSeq++
 				d.BotConversations[i] = c
 				return proto.DeltaPatch{BotConv: &c}
 			}
@@ -449,7 +453,9 @@ func (e *Engine) ToggleBotBubbleReaction(convID, bubbleID, emoji string, topicID
 						break
 					}
 				}
+				c.MessageSeq++
 				store.ClearBotConvUnread(&c, foundTopic, foundSide, false)
+				c.MessageSeq++
 				d.BotConversations[i] = c
 				outConv = c
 				return proto.DeltaPatch{BotConv: &c}

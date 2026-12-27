@@ -41,6 +41,7 @@ import com.nexusai.app.core.BotAvatarDrawable
 import com.nexusai.app.core.BotAvatarMood
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.setMiloLongClickListener
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.MiloL10n
@@ -49,6 +50,7 @@ import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloSwitchView
 import com.nexusai.app.core.NativePhysicsEngine
 import com.nexusai.app.core.applyLiquidGlass
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -215,6 +217,8 @@ class BotProfileView(
         super.onWindowVisibilityChanged(visibility)
         if (visibility != View.VISIBLE || !isShown) {
             stopHeroAvatarAnim()
+        } else if (heroAvatarDrawable != null) {
+            startHeroAvatarAnim()
         }
     }
 
@@ -813,7 +817,7 @@ class BotProfileView(
                     heroPokeClearRunnable = clearTask
                     postDelayed(clearTask, 2200L)
                 }
-                setOnLongClickListener { v ->
+                setMiloLongClickListener { v ->
                     HapticsEngine.longPressActivate(v)
                     BotSheets.showAvatarPickerSheet(context, bot.avatarStyle, bot.avatarColor) { style, color ->
                         AppStore.updateBotAvatar(bot.id, style, color)
@@ -890,6 +894,7 @@ class BotProfileView(
                 setTextColor(p.textSecondary)
                 setPadding(dp(8f), dp(3f), dp(8f), dp(3f))
                 background = roundedBg(p.bgElevated, dpF(10f), dp(0.5f).coerceAtLeast(1), p.border)
+                applyPressFeedback(p, cornerRadiusDp = 10f)
                 contentDescription = L("更换助手头像与颜色", "Change assistant avatar and color")
                 setOnClickListener {
                     BotSheets.showAvatarPickerSheet(context, bot.avatarStyle, bot.avatarColor) { style, color ->
@@ -928,6 +933,7 @@ class BotProfileView(
                 setTextColor(p.bgSurface)
                 setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
                 background = roundedBg(p.textPrimary, dpF(13f))
+                applyPressFeedback(p, cornerRadiusDp = 13f, onDarkSurface = !p.isDark)
                 setOnClickListener {
                     AppStore.openBotMainOrSideChat(bot.id, sideChatId = null, fromProfile = true)
                 }
@@ -944,6 +950,7 @@ class BotProfileView(
                 setTextColor(p.textPrimary)
                 setPadding(dp(12f), dp(10f), dp(12f), dp(10f))
                 background = roundedBg(p.bgElevated, dpF(13f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
+                applyPressFeedback(p, cornerRadiusDp = 13f)
                 setOnClickListener {
                     val existingSideCount = AppStore.botConversations
                         .firstOrNull { c -> c.kind != BotConvKind.GROUP && c.botId == bot.id }
@@ -975,6 +982,7 @@ class BotProfileView(
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16f), dp(15f), dp(14f), dp(15f))
+                applyPressFeedback(p)
                 setOnClickListener {
                     openSubSection(ProfileSection.SOUL)
                 }
@@ -1036,6 +1044,7 @@ class BotProfileView(
                         setTextColor(p.textSecondary)
                         setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
                         background = roundedBg(p.bgElevated, dpF(9f))
+                        applyPressFeedback(p, cornerRadiusDp = 9f)
                         setOnClickListener {
                             isSoulRevealed = false
                             animateSoulUnveilOnce = false
@@ -1054,6 +1063,7 @@ class BotProfileView(
                         setTextColor(p.accent)
                         setPadding(dp(12f), dp(5f), dp(12f), dp(5f))
                         background = roundedBg(p.accentSoft, dpF(9f))
+                        applyPressFeedback(p, cornerRadiusDp = 9f)
                         setOnClickListener {
                             openSubSection(ProfileSection.SOUL)
                         }
@@ -1315,6 +1325,7 @@ class BotProfileView(
                 minimumHeight = dp(52f)
                 setTextColor(if (canDelete) p.textPrimary else p.danger)
                 setPadding(dp(16f), dp(13f), dp(16f), dp(13f))
+                applyPressFeedback(p)
                 setOnClickListener {
                     HapticsEngine.destructiveWarning(it)
                     MonochromeDialog.showConfirmDestructive(
@@ -1344,6 +1355,7 @@ class BotProfileView(
                     minimumHeight = dp(52f)
                     setTextColor(p.danger)
                     setPadding(dp(16f), dp(13f), dp(16f), dp(13f))
+                    applyPressFeedback(p)
                     setOnClickListener {
                         HapticsEngine.destructiveWarning(it)
                         MonochromeDialog.showConfirmDestructive(
@@ -1757,6 +1769,9 @@ class BotProfileView(
         avatarHintLabel.setOnClickListener { openAvatarPicker(it) }
 
         val nameInput = EditText(context).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                isAutoHandwritingEnabled = false
+            }
             if (createBotName.isNotEmpty()) setText(createBotName)
             hint = L("助手名称（留空自动命名）", "Assistant name (auto if blank)")
             textSize = 18f
@@ -1793,6 +1808,9 @@ class BotProfileView(
         }
         soulCard.addView(
             EditText(context).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    isAutoHandwritingEnabled = false
+                }
                 if (createBotSoul.isNotEmpty()) setText(createBotSoul)
                 hint = L(
                     "描述这个助手的身份、职责分工与做事原则…",
@@ -1994,6 +2012,9 @@ class BotProfileView(
         }
         titleCard.addView(
             EditText(context).apply {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    isAutoHandwritingEnabled = false
+                }
                 if (createGroupTitle.isNotEmpty()) setText(createGroupTitle)
                 hint = L("输入群聊名称（留空自动生成）", "Enter group name (auto if blank)")
                 textSize = 15.5f
@@ -2052,6 +2073,9 @@ class BotProfileView(
             },
         )
         val searchInput = EditText(context).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                isAutoHandwritingEnabled = false
+            }
             if (createGroupMemberQuery.isNotEmpty()) setText(createGroupMemberQuery)
             hint = L("搜索联系人…", "Search contacts…")
             textSize = 14.5f
@@ -2245,6 +2269,9 @@ class BotProfileView(
                 val initialSoul = editingSoulDraft ?: bot.soulPrompt
                 editingSoulDraft = initialSoul
                 val soulInput = EditText(context).apply {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                        isAutoHandwritingEnabled = false
+                    }
                     setText(initialSoul)
                     setSelection(text?.length ?: 0)
                     hint = L(
@@ -2427,6 +2454,9 @@ class BotProfileView(
                         setPadding(dp(16f), dp(15f), dp(16f), dp(15f))
                     }
                     val mdInput = EditText(context).apply {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            isAutoHandwritingEnabled = false
+                        }
                         setText(editingMemoryDraft ?: bot.memoryMarkdown)
                         setSelection(text?.length ?: 0)
                         hint = L(
@@ -2592,7 +2622,11 @@ class BotProfileView(
                     )
                 }
 
-                // Subtle 1-line live status subtitle inside the master card
+                // Subtle live status subtitle inside the master card
+                val mutedPrimaryConv = AppStore.botConversations.firstOrNull {
+                    it.botId == bot.id && it.kind != BotConvKind.GROUP && it.isMuted
+                }
+                val isPrimaryConvMuted = mutedPrimaryConv != null
                 val statusSummary = if (!isProactiveOn) {
                     L("关闭后仅在你提问时回复", "Replies only when you message")
                 } else {
@@ -2600,7 +2634,10 @@ class BotProfileView(
                         add(L("今日 $todaySent/${bot.proactiveDailyLimit} 次", "Today $todaySent/${bot.proactiveDailyLimit}"))
                         add(gapHint)
                         val st = bot.proactiveLastStatus.trim()
-                        if (st.isNotEmpty()) add(MiloL10n.localize(st))
+                        if (st.isNotEmpty() && st != "跳过：会话已静音") add(MiloL10n.localize(st))
+                        if (isPrimaryConvMuted && !st.contains("免打扰静默")) {
+                            add(L("免打扰静默送达", "Quiet in-chat delivery"))
+                        }
                     }.joinToString(" · ")
                 }
                 masterCard.addView(
@@ -2749,6 +2786,63 @@ class BotProfileView(
                         topMargin = dp(8f)
                     },
                 )
+
+                if (isProactiveOn && mutedPrimaryConv != null) {
+                    val muteWarnCard = LinearLayout(context).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        setPadding(dp(14f), dp(10f), dp(12f), dp(10f))
+                        background = roundedBg(p.warningSoft, dpF(MiloRadius.LG), dp(0.75f).coerceAtLeast(1), p.warning)
+                    }
+                    muteWarnCard.addView(
+                        ImageView(context).apply {
+                            setImageDrawable(AppIconDrawable(AppIcon.LOCK, p.warning, dpF(1.8f)))
+                            contentDescription = L("对话已开启免打扰", "Conversation is muted")
+                        },
+                        LinearLayout.LayoutParams(dp(18f), dp(18f)).apply {
+                            marginEnd = dp(10f)
+                        },
+                    )
+                    muteWarnCard.addView(
+                        TextView(context).apply {
+                            text = L(
+                                "当前对话已开启免打扰，主动消息不会弹通知或红点",
+                                "Chat is muted — proactive messages won't trigger alerts or badges",
+                            )
+                            textSize = 13f
+                            typeface = fontRegular
+                            setTextColor(p.textPrimary)
+                        },
+                        LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply {
+                            marginEnd = dp(10f)
+                        },
+                    )
+                    muteWarnCard.addView(
+                        TextView(context).apply {
+                            text = L("恢复提醒", "Unmute")
+                            textSize = 13f
+                            typeface = fontSemibold
+                            gravity = Gravity.CENTER
+                            minimumHeight = dp(44f)
+                            setTextColor(p.warning)
+                            setPadding(dp(12f), dp(8f), dp(12f), dp(8f))
+                            background = roundedBg(p.bgSurface, dpF(MiloRadius.SM), dp(0.75f).coerceAtLeast(1), p.warning)
+                            contentDescription = L("恢复消息提醒并解除免打扰", "Restore notifications and unmute chat")
+                            setOnClickListener {
+                                AppStore.toggleBotConversationMuted(mutedPrimaryConv.id)
+                                MiloToast.show(context, L("已恢复消息提醒", "Notifications restored"))
+                                rebuildDetail(AppStore.botById(bot.id) ?: bot, ProfileSection.SCHEDULE)
+                            }
+                        },
+                        LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+                    )
+                    detailCol.addView(
+                        muteWarnCard,
+                        LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                            topMargin = dp(10f)
+                        },
+                    )
+                }
 
                 if (isProactiveOn) {
                     // 2. Concise Focus Card (what topics the user actually wants proactively)
@@ -3004,6 +3098,9 @@ class BotProfileView(
         lateinit var renderResults: () -> Unit
 
         val searchInput = EditText(context).apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                isAutoHandwritingEnabled = false
+            }
             if (historyQuery.isNotEmpty()) setText(historyQuery)
             setSelection(text?.length ?: 0)
             hint = L("搜索聊天记录…", "Search chat history…")
@@ -3560,6 +3657,7 @@ class BotProfileView(
         return LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = roundedBg(p.bgSurface, dpF(18f), dp(0.5f).coerceAtLeast(1), p.borderStrong)
+            clipToOutline = true
         }
     }
 
@@ -3613,6 +3711,7 @@ class BotProfileView(
             ).apply {
                 isClickable = true
                 isFocusable = true
+                applyPressFeedback(p, cornerRadiusDp = 18f)
                 setOnClickListener {
                     onReveal()
                 }
@@ -3625,9 +3724,10 @@ class BotProfileView(
         }
 
         if (animateUnveil) {
-            val startBlurPx = dpF(18f)
-            applyBlurEffectIfSupported(contentView, startBlurPx)
-            contentView.alpha = 0.42f
+            // Keep revealed text 100% sharp (never step low-radius blur across readable text);
+            // smoothly dissolve the frosted glass veil overlay to reveal crisp content cleanly.
+            applyBlurEffectIfSupported(contentView, 0f)
+            contentView.alpha = 0.62f
 
             val veilOverlay = buildVeilOverlay(
                 drawLegacySilhouettes = Build.VERSION.SDK_INT < Build.VERSION_CODES.S,
@@ -3650,8 +3750,7 @@ class BotProfileView(
                 onUpdate = { pos ->
                     val frac = (pos / 1000f).coerceIn(0f, 1f)
                     veilOverlay.alpha = frac
-                    contentView.alpha = 1f - 0.58f * frac
-                    applyBlurEffectIfSupported(contentView, startBlurPx * frac)
+                    contentView.alpha = 1f - 0.38f * frac
                 },
                 onSettle = {
                     veilOverlay.visibility = View.GONE
@@ -3760,6 +3859,7 @@ class BotProfileView(
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(52f)
             setPadding(dp(16f), dp(13f), dp(14f), dp(13f))
+            applyPressFeedback(p)
             setOnClickListener {
                 onClick()
             }
@@ -3822,6 +3922,7 @@ class BotProfileView(
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(52f)
             setPadding(dp(16f), dp(10f), dp(12f), dp(10f))
+            applyPressFeedback(p)
             setOnClickListener {
                 onTap()
             }
@@ -3876,6 +3977,7 @@ class BotProfileView(
                         setPadding(dp(13f), dp(13f), dp(13f), dp(13f))
                         contentDescription = L("重命名旁聊", "Rename side chat")
                         setImageDrawable(AppIconDrawable(AppIcon.EDIT, p.textSecondary, dpF(1.75f)))
+                        applyPressFeedback(p, isCircle = true)
                         setOnClickListener {
                             MonochromeDialog.showTextInput(
                                 context = context,
@@ -3895,6 +3997,7 @@ class BotProfileView(
                         setPadding(dp(13f), dp(13f), dp(13f), dp(13f))
                         contentDescription = L("删除旁聊", "Delete side chat")
                         setImageDrawable(AppIconDrawable(AppIcon.TRASH, p.danger, dpF(1.75f)))
+                        applyPressFeedback(p, isCircle = true)
                         setOnClickListener {
                             HapticsEngine.destructiveWarning(it)
                             MonochromeDialog.showConfirmDestructive(
@@ -3931,6 +4034,7 @@ class BotProfileView(
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(54f)
             setPadding(dp(16f), dp(13f), dp(16f), dp(13f))
+            applyPressFeedback(p)
             setOnClickListener {
                 onClick()
             }
@@ -3999,6 +4103,7 @@ class BotProfileView(
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = dp(minHeightDp)
             setPadding(dp(16f), dp(11f), dp(16f), dp(11f))
+            applyPressFeedback(p)
             setOnClickListener {
                 switchView.setChecked(!switchView.isChecked, animate = true)
                 onToggle()

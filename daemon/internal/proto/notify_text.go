@@ -5,6 +5,25 @@ import (
 	"unicode"
 )
 
+const (
+	maxNotificationSanitizeRunes = 16384
+	maxNotificationInlineScan    = 2048
+)
+
+func capUTF8Runes(s string, limit int) string {
+	if limit <= 0 || len(s) <= limit {
+		return s
+	}
+	count := 0
+	for idx := range s {
+		if count == limit {
+			return s[:idx]
+		}
+		count++
+	}
+	return s
+}
+
 // StripMarkdownForNotification converts Markdown-formatted text into clean,
 // single-line plain text suitable for OS notification banners and in-app toasts.
 // It strips headings, bold/italic/strikethrough delimiters, inline code fences,
@@ -12,6 +31,7 @@ import (
 // preserving readable prose, code identifiers (foo_bar), math (2 * 3, 2**10),
 // globs (*.go, **/*.tmp), and hashtags (#42).
 func StripMarkdownForNotification(raw string) string {
+	raw = capUTF8Runes(raw, maxNotificationSanitizeRunes)
 	if strings.TrimSpace(raw) == "" {
 		return ""
 	}
@@ -67,6 +87,16 @@ func StripMarkdownForNotification(raw string) string {
 // Sanitizing before truncating avoids wasting character budget on Markdown syntax
 // or slicing formatting markers in half.
 func FormatNotificationText(raw string, maxRunes int) string {
+	if maxRunes > 0 {
+		preBudget := maxRunes * 16
+		if preBudget < 4096 {
+			preBudget = 4096
+		}
+		if preBudget > maxNotificationSanitizeRunes {
+			preBudget = maxNotificationSanitizeRunes
+		}
+		raw = capUTF8Runes(raw, preBudget)
+	}
 	cleaned := StripMarkdownForNotification(raw)
 	if maxRunes <= 0 {
 		return cleaned
@@ -118,14 +148,49 @@ func isTableDataRow(s string) bool {
 }
 
 func flattenTableDataRow(s string) string {
-	trimmed := strings.Trim(s, "|")
-	cells := strings.Split(trimmed, "|")
-	parts := make([]string, 0, len(cells))
-	for _, cell := range cells {
-		c := strings.TrimSpace(cell)
-		if c != "" {
-			parts = append(parts, c)
+	trimmed := strings.TrimSpace(s)
+	trimmed = strings.TrimPrefix(trimmed, "|")
+	if strings.HasSuffix(trimmed, "|") && !strings.HasSuffix(trimmed, `\|`) {
+		trimmed = trimmed[:len(trimmed)-1]
+	}
+	var parts []string
+	var cur strings.Builder
+	inCode := false
+	escaped := false
+	for _, ch := range trimmed {
+		if escaped {
+			if ch == '|' {
+				cur.WriteRune('|')
+			} else {
+				cur.WriteRune('\\')
+				cur.WriteRune(ch)
+			}
+			escaped = false
+			continue
 		}
+		if ch == '\\' && !inCode {
+			escaped = true
+			continue
+		}
+		if ch == '`' {
+			inCode = !inCode
+			cur.WriteRune(ch)
+			continue
+		}
+		if ch == '|' && !inCode {
+			if c := strings.TrimSpace(cur.String()); c != "" {
+				parts = append(parts, c)
+			}
+			cur.Reset()
+		} else {
+			cur.WriteRune(ch)
+		}
+	}
+	if escaped {
+		cur.WriteRune('\\')
+	}
+	if c := strings.TrimSpace(cur.String()); c != "" {
+		parts = append(parts, c)
 	}
 	return strings.Join(parts, " ")
 }
@@ -409,7 +474,11 @@ func matchHTMLBreakTag(runes []rune, start int) (int, bool) {
 
 func findClosingBackticks(runes []rune, start int, tickLen int) int {
 	n := len(runes)
-	for j := start; j < n; {
+	limit := n
+	if start+maxNotificationInlineScan < limit {
+		limit = start + maxNotificationInlineScan
+	}
+	for j := start; j < limit; {
 		if runes[j] != '`' {
 			j++
 			continue
@@ -428,8 +497,12 @@ func findClosingBackticks(runes []rune, start int, tickLen int) int {
 
 func findMatchingBracket(runes []rune, start int) int {
 	n := len(runes)
+	limit := n
+	if start+maxNotificationInlineScan < limit {
+		limit = start + maxNotificationInlineScan
+	}
 	depth := 1
-	for j := start; j < n; j++ {
+	for j := start; j < limit; j++ {
 		if runes[j] == '\\' && j+1 < n {
 			j++
 			continue
@@ -448,8 +521,12 @@ func findMatchingBracket(runes []rune, start int) int {
 
 func findBalancedCloseParen(runes []rune, openIdx int) int {
 	n := len(runes)
+	limit := n
+	if openIdx+1+maxNotificationInlineScan < limit {
+		limit = openIdx + 1 + maxNotificationInlineScan
+	}
 	depth := 1
-	for j := openIdx + 1; j < n; j++ {
+	for j := openIdx + 1; j < limit; j++ {
 		if runes[j] == '\\' && j+1 < n {
 			j++
 			continue
@@ -506,7 +583,11 @@ func looksLikeTruncatedLinkTail(tail string) bool {
 
 func findClosingStarRun(runes []rune, start int, runLen int) int {
 	n := len(runes)
-	for j := start; j+runLen <= n; {
+	limit := n
+	if start+maxNotificationInlineScan < limit {
+		limit = start + maxNotificationInlineScan
+	}
+	for j := start; j+runLen <= limit; {
 		if runes[j] == '\\' && j+1 < n {
 			j += 2
 			continue
@@ -557,7 +638,11 @@ func findClosingUnderscoreRun(runes []rune, start int, runLen int) int {
 	if start >= n || unicode.IsSpace(runes[start]) {
 		return -1
 	}
-	for j := start; j+runLen <= n; {
+	limit := n
+	if start+maxNotificationInlineScan < limit {
+		limit = start + maxNotificationInlineScan
+	}
+	for j := start; j+runLen <= limit; {
 		if runes[j] == '\\' && j+1 < n {
 			j += 2
 			continue
@@ -595,7 +680,11 @@ func findClosingUnderscoreRun(runes []rune, start int, runLen int) int {
 
 func findClosingSingleEmphasis(runes []rune, start int, marker rune) int {
 	n := len(runes)
-	for j := start; j < n; {
+	limit := n
+	if start+maxNotificationInlineScan < limit {
+		limit = start + maxNotificationInlineScan
+	}
+	for j := start; j < limit; {
 		if runes[j] == '\\' && j+1 < n {
 			j += 2
 			continue

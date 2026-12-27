@@ -1762,6 +1762,7 @@ public struct WireBrowserFrameEvent: Codable, Sendable, Equatable {
     public var canGoForward: Bool
     public var isLoading: Bool
     public var timestampMs: Int64
+    public var rawJpegData: Data? = nil
 
     enum CodingKeys: String, CodingKey {
         case sessionId, seq, data, width, height, viewportWidth, viewportHeight
@@ -2114,6 +2115,14 @@ public final class MiloDaemonClient: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    /// Dedicated receive-path locks so ChaCha20-Poly1305 AEAD decrypt and JSON decoding NEVER contend
+    /// with `@MainActor` callers querying `isConnected` / `sendRPC` under `self.lock`.
+    private let recvCryptoLock = NSLock()
+    private let incomingDecodeLock = NSLock()
+    // Keep timer drains and inbound commits ordered through delivery to the store.
+    private let inboundEmitLock = NSRecursiveLock()
+    private let incomingDecoder = JSONDecoder()
+    private let chunkFlushQueue = DispatchQueue(label: "com.milo.daemon.ws.chunks", qos: .userInteractive)
     private let sendQueue = DispatchQueue(label: "com.milo.daemon.ws.send", qos: .userInitiated)
     private let session: URLSession
     private var task: URLSessionWebSocketTask?
@@ -2147,7 +2156,12 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private var botBubbleChunks: [BotChunkKey: String] = [:]
     private var botBubbleOrder: [BotChunkKey] = []
     private var chunkFlushTimer: DispatchSourceTimer?
+    private var lastChunkFlushUptime: TimeInterval = 0
+    private static let chunkCoalesceIntervalSec: TimeInterval = 0.024
     private var resyncInFlight = false
+    private var resyncFailureCount = 0
+    private var lastResyncAt: Date = .distantPast
+    private var pendingResyncTimer: DispatchSourceTimer?
     private let uploadProgressDelegate = MiloAttachmentUploadDelegate()
     private let uploadSession: URLSession
     private let downloadDelegate = MiloAttachmentDownloadDelegate()
@@ -2325,6 +2339,9 @@ public final class MiloDaemonClient: @unchecked Sendable {
             activeWSURL = wsURL
             activeHTTPURL = deriveHTTPBase(from: wsURL)
             resyncInFlight = false
+            resyncFailureCount = 0
+            pendingResyncTimer?.cancel()
+            pendingResyncTimer = nil
             return (false, clearChunkBuffersLocked())
         }
         dropTimer?.cancel()
@@ -2343,10 +2360,15 @@ public final class MiloDaemonClient: @unchecked Sendable {
             c2sKey = nil
             s2cKey = nil
             sendSeq = 0
-            recvMaxSeq = 0
-            recvBitmap = 0
+            recvCryptoLock.withLock {
+                recvMaxSeq = 0
+                recvBitmap = 0
+            }
             safetyCode = nil
             resyncInFlight = false
+            resyncFailureCount = 0
+            pendingResyncTimer?.cancel()
+            pendingResyncTimer = nil
             let tm = clearChunkBuffersLocked()
             let t = task
             task = nil
@@ -2370,14 +2392,33 @@ public final class MiloDaemonClient: @unchecked Sendable {
         botThinkingOrder.removeAll()
         botBubbleChunks.removeAll()
         botBubbleOrder.removeAll()
+        lastChunkFlushUptime = 0
         let tm = chunkFlushTimer
         chunkFlushTimer = nil
         return tm
     }
 
+    /// Leading-edge 0ms TTFT + 12ms single-frame trailing coalescer:
+    /// returns patches immediately on the leading edge (when idle >= 12ms) so the very first token
+    /// reaches SwiftUI with 0ms artificial delay; subsequent bursts coalesce cleanly at 12ms.
+    private func scheduleOrFlushLeadingChunkLocked() -> (
+        [WireDeltaPatch],
+        (@Sendable ([WireDeltaPatch]) -> Void)?,
+        (@Sendable (WireDeltaPatch) -> Void)?
+    ) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if chunkFlushTimer == nil && (now - lastChunkFlushUptime) >= Self.chunkCoalesceIntervalSec {
+            lastChunkFlushUptime = now
+            let (drained, _) = drainChunkBuffersLocked()
+            return (drained, onDeltaBatchHandler, onDeltaHandler)
+        }
+        scheduleChunkFlushLocked()
+        return ([], nil, nil)
+    }
+
     private func scheduleChunkFlushLocked() {
         guard chunkFlushTimer == nil else { return }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .userInteractive))
+        let timer = DispatchSource.makeTimerSource(queue: chunkFlushQueue)
         timer.schedule(deadline: .now() + .milliseconds(24), leeway: .milliseconds(4))
         timer.setEventHandler { [weak self] in
             self?.flushBufferedChunksNow()
@@ -2458,12 +2499,15 @@ public final class MiloDaemonClient: @unchecked Sendable {
     }
 
     private func flushBufferedChunksNow() {
+        inboundEmitLock.lock()
+        defer { inboundEmitLock.unlock() }
         let (patches, batchCb, singleCb, timer): (
             [WireDeltaPatch],
             (@Sendable ([WireDeltaPatch]) -> Void)?,
             (@Sendable (WireDeltaPatch) -> Void)?,
             DispatchSourceTimer?
         ) = lock.withLock {
+            lastChunkFlushUptime = ProcessInfo.processInfo.systemUptime
             let (drained, tm) = drainChunkBuffersLocked()
             return (drained, onDeltaBatchHandler, onDeltaHandler, tm)
         }
@@ -2488,10 +2532,15 @@ public final class MiloDaemonClient: @unchecked Sendable {
             c2sKey = nil
             s2cKey = nil
             sendSeq = 0
-            recvMaxSeq = 0
-            recvBitmap = 0
+            recvCryptoLock.withLock {
+                recvMaxSeq = 0
+                recvBitmap = 0
+            }
             safetyCode = nil
             resyncInFlight = false
+            resyncFailureCount = 0
+            pendingResyncTimer?.cancel()
+            pendingResyncTimer = nil
             let tm = clearChunkBuffersLocked()
             return (true, old, tm)
         }
@@ -2549,10 +2598,12 @@ public final class MiloDaemonClient: @unchecked Sendable {
             let clientPubKey: String
             let protocolName: String
             let clientNonce: String
+            let binaryFrames: Bool
             enum CodingKeys: String, CodingKey {
                 case clientPubKey
                 case protocolName = "protocol"
                 case clientNonce
+                case binaryFrames
             }
         }
         struct UpgradeResult: Decodable {
@@ -2567,7 +2618,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
         let pinnedPubKey: String? = lock.withLock { expectedHostPubKey }
         var upgraded = false
-        if let raw = try? await callRawRPC(method: "e2ee.upgrade", params: UpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce), timeoutSeconds: 2.5, on: task),
+        if let raw = try? await callRawRPC(method: "e2ee.upgrade", params: UpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce, binaryFrames: true), timeoutSeconds: 2.5, on: task),
            let env = try? JSONDecoder().decode(TypedRPCEnvelope<UpgradeResult>.self, from: raw),
            env.ok == true,
            let res = env.result,
@@ -2599,8 +2650,10 @@ public final class MiloDaemonClient: @unchecked Sendable {
                             self.s2cKey = derived.s2c
                             self.nkV2 = true
                             self.sendSeq = 0
-                            self.recvMaxSeq = 0
-                            self.recvBitmap = 0
+                            self.recvCryptoLock.withLock {
+                                self.recvMaxSeq = 0
+                                self.recvBitmap = 0
+                            }
                             self.safetyCode = sStr
                             upgraded = true
                         }
@@ -2669,10 +2722,10 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 switch message {
                 case .string(let txt):
                     if let d = txt.data(using: .utf8) {
-                        self.handleIncomingPayload(d)
+                        self.handleIncomingPayload(d, isBinaryMessage: false)
                     }
                 case .data(let d):
-                    self.handleIncomingPayload(d)
+                    self.handleIncomingPayload(d, isBinaryMessage: true)
                 @unknown default:
                     break
                 }
@@ -2699,10 +2752,15 @@ public final class MiloDaemonClient: @unchecked Sendable {
             c2sKey = nil
             s2cKey = nil
             sendSeq = 0
-            recvMaxSeq = 0
-            recvBitmap = 0
+            recvCryptoLock.withLock {
+                recvMaxSeq = 0
+                recvBitmap = 0
+            }
             safetyCode = nil
             resyncInFlight = false
+            resyncFailureCount = 0
+            pendingResyncTimer?.cancel()
+            pendingResyncTimer = nil
             cachedLoopbackAuthToken = nil
             cachedLoopbackAuthDir = nil
             let curAttempt = reconnectAttempt
@@ -2737,29 +2795,30 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
     }
 
-    private func handleIncomingPayload(_ raw: Data) {
+    private func handleIncomingPayload(_ raw: Data, isBinaryMessage: Bool = false) {
         var jsonData = raw
         let (isV2, s2c, v1Key, wsTaskOpt, wsURLOpt): (Bool, Data?, Data?, URLSessionWebSocketTask?, URL?) = lock.withLock {
             (nkV2, s2cKey, e2eeKey, task, activeWSURL)
         }
-        let decoder = JSONDecoder()
 
         if isV2, let s2c {
             let b64Data: Data?
-            // Fast path for canonical {"e2ee2":"<base64>"} wire envelope
-            if raw.count > 12,
+            if isBinaryMessage && raw.count >= 24 && raw.first != 0x7B {
+                // Direct raw binary NK-v2 frame (e.g. 0xBF zero-Base64 live browser JPEG frame!)
+                b64Data = raw
+            } else if raw.count > 12,
                raw.starts(with: [0x7B, 0x22, 0x65, 0x32, 0x65, 0x65, 0x32, 0x22, 0x3A, 0x22]),
                raw[raw.index(raw.endIndex, offsetBy: -2)] == 0x22,
                raw[raw.index(raw.endIndex, offsetBy: -1)] == 0x7D {
                 let slice = raw[raw.index(raw.startIndex, offsetBy: 10)..<raw.index(raw.endIndex, offsetBy: -2)]
                 b64Data = Data(base64Encoded: slice)
-            } else if let box = try? decoder.decode(E2EEBox.self, from: raw), let e2 = box.e2ee2 {
+            } else if let box = incomingDecodeLock.withLock({ try? incomingDecoder.decode(E2EEBox.self, from: raw) }), let e2 = box.e2ee2 {
                 b64Data = Data(base64Encoded: e2)
             } else {
                 b64Data = nil
             }
             if let pkt = b64Data {
-                let plainOpt: Data? = lock.withLock {
+                let plainOpt: Data? = recvCryptoLock.withLock {
                     var mx = self.recvMaxSeq
                     var bm = self.recvBitmap
                     let plain = NativeComputeKernel.openSessionCounter(key: s2c, direction: 2, maxSeq: &mx, bitmap: &bm, packet: pkt)
@@ -2770,6 +2829,27 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     return plain
                 }
                 if let plain = plainOpt {
+                    if plain.count > 5, plain[plain.startIndex] == 0xBF {
+                        let s0 = plain.startIndex
+                        let metaLen = (Int(plain[s0 + 1]) << 24) |
+                            (Int(plain[s0 + 2]) << 16) |
+                            (Int(plain[s0 + 3]) << 8) |
+                            Int(plain[s0 + 4])
+                        if metaLen > 0 && (5 + metaLen) < plain.count {
+                            let metaSlice = plain.subdata(in: (s0 + 5)..<(s0 + 5 + metaLen))
+                            let jpegSlice = plain.subdata(in: (s0 + 5 + metaLen)..<plain.endIndex)
+                            if var bf = incomingDecodeLock.withLock({ try? incomingDecoder.decode(WireBrowserFrameEvent.self, from: metaSlice) }) {
+                                bf.rawJpegData = jpegSlice
+                                let listeners: [@Sendable (WireBrowserFrameEvent) -> Void] = lock.withLock {
+                                    Array(browserFrameListeners.values)
+                                }
+                                for cb in listeners {
+                                    cb(bf)
+                                }
+                            }
+                        }
+                        return
+                    }
                     jsonData = plain
                 } else {
                     // Fail-closed: bad AEAD tag or replay attack tears down socket immediately.
@@ -2796,7 +2876,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                raw[raw.index(raw.endIndex, offsetBy: -1)] == 0x7D {
                 let slice = raw[raw.index(raw.startIndex, offsetBy: 9)..<raw.index(raw.endIndex, offsetBy: -2)]
                 b64Data = Data(base64Encoded: slice)
-            } else if let box = try? decoder.decode(E2EEBox.self, from: raw), let e1 = box.e2ee {
+            } else if let box = incomingDecodeLock.withLock({ try? incomingDecoder.decode(E2EEBox.self, from: raw) }), let e1 = box.e2ee {
                 b64Data = Data(base64Encoded: e1)
             } else {
                 b64Data = nil
@@ -2817,23 +2897,67 @@ public final class MiloDaemonClient: @unchecked Sendable {
     }
 
     private func triggerSnapshotResync() {
-        let shouldLaunch: Bool = lock.withLock {
-            guard connected, !resyncInFlight else { return false }
-            resyncInFlight = true
-            return true
+        let action: (fireNow: Bool, targetTask: URLSessionWebSocketTask?) = lock.withLock {
+            guard connected, let activeTask = task else { return (false, nil) }
+            let elapsed = Date().timeIntervalSince(lastResyncAt)
+            if !resyncInFlight && elapsed >= 1.2 {
+                resyncInFlight = true
+                lastResyncAt = Date()
+                pendingResyncTimer?.cancel()
+                pendingResyncTimer = nil
+                return (true, activeTask)
+            }
+            if pendingResyncTimer == nil {
+                let remaining = max(250, Int((1.25 - elapsed) * 1000))
+                let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+                timer.schedule(deadline: .now() + .milliseconds(remaining))
+                timer.setEventHandler { [weak self] in
+                    self?.lock.withLock { self?.pendingResyncTimer = nil }
+                    self?.triggerSnapshotResync()
+                }
+                pendingResyncTimer = timer
+                timer.resume()
+            }
+            return (false, nil)
         }
-        guard shouldLaunch else { return }
+        guard action.fireNow, let targetTask = action.targetTask else { return }
         Task.detached { [weak self] in
             guard let self else { return }
-            defer { self.lock.withLock { self.resyncInFlight = false } }
             struct ResyncHello: Encodable, Sendable { let lastRev: UInt64 }
-            // receiveLoop applies the returned sync.snapshot frame once inside handleDecodedEnvelope.
-            _ = try? await self.callRawRPC(method: "hello", params: ResyncHello(lastRev: 0), timeoutSeconds: 5.0)
+            var succeeded = false
+            do {
+                // receiveLoop applies the returned sync.snapshot frame once inside handleDecodedEnvelope.
+                _ = try await self.callRawRPC(method: "hello", params: ResyncHello(lastRev: 0), timeoutSeconds: 10.0, on: targetTask)
+                succeeded = true
+            } catch {
+                succeeded = false
+            }
+            let nextAction: (retry: Bool, forceDisconnectURL: URL?) = self.lock.withLock {
+                self.resyncInFlight = false
+                guard self.connected, self.task === targetTask else {
+                    return (false, nil)
+                }
+                if succeeded {
+                    self.resyncFailureCount = 0
+                    return (false, nil)
+                }
+                self.resyncFailureCount += 1
+                if self.resyncFailureCount >= 3 {
+                    return (false, self.activeWSURL)
+                }
+                return (true, nil)
+            }
+            if let url = nextAction.forceDisconnectURL {
+                targetTask.cancel(with: .policyViolation, reason: nil)
+                self.handleDisconnect(wsTask: targetTask, url: url)
+            } else if nextAction.retry {
+                self.triggerSnapshotResync()
+            }
         }
     }
 
     internal func handleDecodedEnvelope(rawData: Data) {
-        guard let env = try? JSONDecoder().decode(IncomingFrameEnvelope.self, from: rawData) else {
+        guard let env = incomingDecodeLock.withLock({ try? incomingDecoder.decode(IncomingFrameEnvelope.self, from: rawData) }) else {
             return
         }
         let pendingCb: (@Sendable (Result<Data, Error>) -> Void)?
@@ -2846,6 +2970,9 @@ public final class MiloDaemonClient: @unchecked Sendable {
             pendingCb?(.success(rawData))
         }
 
+        let ordered = env.type?.hasPrefix("sync.") == true || env.type == "notify"
+        if ordered { inboundEmitLock.lock() }
+        defer { if ordered { inboundEmitLock.unlock() } }
         switch env.type {
         case "sync.snapshot":
             let dropTm: DispatchSourceTimer? = lock.withLock {
@@ -2853,14 +2980,18 @@ public final class MiloDaemonClient: @unchecked Sendable {
             }
             dropTm?.cancel()
             if let snap = env.snapshot {
-                let (wasConnected, snapCb, connCb): (Bool, (@Sendable (WireWorkspaceSnapshot) -> Void)?, (@Sendable (Bool, WireHostInfo?) -> Void)?) = lock.withLock {
+                let (wasConnected, snapCb, connCb, resyncTm): (Bool, (@Sendable (WireWorkspaceSnapshot) -> Void)?, (@Sendable (Bool, WireHostInfo?) -> Void)?, DispatchSourceTimer?) = lock.withLock {
                     lastRev = snap.rev
                     hostInfoCache = snap.hostInfo
                     reconnectAttempt = 0
+                    resyncFailureCount = 0
+                    let rtm = pendingResyncTimer
+                    pendingResyncTimer = nil
                     let was = connected
                     connected = true
-                    return (was, onSnapshotHandler, onConnectionChangedHandler)
+                    return (was, onSnapshotHandler, onConnectionChangedHandler, rtm)
                 }
+                resyncTm?.cancel()
                 snapCb?(snap)
                 if !wasConnected {
                     connCb?(true, snap.hostInfo)
@@ -2868,53 +2999,72 @@ public final class MiloDaemonClient: @unchecked Sendable {
             }
         case "sync.delta":
             if let delta = env.delta {
-                if delta.kind == "thinkingChunk",
+                let isAppendOnly = (delta.textReplace == nil)
+                if isAppendOnly && delta.kind == "thinkingChunk",
                    let sid = delta.sessionId,
                    let mid = delta.messageId,
                    let appendText = delta.textAppend,
                    !appendText.isEmpty {
                     let key = SessionChunkKey(sessionId: sid, messageId: mid)
-                    let (gapDetected, stale): (Bool, Bool) = lock.withLock {
+                    let (gapDetected, stale, immediate, batchCb, singleCb): (
+                        Bool,
+                        Bool,
+                        [WireDeltaPatch],
+                        (@Sendable ([WireDeltaPatch]) -> Void)?,
+                        (@Sendable (WireDeltaPatch) -> Void)?
+                    ) = lock.withLock {
                         if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
-                            return (false, true)
+                            return (false, true, [], nil, nil)
                         }
-                        let gap = lastRev > 0 && delta.rev > lastRev + 1
+                        if lastRev > 0 && delta.rev > lastRev && (delta.rev - lastRev) > 1 {
+                            return (true, false, [], nil, nil)
+                        }
                         if delta.rev > lastRev { lastRev = delta.rev }
                         if sessionThinkingChunks[key] == nil {
                             sessionThinkingOrder.append(key)
                         }
                         sessionThinkingChunks[key, default: ""] += appendText
-                        scheduleChunkFlushLocked()
-                        return (gap, false)
+                        let (patches, bcb, scb) = scheduleOrFlushLeadingChunkLocked()
+                        return (false, false, patches, bcb, scb)
                     }
                     if stale { return }
+                    emitDeltas(immediate, batchCb: batchCb, singleCb: singleCb)
                     if gapDetected { triggerSnapshotResync() }
                     return
                 }
-                if delta.kind == "messageChunk",
+                if isAppendOnly && delta.kind == "messageChunk",
                    let sid = delta.sessionId,
                    let mid = delta.messageId,
                    let appendText = delta.textAppend,
                    !appendText.isEmpty {
                     let key = SessionChunkKey(sessionId: sid, messageId: mid)
-                    let (gapDetected, stale): (Bool, Bool) = lock.withLock {
+                    let (gapDetected, stale, immediate, batchCb, singleCb): (
+                        Bool,
+                        Bool,
+                        [WireDeltaPatch],
+                        (@Sendable ([WireDeltaPatch]) -> Void)?,
+                        (@Sendable (WireDeltaPatch) -> Void)?
+                    ) = lock.withLock {
                         if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
-                            return (false, true)
+                            return (false, true, [], nil, nil)
                         }
-                        let gap = lastRev > 0 && delta.rev > lastRev + 1
+                        if lastRev > 0 && delta.rev > lastRev && (delta.rev - lastRev) > 1 {
+                            return (true, false, [], nil, nil)
+                        }
                         if delta.rev > lastRev { lastRev = delta.rev }
                         if sessionMessageChunks[key] == nil {
                             sessionMessageOrder.append(key)
                         }
                         sessionMessageChunks[key, default: ""] += appendText
-                        scheduleChunkFlushLocked()
-                        return (gap, false)
+                        let (patches, bcb, scb) = scheduleOrFlushLeadingChunkLocked()
+                        return (false, false, patches, bcb, scb)
                     }
                     if stale { return }
+                    emitDeltas(immediate, batchCb: batchCb, singleCb: singleCb)
                     if gapDetected { triggerSnapshotResync() }
                     return
                 }
-                if delta.kind == "botThinkingChunk",
+                if isAppendOnly && delta.kind == "botThinkingChunk",
                    let cid = delta.botConvId,
                    let bid = delta.bubbleId,
                    let appendText = delta.textAppend,
@@ -2925,24 +3075,33 @@ public final class MiloDaemonClient: @unchecked Sendable {
                         sideChatId: delta.sideChatId ?? "",
                         bubbleId: bid
                     )
-                    let (gapDetected, stale): (Bool, Bool) = lock.withLock {
+                    let (gapDetected, stale, immediate, batchCb, singleCb): (
+                        Bool,
+                        Bool,
+                        [WireDeltaPatch],
+                        (@Sendable ([WireDeltaPatch]) -> Void)?,
+                        (@Sendable (WireDeltaPatch) -> Void)?
+                    ) = lock.withLock {
                         if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
-                            return (false, true)
+                            return (false, true, [], nil, nil)
                         }
-                        let gap = lastRev > 0 && delta.rev > lastRev + 1
+                        if lastRev > 0 && delta.rev > lastRev && (delta.rev - lastRev) > 1 {
+                            return (true, false, [], nil, nil)
+                        }
                         if delta.rev > lastRev { lastRev = delta.rev }
                         if botThinkingChunks[key] == nil {
                             botThinkingOrder.append(key)
                         }
                         botThinkingChunks[key, default: ""] += appendText
-                        scheduleChunkFlushLocked()
-                        return (gap, false)
+                        let (patches, bcb, scb) = scheduleOrFlushLeadingChunkLocked()
+                        return (false, false, patches, bcb, scb)
                     }
                     if stale { return }
+                    emitDeltas(immediate, batchCb: batchCb, singleCb: singleCb)
                     if gapDetected { triggerSnapshotResync() }
                     return
                 }
-                if delta.kind == "botBubbleChunk",
+                if isAppendOnly && delta.kind == "botBubbleChunk",
                    let cid = delta.botConvId,
                    let bid = delta.bubbleId,
                    let appendText = delta.textAppend,
@@ -2953,20 +3112,29 @@ public final class MiloDaemonClient: @unchecked Sendable {
                         sideChatId: delta.sideChatId ?? "",
                         bubbleId: bid
                     )
-                    let (gapDetected, stale): (Bool, Bool) = lock.withLock {
+                    let (gapDetected, stale, immediate, batchCb, singleCb): (
+                        Bool,
+                        Bool,
+                        [WireDeltaPatch],
+                        (@Sendable ([WireDeltaPatch]) -> Void)?,
+                        (@Sendable (WireDeltaPatch) -> Void)?
+                    ) = lock.withLock {
                         if delta.rev > 0 && lastRev > 0 && delta.rev <= lastRev {
-                            return (false, true)
+                            return (false, true, [], nil, nil)
                         }
-                        let gap = lastRev > 0 && delta.rev > lastRev + 1
+                        if lastRev > 0 && delta.rev > lastRev && (delta.rev - lastRev) > 1 {
+                            return (true, false, [], nil, nil)
+                        }
                         if delta.rev > lastRev { lastRev = delta.rev }
                         if botBubbleChunks[key] == nil {
                             botBubbleOrder.append(key)
                         }
                         botBubbleChunks[key, default: ""] += appendText
-                        scheduleChunkFlushLocked()
-                        return (gap, false)
+                        let (patches, bcb, scb) = scheduleOrFlushLeadingChunkLocked()
+                        return (false, false, patches, bcb, scb)
                     }
                     if stale { return }
+                    emitDeltas(immediate, batchCb: batchCb, singleCb: singleCb)
                     if gapDetected { triggerSnapshotResync() }
                     return
                 }
@@ -2982,13 +3150,17 @@ public final class MiloDaemonClient: @unchecked Sendable {
                         return ([], nil, nil, false, nil)
                     }
                     var (drained, tm) = drainChunkBuffersLocked()
-                    let gap = lastRev > 0 && delta.rev > lastRev + 1
+                    if lastRev > 0 && delta.rev > lastRev && (delta.rev - lastRev) > 1 {
+                        return (drained, onDeltaBatchHandler, onDeltaHandler, true, tm)
+                    }
                     if delta.rev > lastRev { lastRev = delta.rev }
                     drained.append(delta)
-                    return (drained, onDeltaBatchHandler, onDeltaHandler, gap, tm)
+                    return (drained, onDeltaBatchHandler, onDeltaHandler, false, tm)
                 }
                 timer?.cancel()
-                emitDeltas(patches, batchCb: batchCb, singleCb: singleCb)
+                if !patches.isEmpty {
+                    emitDeltas(patches, batchCb: batchCb, singleCb: singleCb)
+                }
                 if gapDetected { triggerSnapshotResync() }
             }
         case "sync.delta_batch":
@@ -3013,7 +3185,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     if d.rev > 0 && lastRev > 0 && d.rev <= lastRev {
                         continue
                     }
-                    if lastRev > 0 && d.rev > lastRev + 1 {
+                    if lastRev > 0 && d.rev > lastRev && (d.rev - lastRev) > 1 {
                         gap = true
                         break
                     }
@@ -3232,8 +3404,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
             let height: Int
             let controlMode: String
             let transportHint: String
+            let binaryFrames: Bool
         }
         let cleanUrl = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        let activeHost = (lock.withLock { activeWSURL?.host } ?? "").lowercased()
+        let isLocal = activeHost == "127.0.0.1" || activeHost == "localhost" || activeHost == "::1"
         return await callRPCOutcome(
             method: "browser.takeover.attach",
             params: Params(
@@ -3244,7 +3419,8 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 width: width,
                 height: height,
                 controlMode: controlMode,
-                transportHint: "fast"
+                transportHint: isLocal ? "lan" : "fast",
+                binaryFrames: true
             ),
             as: WireBrowserTakeoverState.self,
             timeoutSeconds: 18.0
@@ -3260,6 +3436,34 @@ public final class MiloDaemonClient: @unchecked Sendable {
         guard seq > 0 else { return }
         struct Params: Encodable, Sendable { let sessionId: String; let seq: UInt64 }
         sendTransientRPC(method: "browser.takeover.ack", params: Params(sessionId: sessionId, seq: seq))
+    }
+
+    public func sendBrowserTakeoverInputTransient(
+        sessionId: String,
+        action: String,
+        x: Double? = nil,
+        y: Double? = nil,
+        deltaX: Double? = nil,
+        deltaY: Double? = nil,
+        text: String? = nil,
+        key: String? = nil,
+        url: String? = nil
+    ) {
+        struct Params: Encodable, Sendable {
+            let sessionId: String
+            let action: String
+            let x: Double?
+            let y: Double?
+            let deltaX: Double?
+            let deltaY: Double?
+            let text: String?
+            let key: String?
+            let url: String?
+        }
+        sendTransientRPC(
+            method: "browser.takeover.input",
+            params: Params(sessionId: sessionId, action: action, x: x, y: y, deltaX: deltaX, deltaY: deltaY, text: text, key: key, url: url)
+        )
     }
 
     public func sendBrowserTakeoverInput(
@@ -3547,6 +3751,110 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
     }
 
+    public struct EmbeddedTailscaleStatusPayload: Decodable, Sendable, Equatable {
+        public let enabled: Bool
+        public let running: Bool
+        public let backendState: String
+        public let selfIp: String
+        public let dnsName: String
+        public let tailnetName: String
+        public let loginName: String
+        public let hostname: String
+        public let controlUrl: String
+        public let authUrl: String
+        public let endpoints: [String]
+        public let error: String
+
+        enum CodingKeys: String, CodingKey {
+            case enabled, running, backendState, selfIp, dnsName, tailnetName, loginName, hostname, controlUrl, authUrl, endpoints, error
+        }
+
+        public init(
+            enabled: Bool = false,
+            running: Bool = false,
+            backendState: String = "Stopped",
+            selfIp: String = "",
+            dnsName: String = "",
+            tailnetName: String = "",
+            loginName: String = "",
+            hostname: String = "",
+            controlUrl: String = "",
+            authUrl: String = "",
+            endpoints: [String] = [],
+            error: String = ""
+        ) {
+            self.enabled = enabled
+            self.running = running
+            self.backendState = backendState
+            self.selfIp = selfIp
+            self.dnsName = dnsName
+            self.tailnetName = tailnetName
+            self.loginName = loginName
+            self.hostname = hostname
+            self.controlUrl = controlUrl
+            self.authUrl = authUrl
+            self.endpoints = endpoints
+            self.error = error
+        }
+
+        public init(from decoder: Decoder) throws {
+            let c = try decoder.container(keyedBy: CodingKeys.self)
+            enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? false
+            running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+            backendState = try c.decodeIfPresent(String.self, forKey: .backendState) ?? "Stopped"
+            selfIp = try c.decodeIfPresent(String.self, forKey: .selfIp) ?? ""
+            dnsName = try c.decodeIfPresent(String.self, forKey: .dnsName) ?? ""
+            tailnetName = try c.decodeIfPresent(String.self, forKey: .tailnetName) ?? ""
+            loginName = try c.decodeIfPresent(String.self, forKey: .loginName) ?? ""
+            hostname = try c.decodeIfPresent(String.self, forKey: .hostname) ?? ""
+            controlUrl = try c.decodeIfPresent(String.self, forKey: .controlUrl) ?? ""
+            authUrl = try c.decodeIfPresent(String.self, forKey: .authUrl) ?? ""
+            endpoints = try c.decodeIfPresent([String].self, forKey: .endpoints) ?? []
+            error = try c.decodeIfPresent(String.self, forKey: .error) ?? ""
+        }
+    }
+
+    public func fetchEmbeddedTailscaleStatus() async -> EmbeddedTailscaleStatusPayload? {
+        struct EmptyParams: Encodable, Sendable {}
+        struct Res: Decodable, Sendable {
+            let embedded: EmbeddedTailscaleStatusPayload?
+        }
+        return await decodeRPCResult(method: "tailscale.status", params: EmptyParams(), as: Res.self, timeoutSeconds: 6.0)?.embedded
+    }
+
+    public func startEmbeddedTailscale(
+        controlUrl: String = "",
+        authKey: String = "",
+        hostname: String = "",
+        interactive: Bool = true
+    ) async -> (ok: Bool, status: EmbeddedTailscaleStatusPayload?, error: String) {
+        struct Params: Encodable, Sendable {
+            let controlUrl: String
+            let authKey: String
+            let hostname: String
+            let interactive: Bool
+        }
+        let p = Params(controlUrl: controlUrl, authKey: authKey, hostname: hostname, interactive: interactive)
+        switch await callRPCOutcome(method: "tailscale.start", params: p, as: EmbeddedTailscaleStatusPayload.self, timeoutSeconds: 12.0) {
+        case .success(let st):
+            return (true, st, st.error)
+        case .rpcError(let err, let st):
+            return (false, st, err.isEmpty ? (st?.error ?? L("启动失败", "Failed to start")) : err)
+        case .disconnected:
+            return (false, nil, L("守护进程未连接", "Daemon disconnected"))
+        }
+    }
+
+    public func stopEmbeddedTailscale() async -> EmbeddedTailscaleStatusPayload? {
+        struct EmptyParams: Encodable, Sendable {}
+        return await decodeRPCResult(method: "tailscale.stop", params: EmptyParams(), as: EmbeddedTailscaleStatusPayload.self, timeoutSeconds: 6.0)
+    }
+
+    public func logoutEmbeddedTailscale() async -> EmbeddedTailscaleStatusPayload? {
+        struct EmptyParams: Encodable, Sendable {}
+        return await decodeRPCResult(method: "tailscale.logout", params: EmptyParams(), as: EmbeddedTailscaleStatusPayload.self, timeoutSeconds: 8.0)
+    }
+
     public static let maxAttachmentBytes: Int64 = 512 * 1024 * 1024
 
     public struct UploadedAttachmentResult: Sendable {
@@ -3757,6 +4065,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
         )
     }
 
+    // A read may be short. Never commit an empty or oversized chunk after a file changes.
+    static func validUploadRead(count: Int, offset: Int64, total: Int64) -> Bool {
+        count > 0 && offset >= 0 && offset < total && Int64(count) <= total - offset
+    }
+
     private func uploadAttachmentViaWSChunks(
         fileURL: URL,
         name: String,
@@ -3793,7 +4106,9 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 cancelAttachmentUpload(uploadID: uploadID)
                 return .cancelled
             }
-            guard let chunk = Self.readFileChunk(url: fileURL, offset: offset, maxLength: chunkSize) else {
+            guard let chunk = Self.readFileChunk(url: fileURL, offset: offset, maxLength: chunkSize),
+                  Self.validUploadRead(count: chunk.count, offset: offset, total: fileSize) else {
+                cancelAttachmentUpload(uploadID: uploadID)
                 return .failure(L("读取本地文件失败", "Failed to read local file"))
             }
             let eof = (offset + Int64(chunk.count)) >= fileSize
@@ -3833,9 +4148,6 @@ public final class MiloDaemonClient: @unchecked Sendable {
                         sizeBytes: res.sizeBytes ?? fileSize,
                         mimeType: res.mimeType ?? ""
                     ))
-                }
-                if chunk.isEmpty {
-                    return .failure(L("读取文件意外结束", "Unexpected EOF while reading file"))
                 }
             }
         }
@@ -4525,6 +4837,69 @@ public final class MiloDaemonClient: @unchecked Sendable {
             return (code, r?.body ?? "", r?.elapsedMs ?? 0, err)
         case .disconnected:
             return nil
+        }
+    }
+
+    func changeChatQueue(sessionId: String, promptId: String, promote: Bool) async -> Bool {
+        struct Params: Encodable, Sendable { let sessionId: String; let promptId: String }
+        struct Result: Decodable { let promoted: Bool?; let removed: Bool? }
+        let outcome = await callRPCOutcome(
+            method: promote ? "chat.queuePromoteSteer" : "chat.queueRemove",
+            params: Params(sessionId: sessionId, promptId: promptId),
+            as: Result.self,
+            timeoutSeconds: 15
+        )
+        guard case .success(let result) = outcome else { return false }
+        return (promote ? result.promoted : result.removed) == true
+    }
+
+    public func editResendChat(
+        sessionId: String,
+        userMessageId: String,
+        newText: String,
+        newUserMessageId: String,
+        assistantMessageId: String,
+        attachments: [ComposerAttachment] = []
+    ) async -> Bool {
+        struct Params: Encodable, Sendable {
+            let sessionId: String
+            let userMessageId: String
+            let newText: String
+            let newUserMessageId: String
+            let assistantMessageId: String
+            let attachments: [WireAttachment]
+        }
+        struct Result: Decodable { let assistantMessageId: String }
+        let outcome = await callRPCOutcome(method: "chat.editResend", params: Params(
+            sessionId: sessionId,
+            userMessageId: userMessageId,
+            newText: newText,
+            newUserMessageId: newUserMessageId,
+            assistantMessageId: assistantMessageId,
+            attachments: attachments.map(WireAttachment.fromDomain)
+        ), as: Result.self, timeoutSeconds: 15)
+        guard case .success(let result) = outcome else { return false }
+        return result.assistantMessageId == assistantMessageId
+    }
+
+    public func regenerateChat(sessionId: String, assistantMessageId: String) async -> (ok: Bool, error: String?) {
+        struct Params: Encodable, Sendable {
+            let sessionId: String
+            let assistantMessageId: String
+        }
+        struct Res: Decodable { let assistantMessageId: String? }
+        switch await callRPCOutcome(
+            method: "chat.regenerate",
+            params: Params(sessionId: sessionId, assistantMessageId: assistantMessageId),
+            as: Res.self,
+            timeoutSeconds: 15.0
+        ) {
+        case .success:
+            return (true, nil)
+        case .rpcError(let err, _):
+            return (false, err)
+        case .disconnected(let err):
+            return (false, err)
         }
     }
 

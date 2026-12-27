@@ -13,6 +13,7 @@ import android.graphics.Matrix
 import android.graphics.Outline
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.RuntimeShader
 import android.graphics.Shader
@@ -54,9 +55,12 @@ import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.AttachmentMediaPreview
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.ComposerMiddleTriggerHost
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.EmptyChatGreeting
 import com.nexusai.app.core.GreetingTimeSlot
 import com.nexusai.app.core.HapticsEngine
+import com.nexusai.app.core.installComposerPressFeedback
+import com.nexusai.app.core.setMiloLongClickListener
 import com.nexusai.app.core.L
 import com.nexusai.app.core.LiquidGlassFrameLayout
 import com.nexusai.app.core.LiquidGlassLinearLayout
@@ -73,6 +77,7 @@ import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.core.TurnHapticOrchestrator
 import com.nexusai.app.core.TurnHapticSnapshot
 import com.nexusai.app.core.applyLiquidGlass
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applyReadableBodyStyle
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.buildSmoothEdgeFadeStops
@@ -89,6 +94,7 @@ import com.nexusai.app.core.smootherStep01
 import com.nexusai.app.model.ApprovalDecision
 import com.nexusai.app.model.AttachmentKind
 import com.nexusai.app.model.BotProcessStep
+import com.nexusai.app.model.BotQueuedPrompt
 import com.nexusai.app.model.ChatFontScale
 import com.nexusai.app.model.ChatMessage
 import com.nexusai.app.model.ChatSession
@@ -181,6 +187,7 @@ internal fun computeTraceHeaderPresentation(
             ""
         }
         when {
+            steps.size > 1 && steps.all(::isSuccessfulRead) -> stepSummary
             thinkingRaw.isNotEmpty() && stepSummary.isNotEmpty() -> "${L("已思考", "Thought")} · $stepSummary"
             thinkingRaw.isNotEmpty() -> L("已思考", "Thought")
             stepSummary.isNotEmpty() -> stepSummary
@@ -239,13 +246,16 @@ internal fun isAssistantErrorText(msgText: String): Boolean {
         trimmed.startsWith("执行异常：") ||
         trimmed.startsWith("直连调用失败：") ||
         trimmed.startsWith("直连失败：") ||
+        trimmed.startsWith("直连 API 请求失败：") ||
+        trimmed.startsWith("Direct API request failed:") ||
         trimmed.startsWith("子代理输出异常：") ||
         trimmed.startsWith("⚠️ ")
 }
 
 internal fun isAssistantInterruptedText(msgText: String): Boolean {
     val trimmed = msgText.trim()
-    return trimmed == "_（已停止生成）_" || trimmed == "_（已中断生成）_"
+    return trimmed == "_（已停止生成）_" || trimmed == "_（已中断生成）_" ||
+        trimmed == "_(Generation stopped)_" || trimmed == "_(Interrupted)_"
 }
 
 internal fun stableStepHapticKey(step: BotProcessStep): String {
@@ -325,7 +335,9 @@ class SessionTabView(
     private var lastBoundChatSessionId: String? = null
     private var lastBoundMessageCount: Int = -1
     private var lastBoundMessageSeq: Int = -1
+    private var lastBoundRenderRevision: Long = -1L
     private var lastBoundIsRunning: Boolean = false
+    private var lastBoundReadOnly: Boolean = false
     private var lastBoundIsDark: Boolean? = null
     private var lastBoundIsEnglish: Boolean = MiloL10n.isEnglish
     private var lastBoundFontScale: ChatFontScale = AppStore.chatFontScale
@@ -375,7 +387,7 @@ class SessionTabView(
         },
         canEmit = {
             val activeHere = if (isPushedWorkspace) AppStore.isPushedSubPageActive else !AppStore.isPushedSubPageActive
-            isAttachedToWindow && isShown && activeHere
+            isAttachedToWindow && isShown && hasWindowFocus() && activeHere
         },
         onEmit = { cue ->
             HapticsEngine.playTurnCue(recyclerView, cue)
@@ -414,7 +426,211 @@ class SessionTabView(
         return if (asstView != null) lm.getDecoratedTop(asstView) else null
     }
 
+    private var sendStageUserMsgId: String? = null
+    private var sendStageSpacerPx: Int = 0
+    private var needsSendStageGlide: Boolean = false
+    private var sendStageGlideScheduled: Boolean = false
+    private var sendStageGlideStartNs: Long = 0L
+    private var sendStageGlideTotalDy: Int = 0
+    private var sendStageGlideAppliedDy: Int = 0
+    private val sendStageGlideCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            sendStageGlideScheduled = false
+            if (!isAttachedToWindow || isFrozenForExit || userDetachedFromBottomDuringStream || sendStageUserMsgId == null) {
+                return
+            }
+            if (sendStageGlideStartNs == 0L) {
+                sendStageGlideStartNs = frameTimeNanos
+            }
+            val elapsedMs = (frameTimeNanos - sendStageGlideStartNs) / 1_000_000f
+            val rawT = (elapsedMs / 320f).coerceIn(0f, 1f)
+            val inv = 1f - rawT
+            val eased = 1f - inv * inv * inv
+            val targetApplied = kotlin.math.round(sendStageGlideTotalDy * eased).toInt()
+            val stepDy = targetApplied - sendStageGlideAppliedDy
+            if (stepDy != 0) {
+                recyclerView.scrollBy(0, stepDy)
+                sendStageGlideAppliedDy = targetApplied
+            }
+            syncTopScrimScrollAlpha()
+            updateScrollToBottomBtnVisibility()
+            if (rawT < 1f && sendStageGlideAppliedDy != sendStageGlideTotalDy) {
+                scheduleSendStageGlideFrame()
+            } else {
+                sendStageGlideStartNs = 0L
+                sendStageGlideTotalDy = 0
+                sendStageGlideAppliedDy = 0
+            }
+        }
+    }
+
+    private fun scheduleSendStageGlideFrame() {
+        if (sendStageGlideScheduled || !isAttachedToWindow) return
+        sendStageGlideScheduled = true
+        Choreographer.getInstance().postFrameCallback(sendStageGlideCallback)
+    }
+
+    private fun stopSendStageGlide() {
+        if (sendStageGlideScheduled) {
+            sendStageGlideScheduled = false
+            Choreographer.getInstance().removeFrameCallback(sendStageGlideCallback)
+        }
+        sendStageGlideStartNs = 0L
+        sendStageGlideTotalDy = 0
+        sendStageGlideAppliedDy = 0
+    }
+
+    private fun armChatSendStage(userMessageId: String?) {
+        if (userMessageId.isNullOrEmpty()) return
+        stopSendStageGlide()
+        sendStageUserMsgId = userMessageId
+        needsSendStageGlide = true
+        userDetachedFromBottomDuringStream = false
+        cancelBottomPinLatch()
+        recyclerView.post {
+            if (isAttachedToWindow && !isFrozenForExit && sendStageUserMsgId == userMessageId) {
+                syncChatSendStage(allowGlide = true)
+            }
+        }
+    }
+
+    private var postLayoutSendStagePending: Boolean = false
+    private var postLayoutScrollBtnPending: Boolean = false
+    private var postLayoutChatUiSyncScheduled: Boolean = false
+    private val postLayoutChatUiSyncRunnable = Runnable {
+        val runSendStage = postLayoutSendStagePending
+        val runScrollBtn = postLayoutScrollBtnPending
+        postLayoutSendStagePending = false
+        postLayoutScrollBtnPending = false
+        postLayoutChatUiSyncScheduled = false
+        if (!isAttachedToWindow || isFrozenForExit) return@Runnable
+        if (runSendStage && sendStageUserMsgId != null && !userDetachedFromBottomDuringStream) {
+            syncChatSendStage(allowGlide = needsSendStageGlide)
+        }
+        if (runScrollBtn) {
+            updateScrollToBottomBtnVisibility()
+        }
+    }
+
+    private fun schedulePostLayoutChatUiSync(syncSendStage: Boolean = false, syncScrollBtn: Boolean = false) {
+        if (syncSendStage) postLayoutSendStagePending = true
+        if (syncScrollBtn) postLayoutScrollBtnPending = true
+        if (postLayoutChatUiSyncScheduled) return
+        postLayoutChatUiSyncScheduled = true
+        recyclerView.post(postLayoutChatUiSyncRunnable)
+    }
+
+    private fun invalidateSendStageDecorationsSafely() {
+        if (recyclerView.isInLayout || recyclerView.isComputingLayout) {
+            recyclerView.post {
+                if (isAttachedToWindow && !isFrozenForExit) {
+                    recyclerView.invalidateItemDecorations()
+                }
+            }
+        } else {
+            recyclerView.invalidateItemDecorations()
+        }
+    }
+
+    private fun clearChatSendStage() {
+        stopSendStageGlide()
+        sendStageUserMsgId = null
+        needsSendStageGlide = false
+        if (sendStageSpacerPx != 0) {
+            sendStageSpacerPx = 0
+            invalidateSendStageDecorationsSafely()
+        }
+    }
+
+    private fun syncChatSendStage(allowGlide: Boolean) {
+        val stageId = sendStageUserMsgId ?: return
+        if (recyclerView.visibility != View.VISIBLE || recyclerView.height <= 0) return
+        val userIdx = messagesAdapter.indexOfMessage(stageId)
+        if (userIdx < 0) {
+            clearChatSendStage()
+            return
+        }
+        val lm = recyclerView.layoutManager as? LinearLayoutManager ?: return
+        val topAnchorLimit = recyclerView.paddingTop + dp(12f)
+        val usableH = (recyclerView.height - topAnchorLimit - recyclerView.paddingBottom).coerceAtLeast(0)
+        if (usableH <= 0) return
+
+        val userView = lm.findViewByPosition(userIdx)
+        if (userView == null) {
+            val provisionalSpacer = (usableH - dp(72f)).coerceAtLeast(0)
+            if (sendStageSpacerPx != provisionalSpacer) {
+                sendStageSpacerPx = provisionalSpacer
+                invalidateSendStageDecorationsSafely()
+            }
+            if (allowGlide && needsSendStageGlide) {
+                lm.scrollToPositionWithOffset(userIdx, dp(12f))
+                recyclerView.post {
+                    if (isAttachedToWindow && sendStageUserMsgId == stageId) {
+                        syncChatSendStage(allowGlide = true)
+                    }
+                }
+            }
+            return
+        }
+
+        val userH = lm.getDecoratedMeasuredHeight(userView)
+        val lastIdx = messagesAdapter.itemCount - 1
+        val lastView = lm.findViewByPosition(lastIdx)
+        val activeTurnH = if (lastView != null) {
+            val rawBottom = lm.getDecoratedBottom(lastView) - sendStageSpacerPx
+            (rawBottom - lm.getDecoratedTop(userView)).coerceAtLeast(userH)
+        } else {
+            // Tail already extends past the viewport bottom -> zero trailing spacer needed
+            usableH + 1
+        }
+        val nextSpacer = ChatScrollMath.computeSendStageSpacerPx(
+            usableViewportHeightPx = usableH,
+            activeTurnHeightPx = activeTurnH,
+            userBubbleHeightPx = userH,
+            longPromptContextPeekPx = dp(96f),
+        )
+        val spacerChanged = kotlin.math.abs(nextSpacer - sendStageSpacerPx) > 1
+        if (spacerChanged) {
+            sendStageSpacerPx = nextSpacer
+            invalidateSendStageDecorationsSafely()
+        }
+
+        if (allowGlide && needsSendStageGlide && !userDetachedFromBottomDuringStream) {
+            if (spacerChanged) {
+                // Let RecyclerView commit the new trailing decoration offset on this layout pass,
+                // then glide smoothly at 120Hz without hitting an early clamp.
+                recyclerView.post {
+                    if (isAttachedToWindow && sendStageUserMsgId == stageId && needsSendStageGlide) {
+                        syncChatSendStage(allowGlide = true)
+                    }
+                }
+                return
+            }
+            needsSendStageGlide = false
+            val targetDecoratedTop = ChatScrollMath.computeSendStageTargetDecoratedTopPx(
+                userBubbleHeightPx = userH,
+                topAnchorLimitPx = topAnchorLimit,
+                usableViewportHeightPx = usableH,
+                longPromptContextPeekPx = dp(96f),
+            )
+            val deltaY = lm.getDecoratedTop(userView) - targetDecoratedTop
+            if (deltaY > 1) {
+                if (!ValueAnimator.areAnimatorsEnabled()) {
+                    recyclerView.scrollBy(0, deltaY)
+                } else {
+                    stopSendStageGlide()
+                    DisplayRefreshRateHelper.applyHighFrameRate(recyclerView)
+                    sendStageGlideTotalDy = deltaY
+                    sendStageGlideAppliedDy = 0
+                    sendStageGlideStartNs = 0L
+                    scheduleSendStageGlideFrame()
+                }
+            }
+        }
+    }
+
     fun prepareForFreshEntry() {
+        clearChatSendStage()
         forceBottomOnNextBind = true
         userDetachedFromBottomDuringStream = false
         entryBottomLatchDeadlineMs = SystemClock.uptimeMillis() + 550L
@@ -453,14 +669,16 @@ class SessionTabView(
             pendingPinAnchoredToTurn = false
             pinPreDrawSkipCount = 0
             detachPinPreDrawListener()
-            val rem = computeDistanceFromBottomPx()
-            val scrollDy = ChatScrollMath.computeAnchoredStreamFollowDeltaPx(
-                distanceFromBottomPx = rem,
-                anchorDecoratedTopPx = computeTurnAnchorDecoratedTopPx(),
-                topAnchorLimitPx = recyclerView.paddingTop + dp(12f),
-            )
-            if (scrollDy > 0) {
-                recyclerView.scrollBy(0, scrollDy)
+            if (recyclerView.layoutManager?.isSmoothScrolling != true) {
+                val rem = computeDistanceFromBottomPx()
+                val scrollDy = ChatScrollMath.computeAnchoredStreamFollowDeltaPx(
+                    distanceFromBottomPx = rem,
+                    anchorDecoratedTopPx = computeTurnAnchorDecoratedTopPx(),
+                    topAnchorLimitPx = recyclerView.paddingTop + dp(12f),
+                )
+                if (scrollDy > 0) {
+                    recyclerView.scrollBy(0, scrollDy)
+                }
             }
             updateScrollToBottomBtnVisibility()
             return@OnPreDrawListener true
@@ -472,6 +690,11 @@ class SessionTabView(
                     pinPreDrawSkipCount += 1
                     false
                 } else {
+                    pendingPinBottomOnPreDraw = false
+                    pendingPinAnchoredToTurn = false
+                    pinPreDrawSkipCount = 0
+                    detachPinPreDrawListener()
+                    updateScrollToBottomBtnVisibility()
                     true
                 }
             }
@@ -501,11 +724,18 @@ class SessionTabView(
             if (streamingDisplayedLen >= targetLen) {
                 return
             }
-            val dtMs = if (lastPacerFrameNs > 0L) {
-                ((frameTimeNanos - lastPacerFrameNs) / 1_000_000f).coerceIn(4f, 32f)
+            // Pace phrase-wave layout commits at ~32ms (while StreamingInkTextAnimator paints
+            // 0% -> 100% opacity at full 120Hz via pixel-only invalidate()!).
+            val elapsedMs = if (lastPacerFrameNs > 0L) {
+                (frameTimeNanos - lastPacerFrameNs) / 1_000_000f
             } else {
-                8.33f
+                32f
             }
+            if (lastPacerFrameNs > 0L && elapsedMs < 28f && (targetLen - streamingDisplayedLen) < 64) {
+                scheduleStreamPacerFrame(resetClock = false)
+                return
+            }
+            val dtMs = elapsedMs.coerceIn(16f, 64f)
             lastPacerFrameNs = frameTimeNanos
             streamingDisplayedLen = ChatScrollMath.computeNextStreamCursor(
                 currentLen = streamingDisplayedLen,
@@ -531,7 +761,12 @@ class SessionTabView(
                     highlightQuery = if (pacerId == highlightMessageId) inChatSearchInput.text?.toString() else null,
                 )
                 if (!userDetachedFromBottomDuringStream && !isInChatSearchOpen) {
-                    requestSameFramePinToBottom(anchoredToTurn = true)
+                    if (sendStageUserMsgId != null) {
+                        syncChatSendStage(allowGlide = false)
+                        updateScrollToBottomBtnVisibility()
+                    } else {
+                        requestSameFramePinToBottom(anchoredToTurn = true)
+                    }
                 } else {
                     updateScrollToBottomBtnVisibility()
                 }
@@ -567,6 +802,11 @@ class SessionTabView(
         if (userDetachedFromBottomDuringStream || isInChatSearchOpen || messagesAdapter.itemCount <= 0) {
             return
         }
+        if (anchoredToTurn) {
+            // Once turn-anchored streaming starts, disarm any residual 550ms cold-entry bottom latch
+            // so RecyclerView layout passes cannot override anchored follow back to a full bottom snap.
+            entryBottomLatchDeadlineMs = 0L
+        }
         pendingPinAnchoredToTurn = if (pendingPinBottomOnPreDraw) {
             pendingPinAnchoredToTurn && anchoredToTurn
         } else {
@@ -597,8 +837,9 @@ class SessionTabView(
     private var lastImeAnimating = false
     private var isListPaddedForOpenIme = false
     private var isListPaddedForExpandedRest = false
-    private var activeLiftScale = 1f
+    private var activeLiftScale = 0f
     private var hasFlightLiftScale = false
+    private var wasPinnedAtImeOpen = false
     private data class InChatSearchHit(
         val messageIndex: Int,
         val messageId: String,
@@ -632,10 +873,17 @@ class SessionTabView(
         dampingRatio = 0.98f,
         onUpdate = { pos -> applyNavDepth((pos / 1000f).coerceIn(0f, 1f)) },
         onSettle = {
+            val settledPop = currentNavDepth < 0.5f
             releaseNavLayers()
             applyNavSettled(settledTargetPage)
+            if (settledPop && settledTargetPage == ChatSubPage.SETTINGS) {
+                viewForSettingsRoute(AppStore.settingsRoute).clearLatchedSelection()
+            }
+            isNavPopTransition = false
         },
     )
+
+    private var isNavPopTransition: Boolean = false
 
     var isFrozenForExit: Boolean = false
 
@@ -662,8 +910,16 @@ class SessionTabView(
     private fun hasComposerExtras(): Boolean =
         stagedAttachments.isNotEmpty() || activePlanMode() || activeMultiAgentMode()
 
-    private fun targetChatSession(): ChatSession =
-        if (isPushedWorkspace) AppStore.activeSession() else AppStore.rootStandaloneSession()
+    private fun targetChatSession(): ChatSession {
+        if (isPushedWorkspace) return AppStore.activeSession()
+        val cur = AppStore.activeSession()
+        if (cur.isArchived && cur.id == AppStore.explicitlyViewingArchivedSessionId &&
+            cur.projectId == null && cur.parentSessionId == null
+        ) {
+            return cur
+        }
+        return AppStore.rootStandaloneSession()
+    }
 
     private val mainFrame = FrameLayout(context).apply {
         layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
@@ -697,6 +953,22 @@ class SessionTabView(
         isFocusable = false
         isFocusableInTouchMode = false
         descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+        DisplayRefreshRateHelper.applyHighFrameRate(this)
+        addItemDecoration(
+            object : RecyclerView.ItemDecoration() {
+                override fun getItemOffsets(
+                    outRect: Rect,
+                    view: View,
+                    parent: RecyclerView,
+                    state: RecyclerView.State,
+                ) {
+                    val pos = parent.getChildAdapterPosition(view)
+                    if (sendStageSpacerPx > 0 && pos >= 0 && pos == state.itemCount - 1) {
+                        outRect.bottom = sendStageSpacerPx
+                    }
+                }
+            },
+        )
     }
 
     // Serene empty canvas with time-aware poetic greeting; tapping dismisses keyboard
@@ -731,7 +1003,7 @@ class SessionTabView(
     private val bottomScrimView = BottomFadeScrimView(context).apply {
         isClickable = false
         isFocusable = false
-        maxAlpha = 0.98f
+        maxAlpha = 1f
     }
 
     // Floating Liquid Glass Top Chrome: [ (= / ←)   Centered Title   (Right Action) ]
@@ -861,6 +1133,48 @@ class SessionTabView(
         applySoftShadow(this, 14f)
     }
 
+    private val archivedReadOnlyIcon = ImageView(context)
+    private val archivedReadOnlyLabel = TextView(context).apply {
+        textSize = 13.5f
+        typeface = fontMedium
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.END
+    }
+    private val archivedRestoreBtn = TextView(context).apply {
+        textSize = 13f
+        typeface = fontSemibold
+        gravity = Gravity.CENTER
+        minHeight = dp(44f)
+        minWidth = dp(84f)
+        setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
+        isClickable = true
+        isFocusable = true
+    }
+    private val archivedReadOnlyCard = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(52f)
+        setPadding(dp(14f), dp(6f), dp(10f), dp(6f))
+        visibility = View.GONE
+        isClickable = true
+        isFocusable = true
+        addView(
+            archivedReadOnlyIcon,
+            LinearLayout.LayoutParams(dp(16f), dp(16f)).apply { marginEnd = dp(8f) },
+        )
+        addView(
+            archivedReadOnlyLabel,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(10f) },
+        )
+        addView(
+            archivedRestoreBtn,
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT),
+        )
+        applySoftShadow(this, 8f)
+    }
+
+    private var isQueuedPromptsExpanded = false
+    private var lastQueuedSessionId: String? = null
     private val queuedPromptsList = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
     }
@@ -877,8 +1191,8 @@ class SessionTabView(
         applySoftShadow(this, 10f)
     }
 
-    private var isVoiceListening = false
-    private var voiceBaseDraft = ""
+    private val dictation = ComposerDictation()
+    private val isVoiceListening get() = dictation.listening
     private val speechController by lazy { com.nexusai.app.core.MiloSpeechController(context) }
 
     private var lastKnownTrackVisible = false
@@ -919,6 +1233,7 @@ class SessionTabView(
     )
 
     private val composerInput = EditText(context).apply {
+        imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
         if (android.os.Build.VERSION.SDK_INT >= 34) {
             isAutoHandwritingEnabled = false
         }
@@ -935,7 +1250,7 @@ class SessionTabView(
     private val bottomActionRow = LinearLayout(context).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(8f), 0, dp(7f), 0)
+        setPadding(dp(4f), 0, dp(2f), 0)
         isClickable = false
         isFocusable = false
     }
@@ -963,7 +1278,9 @@ class SessionTabView(
     private val micIcon = ImageView(context)
 
     private val midTurnAltBtn = TextView(context).apply {
-        textSize = 11.5f
+        minimumWidth = dp(44f)
+        isSingleLine = true
+        textSize = 12f
         typeface = fontMedium
         gravity = Gravity.CENTER
         setPadding(dp(9f), dp(5f), dp(9f), dp(5f))
@@ -1171,18 +1488,26 @@ class SessionTabView(
             object : RecyclerView.OnScrollListener() {
                 override fun onScrolled(rv: RecyclerView, dx: Int, dy: Int) {
                     val dist = computeDistanceFromBottomPx()
-                    if (dy < -1 && rv.scrollState == RecyclerView.SCROLL_STATE_DRAGGING && dist > dp(8f)) {
-                        userDetachedFromBottomDuringStream = true
+                    val isUserScroll = rv.scrollState == RecyclerView.SCROLL_STATE_DRAGGING ||
+                        rv.scrollState == RecyclerView.SCROLL_STATE_SETTLING
+                    val nextDetached = ChatScrollMath.resolveUserDetachedOnScroll(
+                        currentlyDetached = userDetachedFromBottomDuringStream,
+                        dy = dy,
+                        isUserGestureOrFling = isUserScroll,
+                        distanceFromBottomPx = dist,
+                        reattachThresholdPx = dp(16f),
+                    )
+                    if (nextDetached) {
                         cancelBottomPinLatch()
-                    } else if (dist <= dp(16f)) {
-                        userDetachedFromBottomDuringStream = false
                     }
+                    userDetachedFromBottomDuringStream = nextDetached
                     syncTopScrimScrollAlpha()
                     updateScrollToBottomBtnVisibility()
                 }
 
                 override fun onScrollStateChanged(recyclerView: RecyclerView, newState: Int) {
                     if (newState == RecyclerView.SCROLL_STATE_DRAGGING) {
+                        stopSendStageGlide()
                         cancelBottomPinLatch()
                         composerSubagentsTrackView.collapseIfExpanded()
                         if (lastImeFraction > 0.05f ||
@@ -1195,11 +1520,15 @@ class SessionTabView(
             },
         )
         recyclerView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
-            if (isEntryBottomLatchActive() && messagesAdapter.itemCount > 0 && recyclerView.canScrollVertically(1)) {
-                requestSameFramePinToBottom(anchoredToTurn = false)
+            if (sendStageUserMsgId != null && !userDetachedFromBottomDuringStream) {
+                schedulePostLayoutChatUiSync(syncSendStage = true, syncScrollBtn = true)
+            } else {
+                if (!pendingPinBottomOnPreDraw && isEntryBottomLatchActive() && messagesAdapter.itemCount > 0 && recyclerView.canScrollVertically(1)) {
+                    requestSameFramePinToBottom(anchoredToTurn = false)
+                }
+                schedulePostLayoutChatUiSync(syncScrollBtn = true)
             }
             syncTopScrimScrollAlpha()
-            updateScrollToBottomBtnVisibility()
             syncFloatingComposerOverlays()
         }
 
@@ -1272,6 +1601,7 @@ class SessionTabView(
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
                 override fun afterTextChanged(s: Editable?) {
                     if (!suppressDraftSync) {
+                        cancelComposerDictation()
                         val viewingProjId = if (isPushedWorkspace) AppStore.viewingProjectId else null
                         AppStore.updateComposerDraftText(
                             sessionId = activeConfigSessionId(),
@@ -1297,6 +1627,7 @@ class SessionTabView(
             }
             var awaitingMedia = false
             isPlusSheetOpen = true
+            updateScrollToBottomBtnVisibility()
             val targetId = activeConfigSessionId()
             ComposerPlusSheet.show(
                 context = context,
@@ -1305,6 +1636,7 @@ class SessionTabView(
                 onDismiss = {
                     if (!awaitingMedia) {
                         isPlusSheetOpen = false
+                        updateScrollToBottomBtnVisibility()
                         if (!lastImeAnimating && lastImeFraction == 0f &&
                             composerInput.text.isNullOrEmpty() && !hasComposerExtras()
                         ) {
@@ -1316,12 +1648,14 @@ class SessionTabView(
                 onMediaAction = { action ->
                     val requester = onRequestComposerMedia ?: run {
                         isPlusSheetOpen = false
+                        updateScrollToBottomBtnVisibility()
                         return@show
                     }
                     awaitingMedia = true
                     requester(action) { picked ->
                         awaitingMedia = false
                         isPlusSheetOpen = false
+                        updateScrollToBottomBtnVisibility()
                         if (picked.isNotEmpty()) {
                             stagedAttachments.addAll(picked)
                             picked.forEach { AppStore.startAttachmentPreUpload(it) }
@@ -1341,6 +1675,7 @@ class SessionTabView(
                 },
                 onPlanModeToggled = { enabled ->
                     isPlusSheetOpen = false
+                    updateScrollToBottomBtnVisibility()
                     applyComposerTheme()
                     if (enabled && !lastImeAnimating && morphFraction < 0.5f) {
                         manualExpanded = true
@@ -1354,6 +1689,7 @@ class SessionTabView(
                 },
                 onMultiAgentToggled = { enabled ->
                     isPlusSheetOpen = false
+                    updateScrollToBottomBtnVisibility()
                     applyComposerTheme()
                     if (enabled && !lastImeAnimating && morphFraction < 0.5f) {
                         manualExpanded = true
@@ -1370,9 +1706,11 @@ class SessionTabView(
 
         inlineModelTrigger.setOnClickListener { trigger ->
             isModelSheetOpen = true
+            updateScrollToBottomBtnVisibility()
             val targetId = activeConfigSessionId()
             ModelSelectorSheet.show(context, trigger, targetSessionId = targetId) {
                 isModelSheetOpen = false
+                updateScrollToBottomBtnVisibility()
                 if (!lastImeAnimating && lastImeFraction == 0f &&
                     composerInput.text.isNullOrEmpty() && !hasComposerExtras()
                 ) {
@@ -1388,6 +1726,7 @@ class SessionTabView(
         )
         inlineContextTrigger.setOnClickListener { trigger ->
             isModelSheetOpen = true
+            updateScrollToBottomBtnVisibility()
             ContextWindowSheet.show(
                 context = context,
                 anchorView = trigger,
@@ -1396,6 +1735,7 @@ class SessionTabView(
                 stagedAttachmentCount = stagedAttachments.size,
             ) {
                 isModelSheetOpen = false
+                updateScrollToBottomBtnVisibility()
                 if (!lastImeAnimating && lastImeFraction == 0f &&
                     composerInput.text.isNullOrEmpty() && !hasComposerExtras()
                 ) {
@@ -1405,83 +1745,76 @@ class SessionTabView(
             }
         }
 
-        var voiceSessionToken = 0L
-
-        fun toggleVoiceDictation(trigger: View) {
+        fun toggleVoiceDictation() {
             if (isVoiceListening) {
-                voiceSessionToken++
+                dictation.stop()
                 speechController.stopListening()
-                isVoiceListening = false
                 applyVoiceVisualState()
                 return
             }
+            val token = dictation.request()
+            val sessionId = activeConfigSessionId()
+            val projectId = if (isPushedWorkspace) AppStore.viewingProjectId else null
             com.nexusai.app.MainActivity.ensurePermission(context, android.Manifest.permission.RECORD_AUDIO) { granted ->
                 if (!granted) {
-                    com.nexusai.app.ui.components.MiloToast.show(context, L("需要麦克风权限才能使用语音输入", "Microphone permission required for voice input"))
+                    if (dictation.finish(token)) MiloToast.show(context, L("需要麦克风权限才能使用语音输入", "Microphone permission required for voice input"))
                     return@ensurePermission
                 }
-                val myToken = ++voiceSessionToken
-                isVoiceListening = true
-                voiceBaseDraft = composerInput.text?.toString().orEmpty()
+                if (!dictation.begin(token)) return@ensurePermission
+                val base = composerInput.text?.toString().orEmpty()
+                fun acceptTranscript(text: String) {
+                    if (text.isBlank()) return
+                    val combined = if (base.isBlank()) text else "$base $text"
+                    suppressDraftSync = true
+                    try {
+                        composerInput.setText(combined)
+                        composerInput.setSelection(combined.length)
+                    } finally {
+                        suppressDraftSync = false
+                    }
+                    AppStore.updateComposerDraftText(sessionId, projectId, combined)
+                }
                 if (!lastImeAnimating && morphFraction < 0.99f) {
                     manualExpanded = true
                     animateFallbackMorph(1f)
                 }
                 applyVoiceVisualState()
-                com.nexusai.app.ui.components.MiloToast.show(context, L("请说话，再次点击结束", "Speak now, tap again to finish"))
+                MiloToast.show(context, L("请说话，再次点击结束", "Speak now, tap again to finish"))
                 speechController.startListening(
                     onPartial = { partial ->
-                        if (voiceSessionToken != myToken) return@startListening
-                        val combined = if (voiceBaseDraft.isBlank()) partial else "$voiceBaseDraft $partial"
-                        suppressDraftSync = true
-                        composerInput.setText(combined)
-                        composerInput.setSelection(combined.length)
-                        suppressDraftSync = false
-                        updateActionButtonVisual()
+                        if (dictation.acceptsPartial(token)) acceptTranscript(partial)
                     },
                     onFinal = { finalText ->
-                        if (voiceSessionToken != myToken) return@startListening
-                        isVoiceListening = false
-                        applyVoiceVisualState()
-                        if (finalText.isNotBlank()) {
-                            val combined = if (voiceBaseDraft.isBlank()) finalText else "$voiceBaseDraft $finalText"
-                            suppressDraftSync = true
-                            composerInput.setText(combined)
-                            composerInput.setSelection(combined.length)
-                            suppressDraftSync = false
-                            AppStore.updateComposerDraftText(
-                                activeConfigSessionId(),
-                                if (isPushedWorkspace) AppStore.viewingProjectId else null,
-                                combined,
-                            )
-                            updateActionButtonVisual()
+                        if (dictation.finish(token)) {
+                            acceptTranscript(finalText)
+                            applyVoiceVisualState()
                         }
                     },
                     onError = { err ->
-                        if (voiceSessionToken != myToken) return@startListening
-                        isVoiceListening = false
-                        applyVoiceVisualState()
-                        com.nexusai.app.ui.components.MiloToast.show(context, MiloL10n.localize(err))
+                        if (dictation.finish(token)) {
+                            applyVoiceVisualState()
+                            MiloToast.show(context, MiloL10n.localize(err))
+                        }
                     },
                 )
             }
         }
 
         micBtn.addView(micIcon, LayoutParams(dp(18.5f), dp(18.5f), Gravity.CENTER))
-        micBtn.setOnClickListener { toggleVoiceDictation(it) }
+        micBtn.setOnClickListener { toggleVoiceDictation() }
 
+        plusBtn.installComposerPressFeedback()
+        micBtn.installComposerPressFeedback()
+        inlineModelTrigger.installComposerPressFeedback()
+        inlineContextTrigger.installComposerPressFeedback()
+        actionCircleBtn.installComposerPressFeedback()
+        runningStopBtn.installComposerPressFeedback()
+        midTurnAltBtn.installComposerPressFeedback()
         actionCircleBtn.addView(actionCircleIcon, LayoutParams(dp(17f), dp(17f), Gravity.CENTER))
-        runningStopBtn.addView(runningStopIcon, LayoutParams(dp(14f), dp(14f), Gravity.CENTER))
+        runningStopBtn.addView(runningStopIcon, LayoutParams(dp(21f), dp(21f), Gravity.CENTER))
 
         fun submitComposerWithBehavior(triggerView: View, explicitBehavior: String?) {
-            if (isVoiceListening) {
-                voiceSessionToken++
-                speechController.stopListening()
-                isVoiceListening = false
-                applyVoiceVisualState()
-            } else {
-                voiceSessionToken++
-            }
+            cancelComposerDictation()
             val text = composerInput.text?.toString().orEmpty()
             val attachmentsToSend = AppStore.resolveStagedAttachments(stagedAttachments)
             if (explicitBehavior == null && attachmentsToSend.isEmpty() && text.trimStart().startsWith("/")) {
@@ -1505,22 +1838,42 @@ class SessionTabView(
                 return
             }
             val viewingProjId = if (isPushedWorkspace) AppStore.viewingProjectId else null
-            val wasRunning = viewingProjId == null && AppStore.isSessionOrChildRunning(targetChatSession())
+            val currentTargetSess = targetChatSession()
+            if (viewingProjId == null && (currentTargetSess.isLocked || currentTargetSess.isArchived)) {
+                HapticsEngine.destructiveWarning(triggerView)
+                MiloToast.show(
+                    context,
+                    if (currentTargetSess.isArchived) {
+                        L("会话已归档，请先恢复后再发送", "Chat is archived; restore it before sending")
+                    } else {
+                        L("会话已锁定，请先解锁后再发送", "Chat is locked; unlock it before sending")
+                    },
+                )
+                return
+            }
+            val wasRunning = viewingProjId == null && AppStore.isSessionOrChildRunning(currentTargetSess)
             val resolvedBehavior = explicitBehavior ?: "auto"
             val cfgSessionId = activeConfigSessionId()
-            suppressDraftSync = true
-            composerInput.setText("")
-            suppressDraftSync = false
-            stagedAttachments.clear()
-            AppStore.updateComposerDraftText(cfgSessionId, viewingProjId, "")
-            AppStore.updateComposerAttachments(cfgSessionId, viewingProjId, emptyList())
-            rebuildComposerChips()
-            updateActionButtonVisual()
-            userDetachedFromBottomDuringStream = false
-            HapticsEngine.messageSendPulse(triggerView)
             if (viewingProjId != null) {
+                val created = AppStore.startNewChatInProject(viewingProjId, text, attachmentsToSend)
+                if (created == null) {
+                    val toastMsg = AppStore.consumeLastToastMessage()?.takeIf { it.isNotBlank() }
+                        ?: L("未连接电脑，未发送，已保留内容和附件", "Not connected; draft and attachments preserved")
+                    HapticsEngine.destructiveWarning(triggerView)
+                    MiloToast.show(context, toastMsg)
+                    return
+                }
+                suppressDraftSync = true
+                composerInput.setText("")
+                suppressDraftSync = false
+                stagedAttachments.clear()
+                AppStore.updateComposerDraftText(cfgSessionId, viewingProjId, "")
+                AppStore.updateComposerAttachments(cfgSessionId, viewingProjId, emptyList())
+                rebuildComposerChips()
+                updateActionButtonVisual()
+                userDetachedFromBottomDuringStream = false
+                HapticsEngine.messageSendPulse(triggerView)
                 collapseComposer()
-                AppStore.startNewChatInProject(viewingProjId, text, attachmentsToSend)
                 val startedSess = targetChatSession()
                 if (startedSess.isRunning) {
                     startedSess.messages.lastOrNull { !it.isUser }?.id?.let { aid ->
@@ -1535,8 +1888,31 @@ class SessionTabView(
                     }
                 }
                 val prevLastAsstId = targetChatSession().messages.lastOrNull { !it.isUser }?.id
-                AppStore.sendChatMessage(text, attachmentsToSend, behavior = resolvedBehavior)
+                val sent = AppStore.sendChatMessage(text, attachmentsToSend, behavior = resolvedBehavior)
+                if (!sent) {
+                    val toastMsg = AppStore.consumeLastToastMessage()?.takeIf { it.isNotBlank() }
+                        ?: L("未连接电脑，未发送，已保留内容和附件", "Not connected; draft and attachments preserved")
+                    HapticsEngine.destructiveWarning(triggerView)
+                    MiloToast.show(context, toastMsg)
+                    return
+                }
+                suppressDraftSync = true
+                composerInput.setText("")
+                suppressDraftSync = false
+                stagedAttachments.clear()
+                AppStore.updateComposerDraftText(cfgSessionId, viewingProjId, "")
+                AppStore.updateComposerAttachments(cfgSessionId, viewingProjId, emptyList())
+                rebuildComposerChips()
+                updateActionButtonVisual()
+                userDetachedFromBottomDuringStream = false
+                HapticsEngine.messageSendPulse(triggerView)
                 val postSendSess = targetChatSession()
+                if (!wasRunning) {
+                    val sentUserId = postSendSess.messages.lastOrNull { it.isUser }?.id
+                    if (sentUserId != null) {
+                        armChatSendStage(sentUserId)
+                    }
+                }
                 if (postSendSess.isRunning) {
                     val newAsstId = postSendSess.messages.lastOrNull { !it.isUser }?.id
                     if (newAsstId != null && newAsstId != prevLastAsstId) {
@@ -1565,6 +1941,7 @@ class SessionTabView(
             if (!(isPushedWorkspace && AppStore.viewingProjectId != null) &&
                 AppStore.isSessionOrChildRunning(targetChatSession())
             ) {
+                turnHapticOrchestrator.cancelActiveTurns()
                 AppStore.stopSessionGeneration(targetChatSession().id)
                 MiloToast.show(context, L("已停止生成", "Stopped generating"))
             }
@@ -1573,21 +1950,17 @@ class SessionTabView(
             val text = composerInput.text?.toString().orEmpty()
             val attachmentsToSend = stagedAttachments.toList()
             if (isVoiceListening && text.isBlank() && attachmentsToSend.isEmpty()) {
-                toggleVoiceDictation(it)
+                toggleVoiceDictation()
             } else if (text.isNotBlank() || attachmentsToSend.isNotEmpty()) {
-                if (isVoiceListening) {
-                    speechController.cancelListening()
-                    isVoiceListening = false
-                    applyVoiceVisualState()
-                }
                 submitComposerWithBehavior(it, null)
             } else if (!(isPushedWorkspace && AppStore.viewingProjectId != null) &&
                 AppStore.isSessionOrChildRunning(targetChatSession())
             ) {
+                turnHapticOrchestrator.cancelActiveTurns()
                 AppStore.stopSessionGeneration(targetChatSession().id)
                 MiloToast.show(context, L("已停止生成", "Stopped generating"))
             } else {
-                toggleVoiceDictation(it)
+                toggleVoiceDictation()
             }
         }
 
@@ -1595,38 +1968,46 @@ class SessionTabView(
             scrollToBottomIcon,
             LayoutParams(dp(16f), dp(16f), Gravity.CENTER),
         )
+        scrollToBottomBtn.onTouchDownPriority = {
+            scrollToBottomBtn.parent?.requestDisallowInterceptTouchEvent(true)
+            if (recyclerView.scrollState == RecyclerView.SCROLL_STATE_SETTLING) {
+                recyclerView.stopScroll()
+            }
+        }
         scrollToBottomBtn.setOnClickListener { btn ->
+            clearChatSendStage()
+            cancelBottomPinLatch()
             userDetachedFromBottomDuringStream = false
             ChatScrollMath.scrollToBottomSmoothly(recyclerView, messagesAdapter.itemCount)
         }
 
-        composerMiddleHost.addView(inlineModelTrigger)
+        composerMiddleHost.addView(inlineModelTrigger, LayoutParams(LayoutParams.WRAP_CONTENT, dp(44f)))
         composerMiddleHost.addView(
             inlineContextTrigger,
-            LayoutParams(dp(30f), dp(34f)).apply {
+            LayoutParams(dp(44f), dp(44f)).apply {
                 marginStart = dp(2f)
             },
         )
-        bottomActionRow.addView(plusBtn, LinearLayout.LayoutParams(dp(36f), dp(44f)).apply { marginEnd = dp(2f) })
+        bottomActionRow.addView(plusBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginEnd = dp(2f) })
         bottomActionRow.addView(
             composerMiddleHost,
             LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(4f) },
         )
         bottomActionRow.addView(
             midTurnAltBtn,
-            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(32f)).apply { marginEnd = dp(5f) },
+            LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(44f)).apply { marginEnd = dp(5f) },
         )
         bottomActionRow.addView(
             runningStopBtn,
-            LinearLayout.LayoutParams(dp(34f), dp(34f)).apply {
+            LinearLayout.LayoutParams(dp(44f), dp(44f)).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 marginEnd = dp(5f)
             },
         )
-        bottomActionRow.addView(micBtn, LinearLayout.LayoutParams(dp(36f), dp(44f)).apply { marginEnd = dp(3f) })
+        bottomActionRow.addView(micBtn, LinearLayout.LayoutParams(dp(44f), dp(44f)).apply { marginEnd = 0 })
         bottomActionRow.addView(
             actionCircleBtn,
-            LinearLayout.LayoutParams(dp(34f), dp(34f)).apply {
+            LinearLayout.LayoutParams(dp(44f), dp(44f)).apply {
                 gravity = Gravity.CENTER_VERTICAL
             },
         )
@@ -1654,19 +2035,31 @@ class SessionTabView(
             LayoutParams(LayoutParams.MATCH_PARENT, dp(BorderlessDockMath.COMPOSER_COLLAPSED_HEIGHT_DP), Gravity.BOTTOM),
         )
         composerWrapper.addView(composerCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        archivedRestoreBtn.setOnClickListener {
+            val cur = targetChatSession()
+            if (cur.isArchived) {
+                AppStore.toggleSessionArchived(cur.id)
+                MiloToast.show(context, L("已恢复对话", "Restored chat"))
+            }
+        }
+        composerWrapper.addView(archivedReadOnlyCard, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
 
         composerSubagentsTrackView.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             syncFloatingComposerOverlays()
-            updateScrollToBottomBtnVisibility()
+            schedulePostLayoutChatUiSync(syncScrollBtn = true)
         }
         queuedPromptsCard.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             syncFloatingComposerOverlays()
-            updateScrollToBottomBtnVisibility()
+            schedulePostLayoutChatUiSync(syncScrollBtn = true)
         }
         slashPaletteCard.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             syncFloatingComposerOverlays()
-            updateScrollToBottomBtnVisibility()
+            schedulePostLayoutChatUiSync(syncScrollBtn = true)
         }
+
+        floatingTopBar.translationZ = dpF(8f)
+        composerSubagentsTrackView.translationZ = dpF(6f)
+        composerWrapper.translationZ = dpF(6f)
 
         mainFrame.addView(messageContainer)
         mainFrame.addView(
@@ -1801,6 +2194,7 @@ class SessionTabView(
     private fun hideScrollToBottomBtnImmediately() {
         scrollToBottomHiding = false
         scrollToBottomBtn.animate().cancel()
+        scrollToBottomBtn.isClickable = false
         scrollToBottomBtn.alpha = 0f
         scrollToBottomBtn.scaleX = 0.88f
         scrollToBottomBtn.scaleY = 0.88f
@@ -1814,7 +2208,10 @@ class SessionTabView(
             (!isPushedWorkspace || AppStore.viewingProjectId == null) &&
             recyclerView.visibility == View.VISIBLE
         val hasBlockingOverlay = composerSubagentsTrackView.isExpanded ||
-            slashPaletteCard.visibility == View.VISIBLE
+            slashPaletteCard.visibility == View.VISIBLE ||
+            isInChatSearchOpen ||
+            isModelSheetOpen ||
+            isPlusSheetOpen
         val canScrollDown = recyclerView.canScrollVertically(1)
         val dist = computeDistanceFromBottomPx()
         val shouldShow = ChatScrollMath.shouldShowScrollToBottomButton(
@@ -1828,6 +2225,7 @@ class SessionTabView(
         if (shouldShow) {
             val needsEnterAnim = scrollToBottomBtn.visibility != View.VISIBLE || scrollToBottomHiding
             scrollToBottomHiding = false
+            scrollToBottomBtn.isClickable = true
             if (scrollToBottomBtn.visibility != View.VISIBLE || lastScrollBtnDark != p.isDark) {
                 lastScrollBtnDark = p.isDark
                 scrollToBottomBtn.background = roundedBg(
@@ -1836,7 +2234,7 @@ class SessionTabView(
                     strokeWidthPx = dp(0.75f).coerceAtLeast(1),
                     strokeColor = p.borderStrong,
                 )
-                applySoftShadow(scrollToBottomBtn, 8f, p.isDark)
+                applySoftShadow(scrollToBottomBtn, 4f, p.isDark)
                 scrollToBottomIcon.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_DOWN, p.textPrimary, dpF(2.0f)))
             }
             if (needsEnterAnim) {
@@ -1864,6 +2262,7 @@ class SessionTabView(
                 syncFloatingComposerOverlays()
             }
         } else if (scrollToBottomBtn.visibility == View.VISIBLE && !scrollToBottomHiding) {
+            scrollToBottomBtn.isClickable = false
             if (ValueAnimator.areAnimatorsEnabled()) {
                 scrollToBottomHiding = true
                 scrollToBottomBtn.animate().cancel()
@@ -1936,22 +2335,44 @@ class SessionTabView(
     private fun openListBottomPad(imePx: Int): Int =
         imePx + expandedWrapperHeightPx() + dp(14f) + trackClearancePx()
 
+    private fun isNearBottomForImeAvoidance(): Boolean =
+        messagesAdapter.itemCount > 0 &&
+            (!recyclerView.canScrollVertically(1) || computeDistanceFromBottomPx() <= dp(36f))
+
     private fun computeLiftScale(targetDeltaPx: Int): Float {
         if (targetDeltaPx <= 0 || recyclerView.visibility != View.VISIBLE || messagesAdapter.itemCount == 0) {
             return 0f
         }
         if (recyclerView.canScrollVertically(1)) {
-            val distFromBottom = computeDistanceFromBottomPx()
-            return ((targetDeltaPx - distFromBottom).toFloat() / targetDeltaPx.toFloat()).coerceIn(0f, 1f)
+            return ChatScrollMath.computeImeOpenLiftScale(
+                targetDeltaPx = targetDeltaPx,
+                itemCount = messagesAdapter.itemCount,
+                canScrollDown = true,
+                distanceFromBottomPx = computeDistanceFromBottomPx(),
+                nearBottomThresholdPx = dp(36f),
+            )
         }
         val childCount = recyclerView.childCount
         if (childCount == 0) return 0f
         val lastChild = recyclerView.getChildAt(childCount - 1) ?: return 0f
         val lm = recyclerView.layoutManager
-        val lastBottom = lm?.getDecoratedBottom(lastChild) ?: lastChild.bottom
+        val lastPos = (lm as? LinearLayoutManager)?.getPosition(lastChild) ?: RecyclerView.NO_POSITION
+        val stageSpacer = if (sendStageUserMsgId != null && lastPos == messagesAdapter.itemCount - 1) {
+            sendStageSpacerPx.coerceAtLeast(0)
+        } else {
+            0
+        }
+        val lastBottom = (lm?.getDecoratedBottom(lastChild) ?: lastChild.bottom) - stageSpacer
         val floorY = (recyclerView.height - restListBottomPad()).coerceAtLeast(0)
         val freeSpace = (floorY - lastBottom).coerceAtLeast(0)
-        return ((targetDeltaPx - freeSpace).toFloat() / targetDeltaPx.toFloat()).coerceIn(0f, 1f)
+        return ChatScrollMath.computeImeOpenLiftScale(
+            targetDeltaPx = targetDeltaPx,
+            itemCount = messagesAdapter.itemCount,
+            canScrollDown = false,
+            distanceFromBottomPx = 0,
+            nearBottomThresholdPx = dp(36f),
+            freeSpaceAboveRestComposerPx = freeSpace,
+        )
     }
 
     private fun switchListPaddingFromOpenToFlight(closedFromImePx: Int) {
@@ -2018,6 +2439,19 @@ class SessionTabView(
         if (composerChanged) {
             composerWrapper.translationY = -bottomOffset
         }
+        val keyboardOpen = composerImeBottom > navBottom + dp(60f)
+        val hideHeader = composerWrapper.visibility == View.VISIBLE && BorderlessDockMath.composerOverlapsHeader(
+            keyboardOpen, height, bottomOffset, composerWrapper.height, floatingTopBar.bottom,
+        )
+        floatingTopBar.visibility = if (hideHeader) View.INVISIBLE else View.VISIBLE
+        if (!composerImeAnimating && height > 0) {
+            val limit = if (keyboardOpen) BorderlessDockMath.composerLineLimit(
+                height - topSafeInsetPx - composerImeBottom,
+                composerWrapper.paddingTop + composerWrapper.paddingBottom + composerInput.paddingTop + composerInput.paddingBottom,
+                composerInput.lineHeight,
+            ) else 5
+            if (composerInput.maxLines != limit) composerInput.maxLines = limit
+        }
         if (isPushedWorkspace && AppStore.chatSubPage == ChatSubPage.PROJECTS_HUB) {
             projectsHubView.updateImeAndBottomInsets(navBottom, imeBottom)
         }
@@ -2025,14 +2459,17 @@ class SessionTabView(
         if (isListPaddedForOpenIme && composerImeAnimating && composerImeBottom < upperImeBottom) {
             isOpeningFlight = false
             openingStartMorph = 0f
+            wasPinnedAtImeOpen = false
             switchListPaddingFromOpenToFlight(upperImeBottom)
         } else if (composerImeAnimating && !isListPaddedForOpenIme) {
             if (!wasAnimating) {
                 isOpeningFlight = true
                 openingStartMorph = morphFraction
+                wasPinnedAtImeOpen = isNearBottomForImeAvoidance()
             }
             if (!hasFlightLiftScale && (upperImeBottom > navBottom + dp(60f) || (!wasAnimating && composerImeFraction > 0f))) {
-                val openDelta = (openListBottomPad(upperImeBottom) - restListBottomPad()).coerceAtLeast(1)
+                val estUpper = maxOf(upperImeBottom, composerImeBottom, navBottom + dp(280f))
+                val openDelta = (openListBottomPad(estUpper) - restListBottomPad()).coerceAtLeast(1)
                 activeLiftScale = computeLiftScale(openDelta)
                 hasFlightLiftScale = true
             }
@@ -2098,7 +2535,7 @@ class SessionTabView(
         }
         isListPaddedForExpandedRest = wantExpandedPad
         recyclerView.translationY = 0f
-        updateListPadding()
+        updateListPadding(preserveBottomOnGrow = !shouldPreserveAnchor)
         if (lm != null && anchorPos != RecyclerView.NO_POSITION) {
             lm.scrollToPositionWithOffset(anchorPos, targetScreenTop - chatTopPadPx())
         }
@@ -2106,16 +2543,19 @@ class SessionTabView(
     }
 
     fun onImeAnimationSettled(imeVisible: Boolean) {
+        val pinnedBeforeOpen = wasPinnedAtImeOpen
         lastImeAnimating = false
         hasFlightLiftScale = false
         isOpeningFlight = false
         openingStartMorph = 0f
+        wasPinnedAtImeOpen = false
         removeCallbacks(hardwareImeFallbackRunnable)
         val searchOwnsIme = isInChatSearchOpen && inChatSearchInput.hasFocus()
         val imeReallyOpen = !searchOwnsIme && imeVisible && lastImeBottom > lastNavBottom + dp(60f)
         if (imeReallyOpen) {
             isListPaddedForExpandedRest = false
             if (!isListPaddedForOpenIme) {
+                val shouldSnapBottom = (pinnedBeforeOpen || isNearBottomForImeAvoidance()) && sendStageUserMsgId == null
                 val lm = recyclerView.layoutManager as? LinearLayoutManager
                 val firstChild = recyclerView.getChildAt(0)
                 val anchorPos = if (lm != null && firstChild != null) lm.getPosition(firstChild) else RecyclerView.NO_POSITION
@@ -2127,19 +2567,27 @@ class SessionTabView(
                 val topPad = chatTopPadPx()
                 isListPaddedForOpenIme = true
                 recyclerView.translationY = 0f
-                updateListPadding()
+                updateListPadding(preserveBottomOnGrow = false)
                 if (lm != null && anchorPos != RecyclerView.NO_POSITION) {
                     lm.scrollToPositionWithOffset(anchorPos, targetScreenTop - topPad)
                 }
+                if (shouldSnapBottom && recyclerView.canScrollVertically(1)) {
+                    val rem = computeDistanceFromBottomPx()
+                    if (rem in 1..dp(96f)) {
+                        recyclerView.scrollBy(0, rem)
+                    } else if (rem > dp(96f)) {
+                        ChatScrollMath.snapToBottomImmediate(recyclerView, messagesAdapter.itemCount, dp(96f))
+                    }
+                }
             } else {
-                updateListPadding()
+                updateListPadding(preserveBottomOnGrow = true)
             }
             recyclerView.post { updateScrollToBottomBtnVisibility() }
             return
         }
 
         isListPaddedForOpenIme = false
-        activeLiftScale = 1f
+        activeLiftScale = 0f
         if (composerInput.text.isNullOrEmpty() && !hasComposerExtras() && !isModelSheetOpen && !isPlusSheetOpen) {
             manualExpanded = false
             composerInput.clearFocus()
@@ -2279,7 +2727,7 @@ class SessionTabView(
         }
     }
 
-    private fun updateListPadding() {
+    private fun updateListPadding(preserveBottomOnGrow: Boolean = true) {
         val searchImeOpen = isInChatSearchOpen && inChatSearchInput.hasFocus() && lastImeBottom > lastNavBottom + dp(60f)
         val chatTop = chatTopPadPx()
         val chatBottom = when {
@@ -2288,12 +2736,26 @@ class SessionTabView(
             else -> restListBottomPad()
         }
         val hPad = chatHorizontalPadPx()
+        val prevBottom = recyclerView.paddingBottom
+        val padGrowth = chatBottom - prevBottom
+        val wasNearBottomBeforeGrow = preserveBottomOnGrow &&
+            padGrowth > 0 &&
+            sendStageUserMsgId == null &&
+            abs(recyclerView.translationY) < 0.5f &&
+            recyclerView.scrollState == RecyclerView.SCROLL_STATE_IDLE &&
+            isNearBottomForImeAvoidance()
         if (recyclerView.paddingLeft != hPad ||
             recyclerView.paddingTop != chatTop ||
             recyclerView.paddingRight != hPad ||
-            recyclerView.paddingBottom != chatBottom
+            prevBottom != chatBottom
         ) {
             recyclerView.setPadding(hPad, chatTop, hPad, chatBottom)
+            if (wasNearBottomBeforeGrow && recyclerView.canScrollVertically(1)) {
+                val rem = minOf(padGrowth, computeDistanceFromBottomPx())
+                if (rem > 0) {
+                    recyclerView.scrollBy(0, rem)
+                }
+            }
         }
         val overviewBottom = if (lastImeBottom > lastNavBottom + dp(60f)) {
             openListBottomPad(lastImeBottom)
@@ -2522,7 +2984,7 @@ class SessionTabView(
             if (isUploading) {
                 val bar = ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal).apply {
                     max = 100
-                    isIndeterminate = uploadStatus == AttachmentUploadStatus.PREPARING
+                    isIndeterminate = uploadStatus == AttachmentUploadStatus.PREPARING || (attachment?.sizeBytes ?: 0L) <= 0L
                     progress = ((attachment?.uploadProgress ?: 0f) * 100f).toInt().coerceIn(2, 100)
                     progressTintList = ColorStateList.valueOf(p.accent)
                     indeterminateTintList = ColorStateList.valueOf(p.accent)
@@ -2615,6 +3077,35 @@ class SessionTabView(
         }
         val session = targetChatSession()
 
+        val showArchivedReadOnly = viewingProj == null && session.isArchived
+        if (showArchivedReadOnly) {
+            if (isComposerExpanded || composerInput.hasFocus()) {
+                collapseComposer()
+            }
+            composerCard.visibility = View.GONE
+            archivedReadOnlyCard.visibility = View.VISIBLE
+            archivedReadOnlyCard.background = roundedBg(
+                fillColor = p.composerBg,
+                radiusPx = dpF(MiloRadius.LG),
+                strokeWidthPx = dp(0.75f).coerceAtLeast(1),
+                strokeColor = p.borderStrong,
+            )
+            archivedReadOnlyIcon.setImageDrawable(AppIconDrawable(AppIcon.ARCHIVE, p.warning, dpF(1.75f)))
+            archivedReadOnlyLabel.text = L("已归档 · 只读查看", "Archived · Read-only")
+            archivedReadOnlyLabel.setTextColor(p.textSecondary)
+            archivedRestoreBtn.text = L("恢复对话", "Restore Chat")
+            archivedRestoreBtn.contentDescription = L("恢复对话", "Restore Chat")
+            archivedRestoreBtn.setTextColor(p.onAccent)
+            archivedRestoreBtn.background = roundedBg(
+                fillColor = p.accent,
+                radiusPx = dpF(MiloRadius.PILL),
+            )
+            archivedRestoreBtn.applyPressFeedback(p, isCircle = false)
+        } else {
+            archivedReadOnlyCard.visibility = View.GONE
+            composerCard.visibility = View.VISIBLE
+        }
+
         val project = if (isPushedWorkspace) {
             viewingProj ?: AppStore.projects.firstOrNull { it.id == session.projectId }
         } else {
@@ -2653,7 +3144,7 @@ class SessionTabView(
         if (lastComposerColorSig != colorSig) {
             lastComposerColorSig = colorSig
             composerInput.setTextColor(p.textPrimary)
-            composerInput.setHintTextColor(p.textMuted)
+            composerInput.setHintTextColor(p.textSecondary)
             composerCard.setColors(p.composerBg, p.border)
         }
 
@@ -2667,9 +3158,9 @@ class SessionTabView(
         val triggerKey = "${cfg.providerName}|${p.isDark}|${p.textPrimary}|$triggerText"
         if (lastAppliedModelTriggerKey != triggerKey) {
             lastAppliedModelTriggerKey = triggerKey
-            inlineModelTrigger.background = roundedBg(p.bgElevated, dpF(14f))
+            inlineModelTrigger.setCapsuleColor(p.bgElevated)
             inlineModelTrigger.logoView.setImageDrawable(ProviderLogoDrawable(cfg.providerName, p.textPrimary))
-            inlineModelTrigger.labelView.text = triggerText
+            inlineModelTrigger.setModelLabel(triggerText, cfg.providerName, cfg.modelName)
             inlineModelTrigger.labelView.setTextColor(p.textPrimary)
             inlineModelTrigger.chevronView.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_DOWN, p.textMuted, dpF(1.8f)))
         }
@@ -2682,6 +3173,12 @@ class SessionTabView(
         updateContextWindowVisual()
         updateActionButtonVisual()
         updateSlashCommandPalette()
+    }
+
+    private fun cancelComposerDictation() {
+        if (!dictation.cancel()) return
+        speechController.cancelListening()
+        applyVoiceVisualState()
     }
 
     private fun applyVoiceVisualState() {
@@ -2705,8 +3202,10 @@ class SessionTabView(
         val subPage = if (isPushedWorkspace) AppStore.chatSubPage else ChatSubPage.CHAT
         val viewingProj = if (isPushedWorkspace) AppStore.viewingProjectId else null
         val session = targetChatSession()
-        val showQueue = subPage == ChatSubPage.CHAT && viewingProj == null && session.queuedPrompts.isNotEmpty()
+        val showQueue = subPage == ChatSubPage.CHAT && viewingProj == null && !session.isArchived && !session.isLocked && session.queuedPrompts.isNotEmpty()
         if (!showQueue) {
+            isQueuedPromptsExpanded = false
+            lastQueuedSessionId = null
             if (queuedPromptsCard.visibility != View.GONE) {
                 queuedPromptsCard.visibility = View.GONE
                 lastBoundQueuedCount = 0
@@ -2717,8 +3216,14 @@ class SessionTabView(
             return
         }
 
+        if (lastQueuedSessionId != session.id || session.queuedPrompts.size <= 1) {
+            isQueuedPromptsExpanded = false
+            lastQueuedSessionId = session.id
+        }
+
         val queueSig = buildString {
             append(session.id).append('|')
+            append(isQueuedPromptsExpanded).append('|')
             append(p.isDark).append('|').append(p.bgSurface).append('|').append(p.accent).append('|')
             append(AppStore.midTurnSendMode.ordinal).append('|').append(MiloL10n.isEnglish).append('|')
             session.queuedPrompts.forEach { q ->
@@ -2739,14 +3244,16 @@ class SessionTabView(
         )
         queuedPromptsList.removeAllViews()
 
+        val totalCount = session.queuedPrompts.size
         val header = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, dp(2f))
         }
         header.addView(
             TextView(context).apply {
-                text = L("待执行队列 (${session.queuedPrompts.size})", "Queue (${session.queuedPrompts.size})")
-                textSize = 11.5f
+                text = L("待执行队列 ($totalCount)", "Queue ($totalCount)")
+                textSize = 12f
                 typeface = fontSemibold
                 setTextColor(p.textSecondary)
             },
@@ -2759,86 +3266,192 @@ class SessionTabView(
                 } else {
                     L("当前默认：排队", "Default: Queue")
                 }
-                textSize = 11f
+                textSize = 12f
                 typeface = fontRegular
                 setTextColor(p.textMuted)
             },
         )
         queuedPromptsList.addView(header)
 
-        session.queuedPrompts.take(3).forEach { q ->
-            val row = LinearLayout(context).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(0, dp(5f), 0, dp(1f))
-            }
+        val visibleItems = ChatQueuePresentationMath.visibleItems(session.queuedPrompts, isQueuedPromptsExpanded)
+        val rowsHost = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+
+        visibleItems.forEachIndexed { idx, q ->
             val labelText = q.text.trim().ifEmpty {
                 L(
                     "[附件] ${q.attachments.firstOrNull()?.name.orEmpty()}",
                     "[Attachment] ${q.attachments.firstOrNull()?.name.orEmpty()}",
                 )
             }
+            val row = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(44f)
+            }
             row.addView(
                 TextView(context).apply {
-                    text = "• $labelText"
-                    textSize = 12.5f
+                    text = if (totalCount > 1) "${idx + 1}. $labelText" else "• $labelText"
+                    textSize = 13.5f
                     typeface = fontRegular
                     setTextColor(p.textPrimary)
-                    maxLines = 1
+                    maxLines = if (isQueuedPromptsExpanded) 2 else 1
                     ellipsize = TextUtils.TruncateAt.END
+                    contentDescription = L(
+                        "第 ${idx + 1} 条排队消息：$labelText",
+                        "Queued item ${idx + 1}: $labelText",
+                    )
                 },
-                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(8f) },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6f) },
             )
+
+            val steerTouchBox = FrameLayout(context).apply {
+                minimumWidth = dp(44f)
+                minimumHeight = dp(44f)
+                isClickable = true
+                isFocusable = true
+                contentDescription = L(
+                    "将第 ${idx + 1} 条转为实时引导：$labelText",
+                    "Promote queued item ${idx + 1} to live steer: $labelText",
+                )
+                applyPressFeedback(p, isCircle = false)
+                addView(
+                    TextView(context).apply {
+                        text = L("引导", "Steer")
+                        textSize = 12.5f
+                        typeface = fontMedium
+                        setTextColor(p.accent)
+                        background = roundedBg(
+                            fillColor = p.accentSoft,
+                            radiusPx = dpF(10f),
+                            strokeWidthPx = dp(0.5f).coerceAtLeast(1),
+                            strokeColor = ColorUtils.setAlphaComponent(p.accent, 80),
+                        )
+                        setPadding(dp(10f), dp(5f), dp(10f), dp(5f))
+                    },
+                    FrameLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.CENTER),
+                )
+                setOnClickListener { btn ->
+                    if (!AppStore.promoteSessionQueuedPromptToSteer(session.id, q.id)) {
+                        HapticsEngine.destructiveWarning(btn)
+                        MiloToast.show(
+                            context,
+                            AppStore.consumeLastToastMessage()?.takeIf { it.isNotBlank() }
+                                ?: L("当前无法转为实时引导", "Cannot promote to steer right now"),
+                        )
+                    }
+                }
+            }
             row.addView(
+                steerTouchBox,
+                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, dp(44f)),
+            )
+
+            val removeBtn = FrameLayout(context).apply {
+                minimumWidth = dp(44f)
+                minimumHeight = dp(44f)
+                isClickable = true
+                isFocusable = true
+                contentDescription = L(
+                    "移除第 ${idx + 1} 条排队消息：$labelText",
+                    "Remove queued item ${idx + 1}: $labelText",
+                )
+                applyPressFeedback(p, isCircle = true)
+                setOnClickListener { btn ->
+                    if (!AppStore.removeSessionQueuedPrompt(session.id, q.id)) {
+                        HapticsEngine.destructiveWarning(btn)
+                        MiloToast.show(context, AppStore.consumeLastToastMessage() ?: L("当前无法移除", "Cannot remove right now"))
+                    }
+                }
+                addView(
+                    ImageView(context).apply {
+                        setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textSecondary, dpF(1.8f)))
+                    },
+                    FrameLayout.LayoutParams(dp(14f), dp(14f), Gravity.CENTER),
+                )
+            }
+            row.addView(
+                removeBtn,
+                LinearLayout.LayoutParams(dp(44f), dp(44f)),
+            )
+            rowsHost.addView(row)
+        }
+
+        if (isQueuedPromptsExpanded && visibleItems.size > 3) {
+            val scroll = MaxHeightScrollView(context, dp(220f)).apply {
+                isVerticalScrollBarEnabled = true
+                overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                addView(rowsHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+            }
+            queuedPromptsList.addView(
+                scroll,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+            )
+        } else {
+            queuedPromptsList.addView(
+                rowsHost,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
+            )
+        }
+
+        val toggleTitle = ChatQueuePresentationMath.toggleLabel(totalCount, isQueuedPromptsExpanded, MiloL10n.isEnglish)
+        if (toggleTitle != null) {
+            val toggleDivider = View(context).apply {
+                setBackgroundColor(p.border)
+            }
+            queuedPromptsList.addView(
+                toggleDivider,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(0.75f).coerceAtLeast(1)).apply {
+                    topMargin = dp(2f)
+                },
+            )
+            val toggleRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = dp(44f)
+                isClickable = true
+                isFocusable = true
+                contentDescription = if (isQueuedPromptsExpanded) {
+                    L("收起待执行队列，当前共 $totalCount 条", "Collapse queue of $totalCount items")
+                } else {
+                    L("查看全部 $totalCount 条排队消息，剩余 ${totalCount - 1} 条已折叠", "View all $totalCount queued items, ${totalCount - 1} collapsed")
+                }
+                applyPressFeedback(p, isCircle = false)
+                setOnClickListener {
+                    isQueuedPromptsExpanded = !isQueuedPromptsExpanded
+                    bindQueuedPromptsOverlay()
+                    updateListPadding()
+                    syncFloatingComposerOverlays()
+                }
+            }
+            toggleRow.addView(
                 TextView(context).apply {
-                    text = L("引导", "Steer")
-                    textSize = 11f
+                    text = toggleTitle
+                    textSize = 13f
                     typeface = fontMedium
                     setTextColor(p.accent)
-                    background = roundedBg(
-                        fillColor = p.accentSoft,
-                        radiusPx = dpF(8f),
-                        strokeWidthPx = dp(0.5f).coerceAtLeast(1),
-                        strokeColor = ColorUtils.setAlphaComponent(p.accent, 80),
-                    )
-                    setPadding(dp(7f), dp(2.5f), dp(7f), dp(2.5f))
-                    setOnClickListener { btn ->
-                        AppStore.promoteSessionQueuedPromptToSteer(session.id, q.id)
-                        MiloToast.show(context, L("已转为实时引导", "Promoted to live steer"))
-                    }
                 },
-                LinearLayout.LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6f) },
+                LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f),
             )
-            row.addView(
-                FrameLayout(context).apply {
-                    setPadding(dp(4f), dp(3f), dp(4f), dp(3f))
-                    setOnClickListener { btn ->
-                        AppStore.removeSessionQueuedPrompt(session.id, q.id)
-                    }
-                    addView(
-                        ImageView(context).apply {
-                            setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textMuted, dpF(1.8f)))
-                        },
-                        FrameLayout.LayoutParams(dp(11f), dp(11f), Gravity.CENTER),
+            toggleRow.addView(
+                ImageView(context).apply {
+                    setImageDrawable(
+                        AppIconDrawable(
+                            if (isQueuedPromptsExpanded) AppIcon.CHEVRON_UP else AppIcon.CHEVRON_DOWN,
+                            p.textSecondary,
+                            dpF(1.8f),
+                        ),
                     )
                 },
+                LinearLayout.LayoutParams(dp(15f), dp(15f)),
             )
-            queuedPromptsList.addView(row)
-        }
-        if (session.queuedPrompts.size > 3) {
             queuedPromptsList.addView(
-                TextView(context).apply {
-                    text = L(
-                        "另有 ${session.queuedPrompts.size - 3} 条排队中…",
-                        "+${session.queuedPrompts.size - 3} more queued…",
-                    )
-                    textSize = 11f
-                    typeface = fontRegular
-                    setTextColor(p.textMuted)
-                    setPadding(0, dp(3f), 0, 0)
-                },
+                toggleRow,
+                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
             )
         }
+
         if (lastBoundQueuedCount != session.queuedPrompts.size) {
             lastBoundQueuedCount = session.queuedPrompts.size
             updateListPadding()
@@ -2887,6 +3500,8 @@ class SessionTabView(
             else -> p.accent
         }
         val trackColor = ColorUtils.setAlphaComponent(p.textMuted, if (p.isDark) 76 else 52)
+        val percent = (breakdown.usageFraction * 100).toInt().coerceIn(0, 100)
+        inlineContextTrigger.contentDescription = L("上下文用量，已使用 $percent%", "Context usage, $percent% used")
         contextRingView.update(breakdown.usageFraction, trackColor, ringColor)
     }
 
@@ -2898,46 +3513,42 @@ class SessionTabView(
         val showRunningOverrides = isRunning && hasContent
         midTurnAltBtn.visibility = if (showRunningOverrides) View.VISIBLE else View.GONE
         runningStopBtn.visibility = if (showRunningOverrides) View.VISIBLE else View.GONE
-        micBtn.visibility = if (showRunningOverrides) View.GONE else View.VISIBLE
+        micBtn.visibility = if (dictation.showMic(hasContent, isRunning)) View.VISIBLE else View.GONE
         if (showRunningOverrides) {
             midTurnAltBtn.text = if (AppStore.midTurnSendMode == MidTurnSendMode.STEER) L("排队", "Queue") else L("引导", "Steer")
-            midTurnAltBtn.setTextColor(p.accent)
-            midTurnAltBtn.background = roundedBg(
-                fillColor = p.accentSoft,
-                radiusPx = dpF(14f),
-                strokeWidthPx = dp(0.6f).coerceAtLeast(1),
-                strokeColor = ColorUtils.setAlphaComponent(p.accent, 85),
-            )
+            midTurnAltBtn.setTextColor(p.textPrimary)
+            midTurnAltBtn.background = android.graphics.drawable.InsetDrawable(roundedBg(p.bgElevated, dpF(16f)), 0, dp(6f), 0, dp(6f))
+            midTurnAltBtn.setPadding(dp(9f), 0, dp(9f), 0)
             runningStopBtn.contentDescription = L("停止生成", "Stop generating")
-            runningStopBtn.background = circleBg(
+            runningStopBtn.background = android.graphics.drawable.InsetDrawable(circleBg(
                 fillColor = p.bgElevated,
                 strokeWidthPx = dp(0.75f).coerceAtLeast(1),
                 strokeColor = p.borderStrong,
-            )
+            ), dp(5f))
             runningStopIcon.setImageDrawable(AppIconDrawable(AppIcon.STOP, p.danger, dpF(1.85f)))
         }
         when {
             hasContent -> {
-                actionCircleBtn.background = circleBg(p.textPrimary)
+                actionCircleBtn.background = android.graphics.drawable.InsetDrawable(circleBg(p.textPrimary), dp(5f))
                 actionCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.SEND_UP, p.bgSurface, dpF(2.1f)))
                 actionCircleBtn.contentDescription = L("发送消息", "Send message")
             }
             isVoiceListening -> {
-                actionCircleBtn.background = circleBg(p.danger)
+                actionCircleBtn.background = android.graphics.drawable.InsetDrawable(circleBg(p.danger), dp(5f))
                 actionCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.STOP, 0xFFFFFFFF.toInt(), dpF(1.85f)))
                 actionCircleBtn.contentDescription = L("停止语音输入", "Stop voice input")
             }
             isRunning -> {
-                actionCircleBtn.background = circleBg(p.textPrimary)
+                actionCircleBtn.background = android.graphics.drawable.InsetDrawable(circleBg(p.textPrimary), dp(5f))
                 actionCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.STOP, p.bgSurface, dpF(1.85f)))
                 actionCircleBtn.contentDescription = L("停止生成", "Stop generating")
             }
             else -> {
-                actionCircleBtn.background = if (p.isDark) {
+                actionCircleBtn.background = android.graphics.drawable.InsetDrawable(if (p.isDark) {
                     circleBg(p.voiceCircleBg, dp(0.75f).coerceAtLeast(1), p.borderStrong)
                 } else {
                     circleBg(p.voiceCircleBg)
-                }
+                }, dp(5f))
                 actionCircleIcon.setImageDrawable(AppIconDrawable(AppIcon.VOICE, 0xFFFFFFFF.toInt(), dpF(1.9f)))
                 actionCircleBtn.contentDescription = L("语音输入", "Voice input")
             }
@@ -3344,6 +3955,7 @@ class SessionTabView(
                     overHasComposer = false,
                     settledPage = ChatSubPage.SETTINGS,
                 )
+                isNavPopTransition = true
                 isPredictiveBackActive = true
                 applyNavDepth(1f)
                 return
@@ -3458,6 +4070,9 @@ class SessionTabView(
         under.visibility = View.VISIBLE
         under.translationX = -w * 0.28f * d
         under.alpha = 1f - 0.16f * d
+        if (isNavPopTransition && under is SettingsView) {
+            under.setLatchedSelectionProgress(d)
+        }
 
         navDimScrimView.visibility = View.VISIBLE
         navDimScrimView.alpha = (if (AppStore.palette.isDark) 0.22f else 0.06f) * d
@@ -3559,6 +4174,7 @@ class SessionTabView(
         session: ChatSession,
         msg: ChatMessage,
         streamingAsstId: String?,
+        hasValidPrompt: Boolean = false,
         activeSearch: String?,
         isDark: Boolean,
         isEnglish: Boolean,
@@ -3601,6 +4217,7 @@ class SessionTabView(
         }
         return ChatRenderItem(
             message = msg,
+            canRegenerate = !msg.isUser && !isStreaming && !session.isArchived && !session.isLocked && hasValidPrompt,
             resolvedFallbackProvider = session.providerName,
             resolvedFallbackModel = session.modelName,
             isStreaming = isStreaming,
@@ -3628,11 +4245,14 @@ class SessionTabView(
         val wrapCode = AppStore.codeWordWrap
         val activeSearch = inChatSearchInput.text?.toString()
         val streamingAsstId = resolveStreamingAssistantId(session)
+        var hasValidPrompt = false
         val renderItems = session.messages.map { msg ->
+            if (msg.isUser) hasValidPrompt = msg.text.isNotBlank() || msg.attachments.isNotEmpty()
             buildRenderItemForMessage(
                 session = session,
                 msg = msg,
                 streamingAsstId = streamingAsstId,
+                hasValidPrompt = hasValidPrompt,
                 activeSearch = activeSearch,
                 isDark = isDark,
                 isEnglish = isEnglish,
@@ -3647,6 +4267,9 @@ class SessionTabView(
 
     private fun bindChatStageContent() {
         val session = targetChatSession()
+        val readOnly = session.isLocked || session.isArchived
+        val readOnlyChanged = lastBoundReadOnly != readOnly
+        lastBoundReadOnly = readOnly
         val pal = AppStore.palette
         val isDark = pal.isDark
         val isEnglish = MiloL10n.isEnglish
@@ -3657,8 +4280,11 @@ class SessionTabView(
         if (session.messages.isEmpty()) {
             stopStreamPacer()
             userDetachedFromBottomDuringStream = false
-            if (!session.isRunning) {
-                session.messages.forEach { streamStartUptimeByMsgId.remove(it.id) }
+            if (lastBoundChatSessionId != session.id || lastBoundMessageCount != 0 || !hasSeededTurnHaptics) {
+                // An empty chat has no history. Cancel any previous conversation's
+                // timers and let the first real reply be observed as a live turn.
+                turnHapticOrchestrator.reset()
+                hasSeededTurnHaptics = true
             }
             if (lastBoundChatSessionId != session.id) {
                 animatedEntryMsgIds.clear()
@@ -3682,6 +4308,7 @@ class SessionTabView(
             lastBoundChatSessionId = session.id
             lastBoundMessageCount = 0
             lastBoundMessageSeq = session.messageSeq
+            lastBoundRenderRevision = session.renderRevision
             lastBoundIsRunning = session.isRunning
             lastBoundIsDark = isDark
             lastBoundIsEnglish = isEnglish
@@ -3711,8 +4338,10 @@ class SessionTabView(
                 userDetachedFromBottomDuringStream = false
             }
             val contentMutated = sessionChanged ||
+                readOnlyChanged ||
                 session.messages.size != lastBoundMessageCount ||
                 session.messageSeq != lastBoundMessageSeq ||
+                session.renderRevision != lastBoundRenderRevision ||
                 lastBoundIsRunning != session.isRunning ||
                 settingsChanged
 
@@ -3730,14 +4359,19 @@ class SessionTabView(
                 }
                 hasSeededTurnHaptics = true
             } else {
-                if (streamingAsstMsg != null && !turnHapticOrchestrator.isTracking(streamingAsstMsg.id)) {
-                    turnHapticOrchestrator.trackTurn(
-                        turnId = streamingAsstMsg.id,
-                        preConnected = AppStore.hasRecentModelConnected(streamingAsstMsg.id),
-                    )
+                if (streamingAsstMsg != null) {
+                    val tracked = turnHapticOrchestrator.isTracking(streamingAsstMsg.id)
+                    // Regeneration can reuse a historical ID. Only a new running
+                    // state can restart it, never an old cached connection signal.
+                    if (!tracked || !lastBoundIsRunning) {
+                        turnHapticOrchestrator.trackTurn(
+                            turnId = streamingAsstMsg.id,
+                            preConnected = !tracked && AppStore.hasRecentModelConnected(streamingAsstMsg.id),
+                        )
+                    }
                 }
                 for (m in session.messages) {
-                    if (!m.isUser && turnHapticOrchestrator.isTracking(m.id)) {
+                    if (!m.isUser && turnHapticOrchestrator.needsSnapshot(m.id)) {
                         val isMsgRunning = session.isRunning && m.id == streamingAsstIdNow
                         turnHapticOrchestrator.onTurnSnapshot(buildSessionTurnHapticSnapshot(m, isMsgRunning))
                     }
@@ -3753,6 +4387,8 @@ class SessionTabView(
                 if (streamingPacerMsgId != streamingAsstMsg.id) {
                     streamingPacerMsgId = streamingAsstMsg.id
                     streamingDisplayedLen = if (sessionChanged) streamingAsstMsg.text.length else 0
+                } else if (streamingDisplayedLen > streamingAsstMsg.text.length) {
+                    streamingDisplayedLen = streamingAsstMsg.text.length
                 }
             }
 
@@ -3766,7 +4402,7 @@ class SessionTabView(
             }
             val entryPin = forceBottomOnNextBind || seqTriggeredEntry
             forceBottomOnNextBind = false
-            val hasPendingTargetJump = isInChatSearchOpen || (activeHereForJump && !AppStore.pendingInChatSearchQuery.isNullOrBlank())
+            val hasPendingTargetJump = isInChatSearchOpen || (activeHereForJump && AppStore.hasPendingInChatSearchFor(session.id))
 
             emptyBackdropView.visibility = View.GONE
             recyclerView.visibility = View.VISIBLE
@@ -3775,6 +4411,7 @@ class SessionTabView(
                 // on a streaming tick (same message count & tail ID), patch the mounted ViewHolder directly
                 // without rebuilding the entire ChatRenderItem list or running DiffUtil!
                 val tailUpdatedInPlace = !sessionChanged &&
+                    !readOnlyChanged &&
                     !settingsChanged &&
                     lastBoundIsRunning == session.isRunning &&
                     session.messages.size == lastBoundMessageCount &&
@@ -3807,6 +4444,7 @@ class SessionTabView(
             lastBoundChatSessionId = session.id
             lastBoundMessageCount = session.messages.size
             lastBoundMessageSeq = session.messageSeq
+            lastBoundRenderRevision = session.renderRevision
             lastBoundIsRunning = session.isRunning
             lastBoundIsDark = isDark
             lastBoundIsEnglish = isEnglish
@@ -3832,7 +4470,11 @@ class SessionTabView(
                     lastMsg.thinkingText.isNullOrEmpty() &&
                     lastMsg.processSteps.isEmpty()
                 val isColdOrEntryLoad = sessionChanged || entryPin || prevBoundCount <= 0
-                val needsFullPin = ChatScrollMath.shouldFullPinToBottomOnBind(
+                if (isColdOrEntryLoad) {
+                    clearChatSendStage()
+                }
+                val isSendStageActive = sendStageUserMsgId != null && !isColdOrEntryLoad
+                val needsFullPin = !isSendStageActive && ChatScrollMath.shouldFullPinToBottomOnBind(
                     itemCount = session.messages.size,
                     hasTargetJump = false,
                     contextChanged = sessionChanged,
@@ -3844,6 +4486,15 @@ class SessionTabView(
                     userDetachedFromBottom = userDetachedFromBottomDuringStream,
                 )
                 when {
+                    isSendStageActive -> {
+                        if (!userDetachedFromBottomDuringStream) {
+                            recyclerView.post {
+                                if (isAttachedToWindow && !isFrozenForExit && sendStageUserMsgId != null) {
+                                    syncChatSendStage(allowGlide = needsSendStageGlide)
+                                }
+                            }
+                        }
+                    }
                     needsFullPin -> {
                         userDetachedFromBottomDuringStream = false
                         if (isColdOrEntryLoad) {
@@ -3901,7 +4552,9 @@ class SessionTabView(
     }
 
     private fun openInChatSearch(initialQuery: String? = null, showKeyboard: Boolean = true) {
+        clearChatSendStage()
         isInChatSearchOpen = true
+        updateScrollToBottomBtnVisibility()
         cancelBottomPinLatch()
         inChatSearchBar.visibility = View.VISIBLE
         updateTopScrimHeight(topSafeInsetPx + dp(168f))
@@ -3932,6 +4585,7 @@ class SessionTabView(
     private fun closeInChatSearch() {
         if (!isInChatSearchOpen && inChatSearchBar.visibility == View.GONE) return
         isInChatSearchOpen = false
+        updateScrollToBottomBtnVisibility()
         inChatSearchBar.visibility = View.GONE
         updateTopScrimHeight(topSafeInsetPx + dp(132f))
         syncTopScrimScrollAlpha()
@@ -3954,7 +4608,7 @@ class SessionTabView(
         inChatSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textMuted, dpF(1.8f)))
         inChatSearchInput.hint = L("在聊天中查找…", "Find in chat…")
         inChatSearchInput.setTextColor(p.textPrimary)
-        inChatSearchInput.setHintTextColor(p.textMuted)
+        inChatSearchInput.setHintTextColor(p.textSecondary)
         inChatSearchCountView.setTextColor(p.textMuted)
         if (searchMatchHits.isEmpty() && !inChatSearchInput.text.isNullOrBlank()) {
             inChatSearchCountView.text = L("0 命中", "0 hits")
@@ -4078,6 +4732,7 @@ class SessionTabView(
             !navSpring.isRunning &&
             session.isRunning &&
             lastBoundIsRunning &&
+            lastBoundReadOnly == (session.isLocked || session.isArchived) &&
             session.messages.isNotEmpty() &&
             session.messages.size == lastBoundMessageCount &&
             lastBoundIsDark == p.isDark &&
@@ -4099,6 +4754,7 @@ class SessionTabView(
 
         val attachmentContextKey = if (viewingProject != null) "proj_${viewingProject.id}" else session.id
         if (lastAttachmentsContextKey != attachmentContextKey) {
+            cancelComposerDictation()
             lastAttachmentsContextKey = attachmentContextKey
             val savedAtts = AppStore.getComposerAttachments(
                 sessionId = if (viewingProject != null) null else session.id,
@@ -4218,13 +4874,13 @@ class SessionTabView(
             when (subPage) {
                 ChatSubPage.PROJECTS_HUB -> {
                     headerTitleView.text = L("项目", "Projects")
-                    showNewChatBtn = true
+                    showNewChatBtn = AppStore.projects.isNotEmpty()
                     showMoreBtn = false
                     newChatIconKind = AppIcon.PLUS
                 }
                 ChatSubPage.SCHEDULED_TASKS -> {
                     headerTitleView.text = L("定时任务", "Scheduled Tasks")
-                    showNewChatBtn = true
+                    showNewChatBtn = AppStore.scheduledTasks.isNotEmpty()
                     showMoreBtn = false
                     newChatIconKind = AppIcon.PLUS
                 }
@@ -4339,9 +4995,8 @@ class SessionTabView(
                 }
                 bindChatStageContent()
                 val activeHere = if (isPushedWorkspace) AppStore.isPushedSubPageActive else !AppStore.isPushedSubPageActive
-                val pendingQuery = if (activeHere) AppStore.pendingInChatSearchQuery else null
+                val pendingQuery = if (activeHere) AppStore.consumePendingInChatSearchFor(targetChatSession().id) else null
                 if (!pendingQuery.isNullOrBlank()) {
-                    AppStore.pendingInChatSearchQuery = null
                     openInChatSearch(initialQuery = pendingQuery, showKeyboard = false)
                 }
             }
@@ -4349,6 +5004,7 @@ class SessionTabView(
 
         when {
             isPushSettingsRoute -> {
+                isNavPopTransition = false
                 val startDepth = if (navSpring.isRunning) currentNavDepth else 0f
                 isPredictiveBackActive = false
                 prepareNavTransition(
@@ -4362,14 +5018,16 @@ class SessionTabView(
                 navSpring.animateTo(startDepth * 1000f, 1000f)
             }
             isPopSettingsRoute -> {
+                isNavPopTransition = true
                 val startDepth = if (isPredictiveBackActive || navSpring.isRunning) {
                     currentNavDepth.coerceIn(0f, 1f)
                 } else {
                     1f
                 }
                 isPredictiveBackActive = false
+                val targetUnder = viewForSettingsRoute(settingsRoute)
                 prepareNavTransition(
-                    under = viewForSettingsRoute(settingsRoute),
+                    under = targetUnder,
                     over = viewForSettingsRoute(prevSettingsRoute),
                     underHasComposer = false,
                     overHasComposer = false,
@@ -4475,7 +5133,7 @@ class SessionTabView(
             val activeHere = if (isPushedWorkspace) AppStore.isPushedSubPageActive else !AppStore.isPushedSubPageActive
             if (!isAttachedToWindow || !isShown || !activeHere) return@subscribeTurnPhase
             if (ev.sessionId == targetChatSession().id) {
-                turnHapticOrchestrator.trackTurn(ev.messageId, preConnected = true)
+                turnHapticOrchestrator.receiveConnected(ev.messageId)
             }
         }
     }
@@ -4488,11 +5146,14 @@ class SessionTabView(
         unsubscribeTurnPhase = null
         turnHapticOrchestrator.reset()
         hasSeededTurnHaptics = false
-        if (isVoiceListening) {
-            isVoiceListening = false
-        }
+        dictation.cancel()
         speechController.release()
         stopStreamPacer()
+        recyclerView.removeCallbacks(postLayoutChatUiSyncRunnable)
+        postLayoutChatUiSyncScheduled = false
+        postLayoutSendStagePending = false
+        postLayoutScrollBtnPending = false
+        clearChatSendStage()
         cancelBottomPinLatch()
         removeCallbacks(hardwareImeFallbackRunnable)
         fallbackAnimator?.cancel()
@@ -4520,11 +5181,15 @@ class SessionTabView(
             }
             add(
                 SessionContextMenu.MenuActionItem(icon = AppIcon.EDIT, label = L("编辑并重发", "Edit & Resend")) {
-                    if (session.isLocked) {
+                    if (session.isLocked || session.isArchived) {
                         HapticsEngine.destructiveWarning(anchor)
                         MiloToast.show(
                             context,
-                            L("会话已锁定，请先解锁后再编辑", "Chat is locked; unlock it before editing"),
+                            if (session.isArchived) {
+                                L("会话已归档，请先恢复后再编辑", "Chat is archived; restore it before editing")
+                            } else {
+                                L("会话已锁定，请先解锁后再编辑", "Chat is locked; unlock it before editing")
+                            },
                         )
                     } else {
                         MonochromeDialog.showTextValueEditorDialog(
@@ -4536,8 +5201,8 @@ class SessionTabView(
                             confirmLabel = L("重新发送", "Resend"),
                             multiLine = true,
                         ) { edited ->
-                            if (AppStore.editAndResendUserMessage(session.id, msg.id, edited)) {
-                                MiloToast.show(context, L("已更新并重新发送", "Updated and resent"))
+                            if (!AppStore.editAndResendUserMessage(session.id, msg.id, edited)) {
+                                MiloToast.show(context, AppStore.consumeLastToastMessage() ?: L("当前无法重发", "Cannot resend right now"))
                             }
                         }
                     }
@@ -4555,11 +5220,15 @@ class SessionTabView(
                     isDestructive = true,
                     showDividerAbove = true,
                 ) {
-                    if (session.isLocked) {
+                    if (session.isLocked || session.isArchived) {
                         HapticsEngine.destructiveWarning(anchor)
                         MiloToast.show(
                             context,
-                            L("会话已锁定，请先解锁后再删除消息", "Chat is locked; unlock it before deleting messages"),
+                            if (session.isArchived) {
+                                L("会话已归档，请先恢复后再删除消息", "Chat is archived; restore it before deleting messages")
+                            } else {
+                                L("会话已锁定，请先解锁后再删除消息", "Chat is locked; unlock it before deleting messages")
+                            },
                         )
                     } else {
                         MonochromeDialog.showConfirmDestructive(
@@ -4585,6 +5254,7 @@ class SessionTabView(
 
     private data class ChatRenderItem(
         val message: ChatMessage,
+        val canRegenerate: Boolean,
         val resolvedFallbackProvider: String,
         val resolvedFallbackModel: String,
         val isStreaming: Boolean = false,
@@ -4704,6 +5374,8 @@ class SessionTabView(
 
             init {
                 root.orientation = LinearLayout.VERTICAL
+                root.clipChildren = false
+                root.clipToPadding = false
                 root.layoutParams = RecyclerView.LayoutParams(
                     LayoutParams.MATCH_PARENT,
                     LayoutParams.WRAP_CONTENT,
@@ -4795,7 +5467,7 @@ class SessionTabView(
                                 AttachmentMediaPreview.showFullScreenViewer(context, visualAttachments, vIdx)
                             }
                             if (onLongPress != null) {
-                                setOnLongClickListener {
+                                setMiloLongClickListener {
                                     onLongPress(it)
                                     true
                                 }
@@ -4881,7 +5553,7 @@ class SessionTabView(
                                 AttachmentMediaPreview.openOrPreviewAttachment(context, att, visualAttachments)
                             }
                             if (onLongPress != null) {
-                                setOnLongClickListener {
+                                setMiloLongClickListener {
                                     onLongPress(it)
                                     true
                                 }
@@ -4988,7 +5660,10 @@ class SessionTabView(
                     setPadding(dp(2f), dp(7f), dp(2f), 0)
                     visibility = View.GONE
                 }
-                actionsHost = FrameLayout(context)
+                actionsHost = FrameLayout(context).apply {
+                    clipChildren = false
+                    clipToPadding = false
+                }
 
                 root.addView(
                     headerHost,
@@ -5188,21 +5863,10 @@ class SessionTabView(
                         )
                     }
 
-                    if (wasHidden && isStreaming && lastMdVisibleForMsgId != boundMsgId && ValueAnimator.areAnimatorsEnabled()) {
-                        lastMdVisibleForMsgId = boundMsgId
-                        mdBodyCol.animate().cancel()
-                        mdBodyCol.alpha = 0f
-                        mdBodyCol.translationY = 0f
-                        mdBodyCol.animate()
-                            .alpha(1f)
-                            .setDuration(MiloMotion.QUICK_MS)
-                            .setInterpolator(MiloMotion.EASE_OUT)
-                            .start()
-                    } else {
-                        lastMdVisibleForMsgId = boundMsgId
-                        mdBodyCol.alpha = 1f
-                        mdBodyCol.translationY = 0f
-                    }
+                    lastMdVisibleForMsgId = boundMsgId
+                    mdBodyCol.animate().cancel()
+                    mdBodyCol.alpha = 1f
+                    mdBodyCol.translationY = 0f
 
                     val footerHint = resolveBottomStreamingHint(
                         isStreaming = isStreaming,
@@ -5246,48 +5910,71 @@ class SessionTabView(
                 }
 
                 if (lastTimelineSlotKeys != desiredKeys) {
-                    val existingCards = mutableMapOf<String, InlineToolGroupCardView>()
-                    val existingMdCols = mutableMapOf<String, LinearLayout>()
-                    for (i in 0 until mdBodyCol.childCount) {
-                        val child = mdBodyCol.getChildAt(i)
-                        val key = child.tag as? String ?: continue
-                        if (child is InlineToolGroupCardView) {
-                            existingCards[key] = child
-                        } else if (child is LinearLayout) {
-                            existingMdCols[key] = child
-                        }
-                    }
-                    mdBodyCol.removeAllViews()
-                    desiredKeys.forEachIndexed { slotIdx, key ->
-                        val v: View = if (key.startsWith("tg:")) {
-                            existingCards[key] ?: InlineToolGroupCardView(context).apply {
-                                tag = key
-                                onToggleExpand = { groupKey, currentlyExpanded, _ ->
-                                    if (currentlyExpanded) {
-                                        expandedToolGroupKeys.remove(groupKey)
-                                    } else {
-                                        expandedToolGroupKeys.add(groupKey)
-                                    }
-                                    collapsedLiveToolGroupKeys.remove(groupKey)
-                                    if (recyclerView.isComputingLayout) {
-                                        recyclerView.post { submitMessagesToAdapter(forceReset = false) }
-                                    } else {
-                                        submitMessagesToAdapter(forceReset = false)
-                                    }
+                    val isPurePrefixAppend = lastTimelineSlotKeys.isNotEmpty() &&
+                        desiredKeys.size > lastTimelineSlotKeys.size &&
+                        mdBodyCol.childCount == lastTimelineSlotKeys.size &&
+                        lastTimelineSlotKeys.indices.all { lastTimelineSlotKeys[it] == desiredKeys[it] }
+
+                    fun createTimelineSlotView(key: String): View = if (key.startsWith("tg:")) {
+                        InlineToolGroupCardView(context).apply {
+                            tag = key
+                            onToggleExpand = { groupKey, currentlyExpanded, _ ->
+                                if (currentlyExpanded) {
+                                    expandedToolGroupKeys.remove(groupKey)
+                                } else {
+                                    expandedToolGroupKeys.add(groupKey)
+                                }
+                                collapsedLiveToolGroupKeys.remove(groupKey)
+                                if (recyclerView.isComputingLayout) {
+                                    recyclerView.post { submitMessagesToAdapter(forceReset = false) }
+                                } else {
+                                    submitMessagesToAdapter(forceReset = false)
                                 }
                             }
-                        } else {
-                            existingMdCols[key] ?: LinearLayout(context).apply {
-                                orientation = LinearLayout.VERTICAL
-                                tag = key
+                        }
+                    } else {
+                        LinearLayout(context).apply {
+                            orientation = LinearLayout.VERTICAL
+                            tag = key
+                        }
+                    }
+
+                    if (isPurePrefixAppend) {
+                        for (slotIdx in lastTimelineSlotKeys.size until desiredKeys.size) {
+                            val key = desiredKeys[slotIdx]
+                            mdBodyCol.addView(
+                                createTimelineSlotView(key),
+                                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                                    if (slotIdx > 0) topMargin = dp(10f)
+                                },
+                            )
+                        }
+                    } else {
+                        val existingCards = mutableMapOf<String, InlineToolGroupCardView>()
+                        val existingMdCols = mutableMapOf<String, LinearLayout>()
+                        for (i in 0 until mdBodyCol.childCount) {
+                            val child = mdBodyCol.getChildAt(i)
+                            val key = child.tag as? String ?: continue
+                            if (child is InlineToolGroupCardView) {
+                                existingCards[key] = child
+                            } else if (child is LinearLayout) {
+                                existingMdCols[key] = child
                             }
                         }
-                        mdBodyCol.addView(
-                            v,
-                            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
-                                if (slotIdx > 0) topMargin = if (key.startsWith("tg:")) dp(10f) else dp(10f)
-                            },
-                        )
+                        mdBodyCol.removeAllViews()
+                        desiredKeys.forEachIndexed { slotIdx, key ->
+                            val v: View = if (key.startsWith("tg:")) {
+                                existingCards[key] ?: createTimelineSlotView(key)
+                            } else {
+                                existingMdCols[key] ?: createTimelineSlotView(key)
+                            }
+                            mdBodyCol.addView(
+                                v,
+                                LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT).apply {
+                                    if (slotIdx > 0) topMargin = dp(10f)
+                                },
+                            )
+                        }
                     }
                     lastTimelineSlotKeys = desiredKeys
                 }
@@ -5418,7 +6105,7 @@ class SessionTabView(
                                     roundedBg(p.userChatBubble, dpF(20f))
                             }
                             maxWidth = (context.resources.displayMetrics.widthPixels * 0.80f).toInt()
-                            setOnLongClickListener {
+                            setMiloLongClickListener {
                                 showUserMessageMenu(it, targetChatSession(), msg)
                                 true
                             }
@@ -5874,11 +6561,20 @@ class SessionTabView(
                 }
 
                 if (renderItem.isStreaming) {
-                    if (actionsHost.visibility != View.GONE) actionsHost.visibility = View.GONE
+                    actionsHost.minimumHeight = dp(48f)
+                    if (actionsHost.visibility != View.INVISIBLE) {
+                        actionsHost.animate().cancel()
+                        actionsHost.alpha = 0f
+                        actionsHost.visibility = View.INVISIBLE
+                    }
                     lastActionsSig = null
                 } else {
+                    val wasStreamingHidden = actionsHost.visibility == View.INVISIBLE && lastActionsSig == null
+                    actionsHost.minimumHeight = 0
                     actionsHost.visibility = View.VISIBLE
-                    val actionsSig = "${msg.id}|${msg.text.length}|${msg.text.hashCode()}|${msg.codeSnippet.orEmpty().hashCode()}|${msg.codeLanguage.orEmpty()}|${p.isDark}|${p.accent}|$resolvedModel|${MiloL10n.isEnglish}"
+                    val curSessionForActions = targetChatSession()
+                    val canRegenerateHere = renderItem.canRegenerate
+                    val actionsSig = "${msg.id}|${msg.text.length}|${msg.text.hashCode()}|${msg.codeSnippet.orEmpty().hashCode()}|${msg.codeLanguage.orEmpty()}|${p.isDark}|${p.accent}|$resolvedModel|${MiloL10n.isEnglish}|${curSessionForActions.isLocked}|${curSessionForActions.isArchived}|$canRegenerateHere"
                     if (lastActionsSig != actionsSig) {
                         lastActionsSig = actionsSig
                         actionsHost.removeAllViews()
@@ -5889,9 +6585,25 @@ class SessionTabView(
                             clipChildren = false
                             clipToPadding = false
                         }
+                        if (wasStreamingHidden && ValueAnimator.areAnimatorsEnabled()) {
+                            actionsHost.animate().cancel()
+                            actionsHost.alpha = 0f
+                            actionsHost.animate()
+                                .alpha(1f)
+                                .setDuration(340L)
+                                .setInterpolator(MiloMotion.EASE_OUT)
+                                .start()
+                        } else {
+                            actionsHost.animate().cancel()
+                            actionsHost.alpha = 1f
+                        }
                         val fullCopy = if (!msg.codeSnippet.isNullOrBlank()) {
                             val lang = msg.codeLanguage.orEmpty()
-                            "${msg.text}\n\n```$lang\n${msg.codeSnippet}\n```"
+                            if (msg.text.isBlank()) {
+                                "```$lang\n${msg.codeSnippet}\n```"
+                            } else {
+                                "${msg.text}\n\n```$lang\n${msg.codeSnippet}\n```"
+                            }
                         } else {
                             msg.text
                         }
@@ -5899,35 +6611,23 @@ class SessionTabView(
                         fun makeActionIconBtn(
                             icon: AppIcon,
                             desc: String,
-                            isFirst: Boolean = false,
-                            strokeDp: Float = 1.75f,
+                            strokeDp: Float = 1.6f,
                             onTap: (FrameLayout, ImageView) -> Unit,
                         ): FrameLayout {
                             val iv = ImageView(context).apply {
-                                setImageDrawable(AppIconDrawable(icon, p.textMuted, dpF(strokeDp)))
+                                setImageDrawable(AppIconDrawable(icon, p.textSecondary, dpF(strokeDp)))
                             }
                             return FrameLayout(context).apply {
                                 contentDescription = desc
                                 isClickable = true
-                                isFocusable = false
+                                isFocusable = true
                                 layoutParams = LinearLayout.LayoutParams(
-                                    dp(if (isFirst) 28f else 36f),
-                                    dp(36f),
+                                    dp(44f),
+                                    dp(44f),
                                 )
-                                val iconLp = if (isFirst) {
-                                    // Align COPY icon's optical left ink edge (2.1dp + ~0.48dp = ~2.6dp)
-                                    // directly under mdBodyCol's first character (2dp padding + ~0.6dp sidebearing).
-                                    FrameLayout.LayoutParams(
-                                        dp(16f),
-                                        dp(16f),
-                                        Gravity.START or Gravity.CENTER_VERTICAL,
-                                    ).apply {
-                                        marginStart = dp(2.1f)
-                                    }
-                                } else {
-                                    FrameLayout.LayoutParams(dp(16f), dp(16f), Gravity.CENTER)
-                                }
+                                val iconLp = FrameLayout.LayoutParams(dp(18f), dp(18f), Gravity.CENTER)
                                 addView(iv, iconLp)
+                                applyPressFeedback(p, isCircle = true)
                                 setOnTouchListener { v, ev ->
                                     when (ev.actionMasked) {
                                         MotionEvent.ACTION_DOWN -> v.alpha = 0.52f
@@ -5940,12 +6640,12 @@ class SessionTabView(
                         }
 
                         var copyResetRunnable: Runnable? = null
-                        val copyBtn = makeActionIconBtn(AppIcon.COPY, L("复制内容", "Copy"), isFirst = true, strokeDp = 1.7f) { btn, iv ->
+                        val copyBtn = makeActionIconBtn(AppIcon.COPY, L("复制内容", "Copy"), strokeDp = 1.6f) { btn, iv ->
                             copyText(fullCopy)
                             iv.setImageDrawable(AppIconDrawable(AppIcon.CHECK, p.accent, dpF(1.9f)))
                             copyResetRunnable?.let { btn.removeCallbacks(it) }
                             val restore = Runnable {
-                                iv.setImageDrawable(AppIconDrawable(AppIcon.COPY, p.textMuted, dpF(1.7f)))
+                                iv.setImageDrawable(AppIconDrawable(AppIcon.COPY, p.textSecondary, dpF(1.6f)))
                             }
                             copyResetRunnable = restore
                             btn.postDelayed(restore, 1200L)
@@ -5954,38 +6654,48 @@ class SessionTabView(
                             collapseComposer()
                             BotSheets.showSelectTextSheet(context, resolvedModel, fullCopy)
                         }
-                        val regenerateBtn = makeActionIconBtn(AppIcon.REFRESH, L("重新生成", "Regenerate")) { btn, _ ->
-                            val curSess = targetChatSession()
-                            if (curSess.isLocked) {
-                                HapticsEngine.destructiveWarning(btn)
-                                MiloToast.show(
-                                    context,
-                                    L("会话已锁定，请先解锁后再重新生成", "Chat is locked; unlock it before regenerating"),
-                                )
-                            } else if (AppStore.regenerateAssistantMessage(curSess.id, msg.id)) {
-                                // Tracked automatically on next bind / turn.phase
-                            } else {
-                                HapticsEngine.destructiveWarning(btn)
-                                MiloToast.show(
-                                    context,
-                                    L("当前无法重新生成此回复", "Cannot regenerate this reply right now"),
-                                )
-                            }
-                        }
                         val forkBtn = makeActionIconBtn(AppIcon.FORK, L("创建分支", "Fork chat")) { btn, _ ->
                             collapseComposer()
                             ForkSessionSheet.show(context, targetChatSession(), msg)
                         }
                         msgActionsRow.addView(copyBtn)
                         msgActionsRow.addView(selectTextBtn)
-                        msgActionsRow.addView(regenerateBtn)
+                        if (canRegenerateHere) {
+                            val regenerateBtn = makeActionIconBtn(AppIcon.REFRESH, L("重新生成", "Regenerate")) { btn, _ ->
+                                val curSess = targetChatSession()
+                                if (curSess.isLocked) {
+                                    HapticsEngine.destructiveWarning(btn)
+                                    MiloToast.show(
+                                        context,
+                                        L("会话已锁定，请先解锁后再重新生成", "Chat is locked; unlock it before regenerating"),
+                                    )
+                                } else if (curSess.isArchived) {
+                                    HapticsEngine.destructiveWarning(btn)
+                                    MiloToast.show(
+                                        context,
+                                        L("会话已归档，请先恢复后再重新生成", "Chat is archived; restore it before regenerating"),
+                                    )
+                                } else if (AppStore.regenerateAssistantMessage(curSess.id, msg.id)) {
+                                    // Tracked automatically on next bind / turn.phase
+                                } else {
+                                    HapticsEngine.destructiveWarning(btn)
+                                    MiloToast.show(
+                                        context,
+                                        AppStore.consumeLastToastMessage() ?: L("当前无法重新生成此回复", "Cannot regenerate this reply right now"),
+                                    )
+                                }
+                            }
+                            msgActionsRow.addView(regenerateBtn)
+                        }
                         msgActionsRow.addView(forkBtn)
                         actionsHost.addView(
                             msgActionsRow,
                             FrameLayout.LayoutParams(
                                 FrameLayout.LayoutParams.MATCH_PARENT,
                                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                            ),
+                            ).apply {
+                                marginStart = -dp(11f)
+                            },
                         )
                     }
                 }
@@ -6329,6 +7039,20 @@ internal class LeftEdgeShadowView(context: Context) : View(context) {
         super.onDraw(canvas)
         if (width > 0 && height > 0) {
             canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), paint)
+        }
+    }
+}
+
+internal object ChatQueuePresentationMath {
+    fun visibleItems(items: List<BotQueuedPrompt>, expanded: Boolean): List<BotQueuedPrompt> =
+        if (expanded || items.size <= 1) items else items.take(1)
+
+    fun toggleLabel(totalCount: Int, expanded: Boolean, isEnglish: Boolean): String? {
+        if (totalCount <= 1) return null
+        return if (expanded) {
+            if (isEnglish) "Collapse queue" else "收起队列"
+        } else {
+            if (isEnglish) "View all $totalCount" else "查看全部 $totalCount 条"
         }
     }
 }

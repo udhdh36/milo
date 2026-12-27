@@ -1,3 +1,4 @@
+import CMiloNative
 import CoreGraphics
 import Foundation
 @testable import MiloCore
@@ -400,6 +401,11 @@ final class MiloTests: XCTestCase {
         for icon in MiloIcon.allCases where icon != .MORE_DOTS && icon != .MORE_VERTICAL && icon != .STOP {
             let bounds = icon.path.boundingRect
             XCTAssertGreaterThan(bounds.width + bounds.height, 0, "Parsed path for \(icon) is empty")
+            let cgBounds = icon.path.cgPath.boundingBoxOfPath
+            XCTAssertGreaterThanOrEqual(cgBounds.minX, 1.5, "\(icon) minX (\(cgBounds.minX)) clips left stroke edge")
+            XCTAssertGreaterThanOrEqual(cgBounds.minY, 1.5, "\(icon) minY (\(cgBounds.minY)) clips top stroke edge")
+            XCTAssertLessThanOrEqual(cgBounds.maxX, 22.5, "\(icon) maxX (\(cgBounds.maxX)) clips right stroke edge")
+            XCTAssertLessThanOrEqual(cgBounds.maxY, 22.5, "\(icon) maxY (\(cgBounds.maxY)) clips bottom stroke edge")
         }
 
         // 2. Every AppIconName in seed data maps 1:1 to its matching MiloIcon (especially BOT -> .BOT, never '@')
@@ -2033,13 +2039,15 @@ final class MiloTests: XCTestCase {
 
         let railSrc = try String(contentsOf: viewsDir.appendingPathComponent("Sidebar/ActivityRailView.swift"), encoding: .utf8)
         XCTAssertTrue(railSrc.contains("borderlessActivePillFill"), "ActivityRailView must render borderless soft active pills")
-        XCTAssertTrue(railSrc.contains("matchedGeometryEffect(id: \"miloRailActivePill\""), "ActivityRailView must glide active pill with matchedGeometryEffect")
-        XCTAssertTrue(railSrc.contains("isMatchedPillOwner"), "ActivityRailView must enforce single matchedGeometryEffect source owner")
+        XCTAssertFalse(railSrc.contains("matchedGeometryEffect(id: \"miloRailActivePill\""), "ActivityRailView must snap active pill directly without gliding trail")
+        XCTAssertFalse(railSrc.contains(".animation(MiloMotion.snappySpring, value: state.activeDockId)"), "ActivityRailView must not spring-glide dock active selection")
+        XCTAssertTrue(railSrc.contains(".buttonStyle(.miloDock)"), "ActivityRailView navigation items must use direct zero-trail .miloDock style")
         XCTAssertFalse(railSrc.contains("isActive && !palette.isDark ? palette.border"), "Active rail pill must remain borderless")
 
         let rootSrc = try String(contentsOf: viewsDir.appendingPathComponent("MiloRootView.swift"), encoding: .utf8)
-        XCTAssertTrue(rootSrc.contains("SidebarDepthBlurModifier"), "MiloRootView must use depth-blur sidebar reveal modifier")
-        XCTAssertTrue(rootSrc.contains(".transition(.miloDepthBlurSidebar)"), "SidebarView must transition with depth-blur reveal")
+        XCTAssertTrue(rootSrc.contains("SidebarDepthBlurModifier"), "MiloRootView must use crisp depth sidebar reveal modifier")
+        XCTAssertTrue(rootSrc.contains(".transition(.miloDepthBlurSidebar)"), "SidebarView must transition with depth reveal")
+        XCTAssertFalse(rootSrc.contains(".blur(radius:"), "MiloRootView must never apply raw .blur(radius:) over sidebar text")
 
         let sidebarSrc = try String(contentsOf: viewsDir.appendingPathComponent("Sidebar/SidebarView.swift"), encoding: .utf8)
         XCTAssertTrue(sidebarSrc.contains(".ultraThinMaterial"), "SidebarView must render translucent frosted material backdrop")
@@ -2437,6 +2445,79 @@ final class MiloTests: XCTestCase {
         XCTAssertFalse(MiloDesktopHaptics.isEnabled)
         store.setHapticsEnabled(true)
         XCTAssertTrue(MiloDesktopHaptics.isEnabled)
+
+        var emittedDesktopCues: [MiloDesktopHaptics.Cue] = []
+        MiloDesktopHaptics.onEmitForTesting = { emittedDesktopCues.append($0) }
+        defer { MiloDesktopHaptics.onEmitForTesting = nil }
+
+        let sess = store.createSession(projectId: nil, title: "桌面推理震动")
+        store.selectSession(sess.id)
+        let startPatch: [String: Any] = [
+            "rev": 1001,
+            "kind": "session",
+            "session": [
+                "id": sess.id,
+                "title": sess.title,
+                "providerName": "OpenAI",
+                "modelName": "GPT-5.4",
+                "reasoningEffort": "HIGH",
+                "isRunning": true,
+                "activeMessageId": "a_haptic_1",
+                "messages": [
+                    ["id": "u_haptic_1", "isUser": true, "text": "分析架构", "timestamp": "18:00"],
+                    ["id": "a_haptic_1", "isUser": false, "text": "", "thinkingText": "正在分析核心瓶颈…", "timestamp": "18:00"]
+                ]
+            ]
+        ]
+        store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: JSONSerialization.data(withJSONObject: startPatch)))
+        XCTAssertTrue(emittedDesktopCues.isEmpty)
+
+        // First answer chunk after reasoning emits reasoningToAnswer once
+        let firstAnsPatch: [String: Any] = [
+            "rev": 1002,
+            "kind": "messageChunk",
+            "sessionId": sess.id,
+            "messageId": "a_haptic_1",
+            "textAppend": "结论如下："
+        ]
+        store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: JSONSerialization.data(withJSONObject: firstAnsPatch)))
+        let secondAnsPatch: [String: Any] = [
+            "rev": 1003,
+            "kind": "messageChunk",
+            "sessionId": sess.id,
+            "messageId": "a_haptic_1",
+            "textAppend": "继续补充细节"
+        ]
+        store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: JSONSerialization.data(withJSONObject: secondAnsPatch)))
+        XCTAssertEqual(emittedDesktopCues, [.reasoningToAnswer])
+
+        // Session settlement emits turnComplete
+        let donePatch: [String: Any] = [
+            "rev": 1004,
+            "kind": "session",
+            "session": [
+                "id": sess.id,
+                "title": sess.title,
+                "providerName": "OpenAI",
+                "modelName": "GPT-5.4",
+                "reasoningEffort": "HIGH",
+                "isRunning": false,
+                "messages": [
+                    ["id": "u_haptic_1", "isUser": true, "text": "分析架构", "timestamp": "18:00"],
+                    ["id": "a_haptic_1", "isUser": false, "text": "结论如下：继续补充细节", "thinkingText": "正在分析核心瓶颈…", "timestamp": "18:00"]
+                ]
+            ]
+        ]
+        store.applyRemoteDelta(try JSONDecoder().decode(WireDeltaPatch.self, from: JSONSerialization.data(withJSONObject: donePatch)))
+        XCTAssertEqual(emittedDesktopCues, [.reasoningToAnswer, .turnComplete])
+
+        // Disabled haptics emits nothing
+        emittedDesktopCues.removeAll()
+        store.setHapticsEnabled(false)
+        MiloDesktopHaptics.emit(.reasoningToAnswer)
+        MiloDesktopHaptics.emit(.turnComplete)
+        XCTAssertTrue(emittedDesktopCues.isEmpty)
+        store.setHapticsEnabled(true)
     }
 
     func testQuotaWindowBarEmbedsPercentageInsidePillAndOmitsEmptyResetDash() throws {
@@ -2549,5 +2630,333 @@ final class MiloTests: XCTestCase {
             violations.isEmpty,
             "Design System v2.0 violations found in Sources/MiloCore/Views/:\n\(violations.joined(separator: "\n"))"
         )
+    }
+
+    @MainActor
+    func testModelSelectorBoxingMetricsHeightSpringAndConfiguredProviders() throws {
+        // 1. Deterministic framed model-list heights and provider slot geometry
+        XCTAssertEqual(ModelSelectorLayoutMetrics.naturalListHeight(modelCount: 0), 54)
+        XCTAssertEqual(ModelSelectorLayoutMetrics.naturalListHeight(modelCount: 1), 54)
+        XCTAssertEqual(ModelSelectorLayoutMetrics.naturalListHeight(modelCount: 4), 219)
+        XCTAssertEqual(ModelSelectorLayoutMetrics.naturalListHeight(modelCount: 5), 274)
+        XCTAssertEqual(ModelSelectorLayoutMetrics.targetListHeight(modelCount: 1), 54)
+        XCTAssertEqual(ModelSelectorLayoutMetrics.targetListHeight(modelCount: 4), 219)
+        XCTAssertEqual(ModelSelectorLayoutMetrics.targetListHeight(modelCount: 10), 274)
+        XCTAssertEqual(ModelSelectorLayoutMetrics.targetListHeight(modelCount: 8, maxHeight: ModelSelectorLayoutMetrics.maxVisibleScoutListHeight), 219)
+
+        let slot4 = ModelSelectorLayoutMetrics.providerSlotWidth(providerCount: 4)
+        let slot6 = ModelSelectorLayoutMetrics.providerSlotWidth(providerCount: 6)
+        XCTAssertEqual(slot4, slot6, "More than 4 providers must keep exact 4-column viewport width")
+        XCTAssertGreaterThan(ModelSelectorLayoutMetrics.providerSlotWidth(providerCount: 2), slot4)
+
+        // 2. Critically damped 120Hz height spring converges smoothly with zero overshoot in both directions
+        func verifySpring(from start: CGFloat, to target: CGFloat) {
+            var pos = start
+            var vel: CGFloat = 0
+            var settled = false
+            let growing = target > start
+            for _ in 0..<120 {
+                let next = ModelSelectorHeightSpring.stepPhysics(position: pos, velocity: vel, target: target, dt: 1.0 / 120.0)
+                if growing {
+                    XCTAssertLessThanOrEqual(next.position, target + 0.5, "Height spring must not overshoot target when growing")
+                } else {
+                    XCTAssertGreaterThanOrEqual(next.position, target - 0.5, "Height spring must not undershoot target when shrinking")
+                }
+                pos = next.position
+                vel = next.velocity
+                if next.settled {
+                    settled = true
+                    break
+                }
+            }
+            XCTAssertTrue(settled, "Height spring must settle within 1s")
+            XCTAssertEqual(pos, target, accuracy: 0.01)
+        }
+        verifySpring(from: 54, to: 274)
+        verifySpring(from: 274, to: 54)
+
+        // Reduced-motion mode must snap immediately without waiting on frames
+        let spring = ModelSelectorHeightSpring(initialHeight: 54)
+        spring.animate(to: 219, reducedMotion: true)
+        XCTAssertEqual(spring.currentHeight, 219)
+        spring.stop()
+
+        // 3. Configured provider selector filtering matches Android & Linux
+        let store = AppStore(inMemory: true)
+        for i in store.state.providerSubscriptions.indices {
+            store.state.providerSubscriptions[i].authenticated = false
+            store.state.providerSubscriptions[i].isEnabled = true
+        }
+        store.providerConfigs = [:]
+        XCTAssertEqual(store.configuredProvidersForSelector(), SeedData.providers)
+
+        store.providerConfigs["Antigravity"] = ProviderUserConfig(provider: "Antigravity", hasApiKey: true)
+        store.providerConfigs["ChatGPT"] = ProviderUserConfig(provider: "ChatGPT", hasApiKey: true)
+        XCTAssertEqual(store.configuredProvidersForSelector(), ["ChatGPT", "Antigravity"])
+
+        // 4. Popover & Scout popover instantiate cleanly and lock boxed chrome & spring invariants in source
+        let pop = ModelSelectorPopoverView(config: store.currentSessionModelConfig(), store: store, onApply: { _, _, _, _, _ in }, onClose: {})
+        XCTAssertNotNil(pop.body)
+        let scoutPop = ScoutModelSelectorPopoverView(
+            store: store,
+            currentScoutProvider: "",
+            currentScoutModel: "",
+            currentScoutEffort: .LOW,
+            currentScoutPermission: .READ_ONLY,
+            currentScoutFastMode: false,
+            fallbackProvider: "Antigravity",
+            onApply: { _, _, _, _, _ in },
+            onClose: {}
+        )
+        XCTAssertNotNil(scoutPop.body)
+
+        let composerURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore/Views/Chat/ComposerAndPopovers.swift")
+        let composerSrc = try String(contentsOf: composerURL, encoding: .utf8)
+        XCTAssertTrue(composerSrc.contains("MiloPopoverSegmentedTrackBackground"))
+        XCTAssertTrue(composerSrc.contains("ModelSelectorHeightSpring"))
+        XCTAssertTrue(composerSrc.contains("popoverSegmentedTrack"))
+        XCTAssertTrue(composerSrc.contains("matchedGeometryEffect(id: \"provider_active\""))
+    }
+
+    @MainActor
+    func testSettingsMultiLevelAndroidParityAndSubRouteUnwinding() {
+        let store = AppStore(inMemory: true)
+        defer { store.setAppLanguage(.ZH_CN) }
+
+        // 1. All 10 Android Level-1/Level-2 categories & 5 Level-3 sub-routes exist
+        XCTAssertEqual(SettingsCategory.allCases.count, 10)
+        XCTAssertTrue(SettingsCategory.allCases.contains(.LANGUAGE))
+        XCTAssertEqual(SettingsSubRoute.allCases.count, 6)
+
+        // 2. Level-3 routing sets the right Level-2 parent category and unwinds cleanly
+        store.openSettings(.PROJECT_MANAGEMENT)
+        store.openSettingsSubRoute(.WORKTREE_LOCATION)
+        XCTAssertEqual(store.state.settingsCategory, .PROJECT_MANAGEMENT)
+        XCTAssertEqual(store.state.settingsSubRoute, .WORKTREE_LOCATION)
+        XCTAssertTrue(store.popSettingsSubRoute())
+        XCTAssertEqual(store.state.settingsSubRoute, .NONE)
+
+        store.openSettingsSubRoute(.DEFAULT_MODEL)
+        XCTAssertEqual(store.state.settingsCategory, .EXECUTION)
+        XCTAssertEqual(store.state.settingsSubRoute, .DEFAULT_MODEL)
+        store.openSettingsSubRoute(.DEFAULT_PERMISSION)
+        XCTAssertEqual(store.state.settingsCategory, .EXECUTION)
+        XCTAssertEqual(store.state.settingsSubRoute, .DEFAULT_PERMISSION)
+        store.openSettingsSubRoute(.ARCHIVED_SESSIONS)
+        XCTAssertEqual(store.state.settingsCategory, .DATA_STORAGE)
+        XCTAssertEqual(store.state.settingsSubRoute, .ARCHIVED_SESSIONS)
+
+        // 3. Project detail drill-down and delete unwinds back to Projects Level-2
+        let created = store.createProjectRecordOnly(name: "ParityProj", subtitle: "Android parity")
+        store.openSettingsProjectDetail(created.id)
+        XCTAssertEqual(store.state.settingsCategory, .PROJECT_MANAGEMENT)
+        XCTAssertEqual(store.state.settingsSubRoute, .PROJECT_DETAIL)
+        XCTAssertEqual(store.state.settingsEditingProjectId, created.id)
+        XCTAssertTrue(store.deleteProject(created.id))
+        XCTAssertNil(store.state.settingsEditingProjectId)
+        XCTAssertEqual(store.state.settingsSubRoute, .NONE)
+
+        // 4. Android-exact labels & REVIEW_FIXES.md permission hints
+        store.setAppLanguage(.ZH_CN)
+        XCTAssertEqual(HapticConnectStyle.MAGNETIC.label, "磁吸")
+        XCTAssertEqual(HapticConnectStyle.WARM_PULSE.label, "温润")
+        XCTAssertEqual(HapticConnectStyle.CHARGE_LOCK.label, "蓄力")
+        store.setHapticConnectStyle(.CHARGE_LOCK)
+        XCTAssertEqual(store.state.hapticConnectStyle, .CHARGE_LOCK)
+        XCTAssertEqual(SeedData.worktreeLocationMeta(.CENTRAL_CACHE).label, "独立缓存目录")
+        XCTAssertEqual(SeedData.worktreeLocationMeta(.SIBLING_DIR).label, "项目同级目录")
+        XCTAssertEqual(SeedData.worktreeLocationMeta(.REPO_HIDDEN).label, "仓库内子目录")
+        XCTAssertEqual(SeedData.permissionMeta(.AUTO_EDIT).hint, "仅读改文件，不执行命令")
+    }
+
+    func testBotAvatarMotionAndTimelineScheduleStability() throws {
+        XCTAssertEqual(BotAvatarAction.allCases.count, 54)
+        for action in BotAvatarAction.allCases {
+            var maxDelta: CGFloat = 0
+            for step in 0..<16 {
+                let t = action.naturalCycleSec * (Double(step) / 16.0)
+                let pose = BotAvatarMotionEngine.evaluate(action: action, tSec: t, globalClockSec: t)
+                maxDelta = max(maxDelta, pose.maxDeltaFromNeutral)
+            }
+            XCTAssertGreaterThan(maxDelta, 0.25, "Action \(action.wireKey) produced static pose")
+        }
+
+        let testFile = URL(fileURLWithPath: #filePath)
+        let desktopRoot = testFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let avatarSrc = try String(contentsOf: desktopRoot.appendingPathComponent("Sources/MiloCore/Views/Components/BotAvatarView.swift"), encoding: .utf8)
+        XCTAssertFalse(avatarSrc.contains(".periodic(from: .now"), "BotAvatarView must not recreate .periodic(from: .now) schedules on every body render")
+        XCTAssertTrue(avatarSrc.contains("motion.hasActiveOneShot"), "keepTimelineAwake must settle burst mode cleanly for .aliveIdle mascots")
+    }
+
+    @MainActor
+    func testChiefRenameNormalizationAndCreateFormsParity() throws {
+        let store = AppStore(inMemory: true)
+        store.setAppLanguage(.ZH_CN)
+
+        // 1. Demo & initial SeedData chief bot is named "幕僚长" (never "幕僚长 · 总控" or "幕僚长总控")
+        let seededChief = try XCTUnwrap(SeedData.createInitialState().bots.first(where: { $0.id == "bot_chief" }))
+        XCTAssertEqual(seededChief.name, "幕僚长")
+        let initialChief = try XCTUnwrap(SeedData.createProductionInitialState().bots.first(where: { $0.id == "bot_chief" }))
+        XCTAssertEqual(initialChief.name, "幕僚长")
+
+        // 2. conversationDisplayName normalizes legacy non-custom "幕僚长总控" / "幕僚长 · 总控" -> "幕僚长"
+        let legacyConv = BotConversation(
+            botId: "bot_nonexistent_legacy",
+            unreadCount: 0,
+            lastTime: "刚刚",
+            messages: [],
+            id: "bconv_legacy_chief",
+            title: "幕僚长总控",
+            kind: .DISPATCHER,
+            memberBotIds: ["bot_nonexistent_legacy"],
+            hostId: "local_host",
+            hasCustomTitle: false
+        )
+        XCTAssertEqual(store.conversationDisplayName(legacyConv), "幕僚长")
+        let legacyDotConv = BotConversation(
+            botId: "bot_nonexistent_legacy",
+            unreadCount: 0,
+            lastTime: "刚刚",
+            messages: [],
+            id: "bconv_legacy_dot",
+            title: "幕僚长 · 总控",
+            kind: .DISPATCHER,
+            memberBotIds: ["bot_nonexistent_legacy"],
+            hostId: "local_host",
+            hasCustomTitle: false
+        )
+        XCTAssertEqual(store.conversationDisplayName(legacyDotConv), "幕僚长")
+        let customConv = BotConversation(
+            botId: "bot_chief",
+            unreadCount: 0,
+            lastTime: "刚刚",
+            messages: [],
+            id: "bconv_custom_chief",
+            title: "自定义总控室",
+            kind: .DISPATCHER,
+            memberBotIds: ["bot_chief"],
+            hostId: "local_host",
+            hasCustomTitle: true
+        )
+        XCTAssertEqual(store.conversationDisplayName(customConv), "自定义总控室")
+
+        // 3. Static gate: zero "幕僚长总控" or "幕僚长 · 总控" in macOS Views
+        let testFile = URL(fileURLWithPath: #filePath)
+        let desktopRoot = testFile.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let viewsRoot = desktopRoot.appendingPathComponent("Sources/MiloCore/Views")
+        let fm = FileManager.default
+        if let enumerator = fm.enumerator(at: viewsRoot, includingPropertiesForKeys: nil) {
+            for case let url as URL in enumerator where url.pathExtension == "swift" {
+                let src = try String(contentsOf: url, encoding: .utf8)
+                XCTAssertFalse(src.contains("幕僚长总控"), "macOS view \(url.lastPathComponent) must not contain 幕僚长总控")
+                XCTAssertFalse(src.contains("幕僚长 · 总控"), "macOS view \(url.lastPathComponent) must not contain 幕僚长 · 总控")
+            }
+        }
+    }
+
+    @MainActor
+    func testCrossPlatformCrashFixesRegressionSuite() async throws {
+        // 1. ComposerAttachment NaN/Infinity uploadProgress must not trap Int(...)
+        var att = ComposerAttachment(id: "a1", kind: .FILE, name: "test.bin", uploadStatus: .uploading, uploadProgress: .nan)
+        XCTAssertNotNil(att.formattedUploadProgressLabel)
+        att.uploadProgress = .infinity
+        XCTAssertNotNil(att.formattedUploadProgressLabel)
+        att.uploadProgress = -.infinity
+        XCTAssertNotNil(att.formattedUploadProgressLabel)
+
+        // 2. BotTimeFormat extreme year must return 0 without Int64 overflow trap
+        XCTAssertEqual(BotTimeFormat.parseRawTimestampMs("300000000-01-01"), 0)
+        XCTAssertEqual(BotTimeFormat.parseRawTimestampMs("999999999-01-01T00:00:00Z"), 0)
+
+        // 3. MacMiniProgramSafety JSON formatter rejects -1e500 (-Infinity) with Swift Error instead of ObjC NSInvalidArgumentException
+        XCTAssertThrowsError(try MacMiniProgramSafety.formatJSONData(Data("{\"a\": -1e500}".utf8), minify: false))
+        let minified = try MacMiniProgramSafety.formatJSONData(Data("{\"b\":2,\"a\":1}".utf8), minify: true)
+        XCTAssertEqual(minified, "{\"a\":1,\"b\":2}")
+
+        // 4. MacMiniProgramSafety Regex evaluator aborts catastrophic ReDoS off main thread
+        let okMatch = await MacMiniProgramSafety.evaluateRegex(pattern: "\\d+", sample: "x12y34", ignoreCase: false, timeoutMs: 500)
+        XCTAssertTrue(okMatch.contains("12") && okMatch.contains("34"))
+        let t0 = CFAbsoluteTimeGetCurrent()
+        let redos = await MacMiniProgramSafety.evaluateRegex(pattern: "(a+)+$", sample: String(repeating: "a", count: 32) + "!", ignoreCase: false, timeoutMs: 250)
+        XCTAssertLessThan(CFAbsoluteTimeGetCurrent() - t0, 2.0)
+        XCTAssertFalse(redos.isEmpty)
+
+        // 5. CMiloNative C ABI null / overflow safety
+        milo_sha256(nil, 0, nil)
+        milo_hmac_sha256(nil, 0, nil, 0, nil)
+        var out32 = [UInt8](repeating: 0, count: 32)
+        milo_hkdf_sha256(nil, 0, nil, 0, nil, 0, &out32)
+        let key32 = [UInt8](repeating: 1, count: 32)
+        let nonce12 = [UInt8](repeating: 2, count: 12)
+        let pktBuf = [UInt8](repeating: 0, count: 64)
+        var outBuf = [UInt8](repeating: 0, count: 64)
+        XCTAssertEqual(milo_chacha20_poly1305_seal(key32, nonce12, nil, 8, nil, 0, &outBuf), 0)
+        XCTAssertEqual(milo_chacha20_poly1305_seal(key32, nonce12, nil, 0, nil, 8, &outBuf), 0)
+        XCTAssertEqual(milo_chacha20_poly1305_open(key32, nil, 8, pktBuf, 32, &outBuf), -1)
+        XCTAssertEqual(milo_chacha20_poly1305_open(key32, nil, 0, pktBuf, 32, nil), -1)
+    }
+
+    func testTactilePressedShadingFeedbackAcrossDesktopViewsGate() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let viewsDir = testFileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore/Views")
+
+        let sharedSrc = try String(contentsOf: viewsDir.appendingPathComponent("Components/SharedControls.swift"), encoding: .utf8)
+        XCTAssertTrue(sharedSrc.contains("public enum MiloPressHighlightShape"), "MiloInteractiveButtonStyle must support explicit pressed highlight shapes")
+        XCTAssertTrue(sharedSrc.contains("public struct MiloInteractiveButtonStyle: PrimitiveButtonStyle"), "MiloInteractiveButtonStyle must use PrimitiveButtonStyle for instant onset and committed click hold")
+        XCTAssertTrue(sharedSrc.contains("@Environment(\\.miloPalette) private var palette"), "MiloInteractiveButtonStyle must read palette for theme-aware neutral press shading")
+        XCTAssertTrue(sharedSrc.contains("private var pressedShadeColor: Color"), "MiloInteractiveButtonStyle must render pure-neutral pressed shading")
+        XCTAssertTrue(sharedSrc.contains("handleCommittedClick()"), "Quick clicks must briefly latch press shading before smoothly easing out")
+        XCTAssertTrue(sharedSrc.contains("fadeOutShade(duration: 0.16)"), "Desktop pointer release dissolve must stay crisp at 160ms")
+        XCTAssertTrue(sharedSrc.contains("static func miloRow(cornerRadius: CGFloat"), "MiloInteractiveButtonStyle must expose rounded row press shading")
+        XCTAssertTrue(sharedSrc.contains("static func miloCard(cornerRadius: CGFloat"), "MiloInteractiveButtonStyle must expose card press shading")
+
+        let sidebarSrc = try String(contentsOf: viewsDir.appendingPathComponent("Sidebar/SidebarView.swift"), encoding: .utf8)
+        XCTAssertTrue(sidebarSrc.contains(".buttonStyle(.miloRow(cornerRadius: 10))"), "Bot conversation & contact rows must render full-row 10pt pressed shading")
+        XCTAssertTrue(sidebarSrc.contains(".buttonStyle(.miloRow(cornerRadius: MiloRadius.md))"), "Sidebar thread/project/panel rows must render full-row rounded pressed shading")
+
+        let panelSrc = try String(contentsOf: viewsDir.appendingPathComponent("Panel/PanelAndStudiosView.swift"), encoding: .utf8)
+        XCTAssertTrue(panelSrc.contains(".buttonStyle(.miloCard(cornerRadius: MiloRadius.lg))"), "Panel feature/workspace/mini-app cards must render MiloRadius.lg pressed shading")
+
+        let settingsSrc = try String(contentsOf: viewsDir.appendingPathComponent("Modals/SettingsModalView.swift"), encoding: .utf8)
+        XCTAssertTrue(settingsSrc.contains(".buttonStyle(.miloRow(cornerRadius: 0))"), "Settings card rows must fill edge-to-edge pressed shading clipped by MiloSurfaceCard")
+        XCTAssertTrue(settingsSrc.contains(".buttonStyle(.miloRow(cornerRadius: MiloRadius.md))"), "Settings sidebar navigation items must render rounded pressed shading")
+
+        let railSrc = try String(contentsOf: viewsDir.appendingPathComponent("Sidebar/ActivityRailView.swift"), encoding: .utf8)
+        XCTAssertTrue(railSrc.contains(".buttonStyle(.miloPlain(cornerRadius: 12))"), "Activity rail buttons must render 12pt rounded pressed shading")
+    }
+
+    func testVirtualizedScrollViewportVerticalShrinkPreservesBottomVisibilityGate() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let scrollSrcURL = testFileURL
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Sources/MiloCore/Views/Components/MiloVirtualizedScrollView.swift")
+        let scrollSrc = try String(contentsOf: scrollSrcURL, encoding: .utf8)
+
+        XCTAssertTrue(
+            scrollSrc.contains("let prevViewportHeight = lastViewportSize.height")
+                && scrollSrc.contains("let viewportShrankVertically = prevViewportHeight > 1 && (prevViewportHeight - size.height) > 0.5")
+                && scrollSrc.contains("if isStreamingPinEnabled && !viewportShrankVertically"),
+            "MiloVirtualizedScrollView must keep the bottom visible via scrollToBottom when multi-line composer growth shrinks the viewport height while pinned to bottom"
+        )
+    }
+
+    func testNormalizeWSURLHandlesTailscaleIPv6MagicDNSShortNameAndFullWidthIME() {
+        XCTAssertEqual(AppStore.normalizeWSURL(from: "100.88.1.2：8787")?.absoluteString, "ws://100.88.1.2:8787/ws")
+        XCTAssertEqual(AppStore.normalizeWSURL(from: "fd7a:115c:a1e0::1234")?.absoluteString, "ws://[fd7a:115c:a1e0::1234]:8787/ws")
+        XCTAssertEqual(AppStore.normalizeWSURL(from: "[fd7a:115c:a1e0::1234]")?.absoluteString, "ws://[fd7a:115c:a1e0::1234]:8787/ws")
+        XCTAssertEqual(AppStore.normalizeWSURL(from: "macbook-pro")?.absoluteString, "ws://macbook-pro:8787/ws")
+        XCTAssertEqual(AppStore.normalizeWSURL(from: "http://100.88.1.2")?.absoluteString, "ws://100.88.1.2:8787/ws")
+        XCTAssertEqual(AppStore.normalizeWSURL(from: "https://demo.trycloudflare.com")?.absoluteString, "wss://demo.trycloudflare.com/ws")
+        XCTAssertNil(AppStore.normalizeWSURL(from: "9787111213826"))
     }
 }

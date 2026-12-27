@@ -97,6 +97,30 @@ func TestEmitSessionProcessStepRecordsUnicodeRuneOffsetAndSettlesRunningSteps(t 
 	if steps[0].AfterTextOffset == nil || *steps[0].AfterTextOffset != wantOffset {
 		t.Fatalf("first step AfterTextOffset shifted! got %+v want %d", steps[0].AfterTextOffset, wantOffset)
 	}
+	if steps[0].ToolKind != "mcp" {
+		t.Fatalf("completion update without ToolKind must preserve existing ToolKind=mcp, got %q", steps[0].ToolKind)
+	}
+	if steps[1].ToolKind != "shell" {
+		t.Fatalf("expected second step ToolKind=shell, got %q", steps[1].ToolKind)
+	}
+	// Completing Bash step with bare tool_result delta must preserve ToolKind=shell
+	emitSessionProcessStep(st, "sess_timeline", "msg_asst_1", proto.BotProcessStep{
+		UID:           "toolu_flow_2",
+		Status:        "completed",
+		DurationLabel: "已完成",
+		OutputLog:     "total 8",
+	})
+	if gotKind := st.Snapshot().Sessions[0].Messages[3].ProcessSteps[1].ToolKind; gotKind != "shell" {
+		t.Fatalf("Bash completion delta must preserve ToolKind=shell, got %q", gotKind)
+	}
+	// Re-open running state for settleRunningSteps check below
+	emitSessionProcessStep(st, "sess_timeline", "msg_asst_1", proto.BotProcessStep{
+		UID:           "toolu_flow_2",
+		Status:        "running",
+		DurationLabel: "运行中",
+	})
+	snap2 = st.Snapshot()
+	steps = snap2.Sessions[0].Messages[3].ProcessSteps
 	if steps[1].AfterTextOffset == nil || *steps[1].AfterTextOffset <= wantOffset {
 		t.Fatalf("second step AfterTextOffset should be > %d, got %+v", wantOffset, steps[1].AfterTextOffset)
 	}

@@ -85,7 +85,7 @@
 | `press` / `micro` | 按钮按压微缩 (`0.97`)、悬停染色、图标切换 | `.easeOut(duration: 0.08)` / `0.12` | `120ms cubic-bezier(0.22, 1, 0.36, 1)` + `:active` | `80ms` 按下 / `140ms` 回弹，`EASE_OUT`，`scale 0.96f` |
 | `quick` | 折叠箭头旋转、搜索栏、Chip 显隐、弹层/Toast 退场 | `.easeOut(duration: 0.16)` | `160ms cubic-bezier(0.22, 1, 0.36, 1)` | `160ms` `PathInterpolator(0.22f, 1f, 0.36f, 1f)` |
 | `standard` | 舞台淡切、过程追踪折叠、Composer 工具条、Toast 入场、额度条变化 | `.easeOut(duration: 0.18)` | `180ms cubic-bezier(0.22, 1, 0.36, 1)` / `Revealer(180)` | `180ms` `PathInterpolator(0.22f, 1f, 0.36f, 1f)` |
-| `snappySpring` | 开关拨钮、分段滑块、Rail 激活丸、Popover、Dialog | `.spring(response: 0.24, dampingFraction: 0.88)` | `200ms cubic-bezier(0.22, 1, 0.36, 1)` | `stiffness = 500f, damping = 0.88f`（统一 `0..1000` 空间消除 5% 跳帧） |
+| `snappySpring` | 开关拨钮、分段滑块、Popover、Dialog（底栏 / 导轨激活态直接 0ms 瞬切、零拖影） | `.spring(response: 0.24, dampingFraction: 0.88)` | `200ms cubic-bezier(0.22, 1, 0.36, 1)` | `stiffness = 500f, damping = 0.88f`（统一 `0..1000` 空间消除 5% 跳帧） |
 | `panelSpring` | 侧栏、右侧检查器、Bottom Sheet、面板功能预览 | `.spring(response: 0.28, dampingFraction: 0.92)` | `Revealer(220ms)` / `Stack(200ms)` | `stiffness = 460f, damping = 0.94f`（抽屉）/ `0.98f`（页面栈） |
 | `ambientBreath` | 运行中呼吸点、流式状态柔光 | `1.2s` 半周期 `.easeInOut.repeatForever`（单时钟同步） | `@keyframes milo-breathe 2.4s ease-in-out infinite` | `2400ms` 余弦呼吸周期 |
 | `greetingEnter` | 诗意空状态语录淡入上浮 | `.easeOut(duration: 0.24)` + `6pt` 上移 | `240ms` 淡入 | `240ms` `EASE_OUT` 淡入 + `6dp` 上浮 |
@@ -93,7 +93,7 @@
 
 **关键工程红线**：
 - 虚拟化滚动列表行内严禁挂重型 SwiftUI 隐式 `.animation`，保障 120Hz 滚动 P50 `< 1.0ms`。
-- Android `ChoreographerSpringAnimator` 涉及归一化进度（分段滑块、底栏索引）须缩放至 `×1000f` 空间求解，杜绝 C++ 引擎 `0.05` 收敛阈值导致的末段跳变。
+- Android `ChoreographerSpringAnimator` 涉及归一化进度（分段滑块、开关）须缩放至 `×1000f` 空间求解，杜绝 C++ 引擎 `0.05` 收敛阈值导致的末段跳变；底栏（Android / iOS）与桌面导轨（macOS / Linux）主导航图标采用 0ms 直接切换，禁止滑行拉伸激活丸、按压缩放抖动与残留涟漪拖影。
 - 所有开关在移动端统一收敛为单组件 `MiloSwitchView`，所有轻提示统一经 `MiloToast` 展示，禁止裸调系统 `Toast.makeText`。
 
 ---

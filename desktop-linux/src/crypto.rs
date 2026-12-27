@@ -381,6 +381,11 @@ impl NkV2Session {
         let packet = STANDARD
             .decode(b64.trim())
             .map_err(|_| "invalid e2ee2 base64".to_string())?;
+        self.open_raw_packet(&packet)
+    }
+
+    /// Opens a raw binary NK-v2 frame `[8B seq LE][ciphertext + 16B Poly1305 tag]` directly without Base64.
+    pub fn open_raw_packet(&mut self, packet: &[u8]) -> Result<Vec<u8>, String> {
         if packet.len() < 24 {
             return Err("e2ee2 packet too short".to_string());
         }

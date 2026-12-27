@@ -300,6 +300,11 @@ func (e *Engine) BuildTeammateCapabilityCards(caller proto.BotContact, snap prot
 			avgSec = math.Round((float64(st.TotalDurMs)/float64(totalRuns)/1000.0)*10) / 10
 		}
 
+		liveState := computeLiveBotRunState(snap.BotConversations, p.ID)
+		if liveState == "IDLE" && strings.TrimSpace(p.RunState) != "" {
+			liveState = strings.TrimSpace(p.RunState)
+		}
+
 		cards = append(cards, TeammateCapabilityCard{
 			ID:            p.ID,
 			Name:          p.Name,
@@ -314,7 +319,7 @@ func (e *Engine) BuildTeammateCapabilityCards(caller proto.BotContact, snap prot
 			WorkspacePath: p.WorkspacePath,
 			Provider:      p.ProviderName,
 			Model:         p.Model,
-			RunState:      p.RunState,
+			RunState:      liveState,
 			IsCorePeer:    coreSet[p.ID],
 			SuccessCount:  st.SuccessCount,
 			FailCount:     st.FailCount,

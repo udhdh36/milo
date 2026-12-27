@@ -296,6 +296,20 @@ var (
 			return nil
 		},
 	}
+
+	sharedLoopbackStreamingClient = &http.Client{
+		Timeout:   0, // streaming body lifetime controlled by ctx
+		Transport: sharedLoopbackTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects")
+			}
+			if err := validateProviderEndpointURL(req.URL.String()); err != nil {
+				return err
+			}
+			return nil
+		},
+	}
 )
 
 func isLoopbackEndpointURL(rawURL string) bool {
@@ -332,6 +346,13 @@ func safePublicHTTPClient(timeout time.Duration) *http.Client {
 }
 
 func newStreamingHTTPClient() *http.Client {
+	return sharedStreamingHTTPClient
+}
+
+func newStreamingHTTPClientForURL(rawURL string) *http.Client {
+	if isLoopbackEndpointURL(rawURL) {
+		return sharedLoopbackStreamingClient
+	}
 	return sharedStreamingHTTPClient
 }
 
@@ -956,7 +977,7 @@ func builtInToolPolicy(req TurnRequest) (allowWrite, allowShell, askApproval boo
 	if req.PlanMode {
 		return false, false, false
 	}
-	switch req.Permission {
+	switch strings.ToUpper(strings.TrimSpace(req.Permission)) {
 	case "FULL_ACCESS":
 		return true, true, false
 	case "AUTO_EDIT":
@@ -1345,7 +1366,7 @@ func executeBuiltInToolPolicyWithUploads(ctx context.Context, workdir, uploadsDi
 			result = "Error: " + err.Error()
 		}
 	}
-	outLog = truncateUTF8WithSuffix(outLog, 220, "…")
+	outLog = clipStepOutputLog(outLog)
 	step := proto.BotProcessStep{
 		Title:         "内置工具 · " + name,
 		Command:       cmdPreview,
@@ -1363,7 +1384,135 @@ var (
 	htmlTagRe     = regexp.MustCompile(`(?s)<script.*?</script>|<style.*?</style>|<[^>]+>`)
 	ddgResultRe   = regexp.MustCompile(`(?is)<a[^>]+class="[^"]*result__a[^"]*"[^>]+href="([^"]+)"[^>]*>(.*?)</a>`)
 	ddgSnippetRe  = regexp.MustCompile(`(?is)<(?:a|div)[^>]+class="[^"]*result__snippet[^"]*"[^>]*>(.*?)</(?:a|div)>`)
+	bingBlockRe   = regexp.MustCompile(`(?is)<li[^>]+class="[^"]*b_algo[^"]*"[^>]*>(.*?)</li>`)
+	bingTitleRe   = regexp.MustCompile(`(?is)<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>`)
+	bingSnippetRe = regexp.MustCompile(`(?is)<p[^>]*>(.*?)</p>`)
 )
+
+type webSearchItem struct {
+	Title   string
+	URL     string
+	Snippet string
+}
+
+func formatWebSearchItems(items []webSearchItem, maxResults int) string {
+	var sb strings.Builder
+	count := 0
+	seen := make(map[string]bool, len(items))
+	for _, it := range items {
+		title := strings.TrimSpace(it.Title)
+		target := strings.TrimSpace(it.URL)
+		if title == "" || target == "" || (!strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://")) {
+			continue
+		}
+		if seen[target] {
+			continue
+		}
+		seen[target] = true
+		count++
+		fmt.Fprintf(&sb, "%d. %s\n   URL: %s\n", count, title, target)
+		if snip := strings.TrimSpace(it.Snippet); snip != "" {
+			fmt.Fprintf(&sb, "   摘要: %s\n", truncateUTF8WithSuffix(snip, 260, "…"))
+		}
+		if count >= maxResults {
+			break
+		}
+	}
+	return strings.TrimSpace(sb.String())
+}
+
+func parseDuckDuckGoSearchHTML(raw string, maxResults int) []webSearchItem {
+	links := ddgResultRe.FindAllStringSubmatch(raw, maxResults*2)
+	snippets := ddgSnippetRe.FindAllStringSubmatch(raw, maxResults*2)
+	out := make([]webSearchItem, 0, len(links))
+	for i, m := range links {
+		if len(m) != 3 {
+			continue
+		}
+		target := unwrapDuckDuckGoRedirect(m[1])
+		title := stripHTMLTags(m[2])
+		if title == "" || target == "" {
+			continue
+		}
+		var snip string
+		if i < len(snippets) && len(snippets[i]) == 2 {
+			snip = stripHTMLTags(snippets[i][1])
+		}
+		out = append(out, webSearchItem{Title: title, URL: target, Snippet: snip})
+		if len(out) >= maxResults {
+			break
+		}
+	}
+	return out
+}
+
+func parseBingSearchHTML(raw string, maxResults int) []webSearchItem {
+	blocks := bingBlockRe.FindAllStringSubmatch(raw, maxResults*2)
+	out := make([]webSearchItem, 0, len(blocks))
+	for _, blk := range blocks {
+		if len(blk) != 2 {
+			continue
+		}
+		tm := bingTitleRe.FindStringSubmatch(blk[1])
+		if len(tm) != 3 {
+			continue
+		}
+		target := html.UnescapeString(strings.TrimSpace(tm[1]))
+		title := stripHTMLTags(tm[2])
+		if title == "" || (!strings.HasPrefix(target, "http://") && !strings.HasPrefix(target, "https://")) {
+			continue
+		}
+		var snip string
+		if sm := bingSnippetRe.FindStringSubmatch(blk[1]); len(sm) == 2 {
+			snip = stripHTMLTags(sm[1])
+		}
+		out = append(out, webSearchItem{Title: title, URL: target, Snippet: snip})
+		if len(out) >= maxResults {
+			break
+		}
+	}
+	return out
+}
+
+func parseHNAlgoliaSearchJSON(raw string, maxResults int) []webSearchItem {
+	var resp struct {
+		Hits []struct {
+			Title     string `json:"title"`
+			URL       string `json:"url"`
+			ObjectID  string `json:"objectID"`
+			Points    int    `json:"points"`
+			NumComms  int    `json:"num_comments"`
+			CreatedAt string `json:"created_at"`
+		} `json:"hits"`
+	}
+	if json.Unmarshal([]byte(raw), &resp) != nil {
+		return nil
+	}
+	out := make([]webSearchItem, 0, len(resp.Hits))
+	for _, h := range resp.Hits {
+		title := strings.TrimSpace(h.Title)
+		if title == "" {
+			continue
+		}
+		target := strings.TrimSpace(h.URL)
+		if target == "" && strings.TrimSpace(h.ObjectID) != "" {
+			target = "https://news.ycombinator.com/item?id=" + strings.TrimSpace(h.ObjectID)
+		}
+		if target == "" {
+			continue
+		}
+		datePart := h.CreatedAt
+		if len(datePart) >= 10 {
+			datePart = datePart[:10]
+		}
+		snip := fmt.Sprintf("Hacker News (%s · %d pts · %d comments)", datePart, h.Points, h.NumComms)
+		out = append(out, webSearchItem{Title: title, URL: target, Snippet: snip})
+		if len(out) >= maxResults {
+			break
+		}
+	}
+	return out
+}
 
 func stripHTMLTags(raw string) string {
 	txt := htmlTagRe.ReplaceAllString(raw, " ")
@@ -1419,6 +1568,8 @@ func unwrapDuckDuckGoRedirect(rawHref string) string {
 }
 
 // WebSearch performs an SSRF-safe public web search and returns structured titled results with URLs.
+// Falls back cleanly across public search endpoints (DuckDuckGo HTML -> Bing HTML -> HN Algolia API)
+// when the primary source fails or returns empty results.
 func WebSearch(ctx context.Context, query string, maxResults int) (string, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -1430,43 +1581,48 @@ func WebSearch(ctx context.Context, query string, maxResults int) (string, error
 	if maxResults > 10 {
 		maxResults = 10
 	}
-	searchURL := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(q)
-	raw, err := FetchWebRawHTML(ctx, searchURL)
-	if err != nil {
-		return "", err
-	}
-	links := ddgResultRe.FindAllStringSubmatch(raw, maxResults*2)
-	snippets := ddgSnippetRe.FindAllStringSubmatch(raw, maxResults*2)
-	var sb strings.Builder
-	count := 0
-	for i, m := range links {
-		if len(m) != 3 {
-			continue
-		}
-		target := unwrapDuckDuckGoRedirect(m[1])
-		title := stripHTMLTags(m[2])
-		if title == "" || target == "" {
-			continue
-		}
-		count++
-		fmt.Fprintf(&sb, "%d. %s\n   URL: %s\n", count, title, target)
-		if i < len(snippets) && len(snippets[i]) == 2 {
-			if snip := stripHTMLTags(snippets[i][1]); snip != "" {
-				fmt.Fprintf(&sb, "   摘要: %s\n", truncateUTF8WithSuffix(snip, 260, "…"))
+
+	var firstErr error
+	// 1. Primary: DuckDuckGo HTML
+	ddgURL := "https://html.duckduckgo.com/html/?q=" + url.QueryEscape(q)
+	if raw, err := FetchWebRawHTML(ctx, ddgURL); err == nil {
+		if items := parseDuckDuckGoSearchHTML(raw, maxResults); len(items) > 0 {
+			if formatted := formatWebSearchItems(items, maxResults); formatted != "" {
+				return formatted, nil
 			}
 		}
-		if count >= maxResults {
-			break
-		}
+	} else {
+		firstErr = err
 	}
-	if count == 0 {
-		fallback := truncateUTF8WithSuffix(stripHTMLTags(raw), 3000, "…")
-		if fallback == "" {
-			return "(未找到相关搜索结果)", nil
+
+	// 2. Fallback: Bing public search HTML
+	bingURL := "https://www.bing.com/search?q=" + url.QueryEscape(q)
+	if raw, err := FetchWebRawHTML(ctx, bingURL); err == nil {
+		if items := parseBingSearchHTML(raw, maxResults); len(items) > 0 {
+			if formatted := formatWebSearchItems(items, maxResults); formatted != "" {
+				return formatted, nil
+			}
 		}
-		return fallback, nil
+	} else if firstErr == nil {
+		firstErr = err
 	}
-	return strings.TrimSpace(sb.String()), nil
+
+	// 3. Fallback: Hacker News Algolia public JSON API (high signal for tech/open-source/AI news)
+	hnURL := fmt.Sprintf("https://hn.algolia.com/api/v1/search?query=%s&tags=story&hitsPerPage=%d", url.QueryEscape(q), maxResults)
+	if raw, err := FetchWebRawHTML(ctx, hnURL); err == nil {
+		if items := parseHNAlgoliaSearchJSON(raw, maxResults); len(items) > 0 {
+			if formatted := formatWebSearchItems(items, maxResults); formatted != "" {
+				return formatted, nil
+			}
+		}
+	} else if firstErr == nil {
+		firstErr = err
+	}
+
+	if firstErr != nil {
+		return "", firstErr
+	}
+	return "(未找到相关搜索结果)", nil
 }
 
 // ---------- Merged Built-in + Custom Tool Specs & Gated Dispatcher ----------
@@ -1847,6 +2003,28 @@ func buildSingleOpenAIMessage(ctx context.Context, role, text string, atts []pro
 	return map[string]any{"role": role, "content": fullText}
 }
 
+func hasStreamErrorPayload(raw *json.RawMessage) bool {
+	if raw == nil {
+		return false
+	}
+	s := strings.TrimSpace(string(*raw))
+	return s != "" && s != "null" && s != "false" && s != `""` && s != "{}" && s != "[]"
+}
+
+func isRawJSONStreamErrorLine(line string) bool {
+	if !strings.HasPrefix(line, "{") {
+		return false
+	}
+	var env struct {
+		Error *json.RawMessage `json:"error"`
+		Type  string           `json:"type"`
+	}
+	if json.Unmarshal([]byte(line), &env) != nil {
+		return false
+	}
+	return hasStreamErrorPayload(env.Error) || env.Type == "error"
+}
+
 func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req TurnRequest, cb StreamCallbacks, isAnthropic bool) TurnResult {
 	if err := validateProviderEndpointURL(url); err != nil {
 		return TurnResult{Error: err}
@@ -1875,7 +2053,7 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 	}
 	repeatTracker := make(map[string]int)
 	var totalIn, totalOut int
-	client := newStreamingHTTPClient()
+	client := newStreamingHTTPClientForURL(url)
 
 	for round := 0; round < maxRounds; round++ {
 		bodyMap := map[string]any{
@@ -1897,6 +2075,8 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 			return TurnResult{Error: scrubAPIKeyErr(err, apiKey), Steps: allSteps}
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream")
+		httpReq.Header.Set("Accept-Encoding", "identity")
 		if strings.TrimSpace(apiKey) != "" {
 			httpReq.Header.Set("Authorization", "Bearer "+apiKey)
 		}
@@ -1925,9 +2105,14 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 32*1024), 2*1024*1024)
+		var streamErr error
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if !strings.HasPrefix(line, "data:") {
+				if isRawJSONStreamErrorLine(line) {
+					streamErr = fmt.Errorf("provider reported an error during streaming")
+					break
+				}
 				continue
 			}
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
@@ -1935,6 +2120,7 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 				break
 			}
 			var chunk struct {
+				Error *json.RawMessage `json:"error"`
 				Usage *struct {
 					PromptTokens     int `json:"prompt_tokens"`
 					CompletionTokens int `json:"completion_tokens"`
@@ -1957,6 +2143,10 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 			}
 			if json.Unmarshal([]byte(data), &chunk) != nil {
 				continue
+			}
+			if hasStreamErrorPayload(chunk.Error) {
+				streamErr = fmt.Errorf("provider reported an error during streaming")
+				break
 			}
 			if chunk.Usage != nil {
 				totalIn += chunk.Usage.PromptTokens
@@ -2007,6 +2197,9 @@ func runOpenAICompatSSE(ctx context.Context, url, apiKey, model string, req Turn
 			}
 		}
 		scanErr := scanner.Err()
+		if streamErr != nil {
+			scanErr = streamErr
+		}
 		resp.Body.Close()
 
 		if scanErr != nil {
@@ -2281,7 +2474,7 @@ func runAnthropicSSE(ctx context.Context, url, apiKey, model string, req TurnReq
 	var full strings.Builder
 	var thinking strings.Builder
 	var totalIn, totalOut int
-	client := newStreamingHTTPClient()
+	client := newStreamingHTTPClientForURL(url)
 
 	for round := 0; round < maxRounds; round++ {
 		bodyMap := map[string]any{
@@ -2303,6 +2496,8 @@ func runAnthropicSSE(ctx context.Context, url, apiKey, model string, req TurnReq
 			return TurnResult{Error: scrubAPIKeyErr(err, apiKey), Steps: allSteps}
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream")
+		httpReq.Header.Set("Accept-Encoding", "identity")
 		httpReq.Header.Set("x-api-key", apiKey)
 		httpReq.Header.Set("anthropic-version", "2023-06-01")
 
@@ -2330,15 +2525,24 @@ func runAnthropicSSE(ctx context.Context, url, apiKey, model string, req TurnReq
 
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 32*1024), 1024*1024)
+		var streamErr error
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if !strings.HasPrefix(line, "data:") {
+				if isRawJSONStreamErrorLine(line) {
+					streamErr = fmt.Errorf("provider reported an error during streaming")
+					break
+				}
 				continue
 			}
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "[DONE]" {
+				break
+			}
 			var ev struct {
-				Type         string `json:"type"`
-				Index        int    `json:"index"`
+				Error        *json.RawMessage `json:"error"`
+				Type         string           `json:"type"`
+				Index        int              `json:"index"`
 				ContentBlock *struct {
 					Type string `json:"type"`
 					ID   string `json:"id"`
@@ -2362,6 +2566,13 @@ func runAnthropicSSE(ctx context.Context, url, apiKey, model string, req TurnReq
 			}
 			if json.Unmarshal([]byte(data), &ev) != nil {
 				continue
+			}
+			if hasStreamErrorPayload(ev.Error) || ev.Type == "error" {
+				streamErr = fmt.Errorf("provider reported an error during streaming")
+				break
+			}
+			if ev.Type == "message_stop" {
+				break
 			}
 			if ev.Message != nil && ev.Message.Usage != nil {
 				if ev.Message.Usage.InputTokens > roundIn {
@@ -2403,6 +2614,9 @@ func runAnthropicSSE(ctx context.Context, url, apiKey, model string, req TurnReq
 			}
 		}
 		scanErr := scanner.Err()
+		if streamErr != nil {
+			scanErr = streamErr
+		}
 		resp.Body.Close()
 
 		totalIn += roundIn
@@ -2601,7 +2815,7 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 	var full strings.Builder
 	var thinking strings.Builder
 	var totalIn, totalOut int
-	client := newStreamingHTTPClient()
+	client := newStreamingHTTPClientForURL(endpoint)
 
 	for round := 0; round < maxRounds; round++ {
 		bodyMap := map[string]any{"contents": contents}
@@ -2634,6 +2848,8 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 			return TurnResult{Error: scrubAPIKeyErr(err, apiKey), Steps: allSteps}
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		httpReq.Header.Set("Accept", "text/event-stream")
+		httpReq.Header.Set("Accept-Encoding", "identity")
 		if strings.TrimSpace(apiKey) != "" {
 			httpReq.Header.Set("x-goog-api-key", strings.TrimSpace(apiKey))
 		}
@@ -2660,13 +2876,22 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 		var roundIn, roundOut int
 		scanner := bufio.NewScanner(resp.Body)
 		scanner.Buffer(make([]byte, 32*1024), 1024*1024)
+		var streamErr error
 		for scanner.Scan() {
 			line := strings.TrimSpace(scanner.Text())
 			if !strings.HasPrefix(line, "data:") {
+				if isRawJSONStreamErrorLine(line) {
+					streamErr = fmt.Errorf("provider reported an error during streaming")
+					break
+				}
 				continue
 			}
 			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "[DONE]" {
+				break
+			}
 			var ev struct {
+				Error      *json.RawMessage `json:"error"`
 				Candidates []struct {
 					Content struct {
 						Parts []struct {
@@ -2688,6 +2913,10 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 			}
 			if json.Unmarshal([]byte(data), &ev) != nil {
 				continue
+			}
+			if hasStreamErrorPayload(ev.Error) {
+				streamErr = fmt.Errorf("provider reported an error during streaming")
+				break
 			}
 			if ev.UsageMetadata != nil {
 				roundIn = ev.UsageMetadata.PromptTokenCount
@@ -2731,6 +2960,9 @@ func runGeminiHTTP(ctx context.Context, apiKey, slug string, req TurnRequest, cb
 			}
 		}
 		scanErr := scanner.Err()
+		if streamErr != nil {
+			scanErr = streamErr
+		}
 		resp.Body.Close()
 		totalIn += roundIn
 		totalOut += roundOut
@@ -3191,4 +3423,3 @@ func renderFallbackArtPNG(w, h int, prompt, style string) *image.RGBA {
 	}
 	return img
 }
-

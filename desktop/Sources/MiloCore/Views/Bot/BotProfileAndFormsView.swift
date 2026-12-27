@@ -304,7 +304,7 @@ public struct BotProfileView: View {
                                     }
 
                                     if bot.roleKind == .DISPATCHER {
-                                        Text(L("幕僚长总控", "Chief Dispatcher"))
+                                        Text(L("幕僚长", "Chief of Staff"))
                                             .font(.system(size: MiloTypography.xs, weight: .semibold))
                                             .foregroundStyle(palette.accent)
                                             .padding(.horizontal, 9)
@@ -420,7 +420,8 @@ public struct BotProfileView: View {
                                     } onClose: {
                                         showModelPopover = false
                                     }
-                                    .miloPopoverChrome()
+                                    .environment(\.miloPalette, palette)
+                                    .environment(\.miloLanguage, store.effectiveLanguage)
                                 }
                             }
 
@@ -1132,6 +1133,10 @@ public struct BotProfileView: View {
         let isProactiveOn = bot.proactiveMode != .OFF
         let todaySent = proactiveEffectiveTodaySent(count: bot.proactiveTodaySent, lastSentAtMs: bot.proactiveLastSentAtMs)
         let gapHint = proactiveEstimatedGapLabel(dailyLimit: bot.proactiveDailyLimit, quietHours: bot.proactiveQuietHours)
+        let mutedPrimaryConv = store.state.botConversations.first {
+            $0.botId == bot.id && $0.kind != .GROUP && $0.isMuted
+        }
+        let isPrimaryConvMuted = mutedPrimaryConv != nil
         let subtitleText: String = {
             if !isProactiveOn {
                 return L("已关闭", "Off")
@@ -1141,8 +1146,11 @@ public struct BotProfileView: View {
                 gapHint
             ]
             let statusClean = bot.proactiveLastStatus.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !statusClean.isEmpty {
+            if !statusClean.isEmpty && statusClean != "跳过：会话已静音" {
                 parts.append(MiloL10n.localize(statusClean))
+            }
+            if isPrimaryConvMuted && !statusClean.contains("免打扰静默") {
+                parts.append(L("免打扰静默送达", "Quiet in-chat delivery"))
             }
             return parts.joined(separator: " · ")
         }()
@@ -1161,7 +1169,7 @@ public struct BotProfileView: View {
                             .font(.system(size: MiloTypography.xs))
                             .monospacedDigit()
                             .foregroundStyle(palette.textMuted)
-                            .lineLimit(1)
+                            .lineLimit(2)
                             .truncationMode(.tail)
                     }
                 }
@@ -1178,6 +1186,34 @@ public struct BotProfileView: View {
                     }
                     store.showToast(nextMode == .OFF ? L("已关闭主动消息", "Proactive messages off") : L("已开启主动消息", "Proactive messages on"))
                 }
+            }
+
+            if isProactiveOn, let mutedConv = mutedPrimaryConv {
+                HStack(spacing: 10) {
+                    MiloIconView(.BELL_OFF, size: 14)
+                        .foregroundStyle(palette.warning)
+                    Text(L("当前对话已开启免打扰，主动消息不会弹通知或红点", "Chat is muted — proactive messages won't trigger alerts or badges"))
+                        .font(.system(size: MiloTypography.xs))
+                        .foregroundStyle(palette.textPrimary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Button(L("恢复提醒", "Unmute")) {
+                        _ = store.toggleBotConversationMuted(mutedConv.id)
+                        store.showToast(L("已恢复消息提醒", "Notifications restored"))
+                    }
+                    .buttonStyle(.miloPlain)
+                    .font(.system(size: MiloTypography.xs, weight: .semibold))
+                    .foregroundStyle(palette.warning)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(palette.bgSurface, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular).stroke(palette.warning.opacity(0.35), lineWidth: 1))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(palette.warningSoft, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+                .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.warning.opacity(0.28), lineWidth: 1))
+                .transition(.opacity)
             }
 
             if isProactiveOn {
@@ -2228,8 +2264,8 @@ public struct CreateBotView: View {
     @State private var autoUpdateMemory = true
     @State private var cronEnabled = false
     @State private var selectedCronPreset = botCronPresets[0]
-    @State private var avatarStyle: BotAvatarStyle = SeedData.botAvatarStyles[0].style
-    @State private var avatarColor: String = SeedData.botAvatarStyles[0].defaultColor
+    @State private var avatarStyle: BotAvatarStyle
+    @State private var avatarColor: String
     @State private var showPicker = false
     @State private var showModelPopover = false
     @State private var showHostPopover = false
@@ -2238,6 +2274,9 @@ public struct CreateBotView: View {
         self.store = store
         _providerName = State(initialValue: store.state.defaultProviderName)
         _modelName = State(initialValue: store.state.defaultModelName)
+        let defaultAvatar = SeedData.botAvatarStyles[store.state.bots.count % SeedData.botAvatarStyles.count]
+        _avatarStyle = State(initialValue: defaultAvatar.style)
+        _avatarColor = State(initialValue: defaultAvatar.defaultColor)
     }
 
     private var avatarMeta: BotAvatarMeta {
@@ -2332,7 +2371,7 @@ public struct CreateBotView: View {
                                     )
                                     roleKindCard(
                                         kind: .DISPATCHER,
-                                        title: L("幕僚长总控", "Chief Dispatcher"),
+                                        title: L("幕僚长", "Chief of Staff"),
                                         subtitle: L("拆解目标、并行派工单并追踪验收", "Breaks down goals, dispatches tickets & reviews"),
                                         icon: .SPARKLE
                                     )
@@ -2357,7 +2396,8 @@ public struct CreateBotView: View {
                                         } onClose: {
                                             showModelPopover = false
                                         }
-                                        .miloPopoverChrome()
+                                        .environment(\.miloPalette, palette)
+                                        .environment(\.miloLanguage, store.effectiveLanguage)
                                     }
                                 }
 
@@ -2698,15 +2738,16 @@ public struct CreateGroupView: View {
                             }
                         }
 
+                        let minMembers = store.state.bots.count >= 2 ? 2 : 1
                         HStack {
-                            if selectedOrder.count < 2 {
-                                Text(L("请至少选择 2 位助手组建团队群", "Select at least 2 bots to create a group"))
+                            if selectedOrder.count < minMembers {
+                                Text(L("请至少选择 \(minMembers) 位助手组建团队群", "Select at least \(minMembers) bot(s) to create a group"))
                                     .font(.system(size: MiloTypography.xs))
                                     .foregroundStyle(palette.warning)
                             }
                             Spacer()
                             Button(L("创建并进入群聊", "Create & Open Group")) {
-                                guard selectedOrder.count >= 2 else { return }
+                                guard selectedOrder.count >= minMembers else { return }
                                 store.createBotGroup(title: title, memberBotIds: selectedOrder, mode: mode)
                             }
                             .buttonStyle(.miloPlain)
@@ -2715,10 +2756,10 @@ public struct CreateGroupView: View {
                             .padding(.horizontal, 18)
                             .frame(height: 38)
                             .background(
-                                palette.accent.opacity(selectedOrder.count >= 2 ? 1 : 0.35),
+                                palette.accent.opacity(selectedOrder.count >= minMembers ? 1 : 0.35),
                                 in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular)
                             )
-                            .disabled(selectedOrder.count < 2)
+                            .disabled(selectedOrder.count < minMembers)
                         }
                     }
                 }

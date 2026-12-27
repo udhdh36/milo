@@ -228,4 +228,155 @@ final class BotUnreadAndDraftRegressionTests: XCTestCase {
         sessWithDraft.draftText = "本地输入"
         XCTAssertEqual(WireChatSession(domain: sessWithDraft).draftText, "", "WireChatSession must strip local draftText before sending to daemon")
     }
+
+    @MainActor
+    func testReturningFromBackgroundProfileSettingsMiniProgramClearsUnreadAndStaysZero() throws {
+        let store = AppStore(inMemory: true)
+        let bot = makeDirectBot()
+        let convId = "bconv_mac_lifecycle"
+        let u1 = BotChatBubble(id: "u1", isFromUser: true, text: "帮我查日志", timestamp: "10:00", deliveryStatus: .READ, createdAtMs: 1000)
+        var conv = BotConversation(
+            botId: bot.id,
+            unreadCount: 0,
+            lastTime: "10:00",
+            messages: [u1],
+            id: convId,
+            title: bot.name,
+            kind: .DIRECT,
+            memberBotIds: [bot.id],
+            hostId: bot.hostId,
+            readSeq: 1,
+            lastReadBubbleId: "u1"
+        )
+        store.applyRemoteSnapshot(try makeSnapshot(store: store, rev: 1, bots: [bot], botConversations: [conv]))
+        store.openBotConversation(convId)
+
+        // 1. App loses focus -> reply arrives -> unreadCount = 1 -> app regains focus -> unread cleared immediately
+        store.setAppActive(false)
+        conv.messages.append(BotChatBubble(id: "a1", isFromUser: false, text: "后台回复 1", timestamp: "10:01", deliveryStatus: .REPLIED, createdAtMs: 2000))
+        conv.unreadCount = 1
+        conv.readSeq = 2
+        conv.lastReadBubbleId = "u1"
+        store.applyRemoteDelta(WireDeltaPatch(rev: 2, kind: "botConvUpsert", botConv: WireBotConversation(domain: conv)))
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 1)
+
+        store.setAppActive(true)
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 0, "Activating window while viewing Bot chat must clear unread")
+
+        // 2. Open BotProfile -> reply arrives -> backToBotChat() clears unread
+        store.openBotProfile(bot.id)
+        conv.messages.append(BotChatBubble(id: "a2", isFromUser: false, text: "资料页回复 2", timestamp: "10:02", deliveryStatus: .REPLIED, createdAtMs: 3000))
+        conv.unreadCount = 1
+        conv.readSeq = 3
+        conv.lastReadBubbleId = "a1"
+        store.applyRemoteDelta(WireDeltaPatch(rev: 3, kind: "botConvUpsert", botConv: WireBotConversation(domain: conv)))
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 1)
+
+        store.backToBotChat()
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 0, "Returning from BotProfile to Bot chat must clear unread")
+
+        // 3. Open Settings -> reply arrives -> closeSettings() clears unread
+        store.openSettings()
+        conv.messages.append(BotChatBubble(id: "a3", isFromUser: false, text: "设置页回复 3", timestamp: "10:03", deliveryStatus: .REPLIED, createdAtMs: 4000))
+        conv.unreadCount = 1
+        conv.readSeq = 4
+        conv.lastReadBubbleId = "a2"
+        store.applyRemoteDelta(WireDeltaPatch(rev: 4, kind: "botConvUpsert", botConv: WireBotConversation(domain: conv)))
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 1)
+
+        store.closeSettings()
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 0, "Closing Settings over Bot chat must clear unread")
+
+        // 4. Open MiniProgram -> reply arrives -> closeMiniProgram() clears unread
+        let mp = MiniProgramItem(
+            id: "mp_test",
+            name: "测试小工具",
+            category: "工具",
+            summary: "test",
+            icon: .BOT,
+            accentColor: "#0F8A68"
+        )
+        store.openMiniProgram(mp)
+        conv.messages.append(BotChatBubble(id: "a4", isFromUser: false, text: "小程序回复 4", timestamp: "10:04", deliveryStatus: .REPLIED, createdAtMs: 5000))
+        conv.unreadCount = 1
+        conv.readSeq = 5
+        conv.lastReadBubbleId = "a3"
+        store.applyRemoteDelta(WireDeltaPatch(rev: 5, kind: "botConvUpsert", botConv: WireBotConversation(domain: conv)))
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 1)
+
+        store.closeMiniProgram()
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 0, "Closing MiniProgram over Bot chat must clear unread")
+
+        // Switch away to Chat dock -> Bot unread must stay 0
+        store.selectDockItem(SeedData.coreChatId)
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 0)
+    }
+
+    @MainActor
+    func testForegroundReadKeepsPendingMarkReadUntilServerConfirmsZeroAndHonorsLaterRemoteUnread() throws {
+        let store = AppStore(inMemory: true)
+        let bot = makeDirectBot()
+        let convId = "bconv_mac_pending_ack"
+        var conv = BotConversation(
+            botId: bot.id,
+            unreadCount: 0,
+            lastTime: "11:00",
+            messages: [
+                BotChatBubble(id: "u1", isFromUser: true, text: "你好", timestamp: "11:00", deliveryStatus: .READ, createdAtMs: 1000)
+            ],
+            id: convId,
+            title: bot.name,
+            kind: .DIRECT,
+            memberBotIds: [bot.id],
+            hostId: bot.hostId,
+            readSeq: 10,
+            lastReadBubbleId: "u1"
+        )
+        store.applyRemoteSnapshot(try makeSnapshot(store: store, rev: 1, bots: [bot], botConversations: [conv]))
+        store.openBotConversation(convId)
+
+        // Reply arrives while actively viewing Bot chat
+        conv.messages.append(BotChatBubble(id: "a1", isFromUser: false, text: "实时回复", timestamp: "11:01", deliveryStatus: .REPLIED, createdAtMs: 2000))
+        conv.unreadCount = 1
+        conv.readSeq = 11
+        conv.lastReadBubbleId = "u1"
+        store.applyRemoteDelta(WireDeltaPatch(rev: 2, kind: "botConvUpsert", botConv: WireBotConversation(domain: conv)))
+
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 0)
+        XCTAssertEqual(
+            store.botReadWatermarks[convId]?.pendingMarkRead,
+            true,
+            "pendingMarkRead must NOT be cleared in the same call before daemon confirms unreadCount == 0"
+        )
+
+        // User switches away before daemon ACK arrives
+        store.selectDockItem(SeedData.coreChatId)
+
+        // Stale in-flight delta with bumped readSeq & empty lastReadBubbleId arrives before ACK -> must stay 0!
+        var staleInFlight = conv
+        staleInFlight.unreadCount = 1
+        staleInFlight.readSeq = 12
+        staleInFlight.lastReadBubbleId = ""
+        store.applyRemoteDelta(WireDeltaPatch(rev: 3, kind: "botConvUpsert", botConv: WireBotConversation(domain: staleInFlight)))
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 0)
+        XCTAssertEqual(store.botReadWatermarks[convId]?.pendingMarkRead, true)
+
+        // Daemon ACK confirms unreadCount == 0
+        var ack = staleInFlight
+        ack.unreadCount = 0
+        ack.readSeq = 13
+        ack.lastReadBubbleId = "a1"
+        store.applyRemoteDelta(WireDeltaPatch(rev: 4, kind: "botConvUpsert", botConv: WireBotConversation(domain: ack)))
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 0)
+        XCTAssertEqual(store.botReadWatermarks[convId]?.pendingMarkRead, false)
+        XCTAssertEqual(store.botReadWatermarks[convId]?.seenReadSeq, 13)
+
+        // Later explicit remote mark-unread from another device IS honored
+        var remoteUnread = ack
+        remoteUnread.unreadCount = 1
+        remoteUnread.readSeq = 14
+        remoteUnread.lastReadBubbleId = ""
+        store.applyRemoteDelta(WireDeltaPatch(rev: 5, kind: "botConvUpsert", botConv: WireBotConversation(domain: remoteUnread)))
+        XCTAssertEqual(store.state.botConversations.first { $0.id == convId }?.unreadCount, 1)
+    }
 }

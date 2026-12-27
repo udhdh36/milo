@@ -88,7 +88,7 @@ object BotPersistence {
         if (!file.exists() || file.length() <= 0L) return
         val loaded = try {
             FileInputStream(file).use { fis ->
-                loadFromStream(BufferedInputStream(fis))
+                loadFromStream(BufferedInputStream(fis, 64 * 1024))
             }
         } catch (_: Throwable) {
             null
@@ -156,7 +156,7 @@ object BotPersistence {
             file.parentFile?.mkdirs()
             val tmp = File(file.parentFile, "$FILE_NAME.tmp")
             FileOutputStream(tmp).use { fos ->
-                val bos = BufferedOutputStream(fos)
+                val bos = BufferedOutputStream(fos, 64 * 1024)
                 saveToStream(bos, bots, convs)
                 bos.flush()
                 try {
@@ -202,17 +202,18 @@ object BotPersistence {
         return botsSnap to convsSnap
     }
 
-    private fun snapshotBubble(b: BotChatBubble): BotChatBubble = b.copy(
-        reactions = b.reactions.toList(),
-        processSteps = b.processSteps.toList(),
-        approvalCard = b.approvalCard?.copy(),
-        questionCard = b.questionCard?.let { it.copy(options = it.options.toList()) },
-        runDiffCard = b.runDiffCard?.let { it.copy(files = it.files.toList()) },
-        takeoverCard = b.takeoverCard?.copy(),
-        attachments = b.attachments.toList(),
-        replyQuote = b.replyQuote?.copy(),
-        forwardRecord = b.forwardRecord?.let { it.copy(lines = it.lines.toList()) },
-    )
+    private fun snapshotBubble(b: BotChatBubble): BotChatBubble {
+        // BotProcessStep, ComposerAttachment, BotBubbleReaction, BotRunDiffCard, and BotForwardRecord
+        // are deeply immutable vals; only approval/question/takeover cards carry mutable vars.
+        if (b.approvalCard == null && b.questionCard == null && b.takeoverCard == null) {
+            return b
+        }
+        return b.copy(
+            approvalCard = b.approvalCard?.copy(),
+            questionCard = b.questionCard?.copy(options = b.questionCard.options.toList()),
+            takeoverCard = b.takeoverCard?.copy(),
+        )
+    }
 
     fun saveToStream(out: OutputStream, bots: List<BotContact>, convs: List<BotConversation>) {
         val dos = DataOutputStream(out)

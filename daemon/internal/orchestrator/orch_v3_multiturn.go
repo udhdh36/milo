@@ -96,6 +96,9 @@ func (e *Engine) SendToSubagent(ctx context.Context, req SendToSubagentRequest) 
 	if !ok {
 		return DelegateSubagentResult{}, fmt.Errorf("subagent %q not found", childID)
 	}
+	if child.IsLocked || child.IsArchived {
+		return DelegateSubagentResult{}, errors.New("subagent session is not editable")
+	}
 	if child.ParentSessionID == nil || *child.ParentSessionID != parentID {
 		return DelegateSubagentResult{}, errors.New("subagent does not belong to this parent session")
 	}
@@ -162,12 +165,17 @@ func (e *Engine) SendToSubagent(ctx context.Context, req SendToSubagentRequest) 
 	runID := e.store.NextID("dfollow")
 
 	var historyMsgs []proto.TurnMessage
+	started := false
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {
 			if d.Sessions[i].ID != childID {
 				continue
 			}
 			s := &d.Sessions[i]
+			if s.IsLocked || s.IsArchived || s.ParentSessionID == nil || *s.ParentSessionID != parentID || s.MessageSeq != child.MessageSeq {
+				return proto.DeltaPatch{}
+			}
+			started = true
 			manualEff := sessionUsesManualEffort(d.ModelCatalog, s.ProviderName, s.ModelName, s.ReasoningEffort)
 			effLbl := LocalizedEffortLabel(s.ReasoningEffort, s.ProviderName)
 			var effPtr *string
@@ -211,6 +219,9 @@ func (e *Engine) SendToSubagent(ctx context.Context, req SendToSubagentRequest) 
 		return proto.DeltaPatch{}
 	})
 
+	if !started {
+		return DelegateSubagentResult{}, errors.New("subagent changed or is not editable")
+	}
 	childCtx, childCancel := context.WithCancel(context.Background())
 	role := ""
 	if child.SubagentRoleBadge != nil {
@@ -360,7 +371,7 @@ func (e *Engine) executeSubagentFollowUp(
 		OnSessionBound: func(psid string) {
 			e.store.UpdateNoEmit(func(d *store.DiskState) {
 				for i := range d.Sessions {
-					if d.Sessions[i].ID == childID {
+					if currentChatTurn(&d.Sessions[i], childID, asstMsgID) {
 						d.Sessions[i].ProviderSessionID = psid
 					}
 				}
@@ -390,10 +401,10 @@ func (e *Engine) executeSubagentFollowUp(
 			finalText = "_（子代理已停止）_"
 		}
 		errStr = "cancelled"
-	} else if res.Error != nil && finalText == "" {
+	} else if res.Error != nil {
 		subStatus = "FAILED"
 		errStr = res.Error.Error()
-		finalText = fmt.Sprintf("子代理执行失败：%v", res.Error)
+		finalText = formatTurnStreamFailure(finalText, res.Error, "子代理执行失败：")
 	}
 
 	recordRunTokenUsage(e.store, res, "", "", prompt, finalText, false)
@@ -407,7 +418,7 @@ func (e *Engine) executeSubagentFollowUp(
 
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {
-			if d.Sessions[i].ID != childID {
+			if !currentChatTurn(&d.Sessions[i], childID, asstMsgID) {
 				continue
 			}
 			d.Sessions[i].IsRunning = false

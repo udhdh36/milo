@@ -557,12 +557,16 @@ uint64_t milo_fnv1a64(const uint8_t *data, size_t len) {
 }
 
 void milo_sha256(const uint8_t *data, size_t len, uint8_t *out32) {
+    if (!out32) return;
     Sha256Ctx ctx;
-    ctx.update(data, len);
+    if (data && len > 0) {
+        ctx.update(data, len);
+    }
     ctx.final(out32);
 }
 
 void milo_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, size_t msg_len, uint8_t *out32) {
+    if (!out32) return;
     uint8_t k_pad[64] = {0};
     if (key && key_len > 64) {
         milo_sha256(key, key_len, k_pad);
@@ -580,7 +584,9 @@ void milo_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, si
     uint8_t inner_hash[32];
     Sha256Ctx inner;
     inner.update(i_key_pad, 64);
-    inner.update(msg, msg_len);
+    if (msg && msg_len > 0) {
+        inner.update(msg, msg_len);
+    }
     inner.final(inner_hash);
 
     Sha256Ctx outer;
@@ -595,6 +601,12 @@ void milo_hmac_sha256(const uint8_t *key, size_t key_len, const uint8_t *msg, si
 }
 
 void milo_hkdf_sha256(const uint8_t *ikm, size_t ikm_len, const uint8_t *salt, size_t salt_len, const uint8_t *info, size_t info_len, uint8_t *out32) {
+    if (!out32) return;
+    const size_t safe_info_len = (info && info_len > 0) ? info_len : 0;
+    if (safe_info_len >= SIZE_MAX) {
+        secure_zero(out32, 32);
+        return;
+    }
     uint8_t zero_salt[32] = {0};
     const uint8_t *use_salt = (salt && salt_len > 0) ? salt : zero_salt;
     const size_t use_salt_len = (salt && salt_len > 0) ? salt_len : 32;
@@ -602,23 +614,27 @@ void milo_hkdf_sha256(const uint8_t *ikm, size_t ikm_len, const uint8_t *salt, s
     uint8_t prk[32];
     milo_hmac_sha256(use_salt, use_salt_len, ikm, ikm_len, prk);
 
-    const size_t t_len = info_len + 1;
+    const size_t t_len = safe_info_len + 1;
     if (t_len <= 256) {
         uint8_t t_buf[256];
-        if (info && info_len > 0) {
-            std::memcpy(t_buf, info, info_len);
+        if (safe_info_len > 0) {
+            std::memcpy(t_buf, info, safe_info_len);
         }
-        t_buf[info_len] = 0x01U;
+        t_buf[safe_info_len] = 0x01U;
         milo_hmac_sha256(prk, 32, t_buf, t_len, out32);
         secure_zero(t_buf, t_len);
     } else {
-        std::vector<uint8_t> t_buf(t_len);
-        if (info && info_len > 0) {
-            std::memcpy(t_buf.data(), info, info_len);
+        try {
+            std::vector<uint8_t> t_buf(t_len);
+            if (safe_info_len > 0) {
+                std::memcpy(t_buf.data(), info, safe_info_len);
+            }
+            t_buf[safe_info_len] = 0x01U;
+            milo_hmac_sha256(prk, 32, t_buf.data(), t_len, out32);
+            secure_zero(t_buf.data(), t_buf.size());
+        } catch (...) {
+            secure_zero(out32, 32);
         }
-        t_buf[info_len] = 0x01U;
-        milo_hmac_sha256(prk, 32, t_buf.data(), t_len, out32);
-        secure_zero(t_buf.data(), t_buf.size());
     }
     secure_zero(prk, sizeof(prk));
 }
@@ -631,6 +647,8 @@ size_t milo_chacha20_poly1305_seal(
     uint8_t *out
 ) {
     if (!key32 || !nonce12 || !out) return 0;
+    if ((aad_len > 0 && !aad) || (pt_len > 0 && !pt)) return 0;
+    if (pt_len > SIZE_MAX - 28U) return 0;
     uint8_t otk[64];
     chacha20_block(key32, 0, nonce12, otk);
 
@@ -651,8 +669,10 @@ int64_t milo_chacha20_poly1305_open(
     uint8_t *out_pt
 ) {
     if (!key32 || !pkt || pkt_len < 28) return -1;
+    if (aad_len > 0 && !aad) return -1;
     const uint8_t *nonce = pkt;
     const size_t ct_len = pkt_len - 28;
+    if (ct_len > 0 && !out_pt) return -1;
     const uint8_t *ct = pkt + 12;
     const uint8_t *recv_tag = pkt + 12 + ct_len;
 
@@ -794,7 +814,7 @@ size_t milo_session_seal_counter(
     const uint8_t *pt, size_t pt_len,
     uint8_t *out
 ) {
-    if (!key32 || !out || seq == 0ULL || (pt_len > 0 && !pt)) return 0;
+    if (!key32 || !out || seq == 0ULL || (pt_len > 0 && !pt) || pt_len > SIZE_MAX - 24U) return 0;
 
     uint8_t seq_le[8];
     store_le64(seq_le, seq);
@@ -856,6 +876,7 @@ int64_t milo_session_open_counter(
     };
 
     const size_t ct_len = pkt_len - 24;
+    if (ct_len > 0 && !out_pt) return -1;
     const uint8_t *ct = pkt + 8;
     const uint8_t *recv_tag = pkt + 8 + ct_len;
 

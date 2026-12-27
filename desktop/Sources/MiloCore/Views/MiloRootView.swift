@@ -1,14 +1,12 @@
 import SwiftUI
 
 private struct SidebarDepthBlurModifier: ViewModifier {
-    let blurRadius: CGFloat
     let offsetX: CGFloat
     let scale: CGFloat
     let opacity: Double
 
     func body(content: Content) -> some View {
         content
-            .blur(radius: blurRadius)
             .scaleEffect(scale, anchor: .leading)
             .offset(x: offsetX)
             .opacity(opacity)
@@ -18,8 +16,8 @@ private struct SidebarDepthBlurModifier: ViewModifier {
 private extension AnyTransition {
     static var miloDepthBlurSidebar: AnyTransition {
         .modifier(
-            active: SidebarDepthBlurModifier(blurRadius: 6, offsetX: -32, scale: 0.985, opacity: 0),
-            identity: SidebarDepthBlurModifier(blurRadius: 0, offsetX: 0, scale: 1.0, opacity: 1)
+            active: SidebarDepthBlurModifier(offsetX: -24, scale: 0.99, opacity: 0),
+            identity: SidebarDepthBlurModifier(offsetX: 0, scale: 1.0, opacity: 1)
         )
     }
 }

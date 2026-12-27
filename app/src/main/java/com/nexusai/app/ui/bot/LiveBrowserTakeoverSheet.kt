@@ -59,13 +59,13 @@ import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
+import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.fontMedium
 import com.nexusai.app.core.fontRegular
 import com.nexusai.app.core.fontSemibold
 import com.nexusai.app.core.roundedBg
-import com.nexusai.app.core.topRoundedBg
 import com.nexusai.app.model.BotTakeoverCard
 import com.nexusai.app.runtime.LiveBrowserManager
 import com.nexusai.app.runtime.MiloOfferCodec
@@ -318,7 +318,10 @@ class LiveBrowserCanvasView(
     private var zoomAnimator: ValueAnimator? = null
 
     private val viewConfig = ViewConfiguration.get(context)
-    private val touchSlop = minOf(viewConfig.scaledTouchSlop.toFloat(), dpF(10f)).coerceAtLeast(dpF(5.5f))
+    private val touchSlop = LiveBrowserManager.computeEffectiveTouchSlopPx(
+        scaledTouchSlopPx = viewConfig.scaledTouchSlop.toFloat(),
+        minFloorPx = dpF(12f),
+    )
     private val minFlingVelocity = viewConfig.scaledMinimumFlingVelocity.toFloat().coerceAtLeast(dpF(60f))
     private val maxFlingVelocity = viewConfig.scaledMaximumFlingVelocity.toFloat()
 
@@ -629,7 +632,7 @@ class LiveBrowserCanvasView(
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val p = AppStore.palette
-        bgPaint.color = if (p.isDark) Color.parseColor("#212121") else Color.parseColor("#F4F4F4")
+        bgPaint.color = if (p.isDark) 0xFF212121.toInt() else 0xFFF4F4F4.toInt()
         canvas.drawRect(0f, 0f, width.toFloat(), height.toFloat(), bgPaint)
 
         val bmp = currentBitmap
@@ -722,11 +725,6 @@ class LiveBrowserCanvasView(
                 }
                 recycleVelocityTracker()
                 velocityTracker = VelocityTracker.obtain().apply { addMovement(event) }
-
-                if (selectDragMode && anchor != null) {
-                    mouseDragStarted = true
-                    onMouseDragStream?.invoke("mouseDown", anchor.first, anchor.second, false)
-                }
                 return true
             }
 
@@ -740,6 +738,10 @@ class LiveBrowserCanvasView(
                 if (distFromDown > maxTouchDist) maxTouchDist = distFromDown
 
                 if (selectDragMode) {
+                    if (!mouseDragStarted && maxTouchDist >= touchSlop) {
+                        mouseDragStarted = true
+                        onMouseDragStream?.invoke("mouseDown", scrollAnchorNx, scrollAnchorNy, false)
+                    }
                     val now = SystemClock.uptimeMillis()
                     if (mouseDragStarted && now - lastEmitMs >= 16L && hypot((x - prevX).toDouble(), (y - prevY).toDouble()) >= 1.5) {
                         val norm = projectScreenPoint(x, y)
@@ -759,7 +761,7 @@ class LiveBrowserCanvasView(
                 if (!isDraggingScroll && !isTouchDragging && maxTouchDist >= touchSlop) {
                     val totalDx = abs(x - downX)
                     val totalDy = abs(y - downY)
-                    if (zoomScale <= 1.01f && onTouchDragStream != null && totalDx > totalDy * 1.35f) {
+                    if (zoomScale <= 1.01f && onTouchDragStream != null && totalDx >= touchSlop && totalDx > totalDy * 1.5f) {
                         isTouchDragging = true
                         onTouchDragStream?.invoke("touchStart", scrollAnchorNx, scrollAnchorNy)
                         projectScreenPoint(x, y)?.let { norm ->
@@ -834,13 +836,16 @@ class LiveBrowserCanvasView(
                     if (mouseDragStarted) {
                         mouseDragStarted = false
                         val norm = projectScreenPoint(upX, upY) ?: (scrollAnchorNx to scrollAnchorNy)
-                        if (wasTap) {
+                        onMouseDragStream?.invoke("mouseUp", norm.first, norm.second, false)
+                    } else if (wasTap) {
+                        val norm = projectScreenPoint(upX, upY)
+                        if (norm != null) {
                             rippleX = upX
                             rippleY = upY
                             rippleStartMs = SystemClock.uptimeMillis()
                             invalidate()
+                            onTapAt?.invoke(norm.first, norm.second)
                         }
-                        onMouseDragStream?.invoke("mouseUp", norm.first, norm.second, wasTap)
                     }
                     recycleVelocityTracker()
                     return true
@@ -943,6 +948,7 @@ class LiveBrowserCanvasView(
         super.onDetachedFromWindow()
         stopActiveFling()
         zoomAnimator?.cancel()
+        cancelInFlightMouseDrag()
         activePointerId = MotionEvent.INVALID_POINTER_ID
         isDraggingScroll = false
         isTouchDragging = false
@@ -1687,8 +1693,15 @@ object LiveBrowserTakeoverSheet {
 
         fun resetImeBufferSilently() {
             suppressImeWatcher = true
-            lastSyncedImeText = ""
-            imeInput.setText("")
+            val isNumericOnly = (imeInput.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER ||
+                (imeInput.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_PHONE
+            val seed = if (isNumericOnly) "" else LiveBrowserManager.IME_SENTINEL
+            imeInput.setText(seed)
+            val actual = imeInput.text?.toString().orEmpty()
+            lastSyncedImeText = actual
+            if (actual.isNotEmpty()) {
+                imeInput.setSelection(actual.length)
+            }
             suppressImeWatcher = false
         }
 
@@ -1721,15 +1734,23 @@ object LiveBrowserTakeoverSheet {
 
         fun dispatchWebEnterSubmit() {
             if (controlMode != "USER") return
+            val curr = imeInput.text?.toString().orEmpty()
+            val (bksp, added) = LiveBrowserManager.computeImeDelta(lastSyncedImeText, curr)
+            if (bksp > 0) {
+                LiveBrowserManager.sendInput(sid, "key", key = "Backspace", repeat = bksp)
+            }
+            if (added.isNotEmpty()) {
+                LiveBrowserManager.sendInput(sid, "text", text = added)
+            }
             progressBar.pulseStart()
             LiveBrowserManager.sendInput(sid, "key", key = "Enter")
             resetImeBufferSilently()
-            hideSoftKeyboard(context, imeInput)
         }
 
         imeInput.onEmptyBackspace = {
             if (controlMode == "USER") {
                 LiveBrowserManager.sendInput(sid, "key", key = "Backspace")
+                resetImeBufferSilently()
             }
         }
         imeInput.onEnterKey = {
@@ -1768,9 +1789,25 @@ object LiveBrowserTakeoverSheet {
                     }
                     LiveBrowserManager.sendInput(sid, "text", text = added)
                 }
-                lastSyncedImeText = curr
+                val isNumericOnly = (imeInput.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_NUMBER ||
+                    (imeInput.inputType and InputType.TYPE_MASK_CLASS) == InputType.TYPE_CLASS_PHONE
+                if (!isNumericOnly && !curr.startsWith(LiveBrowserManager.IME_SENTINEL)) {
+                    suppressImeWatcher = true
+                    val cleanTail = curr.replace("\u200B", "")
+                    val reseeded = LiveBrowserManager.IME_SENTINEL + cleanTail
+                    imeInput.setText(reseeded)
+                    val actual = imeInput.text?.toString().orEmpty()
+                    lastSyncedImeText = actual
+                    if (actual.isNotEmpty()) {
+                        imeInput.setSelection(actual.length)
+                    }
+                    suppressImeWatcher = false
+                } else {
+                    lastSyncedImeText = curr
+                }
             }
         })
+        resetImeBufferSilently()
         imeInput.setOnEditorActionListener { _, actionId, event ->
             val isEnterDown = event == null ||
                 (event.action == KeyEvent.ACTION_DOWN && (event.keyCode == KeyEvent.KEYCODE_ENTER || event.keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER))
@@ -1807,7 +1844,7 @@ object LiveBrowserTakeoverSheet {
             gravity = Gravity.CENTER
             setPadding(context.dp(28f), context.dp(24f), context.dp(28f), context.dp(48f))
             setBackgroundColor(if (p.isDark) Color.parseColor("#212121") else Color.parseColor("#F9F9F9"))
-            visibility = if (LiveBrowserManager.isBlankPageUrl(currentUrl)) View.VISIBLE else View.GONE
+            visibility = if (LiveBrowserManager.isBlankPageUrl(currentUrl) && !isTakingOver) View.VISIBLE else View.GONE
         }
         val startIconBubble = FrameLayout(context).apply {
             background = roundedBg(p.accentSoft, context.dpF(34f))
@@ -1974,6 +2011,47 @@ object LiveBrowserTakeoverSheet {
         qrBanner.addView(qrBannerText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8f) })
         qrBanner.addView(qrOpenBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
+        // Local Browser Handoff banner (shown after user opens page in in-app Chrome Custom Tab / local browser)
+        val localHandoffBanner = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(12f), context.dp(9f), context.dp(12f), context.dp(9f))
+            background = roundedBg(p.bgSurface, context.dpF(14f), context.dp(1f), borderTint)
+            visibility = View.GONE
+        }
+        val localHandoffText = TextView(context).apply {
+            text = L("已从本机网页返回", "Returned from local browser")
+            textSize = 12f
+            typeface = fontMedium
+            setTextColor(p.textPrimary)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val localHandoffPasteBtn = TextView(context).apply {
+            text = L("粘贴凭证交回", "Paste Token")
+            textSize = 12f
+            typeface = fontSemibold
+            setTextColor(onAccentColor)
+            setPadding(context.dp(10f), context.dp(6f), context.dp(10f), context.dp(6f))
+            background = roundedBg(accentColor, context.dpF(9f))
+            contentDescription = L("粘贴剪贴板凭证并交回给助手", "Paste clipboard token and hand back")
+        }
+        val localHandoffCloseBtn = FrameLayout(context).apply {
+            minimumWidth = context.dp(32f)
+            minimumHeight = context.dp(32f)
+            contentDescription = L("关闭提示条", "Dismiss banner")
+            addView(
+                ImageView(context).apply {
+                    setImageDrawable(AppIconDrawable(AppIcon.CLOSE, p.textMuted, context.dpF(1.8f)))
+                },
+                FrameLayout.LayoutParams(context.dp(13f), context.dp(13f), Gravity.CENTER),
+            )
+            setOnClickListener { localHandoffBanner.visibility = View.GONE }
+        }
+        localHandoffBanner.addView(localHandoffText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = context.dp(8f) })
+        localHandoffBanner.addView(localHandoffPasteBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { marginEnd = context.dp(4f) })
+        localHandoffBanner.addView(localHandoffCloseBtn, LinearLayout.LayoutParams(context.dp(32f), context.dp(32f)))
+
         // === MUSE FLOATING USER CONTROL CAPSULE (👆 划选/拖拽 | ❐ 复制 | 📋 粘贴 | ⌨️ 键盘) ===
         // Floats cleanly above the nav bar when idle AND lifts directly above the soft keyboard when typing!
         var selectDragMode = false
@@ -2123,14 +2201,50 @@ object LiveBrowserTakeoverSheet {
             }
         }
 
+        val capsuleBkspBtn = TextView(context).apply {
+            text = "⌫"
+            textSize = 15f
+            typeface = fontSemibold
+            gravity = Gravity.CENTER
+            setTextColor(Color.argb(235, 255, 255, 255))
+            minimumWidth = context.dp(38f)
+            minimumHeight = context.dp(34f)
+            visibility = View.GONE
+            contentDescription = L("退格删除", "Backspace")
+            setOnClickListener {
+                if (controlMode == "USER") {
+                    LiveBrowserManager.sendInput(sid, "key", key = "Backspace")
+                }
+            }
+        }
+        val capsuleEnterBtn = TextView(context).apply {
+            text = "↵"
+            textSize = 15f
+            typeface = fontSemibold
+            gravity = Gravity.CENTER
+            setTextColor(onAccentColor)
+            minimumWidth = context.dp(38f)
+            minimumHeight = context.dp(34f)
+            background = roundedBg(accentColor, context.dpF(17f))
+            visibility = View.GONE
+            contentDescription = L("回车确认", "Enter")
+            setOnClickListener {
+                dispatchWebEnterSubmit()
+            }
+        }
+
         lateinit var kbToggleBtn: FrameLayout
         fun refreshKeyboardToggleUI() {
             if (isSoftKeyboardVisible) {
                 kbToggleBtn.background = roundedBg(Color.argb(56, 255, 255, 255), context.dpF(19f))
                 kbIconDrawable.setColor(Color.WHITE)
+                capsuleBkspBtn.visibility = View.VISIBLE
+                capsuleEnterBtn.visibility = View.VISIBLE
             } else {
                 kbToggleBtn.background = null
                 kbIconDrawable.setColor(Color.argb(215, 255, 255, 255))
+                capsuleBkspBtn.visibility = View.GONE
+                capsuleEnterBtn.visibility = View.GONE
             }
         }
 
@@ -2149,6 +2263,8 @@ object LiveBrowserTakeoverSheet {
         userControlCapsule.addView(handModeBtn, LinearLayout.LayoutParams(context.dp(44f), context.dp(38f)).apply { marginEnd = context.dp(2f) })
         userControlCapsule.addView(copyBtn, LinearLayout.LayoutParams(context.dp(44f), context.dp(38f)).apply { marginEnd = context.dp(2f) })
         userControlCapsule.addView(pasteBtn, LinearLayout.LayoutParams(context.dp(44f), context.dp(38f)).apply { marginEnd = context.dp(2f) })
+        userControlCapsule.addView(capsuleBkspBtn, LinearLayout.LayoutParams(context.dp(38f), context.dp(34f)).apply { marginEnd = context.dp(4f) })
+        userControlCapsule.addView(capsuleEnterBtn, LinearLayout.LayoutParams(context.dp(38f), context.dp(34f)).apply { marginEnd = context.dp(4f) })
         userControlCapsule.addView(kbToggleBtn, LinearLayout.LayoutParams(context.dp(44f), context.dp(38f)))
         userControlCapsule.addView(copyStatusText, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
@@ -2197,6 +2313,14 @@ object LiveBrowserTakeoverSheet {
         viewportContainer.addView(progressBar, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, context.dp(2.5f), Gravity.TOP))
         viewportContainer.addView(
             qrBanner,
+            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
+                marginStart = context.dp(10f)
+                marginEnd = context.dp(10f)
+                topMargin = context.dp(10f)
+            },
+        )
+        viewportContainer.addView(
+            localHandoffBanner,
             FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP).apply {
                 marginStart = context.dp(10f)
                 marginEnd = context.dp(10f)
@@ -2519,6 +2643,50 @@ object LiveBrowserTakeoverSheet {
             menuCard.addView(row, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         }
 
+        fun pasteTokenAndHandBack() {
+            val clip = readFromClipboard(context).trim()
+            if (clip.isEmpty()) {
+                MiloToast.show(context, L("剪贴板为空，请先复制密钥或回调链接", "Clipboard is empty; copy key or callback link first"))
+                return
+            }
+            urlInput.clearFocus()
+            imeInput.clearFocus()
+            hideSoftKeyboard(context, urlInput)
+            hideSoftKeyboard(context, imeInput)
+            localHandoffBanner.visibility = View.GONE
+            controlMode = "BOT"
+            isTakingOver = false
+            refreshHeaderAndControlUI()
+            val passConv = if (!handedBackOnce) convId else ""
+            val passBubble = if (!handedBackOnce) bubbleId else ""
+            handedBackOnce = true
+            if (passBubble.isNotBlank()) {
+                LiveBrowserManager.setControlMode(sid, "BOT", convId = passConv, bubbleId = passBubble, handoffValue = clip) { _, _ ->
+                    onResolveTakeover?.invoke()
+                    MiloToast.show(context, L("已加密回传凭证并交回给助手", "Sent token via E2EE & handed back"))
+                    dialog.dismiss()
+                }
+            } else if (convId.isNotBlank() && bubbleId.isNotBlank()) {
+                AppStore.resolveBotTakeover(convId, bubbleId, handoffValue = clip)
+                MiloToast.show(context, L("已加密回传凭证并交回给助手", "Sent token via E2EE & handed back"))
+                dialog.dismiss()
+            }
+        }
+        localHandoffPasteBtn.setOnClickListener { pasteTokenAndHandBack() }
+
+        addMenuRow(AppIcon.GLOBE, L("本机浏览器打开", "Open in Local Browser")) {
+            val urlToOpen = currentUrl.trim()
+            if (LiveBrowserManager.isBlankPageUrl(urlToOpen)) {
+                MiloToast.show(context, L("当前还没有打开网页", "No webpage open yet"))
+            } else {
+                val norm = if (urlToOpen.contains("://")) urlToOpen else "https://$urlToOpen"
+                openInLocalCustomTab(context, norm, chromeBg)
+                localHandoffBanner.visibility = View.VISIBLE
+            }
+        }
+        addMenuRow(AppIcon.KEY, L("粘贴凭证并交回", "Paste Token & Hand Back")) {
+            pasteTokenAndHandBack()
+        }
         addMenuRow(AppIcon.SHARE, L("分享链接", "Share Link")) {
             val urlToShare = currentUrl.trim()
             if (LiveBrowserManager.isBlankPageUrl(urlToShare)) {
@@ -2638,7 +2806,7 @@ object LiveBrowserTakeoverSheet {
                     forwardBtn.alpha = if (frame.canGoForward) 1f else 0.32f
                 }
                 canvasView.updateFrame(frame.bitmap, frame.viewportWidth, frame.viewportHeight)
-                val showStart = LiveBrowserManager.isBlankPageUrl(currentUrl)
+                val showStart = LiveBrowserManager.isBlankPageUrl(currentUrl) && !frame.isLoading && !isTakingOver
                 setVisibilityIfChanged(startScreenOverlay, if (showStart) View.VISIBLE else View.GONE)
                 val isPwdFocus = frame.focusedInputKind.equals("password", ignoreCase = true)
                 val showPwdProtect = controlMode == "USER" && !showStart && (frame.hasPasswordField || isPwdFocus)
@@ -2748,6 +2916,14 @@ object LiveBrowserTakeoverSheet {
         canvasView.onCanvasSizeChanged = { cw, ch ->
             syncViewportToCanvas(cw, ch)
         }
+        root.postDelayed({
+            if (!hasAttached && !isDismissing) {
+                val dm = context.resources.displayMetrics
+                val fallbackW = canvasView.width.takeIf { it > 120 } ?: dm.widthPixels.coerceAtLeast(360)
+                val fallbackH = canvasView.height.takeIf { it > 160 } ?: (dm.heightPixels - context.dp(136f)).coerceAtLeast(520)
+                performInitialAttach(fallbackW, fallbackH)
+            }
+        }, 120L)
 
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             insetsAppliedOnce = true
@@ -2842,10 +3018,16 @@ object LiveBrowserTakeoverSheet {
         }
         val sheet = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(context.dp(18f), context.dp(16f), context.dp(18f), context.dp(20f))
-            background = topRoundedBg(p.bgSurface, context.dpF(MiloRadius.SHEET))
+            setPadding(context.dp(18f), context.dp(18f), context.dp(18f), context.dp(18f))
+            background = roundedBg(
+                fillColor = p.bgSurface,
+                radiusPx = context.dpF(MiloRadius.DIALOG),
+                strokeWidthPx = context.dp(0.8f).coerceAtLeast(1),
+                strokeColor = p.borderStrong,
+            )
             isClickable = true
         }
+        applySoftShadow(sheet, 20f)
 
         sheet.addView(
             TextView(context).apply {
@@ -2969,11 +3151,19 @@ object LiveBrowserTakeoverSheet {
         btnRow.addView(goBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f))
         sheet.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        backdrop.addView(sheet, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM))
+        val maxCardW = minOf(
+            context.resources.displayMetrics.widthPixels - context.dp(32f),
+            context.dp(368f),
+        )
+        val modalLp = FrameLayout.LayoutParams(maxCardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        backdrop.addView(sheet, modalLp)
         ViewCompat.setOnApplyWindowInsetsListener(backdrop) { _, insets ->
+            val top = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            sheet.setPadding(context.dp(18f), context.dp(16f), context.dp(18f), maxOf(nav, ime) + context.dp(18f))
+            modalLp.topMargin = top + context.dp(16f)
+            modalLp.bottomMargin = maxOf(nav, ime) + context.dp(16f)
+            sheet.layoutParams = modalLp
             insets
         }
         dialog.setContentView(backdrop)
@@ -2983,6 +3173,20 @@ object LiveBrowserTakeoverSheet {
             @Suppress("DEPRECATION")
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, backdrop)
+        }
+        if (!isReduceMotionEnabled(context)) {
+            sheet.alpha = 0f
+            sheet.scaleX = 0.96f
+            sheet.scaleY = 0.96f
+            sheet.post {
+                sheet.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(MiloMotion.QUICK_MS)
+                    .setInterpolator(MiloMotion.EASE_OUT)
+                    .start()
+            }
         }
         dialog.show()
     }
@@ -3007,10 +3211,16 @@ object LiveBrowserTakeoverSheet {
         }
         val sheet = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(context.dp(18f), context.dp(16f), context.dp(18f), context.dp(20f))
-            background = topRoundedBg(p.bgSurface, context.dpF(MiloRadius.SHEET))
+            setPadding(context.dp(18f), context.dp(18f), context.dp(18f), context.dp(18f))
+            background = roundedBg(
+                fillColor = p.bgSurface,
+                radiusPx = context.dpF(MiloRadius.DIALOG),
+                strokeWidthPx = context.dp(0.8f).coerceAtLeast(1),
+                strokeColor = p.borderStrong,
+            )
             isClickable = true
         }
+        applySoftShadow(sheet, 20f)
 
         sheet.addView(
             TextView(context).apply {
@@ -3138,14 +3348,19 @@ object LiveBrowserTakeoverSheet {
         btnRow.addView(fillBtn, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 2f))
         sheet.addView(btnRow, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
 
-        backdrop.addView(
-            sheet,
-            FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM),
+        val maxCardW = minOf(
+            context.resources.displayMetrics.widthPixels - context.dp(32f),
+            context.dp(368f),
         )
+        val modalLp = FrameLayout.LayoutParams(maxCardW, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER)
+        backdrop.addView(sheet, modalLp)
         ViewCompat.setOnApplyWindowInsetsListener(backdrop) { _, insets ->
+            val top = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            sheet.setPadding(context.dp(18f), context.dp(16f), context.dp(18f), maxOf(nav, ime) + context.dp(18f))
+            modalLp.topMargin = top + context.dp(16f)
+            modalLp.bottomMargin = maxOf(nav, ime) + context.dp(16f)
+            sheet.layoutParams = modalLp
             insets
         }
         dialog.setContentView(backdrop)
@@ -3156,12 +3371,51 @@ object LiveBrowserTakeoverSheet {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, backdrop)
         }
+        if (!isReduceMotionEnabled(context)) {
+            sheet.alpha = 0f
+            sheet.scaleX = 0.96f
+            sheet.scaleY = 0.96f
+            sheet.post {
+                sheet.animate()
+                    .alpha(1f)
+                    .scaleX(1f)
+                    .scaleY(1f)
+                    .setDuration(MiloMotion.QUICK_MS)
+                    .setInterpolator(MiloMotion.EASE_OUT)
+                    .start()
+            }
+        }
         dialog.show()
     }
 
     private fun disableHandwritingPopup(editText: EditText) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching { editText.isAutoHandwritingEnabled = false }
+        }
+    }
+
+    private fun openInLocalCustomTab(context: Context, url: String, toolbarColor: Int) {
+        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                val extras = android.os.Bundle().apply {
+                    putBinder("android.support.customtabs.extra.SESSION", null)
+                    putInt("android.support.customtabs.extra.TOOLBAR_COLOR", toolbarColor)
+                    putInt("android.support.customtabs.extra.SHARE_STATE", 1)
+                }
+                putExtras(extras)
+                if (context !is android.app.Activity) {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+            }
+            context.startActivity(intent)
+        }.onFailure {
+            runCatching {
+                context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.onFailure {
+                copyToClipboard(context, url)
+                MiloToast.show(context, L("已复制网页链接", "Copied webpage link"))
+            }
         }
     }
 

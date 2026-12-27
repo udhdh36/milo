@@ -17,6 +17,7 @@ import android.widget.PopupWindow
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.nexusai.app.core.ChoreographerSpringAnimator
+import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -43,7 +44,7 @@ object AnchoredPopover {
         val offsetYInAnchor: Float,
         val overlay: FrameLayout,
         val scrimView: View,
-        val slot: View,
+        val slot: PopoverCardSlot,
         val cardWidthPx: Int,
         val openUpward: Boolean,
         val isDark: Boolean,
@@ -68,6 +69,7 @@ object AnchoredPopover {
     private val popupStage: FrameLayout? get() = popupStageRef?.get()
     private val observedDecor: View? get() = observedDecorRef?.get()
     private var preDrawListener: ViewTreeObserver.OnPreDrawListener? = null
+    private var stagePreDrawListener: ViewTreeObserver.OnPreDrawListener? = null
     private val tmpStageLoc = IntArray(2)
     private val tmpAnchorLoc = IntArray(2)
     private val tmpDecorLoc = IntArray(2)
@@ -338,9 +340,12 @@ object AnchoredPopover {
         )
         entryRef = entry
 
-        slot.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+        slot.addOnLayoutChangeListener { v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
             v.pivotX = entry.currentPivotX
             v.pivotY = if (openUpward) v.height.toFloat() else 0f
+            if ((bottom - top) != (oldBottom - oldTop) || (right - left) != (oldRight - oldLeft)) {
+                syncAllAnchors()
+            }
         }
 
         scrimView.setOnClickListener { dismissEntry(entry) }
@@ -381,6 +386,7 @@ object AnchoredPopover {
         }
         try {
             popup.showAtLocation(decorView, Gravity.NO_GRAVITY, 0, 0)
+            DisplayRefreshRateHelper.applyPeakRefreshRate(popup, context, stage)
         } catch (_: Throwable) {
             return null
         }
@@ -396,6 +402,14 @@ object AnchoredPopover {
             preDrawListener = listener
             observedDecorRef = java.lang.ref.WeakReference(decorView)
             decorView.viewTreeObserver.addOnPreDrawListener(listener)
+        }
+        if (stagePreDrawListener == null) {
+            val stageListener = ViewTreeObserver.OnPreDrawListener {
+                syncAllAnchors()
+                true
+            }
+            stagePreDrawListener = stageListener
+            stage.viewTreeObserver.addOnPreDrawListener(stageListener)
         }
         return stage
     }
@@ -569,6 +583,14 @@ object AnchoredPopover {
             }
         }
         preDrawListener = null
+        stagePreDrawListener?.let { listener ->
+            popupStage?.viewTreeObserver?.let { vto ->
+                if (vto.isAlive) {
+                    vto.removeOnPreDrawListener(listener)
+                }
+            }
+        }
+        stagePreDrawListener = null
         observedDecorRef = null
         sharedPopup?.performRealDismiss()
         sharedPopup = null

@@ -470,4 +470,139 @@ final class ToolTimelineRedesignTests: XCTestCase {
         XCTAssertTrue(inlineBlock.contains("Spacer(minLength: 8)"))
         XCTAssertFalse(inlineBlock.contains("in: Capsule()"))
     }
+
+    @MainActor
+    func testCorruptedToolKindRecoveryAndClaudeBashCommandCleaning() {
+        XCTAssertEqual(MiloProcessTraceHelper.cleanCommandPreview("Bash"), "")
+        XCTAssertEqual(MiloProcessTraceHelper.cleanCommandPreview("Bash timeout 20 ssh macbook-pro"), "timeout 20 ssh macbook-pro")
+        XCTAssertEqual(MiloProcessTraceHelper.cleanCommandPreview("bash qa/scripts/run_qa_suite.sh"), "bash qa/scripts/run_qa_suite.sh")
+
+        var steps: [BotProcessStep] = [
+            BotProcessStep(
+                title: "调用工具 · Bash",
+                command: "ls -la",
+                durationLabel: "运行中",
+                outputLog: "",
+                uid: "u_sh",
+                status: "running",
+                toolKind: "shell",
+                toolName: "Bash"
+            )
+        ]
+        AppStore.upsertProcessStep(
+            &steps,
+            step: BotProcessStep(
+                title: "",
+                command: "",
+                durationLabel: "已完成",
+                outputLog: "ok",
+                uid: "u_sh",
+                status: "completed",
+                toolKind: "tool"
+            )
+        )
+        XCTAssertEqual(steps[0].toolKind, "shell")
+
+        let legacyCorrupted = BotProcessStep(
+            title: "调用工具 · Read",
+            command: "",
+            durationLabel: "已完成",
+            outputLog: "",
+            uid: "u_rd",
+            status: "completed",
+            toolKind: "tool"
+        )
+        XCTAssertEqual(MiloProcessTraceHelper.effectiveToolKind(legacyCorrupted), "read")
+
+        let heredoc = (["python3 << 'EOF'"] + (1...20).map { "print(\($0))" } + ["EOF"]).joined(separator: "\n")
+        let heredocStep = BotProcessStep(
+            title: heredoc,
+            command: heredoc,
+            durationLabel: "运行中",
+            outputLog: "",
+            uid: "hd_mac",
+            status: "running",
+            toolKind: "shell"
+        )
+        let resolved = MiloProcessTraceHelper.actionTitle(for: heredocStep)
+        XCTAssertEqual(resolved, "python3 << 'EOF'")
+        XCTAssertFalse(resolved.contains("\n"))
+    }
+
+    func testDesktopAccordionMathAndZeroSnapDisclosureInvariants() throws {
+        // 1. Sub-point Retina pixel alignment (@2x = 0.5pt steps) & exact endpoints
+        XCTAssertEqual(MiloAccordionMath.pixelAlignedHeight(naturalHeight: 200, fraction: 0, displayScale: 2), 0)
+        XCTAssertEqual(MiloAccordionMath.pixelAlignedHeight(naturalHeight: 200, fraction: 1, displayScale: 2), 200)
+        XCTAssertEqual(MiloAccordionMath.pixelAlignedHeight(naturalHeight: 100, fraction: 0.505, displayScale: 2), 50.5, accuracy: 0.001)
+        XCTAssertEqual(MiloAccordionMath.contentOffsetY(for: 0, maxTravel: 6, displayScale: 2), 0)
+        XCTAssertEqual(MiloAccordionMath.contentOffsetY(for: 1, maxTravel: 6, displayScale: 2), 0)
+        XCTAssertLessThan(MiloAccordionMath.contentOffsetY(for: 0.2, maxTravel: 6, displayScale: 2), -3.0)
+
+        // 2. Source gates verifying smooth accordion reveal on Chat, Bot, and Inline tool cards
+        let pkgRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let sharedSrc = try String(contentsOf: pkgRoot.appendingPathComponent("Sources/MiloCore/Views/Components/SharedControls.swift"), encoding: .utf8)
+        let chatSrc = try String(contentsOf: pkgRoot.appendingPathComponent("Sources/MiloCore/Views/Chat/ChatWorkspaceView.swift"), encoding: .utf8)
+        let botSrc = try String(contentsOf: pkgRoot.appendingPathComponent("Sources/MiloCore/Views/Bot/BotWorkspaceView.swift"), encoding: .utf8)
+
+        XCTAssertTrue(sharedSrc.contains("MiloDesktopAccordionRevealLayout: Layout, Animatable"))
+        XCTAssertTrue(sharedSrc.contains("completionCriteria: .removed"))
+        XCTAssertTrue(sharedSrc.contains("accordionContentRevision("))
+        XCTAssertTrue(sharedSrc.contains("needsReconcileOnAppear"))
+        XCTAssertTrue(chatSrc.contains("MiloAccordionReveal(isExpanded: effectiveExpanded"))
+        XCTAssertTrue(chatSrc.contains("accordionContentRevision("))
+        XCTAssertTrue(botSrc.contains("MiloAccordionReveal(isExpanded: bubble.isProcessExpanded"))
+        XCTAssertTrue(botSrc.contains("accordionContentRevision("))
+
+        // 3. Content revision invalidates cached accordion height when step status/output/live flips at constant count
+        let runningStep = BotProcessStep(
+            title: "终端命令",
+            command: "python3 train.py",
+            durationLabel: "运行中",
+            outputLog: "",
+            uid: "sh_rev_1",
+            status: "running",
+            toolKind: "shell",
+            durationMs: 0
+        )
+        let completedStep = BotProcessStep(
+            title: "终端命令",
+            command: "python3 train.py",
+            durationLabel: "2.1s",
+            outputLog: "epoch 1/1 done\nloss=0.04",
+            uid: "sh_rev_1",
+            status: "completed",
+            toolKind: "shell",
+            durationMs: 2100
+        )
+        let revLive = MiloProcessTraceHelper.accordionContentRevision(steps: [runningStep], isLive: true)
+        let revSameCountDone = MiloProcessTraceHelper.accordionContentRevision(steps: [completedStep], isLive: true)
+        let revSettled = MiloProcessTraceHelper.accordionContentRevision(steps: [completedStep], isLive: false)
+        XCTAssertNotEqual(revLive, revSameCountDone)
+        XCTAssertNotEqual(revSameCountDone, revSettled)
+    }
+
+    func testExpandableStepOutputAndFullExecutionLogReportParity() {
+        XCTAssertFalse(MiloExpandableStepOutputView.isTruncatedInline("line1\nline2\nline3"))
+        XCTAssertTrue(MiloExpandableStepOutputView.isTruncatedInline("line1\nline2\nline3\nline4"))
+        XCTAssertTrue(MiloExpandableStepOutputView.isTruncatedInline(String(repeating: "x", count: 220)))
+
+        let longOut = (1...25).map { "12-24 10:14:\(String(format: "%02d", $0)) charge=\(6100 + $0)" }.joined(separator: "\n")
+        let step = BotProcessStep(
+            title: "终端命令执行",
+            command: "adb shell dumpsys batterystats",
+            durationLabel: "1.8s",
+            outputLog: longOut,
+            uid: "sh_adb_1",
+            status: "completed",
+            toolKind: "shell",
+            durationMs: 1800
+        )
+        let report = MiloExecutionLogPopoverButton.buildFullLogReport(steps: [step], thinkingText: "核对电池日志完整记录")
+        XCTAssertTrue(report.contains("核对电池日志完整记录"))
+        XCTAssertTrue(report.contains("$ adb shell dumpsys batterystats"))
+        XCTAssertTrue(report.contains("charge=6125"))
+    }
 }

@@ -61,3 +61,50 @@ func TestRelayOnlyHandlerBlocksDaemonEndpoints(t *testing.T) {
 		t.Fatalf("expected /v1/relay/host to be mounted, got %d", r.StatusCode)
 	}
 }
+
+func TestListenTCPDualStackAcceptsIPv4AndIPv6(t *testing.T) {
+	ln, err := listenTCPDualStack("0.0.0.0:0")
+	if err != nil {
+		t.Fatalf("listenTCPDualStack(0.0.0.0:0): %v", err)
+	}
+	defer ln.Close()
+
+	srv := &http.Server{Handler: newRelayOnlyHandler()}
+	defer srv.Close()
+	go func() { _ = srv.Serve(ln) }()
+
+	_, port, err := splitHostPortForTest(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("splitHostPort: %v", err)
+	}
+
+	resp4, err := http.Get("http://127.0.0.1:" + port + "/v1/health")
+	if err != nil {
+		t.Fatalf("IPv4 GET against dual-stack wildcard listener failed: %v", err)
+	}
+	resp4.Body.Close()
+	if resp4.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 over IPv4, got %d", resp4.StatusCode)
+	}
+
+	// Verify IPv6 loopback also succeeds whenever the host kernel has ::1 enabled.
+	if probe6, err6 := listenTCPDualStack("[::1]:0"); err6 == nil {
+		_ = probe6.Close()
+		resp6, err := http.Get("http://[::1]:" + port + "/v1/health")
+		if err != nil {
+			t.Fatalf("IPv6 GET against dual-stack 0.0.0.0 wildcard listener failed: %v", err)
+		}
+		resp6.Body.Close()
+		if resp6.StatusCode != http.StatusOK {
+			t.Fatalf("expected 200 over IPv6, got %d", resp6.StatusCode)
+		}
+	}
+}
+
+func splitHostPortForTest(addr string) (string, string, error) {
+	idx := strings.LastIndex(addr, ":")
+	if idx < 0 {
+		return addr, "", http.ErrNotSupported
+	}
+	return addr[:idx], addr[idx+1:], nil
+}

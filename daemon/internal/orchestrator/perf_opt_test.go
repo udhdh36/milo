@@ -138,3 +138,55 @@ func TestRecommendTeammatesWithPrecomputedCardsParity(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionDeltaCoalescerLeadingEdgeZeroTTFT(t *testing.T) {
+	st, err := store.New(t.TempDir(), 8787, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	st.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
+		sess := proto.ChatSession{
+			ID:       "sess_ttft",
+			Title:    "TTFT Test",
+			Messages: []proto.ChatMessage{{ID: "m_asst", IsUser: false, Text: ""}},
+		}
+		d.Sessions = append(d.Sessions, sess)
+		cp := store.CloneSession(sess)
+		return proto.DeltaPatch{Session: &cp}
+	})
+
+	c := newSessionDeltaCoalescer(st, "sess_ttft", "m_asst")
+	defer c.CloseAndFlush()
+
+	// Leading-edge first token must flush synchronously (0ms TTFT) without waiting for the 14ms timer.
+	c.Append("Hello")
+	var gotFirst string
+	st.Read(func(d *store.DiskState) {
+		for _, s := range d.Sessions {
+			if s.ID == "sess_ttft" && len(s.Messages) > 0 {
+				gotFirst = s.Messages[0].Text
+			}
+		}
+	})
+	if gotFirst != "Hello" {
+		t.Fatalf("expected immediate 0ms leading-edge flush of first token, got %q", gotFirst)
+	}
+
+	// Immediate burst tokens inside the 14ms window coalesce and flush cleanly on Flush().
+	c.Append(" ")
+	c.Append("world!")
+	c.Flush()
+	var gotFinal string
+	st.Read(func(d *store.DiskState) {
+		for _, s := range d.Sessions {
+			if s.ID == "sess_ttft" && len(s.Messages) > 0 {
+				gotFinal = s.Messages[0].Text
+			}
+		}
+	})
+	if gotFinal != "Hello world!" {
+		t.Fatalf("expected coalesced text %q, got %q", "Hello world!", gotFinal)
+	}
+}

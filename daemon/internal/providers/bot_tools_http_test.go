@@ -139,3 +139,51 @@ func TestExternalMCPConfigBuilders(t *testing.T) {
 		t.Fatalf("unexpected codex external MCP args: %s", codex)
 	}
 }
+
+func TestBuiltInToolPolicyCaseInsensitive(t *testing.T) {
+	cases := []struct {
+		perm        string
+		wantWrite   bool
+		wantShell   bool
+		wantApprove bool
+	}{
+		{"full_access", true, true, false},
+		{" AUTO_EDIT ", true, false, false},
+		{"Approval", true, true, true},
+		{"read_only", false, false, false},
+	}
+	for _, tc := range cases {
+		w, s, a := builtInToolPolicy(TurnRequest{Permission: tc.perm})
+		if w != tc.wantWrite || s != tc.wantShell || a != tc.wantApprove {
+			t.Fatalf("builtInToolPolicy(%q) = (%v,%v,%v), want (%v,%v,%v)", tc.perm, w, s, a, tc.wantWrite, tc.wantShell, tc.wantApprove)
+		}
+	}
+}
+
+func TestWebSearchParsersAndWebFetchOrchestratorWhitelist(t *testing.T) {
+	// 1. Bing HTML fallback parser
+	bingHTML := `<ul><li class="b_algo"><h2><a href="https://example.com/release">Milo <b>v2.36</b> Released</a></h2><p>Fast multi-platform AI companion.</p></li></ul>`
+	bingItems := parseBingSearchHTML(bingHTML, 5)
+	if len(bingItems) != 1 || bingItems[0].URL != "https://example.com/release" || !strings.Contains(bingItems[0].Title, "v2.36") {
+		t.Fatalf("unexpected Bing parsed items: %+v", bingItems)
+	}
+
+	// 2. HN Algolia JSON fallback parser
+	hnJSON := `{"hits":[{"title":"Show HN: Tailcat P2P","url":"https://github.com/tailscale/tailcat","objectID":"12345","points":420,"num_comments":88,"created_at":"2026-12-03T10:00:00Z"}]}`
+	hnItems := parseHNAlgoliaSearchJSON(hnJSON, 5)
+	if len(hnItems) != 1 || hnItems[0].URL != "https://github.com/tailscale/tailcat" || !strings.Contains(hnItems[0].Snippet, "420 pts") {
+		t.Fatalf("unexpected HN parsed items: %+v", hnItems)
+	}
+	formatted := formatWebSearchItems(hnItems, 5)
+	if !strings.Contains(formatted, "https://github.com/tailscale/tailcat") {
+		t.Fatalf("unexpected formatted search output: %s", formatted)
+	}
+
+	// 3. mcp_milo_web_fetch is whitelisted as read-only Milo orchestrator tool.
+	if !isMiloOrchestratorTool("mcp_milo_web_fetch") {
+		t.Fatalf("expected mcp_milo_web_fetch in isMiloOrchestratorTool whitelist")
+	}
+	if allow, _, _ := decideAgyToolPermission("READ_ONLY", true, "mcp_milo_web_fetch", "other"); !allow {
+		t.Fatalf("expected READ_ONLY/planMode to allow mcp_milo_web_fetch")
+	}
+}

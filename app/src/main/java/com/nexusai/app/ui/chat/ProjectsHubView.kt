@@ -25,6 +25,7 @@ import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.NativePhysicsEngine
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -117,11 +118,16 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
     }
     private val emptyCreateBtn = TextView(context).apply {
         text = L("+ 新建项目", "+ New Project")
-        textSize = 13.5f
+        textSize = 14f
+        minimumHeight = dp(44f)
         typeface = fontMedium
         gravity = Gravity.CENTER
         setPadding(dp(18f), dp(10f), dp(18f), dp(10f))
         setOnClickListener {
+            if (searchQuery.isNotEmpty()) {
+                resetSearch()
+                return@setOnClickListener
+            }
             clearSearchFocusAndHideIme()
             MonochromeDialog.showCreateProject(context) { name, desc ->
                 val proj = AppStore.createProject(
@@ -214,7 +220,6 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
     fun setTopSafeInset(topPx: Int) {
         if (topSafeInsetPx != topPx) {
             topSafeInsetPx = topPx
-            emptyBox.setPadding(dp(32f), topPx + dp(112f), dp(32f), dp(128f))
             updateImeAndBottomInsets(currentBottomInset, currentImeBottom)
         }
     }
@@ -231,7 +236,11 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
             imeBottomPx > navBottomPx + dp(60f) -> topSafeInsetPx + dp(68f)
             else -> topSafeInsetPx + dp(112f)
         }
-        emptyBox.setPadding(dp(32f), emptyTop, dp(32f), effectiveBottom + dp(84f))
+        if (AppStore.projects.isEmpty()) {
+            emptyBox.setPadding(dp(32f), topPad, dp(32f), effectiveBottom.coerceAtLeast(dp(104f)))
+        } else {
+            emptyBox.setPadding(dp(32f), emptyTop, dp(32f), effectiveBottom + dp(84f))
+        }
     }
 
     fun updateBottomPadding(bottomPx: Int) {
@@ -255,10 +264,14 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
         searchIcon.setImageDrawable(AppIconDrawable(AppIcon.SEARCH, p.textMuted, dpF(1.85f)))
         searchInput.hint = L("搜索", "Search")
         searchInput.setTextColor(p.textPrimary)
-        searchInput.setHintTextColor(p.textMuted)
+        searchInput.setHintTextColor(p.textSecondary)
         clearSearchIcon.setImageDrawable(AppIconDrawable(AppIcon.CLEAR_CIRCLE, p.textMuted, dpF(1.8f)))
         clearSearchBtn.visibility = if (searchQuery.isNotEmpty()) View.VISIBLE else View.GONE
 
+        val noProjects = AppStore.projects.isEmpty()
+        if (noProjects && (searchInput.hasFocus() || !searchInput.text.isNullOrEmpty())) resetSearch()
+        searchBar.visibility = if (noProjects) View.GONE else View.VISIBLE
+        updateImeAndBottomInsets(currentBottomInset, currentImeBottom)
         val activeSessions = AppStore.sessions.filter { !it.isArchived && it.parentSessionId == null }
         val q = searchQuery
         val baseProjects = if (q.isEmpty()) {
@@ -292,7 +305,7 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
             recyclerView.visibility = View.GONE
             emptyBox.visibility = View.VISIBLE
             emptyTitle.text = if (q.isEmpty()) L("暂无项目", "No Projects Yet") else L("未找到匹配项目", "No Matching Projects")
-            emptyCreateBtn.text = L("+ 新建项目", "+ New Project")
+            emptyCreateBtn.text = if (q.isEmpty()) L("+ 新建项目", "+ New Project") else L("清除筛选", "Clear filter")
             emptyCreateBtn.visibility = View.VISIBLE
             emptyTitle.setTextColor(p.textPrimary)
             emptyCreateBtn.setTextColor(p.bgSurface)
@@ -519,6 +532,8 @@ class ProjectsHubView(context: Context) : FrameLayout(context) {
                     },
                 )
                 moreIcon.setImageDrawable(AppIconDrawable(AppIcon.MORE_VERTICAL, p.textMuted, dpF(1.8f)))
+                card.applyPressFeedback(p, cornerRadiusDp = 18f)
+                moreBtn.applyPressFeedback(p, isCircle = true)
 
                 fun openMenu(
                     anchor: View,

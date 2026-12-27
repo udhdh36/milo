@@ -182,6 +182,29 @@ object NativePhysicsEngine {
 
     private external fun nativeQrEncode(data: ByteArray): ByteArray?
 
+    /** Zero-allocation packed spring step for 120Hz Choreographer animation loops (upper 32b = pos, lower 32b = vel). */
+    fun stepSpringPacked(
+        currentPos: Float,
+        targetPos: Float,
+        currentVel: Float,
+        stiffness: Float = 380f,
+        dampingRatio: Float = 0.88f,
+        dtSec: Float,
+    ): Long {
+        if (isNativeLoaded) {
+            return nativeStepSpring(
+                currentPos,
+                targetPos,
+                currentVel,
+                stiffness,
+                dampingRatio,
+                dtSec,
+            )
+        }
+        val fb = stepSpringFallback(currentPos, targetPos, currentVel, stiffness, dampingRatio, dtSec)
+        return (fb.position.toRawBits().toLong() shl 32) or (fb.velocity.toRawBits().toLong() and 0xFFFFFFFFL)
+    }
+
     fun stepSpring(
         currentPos: Float,
         targetPos: Float,
@@ -1645,6 +1668,7 @@ class ChoreographerSpringAnimator(
     private var running = false
 
     val currentPosition: Float get() = position
+    val currentVelocity: Float get() = velocity
     val isRunning: Boolean get() = running
 
     fun snapTo(value: Float) {
@@ -1688,7 +1712,7 @@ class ChoreographerSpringAnimator(
         }
         lastFrameNanos = frameTimeNanos
 
-        val next = NativePhysicsEngine.stepSpring(
+        val packed = NativePhysicsEngine.stepSpringPacked(
             currentPos = position,
             targetPos = target,
             currentVel = velocity,
@@ -1696,8 +1720,8 @@ class ChoreographerSpringAnimator(
             dampingRatio = dampingRatio,
             dtSec = dtSec,
         )
-        position = next.position
-        velocity = next.velocity
+        position = Float.fromBits((packed ushr 32).toInt())
+        velocity = Float.fromBits((packed and 0xFFFFFFFFL).toInt())
         onUpdate(position)
 
         if (position == target && velocity == 0f) {

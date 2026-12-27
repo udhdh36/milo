@@ -2,6 +2,7 @@ package com.nexusai.app.core
 
 import android.content.Context
 import android.os.Build
+import android.os.SystemClock
 import android.os.VibrationAttributes
 import android.os.VibrationEffect
 import android.os.Vibrator
@@ -10,6 +11,34 @@ import android.view.HapticFeedbackConstants
 import android.view.View
 import com.nexusai.app.model.HapticConnectStyle
 import com.nexusai.app.model.ReasoningEffort
+
+/**
+ * Leave the long-click gesture and accessibility action to Android. The handler owns
+ * its feedback so View.performLongClick cannot add a second pulse or bypass mute.
+ */
+internal fun View.setMiloLongClickListener(listener: View.OnLongClickListener) {
+    isHapticFeedbackEnabled = false
+    setOnLongClickListener(listener)
+}
+
+/** Drop intermediate ticks during fast scrubs. Never replay them after the finger lifts. */
+internal class GestureHapticGate {
+    private var nextTickMs = 0L
+    private var nextLongPressMs = 0L
+
+    fun acceptTick(nowMs: Long): Boolean {
+        if (nowMs < nextTickMs) return false
+        nextTickMs = nowMs + 48L
+        return true
+    }
+
+    fun acceptLongPress(nowMs: Long): Boolean {
+        if (nowMs < nextLongPressMs) return false
+        nextLongPressMs = nowMs + 320L
+        nextTickMs = nowMs + 80L
+        return true
+    }
+}
 
 /**
  * Hardware X-axis linear motor (LRA) haptic engine crafted around tactile restraint:
@@ -60,15 +89,26 @@ object HapticsEngine {
         )
     }
 
+    private val gestureGate = GestureHapticGate()
+    private var cachedTouchAttrs: VibrationAttributes? = null
+
+    private val legacyTouchAttrs by lazy {
+        android.media.AudioAttributes.Builder()
+            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+    }
+
     private fun vibrateTouch(vib: Vibrator, effect: VibrationEffect) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            val attrs = VibrationAttributes.Builder()
+            val attrs = cachedTouchAttrs ?: VibrationAttributes.Builder()
                 .setUsage(VibrationAttributes.USAGE_TOUCH)
                 .build()
+                .also { cachedTouchAttrs = it }
             vib.vibrate(effect, attrs)
         } else {
             @Suppress("DEPRECATION")
-            vib.vibrate(effect)
+            vib.vibrate(effect, legacyTouchAttrs)
         }
     }
 
@@ -86,11 +126,18 @@ object HapticsEngine {
 
     private var cachedVibrator: Vibrator? = null
     private var vibratorResolved = false
+    private var cachedHasVibrator = false
+    private var cachedHasAmplitudeControl = false
+    private var cachedSupportsLowTick = false
+    private var cachedSupportsTick = false
+    private var cachedSupportsClick = false
+    private var cachedSupportsThud = false
+    private var cachedSupportsQuickRise = false
 
-    private fun resolveVibrator(context: Context): Vibrator? {
-        if (vibratorResolved) return cachedVibrator
+    private fun resolveActiveVibrator(context: Context): Vibrator? {
+        if (vibratorResolved) return if (cachedHasVibrator) cachedVibrator else null
         vibratorResolved = true
-        cachedVibrator = try {
+        val vib = try {
             val appCtx = context.applicationContext ?: context
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val mgr = appCtx.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
@@ -102,21 +149,53 @@ object HapticsEngine {
         } catch (_: Throwable) {
             null
         }
-        return cachedVibrator
+        cachedVibrator = vib
+        cachedHasVibrator = runCatching { vib?.hasVibrator() == true }.getOrDefault(false)
+        if (vib != null && cachedHasVibrator) {
+            cachedHasAmplitudeControl = runCatching { vib.hasAmplitudeControl() }.getOrDefault(false)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val flags = runCatching {
+                    vib.arePrimitivesSupported(
+                        VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
+                        VibrationEffect.Composition.PRIMITIVE_TICK,
+                        VibrationEffect.Composition.PRIMITIVE_CLICK,
+                        VibrationEffect.Composition.PRIMITIVE_THUD,
+                        VibrationEffect.Composition.PRIMITIVE_QUICK_RISE,
+                    )
+                }.getOrNull()
+                if (flags != null && flags.size >= 5) {
+                    cachedSupportsLowTick = flags[0]
+                    cachedSupportsTick = flags[1]
+                    cachedSupportsClick = flags[2]
+                    cachedSupportsThud = flags[3]
+                    cachedSupportsQuickRise = flags[4]
+                }
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val flags = runCatching {
+                    vib.arePrimitivesSupported(
+                        VibrationEffect.Composition.PRIMITIVE_TICK,
+                        VibrationEffect.Composition.PRIMITIVE_CLICK,
+                    )
+                }.getOrNull()
+                if (flags != null && flags.size >= 2) {
+                    cachedSupportsTick = flags[0]
+                    cachedSupportsClick = flags[1]
+                }
+            }
+        }
+        return if (cachedHasVibrator) cachedVibrator else null
     }
 
     /** Progressive X-axis LRA haptic dial matching thinking effort intensity (none -> ultra). */
     fun thinkingEffortStep(view: View, effort: ReasoningEffort) {
         if (!isEnabled) return
         val spec = effortIntensitySpec(effort)
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
                 when (effort) {
                     ReasoningEffort.NONE, ReasoningEffort.MINIMAL -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                            vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick) {
                             vibrateTouch(
                                 vib,
                                 VibrationEffect.startComposition()
@@ -125,9 +204,7 @@ object HapticsEngine {
                             )
                             return
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                            vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick) {
                             vibrateTouch(
                                 vib,
                                 VibrationEffect.startComposition()
@@ -138,9 +215,7 @@ object HapticsEngine {
                         }
                     }
                     ReasoningEffort.LOW, ReasoningEffort.MEDIUM -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                            vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick) {
                             vibrateTouch(
                                 vib,
                                 VibrationEffect.startComposition()
@@ -151,9 +226,7 @@ object HapticsEngine {
                         }
                     }
                     ReasoningEffort.HIGH, ReasoningEffort.XHIGH -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                            vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_CLICK)
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsClick) {
                             vibrateTouch(
                                 vib,
                                 VibrationEffect.startComposition()
@@ -164,12 +237,7 @@ object HapticsEngine {
                         }
                     }
                     ReasoningEffort.MAX, ReasoningEffort.ULTRA -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_THUD,
-                                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsThud && cachedSupportsClick) {
                             vibrateTouch(
                                 vib,
                                 VibrationEffect.startComposition()
@@ -182,12 +250,7 @@ object HapticsEngine {
                             )
                             return
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_TICK,
-                                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick && cachedSupportsClick) {
                             vibrateTouch(
                                 vib,
                                 VibrationEffect.startComposition()
@@ -199,7 +262,7 @@ object HapticsEngine {
                         }
                     }
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     if (effort == ReasoningEffort.MAX || effort == ReasoningEffort.ULTRA) {
                         vibrateTouch(
                             vib,
@@ -236,28 +299,24 @@ object HapticsEngine {
      */
     fun messageSendPulse(view: View) {
         if (!isEnabled || !connectWaveformSpec(connectStyle).emitsSendPulse) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.32f)
                         .compose()
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.28f)
                         .compose()
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     vibrateTouch(vib, VibrationEffect.createOneShot(6L, 48))
                     return
                 }
@@ -279,17 +338,12 @@ object HapticsEngine {
      */
     fun modelConnectedPulse(view: View, style: HapticConnectStyle = connectStyle) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
                 when (style) {
                     HapticConnectStyle.MAGNETIC -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_THUD,
-                                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsThud && cachedSupportsClick) {
                             val effect = VibrationEffect.startComposition()
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.56f)
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.78f, 28)
@@ -297,12 +351,7 @@ object HapticsEngine {
                             vibrateTouch(vib, effect)
                             return
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_TICK,
-                                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick && cachedSupportsClick) {
                             val effect = VibrationEffect.startComposition()
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.52f)
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.78f, 28)
@@ -312,12 +361,7 @@ object HapticsEngine {
                         }
                     }
                     HapticConnectStyle.WARM_PULSE -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
-                                VibrationEffect.Composition.PRIMITIVE_THUD,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick && cachedSupportsThud) {
                             val effect = VibrationEffect.startComposition()
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.58f)
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.80f, 36)
@@ -325,9 +369,7 @@ object HapticsEngine {
                             vibrateTouch(vib, effect)
                             return
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                            vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick) {
                             val effect = VibrationEffect.startComposition()
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.54f)
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.80f, 36)
@@ -335,12 +377,7 @@ object HapticsEngine {
                             vibrateTouch(vib, effect)
                             return
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_TICK,
-                                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick && cachedSupportsClick) {
                             val effect = VibrationEffect.startComposition()
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.46f)
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.64f, 36)
@@ -350,12 +387,7 @@ object HapticsEngine {
                         }
                     }
                     HapticConnectStyle.CHARGE_LOCK -> {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_QUICK_RISE,
-                                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsQuickRise && cachedSupportsClick) {
                             val effect = VibrationEffect.startComposition()
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, 0.54f)
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.82f, 18)
@@ -363,12 +395,7 @@ object HapticsEngine {
                             vibrateTouch(vib, effect)
                             return
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_THUD,
-                                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsThud && cachedSupportsClick) {
                             val effect = VibrationEffect.startComposition()
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.60f)
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.82f, 26)
@@ -376,12 +403,7 @@ object HapticsEngine {
                             vibrateTouch(vib, effect)
                             return
                         }
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                            vib.areAllPrimitivesSupported(
-                                VibrationEffect.Composition.PRIMITIVE_TICK,
-                                VibrationEffect.Composition.PRIMITIVE_CLICK,
-                            )
-                        ) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick && cachedSupportsClick) {
                             val effect = VibrationEffect.startComposition()
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.44f)
                                 .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.60f, 16)
@@ -392,7 +414,7 @@ object HapticsEngine {
                         }
                     }
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     val spec = connectWaveformSpec(style)
                     vibrateTouch(
                         vib,
@@ -428,12 +450,10 @@ object HapticsEngine {
      */
     fun reasoningEnterPulse(view: View) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.24f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.38f, 24)
@@ -441,9 +461,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.20f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.34f, 26)
@@ -451,7 +469,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     vibrateTouch(
                         vib,
                         VibrationEffect.createWaveform(
@@ -482,27 +500,23 @@ object HapticsEngine {
      */
     fun reasoningStepMicroPulse(view: View) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() } ?: return
+        val vib = resolveActiveVibrator(view.context) ?: return
         try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-            ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick) {
                 val effect = VibrationEffect.startComposition()
                     .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.17f)
                     .compose()
                 vibrateTouch(vib, effect)
                 return
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-            ) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick) {
                 val effect = VibrationEffect.startComposition()
                     .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.15f)
                     .compose()
                 vibrateTouch(vib, effect)
                 return
             }
-            if (vib.hasAmplitudeControl()) {
+            if (cachedHasAmplitudeControl) {
                 vibrateTouch(vib, VibrationEffect.createOneShot(4L, 24))
             }
         } catch (_: Throwable) {
@@ -511,47 +525,52 @@ object HapticsEngine {
     }
 
     /**
-     * Act 4A — Reasoning Finished -> First Answer Token ("soft exhale"):
-     * Feather-light release fired once when sustained reasoning (>=1.5s) transitions to output.
-     * Silent on coarse motors without fine amplitude control.
+     * Act 4A — Reasoning Finished -> First Conclusion Token ("crystalline resolution"):
+     * Unmistakable two-beat tactile release fired when reasoning/tools finish and the answer starts.
      */
     fun reasoningToAnswerPulse(view: View) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() } ?: return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_QUICK_FALL)
-            ) {
-                val effect = VibrationEffect.startComposition()
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_FALL, 0.24f)
-                    .compose()
-                vibrateTouch(vib, effect)
+        val vib = resolveActiveVibrator(view.context)
+        if (vib != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick && cachedSupportsClick) {
+                    val effect = VibrationEffect.startComposition()
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.46f)
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.68f, 26)
+                        .compose()
+                    vibrateTouch(vib, effect)
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick && cachedSupportsClick) {
+                    val effect = VibrationEffect.startComposition()
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.44f)
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.68f, 26)
+                        .compose()
+                    vibrateTouch(vib, effect)
+                    return
+                }
+                if (cachedHasAmplitudeControl) {
+                    vibrateTouch(
+                        vib,
+                        VibrationEffect.createWaveform(
+                            longArrayOf(0L, 8L, 26L, 12L),
+                            intArrayOf(0, 96, 0, 152),
+                            -1,
+                        ),
+                    )
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    vibrateTouch(vib, VibrationEffect.createPredefined(VibrationEffect.EFFECT_CLICK))
+                    return
+                }
+                vibrateTouch(vib, VibrationEffect.createOneShot(14L, VibrationEffect.DEFAULT_AMPLITUDE))
                 return
+            } catch (_: Throwable) {
+                // Fallback below
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-            ) {
-                val effect = VibrationEffect.startComposition()
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.22f)
-                    .compose()
-                vibrateTouch(vib, effect)
-                return
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-            ) {
-                val effect = VibrationEffect.startComposition()
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.20f)
-                    .compose()
-                vibrateTouch(vib, effect)
-                return
-            }
-            if (vib.hasAmplitudeControl()) {
-                vibrateTouch(vib, VibrationEffect.createOneShot(5L, 32))
-            }
-        } catch (_: Throwable) {
-            // Silently ignore
         }
+        view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
     }
 
     /**
@@ -560,12 +579,10 @@ object HapticsEngine {
      */
     fun interventionAlertPulse(view: View) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.42f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.58f, 48)
@@ -573,7 +590,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     vibrateTouch(
                         vib,
                         VibrationEffect.createWaveform(
@@ -596,59 +613,52 @@ object HapticsEngine {
     }
 
     /**
-     * Act 4C — Long Turn Settled ("pen lifted"):
-     * Soft decrescendo settle fired once when a longer task (>=4s) finishes cleanly.
+     * Act 4C — Turn Settled ("grounded decrescendo resolution"):
+     * Crisp, unmistakable decrescendo settle fired once when a reasoning or longer task finishes cleanly.
      */
     fun turnCompletePulse(view: View) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() } ?: return
-        try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                vib.areAllPrimitivesSupported(
-                    VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
-                    VibrationEffect.Composition.PRIMITIVE_QUICK_FALL,
-                )
-            ) {
-                val effect = VibrationEffect.startComposition()
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.22f)
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_FALL, 0.22f, 20)
-                    .compose()
-                vibrateTouch(vib, effect)
+        val vib = resolveActiveVibrator(view.context)
+        if (vib != null) {
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsClick && cachedSupportsLowTick) {
+                    val effect = VibrationEffect.startComposition()
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.70f)
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.44f, 36)
+                        .compose()
+                    vibrateTouch(vib, effect)
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsClick && cachedSupportsTick) {
+                    val effect = VibrationEffect.startComposition()
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.68f)
+                        .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.42f, 36)
+                        .compose()
+                    vibrateTouch(vib, effect)
+                    return
+                }
+                if (cachedHasAmplitudeControl) {
+                    vibrateTouch(
+                        vib,
+                        VibrationEffect.createWaveform(
+                            longArrayOf(0L, 12L, 36L, 9L),
+                            intArrayOf(0, 156, 0, 92),
+                            -1,
+                        ),
+                    )
+                    return
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    vibrateTouch(vib, VibrationEffect.createPredefined(VibrationEffect.EFFECT_DOUBLE_CLICK))
+                    return
+                }
+                vibrateTouch(vib, VibrationEffect.createOneShot(16L, VibrationEffect.DEFAULT_AMPLITUDE))
                 return
+            } catch (_: Throwable) {
+                // Fallback below
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-            ) {
-                val effect = VibrationEffect.startComposition()
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.22f)
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.16f, 24)
-                    .compose()
-                vibrateTouch(vib, effect)
-                return
-            }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-            ) {
-                val effect = VibrationEffect.startComposition()
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.24f)
-                    .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.16f, 24)
-                    .compose()
-                vibrateTouch(vib, effect)
-                return
-            }
-            if (vib.hasAmplitudeControl()) {
-                vibrateTouch(
-                    vib,
-                    VibrationEffect.createWaveform(
-                        longArrayOf(0L, 6L, 22L, 5L),
-                        intArrayOf(0, 40, 0, 24),
-                        -1,
-                    ),
-                )
-            }
-        } catch (_: Throwable) {
-            // Silently ignore
         }
+        view.performHapticFeedback(HapticFeedbackConstants.CONTEXT_CLICK)
     }
 
     /**
@@ -657,24 +667,17 @@ object HapticsEngine {
      */
     fun turnErrorPulse(view: View) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_THUD)
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsThud) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_THUD, 0.52f)
                         .compose()
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    vib.areAllPrimitivesSupported(
-                        VibrationEffect.Composition.PRIMITIVE_CLICK,
-                        VibrationEffect.Composition.PRIMITIVE_TICK,
-                    )
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsClick && cachedSupportsTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.56f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.32f, 36)
@@ -682,7 +685,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     vibrateTouch(vib, VibrationEffect.createOneShot(14L, 90))
                     return
                 }
@@ -702,15 +705,10 @@ object HapticsEngine {
      */
     fun reactionPopPulse(view: View) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    vib.areAllPrimitivesSupported(
-                        VibrationEffect.Composition.PRIMITIVE_QUICK_RISE,
-                        VibrationEffect.Composition.PRIMITIVE_TICK,
-                    )
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsQuickRise && cachedSupportsTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_QUICK_RISE, 0.22f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.48f, 16)
@@ -718,12 +716,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    vib.areAllPrimitivesSupported(
-                        VibrationEffect.Composition.PRIMITIVE_TICK,
-                        VibrationEffect.Composition.PRIMITIVE_CLICK,
-                    )
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick && cachedSupportsClick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.28f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.46f, 18)
@@ -731,7 +724,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     vibrateTouch(
                         vib,
                         VibrationEffect.createWaveform(
@@ -765,29 +758,25 @@ object HapticsEngine {
      * drag-and-drop dock/side-chat slot crossing, and hold-to-scrub menu hover.
      */
     fun gestureDetent(view: View) {
-        if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        if (!isEnabled || !gestureGate.acceptTick(SystemClock.uptimeMillis())) return
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_LOW_TICK)
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.28f)
                         .compose()
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    vib.areAllPrimitivesSupported(VibrationEffect.Composition.PRIMITIVE_TICK)
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.26f)
                         .compose()
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     vibrateTouch(vib, VibrationEffect.createOneShot(5L, 42))
                     return
                 }
@@ -807,16 +796,11 @@ object HapticsEngine {
      * contextual menu bloom, tile/pill drag pickup, or voice hold-to-talk start.
      */
     fun longPressActivate(view: View) {
-        if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        if (!isEnabled || !gestureGate.acceptLongPress(SystemClock.uptimeMillis())) return
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                    vib.areAllPrimitivesSupported(
-                        VibrationEffect.Composition.PRIMITIVE_LOW_TICK,
-                        VibrationEffect.Composition.PRIMITIVE_TICK,
-                    )
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && cachedSupportsLowTick && cachedSupportsTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_LOW_TICK, 0.30f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.56f, 16)
@@ -824,12 +808,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    vib.areAllPrimitivesSupported(
-                        VibrationEffect.Composition.PRIMITIVE_TICK,
-                        VibrationEffect.Composition.PRIMITIVE_CLICK,
-                    )
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsTick && cachedSupportsClick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.32f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.56f, 16)
@@ -837,7 +816,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     vibrateTouch(
                         vib,
                         VibrationEffect.createWaveform(
@@ -856,21 +835,18 @@ object HapticsEngine {
                 // Fallback below
             }
         }
-        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+        // The long-click target suppresses Android's automatic pulse. Keep the
+        // platform fallback on its window, which still respects the OS setting.
+        view.rootView.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
     }
 
     /** Distinct double-transient tactile alert for irreversible / high-risk actions (delete, revoke, lock block). */
     fun destructiveWarning(view: View) {
         if (!isEnabled) return
-        val vib = resolveVibrator(view.context)?.takeIf { it.hasVibrator() }
+        val vib = resolveActiveVibrator(view.context)
         if (vib != null) {
             try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                    vib.areAllPrimitivesSupported(
-                        VibrationEffect.Composition.PRIMITIVE_CLICK,
-                        VibrationEffect.Composition.PRIMITIVE_TICK,
-                    )
-                ) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && cachedSupportsClick && cachedSupportsTick) {
                     val effect = VibrationEffect.startComposition()
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_CLICK, 0.76f)
                         .addPrimitive(VibrationEffect.Composition.PRIMITIVE_TICK, 0.50f, 34)
@@ -878,7 +854,7 @@ object HapticsEngine {
                     vibrateTouch(vib, effect)
                     return
                 }
-                if (vib.hasAmplitudeControl()) {
+                if (cachedHasAmplitudeControl) {
                     vibrateTouch(
                         vib,
                         VibrationEffect.createWaveform(

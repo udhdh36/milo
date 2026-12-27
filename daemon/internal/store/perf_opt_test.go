@@ -282,3 +282,22 @@ func BenchmarkStateHashUncached(b *testing.B) {
 		}
 	}
 }
+
+func TestStoreEphemeralStreamingDeltasAvoidUrgentPersistStorm(t *testing.T) {
+	st, err := New(t.TempDir(), 8787, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	st.FlushNow()
+
+	for _, kind := range []string{"botActivity", "sessionProcessStep", "botProcessStep"} {
+		k := kind
+		st.MutateAndEmit(k, func(d *DiskState) proto.DeltaPatch {
+			return proto.DeltaPatch{Kind: k}
+		})
+		if st.persistUrgent.Load() {
+			t.Fatalf("ephemeral streaming delta %q must not trigger urgent 250ms full-workspace persist", k)
+		}
+	}
+}

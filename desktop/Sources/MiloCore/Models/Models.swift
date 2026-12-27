@@ -414,6 +414,41 @@ public struct BotTakeoverCard: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+public let miloRefContextOpenTag = "<milo_ref_context>"
+public let miloRefContextCloseTag = "</milo_ref_context>"
+
+public func stripMiloRefContext(_ raw: String) -> String {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    let steerPrefix = "[引导当前任务] "
+    let hasSteer = trimmed.hasPrefix(steerPrefix)
+    let rest = hasSteer
+        ? String(trimmed.dropFirst(steerPrefix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        : trimmed
+    guard rest.hasPrefix(miloRefContextOpenTag),
+          let closeRange = rest.range(of: miloRefContextCloseTag) else {
+        return raw
+    }
+    let after = String(rest[closeRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+    if hasSteer && !after.isEmpty && !after.hasPrefix(steerPrefix) {
+        return steerPrefix + after
+    }
+    return after
+}
+
+public func isMiloVersionAtLeast(_ raw: String?, _ minMajor: Int, _ minMinor: Int, _ minPatch: Int) -> Bool {
+    guard var clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
+        return false
+    }
+    if clean.hasPrefix("v") || clean.hasPrefix("V") {
+        clean.removeFirst()
+    }
+    let nums = clean.split(whereSeparator: { $0 == "." || $0 == "-" }).prefix(3).compactMap { Int($0) }
+    guard nums.count == 3 else { return false }
+    if nums[0] != minMajor { return nums[0] > minMajor }
+    if nums[1] != minMinor { return nums[1] > minMinor }
+    return nums[2] >= minPatch
+}
+
 public struct BotReplyQuote: Codable, Equatable, Sendable {
     public var bubbleId: String
     public var senderName: String
@@ -542,7 +577,8 @@ public struct ComposerAttachment: Identifiable, Codable, Equatable, Sendable {
         case .preparing:
             return L("准备中…", "Preparing…")
         case .uploading:
-            let pct = Int((min(max(uploadProgress, 0), 1) * 100).rounded())
+            let safeProgress = uploadProgress.isFinite ? min(max(uploadProgress, 0), 1) : 0
+            let pct = Int((safeProgress * 100).rounded())
             if let total = sizeBytes, total > 0, uploadedBytes > 0 {
                 let sentStr = ByteCountFormatter.string(fromByteCount: min(uploadedBytes, total), countStyle: .file)
                 let totStr = ByteCountFormatter.string(fromByteCount: total, countStyle: .file)
@@ -897,19 +933,21 @@ public enum BotTimeFormat {
         guard trimmed.utf8.contains(0x2D) || trimmed.utf8.contains(0x2F) else { return 0 }
         formatterLock.lock()
         defer { formatterLock.unlock() }
+        func safeEpochMs(from dt: Date) -> Int64? {
+            let secs = dt.timeIntervalSince1970
+            guard secs.isFinite, secs >= 0, secs < 4_102_444_800.0 else { return nil }
+            return Int64(secs * 1000.0)
+        }
         if trimmed.utf8.contains(0x54) || trimmed.utf8.last == 0x5A {
-            if let dt = isoFormatterFractional.date(from: trimmed) {
-                let ms = Int64(dt.timeIntervalSince1970 * 1000)
+            if let dt = isoFormatterFractional.date(from: trimmed), let ms = safeEpochMs(from: dt) {
                 if isValidEpochMs(ms, nowMs: nowMs) { return ms }
             }
-            if let dt = isoFormatterStandard.date(from: trimmed) {
-                let ms = Int64(dt.timeIntervalSince1970 * 1000)
+            if let dt = isoFormatterStandard.date(from: trimmed), let ms = safeEpochMs(from: dt) {
                 if isValidEpochMs(ms, nowMs: nowMs) { return ms }
             }
         }
         for df in posixFormatters(for: calendar) {
-            if let dt = df.date(from: trimmed) {
-                let ms = Int64(dt.timeIntervalSince1970 * 1000)
+            if let dt = df.date(from: trimmed), let ms = safeEpochMs(from: dt) {
                 if isValidEpochMs(ms, nowMs: nowMs) { return ms }
             }
         }
@@ -1631,8 +1669,30 @@ public enum ChatSubPage: String, Codable, Sendable, CaseIterable {
 }
 
 public enum SettingsCategory: String, Codable, Sendable, CaseIterable {
-    case APPEARANCE, EXECUTION, HOSTS, SUBSCRIPTIONS, PROJECT_MANAGEMENT
-    case NOTIFICATIONS, INTERACTION, DATA_STORAGE, ABOUT
+    case LANGUAGE, APPEARANCE, NOTIFICATIONS, INTERACTION
+    case HOSTS, SUBSCRIPTIONS, PROJECT_MANAGEMENT, EXECUTION
+    case DATA_STORAGE, ABOUT
+}
+
+public enum SettingsSubRoute: String, Codable, Sendable, CaseIterable {
+    case NONE
+    case WORKTREE_LOCATION
+    case PROJECT_DETAIL
+    case DEFAULT_MODEL
+    case DEFAULT_PERMISSION
+    case ARCHIVED_SESSIONS
+}
+
+public enum HapticConnectStyle: String, Codable, Sendable, CaseIterable {
+    case MAGNETIC, WARM_PULSE, CHARGE_LOCK
+
+    public var label: String {
+        switch self {
+        case .MAGNETIC: return L("磁吸", "Magnetic")
+        case .WARM_PULSE: return L("温润", "Warm")
+        case .CHARGE_LOCK: return L("蓄力", "Surge")
+        }
+    }
 }
 
 public enum ThemeMode: String, Codable, Sendable, CaseIterable {
@@ -2089,6 +2149,10 @@ public enum SubAgentStatus: String, Codable, Sendable, CaseIterable {
 }
 
 public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
+    public var isUsablePrompt: Bool {
+        isUser && (!text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+    }
+
     public var id: String
     public var isUser: Bool
     public var text: String
@@ -3678,6 +3742,16 @@ public struct AppState: Codable, Equatable, Sendable {
     public var appLanguage: AppLanguage {
         get { appLanguageStorage ?? .ZH_CN }
         set { appLanguageStorage = newValue }
+    }
+    public var hapticConnectStyleStorage: HapticConnectStyle?
+    public var hapticConnectStyle: HapticConnectStyle {
+        get { hapticConnectStyleStorage ?? .MAGNETIC }
+        set { hapticConnectStyleStorage = newValue }
+    }
+    public var settingsSubRouteStorage: SettingsSubRoute?
+    public var settingsSubRoute: SettingsSubRoute {
+        get { settingsSubRouteStorage ?? .NONE }
+        set { settingsSubRouteStorage = newValue }
     }
     /// OS dark-mode state captured when the user explicitly chose a manual `.LIGHT`/`.DARK` override.
     /// When the OS transitions away from this baseline (live, backgrounded, or across restart),

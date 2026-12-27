@@ -10,6 +10,9 @@ struct ProvidersUsageSettingsView: View {
     @Environment(\.miloPalette) private var palette
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Bindable var store: AppStore
+    var onOpenProviderConfig: ((String) -> Void)? = nil
+    var onOpenOpenCodeConfig: (() -> Void)? = nil
+    var onShowAuthLinkConfirm: ((_ provider: String, _ url: String) -> Void)? = nil
 
     @State private var expandedProvider: String? = nil
     @State private var periodByProvider: [String: UsageStatsPeriod] = [:]
@@ -66,20 +69,25 @@ struct ProvidersUsageSettingsView: View {
             }
 
             if !subs.contains(where: { $0.provider == "Custom" }) {
-                if showAddCustomForm {
+                if showAddCustomForm && onOpenProviderConfig == nil {
                     customProviderAddDrawer()
                         .transition(.opacity)
                 } else {
                     Button {
-                        openAddCustomForm()
+                        if let onOpenProviderConfig {
+                            onOpenProviderConfig("Custom")
+                        } else {
+                            openAddCustomForm()
+                        }
                     } label: {
                         HStack(spacing: 6) {
                             MiloIconView(.PLUS, size: 14)
-                            Text(L("添加自定义通道", "Add Custom Provider"))
+                            Text(L("添加自定义 OpenAI 兼容通道", "Add Custom OpenAI-Compatible Provider"))
                                 .font(.system(size: MiloTypography.xs, weight: .medium))
                         }
                         .foregroundStyle(palette.textMuted)
-                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.miloPlain)
@@ -256,7 +264,11 @@ struct ProvidersUsageSettingsView: View {
 
         Button {
             if isApiOnly {
-                openApiEditor(for: sub)
+                if let onOpenProviderConfig {
+                    onOpenProviderConfig(sub.provider)
+                } else {
+                    openApiEditor(for: sub)
+                }
             } else {
                 withAnimation(reduceMotion ? nil : MiloMotion.quick) {
                     expandedProvider = sub.provider
@@ -347,19 +359,28 @@ struct ProvidersUsageSettingsView: View {
             triggerAuthAction(sub.provider, action: "relogin")
         }
 
-        disclosureRow(
-            title: editingApiProvider == sub.provider
-                ? L("收起 API 密钥配置", "Hide API Key Settings")
-                : (sub.hasApiKey ? L("API 密钥（已配置）", "API Key (Configured)") : L("配置 API 密钥", "Configure API Key")),
-            isExpanded: editingApiProvider == sub.provider
-        ) {
-            toggleApiEditor(for: sub)
-        }
+        if let onOpenProviderConfig {
+            actionRow(
+                title: sub.hasApiKey ? L("API 密钥（已配置）", "API Key (Configured)") : L("配置 API 密钥", "Configure API Key"),
+                icon: .CHEVRON_RIGHT
+            ) {
+                onOpenProviderConfig(sub.provider)
+            }
+        } else {
+            disclosureRow(
+                title: editingApiProvider == sub.provider
+                    ? L("收起 API 密钥配置", "Hide API Key Settings")
+                    : (sub.hasApiKey ? L("API 密钥（已配置）", "API Key (Configured)") : L("配置 API 密钥", "Configure API Key")),
+                isExpanded: editingApiProvider == sub.provider
+            ) {
+                toggleApiEditor(for: sub)
+            }
 
-        if editingApiProvider == sub.provider {
-            inlineApiEditorFields(for: sub)
-                .padding(.top, 6)
-                .padding(.bottom, 6)
+            if editingApiProvider == sub.provider {
+                inlineApiEditorFields(for: sub)
+                    .padding(.top, 6)
+                    .padding(.bottom, 6)
+            }
         }
 
         if hasManagedCLI(sub) {
@@ -370,22 +391,31 @@ struct ProvidersUsageSettingsView: View {
 
     @ViewBuilder
     private func openCodeDrawerContent(_ sub: ProviderSubscriptionState) -> some View {
-        disclosureRow(
-            title: L("模型配置", "Model Configuration"),
-            isExpanded: openCodeConfigExpanded
-        ) {
-            if openCodeConfigExpanded {
-                withAnimation(reduceMotion ? nil : MiloMotion.quick) { openCodeConfigExpanded = false }
-            } else {
-                withAnimation(reduceMotion ? nil : MiloMotion.quick) { openCodeConfigExpanded = true }
-                loadOpenCodeConfig()
+        if let onOpenOpenCodeConfig {
+            actionRow(
+                title: L("模型配置", "Model Configuration"),
+                icon: .CHEVRON_RIGHT
+            ) {
+                onOpenOpenCodeConfig()
             }
-        }
+        } else {
+            disclosureRow(
+                title: L("模型配置", "Model Configuration"),
+                isExpanded: openCodeConfigExpanded
+            ) {
+                if openCodeConfigExpanded {
+                    withAnimation(reduceMotion ? nil : MiloMotion.quick) { openCodeConfigExpanded = false }
+                } else {
+                    withAnimation(reduceMotion ? nil : MiloMotion.quick) { openCodeConfigExpanded = true }
+                    loadOpenCodeConfig()
+                }
+            }
 
-        if openCodeConfigExpanded {
-            openCodeConfigEditor()
-                .padding(.top, 6)
-                .padding(.bottom, 6)
+            if openCodeConfigExpanded {
+                openCodeConfigEditor()
+                    .padding(.top, 6)
+                    .padding(.bottom, 6)
+            }
         }
 
         if hasManagedCLI(sub) {
@@ -467,15 +497,21 @@ struct ProvidersUsageSettingsView: View {
         if !sub.baseUrl.isEmpty {
             infoRow(label: L("服务地址", "Endpoint"), value: sub.baseUrl)
         }
-        disclosureRow(
-            title: editingApiProvider == sub.provider ? L("收起端点配置", "Hide Endpoint Settings") : L("编辑端点与模型", "Edit Endpoint & Models"),
-            isExpanded: editingApiProvider == sub.provider
-        ) {
-            toggleApiEditor(for: sub)
-        }
-        if editingApiProvider == sub.provider {
-            inlineApiEditorFields(for: sub)
-                .padding(.top, 6)
+        if let onOpenProviderConfig {
+            actionRow(title: L("编辑端点与模型", "Edit Endpoint & Models"), icon: .CHEVRON_RIGHT) {
+                onOpenProviderConfig("Ollama")
+            }
+        } else {
+            disclosureRow(
+                title: editingApiProvider == sub.provider ? L("收起端点配置", "Hide Endpoint Settings") : L("编辑端点与模型", "Edit Endpoint & Models"),
+                isExpanded: editingApiProvider == sub.provider
+            ) {
+                toggleApiEditor(for: sub)
+            }
+            if editingApiProvider == sub.provider {
+                inlineApiEditorFields(for: sub)
+                    .padding(.top, 6)
+            }
         }
     }
 
@@ -488,17 +524,23 @@ struct ProvidersUsageSettingsView: View {
         }
 
         if sub.authenticated {
-            disclosureRow(
-                title: editingApiProvider == sub.provider ? L("收起密钥配置", "Hide Key Settings") : L("编辑密钥与端点", "Edit Key & Endpoint"),
-                isExpanded: editingApiProvider == sub.provider
-            ) {
-                toggleApiEditor(for: sub)
-            }
+            if let onOpenProviderConfig {
+                actionRow(title: L("编辑密钥与端点", "Edit Key & Endpoint"), icon: .CHEVRON_RIGHT) {
+                    onOpenProviderConfig(sub.provider)
+                }
+            } else {
+                disclosureRow(
+                    title: editingApiProvider == sub.provider ? L("收起密钥配置", "Hide Key Settings") : L("编辑密钥与端点", "Edit Key & Endpoint"),
+                    isExpanded: editingApiProvider == sub.provider
+                ) {
+                    toggleApiEditor(for: sub)
+                }
 
-            if editingApiProvider == sub.provider {
-                inlineApiEditorFields(for: sub)
-                    .padding(.top, 6)
-                    .padding(.bottom, 6)
+                if editingApiProvider == sub.provider {
+                    inlineApiEditorFields(for: sub)
+                        .padding(.top, 6)
+                        .padding(.bottom, 6)
+                }
             }
 
             Button {
@@ -514,6 +556,20 @@ struct ProvidersUsageSettingsView: View {
             }
             .buttonStyle(.miloPlain)
             .disabled(savingApiProvider == sub.provider)
+            .padding(.top, 8)
+        } else if let onOpenProviderConfig {
+            Button {
+                onOpenProviderConfig(sub.provider)
+            } label: {
+                Text(L("配置密钥", "Configure API Key"))
+                    .font(.system(size: MiloTypography.sm, weight: .medium))
+                    .foregroundStyle(palette.onAccent)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(palette.accent, in: RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+                    .contentShape(RoundedRectangle(cornerRadius: MiloRadius.sm, style: .circular))
+            }
+            .buttonStyle(.miloPlain)
             .padding(.top, 8)
         } else {
             inlineApiEditorFields(for: sub)
@@ -885,7 +941,11 @@ struct ProvidersUsageSettingsView: View {
 
     private func handleRightActionIconTap(_ sub: ProviderSubscriptionState) {
         if (sub.provider == "DeepSeek" || sub.provider == "Custom") && !sub.authenticated {
-            openApiEditor(for: sub)
+            if let onOpenProviderConfig {
+                onOpenProviderConfig(sub.provider)
+            } else {
+                openApiEditor(for: sub)
+            }
             return
         }
         toggleExpand(sub)
@@ -893,9 +953,13 @@ struct ProvidersUsageSettingsView: View {
 
     private func handleSwitchToggle(_ sub: ProviderSubscriptionState) {
         if !sub.isEnabled && !sub.authenticated {
-            store.showToast(L("请先完成 \(sub.provider) 登录或 API 密钥配置", "Connect or sign in to \(sub.provider) first"))
+            store.showToast(L("请先完成 \(sub.provider) 登录或密钥配置", "Connect or sign in to \(sub.provider) first"))
             if sub.provider == "DeepSeek" || sub.provider == "Custom" {
-                openApiEditor(for: sub)
+                if let onOpenProviderConfig {
+                    onOpenProviderConfig(sub.provider)
+                } else {
+                    openApiEditor(for: sub)
+                }
             } else {
                 withAnimation(reduceMotion ? nil : MiloMotion.quick) {
                     expandedProvider = sub.provider
@@ -1054,11 +1118,16 @@ struct ProvidersUsageSettingsView: View {
             let res = await store.runProviderAuthAction(provider: provider, action: action)
             authBusyProvider = nil
             if res.ok {
-                if !res.authUrl.isEmpty, let url = URL(string: res.authUrl) {
-                    NSWorkspace.shared.open(url)
+                if !res.authUrl.isEmpty {
+                    if let onShowAuthLinkConfirm {
+                        onShowAuthLinkConfirm(provider, res.authUrl)
+                    } else if let url = URL(string: res.authUrl) {
+                        NSWorkspace.shared.open(url)
+                    }
+                } else {
+                    let msg = res.message.isEmpty ? L("已在宿主机发起 \(provider) 账户操作", "Started \(provider) auth flow on host") : res.message
+                    store.showToast(msg)
                 }
-                let msg = res.message.isEmpty ? L("已发起 \(provider) 账户操作", "Started \(provider) auth flow") : res.message
-                store.showToast(msg)
             } else {
                 store.showToast(res.error ?? L("账户操作失败", "Auth action failed"))
             }

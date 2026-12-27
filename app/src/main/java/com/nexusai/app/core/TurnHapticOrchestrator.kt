@@ -43,7 +43,7 @@ data class TurnHapticSnapshot(
  *   when connected to an older daemon without `turn.phase` events.
  */
 class TurnHapticOrchestrator(
-    private val clockMs: () -> Long = { System.currentTimeMillis() },
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val scheduleDelayed: (delayMs: Long, block: () -> Unit) -> (() -> Unit),
     private val canEmit: () -> Boolean,
     private val onEmit: (TurnHapticCue) -> Unit,
@@ -52,9 +52,10 @@ class TurnHapticOrchestrator(
         const val MIN_CONNECT_TO_REASONING_GAP_MS = 280L
         const val MIN_STEP_MICRO_AFTER_ENTER_MS = 350L
         const val MIN_STEP_MICRO_COOLDOWN_MS = 800L
-        const val MIN_REASONING_FOR_EXHALE_MS = 1500L
+        const val MIN_REASONING_FOR_EXHALE_MS = 350L
         const val MIN_TURN_FOR_COMPLETE_MS = 4000L
         const val MIN_CUE_SPACER_MS = 260L
+        const val MIN_CONCLUSION_TO_COMPLETE_GAP_MS = 600L
         const val INTERVENTION_COMPLETE_SUPPRESS_MS = 800L
         private const val MAX_TRACKED_TURNS = 24
     }
@@ -66,13 +67,17 @@ class TurnHapticOrchestrator(
         var connectedFired: Boolean = false
         var connectedAtMs: Long = 0L
         var reasoningEntered: Boolean = false
+        var seededInProgressReasoning: Boolean = false
         var reasoningEnteredAtMs: Long = 0L
         var pendingReasoningCancel: (() -> Unit)? = null
+        var pendingExhaleCancel: (() -> Unit)? = null
+        var pendingCompleteCancel: (() -> Unit)? = null
         val seenStepKeys: MutableSet<String> = linkedSetOf()
         var lastStepMicroAtMs: Long = 0L
         var answerEntered: Boolean = false
         val seenInterventionKeys: MutableSet<String> = linkedSetOf()
         var lastInterventionAtMs: Long = 0L
+        var lastCue: TurnHapticCue? = null
         var lastCueAtMs: Long = 0L
         var finished: Boolean = false
     }
@@ -80,6 +85,12 @@ class TurnHapticOrchestrator(
     private val tracked = linkedMapOf<String, TurnState>()
 
     fun isTracking(turnId: String): Boolean = tracked.containsKey(turnId)
+
+    // Avoid rebuilding text and step lists for settled history on every stream update.
+    fun needsSnapshot(turnId: String): Boolean {
+        val state = tracked[turnId] ?: return false
+        return !state.finished || state.pendingCompleteCancel != null
+    }
 
     /**
      * Begin tracking a freshly created assistant turn (after user send or when a new
@@ -89,10 +100,15 @@ class TurnHapticOrchestrator(
         if (turnId.isBlank()) return
         val existing = tracked[turnId]
         if (existing != null) {
-            if (preConnected && !existing.connectedFired && !existing.finished) {
-                onModelConnected(turnId)
+            if (existing.finished) {
+                // Regenerated message reusing the same turnId must start a clean lifecycle.
+                cancelPendingFor(tracked.remove(turnId))
+            } else {
+                if (preConnected && !existing.connectedFired) {
+                    onModelConnected(turnId)
+                }
+                return
             }
-            return
         }
         pruneOldTurnsIfNeeded()
         val state = TurnState(turnId = turnId, startedAtMs = clockMs())
@@ -116,6 +132,7 @@ class TurnHapticOrchestrator(
             connectedFired = hasReasoning || hasAnswer || !snapshot.isRunning
             connectedAtMs = if (connectedFired) now else 0L
             reasoningEntered = hasReasoning
+            seededInProgressReasoning = snapshot.isRunning && hasReasoning && !hasAnswer
             reasoningEnteredAtMs = if (hasReasoning) now else 0L
             seenStepKeys.addAll(snapshot.nonWarningStepKeys)
             answerEntered = hasAnswer
@@ -124,6 +141,21 @@ class TurnHapticOrchestrator(
         }
         pruneOldTurnsIfNeeded()
         tracked[snapshot.turnId] = state
+    }
+
+    /** This orchestrator belongs to one visible conversation. Stop synchronously,
+     * before the store publishes any partially completed answer as non-running. */
+    fun cancelActiveTurns() {
+        for (state in tracked.values) {
+            cancelPendingFor(state)
+            state.finished = true
+        }
+    }
+
+    /** A late phase notification alone cannot restart a stopped or completed turn. */
+    fun receiveConnected(turnId: String) {
+        if (!isTracking(turnId)) trackTurn(turnId)
+        onModelConnected(turnId)
     }
 
     /**
@@ -144,6 +176,12 @@ class TurnHapticOrchestrator(
      */
     fun onTurnSnapshot(snapshot: TurnHapticSnapshot) {
         val state = tracked[snapshot.turnId] ?: return
+        if (snapshot.isInterruptedText) {
+            cancelPendingFor(state)
+            state.finished = true
+            return
+        }
+        if (state.finished) return
         val now = clockMs()
 
         val hasThinking = snapshot.thinkingText.isNotBlank()
@@ -159,13 +197,29 @@ class TurnHapticOrchestrator(
                 firedIntervention = true
             }
         }
-        if (firedIntervention) {
-            state.lastInterventionAtMs = now
-            emitIfAllowed(state, TurnHapticCue.INTERVENTION_ALERT, now)
+        if (snapshot.pendingInterventionKeys.isNotEmpty()) {
+            // A waiting card owns this frame. Consume co-delivered progress silently
+            // so rebinding the same card cannot replay "connected" or "thinking".
+            cancelPendingFor(state)
+            if (!state.connectedFired) {
+                state.connectedFired = true
+                state.connectedAtMs = now
+            }
+            if (hasReasoningSignal && !state.reasoningEntered) {
+                state.reasoningEntered = true
+                state.reasoningEnteredAtMs = now
+            }
+            state.seenStepKeys.addAll(nonWarningSteps)
+            if (hasAnswerSignal) state.answerEntered = true
+            if (firedIntervention) {
+                state.lastInterventionAtMs = now
+                emitIfAllowed(state, TurnHapticCue.INTERVENTION_ALERT, now)
+            }
+            return
         }
 
         // 2. Active non-error progression: connected -> reasoning enter -> tool step micro -> exhale.
-        if (!isError && !snapshot.isInterruptedText) {
+        if (!isError) {
             if (hasReasoningSignal) {
                 if (!state.connectedFired) {
                     // Graceful fallback for older daemons without explicit `turn.phase`.
@@ -205,7 +259,8 @@ class TurnHapticOrchestrator(
                         state.pendingReasoningCancel == null &&
                         now - state.reasoningEnteredAtMs >= MIN_STEP_MICRO_AFTER_ENTER_MS &&
                         now - state.lastStepMicroAtMs >= MIN_STEP_MICRO_COOLDOWN_MS &&
-                        !firedIntervention
+                        (state.lastCue == null || now - state.lastCueAtMs >= MIN_CUE_SPACER_MS) &&
+                        !hasAnswerSignal
                     ) {
                         state.lastStepMicroAtMs = now
                         emitIfAllowed(state, TurnHapticCue.REASONING_STEP_MICRO, now)
@@ -222,38 +277,66 @@ class TurnHapticOrchestrator(
                     emitIfAllowed(state, TurnHapticCue.MODEL_CONNECTED, now)
                 } else if (!state.answerEntered) {
                     state.answerEntered = true
-                    if (state.reasoningEntered &&
-                        state.pendingReasoningCancel == null &&
-                        now - state.reasoningEnteredAtMs >= MIN_REASONING_FOR_EXHALE_MS &&
-                        now - state.lastCueAtMs >= MIN_CUE_SPACER_MS &&
-                        !firedIntervention
-                    ) {
-                        emitIfAllowed(state, TurnHapticCue.REASONING_TO_ANSWER, now)
+                    if (state.reasoningEntered) {
+                        // Reasoning already concluded — cancel any deferred "entering reasoning" pulse.
+                        state.pendingReasoningCancel?.invoke()
+                        state.pendingReasoningCancel = null
+                        val spacerDelay = if (state.lastCue != null) {
+                            (MIN_CUE_SPACER_MS - (now - state.lastCueAtMs)).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
+                        if (spacerDelay == 0L) {
+                            emitIfAllowed(state, TurnHapticCue.REASONING_TO_ANSWER, now)
+                        } else {
+                            state.pendingExhaleCancel?.invoke()
+                            state.pendingExhaleCancel = scheduleDelayed(spacerDelay) {
+                                state.pendingExhaleCancel = null
+                                if (!state.finished) {
+                                    emitIfAllowed(state, TurnHapticCue.REASONING_TO_ANSWER, clockMs())
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // 3. Turn terminal settlement (error vs interrupted vs long-task complete).
-        if (!snapshot.isRunning && !state.finished) {
+        // 3. Turn terminal settlement (error vs interrupted vs reasoning/long-task complete).
+        if (!snapshot.isRunning) {
             state.finished = true
-            cancelPendingFor(state)
+            state.pendingReasoningCancel?.invoke()
+            state.pendingReasoningCancel = null
+            state.pendingExhaleCancel?.invoke()
+            state.pendingExhaleCancel = null
             when {
                 isError -> {
+                    state.pendingCompleteCancel?.invoke()
+                    state.pendingCompleteCancel = null
                     emitIfAllowed(state, TurnHapticCue.TURN_ERROR, now)
-                }
-                snapshot.isInterruptedText -> {
-                    // User explicitly stopped generation -> stay silent.
                 }
                 hasAnswerSignal || hasReasoningSignal -> {
                     val totalDuration = now - state.startedAtMs
-                    val recentIntervention = state.lastInterventionAtMs > 0L &&
+                    val recentIntervention = state.seenInterventionKeys.isNotEmpty() &&
                         (now - state.lastInterventionAtMs) < INTERVENTION_COMPLETE_SUPPRESS_MS
-                    if (totalDuration >= MIN_TURN_FOR_COMPLETE_MS &&
-                        !recentIntervention &&
-                        now - state.lastCueAtMs >= MIN_CUE_SPACER_MS
-                    ) {
-                        emitIfAllowed(state, TurnHapticCue.TURN_COMPLETE, now)
+                    val justSignaledConclusion = state.lastCue == TurnHapticCue.REASONING_TO_ANSWER &&
+                        (now - state.lastCueAtMs) < MIN_CONCLUSION_TO_COMPLETE_GAP_MS
+                    val eligibleForComplete = state.reasoningEntered || totalDuration >= MIN_TURN_FOR_COMPLETE_MS
+                    if (eligibleForComplete && !recentIntervention && !justSignaledConclusion) {
+                        val spacerDelay = if (state.lastCue != null) {
+                            (MIN_CUE_SPACER_MS - (now - state.lastCueAtMs)).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        }
+                        if (spacerDelay == 0L) {
+                            emitIfAllowed(state, TurnHapticCue.TURN_COMPLETE, now)
+                        } else {
+                            state.pendingCompleteCancel?.invoke()
+                            state.pendingCompleteCancel = scheduleDelayed(spacerDelay) {
+                                state.pendingCompleteCancel = null
+                                emitIfAllowed(state, TurnHapticCue.TURN_COMPLETE, clockMs())
+                            }
+                        }
                     }
                 }
             }
@@ -270,10 +353,15 @@ class TurnHapticOrchestrator(
         if (state == null) return
         state.pendingReasoningCancel?.invoke()
         state.pendingReasoningCancel = null
+        state.pendingExhaleCancel?.invoke()
+        state.pendingExhaleCancel = null
+        state.pendingCompleteCancel?.invoke()
+        state.pendingCompleteCancel = null
     }
 
     private fun emitIfAllowed(state: TurnState, cue: TurnHapticCue, now: Long) {
         if (!canEmit()) return
+        state.lastCue = cue
         state.lastCueAtMs = now
         onEmit(cue)
     }

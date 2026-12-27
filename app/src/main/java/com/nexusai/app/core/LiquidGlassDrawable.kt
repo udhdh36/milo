@@ -211,12 +211,21 @@ fun View.applyLiquidGlass(
     }
     clipToOutline = false
     applySoftShadow(this, elevationDp, isDark = isDark)
+    if (this is LiquidGlassFrameLayout || isClickable) {
+        applyPressFeedbackPx(isDark = isDark, cornerRadiusPx = cornerRadiusPx)
+    }
 }
 
 class LiquidGlassFrameLayout(context: Context) : FrameLayout(context) {
+    /** Optional hook invoked on ACTION_DOWN so floating controls can prioritize taps over ancestor swipes or scrolling. */
+    var onTouchDownPriority: (() -> Unit)? = null
+
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
         when (ev.actionMasked) {
-            MotionEvent.ACTION_DOWN -> applyPressScaleFeedback(true, 0.94f)
+            MotionEvent.ACTION_DOWN -> {
+                onTouchDownPriority?.invoke()
+                applyPressScaleFeedback(true, 0.94f)
+            }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> applyPressScaleFeedback(false)
         }
         return super.dispatchTouchEvent(ev)

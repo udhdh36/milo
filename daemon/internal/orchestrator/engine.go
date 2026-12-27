@@ -30,13 +30,25 @@ import (
 type botRunScope struct {
 	topicID           *string
 	sideChatID        *string
+	primaryBubbleID   string
+	activeBubbleIDs   map[string]string
 	approvalBubbleIDs map[string]bool
+}
+
+type pendingTakeoverHandoff struct {
+	filePath  string
+	createdAt time.Time
 }
 
 type botTurnCheckpoint struct {
 	Workdir  string
 	TreeHash string
 	SavedAt  time.Time
+}
+
+type approvalGateEntry struct {
+	ch   chan struct{}
+	refs int
 }
 
 type Engine struct {
@@ -59,10 +71,12 @@ type Engine struct {
 	activeBotRuns      map[string]string
 	activeBotScopes    map[string]botRunScope
 	approvalWaiters    map[string]chan bool
+	approvalGates      map[string]*approvalGateEntry
 	scriptProcs             map[string]*runningScriptProc
 	browserSessions         map[string]*botBrowserSession
 	browserMgr              *browserHostManager
 	pendingBrowserTakeovers map[string]*proto.BotTakeoverCard
+	pendingHandoffFiles     map[string]pendingTakeoverHandoff
 	lastBotCheckpoints      map[string]botTurnCheckpoint
 	proactiveInFlight       map[string]bool
 	proactiveScoutFn        proactiveScoutFunc
@@ -71,6 +85,7 @@ type Engine struct {
 	schedulerStop           context.CancelFunc
 	engineCtx               context.Context
 	stopped                 bool
+	startedAt               time.Time
 	bgWG                    sync.WaitGroup
 	lastSchedMinute         string
 	lastSchedTick           time.Time
@@ -97,9 +112,11 @@ func New(st *store.Store) *Engine {
 		activeBotRuns:           make(map[string]string),
 		activeBotScopes:         make(map[string]botRunScope),
 		approvalWaiters:         make(map[string]chan bool),
+		approvalGates:           make(map[string]*approvalGateEntry),
 		scriptProcs:             make(map[string]*runningScriptProc),
 		browserSessions:         make(map[string]*botBrowserSession),
 		pendingBrowserTakeovers: make(map[string]*proto.BotTakeoverCard),
+		pendingHandoffFiles:     make(map[string]pendingTakeoverHandoff),
 		lastBotCheckpoints:      make(map[string]botTurnCheckpoint),
 		proactiveInFlight:       make(map[string]bool),
 		usageRefreshInFlight:    make(map[string]bool),
@@ -108,6 +125,7 @@ func New(st *store.Store) *Engine {
 		archiveCache:            make(map[string]*cachedArchiveBM25),
 		schedulerStop:           bgCancel,
 		engineCtx:               bgCtx,
+		startedAt:               time.Now(),
 	}
 }
 
@@ -218,7 +236,17 @@ func (e *Engine) Stop() {
 
 	e.browserMu.Lock()
 	bm := e.browserMgr
+	var handoffPaths []string
+	for k, h := range e.pendingHandoffFiles {
+		if h.filePath != "" {
+			handoffPaths = append(handoffPaths, h.filePath)
+		}
+		delete(e.pendingHandoffFiles, k)
+	}
 	e.browserMu.Unlock()
+	for _, p := range handoffPaths {
+		_ = os.Remove(p)
+	}
 	if bm != nil {
 		bm.Stop()
 	}
@@ -975,27 +1003,16 @@ func buildTurnHistoryMessages(msgs []proto.ChatMessage) []proto.TurnMessage {
 }
 
 func buildBotTurnHistoryMessages(msgs []proto.BotChatBubble) []proto.TurnMessage {
-	var out []proto.TurnMessage
-	for _, m := range msgs {
-		if m.IsContextResetMarker || (strings.TrimSpace(m.Text) == "" && len(m.Attachments) == 0) {
-			continue
-		}
-		role := "assistant"
-		if m.IsFromUser {
-			role = "user"
-		}
-		out = append(out, proto.TurnMessage{
-			Role:        role,
-			Text:        m.Text,
-			Attachments: m.Attachments,
-		})
-	}
-	return out
+	return buildBotTurnHistoryMessagesInConv(proto.BotConversation{}, msgs, nil)
 }
 
 // ---------- Chat Session Execution ----------
 
 type ChatSendParams struct {
+	// Only the edit/regenerate RPCs may replace history. Truncate and append in one store mutation.
+	ReplaceFromID   string `json:"-"`
+	RequireExisting bool   `json:"-"`
+
 	SessionID            string             `json:"sessionId"`
 	Session              *proto.ChatSession `json:"session,omitempty"`
 	Text                 string             `json:"text"`
@@ -1090,6 +1107,9 @@ func (e *Engine) SendChat(ctx context.Context, p ChatSendParams) (proto.ChatSess
 				break
 			}
 		}
+		if idx < 0 && (p.RequireExisting || p.ReplaceFromID != "" || (p.Session != nil && (p.Session.IsLocked || p.Session.IsArchived))) {
+			return proto.DeltaPatch{}
+		}
 		if idx < 0 {
 			if p.Session != nil {
 				d.Sessions = append([]proto.ChatSession{*p.Session}, d.Sessions...)
@@ -1112,6 +1132,28 @@ func (e *Engine) SendChat(ctx context.Context, p ChatSendParams) (proto.ChatSess
 		}
 
 		sess := d.Sessions[idx]
+		if sess.IsLocked || sess.IsArchived {
+			return proto.DeltaPatch{}
+		}
+		if p.ReplaceFromID != "" {
+			index := -1
+			for j, m := range sess.Messages {
+				if m.ID == p.ReplaceFromID {
+					index = j
+					break
+				}
+			}
+			if index < 0 || (trimmed == "" && len(normAtts) == 0) {
+				return proto.DeltaPatch{}
+			}
+			if !sess.Messages[index].IsUser {
+				if index == 0 || !sess.Messages[index-1].IsUser || sess.Messages[index-1].ID != uID {
+					return proto.DeltaPatch{}
+				}
+			}
+			sess.Messages = sess.Messages[:index:index]
+			sess.ProviderSessionID = ""
+		}
 		wasRunning = sess.IsRunning
 		behavior := resolveChatMidTurnBehavior(wasRunning, p.Behavior, p.Mode, d.Settings.MidTurnSendMode)
 		if wasRunning && behavior == "queue" {
@@ -1299,7 +1341,7 @@ func (e *Engine) SendChat(ctx context.Context, p ChatSendParams) (proto.ChatSess
 		return proto.DeltaPatch{Session: &sess}
 	})
 
-	if queuedOnly {
+	if updatedSess.ID == "" || queuedOnly {
 		return updatedSess, ""
 	}
 
@@ -1325,7 +1367,7 @@ func (e *Engine) RemoveChatQueuedPrompt(sid, promptID string) bool {
 	removed := false
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {
-			if d.Sessions[i].ID == sid {
+			if d.Sessions[i].ID == sid && !d.Sessions[i].IsLocked && !d.Sessions[i].IsArchived {
 				qps := d.Sessions[i].QueuedPrompts
 				filtered := qps[:0]
 				for _, q := range qps {
@@ -1353,7 +1395,7 @@ func (e *Engine) PromoteChatQueueToSteer(ctx context.Context, sid, promptID stri
 	var target *proto.BotQueuedPrompt
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {
-			if d.Sessions[i].ID == sid {
+			if d.Sessions[i].ID == sid && !d.Sessions[i].IsLocked && !d.Sessions[i].IsArchived {
 				qps := d.Sessions[i].QueuedPrompts
 				filtered := make([]proto.BotQueuedPrompt, 0, len(qps))
 				for _, q := range qps {
@@ -1379,12 +1421,13 @@ func (e *Engine) PromoteChatQueueToSteer(ctx context.Context, sid, promptID stri
 		return proto.ChatSession{}, "", false
 	}
 	sess, asstID := e.SendChat(ctx, ChatSendParams{
-		SessionID:   sid,
-		Text:        target.Text,
-		Attachments: target.Attachments,
-		Behavior:    "steer",
+		RequireExisting: true,
+		SessionID:       sid,
+		Text:            target.Text,
+		Attachments:     target.Attachments,
+		Behavior:        "steer",
 	})
-	return sess, asstID, true
+	return sess, asstID, sess.ID != ""
 }
 
 func (e *Engine) DrainNextChatQueuedPrompt(sid string) bool {
@@ -1392,10 +1435,11 @@ func (e *Engine) DrainNextChatQueuedPrompt(sid string) bool {
 	var found bool
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {
-			if d.Sessions[i].ID == sid && !d.Sessions[i].IsRunning && len(d.Sessions[i].QueuedPrompts) > 0 {
+			if d.Sessions[i].ID == sid && !d.Sessions[i].IsLocked && !d.Sessions[i].IsArchived && !d.Sessions[i].IsRunning && len(d.Sessions[i].QueuedPrompts) > 0 {
 				q := d.Sessions[i].QueuedPrompts[0]
 				next = &q
 				d.Sessions[i].QueuedPrompts = d.Sessions[i].QueuedPrompts[1:]
+				d.Sessions[i].MessageSeq++
 				cp := d.Sessions[i]
 				found = true
 				return proto.DeltaPatch{Session: &cp}
@@ -1406,13 +1450,14 @@ func (e *Engine) DrainNextChatQueuedPrompt(sid string) bool {
 	if !found || next == nil {
 		return false
 	}
-	e.SendChat(context.Background(), ChatSendParams{
-		SessionID:   sid,
-		Text:        next.Text,
-		Attachments: next.Attachments,
-		Behavior:    "interrupt",
+	sent, _ := e.SendChat(context.Background(), ChatSendParams{
+		RequireExisting: true,
+		SessionID:       sid,
+		Text:            next.Text,
+		Attachments:     next.Attachments,
+		Behavior:        "interrupt",
 	})
-	return true
+	return sent.ID != ""
 }
 
 func (e *Engine) CompactChat(ctx context.Context, sid string) (int, string) {
@@ -1469,7 +1514,7 @@ func (e *Engine) CompactChat(ctx context.Context, sid string) (int, string) {
 	e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == sid {
-				if d.Sessions[i].IsRunning || d.Sessions[i].IsLocked {
+				if d.Sessions[i].IsRunning || d.Sessions[i].IsLocked || d.Sessions[i].MessageSeq != target.MessageSeq {
 					return proto.DeltaPatch{}
 				}
 				// Re-locate cutoffMsgID in live messages so any messages added concurrently during
@@ -1529,6 +1574,9 @@ func (e *Engine) StopChat(sessionID string) bool {
 		var stoppedChildren []proto.ChatSession
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == sessionID {
+				if d.Sessions[i].IsRunning {
+					d.Sessions[i].MessageSeq++
+				}
 				d.Sessions[i].IsRunning = false
 				d.Sessions[i].ActiveMessageID = nil
 				d.Sessions[i].UpdatedAt = "刚刚"
@@ -1544,7 +1592,8 @@ func (e *Engine) StopChat(sessionID string) bool {
 				copyS := d.Sessions[i]
 				outSess = &copyS
 				changed = true
-			} else if d.Sessions[i].ParentSessionID != nil && *d.Sessions[i].ParentSessionID == sessionID && d.Sessions[i].IsRunning {
+			} else if d.Sessions[i].ParentSessionID != nil && *d.Sessions[i].ParentSessionID == sessionID && d.Sessions[i].IsRunning && !d.Sessions[i].IsLocked {
+				d.Sessions[i].MessageSeq++
 				d.Sessions[i].IsRunning = false
 				d.Sessions[i].ActiveMessageID = nil
 				d.Sessions[i].UpdatedAt = "刚刚"
@@ -1644,10 +1693,10 @@ func (e *Engine) resolveSessionWorkdir(ctx context.Context, sess proto.ChatSessi
 	if iso == "" {
 		iso = settings.DefaultWorkspaceIsolation
 	}
-	// Fast path: reuse existing session worktree via pure-Go os.Stat + IsGitRepo BEFORE EnsureProjectRepo or remote git fetch.
+	// Reuse only a linked checkout of the current project, even for legacy session bindings.
 	if iso == "WORKTREE" && strings.TrimSpace(sess.WorktreePath) != "" {
 		wt := gitops.ExpandHome(sess.WorktreePath)
-		if st, err := os.Stat(wt); err == nil && st.IsDir() && gitops.IsGitRepo(wt) {
+		if gitops.IsProjectWorktree(projPath, wt) {
 			br := strings.TrimSpace(sess.WorktreeBranch)
 			if br == "" {
 				br = gitops.CurrentBranch(wt)
@@ -1682,6 +1731,11 @@ func (e *Engine) resolveSessionWorkdir(ctx context.Context, sess proto.ChatSessi
 	// Only return a non-empty wtBranch when a dedicated git worktree was actually created,
 	// so sess.WorktreePath NEVER records the main project root directory.
 	return resolvedRepo, ""
+}
+
+// Late callbacks must not rebind a stopped, moved or superseded session.
+func currentChatTurn(chat *proto.ChatSession, sid, assistantID string) bool {
+	return chat.ID == sid && chat.IsRunning && chat.ActiveMessageID != nil && *chat.ActiveMessageID == assistantID
 }
 
 func (e *Engine) isActiveChatRun(sid, runID string) bool {
@@ -1736,7 +1790,7 @@ func (e *Engine) executeSingleChat(
 	if wtBranch != "" && sess.WorktreePath != workdir {
 		e.store.MutateAndEmit("sessionUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.Sessions {
-				if d.Sessions[i].ID == sid {
+				if ctx.Err() == nil && currentChatTurn(&d.Sessions[i], sid, aID) {
 					d.Sessions[i].WorktreePath = workdir
 					d.Sessions[i].WorktreeBranch = wtBranch
 					cp := d.Sessions[i]
@@ -1871,7 +1925,7 @@ func (e *Engine) executeSingleChat(
 		OnSessionBound: func(psid string) {
 			e.store.UpdateNoEmit(func(d *store.DiskState) {
 				for i := range d.Sessions {
-					if d.Sessions[i].ID == sid {
+					if ctx.Err() == nil && currentChatTurn(&d.Sessions[i], sid, aID) && d.Sessions[i].ProviderName == sess.ProviderName {
 						d.Sessions[i].ProviderSessionID = psid
 					}
 				}
@@ -1896,11 +1950,13 @@ func (e *Engine) executeSingleChat(
 	}
 
 	finalText := res.FullText
-	if res.Error != nil && finalText == "" {
+	if res.Error != nil {
 		if ctx.Err() != nil {
-			finalText = "_（已停止生成）_"
+			if strings.TrimSpace(finalText) == "" {
+				finalText = "_（已停止生成）_"
+			}
 		} else {
-			finalText = fmt.Sprintf("执行失败：%v", res.Error)
+			finalText = formatTurnStreamFailure(finalText, res.Error, "执行失败：")
 		}
 	}
 	finalText, mdAtts := providers.NormalizeMarkdownLocalMedia(finalText, workdir, e.store.UploadsDir())
@@ -1958,7 +2014,7 @@ func (e *Engine) executeSingleChat(
 						d.Sessions[i].DiffFiles = diffFiles
 					}
 				}
-				if res.ProviderSessionID != "" && (res.ProviderUsed == "" || res.ProviderUsed == sess.ProviderName) {
+				if d.Sessions[i].ProviderName == sess.ProviderName && res.ProviderSessionID != "" && (res.ProviderUsed == "" || res.ProviderUsed == sess.ProviderName) {
 					d.Sessions[i].ProviderSessionID = res.ProviderSessionID
 				} else if res.ProviderUsed != "" && res.ProviderUsed != sess.ProviderName {
 					d.Sessions[i].ProviderSessionID = ""
@@ -2378,8 +2434,8 @@ func (e *Engine) executeMultiAgentChat(
 			dur := fmt.Sprintf("%.1fs", float64(res.DurationMs)/1000.0)
 			finalText := res.FullText
 			stepWarn := false
-			if finalText == "" && res.Error != nil {
-				finalText = fmt.Sprintf("子代理输出异常：%v", res.Error)
+			if res.Error != nil {
+				finalText = formatTurnStreamFailure(finalText, res.Error, "子代理输出异常：")
 				stepWarn = true
 			}
 			emitSessionProcessStep(e.store, parentID, parentAsstID, proto.BotProcessStep{
@@ -2395,7 +2451,8 @@ func (e *Engine) executeMultiAgentChat(
 					return proto.DeltaPatch{}
 				}
 				for si := range d.Sessions {
-					if d.Sessions[si].ID == cid {
+					if d.Sessions[si].ID == cid && d.Sessions[si].IsRunning {
+						d.Sessions[si].MessageSeq++
 						d.Sessions[si].IsRunning = false
 						d.Sessions[si].ActiveMessageID = nil
 						d.Sessions[si].WorktreePath = workdir
@@ -2404,7 +2461,7 @@ func (e *Engine) executeMultiAgentChat(
 						d.Sessions[si].DiffRemoved = delN
 						d.Sessions[si].DiffFiles = diffFiles
 						d.Sessions[si].SubagentStatus = "NEEDS_REVIEW"
-						if res.Error != nil && res.FullText == "" {
+						if res.Error != nil {
 							d.Sessions[si].SubagentStatus = "FAILED"
 						}
 						d.Sessions[si].HasUnreadCompletion = true
@@ -2538,6 +2595,10 @@ func (e *Engine) executeMultiAgentChat(
 // ---------- Bot / Group / Dispatcher Execution ----------
 
 type BotSendParams struct {
+	// Internal sends pin the scope captured at scheduling/queue time. A nil
+	// side chat here means main, even if the UI has since switched chats.
+	pinnedScope    bool
+	expectedBotID  string
 	ConversationID string                 `json:"conversationId"`
 	Conversation   *proto.BotConversation `json:"conversation,omitempty"`
 	Text           string                 `json:"text"`
@@ -2549,6 +2610,9 @@ type BotSendParams struct {
 	AsSteer        bool                   `json:"asSteer,omitempty"`
 	Attachments    []proto.Attachment     `json:"attachments,omitempty"`
 	ReplyQuote     *proto.BotReplyQuote   `json:"replyQuote,omitempty"`
+	// ForceMainScope routes background deliveries (e.g., scheduled routines) strictly to main Messages
+	// without mutating the user's currently open ActiveSideChatID / ActiveTopicID.
+	ForceMainScope bool `json:"-"`
 }
 
 func cloneStrPtrLocal(p *string) *string {
@@ -2678,6 +2742,9 @@ func clearBotConvProviderSessions(c *proto.BotConversation) {
 
 func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.BotConversation, string) {
 	cid := p.ConversationID
+	if strings.TrimSpace(cid) == "" || (p.Conversation != nil && p.Conversation.ID != cid) {
+		return proto.BotConversation{}, ""
+	}
 	uID := p.UserBubbleID
 	if uID == "" {
 		uID = e.store.NextID("bu")
@@ -2686,7 +2753,7 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 	if bID == "" {
 		bID = e.store.NextID("ba")
 	}
-	trimmed := strings.TrimSpace(p.Text)
+	trimmed, _ := stripMiloRefContext(strings.TrimSpace(p.Text))
 	normAtts := normalizeAttachmentsForStore(e.store.UploadsDir(), p.Attachments)
 	nowMs := time.Now().UnixMilli()
 
@@ -2696,6 +2763,7 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 	var queuedOnly bool
 	var origTopicID *string
 	var origSideID *string
+	effectiveReplyQuote := p.ReplyQuote
 
 	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		idx := -1
@@ -2706,7 +2774,9 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 			}
 		}
 		if idx < 0 && p.Conversation != nil {
-			d.BotConversations = append([]proto.BotConversation{*p.Conversation}, d.BotConversations...)
+			created := store.CloneBotConv(*p.Conversation)
+			clearBotConvProviderSessions(&created)
+			d.BotConversations = append([]proto.BotConversation{created}, d.BotConversations...)
 			idx = 0
 		}
 		if idx < 0 {
@@ -2714,12 +2784,21 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 		}
 
 		c := d.BotConversations[idx]
+		if p.Conversation != nil && !store.SameBotConversationOwner(c, *p.Conversation) {
+			return proto.DeltaPatch{}
+		}
+		if p.expectedBotID != "" && !isBotReportTarget(c, p.expectedBotID) {
+			return proto.DeltaPatch{}
+		}
 		botByID := make(map[string]proto.BotContact, len(d.Bots))
 		for _, b := range d.Bots {
 			botByID[b.ID] = b
 			if b.ID == c.BotID {
 				leadBot = b
 			}
+		}
+		if p.expectedBotID != "" && leadBot.ID == "" {
+			return proto.DeltaPatch{}
 		}
 		seenMember := make(map[string]bool, len(c.MemberBotIDs))
 		for _, mid := range c.MemberBotIDs {
@@ -2761,15 +2840,113 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 				clearBotConvProviderSessions(&c)
 			}
 		}
-		if p.TopicID != nil {
-			origTopicID = cloneStrPtrLocal(p.TopicID)
-		} else {
-			origTopicID = cloneStrPtrLocal(c.ActiveTopicID)
+		// Adopt any newly created Topics / SideChats sent on `p.Conversation` when `bot.send` races
+		// ahead of `botConv.upsert`, preventing scoped messages from falling back into main `c.Messages`.
+		if p.Conversation != nil {
+			if strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") && len(p.Conversation.Topics) > 0 {
+				existingTopics := make(map[string]struct{}, len(c.Topics))
+				for _, tp := range c.Topics {
+					existingTopics[tp.ID] = struct{}{}
+				}
+				for _, incomingTP := range p.Conversation.Topics {
+					if incomingTP.ID == "" {
+						continue
+					}
+					if _, exists := existingTopics[incomingTP.ID]; !exists {
+						existingTopics[incomingTP.ID] = struct{}{}
+						c.Topics = append(c.Topics, proto.BotGroupTopic{
+							ID:       incomingTP.ID,
+							Title:    incomingTP.Title,
+							Messages: []proto.BotChatBubble{},
+						})
+					}
+				}
+			} else if !strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") && len(p.Conversation.SideChats) > 0 {
+				existingSides := make(map[string]struct{}, len(c.SideChats))
+				for _, sc := range c.SideChats {
+					existingSides[sc.ID] = struct{}{}
+				}
+				for _, incomingSC := range p.Conversation.SideChats {
+					if incomingSC.ID == "" {
+						continue
+					}
+					if _, exists := existingSides[incomingSC.ID]; !exists {
+						existingSides[incomingSC.ID] = struct{}{}
+						c.SideChats = append(c.SideChats, proto.BotSideChat{
+							ID:         incomingSC.ID,
+							Title:      incomingSC.Title,
+							SoulPrompt: incomingSC.SoulPrompt,
+							Messages:   []proto.BotChatBubble{},
+						})
+					}
+				}
+			}
 		}
-		if p.SideChatID != nil {
+		if p.ForceMainScope || p.pinnedScope {
+			origTopicID = cloneStrPtrLocal(p.TopicID)
 			origSideID = cloneStrPtrLocal(p.SideChatID)
 		} else {
-			origSideID = cloneStrPtrLocal(c.ActiveSideChatID)
+			if p.TopicID != nil && strings.TrimSpace(*p.TopicID) != "" {
+				tid := strings.TrimSpace(*p.TopicID)
+				origTopicID = &tid
+				if strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") {
+					for ti := range c.Topics {
+						if c.Topics[ti].ID == tid {
+							c.ActiveTopicID = cloneStrPtrLocal(&tid)
+							break
+						}
+					}
+				}
+			} else if p.Conversation != nil && strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") {
+				if p.Conversation.ActiveTopicID != nil && strings.TrimSpace(*p.Conversation.ActiveTopicID) != "" {
+					tid := strings.TrimSpace(*p.Conversation.ActiveTopicID)
+					for ti := range c.Topics {
+						if c.Topics[ti].ID == tid {
+							origTopicID = &tid
+							c.ActiveTopicID = cloneStrPtrLocal(&tid)
+							break
+						}
+					}
+				} else {
+					origTopicID = cloneStrPtrLocal(c.ActiveTopicID)
+				}
+			} else {
+				origTopicID = cloneStrPtrLocal(c.ActiveTopicID)
+			}
+			if p.SideChatID != nil {
+				if sid := strings.TrimSpace(*p.SideChatID); sid != "" {
+					origSideID = &sid
+					if !strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") {
+						for si := range c.SideChats {
+							if c.SideChats[si].ID == sid {
+								c.ActiveSideChatID = cloneStrPtrLocal(&sid)
+								break
+							}
+						}
+					}
+				} else {
+					origSideID = nil
+					if !strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") {
+						c.ActiveSideChatID = nil
+					}
+				}
+			} else if p.Conversation != nil && !strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") {
+				if p.Conversation.ActiveSideChatID == nil || strings.TrimSpace(*p.Conversation.ActiveSideChatID) == "" {
+					origSideID = nil
+					c.ActiveSideChatID = nil
+				} else {
+					sid := strings.TrimSpace(*p.Conversation.ActiveSideChatID)
+					for si := range c.SideChats {
+						if c.SideChats[si].ID == sid {
+							origSideID = &sid
+							c.ActiveSideChatID = cloneStrPtrLocal(&sid)
+							break
+						}
+					}
+				}
+			} else {
+				origSideID = cloneStrPtrLocal(c.ActiveSideChatID)
+			}
 		}
 
 		if c.Kind != "GROUP" && (c.RunState == "RUNNING" || c.RunState == "APPROVAL_PAUSED") && !p.AsSteer && p.MiniProgramTag == nil {
@@ -2780,6 +2957,9 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 					c.QueuedPrompts[qi].Text = trimmed
 					if len(normAtts) > 0 {
 						c.QueuedPrompts[qi].Attachments = normAtts
+					}
+					if p.ReplyQuote != nil {
+						c.QueuedPrompts[qi].ReplyQuote = p.ReplyQuote
 					}
 					updatedQ = true
 					break
@@ -2803,6 +2983,11 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 					if b.ID == uID {
 						if len(normAtts) > 0 {
 							b.Attachments = normAtts
+						}
+						if p.ReplyQuote != nil && b.ReplyQuote == nil {
+							b.ReplyQuote = p.ReplyQuote
+						} else if effectiveReplyQuote == nil && b.ReplyQuote != nil {
+							effectiveReplyQuote = b.ReplyQuote
 						}
 						if c.BotID != "" {
 							b.Reactions = upsertAutoBotReaction(b.Reactions, c.BotID, "📌", nowMs)
@@ -2830,11 +3015,20 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 			c.LastTime = "刚刚"
 			c.UpdatedAtMs = nowMs
 			c.OrderSeq = e.store.NextBotOrderSeq()
+			c.MessageSeq++
 			store.ClearBotConvDrafts(&c)
 			store.ClearBotConvUnread(&c, origTopicID, origSideID, false)
+			c.MessageSeq++
 			d.BotConversations[idx] = c
-			convSnap = c
+			convSnap = store.CloneBotConv(c)
 			return proto.DeltaPatch{BotConv: &c}
+		}
+
+		// When preempting an existing active turn (steer / mini-program / concurrent group send),
+		// settle any previous REPLYING bubbles, running steps, pending approval cards, and running tickets
+		// so they never linger as zombies under the new run.
+		if c.RunState == "RUNNING" || c.RunState == "APPROVAL_PAUSED" {
+			settleInterruptedBotBubbles(&c, bID, true, "已被新消息中断")
 		}
 
 		userText := trimmed
@@ -2856,8 +3050,16 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 		} else {
 			c = mapScopedBotBubbles(c, origTopicID, origSideID, func(b proto.BotChatBubble) proto.BotChatBubble {
 				if b.ID == uID {
+					if cleanExisting, emb := stripMiloRefContext(b.Text); emb != "" {
+						b.Text = cleanExisting
+					}
 					if len(normAtts) > 0 {
 						b.Attachments = normAtts
+					}
+					if p.ReplyQuote != nil && b.ReplyQuote == nil {
+						b.ReplyQuote = p.ReplyQuote
+					} else if effectiveReplyQuote == nil && b.ReplyQuote != nil {
+						effectiveReplyQuote = b.ReplyQuote
 					}
 					if b.DeliveryStatus == "" || b.DeliveryStatus == "SENDING" {
 						b.DeliveryStatus = "SENT"
@@ -2865,6 +3067,31 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 				}
 				return b
 			})
+		}
+
+		// Clean up any orphaned earlier REPLYING placeholder (e.g. when steering or superseding a hung turn)
+		// so stale "正在梳理思路… 2366s" bubbles never linger permanently in the timeline.
+		var emptyOrphanIDs []string
+		c = mapScopedBotBubbles(c, origTopicID, origSideID, func(b proto.BotChatBubble) proto.BotChatBubble {
+			if !b.IsFromUser && b.ID != bID && b.DeliveryStatus == "REPLYING" {
+				if strings.TrimSpace(b.Text) == "" &&
+					strings.TrimSpace(b.ThinkingText) == "" &&
+					len(b.ProcessSteps) == 0 &&
+					len(b.Attachments) == 0 &&
+					b.ApprovalCard == nil &&
+					b.QuestionCard == nil &&
+					b.TakeoverCard == nil &&
+					b.RunDiffCard == nil {
+					emptyOrphanIDs = append(emptyOrphanIDs, b.ID)
+				} else {
+					b.DeliveryStatus = "INTERRUPTED"
+					b.ActivityLabel = ""
+				}
+			}
+			return b
+		})
+		for _, oid := range emptyOrphanIDs {
+			c = removeScopedBubble(c, origTopicID, origSideID, oid)
 		}
 
 		c.RunState = "RUNNING"
@@ -2906,20 +3133,27 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 		c.LastTime = "刚刚"
 		c.UpdatedAtMs = nowMs
 		c.OrderSeq = e.store.NextBotOrderSeq()
+		c.MessageSeq++
 		store.ClearBotConvDrafts(&c)
 		store.ClearBotConvUnread(&c, origTopicID, origSideID, false)
+		c.MessageSeq++
 		d.BotConversations[idx] = c
-		convSnap = c
-		return proto.DeltaPatch{BotConv: &c}
+		botDelta := syncBotContactsForConv(d, c)
+		convSnap = store.CloneBotConv(c)
+		return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 	})
 
-	if convSnap.ID != "" && origSideID == nil && !strings.EqualFold(convSnap.Kind, "GROUP") && trimmed != "" {
+	if !isBotScheduledPrompt(trimmed) && convSnap.ID != "" && origSideID == nil && !strings.EqualFold(convSnap.Kind, "GROUP") && trimmed != "" {
 		replyBotID := leadBot.ID
 		if replyBotID == "" {
 			replyBotID = convSnap.BotID
 		}
 		if replyBotID != "" {
-			go e.RecordProactiveUserReply(replyBotID, convSnap.ID, trimmed)
+			quotedID := ""
+			if effectiveReplyQuote != nil {
+				quotedID = effectiveReplyQuote.BubbleID
+			}
+			go e.RecordProactiveUserReply(replyBotID, convSnap.ID, trimmed, quotedID)
 		}
 	}
 
@@ -2945,16 +3179,22 @@ func (e *Engine) SendBotMessage(ctx context.Context, p BotSendParams) (proto.Bot
 			}
 		}
 	}
+	initActiveBubbles := make(map[string]string, 1)
+	if leadBot.ID != "" && bID != "" {
+		initActiveBubbles[leadBot.ID] = bID
+	}
 	e.botCancels[cid] = cancel
 	e.activeBotRuns[cid] = runID
 	e.activeBotScopes[cid] = botRunScope{
 		topicID:           cloneStrPtrLocal(origTopicID),
 		sideChatID:        cloneStrPtrLocal(origSideID),
+		primaryBubbleID:   bID,
+		activeBubbleIDs:   initActiveBubbles,
 		approvalBubbleIDs: make(map[string]bool),
 	}
 	e.mu.Unlock()
 
-	go e.executeBotTurn(runCtx, cancel, runID, convSnap, leadBot, members, trimmed, uID, bID, normAtts, origTopicID, origSideID)
+	go e.executeBotTurn(runCtx, cancel, runID, convSnap, leadBot, members, trimmed, uID, bID, normAtts, origTopicID, origSideID, effectiveReplyQuote)
 	return convSnap, bID
 }
 
@@ -2999,21 +3239,7 @@ func (e *Engine) StopBotRun(convID string) bool {
 					targetTopic = scope.topicID
 					targetSide = scope.sideChatID
 				}
-				c = mapScopedBotBubbles(c, targetTopic, targetSide, func(b proto.BotChatBubble) proto.BotChatBubble {
-					if b.DeliveryStatus == "REPLYING" {
-						b.DeliveryStatus = "INTERRUPTED"
-					}
-					if b.ActivityLabel != "" {
-						b.ActivityLabel = ""
-					}
-					if b.ApprovalCard != nil && b.ApprovalCard.Decision == "PENDING" {
-						b.ApprovalCard.Decision = "REJECTED"
-					}
-					if len(b.Reactions) > 0 {
-						b.Reactions = clearAutoBotReactions(b.Reactions, "")
-					}
-					return b
-				})
+				settleInterruptedBotBubbles(&c, "", true, "已停止")
 				c = appendScopedBotBubble(c, targetTopic, targetSide, proto.BotChatBubble{
 					ID:                   e.store.NextID("b_stop"),
 					IsFromUser:           false,
@@ -3023,9 +3249,12 @@ func (e *Engine) StopBotRun(convID string) bool {
 					IsContextResetMarker: true,
 					CreatedAtMs:          stopNowMs,
 				})
+				c.MessageSeq++
 				store.ClearBotConvUnread(&c, targetTopic, targetSide, false)
+				c.MessageSeq++
 				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
+				botDelta := syncBotContactsForConv(d, c)
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}
@@ -3036,44 +3265,140 @@ func (e *Engine) StopBotRun(convID string) bool {
 func (e *Engine) AnswerQuestion(convID, bubbleID, option string) bool {
 	var okFound bool
 	var foundTopicID, foundSideID *string
+	var replyQuote *proto.BotReplyQuote
 	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				c := d.BotConversations[i]
+				botByID := make(map[string]proto.BotContact, len(d.Bots))
+				for _, bt := range d.Bots {
+					botByID[bt.ID] = bt
+				}
 				c, foundTopicID, foundSideID = mapAllBotBubbles(c, bubbleID, func(b proto.BotChatBubble) proto.BotChatBubble {
-					if b.QuestionCard != nil {
+					if b.QuestionCard != nil && (b.QuestionCard.SelectedOption == nil || strings.TrimSpace(*b.QuestionCard.SelectedOption) == "") {
 						opt := option
 						b.QuestionCard.SelectedOption = &opt
+						okFound = true
+					}
+					replyQuote = &proto.BotReplyQuote{
+						BubbleID:   b.ID,
+						SenderName: resolveBotBubbleSenderName(b, c, botByID),
+						Excerpt:    buildReplyQuoteExcerptFromBubble(b),
 					}
 					return b
 				})
+				if !okFound {
+					return proto.DeltaPatch{}
+				}
 				if c.RunState == "QUESTION_PENDING" {
 					c.RunState = "IDLE"
+					clearBotLiveExpression(&c)
 				}
+				c.MessageSeq++
 				store.ClearBotConvUnread(&c, foundTopicID, foundSideID, false)
+				c.MessageSeq++
 				d.BotConversations[i] = c
-				okFound = true
-				return proto.DeltaPatch{BotConv: &c}
+				botDelta := syncBotContactsForConv(d, c)
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}
 	})
 	if okFound && strings.TrimSpace(option) != "" {
+		cleanOpt := strings.TrimSpace(option)
+		replyText := "我确认选择：「" + cleanOpt + "」，请按此方案继续推进。"
+		if isProactiveNegativeReplyCue(cleanOpt) {
+			replyText = "我选择：「" + cleanOpt + "」。"
+		}
 		e.SendBotMessage(context.Background(), BotSendParams{
 			ConversationID: convID,
+			pinnedScope:    true,
 			TopicID:        foundTopicID,
 			SideChatID:     foundSideID,
-			Text:           "我确认选择：「" + strings.TrimSpace(option) + "」，请按此方案继续推进。",
+			Text:           replyText,
+			ReplyQuote:     replyQuote,
 		})
 	}
 	return okFound
 }
 
 func (e *Engine) ResolveTakeover(convID, bubbleID string) bool {
-	return e.ResolveTakeoverWithOptions(convID, bubbleID, false)
+	return e.ResolveTakeoverWithHandoff(convID, bubbleID, false, "")
 }
 
 func (e *Engine) ResolveTakeoverWithOptions(convID, bubbleID string, keepStream bool) bool {
+	return e.ResolveTakeoverWithHandoff(convID, bubbleID, keepStream, "")
+}
+
+func (e *Engine) storePendingTakeoverHandoff(convID, rawSecret string) string {
+	val := strings.TrimSpace(rawSecret)
+	if convID == "" || val == "" || e.store == nil {
+		return ""
+	}
+	if len(val) > 64*1024 {
+		val = val[:64*1024]
+	}
+	baseDir := strings.TrimSpace(e.store.DataDir())
+	if baseDir == "" {
+		baseDir = os.TempDir()
+	}
+	handoffDir := filepath.Join(baseDir, "handoff")
+	if err := os.MkdirAll(handoffDir, 0o700); err != nil {
+		return ""
+	}
+	fpath := filepath.Join(handoffDir, e.store.NextID("tk_handoff")+".secret")
+	if err := os.WriteFile(fpath, []byte(val), 0o600); err != nil {
+		return ""
+	}
+	now := time.Now()
+	var stalePaths []string
+	e.browserMu.Lock()
+	if e.pendingHandoffFiles == nil {
+		e.pendingHandoffFiles = make(map[string]pendingTakeoverHandoff)
+	}
+	if prev, ok := e.pendingHandoffFiles[convID]; ok && prev.filePath != "" {
+		stalePaths = append(stalePaths, prev.filePath)
+	}
+	for k, item := range e.pendingHandoffFiles {
+		if now.Sub(item.createdAt) > 15*time.Minute {
+			if item.filePath != "" {
+				stalePaths = append(stalePaths, item.filePath)
+			}
+			delete(e.pendingHandoffFiles, k)
+		}
+	}
+	e.pendingHandoffFiles[convID] = pendingTakeoverHandoff{
+		filePath:  fpath,
+		createdAt: now,
+	}
+	e.browserMu.Unlock()
+	for _, p := range stalePaths {
+		_ = os.Remove(p)
+	}
+	return fpath
+}
+
+func (e *Engine) consumePendingTakeoverHandoff(convID string) string {
+	if convID == "" {
+		return ""
+	}
+	e.browserMu.Lock()
+	item, ok := e.pendingHandoffFiles[convID]
+	if ok {
+		delete(e.pendingHandoffFiles, convID)
+	}
+	e.browserMu.Unlock()
+	if !ok || item.filePath == "" {
+		return ""
+	}
+	if time.Since(item.createdAt) > 15*time.Minute {
+		_ = os.Remove(item.filePath)
+		return ""
+	}
+	return item.filePath
+}
+
+func (e *Engine) ResolveTakeoverWithHandoff(convID, bubbleID string, keepStream bool, handoffValue string) bool {
 	var okFound bool
 	var cardTitle string
 	var browserSessionID string
@@ -3105,9 +3430,13 @@ func (e *Engine) ResolveTakeoverWithOptions(convID, bubbleID string, keepStream 
 				}
 				if okFound {
 					c.RunState = "IDLE"
+					clearBotLiveExpression(&c)
+					c.MessageSeq++
 					store.ClearBotConvUnread(&c, foundTopicID, foundSideID, false)
+					c.MessageSeq++
 					d.BotConversations[i] = c
-					return proto.DeltaPatch{BotConv: &c}
+					botDelta := syncBotContactsForConv(d, c)
+					return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 				}
 			}
 		}
@@ -3139,7 +3468,11 @@ func (e *Engine) ResolveTakeoverWithOptions(convID, bubbleID string, keepStream 
 				}
 			}
 		}
+		handoffFile := e.storePendingTakeoverHandoff(convID, handoffValue)
 		note := "我已接管并完成人工确认"
+		if handoffFile != "" {
+			note = "我已在本机浏览器完成确认并安全回传凭证"
+		}
 		if cardTitle != "" {
 			note += "（" + cardTitle + "）"
 		}
@@ -3148,6 +3481,7 @@ func (e *Engine) ResolveTakeoverWithOptions(convID, bubbleID string, keepStream 
 		}
 		e.SendBotMessage(context.Background(), BotSendParams{
 			ConversationID: convID,
+			pinnedScope:    true,
 			TopicID:        foundTopicID,
 			SideChatID:     foundSideID,
 			Text:           note + "，请继续执行后续步骤。",
@@ -3163,38 +3497,107 @@ func (e *Engine) StopBrowserTaskForConversation(convID, bubbleID string) bool {
 	}
 	e.mu.Lock()
 	cancelFn := e.botCancels[convID]
+	scope, hasScope := e.activeBotScopes[convID]
+	delete(e.botCancels, convID)
+	delete(e.activeBotRuns, convID)
+	delete(e.activeBotScopes, convID)
+	var apprChans []chan bool
+	if hasScope {
+		for bid := range scope.approvalBubbleIDs {
+			if ch, hasW := e.approvalWaiters[bid]; hasW {
+				apprChans = append(apprChans, ch)
+				delete(e.approvalWaiters, bid)
+			}
+		}
+	}
 	e.mu.Unlock()
+	for _, apprCh := range apprChans {
+		select {
+		case apprCh <- false:
+		default:
+		}
+	}
 	if cancelFn != nil {
 		cancelFn()
 	}
-	if strings.TrimSpace(bubbleID) != "" {
-		return e.DismissTakeover(convID, bubbleID)
-	}
+
 	var updated bool
+	var stopSessions []string
+	seenSess := map[string]bool{}
+	addStopSess := func(sid string) {
+		sid = strings.TrimSpace(sid)
+		if sid != "" && !seenSess[sid] {
+			seenSess[sid] = true
+			stopSessions = append(stopSessions, sid)
+		}
+	}
+	cleanBubbleID := strings.TrimSpace(bubbleID)
 	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				c := d.BotConversations[i]
-				for mi := range c.Messages {
-					if c.Messages[mi].TakeoverCard != nil && c.Messages[mi].TakeoverCard.Kind == "BROWSER" && !c.Messages[mi].TakeoverCard.IsResolved {
-						c.Messages[mi].TakeoverCard.IsResolved = true
-						c.Messages[mi].TakeoverCard.PreviewBase64 = ""
-						updated = true
+				var foundTopicID, foundSideID *string
+				resolveTakeoverCard := func(b *proto.BotChatBubble, matchAnyBrowser bool) {
+					if b.TakeoverCard == nil || b.TakeoverCard.IsResolved {
+						return
+					}
+					isBrowser := b.TakeoverCard.SessionID != "" || b.TakeoverCard.Kind == "BROWSER" || b.TakeoverCard.PageURL != ""
+					if matchAnyBrowser && !isBrowser {
+						return
+					}
+					b.TakeoverCard.IsResolved = true
+					b.TakeoverCard.PreviewBase64 = ""
+					if isBrowser {
+						sid := b.TakeoverCard.SessionID
+						if sid == "" {
+							sid = c.BotID
+						}
+						addStopSess(sid)
+					}
+					updated = true
+				}
+				if cleanBubbleID != "" {
+					c, foundTopicID, foundSideID = mapAllBotBubbles(c, cleanBubbleID, func(b proto.BotChatBubble) proto.BotChatBubble {
+						resolveTakeoverCard(&b, false)
+						return b
+					})
+				} else {
+					for mi := range c.Messages {
+						resolveTakeoverCard(&c.Messages[mi], true)
+					}
+					for ti := range c.Topics {
+						for mi := range c.Topics[ti].Messages {
+							resolveTakeoverCard(&c.Topics[ti].Messages[mi], true)
+						}
+					}
+					for si := range c.SideChats {
+						for mi := range c.SideChats[si].Messages {
+							resolveTakeoverCard(&c.SideChats[si].Messages[mi], true)
+						}
 					}
 				}
-				if c.RunState == "TAKEOVER_REQUIRED" || c.RunState == "RUNNING" {
+				if settleInterruptedBotBubbles(&c, "", true, "已停止") {
+					updated = true
+				}
+				if c.RunState == "TAKEOVER_REQUIRED" || c.RunState == "RUNNING" || c.RunState == "APPROVAL_PAUSED" {
 					c.RunState = "IDLE"
 					clearBotLiveExpression(&c)
 					updated = true
 				}
 				if updated {
+					c.MessageSeq++
+					store.ClearBotConvUnread(&c, foundTopicID, foundSideID, false)
 					d.BotConversations[i] = c
-					return proto.DeltaPatch{BotConv: &c}
+					botDelta := syncBotContactsForConv(d, c)
+					return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 				}
 			}
 		}
 		return proto.DeltaPatch{}
 	})
+	for _, sid := range stopSessions {
+		e.StopBrowserScreencastForSession(sid)
+	}
 	return updated
 }
 
@@ -3208,8 +3611,11 @@ func (e *Engine) DismissTakeover(convID, bubbleID string) bool {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				c := d.BotConversations[i]
-				c, _, _ = mapAllBotBubbles(c, bubbleID, func(b proto.BotChatBubble) proto.BotChatBubble {
+				var foundTopicID, foundSideID *string
+				var matchedCard bool
+				c, foundTopicID, foundSideID = mapAllBotBubbles(c, bubbleID, func(b proto.BotChatBubble) proto.BotChatBubble {
 					if b.TakeoverCard != nil {
+						matchedCard = true
 						b.TakeoverCard.IsResolved = true
 						b.TakeoverCard.PreviewBase64 = ""
 						if b.TakeoverCard.SessionID != "" || b.TakeoverCard.Kind == "BROWSER" || b.TakeoverCard.PageURL != "" {
@@ -3219,16 +3625,22 @@ func (e *Engine) DismissTakeover(convID, bubbleID string) bool {
 					}
 					return b
 				})
+				if !matchedCard && c.RunState != "TAKEOVER_REQUIRED" {
+					return proto.DeltaPatch{}
+				}
 				if isBrowserCard && browserSessionID == "" {
 					browserSessionID = c.BotID
 				}
 				if c.RunState == "TAKEOVER_REQUIRED" {
 					c.RunState = "IDLE"
+					clearBotLiveExpression(&c)
 				}
-				store.ClearBotConvUnread(&c, nil, nil, false)
+				c.MessageSeq++
+				store.ClearBotConvUnread(&c, foundTopicID, foundSideID, false)
 				d.BotConversations[i] = c
+				botDelta := syncBotContactsForConv(d, c)
 				okFound = true
-				return proto.DeltaPatch{BotConv: &c}
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}
@@ -3256,14 +3668,18 @@ func (e *Engine) AcceptTicket(convID, ticketID string) bool {
 						found = true
 					}
 				}
+				if !found {
+					return proto.DeltaPatch{}
+				}
 				for _, b := range d.Bots {
 					if b.ID == c.BotID {
 						leadBot = b
 						break
 					}
 				}
+				c.MessageSeq++
 				d.BotConversations[i] = c
-				convSnap = c
+				convSnap = store.CloneBotConv(c)
 				return proto.DeltaPatch{BotConv: &c}
 			}
 		}
@@ -3283,6 +3699,7 @@ func (e *Engine) AcceptTicket(convID, ticketID string) bool {
 		})
 		prov, model, _, _, _ := resolveBotConvEngine(leadBot, convSnap, subs, catalog)
 		res := providers.RunTurn(ctx, providers.TurnRequest{
+			BotID:        leadBot.ID,
 			Provider:     prov,
 			Model:        model,
 			Permission:   "READ_ONLY",
@@ -3297,7 +3714,7 @@ func (e *Engine) AcceptTicket(convID, ticketID string) bool {
 		}
 		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.BotConversations {
-				if d.BotConversations[i].ID == convID {
+				if store.SameBotConversationOwner(d.BotConversations[i], convSnap) {
 					c := d.BotConversations[i]
 					for ti := range c.Tickets {
 						if c.Tickets[ti].ID == ticketID {
@@ -3309,7 +3726,10 @@ func (e *Engine) AcceptTicket(convID, ticketID string) bool {
 						botID := leadBot.ID
 						mod := leadBot.Model
 						tkNowMs := time.Now().UnixMilli()
-						c = appendActiveBotBubble(c, proto.BotChatBubble{
+						if floorMs := store.MaxBotConvBubbleCreatedAtMs(c); floorMs > tkNowMs {
+							tkNowMs = floorMs
+						}
+						c = appendScopedBotBubble(c, nil, nil, proto.BotChatBubble{
 							ID:             e.store.NextID("ba_tk"),
 							IsFromUser:     false,
 							Text:           fmt.Sprintf("**[工单已验收 · %s]**\n\n%s", tk.Title, res.FullText),
@@ -3321,7 +3741,9 @@ func (e *Engine) AcceptTicket(convID, ticketID string) bool {
 						})
 						c.LastTime = "刚刚"
 						c.UpdatedAtMs = tkNowMs
+						c.OrderSeq = e.store.NextBotOrderSeq()
 					}
+					c.MessageSeq++
 					d.BotConversations[i] = c
 					return proto.DeltaPatch{BotConv: &c}
 				}
@@ -3354,7 +3776,8 @@ func (e *Engine) ResolveApproval(convID, bubbleID string, approve bool) bool {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				c := d.BotConversations[i]
-				c, _, _ = mapAllBotBubbles(c, bubbleID, func(b proto.BotChatBubble) proto.BotChatBubble {
+				var foundTopicID, foundSideID *string
+				c, foundTopicID, foundSideID = mapAllBotBubbles(c, bubbleID, func(b proto.BotChatBubble) proto.BotChatBubble {
 					if b.ApprovalCard != nil {
 						b.ApprovalCard.Decision = decision
 					}
@@ -3374,9 +3797,11 @@ func (e *Engine) ResolveApproval(convID, bubbleID string, approve bool) bool {
 					c.RunState = "RUNNING"
 					setBotLiveExpression(&c, "已拒绝该操作，正在继续…", BotExpression{Emoji: "😅", Action: "awkward_sweat", Eye: "chevron_squeeze"})
 				}
-				store.ClearBotConvUnread(&c, nil, nil, false)
+				c.MessageSeq++
+				store.ClearBotConvUnread(&c, foundTopicID, foundSideID, false)
 				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
+				botDelta := syncBotContactsForConv(d, c)
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}
@@ -3394,6 +3819,44 @@ func (e *Engine) ResolveApproval(convID, bubbleID string, approve bool) bool {
 	return !approve
 }
 
+// acquireApprovalGate serializes concurrent approval prompts targeting the same bubbleID
+// (e.g. parallel tool calls or parallel teammate dispatch sharing one assistant bubble) so
+// approvalWaiters[bubbleID] and bubble.ApprovalCard are never silently overwritten.
+func (e *Engine) acquireApprovalGate(ctx context.Context, key string) (func(), bool) {
+	e.mu.Lock()
+	if e.approvalGates == nil {
+		e.approvalGates = make(map[string]*approvalGateEntry)
+	}
+	entry := e.approvalGates[key]
+	if entry == nil {
+		entry = &approvalGateEntry{ch: make(chan struct{}, 1)}
+		e.approvalGates[key] = entry
+	}
+	entry.refs++
+	gateCh := entry.ch
+	e.mu.Unlock()
+
+	releaseRef := func() {
+		e.mu.Lock()
+		entry.refs--
+		if entry.refs <= 0 && e.approvalGates[key] == entry {
+			delete(e.approvalGates, key)
+		}
+		e.mu.Unlock()
+	}
+
+	select {
+	case gateCh <- struct{}{}:
+		return func() {
+			<-gateCh
+			releaseRef()
+		}, true
+	case <-ctx.Done():
+		releaseRef()
+		return nil, false
+	}
+}
+
 // requestBotApproval attaches a live tool-level BotApprovalCard directly to the active bot bubble
 // (ONLY invoked when a Bot is explicitly in APPROVAL mode and requests a mutating tool/command).
 // Users in FULL_ACCESS / AUTO_EDIT never see approval interruptions.
@@ -3405,6 +3868,14 @@ func (e *Engine) requestBotApproval(
 	r providers.PermissionRequest,
 ) bool {
 	if convID == "" || bubbleID == "" {
+		return false
+	}
+	releaseGate, ok := e.acquireApprovalGate(ctx, bubbleID)
+	if !ok {
+		return false
+	}
+	defer releaseGate()
+	if ctx.Err() != nil {
 		return false
 	}
 	cardID := e.store.NextID("bappr")
@@ -3510,9 +3981,12 @@ func (e *Engine) requestBotApproval(
 				if notifyConvName == "" {
 					notifyConvName = notifySenderName
 				}
+				c.MessageSeq++
 				store.BumpBotConvUnread(&c, topicID, sideID)
+				c.MessageSeq++
 				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
+				botDelta := syncBotContactsForConv(d, c)
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}
@@ -3572,6 +4046,7 @@ func (e *Engine) requestBotApproval(
 					}
 					return b
 				})
+				c.MessageSeq++
 				d.BotConversations[i] = c
 				return proto.DeltaPatch{BotConv: &c}
 			}
@@ -3588,6 +4063,11 @@ func (e *Engine) ResolveBotToolContext(botID, convID, workdirOverride, permOverr
 
 // ResolveBotToolContextWithMeta resolves and clamps CLI MCP Bot tool context against server-stored permissions.
 func (e *Engine) ResolveBotToolContextWithMeta(botID, convID, workdirOverride, permOverride, bubbleID string, depth int) (BotToolContext, error) {
+	return e.ResolveBotToolContextWithAllowed(botID, convID, workdirOverride, permOverride, bubbleID, depth, nil)
+}
+
+// ResolveBotToolContextWithAllowed resolves CLI MCP Bot tool context with an optional allowed-tools whitelist (e.g. Proactive Scout).
+func (e *Engine) ResolveBotToolContextWithAllowed(botID, convID, workdirOverride, permOverride, bubbleID string, depth int, allowedTools []string) (BotToolContext, error) {
 	snap := e.store.Snapshot()
 	var bot proto.BotContact
 	for _, b := range snap.Bots {
@@ -3606,6 +4086,11 @@ func (e *Engine) ResolveBotToolContextWithMeta(botID, convID, workdirOverride, p
 			break
 		}
 	}
+	// A delegated teammate intentionally operates in the caller's conversation.
+	// A root MCP binding must belong to the Bot that created it.
+	if convID != "" && (conv.ID == "" || (depth <= 0 && !strings.EqualFold(strings.TrimSpace(conv.Kind), "GROUP") && conv.BotID != bot.ID)) {
+		return BotToolContext{}, fmt.Errorf("Bot 会话不存在或归属不匹配")
+	}
 	botDefaultWD := gitops.EnsureDirectoryExists(bot.WorkspacePath)
 	wd := strings.TrimSpace(workdirOverride)
 	if wd == "" {
@@ -3615,14 +4100,14 @@ func (e *Engine) ResolveBotToolContextWithMeta(botID, convID, workdirOverride, p
 	}
 	// Compute server-authoritative permission ceiling for this Bot/Conversation; never allow
 	// a CLI MCP request parameter to escalate above the configured permission!
-	configuredPerm := strings.TrimSpace(bot.Permission)
+	configuredPerm := normalizeBotPermission(bot.Permission)
 	if !strings.EqualFold(strings.TrimSpace(conv.Kind), "GROUP") && conv.SessionPermissionOverride != nil && strings.TrimSpace(*conv.SessionPermissionOverride) != "" {
-		configuredPerm = strings.TrimSpace(*conv.SessionPermissionOverride)
+		configuredPerm = normalizeBotPermission(*conv.SessionPermissionOverride)
 	}
 	if configuredPerm == "" {
 		configuredPerm = "AUTO_EDIT"
 	}
-	reqPerm := strings.TrimSpace(permOverride)
+	reqPerm := normalizeBotPermission(permOverride)
 	perm := configuredPerm
 	if reqPerm != "" {
 		perm = clampPermissionCeiling(reqPerm, configuredPerm)
@@ -3631,32 +4116,56 @@ func (e *Engine) ResolveBotToolContextWithMeta(botID, convID, workdirOverride, p
 		depth = 0
 	}
 	var topicID, sideID *string
+	effectiveBubbleID := strings.TrimSpace(bubbleID)
 	if conv.ID != "" {
+		var liveScopeBubbleID string
 		e.mu.Lock()
-		if sc, ok := e.activeBotScopes[conv.ID]; ok {
+		if sc, ok := e.activeBotScopes[conv.ID]; ok && bubbleID != "" {
 			topicID = cloneStrPtrLocal(sc.topicID)
 			sideID = cloneStrPtrLocal(sc.sideChatID)
+			if sc.activeBubbleIDs != nil && bot.ID != "" {
+				liveScopeBubbleID = sc.activeBubbleIDs[bot.ID]
+			}
+			if liveScopeBubbleID == "" {
+				liveScopeBubbleID = sc.primaryBubbleID
+			}
+		} else if bubbleID != "" {
+			topicID = cloneStrPtrLocal(conv.ActiveTopicID)
+			sideID = cloneStrPtrLocal(conv.ActiveSideChatID)
 		}
 		e.mu.Unlock()
-		if topicID == nil {
-			topicID = cloneStrPtrLocal(conv.ActiveTopicID)
+		if liveScopeBubbleID != "" && effectiveBubbleID != liveScopeBubbleID &&
+			(effectiveBubbleID == "" || !convBubbleIsReplying(conv, topicID, sideID, effectiveBubbleID)) {
+			effectiveBubbleID = liveScopeBubbleID
 		}
-		if sideID == nil {
-			sideID = cloneStrPtrLocal(conv.ActiveSideChatID)
+	}
+	var cleanAllowed []string
+	for _, raw := range allowedTools {
+		if name := strings.TrimSpace(raw); name != "" {
+			cleanAllowed = append(cleanAllowed, name)
 		}
 	}
 	return BotToolContext{
-		Bot:        bot,
-		Conv:       conv,
-		TopicID:    topicID,
-		SideChatID: sideID,
-		BubbleID:   strings.TrimSpace(bubbleID),
-		Workdir:    wd,
-		Permission: perm,
-		Plugins:    snap.Plugins,
-		Depth:      depth,
-		ViaMCP:     true,
+		Bot:          bot,
+		Conv:         conv,
+		TopicID:      topicID,
+		SideChatID:   sideID,
+		BubbleID:     effectiveBubbleID,
+		Workdir:      wd,
+		Permission:   perm,
+		Plugins:      snap.Plugins,
+		Depth:        depth,
+		ViaMCP:       true,
+		AllowedTools: cleanAllowed,
 	}, nil
+}
+
+func convBubbleIsReplying(conv proto.BotConversation, topicID, sideID *string, bubbleID string) bool {
+	if bubbleID == "" {
+		return false
+	}
+	b := findScopedBotBubblePtr(&conv, topicID, sideID, bubbleID)
+	return b != nil && strings.EqualFold(strings.TrimSpace(b.DeliveryStatus), "REPLYING")
 }
 
 func (e *Engine) isActiveBotRun(convID, runID string) bool {
@@ -3725,17 +4234,22 @@ func (e *Engine) executeBotTurn(
 	attachments []proto.Attachment,
 	origTopicID *string,
 	origSideID *string,
+	replyQuote *proto.BotReplyQuote,
 ) {
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[orchestrator] PANIC recovered in executeBotTurn(conv=%s): %v\n%s", conv.ID, r, string(debug.Stack()))
 			e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 				for i := range d.BotConversations {
-					if d.BotConversations[i].ID == conv.ID {
-						d.BotConversations[i].RunState = "IDLE"
-						clearBotLiveExpression(&d.BotConversations[i])
-						cp := d.BotConversations[i]
-						return proto.DeltaPatch{BotConv: &cp}
+					if store.SameBotConversationOwner(d.BotConversations[i], conv) {
+						c := d.BotConversations[i]
+						c.RunState = "IDLE"
+						clearBotLiveExpression(&c)
+						settleInterruptedBotBubbles(&c, "", true, "执行异常中断")
+						c.MessageSeq++
+						d.BotConversations[i] = c
+						botDelta := syncBotContactsForConv(d, c)
+						return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 					}
 				}
 				return proto.DeltaPatch{}
@@ -3751,8 +4265,14 @@ func (e *Engine) executeBotTurn(
 		e.mu.Unlock()
 	}()
 
+	handoffSecretPath := e.consumePendingTakeoverHandoff(conv.ID)
+	if handoffSecretPath != "" {
+		defer func() { _ = os.Remove(handoffSecretPath) }()
+		prompt = prompt + "\n\n[系统安全凭证交接：用户已通过端到端加密通道从本机浏览器回传本次授权/登录所需的密钥、回调链接或凭证，内容已保存在本机只读临时文件 `" + handoffSecretPath + "` 中（当前回合结束后自动销毁）。请直接通过文件读取或命令行工具读取该文件完成后续配置与验证，严禁在回复正文中明文打印完整密钥。]"
+	}
+
 	if strings.EqualFold(strings.TrimSpace(conv.Kind), "GROUP") {
-		e.executeGroupTurn(ctx, runID, conv, members, prompt, uID, attachments, origTopicID, origSideID)
+		e.executeGroupTurn(ctx, runID, conv, members, prompt, uID, attachments, origTopicID, origSideID, replyQuote)
 		return
 	}
 
@@ -3826,13 +4346,32 @@ func (e *Engine) executeBotTurn(
 		Plugins:    snapNow.Plugins,
 		Depth:      0,
 	}
+	botByID := make(map[string]proto.BotContact, len(snapNow.Bots))
+	for _, bt := range snapNow.Bots {
+		botByID[bt.ID] = bt
+	}
+	rawScope := scopedBubbles(conv, origTopicID, origSideID)
+	effectiveQuote := replyQuote
+	userTurnText := prompt
+	if uID != "" {
+		if uBub, ok := findBotBubbleInConv(conv, rawScope, uID); ok {
+			if effectiveQuote == nil && uBub.ReplyQuote != nil {
+				effectiveQuote = uBub.ReplyQuote
+			}
+			if strings.TrimSpace(uBub.Text) != "" {
+				userTurnText = uBub.Text
+			}
+		}
+	}
+	turnPrompt := formatPromptWithReplyQuote(userTurnText, effectiveQuote, conv, rawScope, botByID)
+
 	customTools, toolNames := e.BuildBotToolSpecs(toolCtx)
 	authPeers := e.ListAuthorizedTeammates(leadBot, snapNow)
 	teammateCards := e.BuildTeammateCapabilityCards(leadBot, snapNow)
 	var routingHint *RoutingRecommendation
 	var teamIntelBrief string
 	if strings.EqualFold(strings.TrimSpace(leadBot.RoleKind), "DISPATCHER") || conv.Kind == "DISPATCHER" {
-		rec := e.RecommendTeammatesForTaskWithCards(leadBot, prompt, snapNow, teammateCards)
+		rec := e.RecommendTeammatesForTaskWithCards(leadBot, turnPrompt, snapNow, teammateCards)
 		routingHint = &rec
 		if !inSideChat {
 			teamIntelBrief = e.BuildTeamIntelBrief(leadBot, snapNow, 1400)
@@ -3841,9 +4380,9 @@ func (e *Engine) executeBotTurn(
 	memEnabled := e.isPluginEnabled(snapNow.Plugins, "pl_memory")
 	var recalled []string
 	if !inSideChat && memEnabled {
-		recalled = e.RecallRelevantArchiveMemories(leadBot.ID, prompt, 5)
+		recalled = e.RecallRelevantArchiveMemories(leadBot.ID, turnPrompt, 5)
 	}
-	matchedSkills := e.MatchRelevantSkills(leadBot.ID, prompt, 2)
+	matchedSkills := e.MatchRelevantSkills(leadBot.ID, turnPrompt, 2)
 	sysPrompt := BuildBotSystemContext(BotPromptContext{
 		Bot:                  leadBot,
 		Conv:                 conv,
@@ -3860,6 +4399,7 @@ func (e *Engine) executeBotTurn(
 		UserProfileMD:        e.ReadUserProfileMD(),
 		RecalledMemories:     recalled,
 		TeamIntelBrief:       teamIntelBrief,
+		BackgroundReport:     isBotScheduledPrompt(prompt),
 		MatchedSkills:        matchedSkills,
 		AvailableToolNames:   toolNames,
 		EnabledModelsSummary: formatCompactEnabledModelsSummary(e.ListOrchestratorModels()),
@@ -3875,8 +4415,11 @@ func (e *Engine) executeBotTurn(
 	engPtr := &model
 
 	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
+		if !e.isActiveBotRun(conv.ID, runID) {
+			return proto.DeltaPatch{}
+		}
 		for i := range d.BotConversations {
-			if d.BotConversations[i].ID == conv.ID {
+			if store.SameBotConversationOwner(d.BotConversations[i], conv) {
 				c := d.BotConversations[i]
 				c.RunState = "RUNNING"
 				if c.LiveStatusText == "" {
@@ -3905,15 +4448,18 @@ func (e *Engine) executeBotTurn(
 						CreatedAtMs:    time.Now().UnixMilli(),
 					})
 				}
+				c.MessageSeq++
 				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
+				botDelta := syncBotContactsForConv(d, c)
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}
 	})
 
-	coal := newBotDeltaCoalescer(e.store, conv.ID, origTopicID, origSideID, bID)
-	thinkCoal := newBotThinkingCoalescer(e.store, conv.ID, origTopicID, origSideID, bID)
+	isActive := func() bool { return e.isActiveBotRun(conv.ID, runID) }
+	coal := newBotDeltaCoalescer(e.store, conv.ID, origTopicID, origSideID, bID, isActive)
+	thinkCoal := newBotThinkingCoalescer(e.store, conv.ID, origTopicID, origSideID, bID, isActive)
 	exprTracker := newBotStreamExpressionTracker()
 	var stepsMu sync.Mutex
 	var steps []proto.BotProcessStep
@@ -3958,19 +4504,24 @@ func (e *Engine) executeBotTurn(
 		longWaitTimer.Stop()
 	}()
 
-	historyMsgs := buildBotTurnHistoryMessages(scopedBubbles(conv, origTopicID, origSideID))
+	historyMsgs := buildBotTurnHistoryMessagesInConv(conv, rawScope, botByID)
+	modelPrompt := turnPrompt
+	if activeProviderSessionID != "" {
+		modelPrompt = formatResumedCLIOutOfBandContext(turnPrompt, effectiveQuote, conv, rawScope, uID, bID, leadBot, botByID)
+	}
 	botMCP := e.miloBotMCPConfigWithScope(leadBot, conv, workdir, perm, bID, 0)
 	extMCP := e.externalMCPServersIfEnabled(snapNow.Plugins)
 	var botAttsMu sync.Mutex
 	var botTurnAttachments []proto.Attachment
 	res := providers.RunTurn(ctx, providers.TurnRequest{
+		BotID:              leadBot.ID,
 		Provider:           prov,
 		Model:              model,
 		ReasoningEffort:    eff,
 		Permission:         perm,
 		FastMode:           fast,
 		SystemPrompt:       sysPrompt,
-		Prompt:             prompt,
+		Prompt:             modelPrompt,
 		Messages:           historyMsgs,
 		Workdir:            workdir,
 		UploadsDir:         e.store.UploadsDir(),
@@ -3990,12 +4541,18 @@ func (e *Engine) executeBotTurn(
 			}
 		},
 		OnAttachment: func(att proto.Attachment) {
+			if !e.isActiveBotRun(conv.ID, runID) {
+				return
+			}
 			botAttsMu.Lock()
 			botTurnAttachments = providers.DeduplicateAttachments(botTurnAttachments, att)
 			botAttsMu.Unlock()
 			emitBotBubbleAttachment(e.store, conv.ID, origTopicID, origSideID, bID, att)
 		},
 		OnTextDelta: func(delta string) {
+			if !e.isActiveBotRun(conv.ID, runID) {
+				return
+			}
 			cleanDelta, newExpr := exprTracker.ProcessChunk(delta)
 			if cleanDelta != "" || newExpr != nil {
 				presenceMu.Lock()
@@ -4023,6 +4580,9 @@ func (e *Engine) executeBotTurn(
 			}
 		},
 		OnThinkingDelta: func(delta string) {
+			if !e.isActiveBotRun(conv.ID, runID) {
+				return
+			}
 			if delta != "" {
 				presenceMu.Lock()
 				shouldEmitThink := (!hasText || inToolPhase) && !hasStepActivity && !thinkingMarked
@@ -4038,6 +4598,9 @@ func (e *Engine) executeBotTurn(
 			thinkCoal.Append(delta)
 		},
 		OnProcessStep: func(st proto.BotProcessStep) {
+			if !e.isActiveBotRun(conv.ID, runID) {
+				return
+			}
 			stepsMu.Lock()
 			steps = providers.UpsertProcessStep(steps, st)
 			stepsMu.Unlock()
@@ -4061,7 +4624,7 @@ func (e *Engine) executeBotTurn(
 		OnSessionBound: func(psid string) {
 			e.store.UpdateNoEmit(func(d *store.DiskState) {
 				for i := range d.BotConversations {
-					if d.BotConversations[i].ID == conv.ID {
+					if store.SameBotConversationOwner(d.BotConversations[i], conv) {
 						if inSideChat {
 							for si := range d.BotConversations[i].SideChats {
 								if d.BotConversations[i].SideChats[si].ID == activeSideID {
@@ -4097,13 +4660,15 @@ func (e *Engine) executeBotTurn(
 
 	rawFinal := res.FullText
 	status := "REPLIED"
-	if res.Error != nil && rawFinal == "" {
-		status = "FAILED"
+	if res.Error != nil {
 		if ctx.Err() != nil {
 			status = "INTERRUPTED"
-			rawFinal = "_（已中断生成）_"
+			if strings.TrimSpace(rawFinal) == "" {
+				rawFinal = "_（已中断生成）_"
+			}
 		} else {
-			rawFinal = fmt.Sprintf("执行失败：%v", res.Error)
+			status = "FAILED"
+			rawFinal = formatTurnStreamFailure(rawFinal, res.Error, "执行失败：")
 		}
 	}
 
@@ -4113,7 +4678,7 @@ func (e *Engine) executeBotTurn(
 	finalBotAttachments := providers.DeduplicateAttachments(botTurnAttachments, res.Attachments...)
 	finalBotAttachments = providers.DeduplicateAttachments(finalBotAttachments, botMdAtts...)
 	botAttsMu.Unlock()
-	if pendingTk := e.consumePendingBrowserTakeover(leadBot.ID); pendingTk != nil {
+	if pendingTk := e.consumePendingBrowserTakeoverForScope(leadBot.ID, conv.ID, bID); pendingTk != nil {
 		if tCard == nil {
 			tCard = pendingTk
 		} else if tCard.PreviewBase64 == "" {
@@ -4175,10 +4740,23 @@ func (e *Engine) executeBotTurn(
 	nowDoneMs := time.Now().UnixMilli()
 	shouldNotifyUnread := nextRunState == "TAKEOVER_REQUIRED" ||
 		(status == "REPLIED" && (strings.TrimSpace(finalText) != "" || len(finalBotAttachments) > 0))
-	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
+	replyRemoved := false
+	published := e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
+		if !e.isActiveBotRun(conv.ID, runID) {
+			return proto.DeltaPatch{}
+		}
 		for i := range d.BotConversations {
-			if d.BotConversations[i].ID == conv.ID {
+			if store.SameBotConversationOwner(d.BotConversations[i], conv) {
 				c := d.BotConversations[i]
+				if !containsScopedBubble(c, origTopicID, origSideID, bID) {
+					// The original side chat or bubble was removed during inference.
+					// Release the run without publishing an unread or notification.
+					replyRemoved = true
+					c.RunState = "IDLE"
+					clearBotLiveExpression(&c)
+					d.BotConversations[i] = c
+					return proto.DeltaPatch{BotConv: &c}
+				}
 				c.RunState = nextRunState
 				if nextRunState == "IDLE" {
 					clearBotLiveExpression(&c)
@@ -4186,14 +4764,18 @@ func (e *Engine) executeBotTurn(
 					setBotLiveExpression(&c, nextLiveStatus, nextLiveExpr)
 				}
 				c.LastTime = "刚刚"
-				c.UpdatedAtMs = nowDoneMs
+				finalBubbleMs := nowDoneMs
+				if floorMs := store.MaxBotConvBubbleCreatedAtMs(c); floorMs > finalBubbleMs {
+					finalBubbleMs = floorMs
+				}
+				c.UpdatedAtMs = finalBubbleMs
 				c = mapScopedBotBubbles(c, origTopicID, origSideID, func(b proto.BotChatBubble) proto.BotChatBubble {
 					if b.ID == bID {
 						b.Text = finalText
 						b.DeliveryStatus = status
 						b.ActivityLabel = ""
-						if nowDoneMs > b.CreatedAtMs {
-							b.CreatedAtMs = nowDoneMs
+						if finalBubbleMs > b.CreatedAtMs {
+							b.CreatedAtMs = finalBubbleMs
 						}
 						if strings.TrimSpace(res.ThinkingText) != "" {
 							b.ThinkingText = res.ThinkingText
@@ -4203,7 +4785,13 @@ func (e *Engine) executeBotTurn(
 							b.EngineBadge = &mUsed
 						}
 						if len(finalSteps) > 0 {
-							b.ProcessSteps = finalSteps
+							mergedSteps := append([]proto.BotProcessStep(nil), b.ProcessSteps...)
+							for _, st := range finalSteps {
+								mergedSteps = providers.UpsertProcessStep(mergedSteps, st)
+							}
+							b.ProcessSteps = settleRunningSteps(mergedSteps, ctx.Err() != nil)
+						} else if len(b.ProcessSteps) > 0 {
+							b.ProcessSteps = settleRunningSteps(b.ProcessSteps, ctx.Err() != nil)
 						}
 						if len(finalBotAttachments) > 0 {
 							b.Attachments = providers.DeduplicateAttachments(b.Attachments, finalBotAttachments...)
@@ -4231,15 +4819,24 @@ func (e *Engine) executeBotTurn(
 				if shouldNotifyUnread {
 					store.BumpBotConvUnread(&c, origTopicID, origSideID)
 				}
+				c.MessageSeq++
 				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
+				botDelta := syncBotContactsForConv(d, c)
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}
 	})
 
+	if published.BotConv == nil {
+		return
+	}
+	if replyRemoved {
+		e.DrainNextQueuedPrompt(conv.ID)
+		return
+	}
 	// Async semantic LLM memory reflection into MEMORY.md + USER.md (never from Side Chats!)
-	if !inSideChat && leadBot.AutoUpdateMemory && e.isPluginEnabled(snapNow.Plugins, "pl_memory") && status == "REPLIED" && strings.TrimSpace(prompt) != "" {
+	if !inSideChat && !isBotScheduledPrompt(prompt) && leadBot.AutoUpdateMemory && e.isPluginEnabled(snapNow.Plugins, "pl_memory") && status == "REPLIED" && strings.TrimSpace(prompt) != "" {
 		go e.reflectBotTurn(leadBot.ID, prompt, finalText)
 	}
 
@@ -4297,6 +4894,7 @@ func (e *Engine) executeGroupTurn(
 	attachments []proto.Attachment,
 	origTopicID *string,
 	origSideID *string,
+	replyQuote *proto.BotReplyQuote,
 ) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -4304,10 +4902,14 @@ func (e *Engine) executeGroupTurn(
 			e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 				for i := range d.BotConversations {
 					if d.BotConversations[i].ID == conv.ID {
-						d.BotConversations[i].RunState = "IDLE"
-						clearBotLiveExpression(&d.BotConversations[i])
-						cp := d.BotConversations[i]
-						return proto.DeltaPatch{BotConv: &cp}
+						c := d.BotConversations[i]
+						c.RunState = "IDLE"
+						clearBotLiveExpression(&c)
+						settleInterruptedBotBubbles(&c, "", true, "执行异常中断")
+						c.MessageSeq++
+						d.BotConversations[i] = c
+						botDelta := syncBotContactsForConv(d, c)
+						return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 					}
 				}
 				return proto.DeltaPatch{}
@@ -4318,10 +4920,14 @@ func (e *Engine) executeGroupTurn(
 		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			for i := range d.BotConversations {
 				if d.BotConversations[i].ID == conv.ID {
-					d.BotConversations[i].RunState = "IDLE"
-					d.BotConversations[i].LiveStatusText = ""
-					cp := d.BotConversations[i]
-					return proto.DeltaPatch{BotConv: &cp}
+					c := d.BotConversations[i]
+					c.RunState = "IDLE"
+					clearBotLiveExpression(&c)
+					c.MessageSeq++
+					d.BotConversations[i] = c
+					botDelta := syncBotContactsForConv(d, c)
+					cp := store.CloneBotConv(c)
+					return proto.DeltaPatch{Bot: botDelta, BotConv: &cp}
 				}
 			}
 			return proto.DeltaPatch{}
@@ -4330,9 +4936,12 @@ func (e *Engine) executeGroupTurn(
 		return
 	}
 	mentionAll := strings.Contains(prompt, "@全体")
+	lowerPrompt := strings.ToLower(prompt)
 	var mentioned []proto.BotContact
 	for _, m := range members {
-		if mentionAll || strings.Contains(prompt, "@"+m.Name) || strings.Contains(strings.ToLower(prompt), strings.ToLower(m.Handle)) {
+		nameHit := strings.TrimSpace(m.Name) != "" && strings.Contains(prompt, "@"+strings.TrimSpace(m.Name))
+		handleHit := matchesBotHandleMention(lowerPrompt, m.Handle)
+		if mentionAll || nameHit || handleHit {
 			mentioned = append(mentioned, m)
 		}
 	}
@@ -4344,10 +4953,14 @@ func (e *Engine) executeGroupTurn(
 			e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 				for i := range d.BotConversations {
 					if d.BotConversations[i].ID == conv.ID {
-						d.BotConversations[i].RunState = "IDLE"
-						clearBotLiveExpression(&d.BotConversations[i])
-						cp := d.BotConversations[i]
-						return proto.DeltaPatch{BotConv: &cp}
+						c := d.BotConversations[i]
+						c.RunState = "IDLE"
+						clearBotLiveExpression(&c)
+						c.MessageSeq++
+						d.BotConversations[i] = c
+						botDelta := syncBotContactsForConv(d, c)
+						cp := store.CloneBotConv(c)
+						return proto.DeltaPatch{Bot: botDelta, BotConv: &cp}
 					}
 				}
 				return proto.DeltaPatch{}
@@ -4384,18 +4997,33 @@ func (e *Engine) executeGroupTurn(
 	}
 	memEnabled := e.isPluginEnabled(snapNow.Plugins, "pl_memory")
 	scopedRawBubbles := scopedBubbles(conv, origTopicID, origSideID)
+	groupQuote := replyQuote
+	groupUserText := prompt
+	if uID != "" {
+		if uBub, ok := findBotBubbleInConv(conv, scopedRawBubbles, uID); ok {
+			if groupQuote == nil && uBub.ReplyQuote != nil {
+				groupQuote = uBub.ReplyQuote
+			}
+			if strings.TrimSpace(uBub.Text) != "" {
+				groupUserText = uBub.Text
+			}
+		}
+	}
+	turnPrompt := formatPromptWithReplyQuote(groupUserText, groupQuote, conv, scopedRawBubbles, botByID)
 	extMCP := e.externalMCPServersIfEnabled(snapNow.Plugins)
 	modelsSummary := formatCompactEnabledModelsSummary(e.ListOrchestratorModels())
 
 	var groupOutcomeMu sync.Mutex
 	groupHasConclusion := false
 	groupHasTakeover := false
+	groupHasQuestion := false
 	var lastSpeakerBot *proto.BotContact
 	var lastSpeakerBubbleID string
 	var lastSpeakerText string
 	var takeoverSpeakerBot *proto.BotContact
 	var takeoverBubbleID string
 	var takeoverText string
+	isActive := func() bool { return e.isActiveBotRun(conv.ID, runID) }
 
 	runOne := func(m proto.BotContact, pText string) string {
 		if ctx.Err() != nil || !e.isActiveBotRun(conv.ID, runID) {
@@ -4410,6 +5038,16 @@ func (e *Engine) executeGroupTurn(
 		bid := e.store.NextID("ba")
 		mID := m.ID
 		eng := model
+		e.mu.Lock()
+		if sc, ok := e.activeBotScopes[conv.ID]; ok {
+			if sc.activeBubbleIDs == nil {
+				sc.activeBubbleIDs = make(map[string]string)
+			}
+			sc.activeBubbleIDs[mID] = bid
+			sc.primaryBubbleID = bid
+			e.activeBotScopes[conv.ID] = sc
+		}
+		e.mu.Unlock()
 		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 			if !e.isActiveBotRun(conv.ID, runID) {
 				return proto.DeltaPatch{}
@@ -4429,14 +5067,15 @@ func (e *Engine) executeGroupTurn(
 					if conv.DiscussionMode == "ROUNDTABLE" || len(targets) == 1 {
 						setBotLiveExpression(&c, m.Name+" 已读", BotExpression{Emoji: "👀", Action: "perk_up"})
 					}
+					c.MessageSeq++
 					d.BotConversations[i] = c
 					return proto.DeltaPatch{BotConv: &c}
 				}
 			}
 			return proto.DeltaPatch{}
 		})
-		coal := newBotDeltaCoalescer(e.store, conv.ID, origTopicID, origSideID, bid)
-		thinkCoal := newBotThinkingCoalescer(e.store, conv.ID, origTopicID, origSideID, bid)
+		coal := newBotDeltaCoalescer(e.store, conv.ID, origTopicID, origSideID, bid, isActive)
+		thinkCoal := newBotThinkingCoalescer(e.store, conv.ID, origTopicID, origSideID, bid, isActive)
 		memberExprTracker := newBotStreamExpressionTracker()
 		var stepsMu sync.Mutex
 		var steps []proto.BotProcessStep
@@ -4491,11 +5130,12 @@ func (e *Engine) executeGroupTurn(
 			MemoryEnabled:        memEnabled,
 			Now:                  time.Now(),
 		})
-		historyMsgs := buildBotTurnHistoryMessagesForBot(scopedRawBubbles, m.ID, botByID, true)
+		historyMsgs := buildBotTurnHistoryMessagesForBotInConv(conv, scopedRawBubbles, m.ID, botByID, true)
 		var grpAttsMu sync.Mutex
 		var grpTurnAttachments []proto.Attachment
 
 		res := providers.RunTurn(ctx, providers.TurnRequest{
+			BotID:              m.ID,
 			Provider:           prov,
 			Model:              model,
 			ReasoningEffort:    eff,
@@ -4521,12 +5161,18 @@ func (e *Engine) executeGroupTurn(
 				}
 			},
 			OnAttachment: func(att proto.Attachment) {
+				if !e.isActiveBotRun(conv.ID, runID) {
+					return
+				}
 				grpAttsMu.Lock()
 				grpTurnAttachments = providers.DeduplicateAttachments(grpTurnAttachments, att)
 				grpAttsMu.Unlock()
 				emitBotBubbleAttachment(e.store, conv.ID, origTopicID, origSideID, bid, att)
 			},
 			OnTextDelta: func(d string) {
+				if !e.isActiveBotRun(conv.ID, runID) {
+					return
+				}
 				cleanDelta, newExpr := memberExprTracker.ProcessChunk(d)
 				if cleanDelta != "" || newExpr != nil {
 					memberMu.Lock()
@@ -4551,6 +5197,9 @@ func (e *Engine) executeGroupTurn(
 				}
 			},
 			OnThinkingDelta: func(d string) {
+				if !e.isActiveBotRun(conv.ID, runID) {
+					return
+				}
 				if d != "" {
 					memberMu.Lock()
 					shouldMark := (!memberHasText || memberInTool) && !memberThinkMarked
@@ -4566,6 +5215,9 @@ func (e *Engine) executeGroupTurn(
 				thinkCoal.Append(d)
 			},
 			OnProcessStep: func(st proto.BotProcessStep) {
+				if !e.isActiveBotRun(conv.ID, runID) {
+					return
+				}
 				stepsMu.Lock()
 				steps = providers.UpsertProcessStep(steps, st)
 				stepsMu.Unlock()
@@ -4594,12 +5246,14 @@ func (e *Engine) executeGroupTurn(
 		}
 		out := res.FullText
 		status := "REPLIED"
-		if ctx.Err() != nil && out == "" {
+		if ctx.Err() != nil {
 			status = "INTERRUPTED"
-			out = "_（已中断生成）_"
-		} else if out == "" && res.Error != nil {
+			if strings.TrimSpace(out) == "" {
+				out = "_（已中断生成）_"
+			}
+		} else if res.Error != nil {
 			status = "FAILED"
-			out = res.Error.Error()
+			out = formatTurnStreamFailure(out, res.Error, "")
 		}
 		cleanedOut, qCard, tCard := extractInteractiveTags(out)
 		cleanedOut, grpMdAtts := providers.NormalizeMarkdownLocalMedia(cleanedOut, workdir, e.store.UploadsDir())
@@ -4607,7 +5261,7 @@ func (e *Engine) executeGroupTurn(
 		finalGrpAttachments := providers.DeduplicateAttachments(grpTurnAttachments, res.Attachments...)
 		finalGrpAttachments = providers.DeduplicateAttachments(finalGrpAttachments, grpMdAtts...)
 		grpAttsMu.Unlock()
-		if pendingTk := e.consumePendingBrowserTakeover(m.ID); pendingTk != nil {
+		if pendingTk := e.consumePendingBrowserTakeoverForScope(m.ID, conv.ID, bid); pendingTk != nil {
 			if tCard == nil {
 				tCard = pendingTk
 			} else if tCard.PreviewBase64 == "" {
@@ -4640,13 +5294,17 @@ func (e *Engine) executeGroupTurn(
 			}
 			for i := range d.BotConversations {
 				if d.BotConversations[i].ID == conv.ID {
+					finalGrpMs := grpDoneMs
+					if floorMs := store.MaxBotConvBubbleCreatedAtMs(d.BotConversations[i]); floorMs > finalGrpMs {
+						finalGrpMs = floorMs
+					}
 					c := mapScopedBotBubbles(d.BotConversations[i], origTopicID, origSideID, func(b proto.BotChatBubble) proto.BotChatBubble {
 						if b.ID == bid {
 							b.Text = cleanedOut
 							b.DeliveryStatus = status
 							b.ActivityLabel = ""
-							if grpDoneMs > b.CreatedAtMs {
-								b.CreatedAtMs = grpDoneMs
+							if finalGrpMs > b.CreatedAtMs {
+								b.CreatedAtMs = finalGrpMs
 							}
 							if strings.TrimSpace(res.ThinkingText) != "" {
 								b.ThinkingText = res.ThinkingText
@@ -4656,7 +5314,13 @@ func (e *Engine) executeGroupTurn(
 								b.EngineBadge = &mUsed
 							}
 							if len(finalSteps) > 0 {
-								b.ProcessSteps = finalSteps
+								mergedSteps := append([]proto.BotProcessStep(nil), b.ProcessSteps...)
+								for _, st := range finalSteps {
+									mergedSteps = providers.UpsertProcessStep(mergedSteps, st)
+								}
+								b.ProcessSteps = settleRunningSteps(mergedSteps, ctx.Err() != nil)
+							} else if len(b.ProcessSteps) > 0 {
+								b.ProcessSteps = settleRunningSteps(b.ProcessSteps, ctx.Err() != nil)
 							}
 							if len(finalGrpAttachments) > 0 {
 								b.Attachments = providers.DeduplicateAttachments(b.Attachments, finalGrpAttachments...)
@@ -4671,7 +5335,8 @@ func (e *Engine) executeGroupTurn(
 						return b
 					})
 					c.LastTime = "刚刚"
-					c.UpdatedAtMs = grpDoneMs
+					c.UpdatedAtMs = finalGrpMs
+					c.MessageSeq++
 					d.BotConversations[i] = c
 					return proto.DeltaPatch{BotConv: &c}
 				}
@@ -4687,6 +5352,20 @@ func (e *Engine) executeGroupTurn(
 			lastSpeakerText = cleanedOut
 			if strings.TrimSpace(lastSpeakerText) == "" && len(finalGrpAttachments) > 0 {
 				lastSpeakerText = i18n.T(e.store.AppLanguage(), "[附件]", "[Attachment]")
+			}
+			groupOutcomeMu.Unlock()
+		}
+		if qCard != nil {
+			groupOutcomeMu.Lock()
+			groupHasQuestion = true
+			if lastSpeakerBot == nil {
+				botCopy := m
+				lastSpeakerBot = &botCopy
+				lastSpeakerBubbleID = bid
+				lastSpeakerText = cleanedOut
+				if strings.TrimSpace(lastSpeakerText) == "" {
+					lastSpeakerText = qCard.Question
+				}
 			}
 			groupOutcomeMu.Unlock()
 		}
@@ -4715,9 +5394,9 @@ func (e *Engine) executeGroupTurn(
 			if ctx.Err() != nil || !e.isActiveBotRun(conv.ID, runID) {
 				return
 			}
-			pText := prompt
+			pText := turnPrompt
 			if idx > 0 {
-				pText = fmt.Sprintf("前序成员讨论：\n%s\n\n请接力回应：%s", prior.String(), prompt)
+				pText = fmt.Sprintf("前序成员讨论：\n%s\n\n请接力回应：%s", prior.String(), turnPrompt)
 			}
 			ans := runOne(m, pText)
 			combinedAnswers = append(combinedAnswers, ans)
@@ -4731,7 +5410,7 @@ func (e *Engine) executeGroupTurn(
 			wg.Add(1)
 			go func(bot proto.BotContact) {
 				defer wg.Done()
-				ans := runOne(bot, prompt)
+				ans := runOne(bot, turnPrompt)
 				if ans == "" && (ctx.Err() != nil || !e.isActiveBotRun(conv.ID, runID)) {
 					return
 				}
@@ -4777,7 +5456,7 @@ func (e *Engine) executeGroupTurn(
 						break
 					}
 				}
-				if allowed && strings.Contains(ansLower, strings.ToLower(peer.Handle)) {
+				if allowed && matchesBotHandleMention(ansLower, peer.Handle) {
 					pCopy := peer
 					nextPeer = &pCopy
 					break
@@ -4787,7 +5466,7 @@ func (e *Engine) executeGroupTurn(
 				break
 			}
 			visited[nextPeer.ID] = true
-			curAns = runOne(*nextPeer, fmt.Sprintf("@%s (%s) 向你交接：\n%s\n\n原始需求：%s", curLead.Name, curLead.Handle, truncateOneLine(curAns, 800), prompt))
+			curAns = runOne(*nextPeer, fmt.Sprintf("@%s (%s) 向你交接：\n%s\n\n原始需求：%s", curLead.Name, curLead.Handle, truncateOneLine(curAns, 800), turnPrompt))
 			curLead = *nextPeer
 		}
 	}
@@ -4797,8 +5476,9 @@ func (e *Engine) executeGroupTurn(
 	}
 
 	groupOutcomeMu.Lock()
-	shouldBumpGroupUnread := groupHasConclusion || groupHasTakeover
+	shouldBumpGroupUnread := groupHasConclusion || groupHasTakeover || groupHasQuestion
 	needGroupTakeover := groupHasTakeover
+	needGroupQuestion := groupHasQuestion
 	notifySpeaker := lastSpeakerBot
 	notifyBubbleID := lastSpeakerBubbleID
 	notifyRawText := lastSpeakerText
@@ -4826,6 +5506,9 @@ func (e *Engine) executeGroupTurn(
 				if needGroupTakeover {
 					c.RunState = "TAKEOVER_REQUIRED"
 					setBotLiveExpression(&c, "等待你接管", BotExpression{Emoji: "🤝", Action: "wait_peek"})
+				} else if needGroupQuestion {
+					c.RunState = "QUESTION_PENDING"
+					setBotLiveExpression(&c, "等待你选择", BotExpression{Emoji: "❓", Action: "head_tilt_curious"})
 				} else {
 					c.RunState = "IDLE"
 					clearBotLiveExpression(&c)
@@ -4841,8 +5524,10 @@ func (e *Engine) executeGroupTurn(
 				if shouldBumpGroupUnread {
 					store.BumpBotConvUnread(&c, origTopicID, origSideID)
 				}
+				c.MessageSeq++
 				d.BotConversations[i] = c
-				return proto.DeltaPatch{BotConv: &c}
+				botDelta := syncBotContactsForConv(d, c)
+				return proto.DeltaPatch{Bot: botDelta, BotConv: &c}
 			}
 		}
 		return proto.DeltaPatch{}
@@ -4898,22 +5583,27 @@ func (e *Engine) executeGroupTurn(
 
 func (e *Engine) DrainNextQueuedPrompt(convID string) bool {
 	var next *proto.BotQueuedPrompt
+	var owner string
 	var found bool
 	e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				c := d.BotConversations[i]
-				if c.RunState == "RUNNING" || c.RunState == "APPROVAL_PAUSED" {
+				if c.RunState == "RUNNING" || c.RunState == "APPROVAL_PAUSED" || c.RunState == "TAKEOVER_REQUIRED" || c.RunState == "QUESTION_PENDING" {
 					return proto.DeltaPatch{}
 				}
 				for qi, q := range c.QueuedPrompts {
 					if !q.IsLockedDispatched {
 						cpQ := q
+						if c.Kind != "GROUP" {
+							owner = c.BotID
+						}
 						next = &cpQ
 						c.QueuedPrompts = append(c.QueuedPrompts[:qi], c.QueuedPrompts[qi+1:]...)
 						if q.BubbleID != nil {
 							c = removeScopedBubble(c, q.TopicID, q.SideChatID, *q.BubbleID)
 						}
+						c.MessageSeq++
 						d.BotConversations[i] = c
 						found = true
 						return proto.DeltaPatch{BotConv: &c}
@@ -4928,6 +5618,8 @@ func (e *Engine) DrainNextQueuedPrompt(convID string) bool {
 	}
 	e.SendBotMessage(context.Background(), BotSendParams{
 		ConversationID: convID,
+		pinnedScope:    true,
+		expectedBotID:  owner,
 		TopicID:        next.TopicID,
 		SideChatID:     next.SideChatID,
 		Text:           next.Text,
@@ -5299,6 +5991,9 @@ func (e *Engine) RunScheduledTaskNow(taskID string) bool {
 				sid := d.ScheduledTasks[i].SessionID
 				for _, s := range d.Sessions {
 					if s.ID == sid {
+						if s.IsLocked || s.IsArchived {
+							return proto.DeltaPatch{}
+						}
 						sessionExists = true
 						break
 					}
@@ -5309,7 +6004,7 @@ func (e *Engine) RunScheduledTaskNow(taskID string) bool {
 					cp := d.ScheduledTasks[i]
 					return proto.DeltaPatch{ScheduledTask: &cp}
 				}
-				if d.ScheduledTasks[i].Cadence == "ONCE" {
+				if normalizeScheduledCadence(d.ScheduledTasks[i].Cadence) == "ONCE" {
 					d.ScheduledTasks[i].IsEnabled = false
 					d.ScheduledTasks[i].NextRunLabel = "单次已完成"
 				}
@@ -5326,13 +6021,14 @@ func (e *Engine) RunScheduledTaskNow(taskID string) bool {
 	if targetTask == nil || !sessionExists {
 		return false
 	}
-	e.SendChat(context.Background(), ChatSendParams{
+	sent, _ := e.SendChat(context.Background(), ChatSendParams{
+		RequireExisting:      true,
 		SessionID:            targetTask.SessionID,
 		Text:                 fmt.Sprintf("⏱ [定时任务：%s] %s", targetTask.Title, targetTask.Prompt),
 		OverrideProviderName: resolvedProvider,
 		OverrideModelName:    targetTask.ModelName,
 	})
-	return true
+	return sent.ID != ""
 }
 
 // ---------- Benchmark & Sandbox Helpers ----------
@@ -5476,6 +6172,7 @@ type sessionDeltaCoalescer struct {
 	closed     bool
 	buf        strings.Builder
 	timer      *time.Timer
+	lastFlush  time.Time
 }
 
 func newSessionDeltaCoalescer(st *store.Store, sid, mid string) *sessionDeltaCoalescer {
@@ -5490,6 +6187,11 @@ func (c *sessionDeltaCoalescer) Append(delta string) {
 	if delta == "" {
 		return
 	}
+	delay := 14 * time.Millisecond
+	if c.isThinking {
+		delay = 16 * time.Millisecond
+	}
+	flushNow := false
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -5497,13 +6199,18 @@ func (c *sessionDeltaCoalescer) Append(delta string) {
 	}
 	c.buf.WriteString(delta)
 	if c.timer == nil {
-		delay := 28 * time.Millisecond
-		if c.isThinking {
-			delay = 32 * time.Millisecond
+		// Leading-edge 0ms TTFT flush when idle >= window (first token or post-tool resume);
+		// subsequent bursts coalesce at 14-16ms (~60-71Hz, matching 60/120Hz displays cleanly).
+		if c.lastFlush.IsZero() || time.Since(c.lastFlush) >= delay {
+			flushNow = true
+		} else {
+			c.timer = time.AfterFunc(delay, c.Flush)
 		}
-		c.timer = time.AfterFunc(delay, c.Flush)
 	}
 	c.mu.Unlock()
+	if flushNow {
+		c.Flush()
+	}
 }
 
 func (c *sessionDeltaCoalescer) Flush() {
@@ -5532,6 +6239,9 @@ func (c *sessionDeltaCoalescer) flushInternal(closing bool) {
 	}
 	chunk := c.buf.String()
 	c.buf.Reset()
+	if chunk != "" {
+		c.lastFlush = time.Now()
+	}
 	c.mu.Unlock()
 
 	if chunk == "" {
@@ -5602,12 +6312,9 @@ func emitSessionProcessStep(st *store.Store, sid, mid string, step proto.BotProc
 	if providers.IsSyntheticThoughtUsageStep(step) {
 		return
 	}
-	stCp := step
-	if stCp.Status == "" || stCp.ToolKind == "" {
-		stCp = providers.EnrichToolStep(stCp, stCp.ToolName, nil, nil)
-	}
 	nowMs := time.Now().UnixMilli()
 	st.MutateAndEmit("sessionProcessStep", func(d *store.DiskState) proto.DeltaPatch {
+		stCp := step
 		emitted := stCp
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == sid {
@@ -5625,6 +6332,9 @@ func emitSessionProcessStep(st *store.Store, sid, mid string, step proto.BotProc
 							}
 						}
 						if existingIdx < 0 {
+							if stCp.Status == "" || stCp.ToolKind == "" {
+								stCp = providers.EnrichToolStep(stCp, stCp.ToolName, nil, nil)
+							}
 							if stCp.AfterTextOffset == nil {
 								trimmedLead := strings.TrimLeft(msg.Text, " \t\r\n")
 								off := utf8.RuneCountInString(trimmedLead)
@@ -5632,6 +6342,14 @@ func emitSessionProcessStep(st *store.Store, sid, mid string, step proto.BotProc
 							}
 							if stCp.StartedAtMs == 0 && stCp.Status == "running" {
 								stCp.StartedAtMs = nowMs
+							}
+						} else if stCp.ToolName != "" || stCp.Title != "" || stCp.Command != "" {
+							if stCp.Status == "" || stCp.ToolKind == "" {
+								effName := stCp.ToolName
+								if effName == "" {
+									effName = msg.ProcessSteps[existingIdx].ToolName
+								}
+								stCp = providers.EnrichToolStep(stCp, effName, nil, nil)
 							}
 						}
 						msg.ProcessSteps = providers.UpsertProcessStep(msg.ProcessSteps, stCp)
@@ -5663,7 +6381,7 @@ func emitSessionAttachment(st *store.Store, sid, mid string, att proto.Attachmen
 	st.MutateAndEmit("sessionAttachment", func(d *store.DiskState) proto.DeltaPatch {
 		found := false
 		for i := range d.Sessions {
-			if d.Sessions[i].ID == sid {
+			if d.Sessions[i].ID == sid && !d.Sessions[i].IsLocked && !d.Sessions[i].IsArchived {
 				msgs := d.Sessions[i].Messages
 				for mi := len(msgs) - 1; mi >= 0; mi-- {
 					if msgs[mi].ID == mid {
@@ -5718,6 +6436,9 @@ func (e *Engine) PublishAndAttachToChat(sessionID, messageID, workdirOverride, r
 	})
 	if sess == nil {
 		return proto.Attachment{}, fmt.Errorf("session not found: %s", sid)
+	}
+	if sess.IsLocked || sess.IsArchived {
+		return proto.Attachment{}, fmt.Errorf("session not editable: %s", sid)
 	}
 	workdir := strings.TrimSpace(workdirOverride)
 	if workdir == "" {
@@ -5793,25 +6514,32 @@ type botDeltaCoalescer struct {
 	sideID     *string
 	bid        string
 	isThinking bool
+	isActive   func() bool
 	flushMu    sync.Mutex
 	mu         sync.Mutex
 	closed     bool
 	buf        strings.Builder
 	timer      *time.Timer
+	lastFlush  time.Time
 }
 
-func newBotDeltaCoalescer(st *store.Store, convID string, topicID, sideID *string, bid string) *botDeltaCoalescer {
-	return &botDeltaCoalescer{store: st, convID: convID, topicID: topicID, sideID: sideID, bid: bid}
+func newBotDeltaCoalescer(st *store.Store, convID string, topicID, sideID *string, bid string, isActive func() bool) *botDeltaCoalescer {
+	return &botDeltaCoalescer{store: st, convID: convID, topicID: topicID, sideID: sideID, bid: bid, isActive: isActive}
 }
 
-func newBotThinkingCoalescer(st *store.Store, convID string, topicID, sideID *string, bid string) *botDeltaCoalescer {
-	return &botDeltaCoalescer{store: st, convID: convID, topicID: topicID, sideID: sideID, bid: bid, isThinking: true}
+func newBotThinkingCoalescer(st *store.Store, convID string, topicID, sideID *string, bid string, isActive func() bool) *botDeltaCoalescer {
+	return &botDeltaCoalescer{store: st, convID: convID, topicID: topicID, sideID: sideID, bid: bid, isThinking: true, isActive: isActive}
 }
 
 func (c *botDeltaCoalescer) Append(delta string) {
 	if delta == "" {
 		return
 	}
+	delay := 14 * time.Millisecond
+	if c.isThinking {
+		delay = 16 * time.Millisecond
+	}
+	flushNow := false
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
@@ -5819,13 +6547,16 @@ func (c *botDeltaCoalescer) Append(delta string) {
 	}
 	c.buf.WriteString(delta)
 	if c.timer == nil {
-		delay := 28 * time.Millisecond
-		if c.isThinking {
-			delay = 32 * time.Millisecond
+		if c.lastFlush.IsZero() || time.Since(c.lastFlush) >= delay {
+			flushNow = true
+		} else {
+			c.timer = time.AfterFunc(delay, c.Flush)
 		}
-		c.timer = time.AfterFunc(delay, c.Flush)
 	}
 	c.mu.Unlock()
+	if flushNow {
+		c.Flush()
+	}
 }
 
 func (c *botDeltaCoalescer) Flush() {
@@ -5854,9 +6585,15 @@ func (c *botDeltaCoalescer) flushInternal(closing bool) {
 	}
 	chunk := c.buf.String()
 	c.buf.Reset()
+	if chunk != "" {
+		c.lastFlush = time.Now()
+	}
 	c.mu.Unlock()
 
 	if chunk == "" {
+		return
+	}
+	if c.isActive != nil && !c.isActive() {
 		return
 	}
 	topicStr := ""
@@ -5872,6 +6609,10 @@ func (c *botDeltaCoalescer) flushInternal(closing bool) {
 		kind = "botThinkingChunk"
 	}
 	c.store.MutateAndEmit(kind, func(d *store.DiskState) proto.DeltaPatch {
+		if c.isActive != nil && !c.isActive() {
+			return proto.DeltaPatch{}
+		}
+		found := false
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == c.convID {
 				if b := findScopedBotBubblePtr(&d.BotConversations[i], c.topicID, c.sideID, c.bid); b != nil {
@@ -5880,9 +6621,13 @@ func (c *botDeltaCoalescer) flushInternal(closing bool) {
 					} else {
 						b.Text += chunk
 					}
+					found = true
 				}
 				break
 			}
+		}
+		if !found {
+			return proto.DeltaPatch{}
 		}
 		return proto.DeltaPatch{
 			Kind:       kind,
@@ -5893,6 +6638,14 @@ func (c *botDeltaCoalescer) flushInternal(closing bool) {
 			TextAppend: chunk,
 		}
 	})
+}
+
+func formatTurnStreamFailure(partial string, err error, emptyPrefix string) string {
+	trimmed := strings.TrimSpace(partial)
+	if trimmed == "" {
+		return fmt.Sprintf("%s%v", emptyPrefix, err)
+	}
+	return fmt.Sprintf("%s\n\n> 生成中断：%v", trimmed, err)
 }
 
 func emitSessionModelConnected(st *store.Store, sid, mid string) {
@@ -5941,7 +6694,6 @@ func emitBotProcessStep(st *store.Store, convID string, topicID, sideID *string,
 	if providers.IsSyntheticThoughtUsageStep(step) {
 		return
 	}
-	stCp := step
 	topicStr := ""
 	if topicID != nil {
 		topicStr = *topicID
@@ -5950,11 +6702,49 @@ func emitBotProcessStep(st *store.Store, convID string, topicID, sideID *string,
 	if sideID != nil {
 		sideStr = *sideID
 	}
+	nowMs := time.Now().UnixMilli()
 	st.MutateAndEmit("botProcessStep", func(d *store.DiskState) proto.DeltaPatch {
+		stCp := step
+		emitted := stCp
 		for i := range d.BotConversations {
 			if d.BotConversations[i].ID == convID {
 				if b := findScopedBotBubblePtr(&d.BotConversations[i], topicID, sideID, bid); b != nil {
+					existingIdx := -1
+					if stCp.UID != "" {
+						for si := range b.ProcessSteps {
+							if b.ProcessSteps[si].UID == stCp.UID {
+								existingIdx = si
+								break
+							}
+						}
+					}
+					if existingIdx < 0 {
+						if stCp.Status == "" || stCp.ToolKind == "" {
+							stCp = providers.EnrichToolStep(stCp, stCp.ToolName, nil, nil)
+						}
+						if stCp.AfterTextOffset == nil {
+							trimmedLead := strings.TrimLeft(b.Text, " \t\r\n")
+							off := utf8.RuneCountInString(trimmedLead)
+							stCp.AfterTextOffset = &off
+						}
+						if stCp.StartedAtMs == 0 && stCp.Status == "running" {
+							stCp.StartedAtMs = nowMs
+						}
+					} else if stCp.ToolName != "" || stCp.Title != "" || stCp.Command != "" {
+						if stCp.Status == "" || stCp.ToolKind == "" {
+							effName := stCp.ToolName
+							if effName == "" {
+								effName = b.ProcessSteps[existingIdx].ToolName
+							}
+							stCp = providers.EnrichToolStep(stCp, effName, nil, nil)
+						}
+					}
 					b.ProcessSteps = providers.UpsertProcessStep(b.ProcessSteps, stCp)
+					if existingIdx >= 0 && existingIdx < len(b.ProcessSteps) {
+						emitted = b.ProcessSteps[existingIdx]
+					} else if len(b.ProcessSteps) > 0 {
+						emitted = b.ProcessSteps[len(b.ProcessSteps)-1]
+					}
 				}
 				break
 			}
@@ -5965,7 +6755,7 @@ func emitBotProcessStep(st *store.Store, convID string, topicID, sideID *string,
 			TopicID:     topicStr,
 			SideChatID:  sideStr,
 			BubbleID:    bid,
-			ProcessStep: &stCp,
+			ProcessStep: &emitted,
 		}
 	})
 }
@@ -6177,6 +6967,333 @@ func mapAllBotBubbles(c proto.BotConversation, bubbleID string, fn func(proto.Bo
 	return c, nil, nil
 }
 
+func settleInterruptedBotBubbleList(msgs []proto.BotChatBubble, excludeBubbleID string) bool {
+	changed := false
+	for i := range msgs {
+		b := &msgs[i]
+		if excludeBubbleID != "" && b.ID == excludeBubbleID {
+			continue
+		}
+		if b.DeliveryStatus == "REPLYING" {
+			b.DeliveryStatus = "INTERRUPTED"
+			changed = true
+		}
+		if b.ActivityLabel != "" {
+			b.ActivityLabel = ""
+			changed = true
+		}
+		if b.ApprovalCard != nil && b.ApprovalCard.Decision == "PENDING" {
+			b.ApprovalCard.Decision = "REJECTED"
+			changed = true
+		}
+		if len(b.ProcessSteps) > 0 {
+			for si := range b.ProcessSteps {
+				st := providers.InferStepStatus(b.ProcessSteps[si].Status, b.ProcessSteps[si].DurationLabel, b.ProcessSteps[si].Title, b.ProcessSteps[si].IsWarning)
+				if st == "running" {
+					b.ProcessSteps = settleRunningSteps(b.ProcessSteps, true)
+					changed = true
+					break
+				}
+			}
+		}
+		if len(b.Reactions) > 0 && b.DeliveryStatus != "QUEUED" {
+			cleaned := clearAutoBotReactions(b.Reactions, "")
+			if len(cleaned) != len(b.Reactions) {
+				b.Reactions = cleaned
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func settleInterruptedBotBubbles(c *proto.BotConversation, excludeBubbleID string, settleTickets bool, ticketReason string) bool {
+	changed := settleInterruptedBotBubbleList(c.Messages, excludeBubbleID)
+	for ti := range c.Topics {
+		if settleInterruptedBotBubbleList(c.Topics[ti].Messages, excludeBubbleID) {
+			changed = true
+		}
+	}
+	for si := range c.SideChats {
+		if settleInterruptedBotBubbleList(c.SideChats[si].Messages, excludeBubbleID) {
+			changed = true
+		}
+	}
+	if settleTickets {
+		for tki := range c.Tickets {
+			if c.Tickets[tki].Status == "RUNNING" {
+				c.Tickets[tki].Status = "FAILED"
+				if ticketReason != "" {
+					c.Tickets[tki].Summary = ticketReason
+				}
+				changed = true
+			}
+		}
+	}
+	return changed
+}
+
+func botRunStatePriority(state string) int {
+	switch strings.ToUpper(strings.TrimSpace(state)) {
+	case "APPROVAL_PAUSED":
+		return 4
+	case "TAKEOVER_REQUIRED":
+		return 3
+	case "QUESTION_PENDING":
+		return 2
+	case "RUNNING":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func computeLiveBotRunState(convs []proto.BotConversation, botID string) string {
+	best := "IDLE"
+	bestPrio := 0
+	for _, c := range convs {
+		matches := c.BotID == botID
+		if !matches {
+			for _, mid := range c.MemberBotIDs {
+				if mid == botID {
+					matches = true
+					break
+				}
+			}
+		}
+		if !matches {
+			continue
+		}
+		if p := botRunStatePriority(c.RunState); p > bestPrio {
+			bestPrio = p
+			best = c.RunState
+		}
+	}
+	return best
+}
+
+func syncBotContactRunState(d *store.DiskState, botID string) *proto.BotContact {
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return nil
+	}
+	nextState := computeLiveBotRunState(d.BotConversations, botID)
+	for bi := range d.Bots {
+		if d.Bots[bi].ID == botID {
+			if d.Bots[bi].RunState != nextState {
+				d.Bots[bi].RunState = nextState
+				cp := d.Bots[bi]
+				return &cp
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func syncBotContactsForConv(d *store.DiskState, c proto.BotConversation) *proto.BotContact {
+	seen := map[string]bool{}
+	var primary *proto.BotContact
+	if strings.TrimSpace(c.BotID) != "" {
+		seen[c.BotID] = true
+		primary = syncBotContactRunState(d, c.BotID)
+	}
+	for _, mid := range c.MemberBotIDs {
+		if mid != "" && !seen[mid] {
+			seen[mid] = true
+			res := syncBotContactRunState(d, mid)
+			if primary == nil && res != nil {
+				primary = res
+			}
+		}
+	}
+	return primary
+}
+
+// DeleteBotCascade stops any active runs involving botID, closes its browser session, deletes the bot
+// and its direct non-group conversations, removes it from group MemberBotIDs (transferring lead or
+// deleting empty groups) and peer AuthorizedPeerIDs, emits individual sync deltas so every client
+// converges immediately, and cleans up ~/.milo/bots/<safeID>/ on disk.
+func (e *Engine) DeleteBotCascade(botID string) {
+	botID = strings.TrimSpace(botID)
+	if botID == "" {
+		return
+	}
+
+	var activeConvIDs []string
+	var directConvIDs []string
+	var emptyGroupIDs []string
+	var updatedGroupIDs []string
+	var updatedPeerIDs []string
+
+	e.store.Read(func(d *store.DiskState) {
+		for _, c := range d.BotConversations {
+			involves := c.BotID == botID
+			if !involves {
+				for _, mid := range c.MemberBotIDs {
+					if mid == botID {
+						involves = true
+						break
+					}
+				}
+			}
+			if !involves {
+				continue
+			}
+			if c.RunState == "RUNNING" || c.RunState == "APPROVAL_PAUSED" {
+				activeConvIDs = append(activeConvIDs, c.ID)
+			} else {
+				e.mu.Lock()
+				_, hasCancel := e.botCancels[c.ID]
+				e.mu.Unlock()
+				if hasCancel {
+					activeConvIDs = append(activeConvIDs, c.ID)
+				}
+			}
+			if !strings.EqualFold(strings.TrimSpace(c.Kind), "GROUP") {
+				if c.BotID == botID {
+					directConvIDs = append(directConvIDs, c.ID)
+				}
+			} else {
+				rem := 0
+				for _, mid := range c.MemberBotIDs {
+					if mid != botID {
+						rem++
+					}
+				}
+				if rem == 0 {
+					emptyGroupIDs = append(emptyGroupIDs, c.ID)
+				} else {
+					updatedGroupIDs = append(updatedGroupIDs, c.ID)
+				}
+			}
+		}
+		for _, b := range d.Bots {
+			if b.ID == botID {
+				continue
+			}
+			for _, pid := range b.AuthorizedPeerIDs {
+				if pid == botID {
+					updatedPeerIDs = append(updatedPeerIDs, b.ID)
+					break
+				}
+			}
+		}
+	})
+
+	for _, cid := range activeConvIDs {
+		e.StopBotRun(cid)
+	}
+	e.CloseBrowserSession(botID)
+
+	// 1. Delete the Bot contact itself.
+	e.store.MutateAndEmit("botDelete", func(d *store.DiskState) proto.DeltaPatch {
+		out := make([]proto.BotContact, 0, len(d.Bots))
+		for _, b := range d.Bots {
+			if b.ID != botID {
+				out = append(out, b)
+			}
+		}
+		d.Bots = out
+		return proto.DeltaPatch{DeletedBotID: botID}
+	})
+
+	// 2. Delete direct conversations & empty groups that belonged solely to this Bot.
+	for _, cid := range append(directConvIDs, emptyGroupIDs...) {
+		targetCID := cid
+		e.store.MutateAndEmit("botConvDelete", func(d *store.DiskState) proto.DeltaPatch {
+			removed := false
+			out := make([]proto.BotConversation, 0, len(d.BotConversations))
+			for _, c := range d.BotConversations {
+				if c.ID == targetCID {
+					removed = true
+					continue
+				}
+				out = append(out, c)
+			}
+			if !removed {
+				return proto.DeltaPatch{}
+			}
+			d.BotConversations = out
+			return proto.DeltaPatch{DeletedBotConvID: targetCID}
+		})
+	}
+
+	// 3. Remove deleted Bot from remaining group conversations (transferring lead BotID if needed).
+	for _, gid := range updatedGroupIDs {
+		targetGID := gid
+		e.store.MutateAndEmit("botConvUpsert", func(d *store.DiskState) proto.DeltaPatch {
+			for i := range d.BotConversations {
+				if d.BotConversations[i].ID == targetGID {
+					c := d.BotConversations[i]
+					nextMembers := make([]string, 0, len(c.MemberBotIDs))
+					changed := false
+					for _, mid := range c.MemberBotIDs {
+						if mid == botID {
+							changed = true
+							continue
+						}
+						nextMembers = append(nextMembers, mid)
+					}
+					if c.BotID == botID {
+						changed = true
+						if len(nextMembers) > 0 {
+							c.BotID = nextMembers[0]
+						} else {
+							c.BotID = ""
+						}
+					}
+					if !changed {
+						return proto.DeltaPatch{}
+					}
+					c.MemberBotIDs = nextMembers
+					c.MessageSeq++
+					d.BotConversations[i] = c
+					return proto.DeltaPatch{BotConv: &c}
+				}
+			}
+			return proto.DeltaPatch{}
+		})
+	}
+
+	// 4. Strip deleted Bot from peers' AuthorizedPeerIDs.
+	for _, pid := range updatedPeerIDs {
+		targetPID := pid
+		e.store.MutateAndEmit("botUpsert", func(d *store.DiskState) proto.DeltaPatch {
+			for bi := range d.Bots {
+				if d.Bots[bi].ID == targetPID {
+					nextAuth := make([]string, 0, len(d.Bots[bi].AuthorizedPeerIDs))
+					changed := false
+					for _, ap := range d.Bots[bi].AuthorizedPeerIDs {
+						if ap == botID {
+							changed = true
+							continue
+						}
+						nextAuth = append(nextAuth, ap)
+					}
+					if !changed {
+						return proto.DeltaPatch{}
+					}
+					d.Bots[bi].AuthorizedPeerIDs = nextAuth
+					cp := d.Bots[bi]
+					return proto.DeltaPatch{Bot: &cp}
+				}
+			}
+			return proto.DeltaPatch{}
+		})
+	}
+
+	// 5. Remove ~/.milo/bots/<safeID>/ on disk and invalidate in-memory caches.
+	if safe := safeIdentifier(botID); safe != "" && e.store != nil && strings.TrimSpace(e.store.DataDir()) != "" {
+		botDir := filepath.Join(e.store.DataDir(), "bots", safe)
+		_ = os.RemoveAll(botDir)
+		e.memoryMu.Lock()
+		delete(e.archiveCache, filepath.Join(botDir, "memory_archive.jsonl"))
+		delete(e.routingStatsCache, filepath.Join(botDir, "routing_stats.json"))
+		e.memoryMu.Unlock()
+	}
+}
+
 // ---------- Helpers ----------
 
 func pickDefaultEngine(subs []proto.ProviderSubscription, catalog []proto.ModelOption) (string, string) {
@@ -6241,27 +7358,6 @@ func truncateOneLine(s string, maxRunes int) string {
 		return string(r[:maxRunes]) + "…"
 	}
 	return s
-}
-
-func appendActiveBotBubble(c proto.BotConversation, b proto.BotChatBubble) proto.BotConversation {
-	if c.Kind == "GROUP" && c.ActiveTopicID != nil {
-		for i := range c.Topics {
-			if c.Topics[i].ID == *c.ActiveTopicID {
-				c.Topics[i].Messages = append(c.Topics[i].Messages, b)
-				return c
-			}
-		}
-	}
-	if c.Kind != "GROUP" && c.ActiveSideChatID != nil {
-		for i := range c.SideChats {
-			if c.SideChats[i].ID == *c.ActiveSideChatID {
-				c.SideChats[i].Messages = append(c.SideChats[i].Messages, b)
-				return c
-			}
-		}
-	}
-	c.Messages = append(c.Messages, b)
-	return c
 }
 
 func ParseJSONInt(v string, def int) int {

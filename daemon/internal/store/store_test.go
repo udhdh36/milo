@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -217,6 +218,51 @@ func TestSanitizeSessionReplayDuplicatesChainedAndShortSafety(t *testing.T) {
 	}
 	if SanitizeSessionReplayDuplicates(&shortSess) {
 		t.Fatalf("expected SanitizeSessionReplayDuplicates false for short opening")
+	}
+
+	// Trailing whitespace after a <40-rune thinking opening must never fool trimmedLeading40Runes,
+	// and a large 60-message / 510-step clean session must hit the O(M + S) fast path cleanly.
+	paddedShort := proto.ChatSession{
+		ID: "sess_short_padded_spaces",
+		Messages: []proto.ChatMessage{
+			{ID: "u1", IsUser: true, Text: "q1"},
+			{ID: "a1", IsUser: false, Text: "短回复" + strings.Repeat(" ", 80), ThinkingText: "短思考" + strings.Repeat(" ", 80)},
+			{ID: "u2", IsUser: true, Text: "q2"},
+			{ID: "a2", IsUser: false, Text: "短回复 继续展开结论", ThinkingText: "短思考" + strings.Repeat(" ", 80)},
+		},
+	}
+	if SanitizeSessionReplayDuplicates(&paddedShort) {
+		t.Fatalf("expected false for <40-rune thinking padded with trailing spaces")
+	}
+
+	bigClean := proto.ChatSession{
+		ID:       "sess_big_clean_fast",
+		Messages: make([]proto.ChatMessage, 0, 60),
+	}
+	for turn := 0; turn < 30; turn++ {
+		bigClean.Messages = append(bigClean.Messages, proto.ChatMessage{
+			ID:     "u_" + strconv.Itoa(turn),
+			IsUser: true,
+			Text:   "Question",
+		})
+		steps := make([]proto.BotProcessStep, 17)
+		for si := range steps {
+			steps[si] = proto.BotProcessStep{
+				UID:       "tu_" + strconv.Itoa(turn) + "_" + strconv.Itoa(si),
+				Title:     "Read file",
+				OutputLog: strings.Repeat("output line\n", 40),
+			}
+		}
+		bigClean.Messages = append(bigClean.Messages, proto.ChatMessage{
+			ID:           "a_" + strconv.Itoa(turn),
+			IsUser:       false,
+			Text:         "Turn " + strconv.Itoa(turn) + " " + strings.Repeat("x", 2000),
+			ThinkingText: "Distinct turn-" + strconv.Itoa(turn) + " reasoning prefix exceeding forty runes easily: " + strings.Repeat("t", 3000),
+			ProcessSteps: steps,
+		})
+	}
+	if SanitizeSessionReplayDuplicates(&bigClean) {
+		t.Fatalf("expected SanitizeSessionReplayDuplicates false for clean large session")
 	}
 }
 
@@ -566,5 +612,173 @@ func TestHydrateClearsStaleGroupSessionOverridesButKeepsDirectOverrides(t *testi
 	dirConv := byID["bconv_direct"]
 	if dirConv.SessionModelOverride == nil || *dirConv.SessionModelOverride != ovrModel {
 		t.Fatalf("expected DIRECT session model override preserved, got %+v", dirConv.SessionModelOverride)
+	}
+}
+
+func TestChiefSeedAndLegacyTitleMigration(t *testing.T) {
+	// 1. Fresh store seeds bconv_chief_main and bot_chief with "幕僚长" (never "幕僚长总控")
+	freshDir := t.TempDir()
+	fresh, err := New(freshDir, 0, "")
+	if err != nil {
+		t.Fatalf("New fresh store: %v", err)
+	}
+	snap := fresh.Snapshot()
+	var chiefBot *proto.BotContact
+	for i := range snap.Bots {
+		if snap.Bots[i].ID == "bot_chief" {
+			chiefBot = &snap.Bots[i]
+			break
+		}
+	}
+	if chiefBot == nil || chiefBot.Name != "幕僚长" {
+		t.Fatalf("expected seeded bot_chief name 幕僚长, got %+v", chiefBot)
+	}
+	var chiefConv *proto.BotConversation
+	for i := range snap.BotConversations {
+		if snap.BotConversations[i].ID == "bconv_chief_main" {
+			chiefConv = &snap.BotConversations[i]
+			break
+		}
+	}
+	if chiefConv == nil || chiefConv.Title != "幕僚长" {
+		t.Fatalf("expected seeded bconv_chief_main title 幕僚长, got %+v", chiefConv)
+	}
+
+	// 2. Hydrating legacy disk state migrates non-custom "幕僚长总控" / "幕僚长 · 总控" -> "幕僚长"
+	//    while preserving user-customized titles (HasCustomTitle: true).
+	legacyDir := t.TempDir()
+	legacy := DiskState{
+		ServerID: "srv_chief_mig",
+		Rev:      5,
+		Bots: []proto.BotContact{
+			{
+				ID:       "bot_chief",
+				Name:     "幕僚长总控",
+				RoleKind: "DISPATCHER",
+			},
+			{
+				ID:       "bot_chief_2",
+				Name:     "幕僚长 · 总控",
+				RoleKind: "DISPATCHER",
+			},
+		},
+		BotConversations: []proto.BotConversation{
+			{
+				ID:             "bconv_chief_main",
+				BotID:          "bot_chief",
+				Title:          "幕僚长总控",
+				Kind:           "DISPATCHER",
+				HasCustomTitle: false,
+			},
+			{
+				ID:             "bconv_chief_custom",
+				BotID:          "bot_chief",
+				Title:          "幕僚长总控",
+				Kind:           "DISPATCHER",
+				HasCustomTitle: true,
+			},
+		},
+	}
+	raw, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal legacy state: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "workspace_state.json"), raw, 0o600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+
+	migrated, err := New(legacyDir, 0, "")
+	if err != nil {
+		t.Fatalf("New migrated store: %v", err)
+	}
+	msnap := migrated.Snapshot()
+	if msnap.Rev <= legacy.Rev {
+		t.Fatalf("expected migration to bump Rev above %d, got %d", legacy.Rev, msnap.Rev)
+	}
+	botByID := map[string]proto.BotContact{}
+	for _, b := range msnap.Bots {
+		botByID[b.ID] = b
+	}
+	if botByID["bot_chief"].Name != "幕僚长" {
+		t.Fatalf("expected bot_chief migrated to 幕僚长, got %q", botByID["bot_chief"].Name)
+	}
+	if botByID["bot_chief_2"].Name != "幕僚长" {
+		t.Fatalf("expected bot_chief_2 migrated to 幕僚长, got %q", botByID["bot_chief_2"].Name)
+	}
+	convByID := map[string]proto.BotConversation{}
+	for _, c := range msnap.BotConversations {
+		convByID[c.ID] = c
+	}
+	if convByID["bconv_chief_main"].Title != "幕僚长" {
+		t.Fatalf("expected non-custom bconv_chief_main migrated to 幕僚长, got %q", convByID["bconv_chief_main"].Title)
+	}
+	if convByID["bconv_chief_custom"].Title != "幕僚长总控" {
+		t.Fatalf("expected custom-titled conversation preserved, got %q", convByID["bconv_chief_custom"].Title)
+	}
+}
+
+func TestSanitizeRunawayInlineURLsHeals390KBUnclosedGroundingRedirectAndPreservesCodeFences(t *testing.T) {
+	runawayLoop := strings.Repeat("FnB", 131_000) // 393,000 bytes
+	rawMsg := "参考来源：[Alpha](https://example.com/report) ｜ [TIKR](https://vertexaisearch.cloud.google.com/grounding-api-redirect/AUZIYQGFLG-" +
+		runawayLoop + "\n\n截至台北时间 **2026-12-23 21:18**，核心指标保持稳健。\n```bash\ncurl \"https://internal.example.com/" +
+		strings.Repeat("a", 3000) + "\"\n```"
+
+	cleaned, changed := SanitizeRunawayInlineURLs(rawMsg)
+	if !changed {
+		t.Fatalf("expected runaway 393KB grounding URL to be sanitized")
+	}
+	if strings.Contains(cleaned, "FnBFnBFnB") {
+		t.Fatalf("expected runaway FnB loop removed, still present (len=%d)", len(cleaned))
+	}
+	if !strings.Contains(cleaned, "[Alpha](https://example.com/report) ｜ TIKR\n\n截至台北时间 **2026-12-23 21:18**") {
+		t.Fatalf("expected normal link, collapsed TIKR label, and trailing prose preserved, got: %q", cleaned[:min(len(cleaned), 240)])
+	}
+	if !strings.Contains(cleaned, strings.Repeat("a", 3000)) {
+		t.Fatalf("expected fenced code block >2KB URL preserved verbatim")
+	}
+
+	// Verify Store hydrate heals a 1-message BotConversation and increments MessageSeq so connected phones resync.
+	dir := t.TempDir()
+	legacy := DiskState{
+		ServerID: "srv_runaway_heal",
+		BotConversations: []proto.BotConversation{
+			{
+				ID:         "bconv_xtan",
+				BotID:      "bot_xtan",
+				Kind:       "DIRECT",
+				MessageSeq: 41,
+				Messages: []proto.BotChatBubble{
+					{
+						ID:             "ba_130_runaway",
+						IsFromUser:     false,
+						Text:           rawMsg,
+						DeliveryStatus: "REPLIED",
+						CreatedAtMs:    1798031900832,
+					},
+				},
+			},
+		},
+	}
+	rawBytes, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "workspace_state.json"), rawBytes, 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	s, err := New(dir, 0, "")
+	if err != nil {
+		t.Fatalf("New store: %v", err)
+	}
+	snap := s.Snapshot()
+	if len(snap.BotConversations) != 1 {
+		t.Fatalf("expected 1 bot conversation, got %d", len(snap.BotConversations))
+	}
+	healed := snap.BotConversations[0]
+	if healed.MessageSeq != 42 {
+		t.Fatalf("expected MessageSeq bumped from 41 to 42 on runaway URL heal, got %d", healed.MessageSeq)
+	}
+	if strings.Contains(healed.Messages[0].Text, "FnBFnBFnB") {
+		t.Fatalf("expected hydrated BotConversation bubble healed on startup")
 	}
 }

@@ -31,7 +31,15 @@ func IsSyntheticThoughtUsageStep(step proto.BotProcessStep) bool {
 // used by all clients (Android, macOS, Linux) for icons, grouping, and argument rendering.
 func ClassifyToolKind(toolName, title, command string) string {
 	n := strings.ToLower(strings.TrimSpace(toolName))
-	t := strings.ToLower(strings.TrimSpace(title))
+	rawTitle := strings.TrimSpace(title)
+	if n == "" {
+		if after, ok := strings.CutPrefix(rawTitle, "调用工具 · "); ok {
+			n = strings.ToLower(strings.TrimSpace(after))
+		} else if after, ok := strings.CutPrefix(rawTitle, "内置工具 · "); ok {
+			n = strings.ToLower(strings.TrimSpace(after))
+		}
+	}
+	t := strings.ToLower(rawTitle)
 	c := strings.ToLower(strings.TrimSpace(command))
 
 	if n == "todowrite" || n == "todo_write" || strings.Contains(t, "任务执行计划") || strings.Contains(t, "执行计划") {
@@ -420,14 +428,50 @@ func ExtractToolTargetAndArgs(toolKind, toolName string, rawArgs json.RawMessage
 	return clipProcessLog(target, 64), args
 }
 
+// SanitizeSingleLineStepTitle normalizes a raw tool/step title into a clean single-line
+// headline (taking the first non-empty line, collapsing whitespace, and capping rune length).
+// Prevents multi-line heredoc commands (e.g. `python3 << 'EOF'\n...`) from leaking embedded
+// newlines into compact single-line UI headers across iOS, Android, macOS, and Linux.
+func SanitizeSingleLineStepTitle(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	firstLine := ""
+	for _, seg := range strings.FieldsFunc(trimmed, func(r rune) bool { return r == '\n' || r == '\r' }) {
+		clean := strings.Join(strings.Fields(seg), " ")
+		if clean != "" {
+			firstLine = clean
+			break
+		}
+	}
+	if firstLine == "" {
+		firstLine = strings.Join(strings.Fields(trimmed), " ")
+	}
+	if maxRunes > 0 {
+		runes := []rune(firstLine)
+		if len(runes) > maxRunes {
+			return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
+		}
+	}
+	return firstLine
+}
+
 // EnrichToolStep normalizes a BotProcessStep with structured ToolKind, ToolName, Status,
 // Target, ArgsSummary, and StartedAtMs while remaining fully backward-compatible with legacy fields.
 func EnrichToolStep(step proto.BotProcessStep, toolName string, rawArgs json.RawMessage, params map[string]any) proto.BotProcessStep {
+	if strings.ContainsAny(step.Title, "\r\n") {
+		if strings.TrimSpace(step.Command) == "" {
+			step.Command = strings.TrimSpace(step.Title)
+		}
+		step.Title = SanitizeSingleLineStepTitle(step.Title, 120)
+	}
 	if strings.TrimSpace(step.ToolName) == "" {
 		step.ToolName = strings.TrimSpace(toolName)
 	}
 	effTool := step.ToolName
-	if strings.TrimSpace(step.ToolKind) == "" {
+	curKind := strings.TrimSpace(step.ToolKind)
+	if curKind == "" || strings.EqualFold(curKind, "tool") {
 		step.ToolKind = ClassifyToolKind(effTool, step.Title, step.Command)
 	}
 	step.Status = InferStepStatus(step.Status, step.DurationLabel, step.Title, step.IsWarning)
@@ -444,6 +488,7 @@ func EnrichToolStep(step proto.BotProcessStep, toolName string, rawArgs json.Raw
 			}
 		}
 	}
+	step.Title = SanitizeSingleLineStepTitle(step.Title, 120)
 
 	if len(rawArgs) > 0 || len(params) > 0 || step.ToolKind == "mcp" {
 		tgt, args := ExtractToolTargetAndArgs(step.ToolKind, effTool, rawArgs, params)

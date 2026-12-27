@@ -21,6 +21,9 @@ import java.net.Proxy
 import java.net.Socket
 import java.net.URI
 import java.net.URL
+import javax.net.ssl.SNIHostName
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
@@ -42,6 +45,7 @@ data class NearbyHostCandidate(
     val name: String,
     val osKind: HostOsKind,
     val wsUrl: String,
+    val transportBadge: String = "Wi-Fi",
 )
 
 data class DiscoveredHostEndpoint(
@@ -207,6 +211,14 @@ object MiloHostDiscovery {
         fallbackToUnbound: Boolean = true,
         useNoProxyForLocal: Boolean = true,
     ): Socket? {
+        // Route Tailscale 100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net, and Tailnet peer names
+        // directly through Milo's built-in userspace tsnet stack (zero VpnService, zero Clash conflict).
+        if (MiloTailscaleManager.shouldRouteThroughBuiltIn(host)) {
+            val tsSock = MiloTailscaleManager.openSocket(host, port, timeoutMs)
+            if (tsSock != null) return tsSock
+            if (!fallbackToUnbound) return null
+        }
+
         val isLan = isPhysicalLanHost(host)
         val deadlineNs = System.nanoTime() + timeoutMs.toLong() * 1_000_000L
         if (isLan) {
@@ -445,6 +457,22 @@ object MiloHostDiscovery {
         ports: IntArray = intArrayOf(8787, 8788),
     ): List<NearbyHostCandidate> {
         val byKey = LinkedHashMap<String, NearbyHostCandidate>()
+        var tailnetFound: List<NearbyHostCandidate> = emptyList()
+        val tailnetLatch = if (MiloTailscaleManager.isRunning) {
+            CountDownLatch(1).also { latch ->
+                probePool.execute {
+                    try {
+                        tailnetFound = MiloTailscaleManager.discoverTailnetMiloHosts(
+                            timeoutMs = maxOf(timeoutMs + 600, 1400),
+                        )
+                    } finally {
+                        latch.countDown()
+                    }
+                }
+            }
+        } else {
+            null
+        }
         runCatching {
             DatagramSocket().use { sock ->
                 findActiveWifiNetwork()?.let { wifiNet -> runCatching { wifiNet.bindSocket(sock) } }
@@ -535,6 +563,15 @@ object MiloHostDiscovery {
                 )
             }
         }
+        if (tailnetLatch != null) {
+            runCatching { tailnetLatch.await(1600L, TimeUnit.MILLISECONDS) }
+            for (cand in tailnetFound) {
+                val dedupKey = cand.serverId.ifEmpty { cand.wsUrl }
+                if (!byKey.containsKey(dedupKey) && byKey.values.none { it.wsUrl == cand.wsUrl }) {
+                    byKey[dedupKey] = cand.copy(transportBadge = "Tailscale")
+                }
+            }
+        }
         return byKey.values.toList()
     }
 
@@ -562,6 +599,16 @@ object MiloHostDiscovery {
             seedCandidates.add("ws://10.0.2.2:8787/ws")
         }
         explicitSeeds.forEach { normalizeWSUrl(it)?.let(seedCandidates::add) }
+        if (MiloTailscaleManager.isRunning) {
+            MiloTailscaleManager.currentStatus.peers
+                .filter { it.online && it.primaryIp.isNotBlank() }
+                .take(12)
+                .forEach { peer ->
+                    val ip = peer.primaryIp
+                    val fmtHost = if (ip.contains(':') && !ip.startsWith("[")) "[$ip]" else ip
+                    seedCandidates.add("ws://$fmtHost:8787/ws")
+                }
+        }
         if (!cellularOnly) {
             nsdDiscovered.keys.forEach { seedCandidates.add(it) }
         }
@@ -774,15 +821,78 @@ object MiloHostDiscovery {
         return winner.get()
     }
 
+    fun sanitizeDirectAddressInput(raw: String): String {
+        var s = raw.trim()
+        while (s.length >= 2 && (
+            (s.startsWith("\"") && s.endsWith("\"")) ||
+                (s.startsWith("'") && s.endsWith("'")) ||
+                (s.startsWith("“") && s.endsWith("”"))
+            )
+        ) {
+            s = s.substring(1, s.length - 1).trim()
+        }
+        val lower = s.lowercase()
+        if (lower.startsWith("milo://") || lower.contains("#offer=") || lower.contains("offer=")) {
+            return s
+        }
+        s = s
+            .replace('：', ':')
+            .replace('。', '.')
+            .replace('．', '.')
+            .replace('／', '/')
+            .replace('［', '[')
+            .replace('］', ']')
+            .replace('\u3000', ' ')
+        return s.trim()
+    }
+
+    fun isValidSingleLabelHostname(rawHost: String): Boolean {
+        val h = rawHost.trim()
+        if (h.isEmpty() || h.length > 63 || h.contains('.') || h.contains(':') || h.contains('/')) return false
+        if (h.startsWith('-') || h.endsWith('-')) return false
+        var hasLetter = false
+        for (ch in h) {
+            when {
+                ch in 'a'..'z' || ch in 'A'..'Z' -> hasLetter = true
+                ch in '0'..'9' || ch == '-' -> {}
+                else -> return false
+            }
+        }
+        return hasLetter
+    }
+
+    fun isTailscaleHost(rawHost: String): Boolean {
+        val host = rawHost.trim().removeSurrounding("[", "]").substringBefore('%').lowercase()
+        if (host.isEmpty()) return false
+        if (host.endsWith(".ts.net") || host.endsWith(".tailscale.net") || host.contains(".ts.net")) return true
+        val parts = host.split('.')
+        if (parts.size == 4) {
+            val a = parts[0].toIntOrNull()
+            val b = parts[1].toIntOrNull()
+            val c = parts[2].toIntOrNull()
+            val d = parts[3].toIntOrNull()
+            if (a != null && b != null && c != null && d != null &&
+                a == 100 && b in 64..127 && c in 0..255 && d in 0..255
+            ) {
+                return true
+            }
+        }
+        if (host.startsWith("fd7a:115c:a1e0:")) return true
+        return false
+    }
+
     fun isLoopbackHost(rawHost: String): Boolean {
         val host = rawHost.trim().removeSurrounding("[", "]").lowercase()
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "10.0.2.2" || host == "0:0:0:0:0:0:0:1"
     }
 
     fun isPrivateOrLocalHost(rawHost: String): Boolean {
-        val host = rawHost.trim().removeSurrounding("[", "]").lowercase()
+        val host = rawHost.trim().removeSurrounding("[", "]").substringBefore('%').lowercase()
         if (host.isEmpty()) return false
-        if (isLoopbackHost(host) || host.endsWith(".local") || host.endsWith(".lan") || host.endsWith(".ts.net")) return true
+        if (isLoopbackHost(host) || isTailscaleHost(host) || host.endsWith(".local") || host.endsWith(".lan") ||
+            host.endsWith(".ts.net") || MiloTailscaleManager.isTailscaleAddressOrPeer(host)
+        ) return true
+        if (isValidSingleLabelHostname(host)) return true
         val parts = host.split('.')
         if (parts.size == 4) {
             val a = parts[0].toIntOrNull()
@@ -797,7 +907,7 @@ object MiloHostDiscovery {
                 if (a == 100 && b in 64..127) return true
             }
         }
-        if (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd")) return true
+        if (host.contains(':') && (host.startsWith("fe80:") || host.startsWith("fc") || host.startsWith("fd"))) return true
         return false
     }
 
@@ -824,7 +934,8 @@ object MiloHostDiscovery {
         // Always bypass system HTTP proxies for loopback targets (e.g. SSH local port-forwards on 127.0.0.1).
         val loopback = isLoopbackHost(host)
         val localOrPrivate = loopback || isPrivateOrLocalHost(host)
-        if (scheme == "https" || loopback) {
+        val useBuiltInTsnet = !loopback && MiloTailscaleManager.shouldRouteThroughBuiltIn(host)
+        if ((scheme == "https" && !useBuiltInTsnet) || loopback) {
             var conn: HttpURLConnection? = null
             return try {
                 val url = URL(urlStr)
@@ -851,17 +962,37 @@ object MiloHostDiscovery {
             }
         }
 
-        // Only allow raw cleartext HTTP/1.1 socket for private LAN / Tailscale hosts.
-        if (!isPrivateOrLocalHost(host)) return null
-        val port = if (parsed.port > 0) parsed.port else 80
+        // Only allow raw HTTP/1.1 socket for private LAN / Tailscale hosts (or built-in tsnet HTTPS).
+        if (!isPrivateOrLocalHost(host) && !useBuiltInTsnet) return null
+        val port = if (parsed.port > 0) parsed.port else if (scheme == "https") 443 else 80
         val cleanHost = host.removeSurrounding("[", "]")
         val pathAndQuery = buildString {
             append(if (parsed.rawPath.isNullOrEmpty()) "/" else parsed.rawPath)
             if (!parsed.rawQuery.isNullOrEmpty()) append('?').append(parsed.rawQuery)
         }
         val bodyBytes = jsonBody?.toByteArray(Charsets.UTF_8) ?: ByteArray(0)
-        val activeSock = openSmartTcpSocket(cleanHost, port, timeoutMs, fallbackToUnbound = true, useNoProxyForLocal = true)
+        val rawSock = openSmartTcpSocket(cleanHost, port, timeoutMs, fallbackToUnbound = true, useNoProxyForLocal = true)
             ?: return null
+        val activeSock: Socket = if (scheme == "https") {
+            try {
+                val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+                (factory.createSocket(rawSock, cleanHost, port, true) as SSLSocket).apply {
+                    soTimeout = timeoutMs
+                    val params = sslParameters
+                    if (!cleanHost.contains(':') && !cleanHost.all { it.isDigit() || it == '.' }) {
+                        runCatching { params.serverNames = listOf(SNIHostName(cleanHost)) }
+                    }
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    sslParameters = params
+                    startHandshake()
+                }
+            } catch (_: Throwable) {
+                runCatching { rawSock.close() }
+                return null
+            }
+        } else {
+            rawSock
+        }
         activeSock.use { sock ->
             sock.soTimeout = timeoutMs
             val hostBracketed = if (cleanHost.contains(':')) "[$cleanHost]" else cleanHost
@@ -948,30 +1079,56 @@ object MiloHostDiscovery {
     }
 
     fun classifyTransport(wsUrl: String): TransportKind {
-        if (wsUrl.contains("/v1/relay/")) return TransportKind.RELAY
-        if (MiloSshTunnelManager.isSshTunnelUrl(wsUrl)) return TransportKind.SSH
-        val host = runCatching { URL(toHTTPBase(wsUrl)).host }.getOrNull().orEmpty()
+        val norm = normalizeWSUrl(wsUrl) ?: wsUrl
+        if (norm.contains("/v1/relay/")) return TransportKind.RELAY
+        if (MiloSshTunnelManager.isSshTunnelUrl(norm)) return TransportKind.SSH
+        val host = runCatching { URI(toHTTPBase(norm)).host ?: URL(toHTTPBase(norm)).host }.getOrNull().orEmpty()
             .trim()
             .removeSurrounding("[", "]")
+            .substringBefore('%')
             .lowercase()
         return when {
             host == "127.0.0.1" || host == "localhost" || host == "10.0.2.2" || host == "::1" -> TransportKind.USB
-            host.startsWith("100.") || host.endsWith(".ts.net") || host.contains(".ts.net") -> TransportKind.TAILSCALE
-            wsUrl.startsWith("wss://") || host.contains("trycloudflare.com") -> TransportKind.TUNNEL
+            isTailscaleHost(host) || MiloTailscaleManager.isTailscaleAddressOrPeer(host) -> TransportKind.TAILSCALE
+            isValidSingleLabelHostname(host) -> TransportKind.TAILSCALE
+            norm.startsWith("wss://", ignoreCase = true) || host.contains("trycloudflare.com") -> TransportKind.TUNNEL
+            isCellularOnlyNoWifi() -> TransportKind.TAILSCALE
             else -> TransportKind.LAN
         }
     }
 
+    private fun ensureDefaultDaemonPortForCleartextWs(wsUrlWithoutQuery: String): String {
+        if (!wsUrlWithoutQuery.startsWith("ws://", ignoreCase = true)) return wsUrlWithoutQuery
+        val httpForm = "http://" + wsUrlWithoutQuery.substring(5)
+        val parsed = runCatching { URI(httpForm) }.getOrNull() ?: return wsUrlWithoutQuery
+        if (parsed.port > 0) return wsUrlWithoutQuery
+        val host = parsed.host?.trim().orEmpty()
+        if (host.isEmpty() || !isPrivateOrLocalHost(host)) return wsUrlWithoutQuery
+        val hostWithBrackets = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        val path = parsed.rawPath.orEmpty().ifEmpty { "/ws" }
+        return "ws://$hostWithBrackets:8787$path"
+    }
+
     fun normalizeWSUrl(raw: String): String? {
-        val trimmed = raw.trim().substringBefore('#')
+        val sanitized = sanitizeDirectAddressInput(raw)
+        val trimmed = sanitized.trim().substringBefore('#')
         if (trimmed.isEmpty()) return null
         val qIdx = trimmed.indexOf('?')
         val pathPart = (if (qIdx >= 0) trimmed.substring(0, qIdx) else trimmed).trim().trimEnd('/')
         val querySuffix = if (qIdx >= 0) trimmed.substring(qIdx) else ""
         if (pathPart.isEmpty()) return null
         if (pathPart.startsWith("ws://", ignoreCase = true) || pathPart.startsWith("wss://", ignoreCase = true)) {
-            val fixed = if (pathPart.endsWith("/ws") || pathPart.contains("/v1/relay/")) pathPart else "$pathPart/ws"
-            return fixed + querySuffix
+            val schemeNormalized = if (pathPart.startsWith("wss://", ignoreCase = true)) {
+                "wss://" + pathPart.substring(6)
+            } else {
+                "ws://" + pathPart.substring(5)
+            }
+            val fixed = if (schemeNormalized.endsWith("/ws") || schemeNormalized.contains("/v1/relay/")) {
+                schemeNormalized
+            } else {
+                "$schemeNormalized/ws"
+            }
+            return ensureDefaultDaemonPortForCleartextWs(fixed) + querySuffix
         }
         if (pathPart.startsWith("http://", ignoreCase = true) || pathPart.startsWith("https://", ignoreCase = true)) {
             val base = when {
@@ -980,11 +1137,17 @@ object MiloHostDiscovery {
             }.trimEnd('/')
             val cleanBase = if (base.endsWith("/pair")) base.removeSuffix("/pair") else base
             val fixed = if (cleanBase.endsWith("/ws") || cleanBase.contains("/v1/relay/")) cleanBase else "$cleanBase/ws"
-            return fixed + querySuffix
+            return ensureDefaultDaemonPortForCleartextWs(fixed) + querySuffix
         }
-        if (pathPart.contains(".") || pathPart.contains(":") || pathPart.equals("localhost", ignoreCase = true)) {
-            val explicitWs = pathPart.endsWith("/ws")
-            val hostPortRaw = if (explicitWs) pathPart.removeSuffix("/ws").trimEnd('/') else pathPart
+        val explicitWs = pathPart.endsWith("/ws")
+        val hostPortRaw = if (explicitWs) pathPart.removeSuffix("/ws").trimEnd('/') else pathPart
+        val bareCandidateHost = hostPortRaw.substringBefore(':')
+        if (hostPortRaw.contains(".") ||
+            hostPortRaw.contains(":") ||
+            hostPortRaw.equals("localhost", ignoreCase = true) ||
+            isValidSingleLabelHostname(hostPortRaw) ||
+            (bareCandidateHost.isNotEmpty() && MiloTailscaleManager.isTailscaleAddressOrPeer(bareCandidateHost))
+        ) {
             val colonCount = hostPortRaw.count { it == ':' }
             val withPort = when {
                 hostPortRaw.startsWith("[") -> {

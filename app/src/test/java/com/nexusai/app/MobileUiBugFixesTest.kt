@@ -332,12 +332,14 @@ class MobileUiBugFixesTest {
             assertTrue("$rel must use 120Hz first-frame dt fallback", src.contains("1f / 120f"))
         }
 
-        // 3. Every secondary Window / Dialog / Overlay must apply peak 120Hz refresh rate so LTPO never drops to 60Hz
+        // 3. Every secondary Window / Dialog / Overlay / Popup / Activity must apply peak 120Hz refresh rate so LTPO never drops to 60Hz
         for (rel in listOf(
             "app/src/main/java/com/nexusai/app/MainActivity.kt",
             "app/src/main/java/com/nexusai/app/ui/components/HostSwitchProgressOverlay.kt",
             "app/src/main/java/com/nexusai/app/ui/components/MiloToast.kt",
             "app/src/main/java/com/nexusai/app/ui/components/MonochromeDialog.kt",
+            "app/src/main/java/com/nexusai/app/ui/components/AnchoredPopover.kt",
+            "app/src/main/java/com/nexusai/app/ui/components/QrScannerActivity.kt",
             "app/src/main/java/com/nexusai/app/ui/bot/BotSheets.kt",
             "app/src/main/java/com/nexusai/app/ui/bot/LiveBrowserTakeoverSheet.kt",
             "app/src/main/java/com/nexusai/app/core/AttachmentMediaPreview.kt",
@@ -346,6 +348,17 @@ class MobileUiBugFixesTest {
             val src = readSrc(rel)
             assertTrue("$rel must request peak 120Hz refresh rate", src.contains("DisplayRefreshRateHelper.applyPeakRefreshRate"))
         }
+
+        // 4. Panel & Pinned Feature Workspace scroll containers must explicitly vote REQUESTED_FRAME_RATE_CATEGORY_HIGH on Android 15+
+        for (rel in listOf(
+            "app/src/main/java/com/nexusai/app/ui/panel/PanelTabView.kt",
+            "app/src/main/java/com/nexusai/app/ui/panel/PinnedFeatureWorkspaceView.kt",
+        )) {
+            val src = readSrc(rel)
+            assertTrue("$rel must apply high frame rate category on scroll containers", src.contains("DisplayRefreshRateHelper.applyHighFrameRate"))
+        }
+        val helperSrc = readSrc("app/src/main/java/com/nexusai/app/core/DisplayRefreshRateHelper.kt")
+        assertTrue("DisplayRefreshRateHelper must recursively boost scroll containers via applyHighFrameRateTree", helperSrc.contains("fun applyHighFrameRateTree("))
     }
 
     @Test
@@ -1032,5 +1045,100 @@ class MobileUiBugFixesTest {
             AppStore.resetSystemDarkSyncForTests(systemDark = savedSysDark, hasSynced = savedHasSynced)
             AppStore.setThemeMode(savedMode)
         }
+    }
+
+    @Test
+    fun cjkPunctuationAdjacentBoldAndMultilineEmphasisNeverLeakAsterisks() {
+        val sample = listOf(
+            "大白话定调：今天这波跌，核心是**“上面有国安局按着脖子（NSA 管研究）、下面有收入跟不上烧钱（OpenAI 停滞+软银债）”**。",
+            "**Blackwell 合约价首次月度下滑：**SemiAnalysis 最新报告显示",
+            "**昨晚的“司法部无罪”为什么没扛住？**市场冷静下来后发现",
+            "跌了**5%**后暴涨**$1,150亿**美元",
+            "**第一行重点\n第二行延续**",
+        ).joinToString("\n\n")
+        val plain = com.nexusai.app.ui.chat.ChatMarkdownRenderer.formatSelectablePlainText(sample)
+        assertFalse("CJK punctuation-adjacent bold must not leak raw **: $plain", plain.contains("**"))
+        assertTrue(plain.contains("核心是“上面有国安局按着脖子（NSA 管研究）、下面有收入跟不上烧钱（OpenAI 停滞+软银债）”。"))
+        assertTrue(plain.contains("Blackwell 合约价首次月度下滑：SemiAnalysis"))
+        assertTrue(plain.contains("跌了5%后暴涨$1,150亿美元"))
+
+        val preserved = com.nexusai.app.ui.chat.ChatMarkdownRenderer.formatSelectablePlainText(
+            "公式 2**10 与路径 **/*.go 与代码 `a**b`",
+        )
+        assertTrue(preserved.contains("2**10"))
+        assertTrue(preserved.contains("**/*.go"))
+        assertTrue(preserved.contains("a**b"))
+    }
+
+    @Test
+    fun markdownTableResponsiveViewportFitPreservesTwoColumnKeyValueReadability() {
+        val twoColRows = listOf(
+            listOf("项目", "值"),
+            listOf("套餐", "Claude Pro (`claude_pro`)，通过 Google Play 订阅"),
+            listOf("额外用量 (Extra Usage)", "未开启，原因是组织层面已禁用"),
+        )
+        assertTrue(ChatMarkdownRenderer.shouldFitTableToViewport(twoColRows))
+        val spec2 = ChatMarkdownRenderer.computeTableColumnLayout(
+            rows = twoColRows,
+            availWidthPx = 1050,
+            fitViewport = true,
+            scrollMaxColPx = 740,
+        )
+        assertTrue(spec2.fitViewport)
+        assertFalse("Key column must not be shrunk below its capped natural width", spec2.shrinkCols[0])
+        assertTrue("Value column must shrink and stretch to fill remaining viewport width", spec2.shrinkCols[1] && spec2.stretchCols[1])
+        assertTrue(spec2.colMaxWidthsPx[0] in 400..480)
+        assertEquals(Int.MAX_VALUE, spec2.colMaxWidthsPx[1])
+
+        val compactThreeCol = listOf(
+            listOf("端", "状态", "耗时"),
+            listOf("iOS", "通过", "5.9s"),
+        )
+        assertTrue(ChatMarkdownRenderer.shouldFitTableToViewport(compactThreeCol))
+
+        val denseThreeCol = listOf(
+            listOf("模式", "现在的行为", "位置"),
+            listOf("自动编辑 AUTO_EDIT", "只允许读和改文件，不执行终端命令，走独立策略控制", "providers/drivers.go decideAgyToolPermission"),
+        )
+        assertFalse(ChatMarkdownRenderer.shouldFitTableToViewport(denseThreeCol))
+    }
+
+    @Test
+    fun streamingScrollDetachImmediatelyHonorsShortUpwardFlicksAndDirectionalReattach() {
+        val detachedOnDrag = ChatScrollMath.resolveUserDetachedOnScroll(
+            currentlyDetached = false,
+            dy = -12,
+            isUserGestureOrFling = true,
+            distanceFromBottomPx = 12,
+            reattachThresholdPx = 48,
+        )
+        assertTrue(detachedOnDrag)
+
+        val preservedOnShrink = ChatScrollMath.resolveUserDetachedOnScroll(
+            currentlyDetached = detachedOnDrag,
+            dy = 0,
+            isUserGestureOrFling = false,
+            distanceFromBottomPx = 10,
+            reattachThresholdPx = 48,
+        )
+        assertTrue(preservedOnShrink)
+
+        val stillDetachedMidway = ChatScrollMath.resolveUserDetachedOnScroll(
+            currentlyDetached = preservedOnShrink,
+            dy = 30,
+            isUserGestureOrFling = true,
+            distanceFromBottomPx = 120,
+            reattachThresholdPx = 48,
+        )
+        assertTrue(stillDetachedMidway)
+
+        val reattachedAtBottom = ChatScrollMath.resolveUserDetachedOnScroll(
+            currentlyDetached = stillDetachedMidway,
+            dy = 30,
+            isUserGestureOrFling = true,
+            distanceFromBottomPx = 20,
+            reattachThresholdPx = 48,
+        )
+        assertFalse(reattachedAtBottom)
     }
 }

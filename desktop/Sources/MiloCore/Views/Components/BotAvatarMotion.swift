@@ -1351,6 +1351,17 @@ final class BotAvatarMotionState {
         mood != .idle || directAction != nil || oneShotAction != nil || currentPose.maxDeltaFromNeutral > 0.04
     }
 
+    var hasActiveOneShot: Bool {
+        oneShotAction != nil
+    }
+
+    func resetAfterPause() {
+        lastSampleDate = nil
+        if oneShotAction == nil {
+            currentPose = .neutral
+        }
+    }
+
     func applyPhaseSeed(_ seedKey: String?) {
         guard !phaseSeedApplied, let seedKey, !seedKey.isEmpty else { return }
         phaseSeedApplied = true

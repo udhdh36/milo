@@ -305,7 +305,7 @@ for raw in sys.stdin:
             {"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Turn1 old answer repeated"}},
             {"sessionUpdate":"tool_call","toolCallId":"tc_old","title":"Bash","status":"completed"},
         ]:
-            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid_1234567890abcdef","update":upd}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":msg["params"]["sessionId"],"update":upd}}) + "\n")
         sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}) + "\n")
         sys.stdout.flush()
     elif method == "session/set_config_option":
@@ -318,7 +318,7 @@ for raw in sys.stdin:
             {"sessionUpdate":"tool_call","toolCallId":"tc_new","title":"Read","status":"completed"},
             {"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Turn2 fresh answer"}},
         ]:
-            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sid_1234567890abcdef","update":upd}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":msg["params"]["sessionId"],"update":upd}}) + "\n")
         sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"thoughtTokens":5}}}) + "\n")
         sys.stdout.flush()
         break
@@ -1035,5 +1035,142 @@ for raw in sys.stdin:
 	rB := runAgyACP(ctx, oneShotPath, TurnRequest{Provider: "Antigravity", Model: "gemini-4-neon", Prompt: "b", Workdir: tmpDir}, StreamCallbacks{})
 	if rB.Error != nil || rB.FullText != "oneshot-ok" {
 		t.Fatalf("oneshot turn B should transparently recover via cold retry, got: %+v", rB)
+	}
+}
+
+func TestAgyACPRejectsLateForeignSessionEvents(t *testing.T) {
+	CloseWarmAgyACPPool()
+	t.Cleanup(CloseWarmAgyACPPool)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fake-agy")
+	script := `#!/usr/bin/env python3
+import json, sys
+def send(**kw):
+    print(json.dumps(dict(jsonrpc="2.0",**kw)),flush=True)
+def chunk(sid,kind,text):
+    send(method="session/update",params=dict(sessionId=sid,update=dict(sessionUpdate=kind,content=dict(type="text",text=text))))
+for line in sys.stdin:
+    req=json.loads(line)
+    mid=req["id"]
+    method=req["method"]
+    if method=="session/new":
+        send(id=mid,result=dict(sessionId="new-session"))
+    elif method=="session/prompt":
+        chunk("old-session","agent_message_chunk","old-report")
+        chunk("old-session","agent_thought_chunk","old-thought")
+        send(method="session/update",params=dict(sessionId="old-session",update=dict(sessionUpdate="tool_call",toolCallId="old",title="Read",status="completed")))
+        send(id=99,method="session/request_permission",params=dict(sessionId="old-session",toolCall=dict(name="run_command",kind="execute"),options=[dict(optionId="allow",kind="allow_once")]))
+        response=json.loads(sys.stdin.readline())
+        if response["result"]["outcome"]["outcome"]!="cancelled":
+            chunk("new-session","agent_message_chunk","wrong-approval")
+        chunk("new-session","agent_message_chunk","current-report")
+        send(id=mid,result=dict(stopReason="end_turn"))
+    else:
+        send(id=mid,result={})
+`
+	if err := os.WriteFile(path, []byte(script), 0755); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var stream strings.Builder
+	res := runAgyACP(ctx, path, TurnRequest{Provider: "Antigravity", Workdir: dir, Permission: "FULL_ACCESS", Prompt: "new"}, StreamCallbacks{
+		OnTextDelta:     func(s string) { stream.WriteString(s) },
+		OnThinkingDelta: func(s string) { stream.WriteString(s) },
+	})
+	if res.Error != nil || stream.String() != "current-report" || res.FullText != "current-report" || res.ThinkingText != "" || len(res.Steps) != 0 {
+		t.Fatalf("mixed session output: stream=%q result=%+v", stream.String(), res)
+	}
+}
+
+func TestWarmAgyWorkersStayWithTheirBot(t *testing.T) {
+	pool := &agyACPWorkerPool{}
+	defer pool.closeAll()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fake-agy")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\ncat >/dev/null\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	workers := map[string]*agyACPWorker{}
+	for _, owner := range []string{"bot_a", "bot_b", "bot_a", "bot_b"} {
+		w, warm, err := pool.acquire(path, dir, owner, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w.initialized = true
+		pool.release(w, true)
+		if expected := workers[owner]; warm != (expected != nil) || warm && w != expected {
+			t.Fatalf("unexpected worker for %s: warm=%v", owner, warm)
+		}
+		workers[owner] = w
+	}
+}
+
+func TestFullStepOutputLogPreservedAndAntigravityTruncatedFileResolved(t *testing.T) {
+	brainDir := t.TempDir()
+	prevBrain := antigravityBrainRootOverride
+	antigravityBrainRootOverride = brainDir
+	defer func() { antigravityBrainRootOverride = prevBrain }()
+
+	// 1. Antigravity file:/// output inside brain root resolves full multi-KB content instead of chopping at 240 runes
+	stepOutDir := filepath.Join(brainDir, "22ba6ea4-5965-4c35-a250-750000000000", ".system_generated", "steps", "8")
+	if err := os.MkdirAll(stepOutDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fullOutPath := filepath.Join(stepOutDir, "output.txt")
+	var fullBody strings.Builder
+	fullBody.WriteString("Command exited with code 0.\n\nCommand output:\n")
+	for i := 1; i <= 60; i++ {
+		fmt.Fprintf(&fullBody, "12-24 10:13:%02d.699 085 status=discharging volt=4493 charge=%d\n", i%60, 6000+i)
+	}
+	if err := os.WriteFile(fullOutPath, []byte(fullBody.String()), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	agyTruncated := fmt.Sprintf(
+		"The tool's output was truncated due to being too long. You can find the full output in a file at file://%s.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 0.\n\nCommand output:\npreview-only-line",
+		fullOutPath,
+	)
+	rawUpdate, _ := json.Marshal(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "tc_adb_full",
+		"title":         "终端命令执行",
+		"name":          "run_command",
+		"kind":          "execute",
+		"status":        "completed",
+		"rawInput":      map[string]any{"CommandLine": "adb shell dumpsys batterystats"},
+		"rawOutput":     map[string]any{"output": agyTruncated},
+	})
+	_, _, step := ParseAgyACPUpdate(rawUpdate)
+	if step == nil {
+		t.Fatal("expected parsed tool_call_update step")
+	}
+	if strings.Contains(step.OutputLog, "The tool's output was truncated") {
+		t.Fatalf("expected Antigravity truncation preamble stripped/resolved, got %q", step.OutputLog[:min(160, len(step.OutputLog))])
+	}
+	if len([]rune(step.OutputLog)) < 1500 || !strings.Contains(step.OutputLog, "charge=6060") {
+		t.Fatalf("expected full multi-KB log preserved (>1500 runes, tail charge=6060), got len=%d", len([]rune(step.OutputLog)))
+	}
+
+	// 2. Security containment: file:/// pointing OUTSIDE brain root must never be read, falling back to stripping header
+	outsideFile := filepath.Join(t.TempDir(), "secret.txt")
+	_ = os.WriteFile(outsideFile, []byte("TOP_SECRET_SHOULD_NOT_READ"), 0o600)
+	outsidePayload := fmt.Sprintf(
+		"The tool's output was truncated due to being too long. You can find the full output in a file at file://%s.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 0.\n\nCommand output:\nsafe-embedded-preview-line-1\nsafe-embedded-preview-line-2",
+		outsideFile,
+	)
+	cleanedOutside := clipStepOutputLog(outsidePayload)
+	if strings.Contains(cleanedOutside, "TOP_SECRET_SHOULD_NOT_READ") {
+		t.Fatal("containment breach: read file outside brain root!")
+	}
+	if !strings.HasPrefix(cleanedOutside, "safe-embedded-preview-line-1") {
+		t.Fatalf("expected fallback to clean embedded preview, got %q", cleanedOutside)
+	}
+
+	// 3. Huge >12,000-rune output keeps both head and tail markers
+	huge := "HEAD_ANCHOR\n" + strings.Repeat("log-line-payload-0123456789\n", 600) + "TAIL_ANCHOR"
+	clippedHuge := clipStepOutputLog(huge)
+	if !strings.HasPrefix(clippedHuge, "HEAD_ANCHOR") || !strings.HasSuffix(clippedHuge, "TAIL_ANCHOR") || !strings.Contains(clippedHuge, "中间已省略") {
+		t.Fatalf("expected head+tail middle-omission format, got len=%d", len([]rune(clippedHuge)))
 	}
 }

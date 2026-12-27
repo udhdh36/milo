@@ -104,3 +104,58 @@ func TestSessionUpsertRejectsStaleMessageCopy(t *testing.T) {
 		t.Fatalf("older copy resurrected deleted messages: %d", n)
 	}
 }
+
+// chat.regenerate and chat.editResend mutate session.Messages on the daemon and must bump MessageSeq
+// so clients holding optimistic local bumps never reject the authoritative daemon sessionUpsert.
+func TestChatRegenerateAndEditResendAdvanceMessageSeq(t *testing.T) {
+	srv, _ := setupTestServer(t)
+	base := proto.ChatSession{
+		ID:         "sess_regen_seq",
+		Title:      "regen",
+		MessageSeq: 3,
+		Messages: []proto.ChatMessage{
+			{ID: "u1", IsUser: true, Text: "first"},
+			{ID: "a1", Text: "reply 1"},
+			{ID: "u2", IsUser: true, Text: "second"},
+			{ID: "a2", Text: "reply 2"},
+		},
+	}
+	upsertSession(t, srv, base)
+	seqBefore := sessionByID(srv, "sess_regen_seq").MessageSeq
+
+	regenEnv := srv.executeSyncRPC(proto.RpcEnvelope{
+		ID:     "rpc_regen_seq",
+		Method: "chat.regenerate",
+		Params: mustJSON(map[string]any{
+			"sessionId":          "sess_regen_seq",
+			"assistantMessageId": "a1",
+		}),
+	})
+	if regenEnv.OK == nil || !*regenEnv.OK {
+		t.Fatalf("chat.regenerate failed: %s", regenEnv.Error)
+	}
+	srv.Engine.StopChat("sess_regen_seq")
+	afterRegen := sessionByID(srv, "sess_regen_seq")
+	if afterRegen.MessageSeq <= seqBefore {
+		t.Fatalf("chat.regenerate must advance MessageSeq: before=%d after=%d", seqBefore, afterRegen.MessageSeq)
+	}
+
+	seqBeforeEdit := afterRegen.MessageSeq
+	editEnv := srv.executeSyncRPC(proto.RpcEnvelope{
+		ID:     "rpc_edit_seq",
+		Method: "chat.editResend",
+		Params: mustJSON(map[string]any{
+			"sessionId":     "sess_regen_seq",
+			"userMessageId": "u1",
+			"newText":       "edited prompt",
+		}),
+	})
+	if editEnv.OK == nil || !*editEnv.OK {
+		t.Fatalf("chat.editResend failed: %s", editEnv.Error)
+	}
+	srv.Engine.StopChat("sess_regen_seq")
+	afterEdit := sessionByID(srv, "sess_regen_seq")
+	if afterEdit.MessageSeq <= seqBeforeEdit {
+		t.Fatalf("chat.editResend must advance MessageSeq: before=%d after=%d", seqBeforeEdit, afterEdit.MessageSeq)
+	}
+}

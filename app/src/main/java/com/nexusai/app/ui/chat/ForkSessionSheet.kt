@@ -30,6 +30,8 @@ import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
+import com.nexusai.app.core.applyPressFeedback
+import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
 import com.nexusai.app.core.fontMedium
@@ -37,7 +39,6 @@ import com.nexusai.app.core.fontRegular
 import com.nexusai.app.core.fontSemibold
 import com.nexusai.app.core.makeDivider
 import com.nexusai.app.core.roundedBg
-import com.nexusai.app.core.topRoundedBg
 import com.nexusai.app.model.ChatMessage
 import com.nexusai.app.model.ChatSession
 import com.nexusai.app.state.AppStore
@@ -45,7 +46,7 @@ import com.nexusai.app.ui.components.MiloToast
 import kotlin.math.roundToInt
 
 /**
- * Bottom sheet for branching a conversation from a selected message:
+ * Centered Quiet Luxury modal for branching a conversation from a selected message:
  * 1) Fork into a new session within the current project / standalone scope.
  * 2) Fork into a brand-new project or any other existing project.
  */
@@ -78,9 +79,15 @@ object ForkSessionSheet {
             orientation = LinearLayout.VERTICAL
             isClickable = true
             isFocusable = true
-            background = topRoundedBg(p.bgSurface, context.dpF(MiloRadius.SHEET))
-            setPadding(context.dp(18f), context.dp(10f), context.dp(18f), context.dp(22f))
+            background = roundedBg(
+                fillColor = p.bgSurface,
+                radiusPx = context.dpF(MiloRadius.DIALOG),
+                strokeWidthPx = context.dp(0.8f).coerceAtLeast(1),
+                strokeColor = p.borderStrong,
+            )
+            setPadding(context.dp(18f), context.dp(18f), context.dp(18f), context.dp(18f))
         }
+        applySoftShadow(rootCard, 20f)
 
         val scrimBg = View(context).apply {
             setBackgroundColor(if (p.isDark) 0x70000000 else 0x44000000)
@@ -94,16 +101,18 @@ object ForkSessionSheet {
                 if (!ValueAnimator.areAnimatorsEnabled() || !dialog.isShowing) {
                     dialog.dismiss()
                 } else {
-                    val startY = rootCard.translationY
-                    val targetY = (rootCard.height.takeIf { it > 0 }?.toFloat()
-                        ?: (context.resources.displayMetrics.heightPixels * 0.55f)).coerceAtLeast(context.dpF(240f))
                     val startAlpha = scrimBg.alpha
+                    val startCardAlpha = rootCard.alpha
+                    val startScale = rootCard.scaleX
                     ValueAnimator.ofFloat(0f, 1f).apply {
                         duration = MiloMotion.SHEET_EXIT_MS
                         interpolator = MiloMotion.EASE_OUT
                         addUpdateListener { va ->
                             val f = va.animatedValue as Float
-                            rootCard.translationY = startY + (targetY - startY) * f
+                            rootCard.alpha = startCardAlpha * (1f - f)
+                            val s = startScale - (startScale - 0.96f) * f
+                            rootCard.scaleX = s
+                            rootCard.scaleY = s
                             scrimBg.alpha = startAlpha * (1f - f)
                         }
                         addListener(
@@ -122,17 +131,6 @@ object ForkSessionSheet {
             }
         }
         scrimBg.setOnClickListener { dismissSmooth() }
-
-        // Top drag handle
-        rootCard.addView(
-            View(context).apply {
-                background = roundedBg(p.borderStrong, context.dpF(2f))
-            },
-            LinearLayout.LayoutParams(context.dp(36f), context.dp(4f)).apply {
-                gravity = Gravity.CENTER_HORIZONTAL
-                bottomMargin = context.dp(14f)
-            },
-        )
 
         val headerRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -173,6 +171,7 @@ object ForkSessionSheet {
                 setTextColor(p.textSecondary)
                 setPadding(context.dp(13f), context.dp(6f), context.dp(13f), context.dp(6f))
                 background = roundedBg(p.bgElevated, context.dpF(14f))
+                applyPressFeedback(p, cornerRadiusDp = 14f)
                 setOnClickListener { dismissSmooth() }
             },
         )
@@ -210,6 +209,7 @@ object ForkSessionSheet {
                 gravity = Gravity.CENTER_VERTICAL
                 background = roundedBg(p.bgElevated, context.dpF(18f))
                 setPadding(context.dp(15f), context.dp(14f), context.dp(14f), context.dp(14f))
+                applyPressFeedback(p, cornerRadiusDp = 18f)
                 setOnClickListener {
                     onClick()
                 }
@@ -360,6 +360,7 @@ object ForkSessionSheet {
             setTextColor(p.bgSurface)
             background = roundedBg(p.textPrimary, context.dpF(12f))
             setPadding(context.dp(12f), context.dp(8f), context.dp(12f), context.dp(8f))
+            applyPressFeedback(p, cornerRadiusDp = 12f, onDarkSurface = !p.isDark)
             setOnClickListener {
                 val name = newProjInput.text?.toString()?.trim()?.ifEmpty { defaultNewProjName } ?: defaultNewProjName
                 val (proj, _) = AppStore.forkSessionToNewProject(
@@ -411,6 +412,7 @@ object ForkSessionSheet {
             val projectsCard = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 background = roundedBg(p.bgElevated, context.dpF(16f))
+                clipToOutline = true
             }
             orderedProjects.forEachIndexed { idx, proj ->
                 val isCurrentProj = proj.id == sourceSession.projectId
@@ -418,6 +420,7 @@ object ForkSessionSheet {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                     setPadding(context.dp(14f), context.dp(12f), context.dp(14f), context.dp(12f))
+                    applyPressFeedback(p)
                     setOnClickListener {
                         AppStore.forkSessionFromMessage(
                             sourceSessionId = sourceSession.id,
@@ -478,6 +481,15 @@ object ForkSessionSheet {
 
         contentCol.addView(targetPickerContainer)
 
+        val maxCardW = minOf(
+            context.resources.displayMetrics.widthPixels - context.dp(32f),
+            context.dp(376f),
+        )
+        val modalLp = FrameLayout.LayoutParams(
+            maxCardW,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.CENTER,
+        )
         val backdrop = FrameLayout(context).apply {
             addView(
                 scrimBg,
@@ -486,14 +498,7 @@ object ForkSessionSheet {
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 ),
             )
-            addView(
-                rootCard,
-                FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.BOTTOM,
-                ),
-            )
+            addView(rootCard, modalLp)
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(backdrop) { _, insets ->
@@ -501,16 +506,14 @@ object ForkSessionSheet {
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
             val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
             val top = insets.getInsets(WindowInsetsCompat.Type.statusBars()).top
-            val imeOpen = ime > nav + context.dp(40f)
-            backdrop.setPadding(sys.left, top + context.dp(24f), sys.right, if (imeOpen) ime else 0)
-            rootCard.setPadding(
-                context.dp(18f),
-                context.dp(10f),
-                context.dp(18f),
-                context.dp(22f) + (if (imeOpen) 0 else nav),
-            )
+            val bottomInset = maxOf(ime, nav)
+            modalLp.topMargin = top + context.dp(16f)
+            modalLp.bottomMargin = bottomInset + context.dp(16f)
+            modalLp.leftMargin = sys.left + context.dp(16f)
+            modalLp.rightMargin = sys.right + context.dp(16f)
+            rootCard.layoutParams = modalLp
             val screenH = context.resources.displayMetrics.heightPixels
-            val avail = (screenH - top - maxOf(ime, nav) - context.dp(120f)).coerceAtLeast(context.dp(160f))
+            val avail = (screenH - top - bottomInset - context.dp(132f)).coerceAtLeast(context.dp(160f))
             scroll.updateMaxHeightPx(minOf(maxPreferredH, avail))
             insets
         }
@@ -528,23 +531,30 @@ object ForkSessionSheet {
         }
         dialog.show()
         if (ValueAnimator.areAnimatorsEnabled()) {
-            val startY = context.resources.displayMetrics.heightPixels * 0.42f
-            rootCard.translationY = startY
+            rootCard.alpha = 0f
+            rootCard.scaleX = 0.95f
+            rootCard.scaleY = 0.95f
             scrimBg.alpha = 0f
             val spring = ChoreographerSpringAnimator(
                 stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
                 dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
-                onUpdate = { pos ->
-                    rootCard.translationY = pos
-                    scrimBg.alpha = (1f - (pos / startY)).coerceIn(0f, 1f)
+                onUpdate = { raw ->
+                    val frac = (raw / MiloMotion.SPRING_NORM_SCALE).coerceIn(0f, 1f)
+                    rootCard.alpha = frac
+                    val s = 0.95f + 0.05f * frac
+                    rootCard.scaleX = s
+                    rootCard.scaleY = s
+                    scrimBg.alpha = frac
                 },
                 onSettle = {
-                    rootCard.translationY = 0f
+                    rootCard.alpha = 1f
+                    rootCard.scaleX = 1f
+                    rootCard.scaleY = 1f
                     scrimBg.alpha = 1f
                 },
             )
             openSpring = spring
-            spring.animateTo(startY, 0f)
+            spring.animateTo(0f, MiloMotion.SPRING_NORM_SCALE)
         }
     }
 

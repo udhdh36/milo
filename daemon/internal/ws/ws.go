@@ -348,13 +348,19 @@ func (c *Conn) WriteFrame(opcode byte, payload []byte) error {
 		return ErrClosed
 	}
 
+	n := len(payload)
 	writeTimeout := 15 * time.Second
+	if n > 256*1024 {
+		// Scale write deadline for multi-MB sync.snapshot frames over high-RTT mobile / Tailscale / proxy links.
+		writeTimeout += time.Duration(n/(64*1024)) * time.Second
+		if writeTimeout > 60*time.Second {
+			writeTimeout = 60 * time.Second
+		}
+	}
 	if opcode == OpClose {
 		writeTimeout = 500 * time.Millisecond
 	}
 	_ = c.netConn.SetWriteDeadline(time.Now().Add(writeTimeout))
-
-	n := len(payload)
 	if c.isServer {
 		// Unmasked server -> client fast path:
 		// Tiny frames coalesce header+payload on stack (1 write, 0 heap allocs);

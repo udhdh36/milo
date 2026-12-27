@@ -4,6 +4,7 @@ import android.animation.Animator
 import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -15,12 +16,14 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.core.graphics.ColorUtils
+import androidx.recyclerview.widget.RecyclerView
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
 import com.nexusai.app.core.ChoreographerSpringAnimator
@@ -47,7 +50,8 @@ private val SHELL_WRAPPER_REGEX = Regex(
 )
 private val USER_HOME_PATH_REGEX = Regex("""/(?:Users|home)/[^/\s"']+""")
 private val HOME_VAR_REGEX = Regex("""\$\{?HOME\}?""")
-private val RUN_CMD_PREFIX_REGEX = Regex("""^run_command\s+""", RegexOption.IGNORE_CASE)
+private val RUN_CMD_PREFIX_REGEX = Regex("""^(?:run_command|run_shell)\s+""", RegexOption.IGNORE_CASE)
+private val BARE_SHELL_PLACEHOLDER_REGEX = Regex("""^(?:bash|run_command|run_shell)$""", RegexOption.IGNORE_CASE)
 private val MULTI_SPACE_REGEX = Regex("""\s+""")
 private val THINKING_LINE_PREFIX_REGEX = Regex("""^(?:>+\s*|#+\s*|[-*+]\s+|\d+[.)]\s+)""")
 private val THINKING_FENCE_OR_RULE_REGEX = Regex("""^(?:`{3,}.*|[-*_]{3,})$""")
@@ -81,10 +85,12 @@ internal fun cleanProcessCommandPreview(rawCommand: String, maxChars: Int = 68):
     }
 
     s = s.replace(RUN_CMD_PREFIX_REGEX, "")
+        .let { if (it.startsWith("Bash ")) it.removePrefix("Bash ").trim() else it }
         .replace(HOME_VAR_REGEX, "~")
         .replace(USER_HOME_PATH_REGEX, "~")
         .replace(MULTI_SPACE_REGEX, " ")
         .trim()
+    if (BARE_SHELL_PLACEHOLDER_REGEX.matches(s)) return ""
 
     if (maxChars >= 4 && s.length > maxChars) {
         return s.take(maxChars - 1).trimEnd() + "…"
@@ -186,7 +192,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
     private val headerRow = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(32f)
+        minimumHeight = dp(44f)
         setPadding(dp(0f), dp(5f), dp(4f), dp(5f))
         isClickable = true
         isFocusable = true
@@ -220,7 +226,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         includeFontPadding = false
     }
     private val thinkingAccentBar = View(context)
-    private val thinkingBodyTv = TextView(context).apply {
+    private val thinkingBodyTv = SelectableProseTextView(context).apply {
         textSize = 13f
         typeface = fontRegular
         setLineSpacing(dpF(3.2f), 1.08f)
@@ -283,12 +289,13 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         visibility = View.GONE
     }
     private val logLinkTv = TextView(context).apply {
-        text = L("查看完整日志 ▸", "View full log ▸")
-        textSize = 11.5f
+        text = L("查看完整日志", "View full log")
+        textSize = 13f
         typeface = fontMedium
-        minHeight = dp(30f)
+        minHeight = dp(44f)
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(0, dp(6f), dp(8f), 0)
+        compoundDrawablePadding = dp(3f)
+        setPadding(0, 0, dp(8f), 0)
     }
 
     private val liveStepClockViews = mutableListOf<Pair<TextView, BotProcessStep>>()
@@ -316,8 +323,8 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
 
     private var animFraction: Float = 0f
     private val accordionSpring = ChoreographerSpringAnimator(
-        stiffness = MiloMotion.SPRING_SHEET_STIFFNESS,
-        dampingRatio = MiloMotion.SPRING_SHEET_DAMPING,
+        stiffness = MiloMotion.SPRING_ACCORDION_STIFFNESS,
+        dampingRatio = MiloMotion.SPRING_ACCORDION_DAMPING,
         onUpdate = { pos ->
             applyAccordionFraction((pos / MiloMotion.SPRING_NORM_SCALE).coerceIn(0f, 1f))
         },
@@ -432,6 +439,8 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
 
         addView(headerRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         addView(bodyHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        com.nexusai.app.core.DisplayRefreshRateHelper.applyHighFrameRate(thinkingBodyTv)
+        com.nexusai.app.core.DisplayRefreshRateHelper.applyHighFrameRate(thinkingScrollView)
         applyAccordionFraction(0f)
     }
 
@@ -515,6 +524,8 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
 
         // Expanded content (rebuild only when expanded or transitioning into expanded)
         if (effectiveExpanded || animFraction > 0.005f) {
+            val prevSig = lastBodyStructSig
+            val prevThink = lastBodyThinking
             bindExpandedBody(
                 isStreaming = isStreaming,
                 isFatalError = isFatalError,
@@ -522,6 +533,9 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
                 steps = steps,
                 palette = palette,
             )
+            if (prevSig != lastBodyStructSig || prevThink != lastBodyThinking) {
+                bodyHost.invalidateMeasuredContent()
+            }
         } else {
             liveStepClockViews.clear()
         }
@@ -536,13 +550,18 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         // Drive accordion spring cleanly on expand/collapse transitions
         val targetFraction = if (effectiveExpanded) 1f else 0f
         if (msgChanged) {
+            bodyHost.invalidateMeasuredContent()
             accordionSpring.snapTo(targetFraction * 1000f)
         } else if (wasExpanded != effectiveExpanded) {
             if (effectiveExpanded) {
                 thinkingScrollView.resetManualScroll()
             }
             if (ValueAnimator.areAnimatorsEnabled() && isAttachedToWindow && isShown) {
-                accordionSpring.animateTo(animFraction * 1000f, targetFraction * 1000f)
+                accordionSpring.animateTo(
+                    startPos = animFraction * 1000f,
+                    targetPos = targetFraction * 1000f,
+                    initialVelocity = accordionSpring.currentVelocity,
+                )
             } else {
                 accordionSpring.snapTo(targetFraction * 1000f)
             }
@@ -558,7 +577,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
     private fun applyAccordionFraction(fraction: Float) {
         val clamped = fraction.coerceIn(0f, 1f)
         animFraction = clamped
-        bodyHost.setRevealFraction(clamped)
+        bodyHost.setRevealFraction(clamped, expanding = boundIsExpanded)
         chevronIv.rotation = clamped * 180f
     }
 
@@ -633,30 +652,46 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             31 * acc + (st.uid.hashCode() * 31 + st.title.hashCode() * 17 +
                 st.status.hashCode() * 13 + st.toolKind.hashCode() * 11 +
                 st.target.hashCode() * 7 + st.command.hashCode() * 5 +
+                st.toolName.hashCode() * 3 +
                 st.durationLabel.hashCode() + st.durationMs.hashCode() +
                 st.argsSummary.hashCode() + st.outputLog.hashCode() + if (st.isWarning) 1 else 0)
         }
-        val hasContent = thinkingRaw.isNotEmpty() || steps.isNotEmpty()
+        val hasThinking = thinkingRaw.isNotEmpty()
+        val hasSteps = steps.isNotEmpty()
+        val hasContent = hasThinking || hasSteps
         val isLiveSteps = isStreaming && steps.any { resolveEffectiveStepStatus(it, parentIsStreaming = true) == "running" }
-        val structSig = "$isStreaming|$isLiveSteps|$isFatalError|${thinkingRaw.isNotEmpty()}|${steps.size}|$stepsHash|${palette.isDark}|${palette.accent}|${MiloL10n.isEnglish}"
-        val bodyPopulated = (thinkingRaw.isNotEmpty() && thinkingBox.visibility == View.VISIBLE) ||
-            (steps.isNotEmpty() && stepsCol.childCount > 0) ||
-            (!hasContent && emptyWaitTv.visibility == View.VISIBLE)
+        val structSig = "$isStreaming|$isLiveSteps|$isFatalError|$hasThinking|${steps.size}|$stepsHash|${palette.isDark}|${palette.accent}|${MiloL10n.isEnglish}"
+        val bodyPopulated = isExpandedBodyPopulated(
+            hasThinking = hasThinking,
+            thinkingBoxVisible = thinkingBox.visibility == View.VISIBLE,
+            hasSteps = hasSteps,
+            stepsColVisible = stepsCol.visibility == View.VISIBLE,
+            stepsChildCount = stepsCol.childCount,
+        )
         if (lastBodyStructSig == structSig && bodyPopulated) {
             if (lastBodyThinking != thinkingRaw) {
                 lastBodyThinking = thinkingRaw
-                thinkingBodyTv.text = thinkingRaw
+                val prepared = thinkingBodyTv.streamingInkAnimator.prepareContent(
+                    tv = thinkingBodyTv,
+                    content = thinkingRaw,
+                    isStreaming = isStreaming,
+                )
+                if (prepared is android.text.Spannable) {
+                    thinkingBodyTv.setText(prepared, TextView.BufferType.SPANNABLE)
+                } else {
+                    thinkingBodyTv.text = prepared
+                }
                 if (isStreaming && !thinkingScrollView.userScrolledManually) {
                     thinkingScrollView.scrollToBottomInternal()
                 }
+            }
+            if (hasSteps && hasUnlaidOutVisibleDescendant(stepsCol)) {
+                bodyHost.invalidateMeasuredContent()
             }
             return
         }
         lastBodyStructSig = structSig
         lastBodyThinking = thinkingRaw
-
-        val hasThinking = thinkingRaw.isNotEmpty()
-        val hasSteps = steps.isNotEmpty()
 
         thinkingTitleTv.text = L("思考过程", "Thinking Process")
         thinkingTitleTv.setTextColor(palette.textMuted)
@@ -671,8 +706,24 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         if (hasThinking) {
             thinkingBox.visibility = View.VISIBLE
             thinkingBodyTv.setTextColor(palette.textSecondary)
-            if (thinkingBodyTv.text?.toString() != thinkingRaw) {
-                thinkingBodyTv.text = thinkingRaw
+            thinkingBodyTv.highlightColor = if (palette.isDark) 0x523B82F6 else 0x383B6EA5
+            val shouldSelectThinking = !isStreaming
+            if (thinkingBodyTv.isTextSelectable != shouldSelectThinking) {
+                thinkingBodyTv.setTextIsSelectable(shouldSelectThinking)
+            }
+            if (!(thinkingBodyTv.hasSelection() && thinkingBodyTv.text?.toString() == thinkingRaw)) {
+                if (thinkingBodyTv.text?.toString() != thinkingRaw) {
+                    val prepared = thinkingBodyTv.streamingInkAnimator.prepareContent(
+                        tv = thinkingBodyTv,
+                        content = thinkingRaw,
+                        isStreaming = isStreaming,
+                    )
+                    if (prepared is android.text.Spannable) {
+                        thinkingBodyTv.setText(prepared, TextView.BufferType.SPANNABLE)
+                    } else {
+                        thinkingBodyTv.text = prepared
+                    }
+                }
             }
             val capDp = when {
                 isStreaming && hasSteps -> 112f
@@ -686,6 +737,7 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             }
         } else {
             thinkingBox.visibility = View.GONE
+            thinkingBodyTv.streamingInkAnimator.clear()
             if (!thinkingBodyTv.text.isNullOrEmpty()) {
                 thinkingBodyTv.text = ""
             }
@@ -709,6 +761,10 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
                 palette = palette,
                 liveClockViews = liveStepClockViews,
                 collapseMiddleWhenSettled = true,
+                onOpenFullLog = {
+                    val sheetSteps = if (allStepsForSheet.isNotEmpty()) allStepsForSheet else currentSteps
+                    BotSheets.showProcessLogSheet(context, sheetSteps, currentThinkingRaw.ifEmpty { null })
+                },
             )
         } else {
             stepsCol.visibility = View.GONE
@@ -716,11 +772,16 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             liveStepClockViews.clear()
         }
 
-        val showLogLink = !isStreaming && (hasSteps || hasThinking)
+        val showLogLink = hasSteps || hasThinking
         logLinkTv.visibility = if (showLogLink) View.VISIBLE else View.GONE
-        logLinkTv.text = L("查看完整日志 ▸", "View full log ▸")
-        logLinkTv.setPadding(if (hasSteps) dp(20f) else dp(18f), dp(6f), dp(8f), 0)
-        logLinkTv.setTextColor(palette.textMuted)
+        logLinkTv.text = L("查看完整日志", "View full log")
+        logLinkTv.setPadding(if (hasSteps) dp(24f) else dp(18f), 0, dp(8f), 0)
+        logLinkTv.contentDescription = L("查看完整日志", "View full log")
+        logLinkTv.setTextColor(palette.textSecondary)
+        val chev = AppIconDrawable(AppIcon.CHEVRON_RIGHT, palette.textSecondary, dpF(1.75f)).apply {
+            setBounds(0, 0, dp(11f), dp(11f))
+        }
+        logLinkTv.setCompoundDrawablesRelative(null, null, chev, null)
     }
 
     override fun onAttachedToWindow() {
@@ -728,6 +789,9 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
         val targetFraction = if (boundIsExpanded) 1f else 0f
         if (!accordionSpring.isRunning && kotlin.math.abs(animFraction - targetFraction) > 0.005f) {
             accordionSpring.snapTo(targetFraction * 1000f)
+        }
+        if (boundIsExpanded && bodyHost.visibility == View.VISIBLE) {
+            ensureLayoutChainReachesRoot(bodyHost, forceRootSchedule = false)
         }
         if (boundIsStreaming) {
             updateMetaClockText()
@@ -941,79 +1005,395 @@ internal class ReasoningTraceCardView(context: Context) : LinearLayout(context) 
             cancelAnimations()
         }
     }
+}
 
-    /**
-     * Smooth height-clipping container driven by [ChoreographerSpringAnimator].
-     */
-    private class AccordionRevealContainer(context: Context) : FrameLayout(context) {
+/**
+ * Pure cache-reuse gate for [AccordionRevealContainer.onMeasure].
+ * Never skips measuring the child when [childLayoutRequested] or [hasUnsettledDescendant] is true:
+ * in Android's View system, skipping `child.measure()` while `FrameLayout.onLayout()` still invokes
+ * `child.layout()` clears `child`'s `PFLAG_FORCE_LAYOUT` without descending into `child.onLayout()`,
+ * permanently trapping `PFLAG_FORCE_LAYOUT` on descendants (`stepsCol`/`stepsContainer`) so later
+ * `removeAllViews()` + `addView()` calls have `requestLayout()` swallowed and leave newly added rows
+ * unmeasured at (0,0,0,0).
+ */
+internal fun shouldReuseAccordionChildMeasureCache(
+    hasCachedSize: Boolean,
+    cachedWidthSpec: Int,
+    widthMeasureSpec: Int,
+    cachedTargetH: Int,
+    childLayoutRequested: Boolean,
+    hasUnsettledDescendant: Boolean = false,
+): Boolean = hasCachedSize &&
+    cachedWidthSpec == widthMeasureSpec &&
+    cachedTargetH > 0 &&
+    !childLayoutRequested &&
+    !hasUnsettledDescendant
 
-        private var revealFraction: Float = 0f
+/**
+ * Pure structural completeness gate for [ReasoningTraceCardView.bindExpandedBody].
+ * Verifies every active section (thinking box AND process steps column) is populated and visible,
+ * preventing an early-return skip when thinking is visible while `stepsCol` is empty or GONE.
+ */
+internal fun isExpandedBodyPopulated(
+    hasThinking: Boolean,
+    thinkingBoxVisible: Boolean,
+    hasSteps: Boolean,
+    stepsColVisible: Boolean,
+    stepsChildCount: Int,
+): Boolean {
+    val hasContent = hasThinking || hasSteps
+    if (!hasContent) {
+        return !thinkingBoxVisible && !stepsColVisible && stepsChildCount == 0
+    }
+    if (hasThinking && !thinkingBoxVisible) return false
+    if (hasSteps && (!stepsColVisible || stepsChildCount <= 0)) return false
+    return true
+}
 
-        init {
-            clipChildren = true
-            clipToPadding = false
-            visibility = View.GONE
+/**
+ * Pure detector for broken Android `PFLAG_FORCE_LAYOUT` ancestor chains.
+ * Given `isLayoutRequested` flags walking upward from a visible leaf toward the window root,
+ * any `true` followed by `false` means a dirty subtree is trapped beneath a layout-clean ancestor
+ * and future `requestLayout()` calls from descendants will be swallowed before reaching `ViewRootImpl`.
+ */
+internal fun hasBrokenLayoutRequestChain(chainLayoutRequested: List<Boolean>): Boolean {
+    var sawDirty = false
+    for (requested in chainLayoutRequested) {
+        if (requested) {
+            sawDirty = true
+        } else if (sawDirty) {
+            return true
         }
+    }
+    return false
+}
 
-        fun setRevealFraction(fraction: Float) {
-            val clamped = fraction.coerceIn(0f, 1f)
-            val child = getChildAt(0)
-            val expectedAlpha = when {
-                clamped <= 0f -> 0f
-                clamped >= 0.999f -> 1f
-                else -> (clamped / 0.6f).coerceIn(0.18f, 1f)
+internal fun isAnyAncestorInLayout(view: View): Boolean {
+    var cur: View? = view
+    while (cur != null) {
+        if (cur.isInLayout) return true
+        if (cur is RecyclerView && cur.isComputingLayout) return true
+        cur = cur.parent as? View
+    }
+    return false
+}
+
+/**
+ * Zero-allocation check for any non-GONE view in [root]'s subtree that either still has
+ * `isLayoutRequested == true` or contains newly added visible rows stuck at `(0, 0)` bounds.
+ */
+internal fun hasUnsettledVisibleSubtree(root: View): Boolean {
+    if (root.visibility == View.GONE) return false
+    if (root.isLayoutRequested) return true
+    if (root is ViewGroup) {
+        val parentHasBounds = root.width > 0 && root.height > 0
+        for (i in 0 until root.childCount) {
+            val child = root.getChildAt(i) ?: continue
+            if (child.visibility == View.GONE) continue
+            if (child.isLayoutRequested) return true
+            if (parentHasBounds && isVisibleUnlaidOutContentView(child)) return true
+            if (child is ViewGroup && hasUnsettledVisibleSubtree(child)) return true
+        }
+    }
+    return false
+}
+
+/**
+ * Zero-allocation check used immediately prior to drawing: returns true when a visible
+ * dynamically populated child (`ViewGroup` with children, non-empty `TextView`, or `ImageView`
+ * with drawable) still sits at zero `(0, 0)` laid-out bounds inside a visible parent.
+ */
+internal fun hasUnlaidOutVisibleDescendant(root: View): Boolean {
+    if (root.visibility != View.VISIBLE) return false
+    if (isVisibleUnlaidOutContentView(root)) return true
+    if (root is ViewGroup) {
+        for (i in 0 until root.childCount) {
+            val child = root.getChildAt(i) ?: continue
+            if (child.visibility != View.VISIBLE) continue
+            if (isVisibleUnlaidOutContentView(child)) return true
+            if (child is ViewGroup && hasUnlaidOutVisibleDescendant(child)) return true
+        }
+    }
+    return false
+}
+
+private fun isVisibleUnlaidOutContentView(view: View): Boolean {
+    if (view.visibility != View.VISIBLE) return false
+    if (view.width > 0 || view.height > 0) return false
+    return when (view) {
+        is ViewGroup -> view.childCount > 0
+        is TextView -> !view.text.isNullOrEmpty()
+        is ImageView -> view.drawable != null
+        else -> false
+    }
+}
+
+/**
+ * Verifies that a visible view's `PFLAG_FORCE_LAYOUT` propagation reaches `ViewRootImpl`.
+ * If an ancestor chain break is detected (e.g. a descendant is dirty while an ancestor is clean
+ * after a Pass-2 layout drop or `RecyclerView` layout suppression), repairs the chain immediately
+ * (or posts to the next frame if currently inside a layout pass / `RecyclerView.isComputingLayout`).
+ */
+internal fun ensureLayoutChainReachesRoot(view: View, forceRootSchedule: Boolean = false) {
+    if (view.visibility == View.GONE) return
+    if (isAnyAncestorInLayout(view)) {
+        view.post {
+            if (view.isAttachedToWindow && view.visibility != View.GONE) {
+                ensureLayoutChainReachesRoot(view, forceRootSchedule = true)
             }
-            val expectedTranslationY = if (clamped >= 0.999f || clamped <= 0f) 0f else -dpF(5f) * (1f - clamped)
-            if (clamped == revealFraction &&
-                ((clamped == 0f) == (visibility == View.GONE)) &&
-                (child == null || (child.alpha == expectedAlpha && child.translationY == expectedTranslationY && (clamped <= 0f || child.visibility == View.VISIBLE)))
-            ) {
-                return
+        }
+        return
+    }
+    var cur: View? = view
+    var sawDirty = view.isLayoutRequested || hasUnlaidOutVisibleDescendant(view)
+    if (!view.isLayoutRequested && sawDirty) {
+        view.requestLayout()
+    }
+    var repairedAny = false
+    while (cur != null) {
+        if (cur.visibility == View.GONE) return
+        val parent = cur.parent ?: return
+        if (parent is View) {
+            if (sawDirty && !parent.isLayoutRequested) {
+                parent.requestLayout()
+                repairedAny = true
             }
-            revealFraction = clamped
-            if (clamped <= 0f) {
-                visibility = View.GONE
-                child?.alpha = 0f
-                child?.translationY = 0f
+            sawDirty = sawDirty || parent.isLayoutRequested
+            cur = parent
+        } else {
+            if (sawDirty && (forceRootSchedule || repairedAny)) {
+                parent.requestLayout()
+            }
+            return
+        }
+    }
+}
+
+/**
+ * Draw-time self-healing fail-safe: if [content] inside a visible, non-zero-sized [container]
+ * still holds newly added visible rows at `(0, 0)` bounds right before `dispatchDraw`, measures
+ * and lays out [content] synchronously at [container]'s current width so Frame 0 never renders
+ * a blank void, then invokes [onHealed] to schedule a coalesced outer layout reconciliation pass.
+ */
+internal fun healUnlaidOutSubtreeBeforeDraw(
+    container: ViewGroup,
+    content: View,
+    onHealed: () -> Unit,
+): Boolean {
+    if (container.visibility != View.VISIBLE || content.visibility != View.VISIBLE) return false
+    val contentW = (container.width - container.paddingLeft - container.paddingRight).coerceAtLeast(0)
+    if (contentW <= 0 || container.height <= 0) return false
+    if (!hasUnlaidOutVisibleDescendant(content)) return false
+    val wSpec = View.MeasureSpec.makeMeasureSpec(contentW, View.MeasureSpec.EXACTLY)
+    val hSpec = View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+    content.measure(wSpec, hSpec)
+    content.layout(
+        container.paddingLeft,
+        container.paddingTop,
+        container.paddingLeft + content.measuredWidth,
+        container.paddingTop + content.measuredHeight,
+    )
+    onHealed()
+    return true
+}
+
+/**
+ * Smooth height-clipping container driven by [ChoreographerSpringAnimator].
+ * Caches unconstrained target height across mid-flight frames at stable width when the child
+ * subtree is layout-clean so 120Hz disclosure avoids redundant subtree measurements without
+ * ever breaking Android's `PFLAG_FORCE_LAYOUT` propagation invariant.
+ */
+internal class AccordionRevealContainer(context: Context) : FrameLayout(context) {
+
+    private var revealFraction: Float = 0f
+    private var lastExpanding: Boolean = false
+    private var cachedWidthSpec: Int = Int.MIN_VALUE
+    private var cachedTargetW: Int = 0
+    private var cachedTargetH: Int = 0
+    private var hasCachedSize: Boolean = false
+    private var reusedChildMeasureOnLastPass: Boolean = false
+    private var layoutHealPosted: Boolean = false
+    private var layoutHealForceRoot: Boolean = false
+    private val maxUnfurlTravelPx: Float = dpF(6f)
+    private val layoutHealRunnable = Runnable {
+        val forceRoot = layoutHealForceRoot
+        layoutHealPosted = false
+        layoutHealForceRoot = false
+        if (!isAttachedToWindow || visibility == View.GONE) return@Runnable
+        hasCachedSize = false
+        getChildAt(0)?.forceLayout()
+        requestLayout()
+        ensureLayoutChainReachesRoot(this, forceRootSchedule = forceRoot)
+    }
+
+    init {
+        clipChildren = true
+        clipToPadding = false
+        visibility = View.GONE
+    }
+
+    private fun postLayoutChainHeal(forceRootSchedule: Boolean) {
+        if (forceRootSchedule) {
+            layoutHealForceRoot = true
+        }
+        if (layoutHealPosted) return
+        layoutHealPosted = true
+        post(layoutHealRunnable)
+    }
+
+    fun invalidateMeasuredContent() {
+        hasCachedSize = false
+        reusedChildMeasureOnLastPass = false
+        getChildAt(0)?.forceLayout()
+        if (visibility != View.GONE) {
+            if (isAnyAncestorInLayout(this)) {
+                postLayoutChainHeal(forceRootSchedule = true)
             } else {
-                if (visibility != View.VISIBLE) {
-                    visibility = View.VISIBLE
-                }
-                if (child != null && child.visibility != View.VISIBLE) {
-                    child.visibility = View.VISIBLE
-                }
-                child?.alpha = expectedAlpha
-                child?.translationY = expectedTranslationY
+                requestLayout()
+                ensureLayoutChainReachesRoot(this, forceRootSchedule = false)
             }
-            requestLayout()
         }
+    }
 
-        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-            val child = getChildAt(0)
-            if (child == null || visibility == View.GONE || revealFraction <= 0f) {
-                setMeasuredDimension(
-                    resolveSize(0, widthMeasureSpec),
-                    resolveSize(0, heightMeasureSpec),
-                )
-                return
+    fun setRevealFraction(fraction: Float, expanding: Boolean = true) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        val child = getChildAt(0)
+        val expectedAlpha = MiloMotion.accordionContentAlpha(clamped, expanding = expanding)
+        val expectedTranslationY = MiloMotion.accordionContentTranslationY(clamped, maxTravelPx = maxUnfurlTravelPx)
+        if (clamped == revealFraction &&
+            expanding == lastExpanding &&
+            ((clamped <= 0.0005f) == (visibility == View.GONE)) &&
+            (child == null || (child.alpha == expectedAlpha && child.translationY == expectedTranslationY && (clamped <= 0.0005f || child.visibility == View.VISIBLE)))
+        ) {
+            return
+        }
+        val wasCollapsed = revealFraction <= 0.0005f
+        revealFraction = clamped
+        lastExpanding = expanding
+        if (clamped <= 0.0005f) {
+            visibility = View.GONE
+            child?.alpha = 0f
+            child?.translationY = 0f
+            hasCachedSize = false
+            reusedChildMeasureOnLastPass = false
+        } else {
+            if (wasCollapsed) {
+                hasCachedSize = false
+                reusedChildMeasureOnLastPass = false
             }
-            if (revealFraction >= 0.999f) {
-                super.onMeasure(widthMeasureSpec, heightMeasureSpec)
-                return
+            if (visibility != View.VISIBLE) {
+                visibility = View.VISIBLE
             }
-            val wSize = MeasureSpec.getSize(widthMeasureSpec)
+            if (child != null && child.visibility != View.VISIBLE) {
+                child.visibility = View.VISIBLE
+            }
+            child?.alpha = expectedAlpha
+            child?.translationY = expectedTranslationY
+        }
+        if (clamped > 0.0005f && isAnyAncestorInLayout(this)) {
+            postLayoutChainHeal(forceRootSchedule = true)
+        } else {
+            requestLayout()
+            if (clamped > 0.0005f) {
+                ensureLayoutChainReachesRoot(this, forceRootSchedule = false)
+            }
+        }
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val child = getChildAt(0)
+        if (child == null || visibility == View.GONE || revealFraction <= 0.0005f) {
+            reusedChildMeasureOnLastPass = false
+            setMeasuredDimension(
+                resolveSize(0, widthMeasureSpec),
+                resolveSize(0, heightMeasureSpec),
+            )
+            return
+        }
+        if (revealFraction >= 0.9995f) {
+            reusedChildMeasureOnLastPass = false
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            cachedWidthSpec = widthMeasureSpec
+            cachedTargetW = child.measuredWidth
+            cachedTargetH = child.measuredHeight
+            hasCachedSize = true
+            return
+        }
+        val targetW: Int
+        val targetH: Int
+        val hasUnsettledDescendant = hasUnsettledVisibleSubtree(child)
+        if (shouldReuseAccordionChildMeasureCache(
+                hasCachedSize = hasCachedSize,
+                cachedWidthSpec = cachedWidthSpec,
+                widthMeasureSpec = widthMeasureSpec,
+                cachedTargetH = cachedTargetH,
+                childLayoutRequested = child.isLayoutRequested,
+                hasUnsettledDescendant = hasUnsettledDescendant,
+            )
+        ) {
+            reusedChildMeasureOnLastPass = true
+            targetW = cachedTargetW
+            targetH = cachedTargetH
+        } else {
+            reusedChildMeasureOnLastPass = false
+            val wSize = (MeasureSpec.getSize(widthMeasureSpec) - paddingLeft - paddingRight).coerceAtLeast(0)
             val wMode = MeasureSpec.getMode(widthMeasureSpec)
             val childWSpec = MeasureSpec.makeMeasureSpec(wSize, wMode)
             val childHSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED)
             child.measure(childWSpec, childHSpec)
+            targetW = child.measuredWidth
+            targetH = child.measuredHeight
+            cachedWidthSpec = widthMeasureSpec
+            cachedTargetW = targetW
+            cachedTargetH = targetH
+            hasCachedSize = true
+        }
+        val clippedH = (targetH * revealFraction).roundToInt().coerceIn(0, targetH)
+        setMeasuredDimension(
+            resolveSize(targetW, widthMeasureSpec),
+            resolveSize(clippedH, heightMeasureSpec),
+        )
+    }
 
-            val targetW = child.measuredWidth
-            val targetH = child.measuredHeight
-            val clippedH = (targetH * revealFraction).roundToInt().coerceIn(0, targetH)
-            setMeasuredDimension(
-                resolveSize(targetW, widthMeasureSpec),
-                resolveSize(clippedH, heightMeasureSpec),
-            )
+    override fun onLayout(changed: Boolean, left: Int, top: Int, right: Int, bottom: Int) {
+        val child = getChildAt(0)
+        if (child == null || visibility == View.GONE || revealFraction <= 0.0005f) {
+            return
+        }
+        if (reusedChildMeasureOnLastPass &&
+            !child.isLayoutRequested &&
+            !hasUnsettledVisibleSubtree(child) &&
+            child.width == child.measuredWidth &&
+            child.height == child.measuredHeight &&
+            child.left == paddingLeft &&
+            child.top == paddingTop &&
+            child.width > 0 &&
+            child.height > 0
+        ) {
+            return
+        }
+        reusedChildMeasureOnLastPass = false
+        super.onLayout(changed, left, top, right, bottom)
+    }
+
+    override fun dispatchDraw(canvas: Canvas) {
+        val child = getChildAt(0)
+        if (child != null && visibility == View.VISIBLE && revealFraction > 0.0005f) {
+            healUnlaidOutSubtreeBeforeDraw(this, child) {
+                hasCachedSize = false
+                reusedChildMeasureOnLastPass = false
+                postLayoutChainHeal(forceRootSchedule = true)
+            }
+        }
+        super.dispatchDraw(canvas)
+    }
+
+    override fun onDetachedFromWindow() {
+        super.onDetachedFromWindow()
+        if (layoutHealPosted) {
+            removeCallbacks(layoutHealRunnable)
+            layoutHealPosted = false
+            layoutHealForceRoot = false
         }
     }
 }

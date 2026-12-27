@@ -12,6 +12,7 @@ import com.nexusai.app.core.HapticsEngine
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloRadius
 import com.nexusai.app.core.MiloTypography
+import com.nexusai.app.core.applyPressFeedback
 import com.nexusai.app.core.applySoftShadow
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -221,6 +222,7 @@ object ContextWindowSheet {
                     isEnabled = canCompact
                 }
                 if (canCompact) {
+                    compactBtn.applyPressFeedback(p, cornerRadiusDp = 14f, onDarkSurface = !p.isDark)
                     compactBtn.setOnClickListener { btn ->
                         HapticsEngine.destructiveWarning(btn)
                         showConfirmCompactPopover(
@@ -316,6 +318,7 @@ object ContextWindowSheet {
                 setTextColor(p.textSecondary)
                 background = roundedBg(p.bgElevated, context.dpF(12f))
                 setPadding(context.dp(10f), context.dp(10f), context.dp(10f), context.dp(10f))
+                applyPressFeedback(p, cornerRadiusDp = 12f)
                 setOnClickListener { dismissConfirm() }
             }
             val confirmBtn = TextView(context).apply {
@@ -326,6 +329,7 @@ object ContextWindowSheet {
                 setTextColor(p.bgSurface)
                 background = roundedBg(p.textPrimary, context.dpF(12f))
                 setPadding(context.dp(10f), context.dp(10f), context.dp(10f), context.dp(10f))
+                applyPressFeedback(p, cornerRadiusDp = 12f, onDarkSurface = !p.isDark)
                 setOnClickListener {
                     dismissConfirm()
                     onConfirmed()

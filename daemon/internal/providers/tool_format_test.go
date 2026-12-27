@@ -182,3 +182,29 @@ func TestHTTPDriverToolEmitsRunningBeforeCompletedWithMatchingUID(t *testing.T) 
 		t.Fatalf("unexpected finalStep: %+v / emitted[1]: %+v", finalStep, emitted[1])
 	}
 }
+
+func TestParseAgyACPMultilineHeredocTitleSanitizedToSingleLine(t *testing.T) {
+	raw := json.RawMessage(`{
+		"sessionUpdate": "tool_call",
+		"toolCallId": "tc_heredoc_1",
+		"kind": "execute",
+		"status": "in_progress",
+		"title": "python3 << 'EOF'\nimport os, sys\nfor i in range(40):\n    print(i)\nEOF"
+	}`)
+	_, _, step := ParseAgyACPUpdate(raw)
+	if step == nil {
+		t.Fatalf("expected non-nil step from ParseAgyACPUpdate")
+	}
+	if strings.ContainsAny(step.Title, "\r\n") {
+		t.Fatalf("step.Title must never contain embedded newlines, got %q", step.Title)
+	}
+	if step.Title != "python3 << 'EOF'" {
+		t.Fatalf("expected first-line title \"python3 << 'EOF'\", got %q", step.Title)
+	}
+	if step.ToolKind != "shell" {
+		t.Fatalf("expected kind=execute to map to ToolKind=shell, got %q", step.ToolKind)
+	}
+	if !strings.Contains(step.Command, "import os, sys") {
+		t.Fatalf("expected full heredoc command preserved in step.Command, got %q", step.Command)
+	}
+}

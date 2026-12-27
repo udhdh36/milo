@@ -21,6 +21,7 @@ import com.nexusai.app.core.ResolvedLanguage
 import com.nexusai.app.core.SessionTimeFormatter
 import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.model.AppLanguage
+import com.nexusai.app.runtime.DirectStreamRun
 import com.nexusai.app.runtime.MobileDirectApiClient
 import com.nexusai.app.runtime.MiloHostDiscovery
 import com.nexusai.app.runtime.MiloRemoteClient
@@ -42,7 +43,6 @@ import com.nexusai.app.model.AttachmentUploadStatus
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicBoolean
 import com.nexusai.app.model.BotApprovalCard
 import com.nexusai.app.model.BotAvatarStyle
 import com.nexusai.app.model.BotBubbleReaction
@@ -164,6 +164,62 @@ object AppStore {
 
     private var uidSeq = 0L
     var pendingInChatSearchQuery: String? = null
+    var pendingInChatSearchSessionId: String? = null
+    internal var explicitlyViewingArchivedSessionId: String? = null
+
+    fun setPendingInChatSearch(sessionId: String, query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) {
+            pendingInChatSearchQuery = null
+            pendingInChatSearchSessionId = null
+            return
+        }
+        pendingInChatSearchQuery = clean
+        pendingInChatSearchSessionId = sessionId
+    }
+
+    fun hasPendingInChatSearchFor(sessionId: String): Boolean {
+        val q = pendingInChatSearchQuery?.trim()
+        if (q.isNullOrEmpty()) return false
+        val target = pendingInChatSearchSessionId
+        return target == null || target == sessionId
+    }
+
+    fun consumePendingInChatSearchFor(sessionId: String): String? {
+        val q = pendingInChatSearchQuery?.trim()
+        if (q.isNullOrEmpty()) {
+            pendingInChatSearchQuery = null
+            pendingInChatSearchSessionId = null
+            return null
+        }
+        val target = pendingInChatSearchSessionId
+        if (target != null && target != sessionId) {
+            if (sessions.none { it.id == target }) {
+                pendingInChatSearchQuery = null
+                pendingInChatSearchSessionId = null
+            }
+            return null
+        }
+        pendingInChatSearchQuery = null
+        pendingInChatSearchSessionId = null
+        return q
+    }
+
+    private fun isActiveSessionValidInList(): Boolean {
+        val active = sessions.firstOrNull { it.id == activeSessionId } ?: return false
+        return !active.isArchived || active.id == explicitlyViewingArchivedSessionId
+    }
+
+    private fun reconcileExplicitlyViewingArchivedSession() {
+        val aid = explicitlyViewingArchivedSessionId ?: return
+        val viewed = sessions.firstOrNull { it.id == aid && it.id == activeSessionId }
+        if (viewed?.isArchived == true) return
+        // The root composer switches back to the ordinary standalone selection on restore.
+        if (viewed != null && viewed.projectId == null && viewed.parentSessionId == null) {
+            lastStandaloneSessionId = viewed.id
+        }
+        explicitlyViewingArchivedSessionId = null
+    }
 
     private fun nextUid(prefix: String): String {
         uidSeq += 1
@@ -361,8 +417,13 @@ object AppStore {
         ),
     )
 
+    @Volatile private var modelOptionLookupCache: Pair<Map<String, ModelOption>, Map<String, ModelOption>>? = null
+
     var modelCatalog: List<ModelOption> = defaultModelCatalog
-        private set
+        private set(value) {
+            field = value
+            modelOptionLookupCache = null
+        }
 
     private val defaultAvailableModels: List<String> = listOf(
         "Claude 4.6 Opus",
@@ -551,6 +612,10 @@ object AppStore {
     private var pendingNotificationBanner: PendingNotificationBanner? = null
     private var pendingNotificationTarget: MiloStreamService.NotificationTarget? = null
     private var pendingNotificationTargetAtMs: Long = 0L
+    private var hasNotifiedConnectionFailure: Boolean = false
+    private var suppressDisconnectToastUntilConnected: Boolean = false
+    private var disconnectNoticeRunnable: Runnable? = null
+    internal var disconnectToastGraceMs: Long = 3_500L
     private val mainHandler: Handler? = runCatching {
         Looper.getMainLooper()?.let { Handler(it) }
     }.getOrNull()
@@ -865,7 +930,7 @@ object AppStore {
     private fun buildCleanCoworkers(defaultHostId: String = "dev_macbook_host"): List<BotContact> = listOf(
         BotContact(
             id = "bot_chief",
-            name = "幕僚长 · 总控",
+            name = "幕僚长",
             roleTag = "目标拆解与调度",
             category = "星标助手",
             model = "Claude 4.6 Opus",
@@ -989,25 +1054,7 @@ object AppStore {
                 }
 
                 override fun onConnectionChanged(connected: Boolean, activeUrl: String?, serverId: String?, rttMs: Long?) {
-                    isRemoteConnected = connected
-                    if (connected) {
-                        activeSafetyCode = MiloRemoteClient.activeSafetyCode
-                        activeE2EEProtocol = MiloRemoteClient.activeE2EEProtocol
-                        activeTransportLabel = MiloRemoteClient.activeTransportKind.label
-                        val curIdx = connectedDevices.indexOfFirst { it.isCurrent }
-                        if (curIdx >= 0) {
-                            val rttLabel = if (rttMs != null) "${rttMs}ms · $activeTransportLabel" else activeTransportLabel
-                            connectedDevices[curIdx] = connectedDevices[curIdx].copy(statusLabel = rttLabel)
-                        }
-                        refreshStandbyBadgesInConnectedDevices()
-                        advanceHostSwitchOnConnected(serverId, rttMs)
-                        val hostLabel = connectedDevices.firstOrNull { it.isCurrent }?.name.orEmpty()
-                        appContext?.let { MiloStreamService.setRunning(it, keepBackgroundStreamAlive, hostLabel) }
-                    } else {
-                        activeTransportLabel = ""
-                        appContext?.let { MiloStreamService.setRunning(it, false) }
-                    }
-                    notifyChanged()
+                    handleRemoteConnectionStateChange(connected, activeUrl, serverId, rttMs)
                 }
 
                 override fun onStandbySnapshotReceived(snapshot: WireSnapshotPayload) {
@@ -1021,14 +1068,123 @@ object AppStore {
 
                 override fun onSyncCatchUpCompleted(serverId: String?) {
                     isRemoteConnected = true
+                    cancelDisconnectNoticeTimer()
+                    hasNotifiedConnectionFailure = false
+                    suppressDisconnectToastUntilConnected = false
                     val prev = hostSwitchProgress
                     completeHostSwitchOnSnapshot(serverId)
                     if (hostSwitchProgress != prev) {
                         notifyChanged(persistChat = false, persistBot = false)
                     }
                 }
+
+                override fun onAutoConnectFailed(hostName: String?) {
+                    handleAutoConnectFailure(hostName)
+                }
             },
         )
+    }
+
+    private fun cancelDisconnectNoticeTimer() {
+        disconnectNoticeRunnable?.let { mainHandler?.removeCallbacks(it) }
+        disconnectNoticeRunnable = null
+    }
+
+    private fun hasPairedHostForFailureNotice(): Boolean =
+        MiloRemoteClient.getSavedPairedHosts().isNotEmpty()
+
+    private fun formatNotConnectedToast(hostName: String?): String {
+        val candidate = hostName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: connectedDevices.firstOrNull { it.isCurrent }?.name?.trim()?.takeIf { it.isNotEmpty() }
+            ?: MiloRemoteClient.getSavedPairedHosts().firstOrNull()?.name?.trim()?.takeIf { it.isNotEmpty() }
+        return if (!candidate.isNullOrEmpty()) {
+            L("未连接到「$candidate」", "Not connected to \"$candidate\"")
+        } else {
+            L("未连接到电脑", "Not connected to computer")
+        }
+    }
+
+    private fun emitConnectionFailureToastOnce(hostName: String?, hasPairedHostsOverride: Boolean? = null) {
+        val hasPaired = hasPairedHostsOverride ?: hasPairedHostForFailureNotice()
+        if (isRemoteConnected ||
+            hostSwitchProgress.active ||
+            suppressDisconnectToastUntilConnected ||
+            hasNotifiedConnectionFailure ||
+            !isAppInForeground ||
+            !hasPaired
+        ) {
+            return
+        }
+        hasNotifiedConnectionFailure = true
+        lastToastMessage = formatNotConnectedToast(hostName)
+        notifyChanged(persistChat = false, persistBot = false)
+    }
+
+    internal fun handleRemoteConnectionStateChange(
+        connected: Boolean,
+        activeUrl: String?,
+        serverId: String?,
+        rttMs: Long?,
+        hasPairedHostsOverride: Boolean? = null,
+    ) {
+        val wasConnected = isRemoteConnected
+        val prevHostName = connectedDevices.firstOrNull { it.isCurrent }?.name
+        isRemoteConnected = connected
+        if (connected) {
+            cancelDisconnectNoticeTimer()
+            hasNotifiedConnectionFailure = false
+            suppressDisconnectToastUntilConnected = false
+            activeSafetyCode = MiloRemoteClient.activeSafetyCode
+            activeE2EEProtocol = MiloRemoteClient.activeE2EEProtocol
+            activeTransportLabel = MiloRemoteClient.activeTransportKind.label
+            val curIdx = connectedDevices.indexOfFirst { it.isCurrent }
+            if (curIdx >= 0) {
+                val rttLabel = if (rttMs != null) "${rttMs}ms · $activeTransportLabel" else activeTransportLabel
+                connectedDevices[curIdx] = connectedDevices[curIdx].copy(statusLabel = rttLabel)
+            }
+            refreshStandbyBadgesInConnectedDevices()
+            advanceHostSwitchOnConnected(serverId, rttMs)
+            flushPendingBotMarkReads()
+            val hostLabel = connectedDevices.firstOrNull { it.isCurrent }?.name.orEmpty()
+            appContext?.let { MiloStreamService.setRunning(it, keepBackgroundStreamAlive, hostLabel) }
+        } else {
+            activeTransportLabel = ""
+            appContext?.let { MiloStreamService.setRunning(it, false) }
+            val hasPaired = hasPairedHostsOverride ?: hasPairedHostForFailureNotice()
+            if (hostSwitchProgress.active || suppressDisconnectToastUntilConnected || !hasPaired) {
+                cancelDisconnectNoticeTimer()
+            } else if (wasConnected && isAppInForeground) {
+                cancelDisconnectNoticeTimer()
+                val delay = disconnectToastGraceMs
+                if (delay <= 0L) {
+                    emitConnectionFailureToastOnce(prevHostName, hasPairedHostsOverride)
+                } else {
+                    val h = mainHandler
+                    if (h != null) {
+                        val r = Runnable {
+                            disconnectNoticeRunnable = null
+                            emitConnectionFailureToastOnce(prevHostName, hasPairedHostsOverride)
+                        }
+                        disconnectNoticeRunnable = r
+                        h.postDelayed(r, delay)
+                    }
+                }
+            }
+        }
+        notifyChanged()
+    }
+
+    internal fun handleAutoConnectFailure(hostName: String?, hasPairedHostsOverride: Boolean? = null) {
+        cancelDisconnectNoticeTimer()
+        emitConnectionFailureToastOnce(hostName, hasPairedHostsOverride)
+    }
+
+    internal fun resetConnectionFailureNoticeStateForTests() {
+        cancelDisconnectNoticeTimer()
+        hasNotifiedConnectionFailure = false
+        suppressDisconnectToastUntilConnected = false
+        disconnectToastGraceMs = 3_500L
+        lastToastMessage = null
     }
 
     internal fun currentLastStandaloneSessionId(): String = lastStandaloneSessionId
@@ -1760,7 +1916,7 @@ object AppStore {
     val bots: MutableList<BotContact> = mutableListOf(
         BotContact(
             id = "bot_chief",
-            name = "幕僚长 · 总控",
+            name = "幕僚长",
             roleTag = "目标拆解与调度",
             category = "星标助手",
             model = "Claude 4.6 Opus",
@@ -2450,6 +2606,11 @@ object AppStore {
         val projects: List<ProjectItem>,
         val sessions: List<ChatSession>,
         val activeSessionId: String,
+        val lastStandaloneSessionId: String = "",
+        val explicitlyViewingArchivedSessionId: String? = null,
+        val projectOverviewDrafts: Map<String, String> = emptyMap(),
+        val projectOverviewAttachments: Map<String, List<ComposerAttachment>> = emptyMap(),
+        val workspaceRev: Long = 0L,
         val bots: List<BotContact>,
         val botConversations: List<BotConversation>,
         val scheduledTasks: List<ScheduledTaskItem>,
@@ -2466,30 +2627,34 @@ object AppStore {
         val cachedAtMs: Long,
     )
 
-    private fun deepCopySession(s: ChatSession): ChatSession = s.copy(
-        messages = s.messages.map { m ->
-            m.copy(
-                attachments = m.attachments.toList(),
-                processSteps = m.processSteps.toList(),
-                approvalCard = m.approvalCard?.copy(),
-                runDiffCard = m.runDiffCard?.copy(files = m.runDiffCard.files.toList()),
-            )
-        }.toMutableList(),
-        stagedAttachments = s.stagedAttachments.toList(),
-        queuedPrompts = s.queuedPrompts.map { q -> q.copy(attachments = q.attachments.toList(), replyQuote = q.replyQuote?.copy()) },
-    )
+    private fun deepCopySession(s: ChatSession): ChatSession {
+        val msgsCopy = ArrayList<ChatMessage>(s.messages.size)
+        for (m in s.messages) {
+            // ChatMessage fields (attachments, processSteps, runDiffCard) are deeply immutable vals;
+            // only BotApprovalCard carries a mutable `decision` var.
+            msgsCopy.add(if (m.approvalCard == null) m else m.copy(approvalCard = m.approvalCard.copy()))
+        }
+        return s.copy(
+            messages = msgsCopy,
+            stagedAttachments = if (s.stagedAttachments.isEmpty()) emptyList() else ArrayList(s.stagedAttachments),
+            queuedPrompts = if (s.queuedPrompts.isEmpty()) {
+                emptyList()
+            } else {
+                s.queuedPrompts.map { q -> q.copy(replyQuote = q.replyQuote?.copy()) }
+            },
+        )
+    }
 
-    private fun deepCopyBotBubble(b: BotChatBubble): BotChatBubble = b.copy(
-        reactions = b.reactions.toList(),
-        processSteps = b.processSteps.toList(),
-        approvalCard = b.approvalCard?.copy(),
-        questionCard = b.questionCard?.copy(options = b.questionCard.options.toList()),
-        runDiffCard = b.runDiffCard?.copy(files = b.runDiffCard.files.toList()),
-        takeoverCard = b.takeoverCard?.copy(),
-        attachments = b.attachments.toList(),
-        replyQuote = b.replyQuote?.copy(),
-        forwardRecord = b.forwardRecord?.copy(lines = b.forwardRecord.lines.toList()),
-    )
+    private fun deepCopyBotBubble(b: BotChatBubble): BotChatBubble {
+        if (b.approvalCard == null && b.questionCard == null && b.takeoverCard == null) {
+            return b
+        }
+        return b.copy(
+            approvalCard = b.approvalCard?.copy(),
+            questionCard = b.questionCard?.copy(options = b.questionCard.options.toList()),
+            takeoverCard = b.takeoverCard?.copy(),
+        )
+    }
 
     private fun deepCopyBotConversation(c: BotConversation): BotConversation = c.copy(
         messages = c.messages.map { deepCopyBotBubble(it) }.toMutableList(),
@@ -2520,9 +2685,19 @@ object AppStore {
         Thread(r, "milo-standby-cache").apply { isDaemon = true }
     }
     private var loadedWorkspaceServerId: String? = null
+    private var loadedWorkspaceRev: Long = 0L
 
     internal fun resetLoadedWorkspaceServerIdForTests() {
         loadedWorkspaceServerId = null
+        loadedWorkspaceRev = 0L
+        explicitlyViewingArchivedSessionId = null
+        pendingInChatSearchQuery = null
+        pendingInChatSearchSessionId = null
+    }
+
+    internal fun clearHostWorkspaceCacheForTests() {
+        hostWorkspaceCache.clear()
+        resetLoadedWorkspaceServerIdForTests()
     }
 
     @Volatile
@@ -2604,6 +2779,27 @@ object AppStore {
         hostSwitchProgress = HostSwitchProgress()
     }
 
+    internal fun handleHostSwitchTimeout(seq: Long, targetName: String) {
+        val cur = hostSwitchProgress
+        if (cur.seq == seq && cur.active &&
+            (cur.phase == HostSwitchPhase.CONNECTING || cur.phase == HostSwitchPhase.SYNCING)
+        ) {
+            hasNotifiedConnectionFailure = true
+            val detail = if (cur.phase == HostSwitchPhase.SYNCING) {
+                "同步 $targetName 超时"
+            } else {
+                "连接 $targetName 超时"
+            }
+            hostSwitchProgress = cur.copy(
+                phase = HostSwitchPhase.FAILED,
+                progress = 100,
+                detail = detail,
+            )
+            notifyChanged(persistChat = false, persistBot = false)
+            scheduleHostSwitchAutoDismiss(seq, 1800L)
+        }
+    }
+
     private fun standbyStatusLabelForHost(hostId: String): String {
         if (MiloRemoteClient.isHostHotStandby(hostId)) {
             val rtt = MiloRemoteClient.hotStandbyRttMs(hostId)
@@ -2635,6 +2831,11 @@ object AppStore {
             projects = projects.map { it.copy() },
             sessions = sessions.map { deepCopySession(it) },
             activeSessionId = activeSessionId,
+            lastStandaloneSessionId = lastStandaloneSessionId,
+            explicitlyViewingArchivedSessionId = explicitlyViewingArchivedSessionId,
+            projectOverviewDrafts = projectOverviewDrafts.toMap(),
+            projectOverviewAttachments = projectOverviewAttachments.mapValues { it.value.toList() },
+            workspaceRev = loadedWorkspaceRev,
             bots = bots.map { it.copy(skills = it.skills.toMutableList(), memories = it.memories.toMutableList(), authorizedPeerIds = it.authorizedPeerIds.toMutableList()) },
             botConversations = botConversations.map { deepCopyBotConversation(it) },
             scheduledTasks = scheduledTasks.map { it.copy() },
@@ -2655,20 +2856,53 @@ object AppStore {
     internal fun cacheStandbySnapshot(snap: WireSnapshotPayload) {
         val sid = snap.serverId.trim()
         if (sid.isEmpty()) return
-        val fallbackActiveSessId = activeSessionId
+        // Never overwrite the actively loaded workspace cache with a background standby snapshot.
+        if (loadedWorkspaceServerId != null && hostIdMatchesSwitchTarget(sid, loadedWorkspaceServerId)) {
+            return
+        }
         val buildAndStore = {
-            val existingActiveSessId = hostWorkspaceCache[sid]?.activeSessionId
-            val resolvedActiveSess = existingActiveSessId?.takeIf { eid ->
-                snap.sessions.any { it.id == eid && !it.isArchived }
-            } ?: snap.sessions.firstOrNull { !it.isArchived && it.parentSessionId == null }?.id
-                ?: snap.sessions.firstOrNull()?.id
-                ?: fallbackActiveSessId
+            val existing = hostWorkspaceCache[sid]
+            val existingSessionsById = existing?.sessions?.associateBy { it.id }.orEmpty()
+            val mergedSessions = snap.sessions.map { incoming ->
+                val copy = deepCopySession(incoming)
+                val prev = existingSessionsById[copy.id]
+                if (prev != null) {
+                    copy.copy(
+                        draftText = prev.draftText,
+                        stagedAttachments = if (copy.stagedAttachments.isEmpty() && prev.stagedAttachments.isNotEmpty()) {
+                            prev.stagedAttachments.toList()
+                        } else {
+                            copy.stagedAttachments
+                        },
+                    )
+                } else {
+                    copy
+                }
+            }
+            val existingActiveSessId = existing?.activeSessionId
+            val preservedArchivedId = existing?.explicitlyViewingArchivedSessionId?.takeIf { aid ->
+                aid == existingActiveSessId && mergedSessions.any { it.id == aid && it.isArchived }
+            }
+            val resolvedActiveSess = preservedArchivedId
+                ?: existingActiveSessId?.takeIf { eid ->
+                    mergedSessions.any { it.id == eid && !it.isArchived }
+                }
+                ?: mergedSessions.firstOrNull { !it.isArchived && it.parentSessionId == null }?.id
+                ?: mergedSessions.firstOrNull { !it.isArchived }?.id
+                ?: mergedSessions.firstOrNull()?.id
+                ?: ""
+            val resolvedLastStandalone = resolveStandaloneId(mergedSessions, resolvedActiveSess, existing?.lastStandaloneSessionId)
 
             hostWorkspaceCache[sid] = CachedHostWorkspace(
                 serverId = sid,
                 projects = snap.projects.map { it.copy() },
-                sessions = snap.sessions.map { deepCopySession(it) },
+                sessions = mergedSessions,
                 activeSessionId = resolvedActiveSess,
+                lastStandaloneSessionId = resolvedLastStandalone,
+                explicitlyViewingArchivedSessionId = preservedArchivedId,
+                projectOverviewDrafts = existing?.projectOverviewDrafts.orEmpty(),
+                projectOverviewAttachments = existing?.projectOverviewAttachments.orEmpty(),
+                workspaceRev = snap.rev,
                 bots = snap.bots.map { it.copy(skills = it.skills.toMutableList(), memories = it.memories.toMutableList(), authorizedPeerIds = it.authorizedPeerIds.toMutableList()) },
                 botConversations = snap.botConversations.map { deepCopyBotConversation(it) },
                 scheduledTasks = snap.scheduledTasks.map { it.copy() },
@@ -2701,9 +2935,42 @@ object AppStore {
         }
     }
 
+    private fun clearWorkspaceForIsolatedHostSwitch() {
+        loadedWorkspaceServerId = null
+        loadedWorkspaceRev = 0L
+        pendingInChatSearchQuery = null
+        pendingInChatSearchSessionId = null
+        explicitlyViewingArchivedSessionId = null
+        currentViewingProjectId = null
+        chatSubPage = ChatSubPage.CHAT
+        projects.clear()
+        pinnableTiles.removeAll { it.kind == PinnableKind.PROJECT }
+        dockItems.removeAll { it.kind == DockItemKind.PINNED_PROJECT }
+        if (dockItems.none { it.id == activeDockId }) activeDockId = CORE_CHAT_ID
+        sessions.clear()
+        activeSessionId = ""
+        lastStandaloneSessionId = ""
+        projectOverviewDrafts.clear()
+        projectOverviewAttachments.clear()
+        bots.clear()
+        botConversations.clear()
+        pruneInvalidBotNavStack()
+        scheduledTasks.clear()
+        studioArtworks.clear()
+        syncBotBadge()
+    }
+
+    private fun resolveStandaloneId(chats: List<ChatSession>, activeId: String, previousId: String?): String {
+        fun ChatSession.isStandalone() = projectId == null && parentSessionId == null && !isArchived
+        return chats.firstOrNull { it.id == activeId && it.isStandalone() }?.id
+            ?: chats.firstOrNull { it.id == previousId && it.isStandalone() }?.id
+            ?: chats.firstOrNull { it.isStandalone() }?.id.orEmpty()
+    }
+
     private fun restoreCachedHostWorkspace(serverId: String): Boolean {
         val cached = hostWorkspaceCache[serverId.trim()] ?: return false
         if (cached.serverId.isNotBlank()) loadedWorkspaceServerId = cached.serverId
+        loadedWorkspaceRev = cached.workspaceRev
         activeHostTunnelUrl = cached.tunnelUrl
         activeHostTailscaleEndpoints = cached.tailscaleEndpoints
         if (cached.relayUrl.isNotBlank()) activeRelayUrl = cached.relayUrl
@@ -2716,13 +2983,25 @@ object AppStore {
         if (dockItems.none { it.id == activeDockId }) activeDockId = CORE_CHAT_ID
         projects.forEach { proj -> syncProjectTileAndDock(proj) }
 
+        projectOverviewDrafts.clear()
+        projectOverviewDrafts.putAll(cached.projectOverviewDrafts)
+        projectOverviewAttachments.clear()
+        cached.projectOverviewAttachments.forEach { (pid, atts) ->
+            projectOverviewAttachments[pid] = atts.toList()
+        }
+
         sessions.clear()
         sessions.addAll(cached.sessions.map { deepCopySession(it) })
-        activeSessionId = cached.activeSessionId.takeIf { id -> sessions.any { it.id == id && !it.isArchived } }
+        explicitlyViewingArchivedSessionId = cached.explicitlyViewingArchivedSessionId?.takeIf { aid ->
+            aid == cached.activeSessionId && sessions.any { it.id == aid && it.isArchived }
+        }
+        activeSessionId = explicitlyViewingArchivedSessionId
+            ?: cached.activeSessionId.takeIf { id -> sessions.any { it.id == id && !it.isArchived } }
             ?: sessions.firstOrNull { !it.isArchived && it.parentSessionId == null }?.id
             ?: sessions.firstOrNull { !it.isArchived }?.id
             ?: sessions.firstOrNull()?.id
-            ?: activeSessionId
+            ?: ""
+        lastStandaloneSessionId = resolveStandaloneId(sessions, activeSessionId, cached.lastStandaloneSessionId)
 
         bots.clear()
         bots.addAll(cached.bots.map { it.copy(skills = it.skills.toMutableList(), memories = it.memories.toMutableList(), authorizedPeerIds = it.authorizedPeerIds.toMutableList()) })
@@ -2768,22 +3047,61 @@ object AppStore {
 
     fun selectHostDevice(deviceId: String): Boolean {
         val target = connectedDevices.firstOrNull { it.id == deviceId } ?: return false
+        cancelDisconnectNoticeTimer()
+        suppressDisconnectToastUntilConnected = false
         val prevCurrent = connectedDevices.firstOrNull { it.isCurrent }
-        if (prevCurrent != null && prevCurrent.id != target.id) {
+        val currentLoadedSid = loadedWorkspaceServerId?.trim()?.takeIf { sid ->
+            sid.isNotEmpty() && (
+                (prevCurrent != null && hostIdMatchesSwitchTarget(prevCurrent.id, sid)) ||
+                    connectedDevices.any { hostIdMatchesSwitchTarget(it.id, sid) } ||
+                    hostIdMatchesSwitchTarget(sid, MiloRemoteClient.currentServerId)
+                )
+        }
+        val isSameLoadedWorkspace = currentLoadedSid != null && hostIdMatchesSwitchTarget(target.id, currentLoadedSid)
+
+        // Always persist the currently loaded host's live state (messages, drafts, selection) before switching.
+        if (currentLoadedSid != null) {
+            cacheCurrentHostWorkspace(currentLoadedSid)
+        } else if (prevCurrent != null && prevCurrent.id != target.id) {
             cacheCurrentHostWorkspace(prevCurrent.id)
         }
+
         for (i in connectedDevices.indices) {
             val d = connectedDevices[i]
             connectedDevices[i] = d.copy(isCurrent = d.id == target.id)
         }
 
-        // 1. 0ms UI swap: restore target host's full cached workspace synchronously on the tap frame!
-        val restoredFromCache = restoreCachedHostWorkspace(target.id)
+        // 1. 0ms UI swap / preservation:
+        //    - Same loaded host: keep the live in-memory workspace intact (never roll back to an older cache).
+        //    - Different host: clear host-scoped transient search state, restore target's cache if present,
+        //      or isolate by clearing the previous host's data so workspaces never bleed across hosts.
+        val workspaceReadyLocally: Boolean
+        if (isSameLoadedWorkspace) {
+            workspaceReadyLocally = true
+        } else {
+            pendingInChatSearchQuery = null
+            pendingInChatSearchSessionId = null
+            val restoredFromCache = restoreCachedHostWorkspace(target.id)
+            if (!restoredFromCache && currentLoadedSid != null) {
+                clearWorkspaceForIsolatedHostSwitch()
+            }
+            workspaceReadyLocally = restoredFromCache
+        }
+
+        val expectedRev = if (isSameLoadedWorkspace) {
+            loadedWorkspaceRev
+        } else {
+            hostWorkspaceCache[target.id.trim()]?.workspaceRev ?: 0L
+        }
+        val clientLastRev = MiloRemoteClient.lastAppliedRev()
+        val revDisagrees = expectedRev > 0L && clientLastRev > 0L && clientLastRev != expectedRev
+        val requireFullSnapshot = !workspaceReadyLocally || revDisagrees
 
         // 2. < 1ms E2EE socket hot-swap: if target is pre-warmed in standby pool, promote synchronously!
         val instantSwitched = MiloRemoteClient.tryInstantSelectPairedHost(
             deviceId,
-            requireFullSnapshot = !restoredFromCache,
+            requireFullSnapshot = requireFullSnapshot,
+            expectedRev = expectedRev.takeIf { it > 0L },
         )
         val seq = ++hostSwitchSeqCounter
         if (instantSwitched) {
@@ -2791,7 +3109,7 @@ object AppStore {
             activeSafetyCode = MiloRemoteClient.activeSafetyCode
             activeE2EEProtocol = MiloRemoteClient.activeE2EEProtocol
             activeTransportLabel = MiloRemoteClient.activeTransportKind.label
-            val needsSnapshotSync = !restoredFromCache || MiloRemoteClient.lastHotSwapNeedsSync
+            val needsSnapshotSync = requireFullSnapshot || MiloRemoteClient.lastHotSwapNeedsSync
             hostSwitchProgress = HostSwitchProgress(
                 active = true,
                 targetHostId = target.id,
@@ -2820,16 +3138,7 @@ object AppStore {
                 }
             } else {
                 postToMainDelayed(4500L) {
-                    val cur = hostSwitchProgress
-                    if (cur.seq == seq && cur.active && cur.phase == HostSwitchPhase.SYNCING) {
-                        hostSwitchProgress = cur.copy(
-                            phase = HostSwitchPhase.DONE,
-                            progress = 100,
-                            detail = "已秒切至 ${target.name}",
-                        )
-                        notifyChanged()
-                        scheduleHostSwitchAutoDismiss(seq, 800L)
-                    }
+                    handleHostSwitchTimeout(seq, target.name)
                 }
             }
             val cacheAgeMs = System.currentTimeMillis() - (hostWorkspaceCache[target.id]?.cachedAtMs ?: 0L)
@@ -2839,7 +3148,7 @@ object AppStore {
             return true
         }
 
-        // 3. Cold fallback: UI already shows cached workspace (if any) while Happy-Eyeballs connects in background.
+        // 3. Cold fallback: UI already shows live/cached workspace (if any) while Happy-Eyeballs connects in background.
         hostSwitchProgress = HostSwitchProgress(
             active = true,
             targetHostId = target.id,
@@ -2856,7 +3165,7 @@ object AppStore {
         val ep = hostEndpoints[deviceId]
         Thread {
             if (hostSwitchSeqCounter != seq) return@Thread
-            val selectedSaved = MiloRemoteClient.selectPairedHost(deviceId)
+            val selectedSaved = MiloRemoteClient.selectPairedHost(deviceId, forceFullSnapshot = requireFullSnapshot)
             if (hostSwitchSeqCounter != seq) return@Thread
             if (selectedSaved) {
                 // If standby warming finished just before selectPairedHost ran, tryInstantSelectPairedHost
@@ -2865,7 +3174,7 @@ object AppStore {
                     hostIdMatchesSwitchTarget(target.id, MiloRemoteClient.currentServerId) &&
                     !MiloRemoteClient.lastHotSwapNeedsSync
                 ) {
-                    if (!restoredFromCache) {
+                    if (requireFullSnapshot) {
                         MiloRemoteClient.fireRPC(
                             "hello",
                             org.json.JSONObject().apply {
@@ -2892,6 +3201,7 @@ object AppStore {
                 postToMain {
                     val cur = hostSwitchProgress
                     if (cur.seq == seq && cur.active) {
+                        hasNotifiedConnectionFailure = true
                         hostSwitchProgress = cur.copy(
                             phase = HostSwitchPhase.FAILED,
                             progress = 100,
@@ -2904,17 +3214,7 @@ object AppStore {
             }
         }.start()
         postToMainDelayed(9000L) {
-            val cur = hostSwitchProgress
-            if (cur.seq == seq && cur.active && (cur.phase == HostSwitchPhase.CONNECTING || cur.phase == HostSwitchPhase.SYNCING)) {
-                val nowConnected = isRemoteConnected && hostIdMatchesSwitchTarget(target.id, MiloRemoteClient.currentServerId)
-                hostSwitchProgress = if (nowConnected) {
-                    cur.copy(phase = HostSwitchPhase.DONE, progress = 100, detail = "已切换至 ${target.name}")
-                } else {
-                    cur.copy(phase = HostSwitchPhase.FAILED, progress = 100, detail = "连接 ${target.name} 超时")
-                }
-                notifyChanged()
-                scheduleHostSwitchAutoDismiss(seq, if (nowConnected) 850L else 1800L)
-            }
+            handleHostSwitchTimeout(seq, target.name)
         }
         return true
     }
@@ -3126,6 +3426,10 @@ object AppStore {
 
     fun disconnectSshTunnel() {
         val wasSsh = com.nexusai.app.runtime.MiloSshTunnelManager.isConnected
+        if (wasSsh) {
+            cancelDisconnectNoticeTimer()
+            suppressDisconnectToastUntilConnected = true
+        }
         Thread {
             com.nexusai.app.runtime.MiloSshTunnelManager.disconnect()
             if (wasSsh) {
@@ -3929,6 +4233,27 @@ object AppStore {
         }
     }
 
+    private fun directFailureText(partial: String, error: String): String {
+        val note = "直连调用失败：$error"
+        return if (partial.isEmpty()) note else "$partial\n\n> $note"
+    }
+
+    // Main-thread ownership. A delayed UI callback may outlive the network request.
+    private val chatStreams = mutableMapOf<String, DirectStreamRun>()
+    private val botStreams = mutableMapOf<String, DirectStreamRun>()
+    private val botStreamMessages = mutableMapOf<String, MutableList<BotChatBubble>>()
+
+    internal fun beginDirectStream(id: String, messages: MutableList<BotChatBubble>? = null): DirectStreamRun {
+        val run = DirectStreamRun()
+        if (messages == null) {
+            chatStreams.put(id, run)?.cancel()
+        } else {
+            botStreams.put(id, run)?.cancel()
+            botStreamMessages[id] = messages
+        }
+        return run
+    }
+
     /**
      * Coalesces high-frequency Direct API SSE tokens (thinking + text) onto a single 28ms batching
      * timer instead of posting an uncoalesced main-thread runnable per token.
@@ -3988,7 +4313,12 @@ object AppStore {
                 txt = if (textBuf.isNotEmpty()) textBuf.toString().also { textBuf.setLength(0) } else ""
             }
             if (think.isNotEmpty() || txt.isNotEmpty()) {
-                postToMain { onFlush(think, txt) }
+                val handler = mainHandler
+                if (handler == null || android.os.Looper.myLooper() == handler.looper) {
+                    onFlush(think, txt)
+                } else {
+                    handler.post { onFlush(think, txt) }
+                }
             }
         }
     }
@@ -4098,7 +4428,7 @@ object AppStore {
             }
             .sumOf { it.unreadCount.coerceAtLeast(0) }
         val idx = dockItems.indexOfFirst { it.id == CORE_BOT_ID }
-        if (idx >= 0) {
+        if (idx >= 0 && dockItems[idx].badgeCount != unreadTotal) {
             dockItems[idx] = dockItems[idx].copy(badgeCount = unreadTotal)
         }
     }
@@ -4549,8 +4879,20 @@ object AppStore {
     }
 
     private fun syncSessionToDaemon(session: ChatSession) {
-        if (shouldSyncToRemote() || remoteRpcObserverForTest != null) {
-            dispatchRemoteRpc("session.upsert", MiloWireCodec.encodeSession(session))
+        val observer = remoteRpcObserverForTest
+        if (observer != null) {
+            val encoded = MiloWireCodec.encodeSession(session)
+            observer.invoke("session.upsert", encoded)
+            if (shouldSyncToRemote()) {
+                MiloRemoteClient.fireRPC("session.upsert", encoded)
+            }
+            return
+        }
+        if (shouldSyncToRemote()) {
+            val snapshot = deepCopySession(session)
+            MiloRemoteClient.fireRPC("session.upsert") {
+                MiloWireCodec.encodeSession(snapshot)
+            }
         }
     }
 
@@ -4601,6 +4943,7 @@ object AppStore {
 
     fun selectDockItem(dockId: String) {
         val item = dockItems.firstOrNull { it.id == dockId } ?: return
+        markActiveForegroundTargetsReadIfNeeded(notify = false)
         val prevDockId = activeDockId
         val hadChatOverlay = chatSubPage != ChatSubPage.CHAT ||
             currentViewingProjectId != null ||
@@ -4622,7 +4965,7 @@ object AppStore {
                     )
                 }
             }
-            activeDockId = dockId
+            activeDockId = if (conv != null) dockId else CORE_BOT_ID
             clearBotOverlayState()
             notifyChanged()
             return
@@ -4699,6 +5042,7 @@ object AppStore {
 
     fun closeMiniProgram() {
         activeMiniProgram = null
+        markActiveForegroundTargetsReadIfNeeded(notify = false)
         notifyChanged()
     }
 
@@ -4719,8 +5063,11 @@ object AppStore {
     }
 
     fun activeSession(): ChatSession {
-        val active = sessions.firstOrNull { it.id == activeSessionId && !it.isArchived }
+        val active = sessions.firstOrNull {
+            it.id == activeSessionId && (!it.isArchived || it.id == explicitlyViewingArchivedSessionId)
+        }
         if (active != null) return active
+        explicitlyViewingArchivedSessionId = null
         val fallback = sessions.firstOrNull { !it.isArchived && it.parentSessionId == null }
             ?: sessions.firstOrNull { !it.isArchived }
         if (fallback != null) {
@@ -4907,6 +5254,9 @@ object AppStore {
     }
 
     private fun pruneInvalidBotNavStack() {
+        if (activeDockId == DOCK_CHIEF_ID && resolveChiefBotId() == null) {
+            activeDockId = CORE_BOT_ID
+        }
         val it = botNavStack.iterator()
         while (it.hasNext()) {
             val valid = when (val entry = it.next()) {
@@ -4934,8 +5284,48 @@ object AppStore {
 
     fun canPopWithinChatTab(): Boolean = isPushedSubPageActive
 
+    private var cachedSubagentsStamp: Int = Int.MIN_VALUE
+    private var cachedSubagentsSessionCount: Int = -1
+    private var cachedSubagentsByParent: Map<String, List<ChatSession>> = emptyMap()
+
+    private fun subagentsIndexByParent(): Map<String, List<ChatSession>> {
+        var stamp = sessions.size
+        var hasSubagents = false
+        for (i in sessions.indices) {
+            val s = sessions[i]
+            val pid = s.parentSessionId ?: continue
+            if (s.isArchived) continue
+            hasSubagents = true
+            stamp = stamp * 31 + System.identityHashCode(s)
+            stamp = stamp * 31 + pid.hashCode()
+        }
+        if (!hasSubagents) {
+            if (cachedSubagentsByParent.isNotEmpty()) {
+                cachedSubagentsByParent = emptyMap()
+            }
+            cachedSubagentsStamp = stamp
+            cachedSubagentsSessionCount = sessions.size
+            return emptyMap()
+        }
+        if (stamp == cachedSubagentsStamp && sessions.size == cachedSubagentsSessionCount) {
+            return cachedSubagentsByParent
+        }
+        val built = HashMap<String, MutableList<ChatSession>>()
+        for (i in sessions.indices) {
+            val s = sessions[i]
+            val pid = s.parentSessionId ?: continue
+            if (!s.isArchived) {
+                built.getOrPut(pid) { ArrayList(4) }.add(s)
+            }
+        }
+        cachedSubagentsByParent = built
+        cachedSubagentsStamp = stamp
+        cachedSubagentsSessionCount = sessions.size
+        return built
+    }
+
     fun subagentsForParent(parentSessionId: String): List<ChatSession> =
-        sessions.filter { it.parentSessionId == parentSessionId && !it.isArchived }
+        subagentsIndexByParent()[parentSessionId].orEmpty()
 
     fun parentSessionFor(session: ChatSession): ChatSession? =
         session.parentSessionId?.let { pid -> sessions.firstOrNull { it.id == pid && !it.isArchived } }
@@ -5091,7 +5481,69 @@ object AppStore {
         private set
 
     fun setAppForeground(inForeground: Boolean) {
+        val wasForeground = isAppInForeground
         isAppInForeground = inForeground
+        if (!inForeground) {
+            cancelDisconnectNoticeTimer()
+        } else {
+            if (!wasForeground) {
+                cancelDisconnectNoticeTimer()
+                hasNotifiedConnectionFailure = false
+                suppressDisconnectToastUntilConnected = false
+            }
+            markActiveForegroundTargetsReadIfNeeded(notify = true)
+        }
+    }
+
+    fun markActiveForegroundTargetsReadIfNeeded(notify: Boolean = true): Boolean {
+        if (!isAppInForeground || activeMiniProgram != null) return false
+        var changed = false
+        if (isBotChatForeground) {
+            val activeBotId = activeBotConversationId
+            val conv = activeBotId?.let { id -> botConversations.firstOrNull { it.id == id } }
+            if (conv != null) {
+                val activeTopicUnread = conv.kind == BotConvKind.GROUP &&
+                    conv.topics.firstOrNull { it.id == conv.activeTopicId }?.hasUnread == true
+                val activeSideUnread = conv.kind != BotConvKind.GROUP &&
+                    conv.activeSideChat()?.hasUnread == true
+                val latestId = latestBotConvBubbleId(conv)
+                val watermarkStale = latestId.isNotEmpty() && conv.lastReadBubbleId != latestId
+                if (conv.unreadCount > 0 || activeTopicUnread || activeSideUnread || watermarkStale) {
+                    val hadVisibleUnread = conv.unreadCount > 0 || activeTopicUnread || activeSideUnread
+                    markBotConversationReadInPlace(conv)
+                    appContext?.let { ctx ->
+                        MiloStreamService.cancelAlertForTarget(
+                            ctx,
+                            targetType = "bot",
+                            targetId = conv.id,
+                            topicId = if (conv.kind == BotConvKind.GROUP) conv.activeTopicId.orEmpty() else "",
+                            sideChatId = if (conv.kind != BotConvKind.GROUP) conv.activeSideChatId.orEmpty() else "",
+                        )
+                    }
+                    syncBotBadge()
+                    if (hadVisibleUnread) {
+                        changed = true
+                    }
+                }
+            }
+        }
+        val activeSessId = activeSessionId
+        if (activeSessId.isNotBlank() && isSessionActivelyViewed(activeSessId)) {
+            val activeSess = sessions.firstOrNull { it.id == activeSessId }
+            val hasUnread = activeSess?.hasUnreadCompletion == true ||
+                (activeSess?.parentSessionId != null && activeSess.subagentStatus == SubAgentStatus.NEEDS_REVIEW) ||
+                (activeSess?.parentSessionId == null && sessions.any {
+                    it.parentSessionId == activeSessId && !it.isArchived && it.subagentStatus == SubAgentStatus.FAILED && it.hasUnreadCompletion
+                })
+            if (hasUnread) {
+                markSessionReadInPlace(activeSessId)
+                changed = true
+            }
+        }
+        if (changed && notify) {
+            notifyChanged()
+        }
+        return changed
     }
 
     fun isSessionActivelyViewed(sessionId: String): Boolean {
@@ -5166,6 +5618,12 @@ object AppStore {
         var changed = false
         val nowMs = System.currentTimeMillis()
         val target = sessions[idx]
+        val directRun = chatStreams.remove(sessionId)
+        directRun?.cancel()
+        if (directRun != null) {
+            clearStreamingTextBuffer("sm:$sessionId:")
+            clearStreamingTextBuffer("st:$sessionId:")
+        }
         if (target.isRunning || (target.parentSessionId != null && target.subagentStatus == SubAgentStatus.RUNNING)) {
             sessions[idx] = target.copy(
                 isRunning = false,
@@ -5199,7 +5657,7 @@ object AppStore {
             }
         }
         if (changed) {
-            if (MiloRemoteClient.isConnected) {
+            if (directRun == null && MiloRemoteClient.isConnected) {
                 MiloRemoteClient.fireRPC("chat.stop", JSONObject().apply { put("sessionId", sessionId) })
             }
             notifyChanged()
@@ -5317,17 +5775,20 @@ object AppStore {
         val idx = sessions.indexOfFirst { it.id == sessionId && (allowArchived || !it.isArchived) }
         if (idx < 0) return
         val prevActiveProjId = sessions.firstOrNull { it.id == activeSessionId }?.projectId
-        markSessionReadInPlace(sessionId)
         val target = sessions[idx]
+        if (!target.isArchived) {
+            markSessionReadInPlace(sessionId)
+        }
         val preserveHubReturn = !forceChatDock && target.projectId != null && (
             chatSubPage == ChatSubPage.PROJECT_OVERVIEW ||
                 chatSubPage == ChatSubPage.PROJECTS_HUB ||
                 (chatSubPage == ChatSubPage.CHAT && prevActiveProjId == target.projectId)
             )
         activeSessionId = target.id
+        explicitlyViewingArchivedSessionId = if (target.isArchived) target.id else null
         activeMiniProgram = null
         if (target.projectId == null) {
-            if (target.parentSessionId == null) {
+            if (target.parentSessionId == null && !target.isArchived) {
                 lastStandaloneSessionId = target.id
             }
             returnToProjectsHubOnBack = false
@@ -5406,7 +5867,10 @@ object AppStore {
         } else {
             null
         }
-        val updatedSelf = old.copy(
+        fun ChatSession.forTargetProject() = if (targetProj?.id == projectId) this else copy(
+            providerSessionId = null, diffAdded = 0, diffRemoved = 0,
+        )
+        val updatedSelf = old.forTargetProject().copy(
             projectId = targetProj?.id,
             groupLabel = targetProj?.name ?: "今天",
             parentSessionId = if (detachedFromParent) null else old.parentSessionId,
@@ -5418,7 +5882,7 @@ object AppStore {
             for (ci in sessions.indices) {
                 val child = sessions[ci]
                 if (child.parentSessionId == sessionId) {
-                    val updatedChild = child.copy(
+                    val updatedChild = child.forTargetProject().copy(
                         projectId = targetProj?.id,
                         groupLabel = targetProj?.name ?: "今天",
                     )
@@ -5498,6 +5962,7 @@ object AppStore {
                 }
             }
         }
+        reconcileExplicitlyViewingArchivedSession()
         if (nextArchived) {
             val parent = old.parentSessionId?.let { pid -> sessions.firstOrNull { it.id == pid && !it.isArchived } }
             if (lastStandaloneSessionId == sessionId || sessions.firstOrNull { it.id == lastStandaloneSessionId }?.isArchived == true) {
@@ -5507,7 +5972,7 @@ object AppStore {
                     lastStandaloneSessionId = rootStandaloneSession().id
                 }
             }
-            if (activeSessionId == sessionId || sessions.firstOrNull { it.id == activeSessionId }?.isArchived == true) {
+            if (syncedSessions.any { it.id == activeSessionId }) {
                 if (parent != null) {
                     activeSessionId = parent.id
                     markSessionReadInPlace(parent.id)
@@ -5691,9 +6156,31 @@ object AppStore {
         return true
     }
 
-    fun modelOptionFor(providerName: String, modelName: String): ModelOption? =
-        modelCatalog.firstOrNull { it.provider == providerName && (it.name == modelName || it.slug == modelName) }
-            ?: modelCatalog.firstOrNull { it.name == modelName || it.slug == modelName }
+    private fun resolvedModelOptionLookup(): Pair<Map<String, ModelOption>, Map<String, ModelOption>> {
+        modelOptionLookupCache?.let { return it }
+        val catalog = modelCatalog
+        val byProviderAndKey = HashMap<String, ModelOption>(catalog.size * 2 + 4)
+        val byKey = HashMap<String, ModelOption>(catalog.size * 2 + 4)
+        for (opt in catalog) {
+            val pnKey = "${opt.provider}\u0000${opt.name}"
+            if (pnKey !in byProviderAndKey) byProviderAndKey[pnKey] = opt
+            if (opt.name !in byKey) byKey[opt.name] = opt
+            val slug = opt.slug
+            if (!slug.isNullOrEmpty()) {
+                val psKey = "${opt.provider}\u0000$slug"
+                if (psKey !in byProviderAndKey) byProviderAndKey[psKey] = opt
+                if (slug !in byKey) byKey[slug] = opt
+            }
+        }
+        val built = byProviderAndKey to byKey
+        modelOptionLookupCache = built
+        return built
+    }
+
+    fun modelOptionFor(providerName: String, modelName: String): ModelOption? {
+        val (byProviderAndKey, byKey) = resolvedModelOptionLookup()
+        return byProviderAndKey["$providerName\u0000$modelName"] ?: byKey[modelName]
+    }
 
     fun modelSupportsManualEffort(providerName: String, modelName: String): Boolean {
         val opt = modelOptionFor(providerName, modelName) ?: return true
@@ -6034,7 +6521,7 @@ object AppStore {
         val idx = sessions.indexOfFirst { it.id == id }
         if (idx >= 0 && sessions[idx].draftText != text) {
             sessions[idx] = sessions[idx].copy(draftText = text)
-            ChatPersistence.scheduleSave()
+            ChatPersistence.scheduleSave(delayMs = 1200L)
         }
     }
 
@@ -6061,17 +6548,63 @@ object AppStore {
         }
     }
 
+    internal fun isRemoteBackedOffline(effectiveProvider: String, allowDirectApi: Boolean = true): Boolean {
+        if (MiloRemoteClient.isConnected) return false
+        val ctx = appContext
+        if (allowDirectApi && ctx != null && MobileDirectApiClient.hasProviderKey(ctx, effectiveProvider)) {
+            return false
+        }
+        return loadedWorkspaceServerId != null || ctx != null || MiloRemoteClient.getSavedPairedHosts().isNotEmpty()
+    }
+
+    private fun restoreSessionDraftIfEmpty(
+        sessionId: String,
+        failedText: String,
+        failedAttachments: List<ComposerAttachment>,
+    ) {
+        val si = sessions.indexOfFirst { it.id == sessionId }
+        if (si < 0) return
+        val cur = sessions[si]
+        val nextDraft = if (cur.draftText.isBlank()) failedText else cur.draftText
+        val nextAtts = if (failedAttachments.isEmpty()) {
+            cur.stagedAttachments
+        } else {
+            val existingIds = cur.stagedAttachments.map { it.id }.toSet()
+            cur.stagedAttachments + failedAttachments.filter { it.id !in existingIds }
+        }
+        sessions[si] = cur.copy(draftText = nextDraft, stagedAttachments = nextAtts)
+    }
+
     fun startNewChatInProject(
         projectId: String,
         firstMessageText: String,
         attachments: List<ComposerAttachment> = emptyList(),
     ): ChatSession? {
         val trimmed = firstMessageText.trim()
-        if (trimmed.isEmpty() && attachments.isEmpty()) return null
+        val resolvedAttachments = resolveStagedAttachments(attachments)
+        if (trimmed.isEmpty() && resolvedAttachments.isEmpty()) return null
+        if (hasFailedAttachments(resolvedAttachments)) {
+            lastToastMessage = "有附件上传失败，请点击重试或移除后再发送"
+            notifyChanged(persistChat = false, persistBot = false)
+            return null
+        }
+        if (hasUploadingAttachments(resolvedAttachments)) {
+            lastToastMessage = "附件正在上传中，请等待上传完成后再发送"
+            notifyChanged(persistChat = false, persistBot = false)
+            return null
+        }
+        if (isRemoteBackedOffline(defaultProviderName, allowDirectApi = true)) {
+            lastToastMessage = L(
+                "未连接电脑，未发送，已保留内容和附件，请重新连接",
+                "Not connected; not sent — draft and attachments preserved",
+            )
+            notifyChanged(persistChat = false, persistBot = false)
+            return null
+        }
         projectOverviewDrafts.remove(projectId)
         projectOverviewAttachments.remove(projectId)
         createSession(projectId = projectId)
-        sendChatMessage(trimmed, attachments)
+        sendChatMessage(trimmed, resolvedAttachments)
         return activeSession()
     }
 
@@ -6232,17 +6765,20 @@ object AppStore {
         val idx = sessions.indexOfFirst { it.id == sessionId }
         if (idx < 0) return false
         val session = sessions[idx]
-        if (session.isLocked) return false
-        val hasSubagents = sessions.any { it.parentSessionId == sessionId && !it.isLocked }
-        if (session.messages.isEmpty() && !hasSubagents && !session.isRunning) return false
+        if (session.isLocked || session.isArchived) return false
+        val removedChildren = sessions.filter { it.parentSessionId == sessionId && !it.isLocked }
+        if (session.messages.isEmpty() && removedChildren.isEmpty() && session.queuedPrompts.isEmpty() && !session.isRunning) return false
         session.messages.clear()
         sessions[idx] = session.copy(
             compactedTokensSaved = 0,
+            activeMessageId = null,
+            providerSessionId = null,
+            queuedPrompts = emptyList(),
             updatedAt = "刚刚",
             updatedAtMs = System.currentTimeMillis(),
             isRunning = false,
             hasUnreadCompletion = false,
-            messageSeq = session.messageSeq + 1,
+            renderRevision = session.renderRevision + 1,
         )
         sessions.removeAll { it.parentSessionId == sessionId && !it.isLocked }
         if (MiloRemoteClient.isConnected) {
@@ -6250,6 +6786,9 @@ object AppStore {
                 "chat.clear",
                 JSONObject().apply { put("sessionId", sessionId) },
             )
+            removedChildren.forEach { child ->
+                MiloRemoteClient.fireRPC("session.delete", JSONObject().put("sessionId", child.id))
+            }
         }
         notifyChanged()
         return true
@@ -6592,8 +7131,7 @@ object AppStore {
 
     private val preUploadExecutor = Executors.newFixedThreadPool(2)
     private val preUploadStates = ConcurrentHashMap<String, AttachmentUploadSnapshot>()
-    private val preUploadCancels = ConcurrentHashMap<String, AtomicBoolean>()
-    private val preUploadCache = ConcurrentHashMap<String, MiloRemoteClient.UploadedAttachmentInfo>()
+    private val uploadAttempts = UploadAttempts()
     private val uploadStateListeners = CopyOnWriteArrayList<() -> Unit>()
 
     fun subscribeUploadState(listener: () -> Unit): () -> Unit {
@@ -6657,6 +7195,7 @@ object AppStore {
         ) {
             return
         }
+        if (forceRetry) cancelAttachmentPreUpload(att.id)
         val size = att.sizeBytes ?: 0L
         if (size > 512L * 1024L * 1024L) {
             preUploadStates[att.id] = AttachmentUploadSnapshot(
@@ -6695,27 +7234,9 @@ object AppStore {
         val rawUri = att.uriString?.trim().orEmpty()
         if (rawUri.isEmpty()) return
 
-        val serverKey = MiloRemoteClient.currentServerId?.trim().orEmpty().ifEmpty { "default" }
-        val cacheKey = "$serverKey|$rawUri|$size"
-        if (!forceRetry) {
-            preUploadCache[cacheKey]?.let { cached ->
-                preUploadStates[att.id] = AttachmentUploadSnapshot(
-                    status = AttachmentUploadStatus.UPLOADED,
-                    progress = 1f,
-                    uploadedBytes = cached.sizeBytes,
-                    remotePath = cached.downloadPath,
-                    daemonLocalPath = cached.localPath,
-                    sizeBytes = cached.sizeBytes.takeIf { it > 0L } ?: att.sizeBytes,
-                    mimeType = cached.mimeType.ifBlank { att.mimeType },
-                )
-                notifyUploadStateChanged()
-                return
-            }
-        }
-
-        preUploadCancels[att.id]?.set(true)
-        val cancelFlag = AtomicBoolean(false)
-        preUploadCancels[att.id] = cancelFlag
+        // A content URI may be edited in place without changing size. Only reuse
+        // an upload for the same staged attachment, never a new picker selection.
+        val cancelFlag = uploadAttempts.start(att.id)
         val uploadId = "up_${System.currentTimeMillis()}_${java.util.UUID.randomUUID().toString().replace("-", "").take(12)}"
         preUploadStates[att.id] = AttachmentUploadSnapshot(
             status = AttachmentUploadStatus.UPLOADING,
@@ -6735,63 +7256,53 @@ object AppStore {
                 cancelFlag = cancelFlag,
             ) { sent, total ->
                 if (cancelFlag.get()) return@uploadAttachmentWithProgress
-                val ratio = if (total > 0L) (sent.toFloat() / total.toFloat()).coerceIn(0.02f, 1f) else 0.05f
-                preUploadStates[att.id] = AttachmentUploadSnapshot(
-                    status = AttachmentUploadStatus.UPLOADING,
-                    progress = ratio,
-                    uploadedBytes = sent,
-                    uploadId = uploadId,
-                    sizeBytes = total.takeIf { it > 0L } ?: att.sizeBytes,
-                    mimeType = att.mimeType,
-                )
-                notifyUploadStateChanged()
-            }
-            preUploadCancels.remove(att.id, cancelFlag)
-            when (outcome) {
-                is MiloRemoteClient.UploadAttachmentOutcome.Success -> {
-                    val info = outcome.info
-                    preUploadCache[cacheKey] = info
-                    preUploadStates[att.id] = AttachmentUploadSnapshot(
-                        status = AttachmentUploadStatus.UPLOADED,
-                        progress = 1f,
-                        uploadedBytes = info.sizeBytes,
-                        uploadId = uploadId,
-                        remotePath = info.downloadPath.ifBlank { "/v1/attachments/${info.fileName}" },
-                        daemonLocalPath = info.localPath,
-                        sizeBytes = info.sizeBytes.takeIf { it > 0L } ?: att.sizeBytes,
-                        mimeType = info.mimeType.ifBlank { att.mimeType },
+                postToMain {
+                    if (!uploadAttempts.isCurrent(att.id, cancelFlag)) return@postToMain
+                    val current = preUploadStates[att.id] ?: return@postToMain
+                    preUploadStates[att.id] = current.copy(
+                        progress = if (total > 0L) (sent.toFloat() / total).coerceIn(0.02f, 0.99f) else 0f,
+                        uploadedBytes = sent,
+                        sizeBytes = total.takeIf { it > 0L },
                     )
                     notifyUploadStateChanged()
                 }
-                is MiloRemoteClient.UploadAttachmentOutcome.Cancelled -> {
-                    if (preUploadStates[att.id]?.uploadId == uploadId) {
-                        preUploadStates.remove(att.id)
+            }
+            postToMain {
+                if (!uploadAttempts.finish(att.id, cancelFlag)) return@postToMain
+                when (outcome) {
+                    is MiloRemoteClient.UploadAttachmentOutcome.Success -> {
+                        val info = outcome.info
+                        preUploadStates[att.id] = AttachmentUploadSnapshot(
+                            status = AttachmentUploadStatus.UPLOADED,
+                            progress = 1f,
+                            uploadedBytes = info.sizeBytes,
+                            uploadId = uploadId,
+                            remotePath = info.downloadPath.ifBlank { "/v1/attachments/${info.fileName}" },
+                            daemonLocalPath = info.localPath,
+                            sizeBytes = info.sizeBytes.takeIf { it > 0L } ?: att.sizeBytes,
+                            mimeType = info.mimeType.ifBlank { att.mimeType },
+                        )
                     }
-                    notifyUploadStateChanged()
-                }
-                is MiloRemoteClient.UploadAttachmentOutcome.Failure -> {
-                    if (preUploadStates[att.id]?.uploadId == uploadId) {
+                    is MiloRemoteClient.UploadAttachmentOutcome.Cancelled -> preUploadStates.remove(att.id)
+                    is MiloRemoteClient.UploadAttachmentOutcome.Failure -> {
                         preUploadStates[att.id] = AttachmentUploadSnapshot(
                             status = AttachmentUploadStatus.FAILED,
-                            progress = 0f,
                             error = outcome.reason,
                             uploadId = uploadId,
                             sizeBytes = att.sizeBytes,
                             mimeType = att.mimeType,
                         )
-                    }
-                    postToMain {
                         lastToastMessage = "附件「${att.name}」上传失败：${outcome.reason}"
                         notifyChanged()
                     }
-                    notifyUploadStateChanged()
                 }
+                notifyUploadStateChanged()
             }
         }
     }
 
     fun cancelAttachmentPreUpload(attachmentId: String) {
-        preUploadCancels.remove(attachmentId)?.set(true)
+        uploadAttempts.cancel(attachmentId)
         val snap = preUploadStates.remove(attachmentId)
         if (snap?.status == AttachmentUploadStatus.UPLOADING && !snap.uploadId.isNullOrBlank()) {
             MiloRemoteClient.abortAttachmentUploadAsync(snap.uploadId)
@@ -6963,9 +7474,9 @@ object AppStore {
                     command = nextCmd,
                     durationLabel = incoming.durationLabel.ifBlank { cur.durationLabel },
                     outputLog = incoming.outputLog.ifBlank { cur.outputLog },
-                    isWarning = incoming.isWarning,
+                    isWarning = cur.isWarning || incoming.isWarning,
                     status = incoming.status.ifBlank { cur.status },
-                    toolKind = incoming.toolKind.ifBlank { cur.toolKind },
+                    toolKind = if (incoming.toolKind.isNotBlank() && (incoming.toolKind != "tool" || cur.toolKind.isBlank())) incoming.toolKind else cur.toolKind,
                     toolName = incoming.toolName.ifBlank { cur.toolName },
                     target = incoming.target.ifBlank { cur.target },
                     argsSummary = if (incoming.argsSummary.isNotEmpty()) incoming.argsSummary else cur.argsSummary,
@@ -6985,19 +7496,19 @@ object AppStore {
         overrideModelName: String? = null,
         behavior: String = "auto",
         targetSessionId: String? = null,
-    ) {
+    ): Boolean {
         val trimmed = text.trim()
         val resolvedAttachments = resolveStagedAttachments(attachments)
-        if (trimmed.isEmpty() && resolvedAttachments.isEmpty()) return
+        if (trimmed.isEmpty() && resolvedAttachments.isEmpty()) return false
         if (hasFailedAttachments(resolvedAttachments)) {
             lastToastMessage = "有附件上传失败，请点击重试或移除后再发送"
             notifyChanged()
-            return
+            return false
         }
         if (hasUploadingAttachments(resolvedAttachments)) {
             lastToastMessage = "附件正在上传中，请等待上传完成后再发送"
             notifyChanged()
-            return
+            return false
         }
         val cleanLocalAttachments = resolvedAttachments.map {
             it.copy(uploadStatus = AttachmentUploadStatus.IDLE, uploadProgress = 0f, uploadedBytes = 0L, uploadError = null, uploadId = null)
@@ -7005,8 +7516,17 @@ object AppStore {
         val wireReadyAttachments = resolvedAttachments.map { toWireAttachment(it) }
         val resolvedSessionId = targetSessionId ?: activeSessionId
         val idx = sessions.indexOfFirst { it.id == resolvedSessionId }
-        if (idx < 0) return
+        if (idx < 0) return false
         val session = sessions[idx]
+        if (session.isLocked || session.isArchived) {
+            lastToastMessage = if (session.isArchived) {
+                L("会话已归档，请先恢复后再发送", "Chat is archived; restore it before sending")
+            } else {
+                L("会话已锁定，请先解锁后再发送", "Chat is locked; unlock it before sending")
+            }
+            notifyChanged(persistChat = false, persistBot = false)
+            return false
+        }
         val wasAlreadyRunning = session.isRunning
         val effectiveBehavior = if (!wasAlreadyRunning) {
             if (behavior.equals("steer", ignoreCase = true)) "steer" else "interrupt"
@@ -7020,6 +7540,26 @@ object AppStore {
             parseScheduledTaskIntent(trimmed)
         } else {
             null
+        }
+        val (preResolvedProvider, _) = if (overrideModelName != null) {
+            val opt = modelCatalog.firstOrNull { it.name == overrideModelName }
+            (opt?.provider ?: session.providerName) to overrideModelName
+        } else {
+            resolveActiveEngineForSession(session)
+        }
+        if (parsedSchedule == null && !MiloRemoteClient.isConnected) {
+            val blockMidTurnOffline = wasAlreadyRunning &&
+                (effectiveBehavior == "queue" || effectiveBehavior == "steer") &&
+                isRemoteBackedOffline(preResolvedProvider, allowDirectApi = false)
+            val blockGeneralOffline = isRemoteBackedOffline(preResolvedProvider, allowDirectApi = true)
+            if (blockMidTurnOffline || blockGeneralOffline) {
+                lastToastMessage = L(
+                    "未连接电脑，未发送，已保留内容和附件，请重新连接",
+                    "Not connected; not sent — draft and attachments preserved",
+                )
+                notifyChanged(persistChat = false, persistBot = false)
+                return false
+            }
         }
         val userMsgId = nextUid("msg_u")
 
@@ -7037,13 +7577,13 @@ object AppStore {
                 draftText = "",
                 stagedAttachments = emptyList(),
                 queuedPrompts = nextQueued,
-                messageSeq = session.messageSeq + 1,
+                renderRevision = session.renderRevision + 1,
             )
             sessions[idx] = queuedSess
             if (MiloRemoteClient.isConnected) {
                 val useMultiAgent = queuedSess.parentSessionId == null && queuedSess.multiAgentMode
                 val dispatchQueueRpc: (ChatSession, List<ComposerAttachment>) -> Unit = { wireSess, finalAtts ->
-                    MiloRemoteClient.fireRPC(
+                    MiloRemoteClient.callRPCOrderedAsync(
                         "chat.send",
                         JSONObject().apply {
                             put("sessionId", wireSess.id)
@@ -7058,7 +7598,24 @@ object AppStore {
                             put("isolationMode", defaultWorkspaceIsolation.name)
                             put("forceMultiAgent", useMultiAgent)
                         },
-                    )
+                        timeoutMs = 15_000L,
+                    ) { resp ->
+                        if (resp == null || !resp.optBoolean("ok", false)) {
+                            val curSi = sessions.indexOfFirst { it.id == wireSess.id }
+                            if (curSi >= 0) {
+                                sessions[curSi] = sessions[curSi].copy(
+                                    queuedPrompts = sessions[curSi].queuedPrompts.filterNot { it.id == queueItemId },
+                                    messageSeq = sessions[curSi].messageSeq + 1,
+                                )
+                                restoreSessionDraftIfEmpty(wireSess.id, trimmed, cleanLocalAttachments)
+                            }
+                            lastToastMessage = L(
+                                "排队发送失败，已保留内容和附件，请重连后重试",
+                                "Queue send failed; draft and attachments preserved",
+                            )
+                            notifyChanged()
+                        }
+                    }
                 }
                 val ctx = appContext
                 if (ctx != null && needsRemoteUpload(cleanLocalAttachments)) {
@@ -7070,8 +7627,9 @@ object AppStore {
                             if (batch.failedNames.isNotEmpty()) {
                                 sessions[curSi] = sessions[curSi].copy(
                                     queuedPrompts = sessions[curSi].queuedPrompts.filterNot { it.id == queueItemId },
-                                    messageSeq = sessions[curSi].messageSeq + 1,
+                                    renderRevision = sessions[curSi].renderRevision + 1,
                                 )
+                                restoreSessionDraftIfEmpty(queuedSess.id, trimmed, cleanLocalAttachments)
                                 lastToastMessage = "附件上传失败：${batch.failedNames.joinToString("、")}"
                                 notifyChanged()
                                 return@postToMain
@@ -7081,7 +7639,7 @@ object AppStore {
                             }
                             val updatedLocal = sessions[curSi].copy(
                                 queuedPrompts = qList,
-                                messageSeq = sessions[curSi].messageSeq + 1,
+                                renderRevision = sessions[curSi].renderRevision + 1,
                             )
                             sessions[curSi] = updatedLocal
                             val wireSessToSend = updatedLocal.copy(
@@ -7103,7 +7661,7 @@ object AppStore {
                 }
             }
             notifyChanged()
-            return
+            return true
         }
 
         if (wasAlreadyRunning && parsedSchedule == null && effectiveBehavior == "steer") {
@@ -7147,7 +7705,7 @@ object AppStore {
                 hasUnreadCompletion = false,
                 draftText = "",
                 stagedAttachments = emptyList(),
-                messageSeq = session.messageSeq + 1,
+                renderRevision = session.renderRevision + 1,
             )
         } else {
             session.copy(
@@ -7157,7 +7715,7 @@ object AppStore {
                 hasUnreadCompletion = false,
                 draftText = "",
                 stagedAttachments = emptyList(),
-                messageSeq = session.messageSeq + 1,
+                renderRevision = session.renderRevision + 1,
             )
         }
         if (updatedSession.parentSessionId != null && updatedSession.subagentStatus != SubAgentStatus.COMPLETED) {
@@ -7204,13 +7762,13 @@ object AppStore {
                     updatedAtMs = System.currentTimeMillis(),
                     isRunning = true,
                     activeMessageId = asstId,
-                    messageSeq = sessions[liveIdx].messageSeq + 1,
+                    renderRevision = sessions[liveIdx].renderRevision + 1,
                 )
                 sessions[liveIdx] = liveSess
                 bubbleSessionToTop(liveSess.id)
                 val rpcMode = if (wasAlreadyRunning) effectiveBehavior else "send"
                 val dispatchChatRpc: (ChatSession, List<ComposerAttachment>) -> Unit = { wireSess, finalAtts ->
-                    MiloRemoteClient.fireRPC(
+                    MiloRemoteClient.callRPCOrderedAsync(
                         "chat.send",
                         JSONObject().apply {
                             put("sessionId", wireSess.id)
@@ -7225,7 +7783,31 @@ object AppStore {
                             put("isolationMode", defaultWorkspaceIsolation.name)
                             put("forceMultiAgent", useMultiAgent)
                         },
-                    )
+                        timeoutMs = 15_000L,
+                    ) { resp ->
+                        if (resp == null || !resp.optBoolean("ok", false)) {
+                            val curSi = sessions.indexOfFirst { it.id == wireSess.id }
+                            if (curSi >= 0) {
+                                val msgs = sessions[curSi].messages
+                                val ai = msgs.indexOfFirst { it.id == asstId }
+                                if (ai >= 0 && msgs[ai].text.isBlank() && msgs[ai].processSteps.isEmpty()) {
+                                    msgs.removeAt(ai)
+                                }
+                                sessions[curSi] = sessions[curSi].copy(
+                                    isRunning = false,
+                                    activeMessageId = null,
+                                    updatedAt = "发送失败",
+                                    messageSeq = sessions[curSi].messageSeq + 1,
+                                )
+                                restoreSessionDraftIfEmpty(wireSess.id, trimmed, cleanLocalAttachments)
+                            }
+                            lastToastMessage = L(
+                                "发送失败，已保留内容和附件，请重连后重试",
+                                "Send failed; draft and attachments preserved",
+                            )
+                            notifyChanged()
+                        }
+                    }
                 }
                 val ctx = appContext
                 if (ctx != null && needsRemoteUpload(cleanLocalAttachments)) {
@@ -7244,8 +7826,9 @@ object AppStore {
                                     isRunning = false,
                                     activeMessageId = null,
                                     updatedAt = "上传失败",
-                                    messageSeq = sessions[curSi].messageSeq + 1,
+                                    renderRevision = sessions[curSi].renderRevision + 1,
                                 )
+                                restoreSessionDraftIfEmpty(liveSess.id, trimmed, cleanLocalAttachments)
                                 lastToastMessage = "附件上传失败：${batch.failedNames.joinToString("、")}"
                                 notifyChanged()
                                 return@postToMain
@@ -7254,7 +7837,7 @@ object AppStore {
                             val ui = msgs.indexOfFirst { it.id == userMsgId }
                             if (ui >= 0) {
                                 msgs[ui] = msgs[ui].copy(attachments = batch.localAtts)
-                                sessions[curSi] = sessions[curSi].copy(messageSeq = sessions[curSi].messageSeq + 1)
+                                sessions[curSi] = sessions[curSi].copy(renderRevision = sessions[curSi].renderRevision + 1)
                                 notifyChanged()
                             }
                             val wireSessToSend = sessions[curSi].copy(
@@ -7275,7 +7858,7 @@ object AppStore {
                 }
             }
             notifyChanged()
-            return
+            return true
         }
 
         if (parsedSchedule != null) {
@@ -7319,12 +7902,12 @@ object AppStore {
                 sessions[curIdx] = sessions[curIdx].copy(
                     updatedAt = "刚刚",
                     updatedAtMs = System.currentTimeMillis(),
-                    messageSeq = sessions[curIdx].messageSeq + 1,
+                    renderRevision = sessions[curIdx].renderRevision + 1,
                 )
                 bubbleSessionToTop(updated.id)
             }
             notifyChanged()
-            return
+            return true
         }
 
         val realCtx = appContext
@@ -7357,6 +7940,7 @@ object AppStore {
                         activeMessageId = asstId,
                     )
                     bubbleSessionToTop(updated.id)
+                    val streamRun = beginDirectStream(updated.id)
                     notifyChanged()
                     Thread {
                         val systemPrompt = buildString {
@@ -7364,8 +7948,9 @@ object AppStore {
                             if (projectName != null) append(" Current project context: $projectName.")
                         }
                         val batcher = DirectStreamBatcher(flushDelayMs = 28L) { thinkDelta, textDelta ->
+                            if (streamRun.cancelled) return@DirectStreamBatcher
                             val si = sessions.indexOfFirst { it.id == updated.id }
-                            if (si >= 0) {
+                            if (si >= 0 && sessions[si].isRunning && sessions[si].activeMessageId == asstId) {
                                 val msgs = sessions[si].messages
                                 val mi = if (msgs.lastOrNull()?.id == asstId) msgs.lastIndex else msgs.indexOfLast { it.id == asstId }
                                 if (mi >= 0) {
@@ -7383,7 +7968,7 @@ object AppStore {
                                     msgs[mi] = curMsg.copy(thinkingText = nextThink, text = nextText)
                                     sessions[si] = sessions[si].copy(
                                         updatedAtMs = System.currentTimeMillis(),
-                                        messageSeq = sessions[si].messageSeq + 1,
+                                        renderRevision = sessions[si].renderRevision + 1,
                                     )
                                     lastStreamingSessionId = updated.id
                                     lastStreamingMessageId = asstId
@@ -7398,8 +7983,10 @@ object AppStore {
                             systemPrompt = systemPrompt,
                             messages = historySnapshot,
                             lastTurnAttachments = attachments,
+                            streamRun = streamRun,
                             onModelConnected = {
                                 postToMain {
+                                    if (streamRun.cancelled) return@postToMain
                                     dispatchTurnPhaseEvent(
                                         WireTurnPhaseEvent(
                                             targetType = "session",
@@ -7415,14 +8002,16 @@ object AppStore {
                         )
                         batcher.flushNow()
                         postToMain {
+                            if (chatStreams[updated.id] !== streamRun) return@postToMain
+                            chatStreams.remove(updated.id)
                             clearStreamingTextBuffer("st:${updated.id}:$asstId")
                             clearStreamingTextBuffer("sm:${updated.id}:$asstId")
                             val si = sessions.indexOfFirst { it.id == updated.id }
-                            if (si >= 0) {
+                            if (si >= 0 && sessions[si].isRunning && sessions[si].activeMessageId == asstId) {
                                 val msgs = sessions[si].messages
                                 val mi = msgs.indexOfLast { it.id == asstId }
-                                if (mi >= 0 && err != null && msgs[mi].text.isEmpty()) {
-                                    msgs[mi] = msgs[mi].copy(text = "直连调用失败：$err")
+                                if (mi >= 0 && err != null) {
+                                    msgs[mi] = msgs[mi].copy(text = directFailureText(msgs[mi].text, err))
                                 }
                                 val isViewedNow = isSessionActivelyViewed(updated.id)
                                 sessions[si] = sessions[si].copy(
@@ -7454,13 +8043,13 @@ object AppStore {
                     sessions[curIdx] = sessions[curIdx].copy(
                         updatedAt = "刚刚",
                         updatedAtMs = System.currentTimeMillis(),
-                        messageSeq = sessions[curIdx].messageSeq + 1,
+                        renderRevision = sessions[curIdx].renderRevision + 1,
                     )
                     bubbleSessionToTop(updated.id)
                 }
                 notifyChanged()
             }
-            return
+            return true
         }
 
         // Offline JVM unit-test compatibility path (when appContext == null)
@@ -7506,11 +8095,12 @@ object AppStore {
             sessions[curIdx] = sessions[curIdx].copy(
                 updatedAt = "刚刚",
                 updatedAtMs = System.currentTimeMillis(),
-                messageSeq = sessions[curIdx].messageSeq + 1,
+                renderRevision = sessions[curIdx].renderRevision + 1,
             )
             bubbleSessionToTop(updated.id)
         }
         notifyChanged()
+        return true
     }
 
     fun steerChatMessage(text: String, sessionId: String = activeSessionId): Boolean {
@@ -7526,106 +8116,110 @@ object AppStore {
         return true
     }
 
-    fun removeSessionQueuedPrompt(sessionId: String, promptId: String): Boolean {
+    fun removeSessionQueuedPrompt(sessionId: String, promptId: String): Boolean =
+        updateQueuedPrompt(sessionId, promptId, promote = false)
+
+    fun promoteSessionQueuedPromptToSteer(sessionId: String, promptId: String): Boolean =
+        updateQueuedPrompt(sessionId, promptId, promote = true)
+
+    internal fun queueActionAccepted(response: JSONObject?, promote: Boolean): Boolean =
+        response?.optBoolean("ok") == true &&
+            response.optJSONObject("result")?.optBoolean(if (promote) "promoted" else "removed") == true
+
+    private fun updateQueuedPrompt(sessionId: String, promptId: String, promote: Boolean): Boolean {
         val idx = sessions.indexOfFirst { it.id == sessionId }
         if (idx < 0) return false
         val session = sessions[idx]
-        if (session.queuedPrompts.none { it.id == promptId }) return false
+        if (session.isLocked || session.isArchived) return false
+        val target = session.queuedPrompts.firstOrNull { it.id == promptId } ?: return false
+        if (MiloRemoteClient.isConnected) {
+            val host = loadedWorkspaceServerId
+            // The daemon publishes the updated queue via sessionUpsert. Never remove locally on dispatch.
+            MiloRemoteClient.callRPCOrderedAsync(
+                if (promote) "chat.queuePromoteSteer" else "chat.queueRemove",
+                JSONObject().put("sessionId", sessionId).put("promptId", promptId),
+                timeoutMs = 15_000L,
+            ) { response ->
+                if (host != loadedWorkspaceServerId) return@callRPCOrderedAsync
+                lastToastMessage = when {
+                    !queueActionAccepted(response, promote) -> L("未能确认操作，请检查最新队列", "Action unconfirmed. Check the latest queue.")
+                    promote -> L("已转为实时引导", "Promoted to live steer")
+                    else -> L("已移除排队消息", "Queued message removed")
+                }
+                notifyChanged(persistChat = false, persistBot = false)
+            }
+            return true
+        }
+        if (isRemoteBackedOffline(session.providerName, allowDirectApi = false)) {
+            lastToastMessage = L("未连接电脑，队列未更改，请重新连接", "Reconnect to the computer to change the queue.")
+            return false
+        }
         sessions[idx] = session.copy(
             queuedPrompts = session.queuedPrompts.filterNot { it.id == promptId },
-            messageSeq = session.messageSeq + 1,
+            renderRevision = session.renderRevision + 1,
         )
-        if (MiloRemoteClient.isConnected) {
-            MiloRemoteClient.fireRPC(
-                "chat.queueRemove",
-                JSONObject().apply {
-                    put("sessionId", sessionId)
-                    put("promptId", promptId)
-                },
-            )
-        }
+        if (promote) return sendChatMessage(target.text, target.attachments, behavior = "steer", targetSessionId = sessionId)
         notifyChanged()
         return true
     }
 
-    fun promoteSessionQueuedPromptToSteer(sessionId: String, promptId: String): Boolean {
-        val idx = sessions.indexOfFirst { it.id == sessionId }
-        if (idx < 0) return false
-        val session = sessions[idx]
-        val target = session.queuedPrompts.firstOrNull { it.id == promptId } ?: return false
-        if (MiloRemoteClient.isConnected) {
-            sessions[idx] = session.copy(
-                queuedPrompts = session.queuedPrompts.filterNot { it.id == promptId },
-                messageSeq = session.messageSeq + 1,
-            )
-            MiloRemoteClient.fireRPC(
-                "chat.queuePromoteSteer",
-                JSONObject().apply {
-                    put("sessionId", sessionId)
-                    put("promptId", promptId)
-                },
-            )
-            notifyChanged()
-            return true
+    fun canRegenerateAssistantMessage(session: ChatSession, assistantMessageId: String? = null): Boolean {
+        if (session.isLocked || session.isArchived || session.messages.isEmpty()) return false
+        val targetMsgIdx = if (assistantMessageId != null) {
+            session.messages.indexOfFirst { it.id == assistantMessageId && !it.isUser }
+        } else {
+            session.messages.indexOfLast { !it.isUser }
         }
-        sessions[idx] = session.copy(
-            queuedPrompts = session.queuedPrompts.filterNot { it.id == promptId },
-            messageSeq = session.messageSeq + 1,
-        )
-        sendChatMessage(
-            text = target.text,
-            attachments = target.attachments,
-            behavior = "steer",
-            targetSessionId = sessionId,
-        )
-        return true
+        if (targetMsgIdx <= 0) return false
+        val prevUser = session.messages.subList(0, targetMsgIdx).lastOrNull { it.isUser } ?: return false
+        return prevUser.text.isNotBlank() || prevUser.attachments.isNotEmpty()
     }
 
     fun regenerateAssistantMessage(sessionId: String, assistantMessageId: String? = null): Boolean {
         val idx = sessions.indexOfFirst { it.id == sessionId }
         if (idx < 0) return false
         val session = sessions[idx]
-        if (session.isLocked || session.messages.isEmpty()) return false
+        if (!canRegenerateAssistantMessage(session, assistantMessageId)) return false
         val targetMsgIdx = if (assistantMessageId != null) {
             session.messages.indexOfFirst { it.id == assistantMessageId && !it.isUser }
         } else {
             session.messages.indexOfLast { !it.isUser }
         }
-        if (targetMsgIdx < 0) return false
+        if (!session.canRegenerateAt(targetMsgIdx)) return false
         if (MiloRemoteClient.isConnected) {
             val targetAsstId = session.messages[targetMsgIdx].id
-            val effortLabel = formattedEffortLabel(session.providerName, session.modelName, session.reasoningEffort)
-            session.messages[targetMsgIdx] = session.messages[targetMsgIdx].copy(
-                text = "",
-                timestamp = "刚刚",
-                thinkingText = null,
-                processSteps = emptyList(),
-                providerName = session.providerName,
-                modelName = session.modelName,
-                effortLabel = effortLabel,
-                modelTag = formattedModelTag(session.providerName, session.modelName, session.reasoningEffort),
-            )
-            sessions[idx] = session.copy(
-                isRunning = true,
-                activeMessageId = targetAsstId,
-                updatedAt = "进行中",
-                updatedAtMs = System.currentTimeMillis(),
-                hasUnreadCompletion = false,
-                messageSeq = session.messageSeq + 1,
-            )
-            MiloRemoteClient.fireRPC(
+            MiloRemoteClient.callRPCOrderedAsync(
                 "chat.regenerate",
                 JSONObject().apply {
                     put("sessionId", sessionId)
                     put("assistantMessageId", targetAsstId)
                 },
-            )
-            notifyChanged()
+                timeoutMs = 15_000L,
+            ) { resp ->
+                if (resp == null || !resp.optBoolean("ok", false)) {
+                    val err = resp?.optString("error").orEmpty().trim()
+                    lastToastMessage = if (err.isNotEmpty()) {
+                        "重新生成失败：$err"
+                    } else {
+                        "重新生成失败，已保留原回复"
+                    }
+                    notifyChanged(persistChat = false, persistBot = false)
+                }
+            }
             return true
         }
-        val prevUser = session.messages.subList(0, targetMsgIdx).lastOrNull { it.isUser }
-        val prompt = prevUser?.text.orEmpty()
-        val attachments = prevUser?.attachments.orEmpty()
+        if (isRemoteBackedOffline(session.providerName, allowDirectApi = false)) {
+            if (isRemoteBackedOffline(session.providerName)) {
+                lastToastMessage = L("请先连接电脑，已保留原回复", "Connect to the computer first. Original reply preserved.")
+                return false
+            }
+            val user = session.messages.subList(0, targetMsgIdx).last { it.isUser }
+            return editAndResendUserMessage(sessionId, user.id, user.text)
+        }
+        val prevUser = session.messages.subList(0, targetMsgIdx).lastOrNull { it.isUser } ?: return false
+        val prompt = prevUser.text
+        val attachments = prevUser.attachments
+        if (prompt.isBlank() && attachments.isEmpty()) return false
         val (prov, mdl) = resolveActiveEngineForSession(session)
         val eff = coerceEffortForModel(prov, mdl, session.reasoningEffort)
         val projectName = projects.firstOrNull { it.id == session.projectId }?.name
@@ -7645,7 +8239,7 @@ object AppStore {
             updatedAt = "刚刚",
             updatedAtMs = System.currentTimeMillis(),
             hasUnreadCompletion = false,
-            messageSeq = session.messageSeq + 1,
+            renderRevision = session.renderRevision + 1,
         )
         notifyChanged()
         return true
@@ -7656,41 +8250,17 @@ object AppStore {
         val idx = sessions.indexOfFirst { it.id == sessionId }
         if (idx < 0) return false
         val session = sessions[idx]
-        if (session.isLocked) return false
+        if (session.isLocked || session.isArchived) return false
         val msgIdx = session.messages.indexOfFirst { it.id == userMessageId && it.isUser }
         if (msgIdx < 0) return false
         val origAttachments = session.messages[msgIdx].attachments
         if (clean.isEmpty() && origAttachments.isEmpty()) return false
         if (MiloRemoteClient.isConnected) {
-            while (session.messages.size > msgIdx) {
-                session.messages.removeAt(session.messages.lastIndex)
-            }
+            val host = loadedWorkspaceServerId
             val newUId = nextUid("msg_u")
             val newAId = nextUid("msg_a")
-            val effortLabel = formattedEffortLabel(session.providerName, session.modelName, session.reasoningEffort)
-            session.messages.add(ChatMessage(id = newUId, isUser = true, text = clean, timestamp = "刚刚", attachments = origAttachments.toList()))
-            session.messages.add(
-                ChatMessage(
-                    id = newAId,
-                    isUser = false,
-                    text = "",
-                    timestamp = "刚刚",
-                    modelTag = formattedModelTag(session.providerName, session.modelName, session.reasoningEffort),
-                    providerName = session.providerName,
-                    modelName = session.modelName,
-                    effortLabel = effortLabel,
-                ),
-            )
-            sessions[idx] = session.copy(
-                isRunning = true,
-                activeMessageId = newAId,
-                updatedAt = "进行中",
-                updatedAtMs = System.currentTimeMillis(),
-                hasUnreadCompletion = false,
-                messageSeq = session.messageSeq + 1,
-            )
-            val dispatchEditResend: (List<ComposerAttachment>) -> Unit = { finalAtts ->
-                MiloRemoteClient.fireRPC(
+            fun dispatchEditResend(finalAtts: List<ComposerAttachment>) {
+                MiloRemoteClient.callRPCOrderedAsync(
                     "chat.editResend",
                     JSONObject().apply {
                         put("sessionId", sessionId)
@@ -7700,36 +8270,27 @@ object AppStore {
                         put("newText", clean)
                         put("attachments", JSONArray().apply { finalAtts.forEach { put(MiloWireCodec.encodeAttachment(it)) } })
                     },
-                )
+                    timeoutMs = 15_000L,
+                ) { response ->
+                    if (host != loadedWorkspaceServerId) return@callRPCOrderedAsync
+                    lastToastMessage = if (response?.optBoolean("ok") == true) {
+                        L("已更新并重新发送", "Updated and resent")
+                    } else {
+                        L("未能确认重发，请检查对话", "Resend unconfirmed. Check the conversation.")
+                    }
+                    notifyChanged(persistChat = false, persistBot = false)
+                }
             }
             val ctx = appContext
             if (ctx != null && needsRemoteUpload(origAttachments)) {
                 Thread {
                     val batch = uploadAttachmentsPreservingLocal(ctx, origAttachments)
                     postToMain {
-                        val curIdx = sessions.indexOfFirst { it.id == sessionId }
-                        if (curIdx < 0) return@postToMain
+                        if (host != loadedWorkspaceServerId) return@postToMain
                         if (batch.failedNames.isNotEmpty()) {
-                            val ai = sessions[curIdx].messages.indexOfFirst { it.id == newAId }
-                            if (ai >= 0) {
-                                sessions[curIdx].messages[ai] = sessions[curIdx].messages[ai].copy(
-                                    text = "⚠️ 附件上传失败（${batch.failedNames.joinToString("、")}），未重新发送到宿主机。",
-                                )
-                            }
-                            sessions[curIdx] = sessions[curIdx].copy(
-                                isRunning = false,
-                                activeMessageId = null,
-                                messageSeq = sessions[curIdx].messageSeq + 1,
-                            )
-                            lastToastMessage = "附件上传失败：${batch.failedNames.joinToString("、")}"
-                            notifyChanged()
+                            lastToastMessage = L("附件上传失败，未重新发送", "Attachment upload failed. Message not resent.")
+                            notifyChanged(persistChat = false, persistBot = false)
                             return@postToMain
-                        }
-                        val mi = sessions[curIdx].messages.indexOfFirst { it.id == newUId }
-                        if (mi >= 0) {
-                            sessions[curIdx].messages[mi] = sessions[curIdx].messages[mi].copy(attachments = batch.localAtts)
-                            sessions[curIdx] = sessions[curIdx].copy(messageSeq = sessions[curIdx].messageSeq + 1)
-                            notifyChanged()
                         }
                         dispatchEditResend(batch.wireAtts)
                     }
@@ -7737,34 +8298,34 @@ object AppStore {
             } else {
                 dispatchEditResend(origAttachments)
             }
-            notifyChanged()
             return true
         }
-        while (session.messages.size > msgIdx) {
-            session.messages.removeAt(session.messages.lastIndex)
+        if (isRemoteBackedOffline(resolveActiveEngineForSession(session).first)) {
+            lastToastMessage = L("请先连接电脑，已保留原对话", "Connect to the computer first. Original conversation preserved.")
+            return false
         }
-        sessions[idx] = session.copy(messageSeq = session.messageSeq + 1)
-        val prevActive = activeSessionId
-        activeSessionId = sessionId
-        sendChatMessage(clean, origAttachments)
-        if (prevActive != sessionId && sessions.any { it.id == prevActive && !it.isArchived }) {
-            activeSessionId = prevActive
-        }
-        return true
+        // Only local direct API and the offline fixture reach this path.
+        sessions[idx] = session.copy(messages = session.messages.take(msgIdx).toMutableList(), messageSeq = session.messageSeq + 1)
+        if (sendChatMessage(clean, origAttachments, targetSessionId = sessionId)) return true
+        sessions[idx] = session
+        notifyChanged()
+        return false
     }
 
     fun deleteChatMessage(sessionId: String, messageId: String): Boolean {
         val idx = sessions.indexOfFirst { it.id == sessionId }
         if (idx < 0) return false
         val session = sessions[idx]
-        if (session.isLocked) return false
+        if (session.isLocked || session.isArchived) return false
+        if (session.isRunning) return false
         val removed = session.messages.removeAll { it.id == messageId }
         if (!removed) return false
         sessions[idx] = session.copy(
             updatedAt = "刚刚",
             updatedAtMs = System.currentTimeMillis(),
-            messageSeq = session.messageSeq + 1,
+            renderRevision = session.renderRevision + 1,
         )
+        syncSessionToDaemon(sessions[idx])
         notifyChanged()
         return true
     }
@@ -8157,7 +8718,10 @@ object AppStore {
 
     private fun syncBotConvUpsertRpc(conv: BotConversation) {
         if (MiloRemoteClient.isConnected) {
-            MiloRemoteClient.fireRPC("botConv.upsert", MiloWireCodec.encodeBotConversation(conv))
+            val snapshot = deepCopyBotConversation(conv)
+            MiloRemoteClient.fireRPC("botConv.upsert") {
+                MiloWireCodec.encodeBotConversation(snapshot)
+            }
         }
     }
 
@@ -8174,11 +8738,20 @@ object AppStore {
         val readScopeIds: Set<String> = emptySet(),
     )
 
+    private data class PendingBotMarkRead(
+        val conversationId: String,
+        val topicId: String?,
+        val sideChatId: String?,
+        val clearAllScopes: Boolean,
+    )
+
     private const val PREF_BOT_READ_WATERMARKS = "bot_read_watermarks_v1"
     private val botReadWatermarks = mutableMapOf<String, BotConvReadWatermark>()
+    private val pendingBotMarkReads = mutableMapOf<String, PendingBotMarkRead>()
 
     internal fun clearBotReadWatermarksForTests() {
         botReadWatermarks.clear()
+        pendingBotMarkReads.clear()
     }
 
     private fun loadBotReadWatermarks(ctx: Context) {
@@ -8314,18 +8887,63 @@ object AppStore {
                 if (!sideChatId.isNullOrBlank()) add("side:$sideChatId")
             }
         }
+        val nextBubbleId = latestId.ifEmpty { prev?.lastReadBubbleId.orEmpty() }
+        val keepPending = prev?.pendingMarkRead == true &&
+            (latestId.isEmpty() || prev.lastReadBubbleId == nextBubbleId)
         botReadWatermarks[conv.id] = BotConvReadWatermark(
-            lastReadBubbleId = latestId.ifEmpty { prev?.lastReadBubbleId.orEmpty() },
+            lastReadBubbleId = nextBubbleId,
             seenReadSeq = maxOf(prev?.seenReadSeq ?: 0L, conv.readSeq),
-            pendingMarkRead = pendingMarkRead,
+            pendingMarkRead = pendingMarkRead || keepPending,
             readScopeIds = nextScopes,
         )
         persistBotReadWatermarks()
     }
 
     private fun clearBotConvReadWatermark(conversationId: String) {
+        pendingBotMarkReads.remove(conversationId)
         if (botReadWatermarks.remove(conversationId) != null) {
             persistBotReadWatermarks()
+        }
+    }
+
+    private fun queuePendingBotMarkRead(
+        conversationId: String,
+        topicId: String?,
+        sideChatId: String?,
+        clearAllScopes: Boolean,
+    ) {
+        val prev = pendingBotMarkReads[conversationId]
+        pendingBotMarkReads[conversationId] = if (prev != null) {
+            PendingBotMarkRead(
+                conversationId = conversationId,
+                topicId = topicId?.takeIf { it.isNotBlank() } ?: prev.topicId,
+                sideChatId = sideChatId?.takeIf { it.isNotBlank() } ?: prev.sideChatId,
+                clearAllScopes = prev.clearAllScopes || clearAllScopes,
+            )
+        } else {
+            PendingBotMarkRead(
+                conversationId = conversationId,
+                topicId = topicId?.takeIf { it.isNotBlank() },
+                sideChatId = sideChatId?.takeIf { it.isNotBlank() },
+                clearAllScopes = clearAllScopes,
+            )
+        }
+    }
+
+    private fun flushPendingBotMarkReads() {
+        if ((!MiloRemoteClient.isConnected && remoteRpcObserverForTest == null) || pendingBotMarkReads.isEmpty()) return
+        val items = pendingBotMarkReads.values.toList()
+        pendingBotMarkReads.clear()
+        items.forEach { req ->
+            dispatchRemoteRpc(
+                "botConv.markRead",
+                JSONObject().apply {
+                    put("conversationId", req.conversationId)
+                    if (!req.topicId.isNullOrBlank()) put("topicId", req.topicId)
+                    if (!req.sideChatId.isNullOrBlank()) put("sideChatId", req.sideChatId)
+                    if (req.clearAllScopes) put("clearAllScopes", true)
+                },
+            )
         }
     }
 
@@ -8335,19 +8953,24 @@ object AppStore {
         sideChatId: String? = null,
         clearAllScopes: Boolean = false,
     ) {
-        if (!shouldSyncToRemote() && remoteRpcObserverForTest == null) return
-        dispatchRemoteRpc(
-            "botConv.markRead",
-            JSONObject().apply {
-                put("conversationId", conversationId)
-                if (!topicId.isNullOrBlank()) put("topicId", topicId)
-                if (!sideChatId.isNullOrBlank()) put("sideChatId", sideChatId)
-                if (clearAllScopes) put("clearAllScopes", true)
-            },
-        )
+        if (MiloRemoteClient.isConnected || remoteRpcObserverForTest != null) {
+            pendingBotMarkReads.remove(conversationId)
+            dispatchRemoteRpc(
+                "botConv.markRead",
+                JSONObject().apply {
+                    put("conversationId", conversationId)
+                    if (!topicId.isNullOrBlank()) put("topicId", topicId)
+                    if (!sideChatId.isNullOrBlank()) put("sideChatId", sideChatId)
+                    if (clearAllScopes) put("clearAllScopes", true)
+                },
+            )
+        } else {
+            queuePendingBotMarkRead(conversationId, topicId, sideChatId, clearAllScopes)
+        }
     }
 
     private fun sendBotConvSetUnreadRpc(conversationId: String, unreadCount: Int) {
+        pendingBotMarkReads.remove(conversationId)
         if (!shouldSyncToRemote() && remoteRpcObserverForTest == null) return
         dispatchRemoteRpc(
             "botConv.setUnread",
@@ -8358,29 +8981,51 @@ object AppStore {
         )
     }
 
+    private fun sanitizeBotBubbleRunawayUrlsInPlace(msgs: MutableList<BotChatBubble>): Boolean {
+        var changed = false
+        for (i in msgs.indices) {
+            val m = msgs[i]
+            if (m.isFromUser || m.isContextResetMarker || m.text.length <= 2_048) continue
+            val clean = com.nexusai.app.ui.chat.ChatMarkdownRenderer.sanitizeRunawayMarkdownUrls(m.text)
+            if (clean !== m.text && clean != m.text) {
+                msgs[i] = m.copy(text = clean)
+                changed = true
+            }
+        }
+        return changed
+    }
+
     private fun reconcileIncomingBotConversation(
         incoming: BotConversation,
         old: BotConversation?,
         syncReadBackToRemote: Boolean,
         fromRemote: Boolean = true,
     ): BotConversation {
+        val rawIncomingUnread = incoming.unreadCount.coerceAtLeast(0)
+        val rawUnreadTopicIds = incoming.topics.filter { it.hasUnread }.mapTo(HashSet()) { it.id }
+        val rawUnreadSideIds = incoming.sideChats.filter { it.hasUnread }.mapTo(HashSet()) { it.id }
         val merged = preservingBotConvLocalState(incoming, old, fromRemote = fromRemote)
+        sanitizeBotBubbleRunawayUrlsInPlace(merged.messages)
+        merged.topics.forEach { sanitizeBotBubbleRunawayUrlsInPlace(it.messages) }
+        merged.sideChats.forEach { sanitizeBotBubbleRunawayUrlsInPlace(it.messages) }
         if (merged.unreadCount < 0) merged.unreadCount = 0
         val latestId = latestBotConvBubbleId(merged)
         var shouldSyncMarkRead = false
         var syncTopicId: String? = null
         var syncSideChatId: String? = null
         var syncClearAllScopes = false
+        var clearedFg = false
+        var suppressedSelf = false
 
         // 1. If the user is actively viewing this Bot conversation right now, suppress & clear unread immediately.
         if (isBotConversationActivelyViewed(merged.id)) {
-            var clearedFg = false
             if (merged.unreadCount > 0) {
                 merged.unreadCount = 0
                 clearedFg = true
             }
             if (merged.kind == BotConvKind.GROUP) {
                 val activeTopic = merged.topics.firstOrNull { it.id == merged.activeTopicId }
+                    ?: merged.topics.firstOrNull()
                 if (activeTopic != null && activeTopic.hasUnread) {
                     activeTopic.hasUnread = false
                     syncTopicId = activeTopic.id
@@ -8402,6 +9047,15 @@ object AppStore {
                     pendingMarkRead = true,
                 )
                 shouldSyncMarkRead = true
+                appContext?.let { ctx ->
+                    MiloStreamService.cancelAlertForTarget(
+                        ctx,
+                        targetType = "bot",
+                        targetId = merged.id,
+                        topicId = if (merged.kind == BotConvKind.GROUP) merged.activeTopicId.orEmpty() else "",
+                        sideChatId = if (merged.kind != BotConvKind.GROUP) merged.activeSideChatId.orEmpty() else "",
+                    )
+                }
             } else if (latestId.isNotEmpty() && botReadWatermarks[merged.id]?.lastReadBubbleId != latestId) {
                 recordBotConvReadWatermark(
                     conv = merged,
@@ -8415,13 +9069,14 @@ object AppStore {
         // 2. Self-inconsistent stale snapshot: daemon says lastReadBubbleId already matches latest bubble.
         if (merged.unreadCount > 0 && merged.lastReadBubbleId.isNotEmpty() && merged.lastReadBubbleId == latestId) {
             merged.unreadCount = 0
+            suppressedSelf = true
             shouldSyncMarkRead = true
         }
 
         // 3. Persistent local read watermark: never resurrect unread badge for messages already read on this device
         //    (covers reconnects before outbound markRead lands, offline reads across app restarts, and old daemons).
         val wm = botReadWatermarks[merged.id]
-        if (wm != null) {
+        if (wm != null && !clearedFg) {
             val noNewBubble = latestId.isEmpty() || latestId == wm.lastReadBubbleId
             val explicitRemoteManualUnread =
                 merged.unreadCount > 0 &&
@@ -8433,7 +9088,7 @@ object AppStore {
                 clearBotConvReadWatermark(merged.id)
             } else {
                 var suppressedStale = false
-                if (merged.unreadCount > 0 && noNewBubble && (wm.pendingMarkRead || merged.readSeq <= wm.seenReadSeq)) {
+                if (merged.unreadCount > 0 && noNewBubble && (wm.pendingMarkRead || merged.readSeq <= wm.seenReadSeq || merged.lastReadBubbleId.isNotEmpty())) {
                     merged.unreadCount = 0
                     suppressedStale = true
                 }
@@ -8456,9 +9111,11 @@ object AppStore {
                     if (latestId.isNotEmpty()) merged.lastReadBubbleId = latestId
                     shouldSyncMarkRead = true
                     if (clearAll) syncClearAllScopes = true
-                } else if (merged.unreadCount == 0 &&
-                    merged.topics.none { it.hasUnread && (clearAll || "topic:${it.id}" in wm.readScopeIds) } &&
-                    merged.sideChats.none { it.hasUnread && (clearAll || "side:${it.id}" in wm.readScopeIds) }
+                } else if (!suppressedSelf &&
+                    rawIncomingUnread == 0 &&
+                    merged.readSeq >= wm.seenReadSeq &&
+                    rawUnreadTopicIds.none { clearAll || "topic:$it" in wm.readScopeIds } &&
+                    rawUnreadSideIds.none { clearAll || "side:$it" in wm.readScopeIds }
                 ) {
                     val nextSeq = maxOf(wm.seenReadSeq, merged.readSeq)
                     if (wm.pendingMarkRead || nextSeq != wm.seenReadSeq) {
@@ -8512,8 +9169,15 @@ object AppStore {
                 conv.runState = BotRunState.IDLE
             }
             sanitizeColdBootBubbleList(conv.messages)
-            conv.sideChats.forEach { sanitizeColdBootBubbleList(it.messages) }
-            conv.topics.forEach { sanitizeColdBootBubbleList(it.messages) }
+            sanitizeBotBubbleRunawayUrlsInPlace(conv.messages)
+            conv.sideChats.forEach {
+                sanitizeColdBootBubbleList(it.messages)
+                sanitizeBotBubbleRunawayUrlsInPlace(it.messages)
+            }
+            conv.topics.forEach {
+                sanitizeColdBootBubbleList(it.messages)
+                sanitizeBotBubbleRunawayUrlsInPlace(it.messages)
+            }
             botConversations.add(
                 reconcileIncomingBotConversation(
                     incoming = conv,
@@ -8588,7 +9252,12 @@ object AppStore {
         if ((conv.hasCustomTitle || multiForSameBot) && conv.title.isNotBlank()) {
             return conv.title
         }
-        return primaryBot?.name ?: conv.title
+        val primaryName = primaryBot?.name?.takeIf { it.isNotBlank() }
+        if (primaryName != null) return primaryName
+        if (!conv.hasCustomTitle && (conv.title == "幕僚长总控" || conv.title == "幕僚长 · 总控")) {
+            return "幕僚长"
+        }
+        return conv.title
     }
 
     fun setBotListFilter(filter: BotListFilter) {
@@ -8948,7 +9617,7 @@ object AppStore {
         bots.add(0, bot)
         val convKind = if (roleKind == BotRoleKind.DISPATCHER) BotConvKind.DISPATCHER else BotConvKind.DIRECT
         val welcome = if (roleKind == BotRoleKind.DISPATCHER) {
-            "你好，我是「$cleanName」（幕僚长总控 · $model）。职责定义：$cleanSoul"
+            "你好，我是「$cleanName」（幕僚长 · $model）。职责定义：$cleanSoul"
         } else {
             "你好，我是「$cleanName」（$cleanRole · $model）。职责定义：$cleanSoul"
         }
@@ -9207,7 +9876,6 @@ object AppStore {
     fun resolveChiefBotId(): String? {
         return bots.firstOrNull { it.id == "bot_chief" }?.id
             ?: bots.firstOrNull { it.roleKind == BotRoleKind.DISPATCHER }?.id
-            ?: bots.firstOrNull()?.id
     }
 
     fun resolveChiefBot(): BotContact? {
@@ -9305,6 +9973,7 @@ object AppStore {
 
     fun openBotProfile(botId: String, fromChat: Boolean = false) {
         if (botById(botId) == null) return
+        markActiveForegroundTargetsReadIfNeeded(notify = false)
         pruneInvalidBotNavStack()
         val entry = BotNavEntry.BotProfile(botId)
         val top = botNavStack.lastOrNull()
@@ -9331,6 +10000,7 @@ object AppStore {
 
     fun openBotGroupProfile(conversationId: String, fromChat: Boolean = true) {
         val conv = botConversations.firstOrNull { it.id == conversationId && it.kind == BotConvKind.GROUP } ?: return
+        markActiveForegroundTargetsReadIfNeeded(notify = false)
         pruneInvalidBotNavStack()
         val entry = BotNavEntry.GroupProfile(conv.id)
         if (fromChat && botNavStack.lastOrNull() is BotNavEntry.Chat) {
@@ -9346,6 +10016,7 @@ object AppStore {
     }
 
     fun openCreateBotPage() {
+        markActiveForegroundTargetsReadIfNeeded(notify = false)
         clearPanelFeaturePreview()
         activeDockId = CORE_BOT_ID
         botNavStack.clear()
@@ -9355,6 +10026,7 @@ object AppStore {
     }
 
     fun openCreateGroupPage() {
+        markActiveForegroundTargetsReadIfNeeded(notify = false)
         clearPanelFeaturePreview()
         activeDockId = CORE_BOT_ID
         botNavStack.clear()
@@ -9366,8 +10038,24 @@ object AppStore {
     fun navigateBackInBotStack(): Boolean {
         pruneInvalidBotNavStack()
         if (botNavStack.isEmpty()) return false
+        val outgoing = botNavStack.lastOrNull()
+        if (outgoing is BotNavEntry.Chat && isAppInForeground) {
+            botConversations.firstOrNull { it.id == outgoing.conversationId }?.let { conv ->
+                markBotConversationReadInPlace(conv)
+                appContext?.let { ctx ->
+                    MiloStreamService.cancelAlertForTarget(
+                        ctx,
+                        targetType = "bot",
+                        targetId = conv.id,
+                        topicId = if (conv.kind == BotConvKind.GROUP) conv.activeTopicId.orEmpty() else "",
+                        sideChatId = if (conv.kind != BotConvKind.GROUP) conv.activeSideChatId.orEmpty() else "",
+                    )
+                }
+            }
+        }
         botNavStack.removeLast()
         pruneInvalidBotNavStack()
+        markActiveForegroundTargetsReadIfNeeded(notify = false)
         lastBotExitWasBack = true
         notifyChanged()
         return true
@@ -9415,8 +10103,8 @@ object AppStore {
         fromProfile: Boolean = true,
     ): BotConversation? {
         val conv = ensurePrimaryBotConversation(botId) ?: return null
-        conv.activeSideChatId = sideChatId?.takeIf { id -> conv.sideChats.any { it.id == id } }
-        openBotConversation(conv.id, fromProfile = fromProfile)
+        val targetSide = sideChatId?.takeIf { id -> conv.sideChats.any { it.id == id } }
+        openBotConversation(conv.id, fromProfile = fromProfile, targetSideChatId = targetSide, forceScope = true)
         return conv
     }
 
@@ -9431,12 +10119,18 @@ object AppStore {
     fun selectGroupTopic(conversationId: String, topicId: String) {
         val conv = botConversations.firstOrNull { it.id == conversationId } ?: return
         val topic = conv.topics.firstOrNull { it.id == topicId } ?: return
+        val scopeChanged = conv.activeTopicId != topic.id
         val hadUnread = topic.hasUnread || conv.unreadCount > 0
         conv.activeTopicId = topic.id
         topic.hasUnread = false
         conv.unreadCount = 0
-        recordBotConvReadWatermark(conv, topicId = topic.id, pendingMarkRead = hadUnread)
-        if (hadUnread) {
+        val latestId = latestBotConvBubbleId(conv)
+        val watermarkAdvanced = latestId.isNotEmpty() && conv.lastReadBubbleId != latestId
+        recordBotConvReadWatermark(conv, topicId = topic.id, pendingMarkRead = hadUnread || watermarkAdvanced)
+        if (scopeChanged) {
+            syncBotConvUpsertRpc(conv)
+        }
+        if (hadUnread || watermarkAdvanced) {
             sendBotConvMarkReadRpc(conv.id, topicId = topic.id)
         }
         appContext?.let { ctx ->
@@ -9478,14 +10172,19 @@ object AppStore {
         conv.unreadCount = 0
         val scopeChanged = conv.activeSideChatId != sideChatId
         conv.activeSideChatId = sideChatId
-        if (hadUnread) {
-            recordBotConvReadWatermark(conv, sideChatId = sideChatId, pendingMarkRead = true)
+        val latestId = latestBotConvBubbleId(conv)
+        val watermarkAdvanced = latestId.isNotEmpty() && conv.lastReadBubbleId != latestId
+        recordBotConvReadWatermark(conv, sideChatId = sideChatId, pendingMarkRead = hadUnread || watermarkAdvanced)
+        if (scopeChanged) {
+            syncBotConvUpsertRpc(conv)
+        }
+        if (hadUnread || watermarkAdvanced) {
             sendBotConvMarkReadRpc(conv.id, sideChatId = sideChatId)
         }
         appContext?.let { ctx ->
             MiloStreamService.cancelAlertForTarget(ctx, targetType = "bot", targetId = conv.id, sideChatId = sideChatId.orEmpty())
         }
-        if (!scopeChanged && !hadUnread) return
+        if (!scopeChanged && !hadUnread && !watermarkAdvanced) return
         notifyChanged()
     }
 
@@ -9726,7 +10425,13 @@ object AppStore {
 
     fun stopBotConversationRun(conversationId: String): Boolean {
         val conv = botConversations.firstOrNull { it.id == conversationId } ?: return false
-        if (conv.runState != BotRunState.RUNNING) return false
+        if (!conv.runState.canStop) return false
+        val directRun = botStreams.remove(conversationId)
+        directRun?.cancel()
+        if (directRun != null) {
+            clearStreamingTextBuffer("bm:$conversationId:")
+            clearStreamingTextBuffer("bt:$conversationId:")
+        }
         conv.runState = BotRunState.IDLE
         conv.liveStatusText = null
         conv.liveEmoji = null
@@ -9743,10 +10448,10 @@ object AppStore {
         for (bIdx in bots.indices) {
             val b = bots[bIdx]
             val matchesConv = b.id == conv.botId || (conv.kind == BotConvKind.GROUP && b.id in conv.memberBotIds)
-            if (matchesConv && b.runState == BotRunState.RUNNING) {
+            if (matchesConv && b.runState.canStop) {
                 val stillRunningElsewhere = botConversations.any { other ->
                     other.id != conv.id &&
-                        other.runState == BotRunState.RUNNING &&
+                        other.runState.canStop &&
                         (other.botId == b.id || (other.kind == BotConvKind.GROUP && b.id in other.memberBotIds))
                 }
                 if (!stillRunningElsewhere) {
@@ -9757,7 +10462,19 @@ object AppStore {
                 }
             }
         }
-        val stopMsgs = conv.activeMessages()
+        // bot.stop cancels the conversation, even if the user switched topics.
+        fun rejectPending(messages: MutableList<BotChatBubble>) {
+            for (i in messages.indices) {
+                val card = messages[i].approvalCard ?: continue
+                if (card.decision == ApprovalDecision.PENDING) {
+                    messages[i] = messages[i].copy(approvalCard = card.copy(decision = ApprovalDecision.REJECTED))
+                }
+            }
+        }
+        rejectPending(conv.messages)
+        conv.topics.forEach { rejectPending(it.messages) }
+        conv.sideChats.forEach { rejectPending(it.messages) }
+        val stopMsgs = botStreamMessages.remove(conversationId) ?: conv.activeMessages()
         for (mi in stopMsgs.indices) {
             val m = stopMsgs[mi]
             if (m.reactions.any { !it.isFromUser }) {
@@ -9765,7 +10482,14 @@ object AppStore {
             }
         }
         val lastRealIdx = stopMsgs.indexOfLast { !it.isContextResetMarker }
-        if (lastRealIdx >= 0) {
+        if (directRun != null) {
+            for (mi in stopMsgs.indices) {
+                val m = stopMsgs[mi]
+                if (!m.isFromUser && m.deliveryStatus == BotDeliveryStatus.REPLYING) {
+                    stopMsgs[mi] = m.copy(deliveryStatus = BotDeliveryStatus.INTERRUPTED)
+                }
+            }
+        } else if (lastRealIdx >= 0) {
             val last = stopMsgs[lastRealIdx]
             if (!last.isFromUser && last.deliveryStatus != BotDeliveryStatus.INTERRUPTED) {
                 stopMsgs[lastRealIdx] = last.copy(deliveryStatus = BotDeliveryStatus.INTERRUPTED)
@@ -9781,7 +10505,7 @@ object AppStore {
             ),
         )
         conv.lastTime = "刚刚"
-        if (MiloRemoteClient.isConnected) {
+        if (directRun == null && MiloRemoteClient.isConnected) {
             MiloRemoteClient.fireRPC("bot.stop", JSONObject().apply { put("conversationId", conversationId) })
         }
         notifyChanged()
@@ -9789,6 +10513,153 @@ object AppStore {
     }
 
     private const val STEER_PREFIX = "[引导当前任务] "
+
+    internal var activeRemoteHostVersion: String = ""
+
+    internal fun remoteHostSupportsNativeBotQuoteContext(): Boolean =
+        com.nexusai.app.model.isMiloVersionAtLeast(activeRemoteHostVersion, 2, 35, 14)
+
+    private fun isOutOfBandBotBubble(b: BotChatBubble): Boolean {
+        if (!b.proactiveKind.isNullOrBlank()) return true
+        val id = b.id.trim()
+        if (id.startsWith("ba_pr") ||
+            id.startsWith("ba_rt") ||
+            id.startsWith("ba_tk") ||
+            id.startsWith("ba_btk") ||
+            id.startsWith("bu_fw")
+        ) {
+            return true
+        }
+        return b.forwardRecord != null
+    }
+
+    private fun isProactiveNegativeReplyOption(text: String): Boolean {
+        val lower = text.trim().lowercase(Locale.ROOT)
+        return lower.contains("少推这类") || lower.contains("少发这类") ||
+            lower.contains("别推这类") || lower.contains("不感兴趣") ||
+            lower.contains("less like this")
+    }
+
+    private fun cleanupOrphanedReplyingBubbles(msgs: MutableList<BotChatBubble>, keepBubbleId: String? = null) {
+        val it = msgs.listIterator()
+        while (it.hasNext()) {
+            val b = it.next()
+            if (!b.isFromUser && b.id != keepBubbleId && b.deliveryStatus == BotDeliveryStatus.REPLYING) {
+                if (b.text.isBlank() &&
+                    b.thinkingText.isNullOrBlank() &&
+                    b.processSteps.isEmpty() &&
+                    b.attachments.isEmpty() &&
+                    b.approvalCard == null &&
+                    b.questionCard == null &&
+                    b.takeoverCard == null &&
+                    b.runDiffCard == null
+                ) {
+                    it.remove()
+                } else {
+                    it.set(b.copy(deliveryStatus = BotDeliveryStatus.INTERRUPTED, activityLabel = null))
+                }
+            }
+        }
+    }
+
+    /**
+     * Builds a backward-compatible `<milo_ref_context>...</milo_ref_context>` envelope for
+     * un-upgraded (`< 2.35.14`) remote `milod` servers so even legacy hosts immediately pass the
+     * full quoted original text and proactive/out-of-band card bodies to the underlying CLI/API model.
+     */
+    internal fun buildLegacyRemoteRefContextEnvelope(
+        userText: String,
+        conv: BotConversation,
+        scopeMsgs: List<BotChatBubble>,
+        excludeUserBubbleId: String? = null,
+        excludeBotBubbleId: String? = null,
+        replyQuote: BotReplyQuote? = null,
+    ): String {
+        val cleanUser = com.nexusai.app.model.stripMiloRefContext(userText).trim()
+        val blocks = mutableListOf<String>()
+
+        var endIdx = scopeMsgs.size
+        if (!excludeUserBubbleId.isNullOrBlank()) {
+            val foundIdx = scopeMsgs.indexOfLast { it.id == excludeUserBubbleId }
+            if (foundIdx >= 0) endIdx = foundIdx
+        }
+        val quotedId = replyQuote?.bubbleId?.trim().orEmpty()
+        val oob = mutableListOf<BotChatBubble>()
+        for (i in (endIdx - 1) downTo 0) {
+            val b = scopeMsgs[i]
+            if (b.id == excludeUserBubbleId || b.id == excludeBotBubbleId) continue
+            if (b.isContextResetMarker) break
+            if (!b.isFromUser && !isOutOfBandBotBubble(b) && b.deliveryStatus == BotDeliveryStatus.REPLIED) {
+                break
+            }
+            if (isOutOfBandBotBubble(b) || b.isFromUser) {
+                if (quotedId.isNotEmpty() && b.id == quotedId) continue
+                oob.add(b)
+                if (oob.size >= 8) break
+            }
+        }
+        if (oob.isNotEmpty()) {
+            oob.reverse()
+            val botName = botById(conv.botId)?.name?.takeIf { it.isNotBlank() } ?: conv.title.ifBlank { "助手" }
+            val sb = StringBuilder()
+            sb.append("[会话增量上下文同步：以下消息是在上一轮已完成会话之后新增的主动消息、转发记录或尚未完成的提问，当前会话历史尚未包含其原文，请结合这些原文回应用户]\n")
+            var hasEntry = false
+            for (b in oob) {
+                var body = formatBotBubbleBodyForModel(b).take(2000)
+                if (b.isFromUser && b.replyQuote != null && b.replyQuote.bubbleId.trim() != quotedId) {
+                    body = formatBotBubbleForModelContext(b, scopeMsgs, conv).take(2400)
+                }
+                if (body.isBlank()) continue
+                hasEntry = true
+                when {
+                    b.isFromUser && (b.forwardRecord != null || b.id.startsWith("bu_fw")) ->
+                        sb.append("- 用户刚才转发进对话的记录：\n")
+                    b.isFromUser ->
+                        sb.append("- 用户上一条尚未执行完的消息：\n")
+                    !b.proactiveKind.isNullOrBlank() || b.id.startsWith("ba_pr") -> {
+                        val badge = com.nexusai.app.model.localizedProactiveKindBadge(b.proactiveKind)
+                            ?.replace(Regex("""^[^\p{L}\p{N}]+\s*"""), "")
+                            ?.takeIf { it.isNotBlank() } ?: "主动消息"
+                        sb.append("- 你（$botName）刚才主动发给用户的消息（$badge）：\n")
+                    }
+                    b.id.startsWith("ba_rt") ->
+                        sb.append("- 你（$botName）刚才发送给用户的定时巡检提醒：\n")
+                    else ->
+                        sb.append("- 你（$botName）刚才发送的系统消息：\n")
+                }
+                body.replace("\r\n", "\n").split('\n').forEach { line ->
+                    sb.append("  > ").append(line).append('\n')
+                }
+            }
+            if (hasEntry) {
+                blocks.add(sb.toString().trimEnd('\n'))
+            }
+        }
+
+        if (replyQuote != null) {
+            val synthetic = BotChatBubble(
+                id = excludeUserBubbleId ?: "bu_tmp",
+                isFromUser = true,
+                text = "",
+                timestamp = "刚刚",
+                replyQuote = replyQuote,
+            )
+            val quoteOnly = formatBotBubbleForModelContext(synthetic, scopeMsgs, conv).trim()
+            if (quoteOnly.isNotEmpty()) {
+                blocks.add(quoteOnly)
+            }
+        }
+
+        if (blocks.isEmpty()) return cleanUser
+        return buildString {
+            append(com.nexusai.app.model.MILO_REF_CONTEXT_OPEN).append('\n')
+            append(blocks.joinToString("\n\n")).append('\n')
+            append(com.nexusai.app.model.MILO_REF_CONTEXT_CLOSE)
+            if (cleanUser.isNotEmpty()) {
+                append('\n').append(cleanUser)
+            }
+        }
+    }
 
     /** Re-send a user message that failed to deliver: drop the failed bubble and send it again at the bottom. */
     fun resendFailedBotBubble(conversationId: String, bubbleId: String): Boolean {
@@ -9799,16 +10670,118 @@ object AppStore {
         val failed = msgs[idx]
         if (!failed.isFromUser || failed.deliveryStatus != BotDeliveryStatus.FAILED) return false
         msgs.removeAt(idx)
-        val isSteer = failed.text.startsWith(STEER_PREFIX)
+        val cleanFailed = com.nexusai.app.model.stripMiloRefContext(failed.text)
+        val isSteer = cleanFailed.startsWith(STEER_PREFIX)
         sendBotConversationMessage(
             conversationId = conversationId,
-            text = failed.text.removePrefix(STEER_PREFIX),
+            text = cleanFailed.removePrefix(STEER_PREFIX),
             miniProgramTag = failed.miniProgramTag,
             asSteer = isSteer,
             attachments = failed.attachments,
             replyQuote = failed.replyQuote,
         )
         return true
+    }
+
+    fun findBotBubbleInConversation(conv: BotConversation, bubbleId: String): BotChatBubble? {
+        val bid = bubbleId.trim()
+        if (bid.isEmpty()) return null
+        conv.activeMessages().lastOrNull { it.id == bid }?.let { return it }
+        conv.messages.lastOrNull { it.id == bid }?.let { return it }
+        for (tp in conv.topics) {
+            tp.messages.lastOrNull { it.id == bid }?.let { return it }
+        }
+        for (sc in conv.sideChats) {
+            sc.messages.lastOrNull { it.id == bid }?.let { return it }
+        }
+        return null
+    }
+
+    internal fun formatBotBubbleBodyForModel(b: BotChatBubble): String {
+        var body = com.nexusai.app.model.stripMiloRefContext(b.text).trim()
+        val fw = b.forwardRecord
+        if (fw != null && fw.lines.isNotEmpty()) {
+            val title = fw.title.trim().ifEmpty { "聊天记录" }
+            val linesText = fw.lines.take(30).mapNotNull { it.trim().takeIf { l -> l.isNotEmpty() } }
+                .joinToString("\n") { "- $it" }
+            val suffix = if (fw.lines.size > 30) "\n…（共 ${fw.lines.size} 条）" else ""
+            val fwBlock = "[转发聊天记录 · $title]\n$linesText$suffix".take(1800)
+            body = if (body.isEmpty() || body == "[聊天记录] $title") fwBlock else "$body\n\n$fwBlock"
+        }
+        val qc = b.questionCard
+        if (!b.isFromUser && qc != null && qc.question.isNotBlank()) {
+            val opts = if (qc.options.isNotEmpty()) "（选项：${qc.options.joinToString(" / ")}）" else ""
+            val chosen = qc.selectedOption?.takeIf { it.isNotBlank() }?.let { "，用户已选：$it" }.orEmpty()
+            val qLine = "[附确认问题：${qc.question.trim()}$opts$chosen]"
+            body = if (body.isEmpty()) qLine else "$body\n$qLine"
+        }
+        if (body.isEmpty() && b.attachments.isNotEmpty()) {
+            val names = b.attachments.mapNotNull { it.name.trim().takeIf { n -> n.isNotEmpty() } }
+            if (names.isNotEmpty()) {
+                body = "[附件：${names.joinToString("、")}]"
+            }
+        }
+        return body
+    }
+
+    internal fun formatBotBubbleForModelContext(
+        b: BotChatBubble,
+        scopeMsgs: List<BotChatBubble>,
+        conv: BotConversation,
+    ): String {
+        val baseBody = formatBotBubbleBodyForModel(b)
+        val rq = b.replyQuote ?: return baseBody
+        val target = scopeMsgs.lastOrNull { it.id == rq.bubbleId.trim() }
+            ?: findBotBubbleInConversation(conv, rq.bubbleId)
+        val rawSender = rq.senderName.trim()
+        val sender = when {
+            rawSender == "我" || rawSender.equals("Me", ignoreCase = true) -> "用户"
+            rawSender.isNotEmpty() -> rawSender
+            target != null -> if (target.isFromUser) "用户" else {
+                val spkId = target.speakerBotId ?: if (conv.kind != BotConvKind.GROUP) conv.botId else null
+                spkId?.let { botById(it)?.name } ?: conv.title.ifBlank { "助手" }
+            }
+            else -> ""
+        }
+        val originTag = when {
+            target != null && (!target.proactiveKind.isNullOrBlank() || target.id.startsWith("ba_pr")) -> {
+                val badge = com.nexusai.app.model.localizedProactiveKindBadge(target.proactiveKind)
+                    ?.replace(Regex("""^[^\p{L}\p{N}]+\s*"""), "")
+                    ?.takeIf { it.isNotBlank() } ?: "主动消息"
+                "（主动消息 · $badge）"
+            }
+            target != null && target.id.startsWith("ba_rt") -> "（定时巡检消息）"
+            else -> ""
+        }
+        val quotedText = if (target != null) {
+            val full = formatBotBubbleBodyForModel(target).take(2400)
+            val exc = rq.excerpt.trim()
+            val normFull = full.replace("**", "").replace("`", "").replace(Regex("""\s+"""), " ")
+            val normExc = exc.removeSuffix("…").removeSuffix("...").replace("**", "").replace("`", "").replace(Regex("""\s+"""), " ").trim()
+            if (normExc.isNotEmpty() && !normFull.contains(normExc)) {
+                if (full.isEmpty()) exc else "$full\n[引用焦点：$exc]"
+            } else {
+                full
+            }
+        } else {
+            rq.excerpt.trim()
+        }
+        if (quotedText.isEmpty() && sender.isEmpty()) return baseBody
+        val sb = StringBuilder()
+        if (sender.isNotEmpty()) {
+            sb.append("[引用回复 ").append(sender).append(originTag).append(" 的原文]\n")
+        } else {
+            sb.append("[引用回复原文").append(originTag).append("]\n")
+        }
+        if (quotedText.isNotEmpty()) {
+            quotedText.replace("\r\n", "\n").split('\n').forEach { line ->
+                sb.append("> ").append(line).append('\n')
+            }
+        }
+        if (baseBody.isNotBlank()) {
+            sb.append('\n').append(baseBody)
+        }
+        return sb.toString().trimEnd('\n')
     }
 
     /** Regenerate an interrupted / failed assistant reply from the nearest preceding user prompt. */
@@ -9824,9 +10797,73 @@ object AppStore {
         while (promptIdx >= 0 && (!msgs[promptIdx].isFromUser || msgs[promptIdx].isContextResetMarker)) promptIdx--
         val prompt = msgs.getOrNull(promptIdx) ?: return false
         msgs.removeAt(idx)
-        val isSteer = prompt.text.startsWith(STEER_PREFIX)
-        val trimmed = prompt.text.removePrefix(STEER_PREFIX).trim()
+        val cleanPromptText = com.nexusai.app.model.stripMiloRefContext(prompt.text)
+        val isSteer = cleanPromptText.startsWith(STEER_PREFIX)
+        val trimmed = cleanPromptText.removePrefix(STEER_PREFIX).trim()
         val attachSummary = prompt.attachments.joinToString("、") { "${it.kind.label}「${it.name}」" }
+        if (MiloRemoteClient.isConnected) {
+            if (conv.kind == BotConvKind.GROUP) {
+                clearGroupSessionOverrides(conv)
+            }
+            cleanupOrphanedReplyingBubbles(msgs)
+            val bBubbleId = nextUid("ba")
+            val leadBot = botById(conv.botId)
+            if (conv.kind != BotConvKind.GROUP) {
+                msgs.add(
+                    BotChatBubble(
+                        id = bBubbleId,
+                        isFromUser = false,
+                        text = "",
+                        timestamp = "刚刚",
+                        speakerBotId = conv.botId,
+                        engineBadge = conv.sessionModelOverride ?: leadBot?.model ?: "Claude 4.6 Opus",
+                        deliveryStatus = BotDeliveryStatus.REPLYING,
+                    ),
+                )
+            }
+            conv.runState = BotRunState.RUNNING
+            conv.liveStatusText = if (conv.kind == BotConvKind.GROUP) null else "已读"
+            conv.liveEmoji = if (conv.kind == BotConvKind.GROUP) null else "👀"
+            conv.liveAction = if (conv.kind == BotConvKind.GROUP) null else "perk_up"
+            conv.liveEye = null
+            conv.lastTime = "刚刚"
+            conv.updatedAtMs = System.currentTimeMillis()
+            conv.orderSeq = nextBotOrderSeq()
+            val wireReadyAtts = prompt.attachments.map { toWireAttachment(it) }
+            val wireConv = copyBotConversationWithWireAttachments(conv, prompt.id, null, wireReadyAtts)
+            val targetTopicId = if (conv.kind == BotConvKind.GROUP) conv.activeTopicId else null
+            val targetSideId = if (conv.kind != BotConvKind.GROUP) conv.activeSideChat()?.id else null
+            val wirePromptText = if (remoteHostSupportsNativeBotQuoteContext()) {
+                trimmed
+            } else {
+                buildLegacyRemoteRefContextEnvelope(
+                    userText = trimmed,
+                    conv = conv,
+                    scopeMsgs = msgs,
+                    excludeUserBubbleId = prompt.id,
+                    excludeBotBubbleId = bBubbleId,
+                    replyQuote = prompt.replyQuote,
+                )
+            }
+            MiloRemoteClient.fireRPC(
+                "bot.send",
+                JSONObject().apply {
+                    put("conversationId", conversationId)
+                    put("conversation", MiloWireCodec.encodeBotConversation(wireConv))
+                    put("text", wirePromptText)
+                    put("userBubbleId", prompt.id)
+                    put("botBubbleId", bBubbleId)
+                    targetTopicId?.takeIf { it.isNotBlank() }?.let { put("topicId", it) }
+                    targetSideId?.takeIf { it.isNotBlank() }?.let { put("sideChatId", it) }
+                    if (prompt.miniProgramTag != null) put("miniProgramTag", prompt.miniProgramTag)
+                    put("asSteer", isSteer)
+                    put("attachments", JSONArray().apply { wireReadyAtts.forEach { put(MiloWireCodec.encodeAttachment(it)) } })
+                    prompt.replyQuote?.let { put("replyQuote", MiloWireCodec.encodeReplyQuote(it)) }
+                },
+            )
+            notifyChanged()
+            return true
+        }
         appendBotReplies(
             conv = conv,
             trimmed = trimmed,
@@ -10021,6 +11058,7 @@ object AppStore {
         conv.unreadCount = 0
         conv.lastTime = "刚刚"
         conv.updatedAtMs = System.currentTimeMillis()
+        conv.messageSeq += 1
         recordBotConvReadWatermark(conv, clearAllScopes = true, pendingMarkRead = true)
         if (MiloRemoteClient.isConnected) {
             MiloRemoteClient.fireRPC("botConv.upsert", MiloWireCodec.encodeBotConversation(conv))
@@ -10045,6 +11083,7 @@ object AppStore {
                 conv.unreadCount = 0
                 conv.lastTime = "刚刚"
                 conv.updatedAtMs = System.currentTimeMillis()
+                conv.messageSeq += 1
                 recordBotConvReadWatermark(conv, clearAllScopes = true, pendingMarkRead = true)
                 syncBotConvUpsertRpc(conv)
                 sendBotConvMarkReadRpc(conv.id, clearAllScopes = true)
@@ -10074,6 +11113,7 @@ object AppStore {
         conv.unreadCount = 0
         conv.lastTime = "刚刚"
         conv.updatedAtMs = System.currentTimeMillis()
+        conv.messageSeq += 1
         recordBotConvReadWatermark(conv, clearAllScopes = true, pendingMarkRead = true)
         syncBotConvUpsertRpc(conv)
         sendBotConvMarkReadRpc(conv.id, clearAllScopes = true)
@@ -10105,15 +11145,15 @@ object AppStore {
         return bot?.name ?: "助手"
     }
 
+    private val WHITESPACE_RUN_REGEX = Regex("""\s+""")
+
     /** Single-line plain text of a bubble for copy / forward previews (markdown markers stripped). */
     fun botBubblePlainText(bubble: BotChatBubble): String {
         bubble.forwardRecord?.let { return "[聊天记录] ${it.title}" }
-        val plain = bubble.text
-            .replace("**", "")
-            .replace("`", "")
-            .replace('\n', ' ')
-            .replace(Regex("""\s+"""), " ")
-            .trim()
+        val cleanText = com.nexusai.app.ui.chat.ChatMarkdownRenderer.sanitizeRunawayMarkdownUrls(
+            com.nexusai.app.model.stripMiloRefContext(bubble.text),
+        )
+        val plain = NotificationTextSanitizer.stripMarkdownForNotification(cleanText)
         if (plain.isNotEmpty()) return plain
         bubble.approvalCard?.let { return "[审批] ${it.title} · ${it.commandPreview}" }
         bubble.questionCard?.let { return "[待确认] ${it.question}" }
@@ -10190,6 +11230,7 @@ object AppStore {
             }
             target.lastTime = "刚刚"
             target.orderSeq = nextBotOrderSeq()
+            target.messageSeq += 1
             syncBotConvUpsertRpc(target)
         }
         notifyChanged()
@@ -10206,6 +11247,7 @@ object AppStore {
         val removed = before - msgs.size
         if (removed > 0) {
             conv.queuedPrompts.removeAll { it.bubbleId != null && it.bubbleId in idSet }
+            conv.messageSeq += 1
             reconcileBotConversationRunState(conv)
             syncBotConvUpsertRpc(conv)
             notifyChanged()
@@ -10253,6 +11295,20 @@ object AppStore {
         return true
     }
 
+    private fun hasDirectApiKeyForBotConversation(ctx: android.content.Context, conv: BotConversation): Boolean {
+        if (conv.kind == BotConvKind.GROUP) {
+            val members = conv.memberBotIds.mapNotNull { botById(it) }
+            return members.any { m ->
+                val mModel = m.model.ifBlank { defaultModelName }
+                val mProv = modelOptionFor(m.providerName.ifBlank { defaultProviderName }, mModel)?.provider
+                    ?: m.providerName.ifBlank { defaultProviderName }
+                MobileDirectApiClient.hasProviderKey(ctx, mProv)
+            }
+        }
+        val resolvedCfg = currentBotConversationModelConfig(conv.id)
+        return MobileDirectApiClient.hasProviderKey(ctx, resolvedCfg.providerName)
+    }
+
     fun sendBotConversationMessage(
         conversationId: String,
         text: String,
@@ -10260,31 +11316,45 @@ object AppStore {
         asSteer: Boolean = false,
         attachments: List<ComposerAttachment> = emptyList(),
         replyQuote: BotReplyQuote? = null,
-    ) {
+    ): Boolean {
         val trimmed = text.trim()
         val resolvedAttachments = resolveStagedAttachments(attachments)
-        if (trimmed.isEmpty() && resolvedAttachments.isEmpty()) return
+        if (trimmed.isEmpty() && resolvedAttachments.isEmpty()) return false
         if (hasFailedAttachments(resolvedAttachments)) {
             lastToastMessage = "有附件上传失败，请点击重试或移除后再发送"
             notifyChanged()
-            return
+            return false
         }
         if (hasUploadingAttachments(resolvedAttachments)) {
             lastToastMessage = "附件正在上传中，请等待上传完成后再发送"
             notifyChanged()
-            return
+            return false
         }
         val cleanLocalAttachments = resolvedAttachments.map {
             it.copy(uploadStatus = AttachmentUploadStatus.IDLE, uploadProgress = 0f, uploadedBytes = 0L, uploadError = null, uploadId = null)
         }
         val wireReadyAttachments = resolvedAttachments.map { toWireAttachment(it) }
-        val conv = botConversations.firstOrNull { it.id == conversationId } ?: return
+        val conv = botConversations.firstOrNull { it.id == conversationId } ?: return false
         com.nexusai.app.runtime.LiveBrowserManager.clearManualExpandOverrides()
 
         if (cleanLocalAttachments.isEmpty() && trimmed.equals("/reset", ignoreCase = true)) {
             conv.updateCurrentDraft("")
             resetBotConversationContext(conversationId)
-            return
+            return true
+        }
+
+        if (!MiloRemoteClient.isConnected) {
+            val ctx = appContext
+            val isRemoteBacked = loadedWorkspaceServerId != null || ctx != null || MiloRemoteClient.getSavedPairedHosts().isNotEmpty()
+            val canUseDirect = ctx != null && conv.runState != BotRunState.RUNNING && hasDirectApiKeyForBotConversation(ctx, conv)
+            if (isRemoteBacked && !canUseDirect) {
+                lastToastMessage = L(
+                    "未连接电脑，未发送，已保留内容和附件，请重新连接",
+                    "Not connected; not sent — draft and attachments preserved",
+                )
+                notifyChanged(persistChat = false, persistBot = false)
+                return false
+            }
         }
 
         val targetTopicId = if (conv.kind == BotConvKind.GROUP) conv.activeTopicId else null
@@ -10329,15 +11399,28 @@ object AppStore {
                 ),
             )
             conv.lastTime = "刚刚"
+            conv.unreadCount = 0
             conv.orderSeq = nextBotOrderSeq()
             if (MiloRemoteClient.isConnected) {
                 val dispatchQueuedBotRpc: (BotConversation, List<ComposerAttachment>) -> Unit = { wireConv, finalAtts ->
+                    val queuedWireText = if (remoteHostSupportsNativeBotQuoteContext()) {
+                        trimmed
+                    } else {
+                        val curScopeMsgs = resolveBotTargetBucket(wireConv, targetTopicId, activeSideId)
+                        buildLegacyRemoteRefContextEnvelope(
+                            userText = trimmed,
+                            conv = wireConv,
+                            scopeMsgs = curScopeMsgs,
+                            excludeUserBubbleId = qBubbleId,
+                            replyQuote = replyQuote,
+                        )
+                    }
                     MiloRemoteClient.fireRPC(
                         "bot.send",
                         JSONObject().apply {
                             put("conversationId", conversationId)
                             put("conversation", MiloWireCodec.encodeBotConversation(wireConv))
-                            put("text", trimmed)
+                            put("text", queuedWireText)
                             put("userBubbleId", qBubbleId)
                             wireConv.activeTopicId?.takeIf { it.isNotBlank() }?.let { put("topicId", it) }
                             activeSideId?.takeIf { it.isNotBlank() }?.let { put("sideChatId", it) }
@@ -10379,10 +11462,13 @@ object AppStore {
                 }
             }
             notifyChanged()
-            return
+            return true
         }
 
         val uBubbleId = nextUid("bu")
+        if (MiloRemoteClient.isConnected) {
+            cleanupOrphanedReplyingBubbles(activeMsgs)
+        }
         activeMsgs.add(
             BotChatBubble(
                 id = uBubbleId,
@@ -10430,12 +11516,25 @@ object AppStore {
                 pendingMarkRead = false,
             )
             val dispatchBotRpc: (BotConversation, List<ComposerAttachment>) -> Unit = { wireConv, finalAtts ->
+                val wireSendText = if (remoteHostSupportsNativeBotQuoteContext()) {
+                    trimmed
+                } else {
+                    val curScopeMsgs = resolveBotTargetBucket(wireConv, targetTopicId, targetSideId)
+                    buildLegacyRemoteRefContextEnvelope(
+                        userText = trimmed,
+                        conv = wireConv,
+                        scopeMsgs = curScopeMsgs,
+                        excludeUserBubbleId = uBubbleId,
+                        excludeBotBubbleId = bBubbleId,
+                        replyQuote = replyQuote,
+                    )
+                }
                 MiloRemoteClient.fireRPC(
                     "bot.send",
                     JSONObject().apply {
                         put("conversationId", conversationId)
                         put("conversation", MiloWireCodec.encodeBotConversation(wireConv))
-                        put("text", trimmed)
+                        put("text", wireSendText)
                         put("userBubbleId", uBubbleId)
                         put("botBubbleId", bBubbleId)
                         wireConv.activeTopicId?.takeIf { it.isNotBlank() }?.let { put("topicId", it) }
@@ -10481,7 +11580,7 @@ object AppStore {
                 dispatchBotRpc(wireConv, wireReadyAttachments)
             }
             notifyChanged()
-            return
+            return true
         }
         val realCtx = appContext
         if (realCtx != null) {
@@ -10504,7 +11603,7 @@ object AppStore {
                             conv.unreadCount = 0
                             conv.orderSeq = nextBotOrderSeq()
                             notifyChanged()
-                            return
+                            return true
                         }
                         mentioned.ifEmpty { members.take(1) }
                     }
@@ -10517,11 +11616,18 @@ object AppStore {
                     conv.unreadCount = 0
                     conv.orderSeq = nextBotOrderSeq()
                     notifyChanged()
-                    return
+                    return true
                 }
-                val historySnapshot = activeMsgs.map { b ->
-                    (if (b.isFromUser) "user" else "assistant") to b.text
-                }
+                val historySnapshot = activeMsgs
+                    .filter { !it.isContextResetMarker }
+                    .mapNotNull { b ->
+                        val formatted = formatBotBubbleForModelContext(b, activeMsgs, conv)
+                        if (formatted.isBlank() && b.attachments.isEmpty()) {
+                            null
+                        } else {
+                            (if (b.isFromUser) "user" else "assistant") to formatted
+                        }
+                    }
                 val runnableTargets = mutableListOf<Triple<BotContact, String, String>>()
                 targets.forEach { m ->
                     val mModel = m.model.ifBlank { defaultModelName }
@@ -10549,7 +11655,7 @@ object AppStore {
                 conv.orderSeq = nextBotOrderSeq()
                 if (runnableTargets.isEmpty()) {
                     notifyChanged()
-                    return
+                    return true
                 }
                 conv.runState = BotRunState.RUNNING
                 val planned = runnableTargets.map { (m, prov, mdl) ->
@@ -10572,13 +11678,16 @@ object AppStore {
                         }
                     })
                 }
+                val streamRun = beginDirectStream(conv.id, activeMsgs)
                 notifyChanged()
                 val directTopicId = conv.activeTopicId.orEmpty()
                 val directSideId = conv.activeSideChatId.orEmpty()
                 Thread {
                     for ((meta, bid, sys) in planned) {
+                        if (streamRun.cancelled) break
                         val (_, mProv, mModel) = meta
                         val grpBatcher = DirectStreamBatcher(flushDelayMs = 28L) { thinkDelta, textDelta ->
+                            if (streamRun.cancelled) return@DirectStreamBatcher
                             val bi = if (activeMsgs.lastOrNull()?.id == bid) activeMsgs.lastIndex else activeMsgs.indexOfLast { it.id == bid }
                             if (bi >= 0) {
                                 val cur = activeMsgs[bi]
@@ -10605,8 +11714,10 @@ object AppStore {
                             systemPrompt = sys,
                             messages = historySnapshot,
                             lastTurnAttachments = attachments,
+                            streamRun = streamRun,
                             onModelConnected = {
                                 postToMain {
+                                    if (streamRun.cancelled) return@postToMain
                                     dispatchTurnPhaseEvent(
                                         WireTurnPhaseEvent(
                                             targetType = "bot",
@@ -10624,14 +11735,15 @@ object AppStore {
                         )
                         grpBatcher.flushNow()
                         postToMain {
+                            if (streamRun.cancelled) return@postToMain
                             clearStreamingTextBuffer("bt:${conv.id}:$bid")
                             clearStreamingTextBuffer("bm:${conv.id}:$bid")
                             val bi = activeMsgs.indexOfLast { it.id == bid }
                             if (bi >= 0) {
                                 val cur = activeMsgs[bi]
-                                val failed = cur.text.isEmpty() && err != null
+                                val failed = err != null
                                 activeMsgs[bi] = cur.copy(
-                                    text = if (failed) "直连失败：$err" else cur.text,
+                                    text = if (err != null) directFailureText(cur.text, err) else cur.text,
                                     deliveryStatus = if (failed) BotDeliveryStatus.FAILED else BotDeliveryStatus.REPLIED,
                                 )
                             }
@@ -10639,13 +11751,16 @@ object AppStore {
                         }
                     }
                     postToMain {
+                        if (botStreams[conv.id] !== streamRun) return@postToMain
+                        botStreams.remove(conv.id)
+                        botStreamMessages.remove(conv.id)
                         conv.runState = BotRunState.IDLE
                         conv.lastTime = "刚刚"
                         conv.updatedAtMs = System.currentTimeMillis()
                         notifyChanged()
                     }
                 }.start()
-                return
+                return true
             }
             val leadBot = botById(conv.botId)
             val resolvedCfg = currentBotConversationModelConfig(conv.id)
@@ -10653,9 +11768,16 @@ object AppStore {
             val targetModel = resolvedCfg.modelName
             if (MobileDirectApiClient.hasProviderKey(realCtx, targetProvider)) {
                 val bBubbleId = nextUid("ba")
-                val historySnapshot = activeMsgs.map { b ->
-                    (if (b.isFromUser) "user" else "assistant") to b.text
-                }
+                val historySnapshot = activeMsgs
+                    .filter { !it.isContextResetMarker }
+                    .mapNotNull { b ->
+                        val formatted = formatBotBubbleForModelContext(b, activeMsgs, conv)
+                        if (formatted.isBlank() && b.attachments.isEmpty()) {
+                            null
+                        } else {
+                            (if (b.isFromUser) "user" else "assistant") to formatted
+                        }
+                    }
                 activeMsgs.add(
                     BotChatBubble(
                         id = bBubbleId,
@@ -10672,6 +11794,7 @@ object AppStore {
                 conv.updatedAtMs = System.currentTimeMillis()
                 conv.unreadCount = 0
                 conv.orderSeq = nextBotOrderSeq()
+                val streamRun = beginDirectStream(conv.id, activeMsgs)
                 notifyChanged()
                 val directTopicId = conv.activeTopicId.orEmpty()
                 val directSideId = conv.activeSideChatId.orEmpty()
@@ -10683,6 +11806,7 @@ object AppStore {
                         }
                     }
                     val directBatcher = DirectStreamBatcher(flushDelayMs = 28L) { thinkDelta, textDelta ->
+                        if (streamRun.cancelled) return@DirectStreamBatcher
                         val bi = if (activeMsgs.lastOrNull()?.id == bBubbleId) activeMsgs.lastIndex else activeMsgs.indexOfLast { it.id == bBubbleId }
                         if (bi >= 0) {
                             val cur = activeMsgs[bi]
@@ -10709,8 +11833,10 @@ object AppStore {
                         systemPrompt = sys,
                         messages = historySnapshot,
                         lastTurnAttachments = attachments,
+                        streamRun = streamRun,
                         onModelConnected = {
                             postToMain {
+                                if (streamRun.cancelled) return@postToMain
                                 dispatchTurnPhaseEvent(
                                     WireTurnPhaseEvent(
                                         targetType = "bot",
@@ -10728,14 +11854,17 @@ object AppStore {
                     )
                     directBatcher.flushNow()
                     postToMain {
+                        if (botStreams[conv.id] !== streamRun) return@postToMain
+                        botStreams.remove(conv.id)
+                        botStreamMessages.remove(conv.id)
                         clearStreamingTextBuffer("bt:${conv.id}:$bBubbleId")
                         clearStreamingTextBuffer("bm:${conv.id}:$bBubbleId")
                         val bi = activeMsgs.indexOfLast { it.id == bBubbleId }
                         if (bi >= 0) {
                             val cur = activeMsgs[bi]
-                            val failed = cur.text.isEmpty() && err != null
+                            val failed = err != null
                             activeMsgs[bi] = cur.copy(
-                                text = if (failed) "直连失败：$err" else cur.text,
+                                text = if (err != null) directFailureText(cur.text, err) else cur.text,
                                 deliveryStatus = if (failed) BotDeliveryStatus.FAILED else BotDeliveryStatus.REPLIED,
                             )
                         }
@@ -10762,7 +11891,7 @@ object AppStore {
                 conv.orderSeq = nextBotOrderSeq()
                 notifyChanged()
             }
-            return
+            return true
         }
         appendBotReplies(
             conv = conv,
@@ -10808,6 +11937,7 @@ object AppStore {
         conv.unreadCount = 0
         conv.orderSeq = nextBotOrderSeq()
         notifyChanged()
+        return true
     }
 
     private fun appendBotReplies(
@@ -10822,15 +11952,22 @@ object AppStore {
         activeMsgs: MutableList<BotChatBubble>,
     ) {
         val bot = botById(conv.botId)
+        val resolvedQuotedExcerpt = if (replyQuote != null) {
+            val target = findBotBubbleInConversation(conv, replyQuote.bubbleId)
+            val full = target?.let { formatBotBubbleBodyForModel(it).replace('\n', ' ').trim() }.orEmpty()
+            (if (full.isNotEmpty()) full else replyQuote.excerpt).take(80)
+        } else {
+            ""
+        }
         val quoteHint = if (replyQuote != null) {
-            "关于你引用的「${replyQuote.senderName}：${replyQuote.excerpt.take(22)}」，"
+            "关于你引用的「${replyQuote.senderName}：$resolvedQuotedExcerpt」，"
         } else {
             ""
         }
 
         when (conv.kind) {
             BotConvKind.GROUP -> {
-                handleGroupMessageReply(conv, effectivePrompt, activeMsgs, miniProgramTag)
+                handleGroupMessageReply(conv, effectivePrompt, activeMsgs, miniProgramTag, quoteHint)
             }
             BotConvKind.DISPATCHER -> {
                 val leadModel = conv.sessionModelOverride ?: bot?.model ?: "Claude 4.6 Opus"
@@ -10901,6 +12038,7 @@ object AppStore {
         trimmed: String,
         activeMsgs: MutableList<BotChatBubble>,
         miniProgramTag: String?,
+        quoteHint: String = "",
     ) {
         val members = conv.memberBotIds.mapNotNull { botById(it) }
         val mentionAll = trimmed.contains("@全体成员") || trimmed.contains("@全体")
@@ -10923,7 +12061,7 @@ object AppStore {
                         BotChatBubble(
                             id = nextUid("ba"),
                             isFromUser = false,
-                            text = "收到点名，针对 **$trimmed** 从 `${m.roleTag}` 视角补充建议如下。",
+                            text = "${quoteHint}收到点名，针对 **$trimmed** 从 `${m.roleTag}` 视角补充建议如下。",
                             timestamp = "刚刚",
                             speakerBotId = m.id,
                             engineBadge = m.model,
@@ -10938,7 +12076,7 @@ object AppStore {
                         BotChatBubble(
                             id = nextUid("ba"),
                             isFromUser = false,
-                            text = "**[${m.roleTag}]** 独立结论：围绕 **$trimmed**，建议优先确保 `${m.skills.firstOrNull() ?: m.roleTag}` 边界稳定。",
+                            text = "**[${m.roleTag}]** ${quoteHint}独立结论：围绕 **$trimmed**，建议优先确保 `${m.skills.firstOrNull() ?: m.roleTag}` 边界稳定。",
                             timestamp = "刚刚",
                             speakerBotId = m.id,
                             engineBadge = m.model,
@@ -10949,7 +12087,7 @@ object AppStore {
             GroupDiscussionMode.ROUNDTABLE -> {
                 members.forEachIndexed { idx, m ->
                     val prevName = if (idx > 0) members[idx - 1].name else null
-                    val prefix = if (prevName != null) "承接 **@$prevName** 的意见，" else "首轮切入："
+                    val prefix = if (prevName != null) "承接 **@$prevName** 的意见，" else "首轮切入：$quoteHint"
                     activeMsgs.add(
                         BotChatBubble(
                             id = nextUid("ba"),
@@ -10981,7 +12119,7 @@ object AppStore {
                         BotChatBubble(
                             id = nextUid("ba"),
                             isFromUser = false,
-                            text = "**[独立盲评 · 首轮]** 未参考其他成员输出，对 **$trimmed** 给出独立评估：边界清晰，可执行。",
+                            text = "**[独立盲评 · 首轮]** ${quoteHint}未参考其他成员输出，对 **$trimmed** 给出独立评估：边界清晰，可执行。",
                             timestamp = "刚刚",
                             speakerBotId = m.id,
                             engineBadge = m.model,
@@ -11043,6 +12181,7 @@ object AppStore {
         if (MiloRemoteClient.isConnected) {
             conv.runState = if (approve) BotRunState.RUNNING else BotRunState.IDLE
             conv.lastTime = "刚刚"
+            conv.unreadCount = 0
             conv.orderSeq = nextBotOrderSeq()
             MiloRemoteClient.fireRPC(
                 "bot.resolveApproval",
@@ -11092,17 +12231,51 @@ object AppStore {
         val qCard = msg.questionCard ?: return false
         qCard.selectedOption = option
         if (MiloRemoteClient.isConnected) {
-            conv.lastTime = "刚刚"
-            conv.orderSeq = nextBotOrderSeq()
-            MiloRemoteClient.fireRPC(
-                "bot.answerQuestion",
-                JSONObject().apply {
-                    put("conversationId", conversationId)
-                    put("bubbleId", bubbleId)
-                    put("option", option)
-                },
-            )
-            notifyChanged()
+            if (remoteHostSupportsNativeBotQuoteContext()) {
+                conv.lastTime = "刚刚"
+                conv.unreadCount = 0
+                conv.orderSeq = nextBotOrderSeq()
+                MiloRemoteClient.fireRPC(
+                    "bot.answerQuestion",
+                    JSONObject().apply {
+                        put("conversationId", conversationId)
+                        put("bubbleId", bubbleId)
+                        put("option", option)
+                    },
+                )
+                notifyChanged()
+                return true
+            }
+            // Legacy remote milod (< 2.35.14): lock the QuestionCard via botConv.upsert and
+            // send a full quote-bound message so the remote Bot receives the card's original text.
+            if (conv.runState == BotRunState.QUESTION_PENDING) {
+                conv.runState = BotRunState.IDLE
+            }
+            conv.messageSeq += 1
+            syncBotConvUpsertRpc(conv)
+            val cleanOpt = option.trim()
+            if (cleanOpt.isNotEmpty()) {
+                val speakerName = botBubbleSenderName(conv, msg)
+                val excerpt = botBubblePlainText(msg).take(56)
+                val replyText = if (isProactiveNegativeReplyOption(cleanOpt)) {
+                    "我选择：「$cleanOpt」。"
+                } else {
+                    "我确认选择：「$cleanOpt」，请按此方案继续推进。"
+                }
+                val wasBusy = conv.kind != BotConvKind.GROUP && conv.runState == BotRunState.RUNNING
+                sendBotConversationMessage(
+                    conversationId = conversationId,
+                    text = replyText,
+                    asSteer = wasBusy,
+                    replyQuote = BotReplyQuote(
+                        bubbleId = msg.id,
+                        senderName = speakerName,
+                        excerpt = excerpt,
+                    ),
+                )
+            } else {
+                notifyChanged()
+            }
             return true
         }
         if (conv.runState == BotRunState.QUESTION_PENDING) {
@@ -11133,20 +12306,23 @@ object AppStore {
         return true
     }
 
-    fun resolveBotTakeover(conversationId: String, bubbleId: String): Boolean {
+    fun resolveBotTakeover(conversationId: String, bubbleId: String, handoffValue: String = ""): Boolean {
         val conv = botConversations.firstOrNull { it.id == conversationId } ?: return false
         val msg = conv.activeMessages().firstOrNull { it.id == bubbleId } ?: return false
         val card = msg.takeoverCard ?: return false
         if (card.isResolved) return false
         card.isResolved = true
+        val cleanHandoff = handoffValue.trim()
         if (MiloRemoteClient.isConnected) {
             conv.lastTime = "刚刚"
+            conv.unreadCount = 0
             conv.orderSeq = nextBotOrderSeq()
             MiloRemoteClient.fireRPC(
                 "bot.resolveTakeover",
                 JSONObject().apply {
                     put("conversationId", conversationId)
                     put("bubbleId", bubbleId)
+                    if (cleanHandoff.isNotEmpty()) put("handoffValue", cleanHandoff)
                 },
             )
             notifyChanged()
@@ -11451,6 +12627,17 @@ object AppStore {
         val nextFastMode = scoutFastMode ?: old.proactiveScoutFastMode
         val nextQuiet = if (quietHours != null) quietHours.trim().ifEmpty { "22:30-08:30" } else old.proactiveQuietHours
         val nextFocus = if (focus != null) focus.trim() else old.proactiveFocus
+        val oldStatus = old.proactiveLastStatus.trim()
+        val staleStatus = oldStatus.startsWith("跳过：") ||
+            oldStatus.startsWith("静默：") ||
+            oldStatus.contains("休眠") ||
+            oldStatus.startsWith("侦察阶段失败") ||
+            oldStatus.startsWith("成稿失败")
+        val nextStatus = if (nextMode != BotProactiveMode.OFF && staleStatus) {
+            "已就绪 · 等待下次检查"
+        } else {
+            old.proactiveLastStatus
+        }
         bots[idx] = old.copy(
             proactiveMode = nextMode,
             proactiveDailyLimit = nextLimit,
@@ -11461,6 +12648,7 @@ object AppStore {
             proactiveScoutFastMode = nextFastMode,
             proactiveQuietHours = nextQuiet,
             proactiveFocus = nextFocus,
+            proactiveLastStatus = nextStatus,
         )
         syncBotUpsertRpc(bots[idx])
         notifyChanged()
@@ -12926,7 +14114,9 @@ object AppStore {
         }
 
         sessions.clear()
-        sessions.addAll(snap.sessions)
+        snap.sessions.forEach { s ->
+            sessions.add(sanitizeSessionReplayDuplicates(s))
+        }
 
         scheduledTasks.clear()
         scheduledTasks.addAll(snap.scheduledTasks)
@@ -13041,9 +14231,11 @@ object AppStore {
         }
         if (resolvedType == "bot") {
             val isGroup = base.isGroup || matchedConv?.kind == BotConvKind.GROUP
-            val speakerBot = event.senderId.takeIf { it.isNotBlank() }?.let { botById(it) }
-                ?: matchedConv?.botId?.takeIf { it.isNotBlank() }?.let { botById(it) }
-                ?: if (isGroup) matchedConv?.memberBotIds?.firstOrNull()?.let { botById(it) } else null
+            val speakerBot = when {
+                event.senderId.isNotBlank() -> botById(event.senderId)
+                !isGroup && matchedConv != null -> botById(matchedConv.botId)
+                else -> null
+            }
             val convName = when {
                 base.conversationName.isNotBlank() -> base.conversationName
                 matchedConv != null && isGroup -> matchedConv.title.ifBlank { conversationDisplayName(matchedConv) }
@@ -13078,6 +14270,16 @@ object AppStore {
         return base.copy(targetType = resolvedType)
     }
 
+    private fun BotConversation.matchesBotNotification(senderId: String, kind: String): Boolean {
+        if (this.kind == BotConvKind.GROUP) {
+            return kind != "proactive_spark" && kind != "proactive_status" && kind != "routine_alert"
+        }
+        return senderId.isBlank() || senderId == botId
+    }
+
+    private fun readyBotNotificationTarget(id: String): BotConversation? =
+        botConversations.firstOrNull { it.id == id && (it.kind == BotConvKind.GROUP || botById(it.botId) != null) }
+
     internal fun handleIncomingNotify(event: WireNotifyEvent) {
         val spec = buildEnrichedAlertSpec(event)
         val targetBotConv = if (spec.targetType == "bot" && spec.targetId.isNotBlank()) {
@@ -13085,7 +14287,8 @@ object AppStore {
         } else {
             null
         }
-        if (targetBotConv?.isMuted == true) return
+        val isImmediateSystemAlert = spec.kind == "deviceApprovalRequired" || spec.kind == "proactive_status"
+        if (!isImmediateSystemAlert && targetBotConv != null && (targetBotConv.isMuted || !targetBotConv.matchesBotNotification(spec.senderId, spec.kind))) return
         val viewingTarget = spec.targetId.isNotBlank() && when (spec.targetType) {
             "bot" -> isBotConversationScopeActivelyViewed(spec.targetId, spec.topicId, spec.sideChatId)
             "session" -> isSessionActivelyViewed(spec.targetId)
@@ -13155,16 +14358,14 @@ object AppStore {
             return true
         }
         if (resolvedType == "bot") {
-            val conv = botConversations.firstOrNull { it.id == target.targetId }
-                ?: target.senderId.takeIf { it.isNotBlank() }?.let { sid ->
-                    botConversations.firstOrNull { it.kind != BotConvKind.GROUP && it.botId == sid }
-                }
+            val conv = readyBotNotificationTarget(target.targetId)
             if (conv == null) {
                 pendingNotificationTarget = target.copy(targetType = "bot")
                 pendingNotificationTargetAtMs = System.currentTimeMillis()
                 return false
             }
             pendingNotificationTarget = null
+            if (!conv.matchesBotNotification(target.senderId, target.kind)) return false
             activeMiniProgram = null
             clearPanelFeaturePreview()
             if (chatSubPage == ChatSubPage.SETTINGS) {
@@ -13233,8 +14434,7 @@ object AppStore {
             return
         }
         val exists = when (pending.targetType) {
-            "bot" -> botConversations.any { it.id == pending.targetId } ||
-                (pending.senderId.isNotBlank() && botConversations.any { it.kind != BotConvKind.GROUP && it.botId == pending.senderId })
+            "bot" -> readyBotNotificationTarget(pending.targetId) != null
             "session" -> sessions.any { it.id == pending.targetId }
             "device" -> true
             else -> botConversations.any { it.id == pending.targetId } || sessions.any { it.id == pending.targetId }
@@ -13577,9 +14777,90 @@ object AppStore {
     private fun runLocalStepSig(st: BotProcessStep): String =
         "${st.uid.trim()}\u0000${st.title.trim()}\u0000${st.command.trim()}"
 
+    /**
+     * Extracts the exact first 40 Unicode code points of `raw.trim()` in O(1) time without
+     * scanning or copying the remainder of large (50 KB - 200 KB) thinking strings.
+     * Returns `null` if `raw.trim()` has fewer than 40 code points.
+     */
+    private fun trimmedLeading40CodePoints(raw: String?): String? {
+        if (raw.isNullOrEmpty()) return null
+        val len = raw.length
+        var start = 0
+        while (start < len && raw[start].isWhitespace()) start++
+        if (len - start < 40) return null
+        var end = len
+        while (end > start && raw[end - 1].isWhitespace()) end--
+        if (end - start < 40) return null
+        var idx = start
+        var count = 0
+        while (idx < end && count < 40) {
+            val cp = raw.codePointAt(idx)
+            idx += Character.charCount(cp)
+            count++
+        }
+        return if (count == 40 && idx <= end) raw.substring(start, idx) else null
+    }
+
+    /**
+     * Sound and complete O(M + S) zero-false-negative pre-check: returns `false` (skipping all list
+     * copies, string trims, and step-signature allocations) when no assistant message shares either
+     * a >= 40 code-point thinking prefix or a non-run-local tool step UID with an earlier turn.
+     */
+    private fun hasSessionReplayCandidateFast(messages: List<ChatMessage>): Boolean {
+        var seenThinkPrefixes: HashSet<String>? = null
+        var seenGlobalUids: HashSet<String>? = null
+        for (i in messages.indices) {
+            val m = messages[i]
+            if (m.isUser) continue
+            val p40 = trimmedLeading40CodePoints(m.thinkingText)
+            if (p40 != null) {
+                val set = seenThinkPrefixes ?: HashSet<String>(messages.size).also { seenThinkPrefixes = it }
+                if (!set.add(p40)) return true
+            }
+            val steps = m.processSteps
+            if (steps.isNotEmpty()) {
+                for (si in steps.indices) {
+                    val uid = steps[si].uid.trim()
+                    if (uid.isEmpty() || isRunLocalStepUid(uid)) continue
+                    val set = seenGlobalUids ?: HashSet<String>(32).also { seenGlobalUids = it }
+                    if (!set.add(uid)) return true
+                }
+            }
+        }
+        return false
+    }
+
     internal fun sanitizeSessionReplayDuplicates(session: ChatSession): ChatSession {
-        if (session.messages.size < 2) return session
-        val msgs = session.messages.toMutableList()
+        var working = session
+        var hasRunaway = false
+        for (m in working.messages) {
+            if (!m.isUser && m.text.length > 2_048 && m.text.contains("://")) {
+                hasRunaway = true
+                break
+            }
+        }
+        if (hasRunaway) {
+            var changedUrls = false
+            val cleanedMsgs = ArrayList<ChatMessage>(working.messages.size)
+            for (m in working.messages) {
+                if (!m.isUser && m.text.length > 2_048) {
+                    val clean = com.nexusai.app.ui.chat.ChatMarkdownRenderer.sanitizeRunawayMarkdownUrls(m.text)
+                    if (clean !== m.text && clean != m.text) {
+                        cleanedMsgs.add(m.copy(text = clean))
+                        changedUrls = true
+                        continue
+                    }
+                }
+                cleanedMsgs.add(m)
+            }
+            if (changedUrls) {
+                working = working.copy(messages = cleanedMsgs)
+            }
+        }
+        if (working.messages.size < 2 || !hasSessionReplayCandidateFast(working.messages)) {
+            return working
+        }
+        val msgs = working.messages.toMutableList()
         var anyChanged = false
         for (pass in 0 until 16) {
             var passChanged = false
@@ -13671,7 +14952,7 @@ object AppStore {
             if (!passChanged) break
             anyChanged = true
         }
-        return if (anyChanged) session.copy(messages = msgs) else session
+        return if (anyChanged) working.copy(messages = msgs) else working
     }
 
     private fun reconcileIncomingSession(
@@ -13862,6 +15143,9 @@ object AppStore {
 
     internal fun applyRemoteSnapshot(snap: WireSnapshotPayload) {
         isRemoteConnected = true
+        cancelDisconnectNoticeTimer()
+        hasNotifiedConnectionFailure = false
+        suppressDisconnectToastUntilConnected = false
         val incomingSid = snap.serverId.trim()
         val sameWorkspace = loadedWorkspaceServerId == null ||
             incomingSid.isEmpty() ||
@@ -13869,7 +15153,11 @@ object AppStore {
         if (incomingSid.isNotEmpty()) {
             loadedWorkspaceServerId = incomingSid
         }
+        if (snap.rev > 0L) {
+            loadedWorkspaceRev = snap.rev
+        }
         activeHostTunnelUrl = snap.tunnelUrl
+        activeRemoteHostVersion = snap.hostVersion.trim()
         activeHostTailscaleEndpoints = snap.tailscaleEndpoints
         if (snap.relayUrl.isNotBlank()) activeRelayUrl = snap.relayUrl
         if (MiloRemoteClient.activeSafetyCode.isNotBlank()) activeSafetyCode = MiloRemoteClient.activeSafetyCode
@@ -13891,13 +15179,15 @@ object AppStore {
             snap.sessions.forEach { ws ->
                 sessions.add(reconcileIncomingSession(ws, prevMap[ws.id], nowMs, syncReadBackToRemote = true))
             }
-            if (sessions.none { it.id == activeSessionId && !it.isArchived }) {
+            reconcileExplicitlyViewingArchivedSession()
+            if (!isActiveSessionValidInList()) {
                 val activeParentId = sessions.firstOrNull { it.id == activeSessionId }?.parentSessionId
                 val fallback = activeParentId?.let { pid -> sessions.firstOrNull { it.id == pid && !it.isArchived } }
                     ?: sessions.firstOrNull { !it.isArchived && it.parentSessionId == null }
                     ?: sessions.firstOrNull { !it.isArchived }
                     ?: sessions.firstOrNull()
                 fallback?.let { activeSessionId = it.id }
+                explicitlyViewingArchivedSessionId = null
             }
             if (isSessionActivelyViewed(activeSessionId)) {
                 markSessionReadInPlace(activeSessionId)
@@ -14019,6 +15309,7 @@ object AppStore {
             syncSettingsToDaemon()
         }
         syncBotBadge()
+        flushPendingBotMarkReads()
         tryFulfillPendingNotificationTarget()
         notifyChanged()
     }
@@ -14034,10 +15325,44 @@ object AppStore {
         if (!topicId.isNullOrBlank()) {
             conv.topics.firstOrNull { it.id == topicId }?.let { return it.messages }
         }
-        return conv.activeMessages()
+        return conv.messages
+    }
+
+    private fun resolveBotBubbleTarget(
+        conv: BotConversation,
+        topicId: String?,
+        sideChatId: String?,
+        bubbleId: String,
+    ): Pair<MutableList<BotChatBubble>, Int>? {
+        fun findIn(list: MutableList<BotChatBubble>): Int =
+            if (list.lastOrNull()?.id == bubbleId) list.lastIndex else list.indexOfLast { it.id == bubbleId }
+
+        if (!sideChatId.isNullOrBlank()) {
+            conv.sideChats.firstOrNull { it.id == sideChatId }?.messages?.let { list ->
+                val idx = findIn(list)
+                if (idx >= 0) return list to idx
+            }
+        }
+        if (!topicId.isNullOrBlank()) {
+            conv.topics.firstOrNull { it.id == topicId }?.messages?.let { list ->
+                val idx = findIn(list)
+                if (idx >= 0) return list to idx
+            }
+        }
+        findIn(conv.messages).takeIf { it >= 0 }?.let { return conv.messages to it }
+        for (sc in conv.sideChats) {
+            findIn(sc.messages).takeIf { it >= 0 }?.let { return sc.messages to it }
+        }
+        for (tp in conv.topics) {
+            findIn(tp.messages).takeIf { it >= 0 }?.let { return tp.messages to it }
+        }
+        return null
     }
 
     internal fun applyRemoteDelta(delta: WireDeltaPayload) {
+        if (delta.rev > 0L) {
+            loadedWorkspaceRev = maxOf(loadedWorkspaceRev, delta.rev)
+        }
         delta.hostEndpoints.forEach { (id, ep) -> hostEndpoints[id] = ep }
 
         if (delta.kind == "messageChunk" && delta.sessionId != null && delta.messageId != null && (delta.textReplace != null || !delta.textAppend.isNullOrEmpty())) {
@@ -14059,7 +15384,7 @@ object AppStore {
                     sessions[si] = cur.copy(
                         updatedAt = if (cur.isRunning) "进行中" else cur.updatedAt,
                         updatedAtMs = System.currentTimeMillis(),
-                        messageSeq = cur.messageSeq + 1,
+                        renderRevision = cur.renderRevision + 1,
                     )
                     lastStreamingSessionId = delta.sessionId
                     lastStreamingMessageId = delta.messageId
@@ -14069,7 +15394,7 @@ object AppStore {
             return
         }
 
-        if (delta.kind == "thinkingChunk" && delta.sessionId != null && delta.messageId != null && !delta.textAppend.isNullOrEmpty()) {
+        if (delta.kind == "thinkingChunk" && delta.sessionId != null && delta.messageId != null && (delta.textReplace != null || !delta.textAppend.isNullOrEmpty())) {
             val si = sessions.indexOfFirst { it.id == delta.sessionId }
             if (si >= 0) {
                 val msgs = sessions[si].messages
@@ -14077,13 +15402,18 @@ object AppStore {
                 if (mi >= 0) {
                     val m = msgs[mi]
                     val bufKey = "st:${delta.sessionId}:${delta.messageId}"
-                    val nextThink = appendStreamingText(bufKey, m.thinkingText.orEmpty(), delta.textAppend)
+                    val nextThink = if (delta.textReplace != null) {
+                        clearStreamingTextBuffer(bufKey)
+                        delta.textReplace
+                    } else {
+                        appendStreamingText(bufKey, m.thinkingText.orEmpty(), delta.textAppend.orEmpty())
+                    }
                     msgs[mi] = m.copy(thinkingText = nextThink)
                     val cur = sessions[si]
                     sessions[si] = cur.copy(
                         updatedAt = if (cur.isRunning) "进行中" else cur.updatedAt,
                         updatedAtMs = System.currentTimeMillis(),
-                        messageSeq = cur.messageSeq + 1,
+                        renderRevision = cur.renderRevision + 1,
                     )
                     lastStreamingSessionId = delta.sessionId
                     lastStreamingMessageId = delta.messageId
@@ -14105,7 +15435,7 @@ object AppStore {
                     sessions[si] = cur.copy(
                         updatedAt = if (cur.isRunning) "进行中" else cur.updatedAt,
                         updatedAtMs = System.currentTimeMillis(),
-                        messageSeq = cur.messageSeq + 1,
+                        renderRevision = cur.renderRevision + 1,
                     )
                     if (cur.isRunning) {
                         lastStreamingSessionId = delta.sessionId
@@ -14136,7 +15466,7 @@ object AppStore {
                         sessions[si] = cur.copy(
                             updatedAt = if (cur.isRunning) "进行中" else cur.updatedAt,
                             updatedAtMs = System.currentTimeMillis(),
-                            messageSeq = cur.messageSeq + 1,
+                            renderRevision = cur.renderRevision + 1,
                         )
                         notifyChanged(persistChat = true, persistBot = false)
                     }
@@ -14145,15 +15475,20 @@ object AppStore {
             return
         }
 
-        if (delta.kind == "botThinkingChunk" && delta.botConvId != null && delta.bubbleId != null && !delta.textAppend.isNullOrEmpty()) {
+        if (delta.kind == "botThinkingChunk" && delta.botConvId != null && delta.bubbleId != null && (delta.textReplace != null || !delta.textAppend.isNullOrEmpty())) {
             val conv = botConversations.firstOrNull { it.id == delta.botConvId }
             if (conv != null) {
-                val bucket = resolveBotTargetBucket(conv, delta.topicId, delta.sideChatId)
-                val bi = if (bucket.lastOrNull()?.id == delta.bubbleId) bucket.lastIndex else bucket.indexOfLast { it.id == delta.bubbleId }
-                if (bi >= 0) {
+                val target = resolveBotBubbleTarget(conv, delta.topicId, delta.sideChatId, delta.bubbleId)
+                if (target != null) {
+                    val (bucket, bi) = target
                     val b = bucket[bi]
                     val bufKey = "bt:${delta.botConvId}:${delta.topicId.orEmpty()}:${delta.sideChatId.orEmpty()}:${delta.bubbleId}"
-                    val nextThink = appendStreamingText(bufKey, b.thinkingText.orEmpty(), delta.textAppend)
+                    val nextThink = if (delta.textReplace != null) {
+                        clearStreamingTextBuffer(bufKey)
+                        delta.textReplace
+                    } else {
+                        appendStreamingText(bufKey, b.thinkingText.orEmpty(), delta.textAppend.orEmpty())
+                    }
                     bucket[bi] = b.copy(thinkingText = nextThink)
                     lastStreamingBotConvId = delta.botConvId
                     lastStreamingBotBubbleId = delta.bubbleId
@@ -14179,9 +15514,9 @@ object AppStore {
                     conv.liveEye = delta.liveEye.ifEmpty { null }
                 }
                 if (!delta.bubbleId.isNullOrEmpty()) {
-                    val bucket = resolveBotTargetBucket(conv, delta.topicId, delta.sideChatId)
-                    val bi = if (bucket.lastOrNull()?.id == delta.bubbleId) bucket.lastIndex else bucket.indexOfLast { it.id == delta.bubbleId }
-                    if (bi >= 0) {
+                    val target = resolveBotBubbleTarget(conv, delta.topicId, delta.sideChatId, delta.bubbleId)
+                    if (target != null) {
+                        val (bucket, bi) = target
                         val b = bucket[bi]
                         bucket[bi] = b.copy(activityLabel = delta.activityLabel?.ifEmpty { null })
                     }
@@ -14196,9 +15531,9 @@ object AppStore {
         if (delta.kind == "botBubbleChunk" && delta.botConvId != null && delta.bubbleId != null && (delta.textReplace != null || !delta.textAppend.isNullOrEmpty())) {
             val conv = botConversations.firstOrNull { it.id == delta.botConvId }
             if (conv != null) {
-                val bucket = resolveBotTargetBucket(conv, delta.topicId, delta.sideChatId)
-                val bi = if (bucket.lastOrNull()?.id == delta.bubbleId) bucket.lastIndex else bucket.indexOfLast { it.id == delta.bubbleId }
-                if (bi >= 0) {
+                val target = resolveBotBubbleTarget(conv, delta.topicId, delta.sideChatId, delta.bubbleId)
+                if (target != null) {
+                    val (bucket, bi) = target
                     val b = bucket[bi]
                     val bufKey = "bm:${delta.botConvId}:${delta.topicId.orEmpty()}:${delta.sideChatId.orEmpty()}:${delta.bubbleId}"
                     val nextText = if (delta.textReplace != null) {
@@ -14222,9 +15557,9 @@ object AppStore {
         if (delta.kind == "botProcessStep" && delta.botConvId != null && delta.bubbleId != null && delta.processStep != null) {
             val conv = botConversations.firstOrNull { it.id == delta.botConvId }
             if (conv != null) {
-                val bucket = resolveBotTargetBucket(conv, delta.topicId, delta.sideChatId)
-                val bi = if (bucket.lastOrNull()?.id == delta.bubbleId) bucket.lastIndex else bucket.indexOfLast { it.id == delta.bubbleId }
-                if (bi >= 0) {
+                val target = resolveBotBubbleTarget(conv, delta.topicId, delta.sideChatId, delta.bubbleId)
+                if (target != null) {
+                    val (bucket, bi) = target
                     val b = bucket[bi]
                     bucket[bi] = b.copy(processSteps = upsertProcessStep(b.processSteps, delta.processStep))
                     if (conv.runState == BotRunState.RUNNING) {
@@ -14242,9 +15577,9 @@ object AppStore {
         if (delta.kind == "botBubbleAttachment" && delta.botConvId != null && delta.bubbleId != null && delta.attachment != null) {
             val conv = botConversations.firstOrNull { it.id == delta.botConvId }
             if (conv != null) {
-                val bucket = resolveBotTargetBucket(conv, delta.topicId, delta.sideChatId)
-                val bi = if (bucket.lastOrNull()?.id == delta.bubbleId) bucket.lastIndex else bucket.indexOfLast { it.id == delta.bubbleId }
-                if (bi >= 0) {
+                val target = resolveBotBubbleTarget(conv, delta.topicId, delta.sideChatId, delta.bubbleId)
+                if (target != null) {
+                    val (bucket, bi) = target
                     val b = bucket[bi]
                     val incoming = delta.attachment
                     val exists = b.attachments.any {
@@ -14274,7 +15609,7 @@ object AppStore {
             val prev = if (idx >= 0) sessions[idx] else null
             val reconciled = reconcileIncomingSession(s, prev, deltaNowMs, syncReadBackToRemote = true)
             if (idx >= 0 && prev != null) {
-                sessions[idx] = reconciled.copy(messageSeq = maxOf(reconciled.messageSeq, prev.messageSeq + 1))
+                sessions[idx] = reconciled.copy(renderRevision = prev.renderRevision + 1)
             } else {
                 sessions.add(0, reconciled)
             }
@@ -14284,26 +15619,33 @@ object AppStore {
             val prev = if (idx >= 0) sessions[idx] else null
             val reconciled = reconcileIncomingSession(s, prev, deltaNowMs, syncReadBackToRemote = true)
             if (idx >= 0 && prev != null) {
-                sessions[idx] = reconciled.copy(messageSeq = maxOf(reconciled.messageSeq, prev.messageSeq + 1))
+                sessions[idx] = reconciled.copy(renderRevision = prev.renderRevision + 1)
             } else {
                 sessions.add(0, reconciled)
             }
         }
         if (delta.session != null || delta.sessions.isNotEmpty()) {
-            if (sessions.none { it.id == activeSessionId && !it.isArchived }) {
+            reconcileExplicitlyViewingArchivedSession()
+            if (!isActiveSessionValidInList()) {
                 val activeParentId = sessions.firstOrNull { it.id == activeSessionId }?.parentSessionId
                 val fallback = activeParentId?.let { pid -> sessions.firstOrNull { it.id == pid && !it.isArchived } }
                     ?: sessions.firstOrNull { !it.isArchived && it.parentSessionId == null }
                     ?: sessions.firstOrNull { !it.isArchived }
                     ?: sessions.firstOrNull()
                 fallback?.let { activeSessionId = it.id }
+                explicitlyViewingArchivedSessionId = null
             }
         }
         delta.deletedSessionId?.let { delId ->
-            sessions.removeAll { it.id == delId || it.parentSessionId == delId }
-            if (sessions.none { it.id == activeSessionId && !it.isArchived }) {
+            sessions.removeAll { it.id == delId || (it.parentSessionId == delId && !it.isLocked) }
+            for (i in sessions.indices) {
+                if (sessions[i].parentSessionId == delId) sessions[i] = sessions[i].copy(parentSessionId = null)
+            }
+            reconcileExplicitlyViewingArchivedSession()
+            if (!isActiveSessionValidInList()) {
                 val fallback = sessions.firstOrNull { !it.isArchived && it.parentSessionId == null } ?: sessions.firstOrNull()
                 if (fallback != null) activeSessionId = fallback.id
+                explicitlyViewingArchivedSessionId = null
             }
         }
         delta.project?.let { p ->

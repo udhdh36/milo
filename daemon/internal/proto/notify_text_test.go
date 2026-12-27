@@ -1,6 +1,9 @@
 package proto
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestStripMarkdownForNotification(t *testing.T) {
 	cases := []struct {
@@ -64,6 +67,11 @@ func TestStripMarkdownForNotification(t *testing.T) {
 			want: "注：请检查 *.go 文件",
 		},
 		{
+			name: "table row preserves escaped pipe and inline code pipe",
+			in:   "| 表达式 | 说明 |\n| --- | --- |\n| `a | b` | A \\| B |",
+			want: "表达式 说明 a | b A | B",
+		},
+		{
 			name: "empty and whitespace only",
 			in:   "  \n\t  \n---",
 			want: "",
@@ -99,5 +107,21 @@ func TestFormatNotificationTextTruncatesAfterStripping(t *testing.T) {
 	truncated := FormatNotificationText("**一二三四五** 六七八九十十一", 8)
 	if truncated != "一二三四五 六七…" {
 		t.Fatalf("got %q, want %q", truncated, "一二三四五 六七…")
+	}
+}
+
+func TestFormatAndStripNotificationTextBoundedOnHugePathologicalInput(t *testing.T) {
+	chunk := "**标题** *unclosed_star `unclosed_tick [unclosed_bracket (unclosed_paren _unclosed_under "
+	huge := strings.Repeat(chunk, 3000) // >240 KB single-line pathological input
+	short := FormatNotificationText(huge, 90)
+	if short == "" {
+		t.Fatal("expected non-empty formatted notification preview")
+	}
+	if len([]rune(short)) > 91 {
+		t.Fatalf("expected <= 91 runes including ellipsis, got %d", len([]rune(short)))
+	}
+	stripped := StripMarkdownForNotification(huge)
+	if !strings.HasPrefix(stripped, "标题") {
+		t.Fatalf("expected leading bold stripped cleanly, got prefix %q", stripped[:min(20, len(stripped))])
 	}
 }

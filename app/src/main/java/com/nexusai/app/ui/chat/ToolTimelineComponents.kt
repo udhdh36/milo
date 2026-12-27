@@ -1,5 +1,6 @@
 package com.nexusai.app.ui.chat
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -8,6 +9,7 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
@@ -17,11 +19,15 @@ import android.widget.TextView
 import androidx.core.graphics.ColorUtils
 import com.nexusai.app.core.AppIcon
 import com.nexusai.app.core.AppIconDrawable
+import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.L
 import com.nexusai.app.core.MiloL10n
+import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.MiloTypography
+import kotlin.math.roundToInt
 import com.nexusai.app.core.ReasoningOrbitalView
 import com.nexusai.app.core.ReasoningVisualState
+import com.nexusai.app.core.ShimmerTextView
 import com.nexusai.app.core.ThemePalette
 import com.nexusai.app.core.dp
 import com.nexusai.app.core.dpF
@@ -49,9 +55,12 @@ internal fun resolveStreamingAssistantId(session: ChatSession): String? {
 
 internal fun resolveEffectiveToolKind(step: BotProcessStep): String {
     val raw = step.toolKind.trim().lowercase()
-    if (raw.isNotEmpty()) return raw
-    val n = step.toolName.trim().lowercase()
-    val t = step.title.trim().lowercase()
+    if (raw.isNotEmpty() && raw != "tool") return raw
+    val rawTitle = step.title.trim()
+    val n = step.toolName.trim().ifEmpty {
+        rawTitle.removePrefix("调用工具 · ").removePrefix("内置工具 · ").trim()
+    }.lowercase()
+    val t = rawTitle.lowercase()
     val c = step.command.trim().lowercase()
     return when {
         n == "todowrite" || n == "todo_write" || t.contains("执行计划") -> "plan"
@@ -79,7 +88,7 @@ internal fun resolveEffectiveStepStatus(step: BotProcessStep, parentIsStreaming:
     val explicit = step.status.trim().lowercase()
     val resolved = when (explicit) {
         "running", "in_progress", "pending", "active" -> "running"
-        "blocked", "rejected", "denied" -> "blocked"
+        "blocked", "rejected", "denied", "waiting", "approval", "paused" -> "blocked"
         "failed", "error", "cancelled", "canceled" -> "failed"
         "completed", "done", "success" -> if (step.isWarning) "failed" else "completed"
         else -> {
@@ -112,9 +121,30 @@ internal fun iconForToolKind(toolKind: String): AppIcon = when (toolKind) {
     else -> AppIcon.ZAP
 }
 
+internal fun sanitizeSingleLineStepTitle(raw: String, maxChars: Int = 96): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    var firstLine = ""
+    for (part in trimmed.split('\n', '\r')) {
+        val collapsed = part.trim().replace(Regex("\\s+"), " ")
+        if (collapsed.isNotEmpty()) {
+            firstLine = collapsed
+            break
+        }
+    }
+    if (firstLine.isEmpty()) {
+        firstLine = trimmed.replace(Regex("\\s+"), " ")
+    }
+    return if (maxChars > 1 && firstLine.length > maxChars) {
+        firstLine.take(maxChars - 1).trimEnd() + "…"
+    } else {
+        firstLine
+    }
+}
+
 internal fun resolveStepActionTitle(step: BotProcessStep): String {
     val kind = resolveEffectiveToolKind(step)
-    val rawTitle = step.title.trim()
+    val rawTitle = sanitizeSingleLineStepTitle(step.title, maxChars = 96)
     val isGenericTitle = rawTitle.isEmpty() ||
         rawTitle.startsWith("调用工具 · ") ||
         rawTitle.startsWith("内置工具 · ") ||
@@ -249,6 +279,8 @@ internal fun summarizeToolGroup(
             action
         }
     }
+
+    if (!parentIsStreaming && steps.all(::isSuccessfulRead)) return readSummary(steps.size)
 
     // Aggregate multiple steps into natural semantic counts.
     val counts = LinkedHashMap<String, Int>()
@@ -502,6 +534,121 @@ internal fun buildProcessArgsChipsRow(context: Context, args: List<ProcessStepAr
  * Shared Quiet-Luxury vertical timeline step renderer used by both the unified top trace card
  * and mid-response inline tool groups so step rows share identical visual grammar everywhere.
  */
+internal fun shouldShowInlineTarget(kind: String, actionLabel: String, targetText: String): Boolean {
+    if (kind == "shell") return false
+    val target = targetText.trim()
+    val action = actionLabel.trim()
+    if (target.isEmpty()) return false
+    if (action.isEmpty()) return true
+    val normAction = action.lowercase()
+    val normTarget = target.lowercase()
+    if (normAction.contains(normTarget) || normTarget.contains(normAction)) return false
+    val strippedTarget = normTarget
+        .trim('"', '\'', '`')
+        .replace("~/", "")
+        .trimStart('/')
+    if (strippedTarget.isNotEmpty() && normAction.contains(strippedTarget)) return false
+    val cleanCore = strippedTarget.trim('.', '…', ' ')
+    if (cleanCore.length >= 8 && normAction.contains(cleanCore.take(12))) return false
+    if (action.length > 24) return false
+    return true
+}
+
+// Keep the original steps intact for the log. Only settled, explicitly identified reads
+// may share a preview. An intervening warning, approval or other tool ends the run.
+private val successfulReadStatuses = setOf("completed", "done", "success")
+private val directoryTools = setOf("list_dir", "list_directory", "list_files", "ls")
+
+internal fun isSuccessfulRead(step: BotProcessStep): Boolean =
+    !step.isWarning && step.status.trim().lowercase() in successfulReadStatuses &&
+        resolveEffectiveToolKind(step) == "read" && step.target.isNotBlank() &&
+        step.toolName.trim().lowercase() !in directoryTools
+
+internal fun timelineRuns(steps: List<BotProcessStep>, streaming: Boolean): List<IntRange> = buildList {
+    var start = 0
+    while (start < steps.size) {
+        var end = start + 1
+        if (!streaming && isSuccessfulRead(steps[start])) {
+            while (end < steps.size && isSuccessfulRead(steps[end])) end++
+        }
+        add(start until end)
+        start = end
+    }
+}
+
+internal fun readSummary(count: Int) = L("已读取 $count 个文件", "Read $count files")
+
+internal fun executionLogSubtitle(steps: List<BotProcessStep>): String {
+    if (steps.isEmpty()) return L("思考过程", "Thinking")
+    val count = steps.size
+    val label = L("$count 步", if (count == 1) "1 step" else "$count steps")
+    if (steps.any { it.durationMs <= 0L || resolveEffectiveStepStatus(it, true) == "running" }) return label
+    val ms = steps.sumOf { it.durationMs }
+    val duration = formatDurationMsCompact(ms)
+    return "$label · " + if (ms in 1000L until 60_000L) L("${duration.removeSuffix("s")} 秒", duration) else duration
+}
+
+private fun LinearLayout.addReadPreview(
+    reads: List<BotProcessStep>,
+    showHeading: Boolean,
+    palette: ThemePalette,
+) {
+    if (showHeading) addView(TextView(context).apply {
+        text = readSummary(reads.size)
+        textSize = 12f
+        typeface = fontMedium
+        setTextColor(palette.textPrimary)
+        setPadding(dp(24f), dp(7f), 0, dp(2f))
+    })
+    val paths = reads.map { it.target.trim() }
+    val names = paths.map { it.substringAfterLast('/').substringAfterLast('\\').ifBlank { it } }
+    val counts = names.groupingBy { it }.eachCount()
+    fun fileRow(index: Int) = TextView(context).apply {
+        val name = names[index]
+        text = if (counts[name] == 1) name else paths[index]
+        contentDescription = paths[index]
+        textSize = 12f
+        typeface = Typeface.MONOSPACE
+        maxLines = 1
+        ellipsize = TextUtils.TruncateAt.MIDDLE
+        setTextColor(palette.textSecondary)
+        setPadding(dp(1f), dp(4f), dp(4f), dp(4f))
+        val check = AppIconDrawable(AppIcon.CHECK, palette.success, dpF(1.7f)).apply {
+            setBounds(0, 0, dp(14f), dp(14f))
+        }
+        compoundDrawablePadding = dp(9f)
+        setCompoundDrawablesRelative(check, null, null, null)
+    }
+    addView(fileRow(0))
+    addView(fileRow(1))
+    val remaining = reads.size - 2
+    if (remaining <= 0) return
+    val more = LinearLayout(context).apply {
+        orientation = LinearLayout.VERTICAL
+        visibility = View.GONE
+    }
+    val expand = L("展开其余 $remaining 个文件", if (remaining == 1) "Show 1 more file" else "Show $remaining more files")
+    addView(TextView(context).apply {
+        text = expand
+        textSize = 13f
+        typeface = fontMedium
+        setTextColor(palette.textSecondary)
+        setPadding(dp(24f), 0, dp(8f), 0)
+        minHeight = dp(44f)
+        gravity = Gravity.CENTER_VERTICAL
+        setOnClickListener {
+            val opening = more.visibility != View.VISIBLE
+            if (opening && more.childCount == 0) {
+                for (i in 2 until paths.size) more.addView(fileRow(i))
+            }
+            more.visibility = if (opening) View.VISIBLE else View.GONE
+            text = if (opening) L("收起文件列表", "Collapse file list") else expand
+            ensureLayoutChainReachesRoot(this@addReadPreview, forceRootSchedule = true)
+        }
+    })
+    addView(more)
+}
+
 internal fun populateTimelineStepsInto(
     context: Context,
     stepsContainer: LinearLayout,
@@ -512,52 +659,45 @@ internal fun populateTimelineStepsInto(
     palette: ThemePalette,
     liveClockViews: MutableList<Pair<TextView, BotProcessStep>>,
     collapseMiddleWhenSettled: Boolean = false,
+    onExpandAllSteps: (() -> Unit)? = null,
+    onOpenFullLog: (() -> Unit)? = null,
 ) {
     stepsContainer.removeAllViews()
     liveClockViews.clear()
 
-    val hiddenEarlyCount = if (isLive && steps.size > 3) steps.size - 3 else 0
-    val collapsedMidCount = if (!isLive && collapseMiddleWhenSettled && steps.size > 8) steps.size - 7 else 0
-
-    val displayItems: List<BotProcessStep?> = when {
-        hiddenEarlyCount > 0 -> steps.takeLast(3)
-        collapsedMidCount > 0 -> buildList {
-            addAll(steps.take(2))
-            add(null)
-            addAll(steps.takeLast(5))
+    val runs = timelineRuns(steps, parentIsStreaming)
+    // Never hide a warning, approval or live step in the middle of a long list.
+    val collapse = collapseMiddleWhenSettled && runs.size > 7 &&
+        runs.subList(2, runs.size - 4).all { run ->
+            val step = steps[run.first]
+            !step.isWarning && resolveEffectiveStepStatus(step, true) == "completed"
         }
-        else -> steps
-    }
-
-    if (hiddenEarlyCount > 0) {
-        stepsContainer.addView(
-            TextView(context).apply {
-                text = L("已完成前 $hiddenEarlyCount 步", "Completed earlier $hiddenEarlyCount steps")
-                textSize = 11f
-                typeface = fontRegular
-                setTextColor(palette.textMuted)
-                setPadding(dp(23f), 0, 0, dp(6f))
-            },
-        )
-    }
-
-    displayItems.forEachIndexed { idx, step ->
-        if (step == null) {
-            stepsContainer.addView(
-                TextView(context).apply {
-                    text = L(
-                        "… 已折叠中间 $collapsedMidCount 步（点下方查看完整日志）…",
-                        "… $collapsedMidCount middle steps collapsed (tap below for full log) …",
-                    )
-                    textSize = 11f
-                    typeface = fontRegular
-                    setTextColor(palette.textMuted)
-                    setPadding(dp(23f), dp(5f), dp(2f), dp(3f))
-                },
-            )
+    val displayItems = if (collapse) runs.take(2) + runs.takeLast(4) else runs
+    displayItems.forEachIndexed { idx, range ->
+        if (collapse && idx == 2) {
+            val count = range.first - runs[1].last - 1
+            stepsContainer.addView(TextView(context).apply {
+                text = if (onExpandAllSteps != null) {
+                    L("展开中间 $count 步", "Show $count more steps")
+                } else {
+                    L("另有 $count 步，见完整日志", "$count more steps in full log")
+                }
+                textSize = 12f
+                typeface = fontMedium
+                setTextColor(palette.textSecondary)
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(24f), dp(4f), dp(4f), dp(4f))
+                if (onExpandAllSteps != null) {
+                    minHeight = dp(44f)
+                    setOnClickListener { onExpandAllSteps() }
+                }
+            })
+        }
+        if (range.last > range.first) {
+            stepsContainer.addReadPreview(steps.subList(range.first, range.last + 1), runs.size > 1, palette)
             return@forEachIndexed
         }
-
+        val step = steps[range.first]
         val isLast = idx == displayItems.lastIndex
         val status = resolveEffectiveStepStatus(step, parentIsStreaming)
         val isStepRunning = status == "running"
@@ -648,7 +788,7 @@ internal fun populateTimelineStepsInto(
 
         val actionLabel = resolveStepActionTitle(step)
         val targetText = resolveStepTargetText(step)
-        val showInlineTarget = targetText.isNotEmpty() && kind != "shell" && !actionLabel.contains(targetText, ignoreCase = true)
+        val showInlineTarget = shouldShowInlineTarget(kind, actionLabel, targetText)
 
         topRow.addView(
             TextView(context).apply {
@@ -752,15 +892,20 @@ internal fun populateTimelineStepsInto(
             }
 
             if (step.outputLog.isNotBlank() && (!isLive || isStepFailed || isStepBlocked)) {
+                val trimmedOut = step.outputLog.trim()
                 bodyCol.addView(
                     TextView(context).apply {
-                        text = step.outputLog.trim()
+                        text = trimmedOut
                         setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
                         typeface = Typeface.MONOSPACE
                         setTextColor(if (isStepFailed && isFatalError) palette.danger else palette.textSecondary)
                         maxLines = 3
                         ellipsize = TextUtils.TruncateAt.END
                         setPadding(dp(2f), dp(3f), 0, 0)
+                        if (onOpenFullLog != null) {
+                            contentDescription = L("点按查看完整日志", "Tap to view full log")
+                            setOnClickListener { onOpenFullLog() }
+                        }
                     },
                     LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT),
                 )
@@ -770,6 +915,7 @@ internal fun populateTimelineStepsInto(
         itemRow.addView(bodyCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         stepsContainer.addView(itemRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
     }
+    ensureLayoutChainReachesRoot(stepsContainer, forceRootSchedule = false)
 }
 
 /**
@@ -790,13 +936,13 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
     private val headerRow = LinearLayout(context).apply {
         orientation = HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        minimumHeight = dp(38f)
+        minimumHeight = dp(44f)
         setPadding(dp(12f), dp(8.5f), dp(12f), dp(8.5f))
         isClickable = true
         isFocusable = true
     }
     private val headerOrbital = ReasoningOrbitalView(context)
-    private val headerTitleTv = TextView(context).apply {
+    private val headerTitleTv = ShimmerTextView(context).apply {
         textSize = 12.5f
         typeface = fontMedium
         includeFontPadding = false
@@ -812,35 +958,51 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
     }
     private val headerChevron = ImageView(context)
 
-    private val headerBodyDivider = View(context).apply {
-        visibility = View.GONE
+    private val bodyHost = AccordionRevealContainer(context)
+    private val bodyWrap = LinearLayout(context).apply {
+        orientation = VERTICAL
     }
+    private val headerBodyDivider = View(context)
     private val stepsCard = LinearLayout(context).apply {
         orientation = VERTICAL
         setPadding(dp(12f), dp(10f), dp(12f), dp(11f))
-        visibility = View.GONE
     }
     private val stepsContainer = LinearLayout(context).apply {
         orientation = VERTICAL
     }
     private val logLinkTv = TextView(context).apply {
-        text = L("查看完整工具日志 ▸", "View full tool log ▸")
-        textSize = 11.5f
+        text = L("查看完整日志", "View full log")
+        textSize = 13f
         typeface = fontMedium
-        minHeight = dp(30f)
+        minHeight = dp(44f)
         gravity = Gravity.CENTER_VERTICAL
-        setPadding(dp(23f), dp(6f), dp(8f), 0)
+        compoundDrawablePadding = dp(3f)
+        setPadding(dp(23f), 0, dp(8f), 0)
     }
 
     private var boundGroupKey: String = ""
+    private var showAllSteps: Boolean = false
     private var boundSteps: List<BotProcessStep> = emptyList()
     private var boundAllStepsForSheet: List<BotProcessStep> = emptyList()
     private var boundThinkingForSheet: String? = null
     private var boundIsLive: Boolean = false
     private var boundIsExpanded: Boolean = false
+    private var boundHasError: Boolean = false
     private var boundParentStreaming: Boolean = false
     private var boundPalette: ThemePalette? = null
     private var lastBodySig: String? = null
+    private var animFraction: Float = 0f
+
+    private val accordionSpring = ChoreographerSpringAnimator(
+        stiffness = MiloMotion.SPRING_ACCORDION_STIFFNESS,
+        dampingRatio = MiloMotion.SPRING_ACCORDION_DAMPING,
+        onUpdate = { pos ->
+            applyAccordionFraction((pos / MiloMotion.SPRING_NORM_SCALE).coerceIn(0f, 1f))
+        },
+        onSettle = {
+            applyAccordionFraction(if (boundIsExpanded) 1f else 0f)
+        },
+    )
 
     private val liveClockViews = mutableListOf<Pair<TextView, BotProcessStep>>()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -874,29 +1036,91 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
             headerChevron,
             LayoutParams(dp(11f), dp(11f)),
         )
-        headerRow.setOnClickListener { v ->
+        headerRow.setOnTouchListener { v, ev ->
+            if (!v.isClickable) return@setOnTouchListener false
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    v.animate().cancel()
+                    v.animate()
+                        .alpha(0.72f)
+                        .setDuration(MiloMotion.PRESS_DOWN_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
+                        .start()
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    v.animate().cancel()
+                    v.animate()
+                        .alpha(1f)
+                        .setDuration(MiloMotion.PRESS_UP_MS)
+                        .setInterpolator(MiloMotion.EASE_OUT)
+                        .start()
+                }
+            }
+            false
+        }
+        headerRow.setOnClickListener { _ ->
             onToggleExpand?.invoke(boundGroupKey, boundIsExpanded, boundIsLive)
         }
 
-        logLinkTv.setOnClickListener { v ->
+        logLinkTv.setOnClickListener { _ ->
             BotSheets.showProcessLogSheet(context, boundAllStepsForSheet, boundThinkingForSheet)
         }
 
         stepsCard.addView(stepsContainer, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
         stepsCard.addView(logLinkTv, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
 
-        addView(headerRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        addView(
+        bodyWrap.addView(
             headerBodyDivider,
             LayoutParams(LayoutParams.MATCH_PARENT, 1).apply {
                 marginStart = dp(12f)
                 marginEnd = dp(12f)
             },
         )
-        addView(
+        bodyWrap.addView(
             stepsCard,
             LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT),
         )
+        bodyHost.addView(
+            bodyWrap,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            ),
+        )
+
+        addView(headerRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(bodyHost, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        applyAccordionFraction(0f)
+    }
+
+    private fun applyCardSurfaceForFraction(fraction: Float) {
+        val palette = boundPalette ?: return
+        val clamped = fraction.coerceIn(0f, 1f)
+        val expandedFill = ColorUtils.blendARGB(
+            palette.bgChat,
+            palette.bgElevated,
+            if (palette.isDark) 0.42f else 0.46f,
+        )
+        val fillAlpha = (255f * clamped).roundToInt().coerceIn(0, 255)
+        val cardFill = if (fillAlpha == 0) 0x00000000 else ColorUtils.setAlphaComponent(expandedFill, fillAlpha)
+        val cardStroke = when {
+            boundHasError -> ColorUtils.setAlphaComponent(palette.warning, 82)
+            clamped > 0.005f -> {
+                val maxA = if (palette.isDark) 96 else 78
+                ColorUtils.setAlphaComponent(palette.borderStrong, (maxA * clamped).roundToInt().coerceIn(0, 255))
+            }
+            else -> 0x00000000
+        }
+        cardBgDrawable.setColor(cardFill)
+        cardBgDrawable.setStroke(if (cardStroke == 0) 0 else dp(0.55f).coerceAtLeast(1), cardStroke)
+    }
+
+    private fun applyAccordionFraction(fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        animFraction = clamped
+        bodyHost.setRevealFraction(clamped, expanding = boundIsExpanded)
+        headerChevron.rotation = clamped * 180f
+        applyCardSurfaceForFraction(clamped)
     }
 
     fun bind(
@@ -908,6 +1132,12 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
         isExpanded: Boolean,
         palette: ThemePalette,
     ) {
+        val groupChanged = boundGroupKey != groupKey
+        val wasExpanded = boundIsExpanded
+        if (groupChanged) {
+            showAllSteps = false
+            lastBodySig = null
+        }
         boundGroupKey = groupKey
         boundSteps = steps
         boundAllStepsForSheet = allMessageSteps
@@ -922,23 +1152,8 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
         }
         boundIsLive = isLive
         boundIsExpanded = isExpanded
+        boundHasError = hasError
 
-        val cardFill = if (isExpanded) {
-            ColorUtils.blendARGB(
-                palette.bgChat,
-                palette.bgElevated,
-                if (palette.isDark) 0.42f else 0.46f,
-            )
-        } else {
-            0x00000000
-        }
-        val cardStroke = when {
-            hasError -> ColorUtils.setAlphaComponent(palette.warning, 82)
-            isExpanded -> ColorUtils.setAlphaComponent(palette.borderStrong, if (palette.isDark) 96 else 78)
-            else -> 0x00000000
-        }
-        cardBgDrawable.setColor(cardFill)
-        cardBgDrawable.setStroke(if (cardStroke == 0) 0 else dp(0.55f).coerceAtLeast(1), cardStroke)
         headerBodyDivider.setBackgroundColor(ColorUtils.setAlphaComponent(palette.border, 120))
 
         val visualState = when {
@@ -950,28 +1165,26 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
 
         val summaryTitle = summarizeToolGroup(steps, parentIsStreaming)
         headerTitleTv.text = summaryTitle
-        headerTitleTv.setTextColor(
-            when {
-                hasError -> palette.warning
-                isLive || isExpanded -> palette.textPrimary
-                else -> ColorUtils.blendARGB(palette.textPrimary, palette.textSecondary, 0.30f)
-            },
-        )
+        val titleBaseColor = when {
+            hasError -> palette.warning
+            isLive -> ColorUtils.blendARGB(palette.textMuted, palette.textSecondary, 0.45f)
+            isExpanded -> palette.textPrimary
+            else -> ColorUtils.blendARGB(palette.textPrimary, palette.textSecondary, 0.30f)
+        }
+        val titleHighlightColor = ColorUtils.blendARGB(palette.textSecondary, palette.textPrimary, 0.72f)
+        headerTitleTv.setShimmerState(isLive && !hasError, titleBaseColor, titleHighlightColor)
         headerMetaTv.setTextColor(if (isLive) palette.textPrimary else palette.textMuted)
         headerChevron.setImageDrawable(AppIconDrawable(AppIcon.CHEVRON_DOWN, palette.textMuted, dpF(1.75f)))
-        headerChevron.rotation = if (isExpanded) 180f else 0f
         headerRow.contentDescription = buildString {
             append(summaryTitle)
             append(if (isExpanded) L("，已展开", ", expanded") else L("，点按展开", ", tap to expand"))
         }
 
-        headerBodyDivider.visibility = if (isExpanded) View.VISIBLE else View.GONE
-        stepsCard.visibility = if (isExpanded) View.VISIBLE else View.GONE
-
-        if (isExpanded) {
-            val sig = buildBodySignature(steps, isLive, parentIsStreaming, palette)
-            if (lastBodySig != sig) {
+        if (isExpanded || animFraction > 0.005f) {
+            val sig = buildBodySignature(steps, isLive, parentIsStreaming, palette) + "|all=$showAllSteps"
+            if (lastBodySig != sig || (steps.isNotEmpty() && (stepsContainer.childCount == 0 || stepsContainer.visibility != View.VISIBLE))) {
                 lastBodySig = sig
+                stepsContainer.visibility = if (steps.isNotEmpty()) View.VISIBLE else View.GONE
                 populateTimelineStepsInto(
                     context = context,
                     stepsContainer = stepsContainer,
@@ -981,15 +1194,60 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
                     isFatalError = hasError,
                     palette = palette,
                     liveClockViews = liveClockViews,
-                    collapseMiddleWhenSettled = false,
+                    collapseMiddleWhenSettled = !showAllSteps,
+                    onExpandAllSteps = {
+                        showAllSteps = true
+                        lastBodySig = null
+                        bind(
+                            groupKey = boundGroupKey,
+                            steps = boundSteps,
+                            allMessageSteps = boundAllStepsForSheet,
+                            thinkingText = boundThinkingForSheet,
+                            parentIsStreaming = boundParentStreaming,
+                            isExpanded = boundIsExpanded,
+                            palette = palette,
+                        )
+                    },
+                    onOpenFullLog = {
+                        val sheetSteps = if (boundAllStepsForSheet.isNotEmpty()) boundAllStepsForSheet else boundSteps
+                        BotSheets.showProcessLogSheet(context, sheetSteps, boundThinkingForSheet)
+                    },
                 )
-                val showLog = !isLive && steps.isNotEmpty()
+                val showLog = steps.isNotEmpty()
                 logLinkTv.visibility = if (showLog) View.VISIBLE else View.GONE
-                logLinkTv.text = L("查看完整工具日志 ▸", "View full tool log ▸")
-                logLinkTv.setTextColor(palette.accent)
+                logLinkTv.text = L("查看完整日志", "View full log")
+                logLinkTv.contentDescription = L("查看完整日志", "View full log")
+                logLinkTv.setTextColor(palette.textSecondary)
+                val chev = AppIconDrawable(AppIcon.CHEVRON_RIGHT, palette.textSecondary, dpF(1.75f)).apply {
+                    setBounds(0, 0, dp(11f), dp(11f))
+                }
+                logLinkTv.setCompoundDrawablesRelative(null, null, chev, null)
+                bodyHost.invalidateMeasuredContent()
+            } else if (steps.isNotEmpty() && hasUnlaidOutVisibleDescendant(stepsContainer)) {
+                bodyHost.invalidateMeasuredContent()
             }
         } else {
             liveClockViews.clear()
+        }
+
+        val targetFraction = if (isExpanded) 1f else 0f
+        if (groupChanged) {
+            bodyHost.invalidateMeasuredContent()
+            accordionSpring.snapTo(targetFraction * MiloMotion.SPRING_NORM_SCALE)
+        } else if (wasExpanded != isExpanded) {
+            if (ValueAnimator.areAnimatorsEnabled() && isAttachedToWindow && isShown) {
+                accordionSpring.animateTo(
+                    startPos = animFraction * MiloMotion.SPRING_NORM_SCALE,
+                    targetPos = targetFraction * MiloMotion.SPRING_NORM_SCALE,
+                    initialVelocity = accordionSpring.currentVelocity,
+                )
+            } else {
+                accordionSpring.snapTo(targetFraction * MiloMotion.SPRING_NORM_SCALE)
+            }
+        } else if (!accordionSpring.isRunning && kotlin.math.abs(animFraction - targetFraction) > 0.005f) {
+            accordionSpring.snapTo(targetFraction * MiloMotion.SPRING_NORM_SCALE)
+        } else {
+            applyCardSurfaceForFraction(animFraction)
         }
 
         updateLiveClocks()
@@ -1012,6 +1270,7 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
         for (st in steps) {
             append('#').append(st.uid).append(':').append(st.title).append(':')
                 .append(st.status).append(':').append(st.toolKind).append(':')
+                .append(st.toolName).append(':').append(st.isWarning).append(':')
                 .append(st.target).append(':').append(st.command).append(':')
                 .append(st.durationLabel).append(':').append(st.durationMs).append(':')
                 .append(st.outputLog.hashCode()).append(':').append(st.argsSummary.hashCode())
@@ -1067,6 +1326,13 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
+        val targetFraction = if (boundIsExpanded) 1f else 0f
+        if (!accordionSpring.isRunning && kotlin.math.abs(animFraction - targetFraction) > 0.005f) {
+            accordionSpring.snapTo(targetFraction * MiloMotion.SPRING_NORM_SCALE)
+        }
+        if (boundIsExpanded && bodyHost.visibility == View.VISIBLE) {
+            ensureLayoutChainReachesRoot(bodyHost, forceRootSchedule = false)
+        }
         if (boundIsLive) {
             updateLiveClocks()
             scheduleClockTick()
@@ -1076,5 +1342,11 @@ internal class InlineToolGroupCardView(context: Context) : LinearLayout(context)
     override fun onDetachedFromWindow() {
         super.onDetachedFromWindow()
         cancelClockTick()
+        if (accordionSpring.isRunning) {
+            accordionSpring.stop()
+            applyAccordionFraction(if (boundIsExpanded) 1f else 0f)
+        }
+        headerRow.animate().cancel()
+        headerRow.alpha = 1f
     }
 }
