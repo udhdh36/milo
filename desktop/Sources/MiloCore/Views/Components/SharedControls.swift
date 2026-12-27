@@ -2380,13 +2380,22 @@ private let miloTextExtensions: Set<String> = [
     "c", "cc", "cpp", "h", "hpp", "sh", "zsh", "bash", "sql", "html", "css", "toml", "ini", "env"
 ]
 
+private struct MiloSendableImageBox: @unchecked Sendable {
+    let image: NSImage?
+}
+
+private struct MiloSendableVideoThumbBox: @unchecked Sendable {
+    let image: NSImage?
+    let duration: String?
+}
+
 @MainActor
 public final class MiloAttachmentResolver {
     public static let shared = MiloAttachmentResolver()
 
     private weak var daemonClient: MiloDaemonClient?
     private var downloadTasks: [String: Task<URL?, Never>] = [:]
-    private var videoThumbTasks: [String: Task<(NSImage?, String?), Never>] = [:]
+    private var videoThumbTasks: [String: Task<MiloSendableVideoThumbBox, Never>] = [:]
     private var videoDurationCache: [String: String] = [:]
 
     private init() {}
@@ -2806,12 +2815,16 @@ public final class MiloAttachmentResolver {
             if let hit = MiloImageCache.shared.cachedImage(forKey: raw) {
                 return (hit, nil, nil)
             }
-            let decoded: NSImage? = await Task.detached(priority: .userInitiated) {
-                guard let commaIdx = raw.firstIndex(of: ",") else { return nil }
+            let decoded: NSImage? = await Task.detached(priority: .userInitiated) { () -> MiloSendableImageBox in
+                guard let commaIdx = raw.firstIndex(of: ",") else { return MiloSendableImageBox(image: nil) }
                 let b64 = String(raw[raw.index(after: commaIdx)...])
-                guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
-                return MiloImageCache.decodeDownsampledImage(from: data, maxPixelDimension: 1200)
-            }.value
+                guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+                    return MiloSendableImageBox(image: nil)
+                }
+                return MiloSendableImageBox(
+                    image: MiloImageCache.decodeDownsampledImage(from: data, maxPixelDimension: 1200)
+                )
+            }.value.image
             if let decoded {
                 MiloImageCache.shared.storeImage(decoded, forKey: raw)
             }
@@ -2829,9 +2842,12 @@ public final class MiloAttachmentResolver {
                 return (hit, videoDurationCache[thumbCacheKey], nil)
             }
             if let fetched = await client.fetchAttachmentThumb(remotePathOrName: remoteCand, maxDim: 480) {
+                let thumbData = fetched.imageData
                 let img = await Task.detached(priority: .userInitiated) {
-                    MiloImageCache.decodeDownsampledImage(from: fetched.imageData, maxPixelDimension: 960)
-                }.value
+                    MiloSendableImageBox(
+                        image: MiloImageCache.decodeDownsampledImage(from: thumbData, maxPixelDimension: 960)
+                    )
+                }.value.image
                 if let img {
                     MiloImageCache.shared.storeImage(img, forKey: thumbCacheKey)
                     let durStr = fetched.durationMs > 0 ? Self.formatDuration(Double(fetched.durationMs) / 1000.0) : nil
@@ -2851,10 +2867,10 @@ public final class MiloAttachmentResolver {
                 return (hit, videoDurationCache[url.path], url)
             }
             if let inFlight = videoThumbTasks[url.path] {
-                let (img, dur) = await inFlight.value
-                return (img, dur, url)
+                let box = await inFlight.value
+                return (box.image, box.duration, url)
             }
-            let task = Task.detached(priority: .userInitiated) { () -> (NSImage?, String?) in
+            let task = Task.detached(priority: .userInitiated) { () -> MiloSendableVideoThumbBox in
                 let asset = AVURLAsset(url: url)
                 let durSec: Double = await {
                     if let d = try? await asset.load(.duration) {
@@ -2888,10 +2904,12 @@ public final class MiloAttachmentResolver {
                     bestCG = try? await gen.image(at: .zero).image
                 }
                 let nsImg = bestCG.map { NSImage(cgImage: $0, size: .zero) }
-                return (nsImg, durStr)
+                return MiloSendableVideoThumbBox(image: nsImg, duration: durStr)
             }
             videoThumbTasks[url.path] = task
-            let (img, dur) = await task.value
+            let box = await task.value
+            let img = box.image
+            let dur = box.duration
             videoThumbTasks.removeValue(forKey: url.path)
             if let img {
                 MiloImageCache.shared.storeImage(img, forKey: cacheKey)
@@ -2907,8 +2925,10 @@ public final class MiloAttachmentResolver {
                 return (hit, nil, url)
             }
             let img = await Task.detached(priority: .userInitiated) {
-                MiloImageCache.decodeDownsampledImage(from: url, maxPixelDimension: 1600)
-            }.value
+                MiloSendableImageBox(
+                    image: MiloImageCache.decodeDownsampledImage(from: url, maxPixelDimension: 1600)
+                )
+            }.value.image
             if let img {
                 MiloImageCache.shared.storeImage(img, forKey: cacheKey)
             }
@@ -3112,12 +3132,16 @@ public final class MiloImageCache {
             return hit
         }
         if clean.hasPrefix("data:image/") {
-            let decoded: NSImage? = await Task.detached(priority: .userInitiated) {
-                guard let commaIdx = clean.firstIndex(of: ",") else { return nil }
+            let decoded: NSImage? = await Task.detached(priority: .userInitiated) { () -> MiloSendableImageBox in
+                guard let commaIdx = clean.firstIndex(of: ",") else { return MiloSendableImageBox(image: nil) }
                 let b64 = String(clean[clean.index(after: commaIdx)...])
-                guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
-                return Self.decodeDownsampledImage(from: data, maxPixelDimension: 1200)
-            }.value
+                guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+                    return MiloSendableImageBox(image: nil)
+                }
+                return MiloSendableImageBox(
+                    image: Self.decodeDownsampledImage(from: data, maxPixelDimension: 1200)
+                )
+            }.value.image
             if let decoded {
                 let cost = Self.estimatedCostBytes(for: decoded)
                 cache.setObject(decoded, forKey: clean as NSString, cost: cost)
@@ -3136,8 +3160,10 @@ public final class MiloImageCache {
         }
         let path = url.path
         let decoded: NSImage? = await Task.detached(priority: .userInitiated) {
-            Self.decodeDownsampledImage(from: url, maxPixelDimension: 1600)
-        }.value
+            MiloSendableImageBox(
+                image: Self.decodeDownsampledImage(from: url, maxPixelDimension: 1600)
+            )
+        }.value.image
         if let decoded {
             let cost = Self.estimatedCostBytes(for: decoded)
             cache.setObject(decoded, forKey: clean as NSString, cost: cost)
@@ -3900,12 +3926,14 @@ public struct AttachmentLightboxSheet: View {
             isLoading = true
             let curIsVideo = MiloAttachmentResolver.isVideo(cur)
             if let raw = cur.uriString, raw.hasPrefix("data:image/") {
-                let decoded: NSImage? = await Task.detached(priority: .userInitiated) {
-                    guard let commaIdx = raw.firstIndex(of: ",") else { return nil }
+                let decoded: NSImage? = await Task.detached(priority: .userInitiated) { () -> MiloSendableImageBox in
+                    guard let commaIdx = raw.firstIndex(of: ",") else { return MiloSendableImageBox(image: nil) }
                     let b64 = String(raw[raw.index(after: commaIdx)...])
-                    guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else { return nil }
-                    return NSImage(data: data)
-                }.value
+                    guard let data = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) else {
+                        return MiloSendableImageBox(image: nil)
+                    }
+                    return MiloSendableImageBox(image: NSImage(data: data))
+                }.value.image
                 if let decoded {
                     loadedImage = decoded
                     isLoading = false
@@ -3935,7 +3963,9 @@ public struct AttachmentLightboxSheet: View {
                     videoPlayer = avPlayer
                     avPlayer.play()
                 } else if MiloAttachmentResolver.isImage(cur, resolvedURL: url) {
-                    let img = await Task.detached(priority: .userInitiated) { NSImage(contentsOf: url) }.value
+                    let img = await Task.detached(priority: .userInitiated) {
+                        MiloSendableImageBox(image: NSImage(contentsOf: url))
+                    }.value.image
                     if let img {
                         loadedImage = img
                     }

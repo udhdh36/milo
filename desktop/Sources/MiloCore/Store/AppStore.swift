@@ -12193,7 +12193,7 @@ public final class AppStore {
                 return (false, L("连接链接已过期，请在目标电脑刷新二维码", "Pairing link expired. Refresh the QR code on the target computer."))
             }
             let cleanOt = (decoded.ot ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let cleanPk = (decoded.pk ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanPk = decoded.pk.trimmingCharacters(in: .whitespacesAndNewlines)
             if !cleanOt.isEmpty && cleanPk.isEmpty {
                 return (false, L("连接链接缺少目标电脑公钥（Fail-Closed）", "Pairing link missing target computer public key (Fail-Closed)"))
             }
@@ -12205,7 +12205,7 @@ public final class AppStore {
                 rawList.append(tu)
             }
             if let ru = decoded.ru?.trimmingCharacters(in: .whitespacesAndNewlines), !ru.isEmpty {
-                if let relayClientURL = MiloDaemonClient.buildRelayClientWSURL(rawRelayURL: ru, serverId: decoded.sid ?? "") {
+                if let relayClientURL = MiloDaemonClient.buildRelayClientWSURL(rawRelayURL: ru, serverId: decoded.sid) {
                     rawList.append(relayClientURL.absoluteString)
                 } else {
                     rawList.append(ru)

@@ -24,6 +24,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Resolve version & tag
         id: meta
@@ -45,6 +47,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: "daemon/go.mod"
+          cache-dependency-path: "daemon/go.sum"
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -199,6 +202,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Resolve tag
         id: meta
@@ -213,6 +218,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: "daemon/go.mod"
+          cache-dependency-path: "daemon/go.sum"
 
       - name: Cross-compile daemon & CLI archives
         run: |
@@ -250,6 +256,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Resolve version & tag
         id: meta
@@ -274,6 +282,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: "daemon/go.mod"
+          cache-dependency-path: "daemon/go.sum"
 
       - name: Run macOS Swift test suite
         working-directory: desktop
@@ -309,6 +318,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
       - name: Resolve tag
         id: meta
@@ -328,6 +339,7 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: "daemon/go.mod"
+          cache-dependency-path: "daemon/go.sum"
 
       - uses: gradle/actions/setup-gradle@v4
 
@@ -421,9 +433,11 @@ jobs:
 
           if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
             gh release upload "$TAG" * --clobber -R "${{ github.repository }}"
+            gh release edit "$TAG" --draft=false --latest -R "${{ github.repository }}"
           else
             gh release create "$TAG" * \
               --title "Milo ${TAG}" \
               --generate-notes \
+              --latest \
               -R "${{ github.repository }}"
           fi

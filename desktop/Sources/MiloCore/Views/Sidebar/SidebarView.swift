@@ -528,295 +528,223 @@ public struct SidebarView: View {
     }
 
     public var body: some View {
+        sidebarWithProjectAndSessionModals
+            .sheet(item: $renamingBotConv) { conv in
+                BotSidebarRenameSheet(
+                    title: L("重命名对话", "Rename Conversation"),
+                    fieldLabel: L("对话名称", "Conversation Name"),
+                    initialText: store.conversationDisplayName(conv),
+                    placeholder: L("输入对话名称", "Enter conversation name")
+                ) { newName in
+                    if store.renameBotConversation(conv.id, newTitle: newName) {
+                        store.showToast(L("已重命名为「\(newName)」", "Renamed to \"\(newName)\""))
+                    }
+                    renamingBotConv = nil
+                } onClose: {
+                    renamingBotConv = nil
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .sheet(item: $renamingBotContact) { bot in
+                BotSidebarRenameSheet(
+                    title: L("修改助手名称", "Rename Bot"),
+                    fieldLabel: L("助手名称", "Bot Name"),
+                    initialText: bot.name,
+                    placeholder: L("输入助手名称", "Enter bot name")
+                ) { newName in
+                    if store.renameBot(bot.id, newName: newName) {
+                        store.showToast(L("已改名为「\(newName)」", "Renamed to \"\(newName)\""))
+                    }
+                    renamingBotContact = nil
+                } onClose: {
+                    renamingBotContact = nil
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .sheet(item: $creatingSideChatTarget) { target in
+                BotSidebarRenameSheet(
+                    title: L("开启独立旁聊", "Start Side Chat"),
+                    fieldLabel: L("旁聊标题", "Side Chat Title"),
+                    initialText: target.defaultTitle,
+                    placeholder: L("输入旁聊主题", "Enter side chat topic")
+                ) { cleanTitle in
+                    if let cid = target.conversationId {
+                        store.createBotSideChat(cid, title: cleanTitle)
+                        store.openBotConversation(cid)
+                        store.showToast(L("已开启旁聊「\(cleanTitle)」", "Started side chat \"\(cleanTitle)\""))
+                    } else if let bid = target.botId {
+                        store.createBotSideChatForBot(bid, title: cleanTitle)
+                        store.showToast(L("已开启旁聊「\(cleanTitle)」", "Started side chat \"\(cleanTitle)\""))
+                    }
+                    creatingSideChatTarget = nil
+                } onClose: {
+                    creatingSideChatTarget = nil
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .alert(
+                deletingBotConv.map {
+                    $0.kind == .GROUP
+                        ? L("解散并删除「\(store.conversationDisplayName($0))」？", "Disband and delete \"\(store.conversationDisplayName($0))\"?")
+                        : L("删除「\(store.conversationDisplayName($0))」？", "Delete \"\(store.conversationDisplayName($0))\"?")
+                } ?? L("删除对话", "Delete Conversation"),
+                isPresented: Binding(
+                    get: { deletingBotConv != nil },
+                    set: { if !$0 { deletingBotConv = nil } }
+                ),
+                presenting: deletingBotConv
+            ) { conv in
+                Button(L("删除", "Delete"), role: .destructive) {
+                    let name = store.conversationDisplayName(conv)
+                    _ = store.deleteBotConversation(conv.id)
+                    store.showToast(L("已删除「\(name)」", "Deleted \"\(name)\""))
+                    deletingBotConv = nil
+                }
+                Button(L("取消", "Cancel"), role: .cancel) {
+                    deletingBotConv = nil
+                }
+            } message: { conv in
+                Text(L("确定删除「\(store.conversationDisplayName(conv))」吗？消息记录将被移除。", "Delete \"\(store.conversationDisplayName(conv))\"? Its message history will be removed."))
+            }
+            .alert(
+                deletingBotContact.map { L("删除助手「\($0.name)」？", "Delete bot \"\($0.name)\"?") } ?? L("删除助手", "Delete Bot"),
+                isPresented: Binding(
+                    get: { deletingBotContact != nil },
+                    set: { if !$0 { deletingBotContact = nil } }
+                ),
+                presenting: deletingBotContact
+            ) { bot in
+                Button(L("删除助手", "Delete Bot"), role: .destructive) {
+                    _ = store.deleteBot(bot.id)
+                    store.showToast(L("已删除「\(bot.name)」", "Deleted \"\(bot.name)\""))
+                    deletingBotContact = nil
+                }
+                Button(L("取消", "Cancel"), role: .cancel) {
+                    deletingBotContact = nil
+                }
+            } message: { bot in
+                Text(L("确定删除「\(bot.name)」及其单聊对话吗？群聊中的该成员也会被移除。", "Delete \"\(bot.name)\" and its direct chat? It will also be removed from group chats."))
+            }
+    }
+
+    private var sidebarWithProjectAndSessionModals: some View {
+        sidebarContainerBase
+            .sheet(isPresented: $showCreateProjectAndMoveSheet) {
+                ZStack(alignment: .topTrailing) {
+                    ProjectFormSheetView(
+                        store: store,
+                        initialProject: nil,
+                        moveSessionId: moveSessionIdForNewProject
+                    ) {
+                        showCreateProjectAndMoveSheet = false
+                        moveSessionIdForNewProject = nil
+                    }
+                    ToastOverlayView(store: store).zIndex(99)
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .sheet(item: $editingProject) { proj in
+                ZStack(alignment: .topTrailing) {
+                    ProjectFormSheetView(store: store, initialProject: proj) {
+                        editingProject = nil
+                    }
+                    ToastOverlayView(store: store).zIndex(99)
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .sheet(item: $creatingSectionForProject) { proj in
+                ZStack(alignment: .topTrailing) {
+                    ProjectSectionCreateSheet(project: proj, store: store) {
+                        creatingSectionForProject = nil
+                    }
+                    ToastOverlayView(store: store).zIndex(99)
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .sheet(item: $creatingSectionForSession) { sess in
+                ZStack(alignment: .topTrailing) {
+                    SessionSectionCreateSheet(session: sess, store: store) {
+                        creatingSectionForSession = nil
+                    }
+                    ToastOverlayView(store: store).zIndex(99)
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .sheet(item: $forkingSession) { sess in
+                ZStack(alignment: .topTrailing) {
+                    ForkSessionSheetView(store: store, session: sess, upToMessageId: sess.messages.last?.id) {
+                        forkingSession = nil
+                    }
+                    ToastOverlayView(store: store).zIndex(99)
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .alert(
+                deletingSession.map { L("永久删除「\($0.title)」？", "Delete \"\($0.title)\" forever?") } ?? L("永久删除聊天", "Delete Chat Forever"),
+                isPresented: Binding(
+                    get: { deletingSession != nil },
+                    set: { if !$0 { deletingSession = nil } }
+                ),
+                presenting: deletingSession
+            ) { sess in
+                Button(L("永久删除", "Delete Forever"), role: .destructive) {
+                    _ = store.deleteSession(sess.id)
+                    store.showToast(L("已永久删除「\(sess.title)」", "Permanently deleted \"\(sess.title)\""))
+                    deletingSession = nil
+                }
+                Button(L("取消", "Cancel"), role: .cancel) {
+                    deletingSession = nil
+                }
+            } message: { _ in
+                Text(L("删除后该会话及其消息记录将无法恢复。如果只是暂时收起，建议使用「归档」。", "This thread and its message history cannot be recovered once deleted. Consider using Archive instead."))
+            }
+            .alert(
+                deletingProject.map { L("移除项目「\($0.name)」？", "Remove project \"\($0.name)\"?") } ?? L("移除项目", "Remove Project"),
+                isPresented: Binding(
+                    get: { deletingProject != nil },
+                    set: { if !$0 { deletingProject = nil } }
+                ),
+                presenting: deletingProject
+            ) { proj in
+                Button(L("移除项目（保留内部聊天）", "Remove Project (Keep Chats)"), role: .destructive) {
+                    _ = store.deleteProject(proj.id, deleteInnerSessions: false)
+                    store.showToast(L("已移除项目「\(proj.name)」，聊天已保留", "Removed project \"\(proj.name)\"; chats kept"))
+                    deletingProject = nil
+                }
+                Button(L("连同内部聊天一并删除", "Delete Project & Chats"), role: .destructive) {
+                    _ = store.deleteProject(proj.id, deleteInnerSessions: true)
+                    store.showToast(L("已移除项目「\(proj.name)」及内部聊天", "Removed project \"\(proj.name)\" and its chats"))
+                    deletingProject = nil
+                }
+                Button(L("取消", "Cancel"), role: .cancel) {
+                    deletingProject = nil
+                }
+            } message: { _ in
+                Text(L("可以仅移除项目文件夹并将内部聊天安全移至「聊天」列表，或连同项目内聊天一并删除。", "Remove only the project folder and move its chats to Chats, or delete the project along with its chats."))
+            }
+    }
+
+    private var sidebarContainerBase: some View {
         VStack(spacing: 0) {
-            // Header row: same 52pt height as the page headers so all columns line up.
-            HStack(spacing: 6) {
-                Button {
-                    showAppMenuPopover.toggle()
-                } label: {
-                    HStack(spacing: 5) {
-                        Text("Milo")
-                            .font(.system(size: MiloTypography.lg, weight: .bold))
-                            .foregroundStyle(palette.textPrimary)
-                        MiloIconView(.CHEVRON_DOWN, size: 13)
-                            .foregroundStyle(palette.textMuted)
-                    }
-                    .padding(.horizontal, 6)
-                    .frame(height: 30)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.miloPlain)
-                .popover(isPresented: $showAppMenuPopover, arrowEdge: .bottom) {
-                    VStack(spacing: 2) {
-                        MiloPopoverMenuRow(title: L("新聊天", "New Chat"), subtitle: "⌘N", leading: {
-                            MiloIconView(.NEW_CHAT, size: 15).foregroundStyle(palette.textSecondary)
-                        }) {
-                            showAppMenuPopover = false
-                            store.openOrReuseBlankStandaloneSession()
-                        }
-                        MiloPopoverMenuRow(title: L("新建项目…", "New Project…"), leading: {
-                            MiloIconView(.FOLDER, size: 15).foregroundStyle(palette.textSecondary)
-                        }) {
-                            showAppMenuPopover = false
-                            onCreateProject()
-                        }
-                        MiloPopoverMenuRow(title: L("全局搜索", "Global Search"), subtitle: "⌘K", leading: {
-                            MiloIconView(.SEARCH, size: 15).foregroundStyle(palette.textSecondary)
-                        }) {
-                            showAppMenuPopover = false
-                            store.setSearchModalOpen(true)
-                        }
-                        Rectangle().fill(palette.border).frame(height: 1).padding(.vertical, 3)
-                        MiloPopoverMenuRow(title: L("偏好设置…", "Preferences…"), subtitle: "⌘,", leading: {
-                            MiloIconView(.SETTINGS, size: 15).foregroundStyle(palette.textSecondary)
-                        }) {
-                            showAppMenuPopover = false
-                            store.openSettings(.APPEARANCE)
-                        }
-                    }
-                    .padding(6)
-                    .frame(width: 210)
-                    .environment(\.miloPalette, palette)
-                    .environment(\.miloLanguage, store.effectiveLanguage)
-                    .miloPopoverChrome()
-                }
-
-                Spacer()
-
-                HStack(spacing: 2) {
-                    if isChatSidebarMode {
-                        MiloIconButton(
-                            icon: .BACK,
-                            size: 13,
-                            isDisabled: !store.canGoBackSession,
-                            helpText: L("上一个会话", "Previous Chat")
-                        ) {
-                            store.goBackSession()
-                        }
-                        MiloIconButton(
-                            icon: .CHEVRON_RIGHT,
-                            size: 13,
-                            isDisabled: !store.canGoForwardSession,
-                            helpText: L("下一个会话", "Next Chat")
-                        ) {
-                            store.goForwardSession()
-                        }
-
-                        MiloIconButton(
-                            icon: .LIST_FILTER,
-                            size: 14,
-                            isActive: activityFilterOnly,
-                            helpText: L("筛选活跃对话", "Filter active chats")
-                        ) {
-                            withAnimation(MiloMotion.quick) {
-                                activityFilterOnly.toggle()
-                            }
-                        }
-                    } else if state.activeDockId == SeedData.coreBotId {
-                        MiloIconButton(
-                            icon: .SEARCH,
-                            size: 14,
-                            isActive: showBotSearch || !state.botSearchQuery.isEmpty,
-                            helpText: L("搜索助手、群聊或职责", "Search bots, groups, or roles")
-                        ) {
-                            if showBotSearch || !state.botSearchQuery.isEmpty {
-                                botSearchFocused = false
-                                showBotSearch = false
-                                store.setBotSearchQuery("")
-                            } else {
-                                showBotSearch = true
-                                DispatchQueue.main.async {
-                                    botSearchFocused = true
-                                }
-                            }
-                        }
-
-                        MiloIconButton(
-                            icon: .PLUS,
-                            size: 15,
-                            isActive: showBotCreatePopover,
-                            helpText: L("创建助手或群聊", "Create bot or group chat")
-                        ) {
-                            showBotCreatePopover.toggle()
-                        }
-                        .popover(isPresented: $showBotCreatePopover, arrowEdge: .bottom) {
-                            VStack(spacing: 2) {
-                                MiloPopoverMenuRow(title: L("创建助手", "New Bot"), leading: {
-                                    MiloIconView(.BOT, size: 15).foregroundStyle(palette.textSecondary)
-                                }) {
-                                    showBotCreatePopover = false
-                                    onCreateBotOrGroup(false)
-                                }
-                                MiloPopoverMenuRow(title: L("创建群聊", "New Group Chat"), leading: {
-                                    MiloIconView(.USERS, size: 15).foregroundStyle(palette.textSecondary)
-                                }) {
-                                    showBotCreatePopover = false
-                                    onCreateBotOrGroup(true)
-                                }
-                            }
-                            .padding(6)
-                            .frame(width: 184)
-                            .foregroundStyle(palette.textPrimary)
-                            .environment(\.miloPalette, palette)
-                            .environment(\.miloLanguage, store.effectiveLanguage)
-                            .miloPopoverChrome()
-                        }
-                    }
-
-                    MiloIconButton(icon: .PANEL_LEFT, size: 15, helpText: L("收起列表栏 (⌘B)", "Toggle Sidebar (⌘B)")) {
-                        store.toggleSidebar()
-                    }
-                }
-            }
-            .padding(.horizontal, 10)
-            .frame(height: 50)
-            .background(MiloWindowDragArea())
-
-            // Primary action & pinned headers
-            if state.activeDockId == SeedData.coreBotId {
-                if showBotSearch || !state.botSearchQuery.isEmpty {
-                    HStack(spacing: 7) {
-                        MiloIconView(.SEARCH, size: 14)
-                            .foregroundStyle(palette.textMuted)
-                        TextField(L("搜索助手、群聊或职责…", "Search bots, groups, or roles…"), text: Binding(
-                            get: { state.botSearchQuery },
-                            set: { store.setBotSearchQuery($0) }
-                        ))
-                        .textFieldStyle(.plain)
-                        .focused($botSearchFocused)
-                        .font(.system(size: MiloTypography.sm))
-                        .onAppear {
-                            if showBotSearch { botSearchFocused = true }
-                        }
-                        .onKeyPress(.escape) {
-                            botSearchFocused = false
-                            showBotSearch = false
-                            store.setBotSearchQuery("")
-                            return .handled
-                        }
-                        if !state.botSearchQuery.isEmpty {
-                            Button {
-                                store.setBotSearchQuery("")
-                            } label: {
-                                MiloIconView(.CLOSE, size: 13)
-                                    .foregroundStyle(palette.textMuted)
-                                    .frame(width: 22, height: 22)
-                                    .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.miloPlain)
-                        }
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 32)
-                    .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
-                    .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
-                    .padding(.horizontal, 10)
-                    .padding(.bottom, 8)
-                }
-
-                HStack(spacing: 2) {
-                    botSegmentBtn(L("消息", "Messages"), badge: totalUnreadBots > 0 ? totalUnreadBots : nil, active: state.activeBotSubTab == .MESSAGES) {
-                        store.selectBotSubTab(.MESSAGES)
-                    }
-                    botSegmentBtn(L("联系人", "Contacts"), badge: nil, active: state.activeBotSubTab == .CONTACTS) {
-                        store.selectBotSubTab(.CONTACTS)
-                    }
-                }
-                .padding(3)
-                .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10, style: .circular))
-                .padding(.horizontal, 10)
-                .padding(.bottom, state.activeBotSubTab == .MESSAGES ? 8 : 6)
-
-                if state.activeBotSubTab == .MESSAGES {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 4) {
-                            ForEach([
-                                (BotListFilter.ALL, L("全部", "All")),
-                                (.ACTION_NEEDED, L("待处理", "Action")),
-                                (.GROUPS, L("群聊", "Groups")),
-                                (.BY_HOST, L("按主机", "By Host"))
-                            ], id: \.0) { filter, label in
-                                let active = state.botListFilter == filter
-                                Button(label) {
-                                    store.setBotListFilter(filter)
-                                }
-                                .buttonStyle(.miloPlain)
-                                .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
-                                .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
-                                .padding(.horizontal, 10)
-                                .frame(height: 26)
-                                .background(
-                                    active ? palette.segmentedActive : Color.clear,
-                                    in: Capsule(style: .circular)
-                                )
-                                .overlay(
-                                    Capsule(style: .circular)
-                                        .stroke(active ? palette.borderStrong : Color.clear, lineWidth: 1)
-                                )
-                            }
-                        }
-                        .padding(.horizontal, 10)
-                    }
-                    .padding(.bottom, 4)
-                }
-            } else if isChatSidebarMode {
-                SidebarPrimaryActionButton(
-                    title: L("新聊天", "New Chat"),
-                    icon: .NEW_CHAT
-                ) {
-                    store.openOrReuseBlankStandaloneSession()
-                }
-                .padding(.horizontal, 8)
-                .padding(.bottom, 4)
-            }
-
-            if activityFilterOnly && isChatSidebarMode {
-                HStack(spacing: 6) {
-                    Text(L("仅活跃对话", "Active chats"))
-                        .font(.system(size: MiloTypography.xs, weight: .medium))
-                        .foregroundStyle(palette.textPrimary)
-                        .lineLimit(1)
-                    Spacer(minLength: 4)
-                    Button {
-                        withAnimation(MiloMotion.quick) {
-                            activityFilterOnly = false
-                        }
-                    } label: {
-                        MiloIconView(.CLOSE, size: MiloTypography.xs)
-                            .foregroundStyle(palette.textMuted)
-                            .frame(width: 22, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.miloPlain)
-                }
-                .padding(.horizontal, 10)
-                .frame(height: 30)
-                .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
-                .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
-                .padding(.horizontal, 10)
-                .padding(.bottom, 6)
-                .transition(.opacity)
-            }
-
-            // Mode body
-            ScrollViewReader { scrollProxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
-                        if state.activeDockId == SeedData.coreBotId {
-                            botSidebarContent(scrollProxy: scrollProxy)
-                        } else if state.activeDockId == SeedData.corePanelId
-                            || state.dockItems.contains(where: { $0.id == state.activeDockId && ($0.kind == .PINNED_FEATURE || $0.kind == .PINNED_PANEL_SECTION) }) {
-                            panelSidebarContent
-                        } else {
-                            chatSidebarContent
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                }
-                .miloSmoothScroll()
-                .miloSidebarScrollViewport()
-            }
+            sidebarHeaderRow
+            sidebarTopControlsSection
+            sidebarModeScrollBody
         }
         .frame(width: sidebarWidth)
         .miloSidebarContextHost()
@@ -841,210 +769,309 @@ public struct SidebarView: View {
                 }
             }
         }
-        .sheet(isPresented: $showCreateProjectAndMoveSheet) {
-            ZStack(alignment: .topTrailing) {
-                ProjectFormSheetView(
-                    store: store,
-                    initialProject: nil,
-                    moveSessionId: moveSessionIdForNewProject
+    }
+
+    private var sidebarHeaderRow: some View {
+        // Header row: same 52pt height as the page headers so all columns line up.
+        HStack(spacing: 6) {
+            Button {
+                showAppMenuPopover.toggle()
+            } label: {
+                HStack(spacing: 5) {
+                    Text("Milo")
+                        .font(.system(size: MiloTypography.lg, weight: .bold))
+                        .foregroundStyle(palette.textPrimary)
+                    MiloIconView(.CHEVRON_DOWN, size: 13)
+                        .foregroundStyle(palette.textMuted)
+                }
+                .padding(.horizontal, 6)
+                .frame(height: 30)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.miloPlain)
+            .popover(isPresented: $showAppMenuPopover, arrowEdge: .bottom) {
+                VStack(spacing: 2) {
+                    MiloPopoverMenuRow(title: L("新聊天", "New Chat"), subtitle: "⌘N", leading: {
+                        MiloIconView(.NEW_CHAT, size: 15).foregroundStyle(palette.textSecondary)
+                    }) {
+                        showAppMenuPopover = false
+                        store.openOrReuseBlankStandaloneSession()
+                    }
+                    MiloPopoverMenuRow(title: L("新建项目…", "New Project…"), leading: {
+                        MiloIconView(.FOLDER, size: 15).foregroundStyle(palette.textSecondary)
+                    }) {
+                        showAppMenuPopover = false
+                        onCreateProject()
+                    }
+                    MiloPopoverMenuRow(title: L("全局搜索", "Global Search"), subtitle: "⌘K", leading: {
+                        MiloIconView(.SEARCH, size: 15).foregroundStyle(palette.textSecondary)
+                    }) {
+                        showAppMenuPopover = false
+                        store.setSearchModalOpen(true)
+                    }
+                    Rectangle().fill(palette.border).frame(height: 1).padding(.vertical, 3)
+                    MiloPopoverMenuRow(title: L("偏好设置…", "Preferences…"), subtitle: "⌘,", leading: {
+                        MiloIconView(.SETTINGS, size: 15).foregroundStyle(palette.textSecondary)
+                    }) {
+                        showAppMenuPopover = false
+                        store.openSettings(.APPEARANCE)
+                    }
+                }
+                .padding(6)
+                .frame(width: 210)
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloPopoverChrome()
+            }
+
+            Spacer()
+
+            sidebarHeaderTrailingButtons
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 50)
+        .background(MiloWindowDragArea())
+    }
+
+    private var sidebarHeaderTrailingButtons: some View {
+        HStack(spacing: 2) {
+            if isChatSidebarMode {
+                MiloIconButton(
+                    icon: .BACK,
+                    size: 13,
+                    isDisabled: !store.canGoBackSession,
+                    helpText: L("上一个会话", "Previous Chat")
                 ) {
-                    showCreateProjectAndMoveSheet = false
-                    moveSessionIdForNewProject = nil
+                    store.goBackSession()
                 }
-                ToastOverlayView(store: store).zIndex(99)
-            }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
-        }
-        .sheet(item: $editingProject) { proj in
-            ZStack(alignment: .topTrailing) {
-                ProjectFormSheetView(store: store, initialProject: proj) {
-                    editingProject = nil
+                MiloIconButton(
+                    icon: .CHEVRON_RIGHT,
+                    size: 13,
+                    isDisabled: !store.canGoForwardSession,
+                    helpText: L("下一个会话", "Next Chat")
+                ) {
+                    store.goForwardSession()
                 }
-                ToastOverlayView(store: store).zIndex(99)
-            }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
-        }
-        .sheet(item: $creatingSectionForProject) { proj in
-            ZStack(alignment: .topTrailing) {
-                ProjectSectionCreateSheet(project: proj, store: store) {
-                    creatingSectionForProject = nil
+
+                MiloIconButton(
+                    icon: .LIST_FILTER,
+                    size: 14,
+                    isActive: activityFilterOnly,
+                    helpText: L("筛选活跃对话", "Filter active chats")
+                ) {
+                    withAnimation(MiloMotion.quick) {
+                        activityFilterOnly.toggle()
+                    }
                 }
-                ToastOverlayView(store: store).zIndex(99)
-            }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
-        }
-        .sheet(item: $creatingSectionForSession) { sess in
-            ZStack(alignment: .topTrailing) {
-                SessionSectionCreateSheet(session: sess, store: store) {
-                    creatingSectionForSession = nil
+            } else if state.activeDockId == SeedData.coreBotId {
+                MiloIconButton(
+                    icon: .SEARCH,
+                    size: 14,
+                    isActive: showBotSearch || !state.botSearchQuery.isEmpty,
+                    helpText: L("搜索助手、群聊或职责", "Search bots, groups, or roles")
+                ) {
+                    if showBotSearch || !state.botSearchQuery.isEmpty {
+                        botSearchFocused = false
+                        showBotSearch = false
+                        store.setBotSearchQuery("")
+                    } else {
+                        showBotSearch = true
+                        DispatchQueue.main.async {
+                            botSearchFocused = true
+                        }
+                    }
                 }
-                ToastOverlayView(store: store).zIndex(99)
-            }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
-        }
-        .sheet(item: $forkingSession) { sess in
-            ZStack(alignment: .topTrailing) {
-                ForkSessionSheetView(store: store, session: sess, upToMessageId: sess.messages.last?.id) {
-                    forkingSession = nil
+
+                MiloIconButton(
+                    icon: .PLUS,
+                    size: 15,
+                    isActive: showBotCreatePopover,
+                    helpText: L("创建助手或群聊", "Create bot or group chat")
+                ) {
+                    showBotCreatePopover.toggle()
                 }
-                ToastOverlayView(store: store).zIndex(99)
-            }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
-        }
-        .alert(
-            deletingSession.map { L("永久删除「\($0.title)」？", "Delete \"\($0.title)\" forever?") } ?? L("永久删除聊天", "Delete Chat Forever"),
-            isPresented: Binding(
-                get: { deletingSession != nil },
-                set: { if !$0 { deletingSession = nil } }
-            ),
-            presenting: deletingSession
-        ) { sess in
-            Button(L("永久删除", "Delete Forever"), role: .destructive) {
-                _ = store.deleteSession(sess.id)
-                store.showToast(L("已永久删除「\(sess.title)」", "Permanently deleted \"\(sess.title)\""))
-                deletingSession = nil
-            }
-            Button(L("取消", "Cancel"), role: .cancel) {
-                deletingSession = nil
-            }
-        } message: { _ in
-            Text(L("删除后该会话及其消息记录将无法恢复。如果只是暂时收起，建议使用「归档」。", "This thread and its message history cannot be recovered once deleted. Consider using Archive instead."))
-        }
-        .alert(
-            deletingProject.map { L("移除项目「\($0.name)」？", "Remove project \"\($0.name)\"?") } ?? L("移除项目", "Remove Project"),
-            isPresented: Binding(
-                get: { deletingProject != nil },
-                set: { if !$0 { deletingProject = nil } }
-            ),
-            presenting: deletingProject
-        ) { proj in
-            Button(L("移除项目（保留内部聊天）", "Remove Project (Keep Chats)"), role: .destructive) {
-                _ = store.deleteProject(proj.id, deleteInnerSessions: false)
-                store.showToast(L("已移除项目「\(proj.name)」，聊天已保留", "Removed project \"\(proj.name)\"; chats kept"))
-                deletingProject = nil
-            }
-            Button(L("连同内部聊天一并删除", "Delete Project & Chats"), role: .destructive) {
-                _ = store.deleteProject(proj.id, deleteInnerSessions: true)
-                store.showToast(L("已移除项目「\(proj.name)」及内部聊天", "Removed project \"\(proj.name)\" and its chats"))
-                deletingProject = nil
-            }
-            Button(L("取消", "Cancel"), role: .cancel) {
-                deletingProject = nil
-            }
-        } message: { _ in
-            Text(L("可以仅移除项目文件夹并将内部聊天安全移至「聊天」列表，或连同项目内聊天一并删除。", "Remove only the project folder and move its chats to Chats, or delete the project along with its chats."))
-        }
-        .sheet(item: $renamingBotConv) { conv in
-            BotSidebarRenameSheet(
-                title: L("重命名对话", "Rename Conversation"),
-                fieldLabel: L("对话名称", "Conversation Name"),
-                initialText: store.conversationDisplayName(conv),
-                placeholder: L("输入对话名称", "Enter conversation name")
-            ) { newName in
-                if store.renameBotConversation(conv.id, newTitle: newName) {
-                    store.showToast(L("已重命名为「\(newName)」", "Renamed to \"\(newName)\""))
+                .popover(isPresented: $showBotCreatePopover, arrowEdge: .bottom) {
+                    VStack(spacing: 2) {
+                        MiloPopoverMenuRow(title: L("创建助手", "New Bot"), leading: {
+                            MiloIconView(.BOT, size: 15).foregroundStyle(palette.textSecondary)
+                        }) {
+                            showBotCreatePopover = false
+                            onCreateBotOrGroup(false)
+                        }
+                        MiloPopoverMenuRow(title: L("创建群聊", "New Group Chat"), leading: {
+                            MiloIconView(.USERS, size: 15).foregroundStyle(palette.textSecondary)
+                        }) {
+                            showBotCreatePopover = false
+                            onCreateBotOrGroup(true)
+                        }
+                    }
+                    .padding(6)
+                    .frame(width: 184)
+                    .foregroundStyle(palette.textPrimary)
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
+                    .miloPopoverChrome()
                 }
-                renamingBotConv = nil
-            } onClose: {
-                renamingBotConv = nil
             }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
+
+            MiloIconButton(icon: .PANEL_LEFT, size: 15, helpText: L("收起列表栏 (⌘B)", "Toggle Sidebar (⌘B)")) {
+                store.toggleSidebar()
+            }
         }
-        .sheet(item: $renamingBotContact) { bot in
-            BotSidebarRenameSheet(
-                title: L("修改助手名称", "Rename Bot"),
-                fieldLabel: L("助手名称", "Bot Name"),
-                initialText: bot.name,
-                placeholder: L("输入助手名称", "Enter bot name")
-            ) { newName in
-                if store.renameBot(bot.id, newName: newName) {
-                    store.showToast(L("已改名为「\(newName)」", "Renamed to \"\(newName)\""))
+    }
+
+    @ViewBuilder
+    private var sidebarTopControlsSection: some View {
+        if state.activeDockId == SeedData.coreBotId {
+            sidebarBotControlsSection
+        } else if isChatSidebarMode {
+            SidebarPrimaryActionButton(
+                title: L("新聊天", "New Chat"),
+                icon: .NEW_CHAT
+            ) {
+                store.openOrReuseBlankStandaloneSession()
+            }
+            .padding(.horizontal, 8)
+            .padding(.bottom, 4)
+        }
+
+        if activityFilterOnly && isChatSidebarMode {
+            HStack(spacing: 6) {
+                Text(L("仅活跃对话", "Active chats"))
+                    .font(.system(size: MiloTypography.xs, weight: .medium))
+                    .foregroundStyle(palette.textPrimary)
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Button {
+                    withAnimation(MiloMotion.quick) {
+                        activityFilterOnly = false
+                    }
+                } label: {
+                    MiloIconView(.CLOSE, size: MiloTypography.xs)
+                        .foregroundStyle(palette.textMuted)
+                        .frame(width: 22, height: 22)
+                        .contentShape(Rectangle())
                 }
-                renamingBotContact = nil
-            } onClose: {
-                renamingBotContact = nil
+                .buttonStyle(.miloPlain)
             }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
+            .padding(.horizontal, 10)
+            .frame(height: 30)
+            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
+            .transition(.opacity)
         }
-        .sheet(item: $creatingSideChatTarget) { target in
-            BotSidebarRenameSheet(
-                title: L("开启独立旁聊", "Start Side Chat"),
-                fieldLabel: L("旁聊标题", "Side Chat Title"),
-                initialText: target.defaultTitle,
-                placeholder: L("输入旁聊主题", "Enter side chat topic")
-            ) { cleanTitle in
-                if let cid = target.conversationId {
-                    store.createBotSideChat(cid, title: cleanTitle)
-                    store.openBotConversation(cid)
-                    store.showToast(L("已开启旁聊「\(cleanTitle)」", "Started side chat \"\(cleanTitle)\""))
-                } else if let bid = target.botId {
-                    store.createBotSideChatForBot(bid, title: cleanTitle)
-                    store.showToast(L("已开启旁聊「\(cleanTitle)」", "Started side chat \"\(cleanTitle)\""))
+    }
+
+    @ViewBuilder
+    private var sidebarBotControlsSection: some View {
+        if showBotSearch || !state.botSearchQuery.isEmpty {
+            HStack(spacing: 7) {
+                MiloIconView(.SEARCH, size: 14)
+                    .foregroundStyle(palette.textMuted)
+                TextField(L("搜索助手、群聊或职责…", "Search bots, groups, or roles…"), text: Binding(
+                    get: { state.botSearchQuery },
+                    set: { store.setBotSearchQuery($0) }
+                ))
+                .textFieldStyle(.plain)
+                .focused($botSearchFocused)
+                .font(.system(size: MiloTypography.sm))
+                .onAppear {
+                    if showBotSearch { botSearchFocused = true }
                 }
-                creatingSideChatTarget = nil
-            } onClose: {
-                creatingSideChatTarget = nil
+                .onKeyPress(.escape) {
+                    botSearchFocused = false
+                    showBotSearch = false
+                    store.setBotSearchQuery("")
+                    return .handled
+                }
+                if !state.botSearchQuery.isEmpty {
+                    Button {
+                        store.setBotSearchQuery("")
+                    } label: {
+                        MiloIconView(.CLOSE, size: 13)
+                            .foregroundStyle(palette.textMuted)
+                            .frame(width: 22, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.miloPlain)
+                }
             }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
+            .padding(.horizontal, 10)
+            .frame(height: 32)
+            .background(palette.bgElevated, in: RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular))
+            .overlay(RoundedRectangle(cornerRadius: MiloRadius.md, style: .circular).stroke(palette.border, lineWidth: 1))
+            .padding(.horizontal, 10)
+            .padding(.bottom, 8)
         }
-        .alert(
-            deletingBotConv.map {
-                $0.kind == .GROUP
-                    ? L("解散并删除「\(store.conversationDisplayName($0))」？", "Disband and delete \"\(store.conversationDisplayName($0))\"?")
-                    : L("删除「\(store.conversationDisplayName($0))」？", "Delete \"\(store.conversationDisplayName($0))\"?")
-            } ?? L("删除对话", "Delete Conversation"),
-            isPresented: Binding(
-                get: { deletingBotConv != nil },
-                set: { if !$0 { deletingBotConv = nil } }
-            ),
-            presenting: deletingBotConv
-        ) { conv in
-            Button(L("删除", "Delete"), role: .destructive) {
-                let name = store.conversationDisplayName(conv)
-                _ = store.deleteBotConversation(conv.id)
-                store.showToast(L("已删除「\(name)」", "Deleted \"\(name)\""))
-                deletingBotConv = nil
+
+        HStack(spacing: 2) {
+            botSegmentBtn(L("消息", "Messages"), badge: totalUnreadBots > 0 ? totalUnreadBots : nil, active: state.activeBotSubTab == .MESSAGES) {
+                store.selectBotSubTab(.MESSAGES)
             }
-            Button(L("取消", "Cancel"), role: .cancel) {
-                deletingBotConv = nil
+            botSegmentBtn(L("联系人", "Contacts"), badge: nil, active: state.activeBotSubTab == .CONTACTS) {
+                store.selectBotSubTab(.CONTACTS)
             }
-        } message: { conv in
-            Text(L("确定删除「\(store.conversationDisplayName(conv))」吗？消息记录将被移除。", "Delete \"\(store.conversationDisplayName(conv))\"? Its message history will be removed."))
         }
-        .alert(
-            deletingBotContact.map { L("删除助手「\($0.name)」？", "Delete bot \"\($0.name)\"?") } ?? L("删除助手", "Delete Bot"),
-            isPresented: Binding(
-                get: { deletingBotContact != nil },
-                set: { if !$0 { deletingBotContact = nil } }
-            ),
-            presenting: deletingBotContact
-        ) { bot in
-            Button(L("删除助手", "Delete Bot"), role: .destructive) {
-                _ = store.deleteBot(bot.id)
-                store.showToast(L("已删除「\(bot.name)」", "Deleted \"\(bot.name)\""))
-                deletingBotContact = nil
+        .padding(3)
+        .background(palette.segmentedTrack, in: RoundedRectangle(cornerRadius: 10, style: .circular))
+        .padding(.horizontal, 10)
+        .padding(.bottom, state.activeBotSubTab == .MESSAGES ? 8 : 6)
+
+        if state.activeBotSubTab == .MESSAGES {
+            let filterOptions: [(BotListFilter, String)] = [
+                (.ALL, L("全部", "All")),
+                (.ACTION_NEEDED, L("待处理", "Action")),
+                (.GROUPS, L("群聊", "Groups")),
+                (.BY_HOST, L("按主机", "By Host"))
+            ]
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 4) {
+                    ForEach(filterOptions, id: \.0) { filter, label in
+                        let active = state.botListFilter == filter
+                        Button(label) {
+                            store.setBotListFilter(filter)
+                        }
+                        .buttonStyle(.miloPlain)
+                        .font(.system(size: MiloTypography.xs, weight: active ? .semibold : .medium))
+                        .foregroundStyle(active ? palette.textPrimary : palette.textSecondary)
+                        .padding(.horizontal, 10)
+                        .frame(height: 26)
+                        .background(
+                            active ? palette.segmentedActive : Color.clear,
+                            in: Capsule(style: .circular)
+                        )
+                        .overlay(
+                            Capsule(style: .circular)
+                                .stroke(active ? palette.borderStrong : Color.clear, lineWidth: 1)
+                        )
+                    }
+                }
+                .padding(.horizontal, 10)
             }
-            Button(L("取消", "Cancel"), role: .cancel) {
-                deletingBotContact = nil
+            .padding(.bottom, 4)
+        }
+    }
+
+    private var sidebarModeScrollBody: some View {
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2) {
+                    if state.activeDockId == SeedData.coreBotId {
+                        botSidebarContent(scrollProxy: scrollProxy)
+                    } else if state.activeDockId == SeedData.corePanelId
+                        || state.dockItems.contains(where: { $0.id == state.activeDockId && ($0.kind == .PINNED_FEATURE || $0.kind == .PINNED_PANEL_SECTION) }) {
+                        panelSidebarContent
+                    } else {
+                        chatSidebarContent
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
             }
-        } message: { bot in
-            Text(L("确定删除「\(bot.name)」及其单聊对话吗？群聊中的该成员也会被移除。", "Delete \"\(bot.name)\" and its direct chat? It will also be removed from group chats."))
+            .miloSmoothScroll()
+            .miloSidebarScrollViewport()
         }
     }
 

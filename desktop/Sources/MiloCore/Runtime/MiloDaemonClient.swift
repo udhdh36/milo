@@ -4565,6 +4565,30 @@ public final class MiloDaemonClient: @unchecked Sendable {
         return comp.url ?? baseURL
     }
 
+    private struct PairWSUpgradeParams: Encodable, Sendable {
+        let clientPubKey: String
+        let protocolName: String
+        let clientNonce: String
+        let binaryFrames: Bool
+        enum CodingKeys: String, CodingKey {
+            case clientPubKey
+            case protocolName = "protocol"
+            case clientNonce
+            case binaryFrames
+        }
+    }
+
+    private struct PairWSUpgradeResult: Decodable, Sendable {
+        let hostPubKey: String?
+        let serverId: String?
+        let protocolName: String?
+        let serverNonce: String?
+        enum CodingKeys: String, CodingKey {
+            case hostPubKey, serverId, serverNonce
+            case protocolName = "protocol"
+        }
+    }
+
     private func performTemporaryEncryptedPairRPC<P: Encodable & Sendable>(
         wsURL: URL,
         method: String,
@@ -4694,28 +4718,6 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 sendCounter = Self.wallClockSeededSendSeq()
                 relayCliPub32 = cliPubData
             } else {
-                struct UpgradeParams: Encodable, Sendable {
-                    let clientPubKey: String
-                    let protocolName: String
-                    let clientNonce: String
-                    let binaryFrames: Bool
-                    enum CodingKeys: String, CodingKey {
-                        case clientPubKey
-                        case protocolName = "protocol"
-                        case clientNonce
-                        case binaryFrames
-                    }
-                }
-                struct UpgradeResult: Decodable {
-                    let hostPubKey: String?
-                    let serverId: String?
-                    let protocolName: String?
-                    let serverNonce: String?
-                    enum CodingKeys: String, CodingKey {
-                        case hostPubKey, serverId, serverNonce
-                        case protocolName = "protocol"
-                    }
-                }
                 let idPriv = loadOrCreateClientIdentityKey()
                 let cliPubData = idPriv.publicKey.rawRepresentation
                 let cliPubB64 = cliPubData.base64EncodedString()
@@ -4727,7 +4729,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     OutgoingRPCRequest(
                         id: upgId,
                         method: "e2ee.upgrade",
-                        params: UpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce, binaryFrames: true)
+                        params: PairWSUpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce, binaryFrames: true)
                     )
                 )
                 guard let upgText = String(data: upgBytes, encoding: .utf8) else {
@@ -4742,7 +4744,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                       preCheck.id == upgId else {
                     return .securityFailure(L("目标电脑在加密握手完成前推送了未加密数据（Fail-Closed）", "Target computer pushed unencrypted frame before E2EE handshake (Fail-Closed)"))
                 }
-                guard let upgEnv = try? JSONDecoder().decode(TypedRPCEnvelope<UpgradeResult>.self, from: rawUpg),
+                guard let upgEnv = try? JSONDecoder().decode(TypedRPCEnvelope<PairWSUpgradeResult>.self, from: rawUpg),
                       upgEnv.ok == true,
                       let res = upgEnv.result else {
                     return .securityFailure(L("目标电脑未启用安全加密通道（Fail-Closed）", "Target computer rejected E2EE upgrade (Fail-Closed)"))
@@ -6377,3 +6379,5 @@ private final class MiloAttachmentDownloadDelegate: NSObject, URLSessionDownload
         }
     }
 }
+
+extension MiloDaemonClient.MiloRPCOutcome: Sendable where R: Sendable {}

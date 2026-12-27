@@ -86,229 +86,225 @@ public struct BotWorkspaceView: View {
         }
     }
 
-    @ViewBuilder
     private var botChatStage: some View {
         let conv = state.botConversations.first { $0.id == state.activeBotConversationId } ?? state.botConversations.first
         let currentScope = conv.map { botScopeKey($0) } ?? ""
 
+        return botChatStageWithPrimarySheets(conv: conv, currentScope: currentScope)
+            .sheet(item: $lightboxRequest) { req in
+                AttachmentLightboxSheet(attachments: req.attachments, initialIndex: req.initialIndex) {
+                    lightboxRequest = nil
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .sheet(item: $activeBrowserTakeover) { ctx in
+                ZStack {
+                    DesktopBrowserTakeoverSheet(
+                        store: store,
+                        context: ctx,
+                        onClose: { activeBrowserTakeover = nil },
+                        onResolve: { handoff in
+                            if !ctx.bubbleId.isEmpty {
+                                store.resolveBotTakeover(ctx.conversationId, bubbleId: ctx.bubbleId, handoffValue: handoff)
+                            }
+                            activeBrowserTakeover = nil
+                        }
+                    )
+                    ToastOverlayView(store: store)
+                }
+                .environment(\.miloPalette, palette)
+                .environment(\.miloLanguage, store.effectiveLanguage)
+                .miloSheetChrome()
+            }
+            .alert(
+                L("清空当前对话消息？", "Clear messages in this chat?"),
+                isPresented: $confirmClearMessages
+            ) {
+                Button(L("清空消息", "Clear Messages"), role: .destructive) {
+                    if let conv, store.clearBotConversationMessages(conv.id) {
+                        store.showToast(L("已清空当前对话消息", "Cleared messages in this chat"))
+                    }
+                }
+                Button(L("取消", "Cancel"), role: .cancel) {}
+            } message: {
+                Text(L("仅移除当前对话视图中的消息记录，该助手的 SOUL.md 人设与 MEMORY.md 长期记忆仍会完整保留。", "Removes messages from this chat view only. SOUL.md and MEMORY.md remain intact."))
+            }
+            .alert(
+                L("删除所选的 \(selectedBubbleIds.count) 条消息？", "Delete \(selectedBubbleIds.count) selected message\(selectedBubbleIds.count == 1 ? "" : "s")?"),
+                isPresented: $confirmDeleteMulti
+            ) {
+                Button(L("删除", "Delete"), role: .destructive) {
+                    if let conv {
+                        let cnt = store.deleteBotBubbles(conv.id, bubbleIds: Array(selectedBubbleIds))
+                        if cnt > 0 { store.showToast(L("已删除 \(cnt) 条消息", "Deleted \(cnt) message\(cnt == 1 ? "" : "s")")) }
+                    }
+                    selectedBubbleIds.removeAll()
+                    multiSelectMode = false
+                }
+                Button(L("取消", "Cancel"), role: .cancel) {}
+            } message: {
+                Text(L("删除后不可恢复，但助手记忆中的已保存要点不会丢失。", "Deleted messages cannot be recovered, though saved items in bot memory are kept."))
+            }
+    }
+
+    private func botChatStageWithPrimarySheets(conv: BotConversation?, currentScope: String) -> some View {
+        botChatStageWithLifecycle(conv: conv, currentScope: currentScope)
+            .sheet(isPresented: $showNewTopicSheet) {
+                if let conv {
+                    ZStack {
+                        botNewTopicSheet(conv: conv)
+                        ToastOverlayView(store: store)
+                    }
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
+                    .miloSheetChrome()
+                }
+            }
+            .sheet(isPresented: $showQueueSheet) {
+                if let conv {
+                    ZStack {
+                        queueManagementSheet(conv: conv)
+                        ToastOverlayView(store: store)
+                    }
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
+                    .miloSheetChrome()
+                }
+            }
+            .sheet(isPresented: $showForwardSheet) {
+                if let conv {
+                    ZStack {
+                        forwardBubblesSheet(conv: conv)
+                        ToastOverlayView(store: store)
+                    }
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
+                    .miloSheetChrome()
+                }
+            }
+            .sheet(isPresented: Binding(get: { renamingBucket != nil }, set: { if !$0 { renamingBucket = nil } })) {
+                if let conv, let bucket = renamingBucket {
+                    ZStack {
+                        renameBucketSheet(conv: conv, bucket: bucket)
+                        ToastOverlayView(store: store)
+                    }
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
+                    .miloSheetChrome()
+                }
+            }
+            .sheet(isPresented: Binding(get: { viewingForwardRecord != nil }, set: { if !$0 { viewingForwardRecord = nil } })) {
+                if let record = viewingForwardRecord {
+                    ZStack {
+                        forwardRecordDetailSheet(record: record)
+                        ToastOverlayView(store: store)
+                    }
+                    .environment(\.miloPalette, palette)
+                    .environment(\.miloLanguage, store.effectiveLanguage)
+                    .miloSheetChrome()
+                }
+            }
+    }
+
+    private func botChatStageWithLifecycle(conv: BotConversation?, currentScope: String) -> some View {
+        let activeStreamUTF8Count: Int = {
+            guard let conv else { return 0 }
+            return store.activeBotMessages(conv).last(where: { !$0.isContextResetMarker })?.text.utf8.count ?? 0
+        }()
+
+        return botChatStageBase(conv: conv, currentScope: currentScope)
+            .onAppear {
+                if let conv {
+                    let scopeKey = botScopeKey(conv)
+                    lastObservedRunState = conv.runState
+                    attachments = store.currentBotScopeAttachments(scopeKey: scopeKey)
+                    if conv.kind != .GROUP && conv.runState == .IDLE {
+                        fireHeaderAvatarBurst(.winkGreet, durationSec: 1.35)
+                    }
+                }
+            }
+            .onChange(of: conv?.liveAction) { _, newAction in
+                if let act = BotAvatarAction.fromWireKey(newAction) {
+                    lastObservedLiveAction = act
+                }
+            }
+            .onChange(of: conv?.liveEye) { _, newEye in
+                if let eye = BotAvatarEyeStyle.fromWireKey(newEye) {
+                    lastObservedLiveEye = eye
+                }
+            }
+            .onChange(of: activeStreamUTF8Count) { _, _ in
+                guard let conv, conv.runState == .RUNNING,
+                      let last = store.activeBotMessages(conv).last(where: { !$0.isContextResetMarker }),
+                      !last.isFromUser, last.deliveryStatus == .REPLYING else { return }
+                let txt = last.text
+                let utf8Count = txt.utf8.count
+                if lastStreamedBubbleId != last.id {
+                    lastStreamedBubbleId = last.id
+                    lastStreamedTextUTF8Len = utf8Count
+                } else if utf8Count > lastStreamedTextUTF8Len {
+                    let delta = utf8Count - lastStreamedTextUTF8Len
+                    let utf8 = txt.utf8
+                    let rawStart = utf8.index(utf8.endIndex, offsetBy: -delta, limitedBy: utf8.startIndex) ?? utf8.startIndex
+                    let alignedStart = rawStart.samePosition(in: txt) ?? txt.startIndex
+                    let added = txt[alignedStart...]
+                    lastStreamedTextUTF8Len = utf8Count
+                    if let cue = added.last(where: { $0 == "?" || $0 == "？" || $0 == "!" || $0 == "！" || $0 == "…" }) {
+                        headerPunctSeq &+= 1
+                        headerPunctuationPulse = BotAvatarPunctuationPulse(id: headerPunctSeq, char: cue)
+                    }
+                }
+            }
+            .onChange(of: conv?.runState) { oldState, newState in
+                guard let newState else { return }
+                let prev = oldState ?? lastObservedRunState
+                lastObservedRunState = newState
+                if prev == .RUNNING && newState == .IDLE && conv?.kind != .GROUP {
+                    let lastMsg = conv.flatMap { store.activeBotMessages($0).last(where: { !$0.isContextResetMarker }) }
+                    let failedOrInterrupted = lastMsg != nil && !(lastMsg!.isFromUser) &&
+                        (lastMsg?.deliveryStatus == .FAILED || lastMsg?.deliveryStatus == .INTERRUPTED)
+                    let afterglow = BotAvatarMotionEngine.resolveCompletionAfterglow(
+                        lastAction: lastObservedLiveAction,
+                        lastEye: lastObservedLiveEye,
+                        failedOrInterrupted: failedOrInterrupted
+                    )
+                    fireHeaderAvatarBurst(afterglow.action, durationSec: 2.0, eyeOverride: afterglow.eye)
+                    lastObservedLiveAction = nil
+                    lastObservedLiveEye = nil
+                    lastStreamedBubbleId = nil
+                    lastStreamedTextUTF8Len = 0
+                }
+            }
+            .onChange(of: currentScope) { oldScope, newScope in
+                if !oldScope.isEmpty {
+                    store.setBotScopeAttachments(attachments, scopeKey: oldScope)
+                }
+                attachments = newScope.isEmpty ? [] : store.currentBotScopeAttachments(scopeKey: newScope)
+                showMorePopover = false
+                showDiscussionModePopover = false
+                showMiniProgramPopover = false
+                replyQuote = nil
+                multiSelectMode = false
+                selectedBubbleIds.removeAll()
+                editingQueuedId = nil
+                activeJumpBubbleId = nil
+            }
+            .onDisappear {
+                if let conv {
+                    let scopeKey = botScopeKey(conv)
+                    store.setBotScopeAttachments(attachments, scopeKey: scopeKey)
+                }
+            }
+    }
+
+    private func botChatStageBase(conv: BotConversation?, currentScope: String) -> some View {
         VStack(spacing: 0) {
             if let conv {
-                let primaryBot = store.botById(conv.botId)
-                let members = conv.memberBotIds.compactMap { store.botById($0) }
-                let host = store.hostById(conv.hostId)
-                let messages = store.activeBotMessages(conv)
-                let modelConfig = store.currentBotConversationModelConfig(conv.id)
-
-                botTopBar(conv: conv, primaryBot: primaryBot, members: members)
-
-                if conv.kind == .GROUP || !conv.sideChats.isEmpty {
-                    botTopicOrSideBar(conv: conv)
-                }
-
-                let convId = conv.id
-                let convBotId = conv.botId
-                BotMessageFeedView(
-                    palette: palette,
-                    convId: convId,
-                    convKind: conv.kind,
-                    convTitle: conv.title,
-                    convBotId: convBotId,
-                    convMemberBotIds: conv.memberBotIds,
-                    convActiveSideChatId: conv.activeSideChatId,
-                    convRunState: conv.runState,
-                    scopeKey: botScopeKey(conv),
-                    messages: messages,
-                    bots: state.bots,
-                    miniPrograms: state.miniPrograms,
-                    activeJumpBubbleId: activeJumpBubbleId,
-                    pendingJump: state.pendingBotJumpBubbleId,
-                    multiSelectMode: multiSelectMode,
-                    selectedBubbleIds: selectedBubbleIds,
-                    codeWordWrap: state.codeWordWrap,
-                    fontScale: state.chatFontScale,
-                    languageRaw: MiloL10n.current.rawValue,
-                    scrollToBottomTrigger: botSendScrollTrigger &+ store.botEntryScrollSeq,
-                    jumpRequest: botJumpRequest,
-                    onToggleSelect: { bubbleId in
-                        if selectedBubbleIds.contains(bubbleId) { selectedBubbleIds.remove(bubbleId) }
-                        else { selectedBubbleIds.insert(bubbleId) }
-                    },
-                    onOpenProfile: { botId in
-                        store.openBotProfile(botId)
-                    },
-                    onCopyText: { bubble in
-                        copyToClipboard(store.botBubblePlainText(bubble), toast: L("已复制到剪贴板", "Copied to clipboard"))
-                    },
-                    onCopyCode: { snippet in
-                        copyToClipboard(snippet, toast: L("已复制代码", "Code copied"))
-                    },
-                    onReplyQuote: { bubble, senderName in
-                        replyQuote = BotReplyQuote(
-                            bubbleId: bubble.id,
-                            senderName: senderName,
-                            excerpt: String(store.botBubblePlainText(bubble).prefix(56))
-                        )
-                        botComposerFocusTrigger += 1
-                    },
-                    onJumpToBubble: { targetId in
-                        triggerBotJump(to: targetId)
-                    },
-                    onForwardSingle: { bubbleId in
-                        selectedBubbleIds = [bubbleId]
-                        forwardTargets = []
-                        forwardNote = ""
-                        forwardMerged = false
-                        showForwardSheet = true
-                    },
-                    onDistillToMemory: { rawText in
-                        if store.distillSideChatBubbleToMemory(convBotId, rawText: rawText) {
-                            store.showToast(L("已写入该 Bot 的 MEMORY.md", "Saved to this bot's MEMORY.md"))
-                        } else {
-                            store.showToast(L("该条记忆已存在", "Memory item already exists"))
-                        }
-                    },
-                    onEnterMultiSelect: { bubbleId in
-                        multiSelectMode = true
-                        selectedBubbleIds = [bubbleId]
-                    },
-                    onDeleteBubble: { bubbleId in
-                        _ = store.deleteBotBubbles(convId, bubbleIds: [bubbleId])
-                        store.showToast(L("已删除该条消息", "Deleted message"))
-                    },
-                    onResendFailed: { bubbleId in
-                        store.resendFailedBotBubble(convId, bubbleId: bubbleId)
-                    },
-                    onRetryReply: { bubbleId in
-                        store.retryBotReply(convId, bubbleId: bubbleId)
-                    },
-                    onToggleProcess: { bubbleId in
-                        store.toggleProcessExpanded(convId, bubbleId: bubbleId)
-                    },
-                    onToggleReaction: { bubble, emoji in
-                        let alreadyUserReacted = bubble.reactions.contains { $0.isFromUser && $0.emoji == emoji }
-                        store.toggleBotBubbleReaction(convId, bubbleId: bubble.id, emoji: emoji)
-                        if !alreadyUserReacted && !bubble.isFromUser && ["👍", "❤️", "🔥"].contains(emoji) {
-                            fireHeaderAvatarBurst(emoji == "❤️" ? .loveSwoon : .giggleShiver, durationSec: 1.85)
-                        }
-                    },
-                    onResolveApproval: { bubbleId, approve in
-                        store.resolveBotApproval(convId, bubbleId: bubbleId, approve: approve)
-                    },
-                    onAnswerQuestion: { bubbleId, opt in
-                        store.answerBotQuestion(convId, bubbleId: bubbleId, option: opt)
-                    },
-                    onResolveTakeover: { bubbleId in
-                        store.resolveBotTakeover(convId, bubbleId: bubbleId)
-                    },
-                    onDismissTakeover: { bubbleId in
-                        store.dismissBotTakeover(convId, bubbleId: bubbleId)
-                    },
-                    onOpenBrowserTakeover: { bubbleId, senderName, tk in
-                        let sid = (tk.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-                            ?? (convBotId.isEmpty ? convId : convBotId)
-                        activeBrowserTakeover = DesktopBrowserTakeoverContext(
-                            id: "\(bubbleId)_\(sid)",
-                            conversationId: convId,
-                            bubbleId: bubbleId,
-                            sessionId: sid,
-                            botName: senderName,
-                            title: tk.title,
-                            initialUrl: tk.pageUrl ?? "",
-                            previewBase64: tk.previewBase64
-                        )
-                    },
-                    onQuoteDiffFollowUp: { bubbleId, senderName, diff in
-                        let firstFile = diff.files.first?.path ?? L("改动", "changes")
-                        replyQuote = BotReplyQuote(
-                            bubbleId: bubbleId,
-                            senderName: senderName,
-                            excerpt: "\(diff.summary) (\(firstFile))"
-                        )
-                        botComposerFocusTrigger += 1
-                    },
-                    onQuoteDiffFile: { bubbleId, senderName, file in
-                        replyQuote = BotReplyQuote(
-                            bubbleId: bubbleId,
-                            senderName: senderName,
-                            excerpt: L("文件 \(file.path) (+\(file.additions)/-\(file.deletions))", "File \(file.path) (+\(file.additions)/-\(file.deletions))")
-                        )
-                        botComposerFocusTrigger += 1
-                    },
-                    onOpenAttachment: { bubbleAttachments, att in
-                        let siblings = bubbleAttachments.isEmpty ? [att] : bubbleAttachments
-                        let idx = siblings.firstIndex(where: { $0.id == att.id }) ?? 0
-                        lightboxRequest = AttachmentLightboxRequest(attachments: siblings, initialIndex: idx)
-                    },
-                    onOpenMiniProgram: { mp in
-                        store.openMiniProgram(mp)
-                    },
-                    onOpenForwardRecord: { fw in
-                        viewingForwardRecord = fw
-                    },
-                    onPickQuickPrompt: { prompt in
-                        quickPromptInjectText = prompt
-                        quickPromptInjectSeq &+= 1
-                        botComposerFocusTrigger &+= 1
-                    },
-                    onHandlePendingJump: { jumpId, asyncClear in
-                        triggerBotJump(to: jumpId)
-                        if asyncClear {
-                            DispatchQueue.main.async {
-                                store.clearPendingBotJump()
-                            }
-                        } else {
-                            store.clearPendingBotJump()
-                        }
-                    }
-                )
-                .equatable()
-
-                if multiSelectMode {
-                    botMultiSelectBar(conv: conv)
-                } else {
-                    BotComposerDockView(
-                        store: store,
-                        conv: conv,
-                        primaryBot: primaryBot,
-                        members: members,
-                        host: host,
-                        modelConfig: modelConfig,
-                        replyQuote: $replyQuote,
-                        attachments: $attachments,
-                        externalFocusTrigger: botComposerFocusTrigger,
-                        quickPromptInjectSeq: quickPromptInjectSeq,
-                        quickPromptInjectText: quickPromptInjectText,
-                        onRequestNewTopic: {
-                            newTopicTitle = ""
-                            newTopicSoul = ""
-                            showNewTopicSheet = true
-                        },
-                        onRequestShowQueue: { showQueueSheet = true },
-                        onRequestShowMiniProgram: { showMiniProgramPopover = true },
-                        onOpenLightbox: { req in lightboxRequest = req },
-                        onSentMessage: { botSendScrollTrigger += 1 }
-                    )
-                }
+                botActiveConversationBody(conv: conv)
             } else {
-                Spacer()
-                VStack(spacing: 14) {
-                    MiloIconView(.BOT, size: 36)
-                        .foregroundStyle(palette.textMuted)
-                    Text(L("暂无对话", "No Bot Chats"))
-                        .font(.system(size: MiloTypography.lg, weight: .semibold))
-                        .foregroundStyle(palette.textPrimary)
-                    HStack(spacing: 10) {
-                        MiloPillButton(title: L("新建助手", "New Bot"), icon: .PLUS, isActive: true) {
-                            store.openCreateBotPage()
-                        }
-                        MiloPillButton(title: L("新建群聊", "New Group"), icon: .USERS) {
-                            store.openCreateGroupPage()
-                        }
-                    }
-                    .padding(.top, 4)
-                }
-                .padding(28)
-                Spacer()
+                botEmptyConversationPlaceholder
             }
         }
         .background(palette.bgChat)
@@ -325,199 +321,233 @@ public struct BotWorkspaceView: View {
             guard conv != nil, !currentScope.isEmpty else { return false }
             return handleDroppedBotFiles(providers, targetScopeKey: currentScope)
         }
-        .onAppear {
-            if let conv {
-                let scopeKey = botScopeKey(conv)
-                lastObservedRunState = conv.runState
-                attachments = store.currentBotScopeAttachments(scopeKey: scopeKey)
-                if conv.kind != .GROUP && conv.runState == .IDLE {
-                    fireHeaderAvatarBurst(.winkGreet, durationSec: 1.35)
-                }
-            }
+    }
+
+    @ViewBuilder
+    private func botActiveConversationBody(conv: BotConversation) -> some View {
+        let primaryBot = store.botById(conv.botId)
+        let members = conv.memberBotIds.compactMap { store.botById($0) }
+        let host = store.hostById(conv.hostId)
+        let messages = store.activeBotMessages(conv)
+        let modelConfig = store.currentBotConversationModelConfig(conv.id)
+
+        botTopBar(conv: conv, primaryBot: primaryBot, members: members)
+
+        if conv.kind == .GROUP || !conv.sideChats.isEmpty {
+            botTopicOrSideBar(conv: conv)
         }
-        .onChange(of: conv?.liveAction) { _, newAction in
-            if let act = BotAvatarAction.fromWireKey(newAction) {
-                lastObservedLiveAction = act
-            }
+
+        botMessageFeedSection(conv: conv, messages: messages)
+
+        if multiSelectMode {
+            botMultiSelectBar(conv: conv)
+        } else {
+            BotComposerDockView(
+                store: store,
+                conv: conv,
+                primaryBot: primaryBot,
+                members: members,
+                host: host,
+                modelConfig: modelConfig,
+                replyQuote: $replyQuote,
+                attachments: $attachments,
+                externalFocusTrigger: botComposerFocusTrigger,
+                quickPromptInjectSeq: quickPromptInjectSeq,
+                quickPromptInjectText: quickPromptInjectText,
+                onRequestNewTopic: {
+                    newTopicTitle = ""
+                    newTopicSoul = ""
+                    showNewTopicSheet = true
+                },
+                onRequestShowQueue: { showQueueSheet = true },
+                onRequestShowMiniProgram: { showMiniProgramPopover = true },
+                onOpenLightbox: { req in lightboxRequest = req },
+                onSentMessage: { botSendScrollTrigger += 1 }
+            )
         }
-        .onChange(of: conv?.liveEye) { _, newEye in
-            if let eye = BotAvatarEyeStyle.fromWireKey(newEye) {
-                lastObservedLiveEye = eye
-            }
-        }
-        .onChange(of: conv.flatMap { store.activeBotMessages($0).last(where: { !$0.isContextResetMarker }) }?.text.utf8.count ?? 0) { _, _ in
-            guard let conv, conv.runState == .RUNNING,
-                  let last = store.activeBotMessages(conv).last(where: { !$0.isContextResetMarker }),
-                  !last.isFromUser, last.deliveryStatus == .REPLYING else { return }
-            let txt = last.text
-            let utf8Count = txt.utf8.count
-            if lastStreamedBubbleId != last.id {
-                lastStreamedBubbleId = last.id
-                lastStreamedTextUTF8Len = utf8Count
-            } else if utf8Count > lastStreamedTextUTF8Len {
-                let delta = utf8Count - lastStreamedTextUTF8Len
-                let utf8 = txt.utf8
-                let rawStart = utf8.index(utf8.endIndex, offsetBy: -delta, limitedBy: utf8.startIndex) ?? utf8.startIndex
-                let alignedStart = rawStart.samePosition(in: txt) ?? txt.startIndex
-                let added = txt[alignedStart...]
-                lastStreamedTextUTF8Len = utf8Count
-                if let cue = added.last(where: { $0 == "?" || $0 == "？" || $0 == "!" || $0 == "！" || $0 == "…" }) {
-                    headerPunctSeq &+= 1
-                    headerPunctuationPulse = BotAvatarPunctuationPulse(id: headerPunctSeq, char: cue)
-                }
-            }
-        }
-        .onChange(of: conv?.runState) { oldState, newState in
-            guard let newState else { return }
-            let prev = oldState ?? lastObservedRunState
-            lastObservedRunState = newState
-            if prev == .RUNNING && newState == .IDLE && conv?.kind != .GROUP {
-                let lastMsg = conv.flatMap { store.activeBotMessages($0).last(where: { !$0.isContextResetMarker }) }
-                let failedOrInterrupted = lastMsg != nil && !(lastMsg!.isFromUser) &&
-                    (lastMsg?.deliveryStatus == .FAILED || lastMsg?.deliveryStatus == .INTERRUPTED)
-                let afterglow = BotAvatarMotionEngine.resolveCompletionAfterglow(
-                    lastAction: lastObservedLiveAction,
-                    lastEye: lastObservedLiveEye,
-                    failedOrInterrupted: failedOrInterrupted
+    }
+
+    private func botMessageFeedSection(conv: BotConversation, messages: [BotChatBubble]) -> some View {
+        let convId = conv.id
+        let convBotId = conv.botId
+        return BotMessageFeedView(
+            palette: palette,
+            convId: convId,
+            convKind: conv.kind,
+            convTitle: conv.title,
+            convBotId: convBotId,
+            convMemberBotIds: conv.memberBotIds,
+            convActiveSideChatId: conv.activeSideChatId,
+            convRunState: conv.runState,
+            scopeKey: botScopeKey(conv),
+            messages: messages,
+            bots: state.bots,
+            miniPrograms: state.miniPrograms,
+            activeJumpBubbleId: activeJumpBubbleId,
+            pendingJump: state.pendingBotJumpBubbleId,
+            multiSelectMode: multiSelectMode,
+            selectedBubbleIds: selectedBubbleIds,
+            codeWordWrap: state.codeWordWrap,
+            fontScale: state.chatFontScale,
+            languageRaw: MiloL10n.current.rawValue,
+            scrollToBottomTrigger: botSendScrollTrigger &+ store.botEntryScrollSeq,
+            jumpRequest: botJumpRequest,
+            onToggleSelect: { bubbleId in
+                if selectedBubbleIds.contains(bubbleId) { selectedBubbleIds.remove(bubbleId) }
+                else { selectedBubbleIds.insert(bubbleId) }
+            },
+            onOpenProfile: { botId in
+                store.openBotProfile(botId)
+            },
+            onCopyText: { bubble in
+                copyToClipboard(store.botBubblePlainText(bubble), toast: L("已复制到剪贴板", "Copied to clipboard"))
+            },
+            onCopyCode: { snippet in
+                copyToClipboard(snippet, toast: L("已复制代码", "Code copied"))
+            },
+            onReplyQuote: { bubble, senderName in
+                replyQuote = BotReplyQuote(
+                    bubbleId: bubble.id,
+                    senderName: senderName,
+                    excerpt: String(store.botBubblePlainText(bubble).prefix(56))
                 )
-                fireHeaderAvatarBurst(afterglow.action, durationSec: 2.0, eyeOverride: afterglow.eye)
-                lastObservedLiveAction = nil
-                lastObservedLiveEye = nil
-                lastStreamedBubbleId = nil
-                lastStreamedTextUTF8Len = 0
-            }
-        }
-        .onChange(of: currentScope) { oldScope, newScope in
-            if !oldScope.isEmpty {
-                store.setBotScopeAttachments(attachments, scopeKey: oldScope)
-            }
-            attachments = newScope.isEmpty ? [] : store.currentBotScopeAttachments(scopeKey: newScope)
-            showMorePopover = false
-            showDiscussionModePopover = false
-            showMiniProgramPopover = false
-            replyQuote = nil
-            multiSelectMode = false
-            selectedBubbleIds.removeAll()
-            editingQueuedId = nil
-            activeJumpBubbleId = nil
-        }
-        .onDisappear {
-            if let conv {
-                let scopeKey = botScopeKey(conv)
-                store.setBotScopeAttachments(attachments, scopeKey: scopeKey)
-            }
-        }
-        .sheet(isPresented: $showNewTopicSheet) {
-            if let conv {
-                ZStack {
-                    botNewTopicSheet(conv: conv)
-                    ToastOverlayView(store: store)
+                botComposerFocusTrigger += 1
+            },
+            onJumpToBubble: { targetId in
+                triggerBotJump(to: targetId)
+            },
+            onForwardSingle: { bubbleId in
+                selectedBubbleIds = [bubbleId]
+                forwardTargets = []
+                forwardNote = ""
+                forwardMerged = false
+                showForwardSheet = true
+            },
+            onDistillToMemory: { rawText in
+                if store.distillSideChatBubbleToMemory(convBotId, rawText: rawText) {
+                    store.showToast(L("已写入该 Bot 的 MEMORY.md", "Saved to this bot's MEMORY.md"))
+                } else {
+                    store.showToast(L("该条记忆已存在", "Memory item already exists"))
                 }
-                .environment(\.miloPalette, palette)
-                .environment(\.miloLanguage, store.effectiveLanguage)
-                .miloSheetChrome()
-            }
-        }
-        .sheet(isPresented: $showQueueSheet) {
-            if let conv {
-                ZStack {
-                    queueManagementSheet(conv: conv)
-                    ToastOverlayView(store: store)
+            },
+            onEnterMultiSelect: { bubbleId in
+                multiSelectMode = true
+                selectedBubbleIds = [bubbleId]
+            },
+            onDeleteBubble: { bubbleId in
+                _ = store.deleteBotBubbles(convId, bubbleIds: [bubbleId])
+                store.showToast(L("已删除该条消息", "Deleted message"))
+            },
+            onResendFailed: { bubbleId in
+                store.resendFailedBotBubble(convId, bubbleId: bubbleId)
+            },
+            onRetryReply: { bubbleId in
+                store.retryBotReply(convId, bubbleId: bubbleId)
+            },
+            onToggleProcess: { bubbleId in
+                store.toggleProcessExpanded(convId, bubbleId: bubbleId)
+            },
+            onToggleReaction: { bubble, emoji in
+                let alreadyUserReacted = bubble.reactions.contains { $0.isFromUser && $0.emoji == emoji }
+                store.toggleBotBubbleReaction(convId, bubbleId: bubble.id, emoji: emoji)
+                if !alreadyUserReacted && !bubble.isFromUser && ["👍", "❤️", "🔥"].contains(emoji) {
+                    fireHeaderAvatarBurst(emoji == "❤️" ? .loveSwoon : .giggleShiver, durationSec: 1.85)
                 }
-                .environment(\.miloPalette, palette)
-                .environment(\.miloLanguage, store.effectiveLanguage)
-                .miloSheetChrome()
-            }
-        }
-        .sheet(isPresented: $showForwardSheet) {
-            if let conv {
-                ZStack {
-                    forwardBubblesSheet(conv: conv)
-                    ToastOverlayView(store: store)
-                }
-                .environment(\.miloPalette, palette)
-                .environment(\.miloLanguage, store.effectiveLanguage)
-                .miloSheetChrome()
-            }
-        }
-        .sheet(isPresented: Binding(get: { renamingBucket != nil }, set: { if !$0 { renamingBucket = nil } })) {
-            if let conv, let bucket = renamingBucket {
-                ZStack {
-                    renameBucketSheet(conv: conv, bucket: bucket)
-                    ToastOverlayView(store: store)
-                }
-                .environment(\.miloPalette, palette)
-                .environment(\.miloLanguage, store.effectiveLanguage)
-                .miloSheetChrome()
-            }
-        }
-        .sheet(isPresented: Binding(get: { viewingForwardRecord != nil }, set: { if !$0 { viewingForwardRecord = nil } })) {
-            if let record = viewingForwardRecord {
-                ZStack {
-                    forwardRecordDetailSheet(record: record)
-                    ToastOverlayView(store: store)
-                }
-                .environment(\.miloPalette, palette)
-                .environment(\.miloLanguage, store.effectiveLanguage)
-                .miloSheetChrome()
-            }
-        }
-        .sheet(item: $lightboxRequest) { req in
-            AttachmentLightboxSheet(attachments: req.attachments, initialIndex: req.initialIndex) {
-                lightboxRequest = nil
-            }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
-        }
-        .sheet(item: $activeBrowserTakeover) { ctx in
-            ZStack {
-                DesktopBrowserTakeoverSheet(
-                    store: store,
-                    context: ctx,
-                    onClose: { activeBrowserTakeover = nil },
-                    onResolve: { handoff in
-                        if !ctx.bubbleId.isEmpty {
-                            store.resolveBotTakeover(ctx.conversationId, bubbleId: ctx.bubbleId, handoffValue: handoff)
-                        }
-                        activeBrowserTakeover = nil
+            },
+            onResolveApproval: { bubbleId, approve in
+                store.resolveBotApproval(convId, bubbleId: bubbleId, approve: approve)
+            },
+            onAnswerQuestion: { bubbleId, opt in
+                store.answerBotQuestion(convId, bubbleId: bubbleId, option: opt)
+            },
+            onResolveTakeover: { bubbleId in
+                store.resolveBotTakeover(convId, bubbleId: bubbleId)
+            },
+            onDismissTakeover: { bubbleId in
+                store.dismissBotTakeover(convId, bubbleId: bubbleId)
+            },
+            onOpenBrowserTakeover: { bubbleId, senderName, tk in
+                let sid = (tk.sessionId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+                    ?? (convBotId.isEmpty ? convId : convBotId)
+                activeBrowserTakeover = DesktopBrowserTakeoverContext(
+                    id: "\(bubbleId)_\(sid)",
+                    conversationId: convId,
+                    bubbleId: bubbleId,
+                    sessionId: sid,
+                    botName: senderName,
+                    title: tk.title,
+                    initialUrl: tk.pageUrl ?? "",
+                    previewBase64: tk.previewBase64
+                )
+            },
+            onQuoteDiffFollowUp: { bubbleId, senderName, diff in
+                let firstFile = diff.files.first?.path ?? L("改动", "changes")
+                replyQuote = BotReplyQuote(
+                    bubbleId: bubbleId,
+                    senderName: senderName,
+                    excerpt: "\(diff.summary) (\(firstFile))"
+                )
+                botComposerFocusTrigger += 1
+            },
+            onQuoteDiffFile: { bubbleId, senderName, file in
+                replyQuote = BotReplyQuote(
+                    bubbleId: bubbleId,
+                    senderName: senderName,
+                    excerpt: L("文件 \(file.path) (+\(file.additions)/-\(file.deletions))", "File \(file.path) (+\(file.additions)/-\(file.deletions))")
+                )
+                botComposerFocusTrigger += 1
+            },
+            onOpenAttachment: { bubbleAttachments, att in
+                let siblings = bubbleAttachments.isEmpty ? [att] : bubbleAttachments
+                let idx = siblings.firstIndex(where: { $0.id == att.id }) ?? 0
+                lightboxRequest = AttachmentLightboxRequest(attachments: siblings, initialIndex: idx)
+            },
+            onOpenMiniProgram: { mp in
+                store.openMiniProgram(mp)
+            },
+            onOpenForwardRecord: { fw in
+                viewingForwardRecord = fw
+            },
+            onPickQuickPrompt: { prompt in
+                quickPromptInjectText = prompt
+                quickPromptInjectSeq &+= 1
+                botComposerFocusTrigger &+= 1
+            },
+            onHandlePendingJump: { jumpId, asyncClear in
+                triggerBotJump(to: jumpId)
+                if asyncClear {
+                    DispatchQueue.main.async {
+                        store.clearPendingBotJump()
                     }
-                )
-                ToastOverlayView(store: store)
-            }
-            .environment(\.miloPalette, palette)
-            .environment(\.miloLanguage, store.effectiveLanguage)
-            .miloSheetChrome()
-        }
-        .alert(
-            L("清空当前对话消息？", "Clear messages in this chat?"),
-            isPresented: $confirmClearMessages
-        ) {
-            Button(L("清空消息", "Clear Messages"), role: .destructive) {
-                if let conv, store.clearBotConversationMessages(conv.id) {
-                    store.showToast(L("已清空当前对话消息", "Cleared messages in this chat"))
+                } else {
+                    store.clearPendingBotJump()
                 }
             }
-            Button(L("取消", "Cancel"), role: .cancel) {}
-        } message: {
-            Text(L("仅移除当前对话视图中的消息记录，该助手的 SOUL.md 人设与 MEMORY.md 长期记忆仍会完整保留。", "Removes messages from this chat view only. SOUL.md and MEMORY.md remain intact."))
-        }
-        .alert(
-            L("删除所选的 \(selectedBubbleIds.count) 条消息？", "Delete \(selectedBubbleIds.count) selected message\(selectedBubbleIds.count == 1 ? "" : "s")?"),
-            isPresented: $confirmDeleteMulti
-        ) {
-            Button(L("删除", "Delete"), role: .destructive) {
-                if let conv {
-                    let cnt = store.deleteBotBubbles(conv.id, bubbleIds: Array(selectedBubbleIds))
-                    if cnt > 0 { store.showToast(L("已删除 \(cnt) 条消息", "Deleted \(cnt) message\(cnt == 1 ? "" : "s")")) }
+        )
+        .equatable()
+    }
+
+    @ViewBuilder
+    private var botEmptyConversationPlaceholder: some View {
+        Spacer()
+        VStack(spacing: 14) {
+            MiloIconView(.BOT, size: 36)
+                .foregroundStyle(palette.textMuted)
+            Text(L("暂无对话", "No Bot Chats"))
+                .font(.system(size: MiloTypography.lg, weight: .semibold))
+                .foregroundStyle(palette.textPrimary)
+            HStack(spacing: 10) {
+                MiloPillButton(title: L("新建助手", "New Bot"), icon: .PLUS, isActive: true) {
+                    store.openCreateBotPage()
                 }
-                selectedBubbleIds.removeAll()
-                multiSelectMode = false
+                MiloPillButton(title: L("新建群聊", "New Group"), icon: .USERS) {
+                    store.openCreateGroupPage()
+                }
             }
-            Button(L("取消", "Cancel"), role: .cancel) {}
-        } message: {
-            Text(L("删除后不可恢复，但助手记忆中的已保存要点不会丢失。", "Deleted messages cannot be recovered, though saved items in bot memory are kept."))
+            .padding(.top, 4)
         }
+        .padding(28)
+        Spacer()
     }
 
     private func botScopeKey(_ conv: BotConversation) -> String {
@@ -5023,25 +5053,27 @@ private struct DesktopBrowserTakeoverSheet: View {
 
     private func sendAttachOnce() {
         let sid = context.sessionId
+        let targetUrl = pageUrl.isEmpty ? context.initialUrl : pageUrl
         Task {
             switch await MiloDaemonClient.shared.attachBrowserTakeover(
                 sessionId: sid,
                 mode: "fullscreen",
-                url: pageUrl.isEmpty ? context.initialUrl : pageUrl,
+                url: targetUrl,
                 viewportMode: "MOBILE",
                 width: 390,
                 height: 780,
                 controlMode: "USER"
             ) {
             case .success(let st):
-                var initialImg: NSImage? = nil
-                if let b64 = st.frameBase64, !b64.isEmpty,
-                   let raw = Data(base64Encoded: b64, options: .ignoreUnknownCharacters) {
-                    initialImg = NSImage(data: raw)
-                }
+                let rawFrameData: Data? = {
+                    guard let b64 = st.frameBase64, !b64.isEmpty else { return nil }
+                    return Data(base64Encoded: b64, options: .ignoreUnknownCharacters)
+                }()
                 await MainActor.run {
                     statusBanner = nil
-                    if let initialImg { frameImage = initialImg }
+                    if let rawFrameData, let initialImg = NSImage(data: rawFrameData) {
+                        frameImage = initialImg
+                    }
                     viewportWidth = Double(max(st.viewportWidth, 320))
                     viewportHeight = Double(max(st.viewportHeight, 460))
                     if !st.pageUrl.isEmpty && st.pageUrl != "about:blank" && !st.pageUrl.lowercased().hasPrefix("data:text/html,") {
