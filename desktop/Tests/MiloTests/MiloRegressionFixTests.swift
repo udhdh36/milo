@@ -3180,7 +3180,7 @@ final class MiloRegressionFixTests: XCTestCase {
             fallbackModel: "Claude 4.6 Sonnet",
             effort: .HIGH,
             permission: .APPROVAL,
-            roleKind: .CHIEF_OF_STAFF,
+            roleKind: .DISPATCHER,
             workspacePath: "/tmp",
             runState: .IDLE,
             skills: [],
