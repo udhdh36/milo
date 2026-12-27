@@ -343,12 +343,12 @@ public final class AppStore {
             self.loadBotReadWatermarks()
             self.reconcileLoadedBotConversations()
             self.recentSearches = UserDefaults.standard.stringArray(forKey: Self.recentSearchesKey) ?? []
-            Task.detached(priority: .utility) { [weak self] in
-                let bytes = Self.computeLocalCacheBytes()
-                await MainActor.run {
-                    guard let self, self.state.localCacheBytes != bytes else { return }
-                    self.commit({ $0.localCacheBytes = bytes }, persist: false, syncBadge: false)
-                }
+            Task { [weak self] in
+                let bytes = await Task.detached(priority: .utility) {
+                    Self.computeLocalCacheBytes()
+                }.value
+                guard let self, self.state.localCacheBytes != bytes else { return }
+                self.commit({ $0.localCacheBytes = bytes }, persist: false, syncBadge: false)
             }
         }
         self.syncDerivedThemeAndLanguage()
@@ -9814,12 +9814,12 @@ public final class AppStore {
 
     public func refreshLocalCacheBytes() {
         guard !inMemory else { return }
-        Task.detached(priority: .utility) { [weak self] in
-            let bytes = Self.computeLocalCacheBytes()
-            await MainActor.run {
-                guard let self, bytes != self.state.localCacheBytes else { return }
-                self.commit({ $0.localCacheBytes = bytes }, persist: false, syncBadge: false)
-            }
+        Task { [weak self] in
+            let bytes = await Task.detached(priority: .utility) {
+                Self.computeLocalCacheBytes()
+            }.value
+            guard let self, bytes != self.state.localCacheBytes else { return }
+            self.commit({ $0.localCacheBytes = bytes }, persist: false, syncBadge: false)
         }
     }
 
@@ -9936,15 +9936,14 @@ public final class AppStore {
             activeConnectedURLString = explicitURL.absoluteString
             daemonClient.start(wsURL: explicitURL)
         } else {
-            Task.detached { [weak self] in
-                _ = await MiloDaemonSupervisor.shared.ensureRunning(port: 8787)
-                guard let self else { return }
+            Task { [weak self] in
+                _ = await Task.detached {
+                    await MiloDaemonSupervisor.shared.ensureRunning(port: 8787)
+                }.value
+                guard let self, self.selectedRemoteHostId == nil else { return }
                 let wsURL = MiloDaemonSupervisor.shared.baseWSURL(port: 8787)
-                await MainActor.run {
-                    guard self.selectedRemoteHostId == nil else { return }
-                    self.activeConnectedURLString = wsURL.absoluteString
-                    self.daemonClient.start(wsURL: wsURL)
-                }
+                self.activeConnectedURLString = wsURL.absoluteString
+                self.daemonClient.start(wsURL: wsURL)
             }
         }
     }
