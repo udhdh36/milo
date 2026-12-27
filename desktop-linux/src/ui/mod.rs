@@ -826,7 +826,14 @@ impl AppController {
                         st.connection_status = status_message;
                         st.safety_code = safety_code;
                         if let Some(hi) = host_info {
+                            if !st.host_info.server_id.is_empty()
+                                && !hi.server_id.is_empty()
+                                && st.host_info.server_id != hi.server_id
+                            {
+                                st.reset_transient_state_for_host_switch();
+                            }
                             st.host_info = hi;
+                            st.sync_active_remote_host_metadata();
                         }
                         (prev_conn, s_changed, h_changed, sc_changed)
                     };
@@ -1901,17 +1908,19 @@ impl AppController {
             }
             return;
         }
-        let allowed = match url::Url::parse(&normalized) {
-            Ok(parsed) => matches!(parsed.scheme(), "https" | "http" | "mailto"),
-            Err(_) => false,
-        };
-        if !allowed {
+        self.open_external_uri(&normalized);
+    }
+
+    pub fn open_external_uri(self: &Rc<Self>, uri: &str) {
+        let trimmed = uri.trim();
+        if !is_allowed_external_uri_scheme(trimmed) {
             self.show_toast(t(
                 "已拦截非安全外部链接协议",
                 "Blocked unsafe external link protocol",
             ));
             return;
         }
+        let normalized = trimmed.to_string();
         // Use GTK4 native UriLauncher; fall back to `xdg-open <uri>` WITHOUT `--`
         // (xdg-open rejects `--` as an invalid flag on Linux).
         let fallback_uri = normalized.clone();
@@ -1920,20 +1929,14 @@ impl AppController {
             Some(&self.window),
             gtk4::gio::Cancellable::NONE,
             move |res| {
-                if res.is_err() {
-                    if std::process::Command::new("xdg-open")
-                        .arg(&fallback_uri)
-                        .spawn()
-                        .is_err()
-                    {
-                        ctrl_err.copy_to_clipboard(
-                            &fallback_uri,
-                            t(
-                                "未能调起系统浏览器，已复制链接到剪贴板",
-                                "Could not open system browser; link copied to clipboard",
-                            ),
-                        );
-                    }
+                if res.is_err() && !spawn_xdg_open_reaped(&fallback_uri) {
+                    ctrl_err.copy_to_clipboard(
+                        &fallback_uri,
+                        t(
+                            "未能调起系统浏览器，已复制链接到剪贴板",
+                            "Could not open system browser; link copied to clipboard",
+                        ),
+                    );
                 }
             },
         );
@@ -1980,18 +1983,12 @@ impl AppController {
             Some(&self.window),
             gtk4::gio::Cancellable::NONE,
             move |res| {
-                if res.is_err() {
-                    if std::process::Command::new("xdg-open")
-                        .arg(&path_fallback)
-                        .spawn()
-                        .is_err()
-                    {
-                        c_err.show_toast(&format!(
-                            "{}{}",
-                            t("无法打开文件：", "Failed to open file: "),
-                            path_fallback.display()
-                        ));
-                    }
+                if res.is_err() && !spawn_xdg_open_reaped(&path_fallback) {
+                    c_err.show_toast(&format!(
+                        "{}{}",
+                        t("无法打开文件：", "Failed to open file: "),
+                        path_fallback.display()
+                    ));
                 }
             },
         );
@@ -2006,18 +2003,12 @@ impl AppController {
             Some(&self.window),
             gtk4::gio::Cancellable::NONE,
             move |res| {
-                if res.is_err() {
-                    if std::process::Command::new("xdg-open")
-                        .arg(&fallback_dir)
-                        .spawn()
-                        .is_err()
-                    {
-                        c_err.show_toast(&format!(
-                            "{}{}",
-                            t("无法打开所在目录：", "Failed to open folder: "),
-                            fallback_dir.display()
-                        ));
-                    }
+                if res.is_err() && !spawn_xdg_open_reaped(&fallback_dir) {
+                    c_err.show_toast(&format!(
+                        "{}{}",
+                        t("无法打开所在目录：", "Failed to open folder: "),
+                        fallback_dir.display()
+                    ));
                 }
             },
         );
@@ -3217,16 +3208,10 @@ impl AppController {
     }
 
     pub fn flush_pending_bot_mark_reads(&self) {
-        let pending: Vec<BotMarkReadRequest> = {
-            let mut st = self.state.borrow_mut();
-            if !st.connected || st.pending_bot_mark_reads.is_empty() {
-                return;
-            }
-            st.pending_bot_mark_reads
-                .drain()
-                .map(|(_, req)| req)
-                .collect()
-        };
+        let pending = self
+            .state
+            .borrow_mut()
+            .take_pending_bot_mark_reads_for_current_host();
         for req in pending {
             self.send_bot_conv_mark_read(req);
         }
@@ -3291,9 +3276,7 @@ impl AppController {
             st.active_bot_conv_id = Some(conv_id.to_string());
             st.bot_view_mode = BotViewMode::Chat;
             let existing_wm_bubble = st
-                .bot_read_watermarks
-                .get(&st.watermark_storage_key(conv_id))
-                .or_else(|| st.bot_read_watermarks.get(conv_id))
+                .lookup_bot_read_watermark(conv_id)
                 .map(|w| w.last_read_bubble_id.clone())
                 .unwrap_or_default();
             let mut snapshot_for_wm: Option<(BotConversation, Option<String>, Option<String>)> =
@@ -4263,6 +4246,49 @@ pub fn attach_escape_to_close(win: &Window) {
     win.add_controller(key_ctrl);
 }
 
+pub fn is_valid_http_https_url(raw: &str) -> bool {
+    match url::Url::parse(raw.trim()) {
+        Ok(parsed) => {
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().map(|h| !h.is_empty()).unwrap_or(false)
+        }
+        Err(_) => false,
+    }
+}
+
+pub fn is_allowed_external_uri_scheme(raw: &str) -> bool {
+    match url::Url::parse(raw.trim()) {
+        Ok(parsed) => match parsed.scheme() {
+            "http" | "https" => parsed.host_str().map(|h| !h.is_empty()).unwrap_or(false),
+            "mailto" => !parsed.path().trim().is_empty(),
+            _ => false,
+        },
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn spawn_and_reap_child(mut cmd: std::process::Command) -> Option<u32> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            let pid = child.id();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Some(pid)
+        }
+        Err(_) => None,
+    }
+}
+
+fn spawn_xdg_open_reaped(target: impl AsRef<std::ffi::OsStr>) -> bool {
+    let mut cmd = std::process::Command::new("xdg-open");
+    cmd.arg(target);
+    spawn_and_reap_child(cmd).is_some()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4436,5 +4462,52 @@ mod tests {
             bot_src.contains("self.scrolled.set_kinetic_scrolling(false);\n        self.scrolled.set_kinetic_scrolling(true);"),
             "Bot scroll_to_bottom_soon must cancel active GTK4 kinetic deceleration so bottom jump outranks scrolling"
         );
+    }
+
+    #[test]
+    fn strict_external_uri_scheme_validation_blocks_prefix_smuggling() {
+        assert!(is_valid_http_https_url("https://login.tailscale.com/a/123"));
+        assert!(is_valid_http_https_url("http://127.0.0.1:8080/callback"));
+        assert!(is_allowed_external_uri_scheme("https://example.com"));
+        assert!(is_allowed_external_uri_scheme("mailto:support@milo.ai"));
+
+        // Prefix smuggling that previously bypassed `starts_with("http")` MUST be rejected!
+        for bad in [
+            "http-evil://payload",
+            "httpsx://payload",
+            "http:javascript:alert(1)",
+            "http://",
+            "javascript:alert(1)",
+            "file:///etc/passwd",
+            "data:text/html,<script>alert(1)</script>",
+            "mailto:",
+        ] {
+            assert!(!is_valid_http_https_url(bad), "Should reject web URL: {bad}");
+            assert!(!is_allowed_external_uri_scheme(bad), "Should reject external URI: {bad}");
+        }
+        assert!(!is_valid_http_https_url("mailto:support@milo.ai"));
+    }
+
+    #[test]
+    fn spawn_and_reap_child_prevents_defunct_zombie() {
+        let cmd = std::process::Command::new("true");
+        let pid = spawn_and_reap_child(cmd).expect("spawn `true`");
+        let stat_path = PathBuf::from(format!("/proc/{pid}/stat"));
+        let mut reaped = false;
+        for _ in 0..40 {
+            if !stat_path.exists() {
+                reaped = true;
+                break;
+            }
+            if let Ok(stat) = std::fs::read_to_string(&stat_path) {
+                // Ensure it doesn't sit permanently in 'Z' (zombie) state
+                if !stat.contains(") Z ") {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(reaped, "Reaper thread must wait() on exited child so /proc/{pid} disappears");
     }
 }

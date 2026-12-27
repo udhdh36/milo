@@ -59,7 +59,9 @@ type Engine struct {
 	routineMu          sync.Mutex
 	proactiveMu        sync.Mutex
 	browserMu          sync.Mutex
+	profileMu          sync.Mutex
 	sessionCancels     map[string]context.CancelFunc
+	asyncParentCancels map[string]map[string]context.CancelFunc
 	activeChatRuns     map[string]string
 	delegatedRuns      map[string]*delegatedRunState
 	wakeupBarriers     map[string]*wakeupBarrier
@@ -104,6 +106,7 @@ func New(st *store.Store) *Engine {
 	return &Engine{
 		store:                   st,
 		sessionCancels:          make(map[string]context.CancelFunc),
+		asyncParentCancels:      make(map[string]map[string]context.CancelFunc),
 		activeChatRuns:          make(map[string]string),
 		delegatedRuns:           make(map[string]*delegatedRunState),
 		wakeupBarriers:          make(map[string]*wakeupBarrier),
@@ -204,6 +207,14 @@ func (e *Engine) Stop() {
 	for _, fn := range e.sessionCancels {
 		fn()
 	}
+	for _, byRun := range e.asyncParentCancels {
+		for _, fn := range byRun {
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+	e.asyncParentCancels = make(map[string]map[string]context.CancelFunc)
 	for _, fn := range e.botCancels {
 		fn()
 	}
@@ -255,6 +266,129 @@ func (e *Engine) Stop() {
 	if e.store != nil {
 		e.store.FlushNow()
 	}
+}
+
+func (e *Engine) spawnBackground(fn func(ctx context.Context)) bool {
+	if fn == nil {
+		return false
+	}
+	e.mu.Lock()
+	if e.stopped {
+		e.mu.Unlock()
+		return false
+	}
+	bgCtx := e.engineCtx
+	if bgCtx == nil {
+		bgCtx = context.Background()
+	}
+	e.bgWG.Add(1)
+	e.mu.Unlock()
+	go func() {
+		defer e.bgWG.Done()
+		fn(bgCtx)
+	}()
+	return true
+}
+
+func (e *Engine) registerAsyncParentCancel(parentID, runID string, cancel context.CancelFunc) {
+	parentID = strings.TrimSpace(parentID)
+	runID = strings.TrimSpace(runID)
+	if parentID == "" || runID == "" || cancel == nil {
+		return
+	}
+	e.mu.Lock()
+	stopped := e.stopped
+	if !stopped {
+		if e.asyncParentCancels == nil {
+			e.asyncParentCancels = make(map[string]map[string]context.CancelFunc)
+		}
+		if e.asyncParentCancels[parentID] == nil {
+			e.asyncParentCancels[parentID] = make(map[string]context.CancelFunc)
+		}
+		e.asyncParentCancels[parentID][runID] = cancel
+	}
+	e.mu.Unlock()
+	if stopped {
+		cancel()
+	}
+}
+
+func (e *Engine) unregisterAsyncParentCancel(parentID, runID string) {
+	parentID = strings.TrimSpace(parentID)
+	runID = strings.TrimSpace(runID)
+	if parentID == "" || runID == "" {
+		return
+	}
+	e.mu.Lock()
+	if byRun := e.asyncParentCancels[parentID]; byRun != nil {
+		delete(byRun, runID)
+		if len(byRun) == 0 {
+			delete(e.asyncParentCancels, parentID)
+		}
+	}
+	e.mu.Unlock()
+}
+
+func (e *Engine) cancelAsyncParentRuns(parentID string) {
+	parentID = strings.TrimSpace(parentID)
+	if parentID == "" {
+		return
+	}
+	var cancels []context.CancelFunc
+	e.mu.Lock()
+	if byRun := e.asyncParentCancels[parentID]; byRun != nil {
+		for _, fn := range byRun {
+			if fn != nil {
+				cancels = append(cancels, fn)
+			}
+		}
+		delete(e.asyncParentCancels, parentID)
+	}
+	e.mu.Unlock()
+	for _, fn := range cancels {
+		fn()
+	}
+}
+
+func resolveRealOrParentPath(raw string) (string, bool) {
+	clean := strings.TrimSpace(raw)
+	if clean == "" {
+		return "", false
+	}
+	abs, err := filepath.Abs(clean)
+	if err != nil {
+		return "", false
+	}
+	if realP, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(realP), true
+	}
+	parent := filepath.Dir(abs)
+	if realParent, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Clean(filepath.Join(realParent, filepath.Base(abs))), true
+	}
+	return filepath.Clean(abs), true
+}
+
+func clampWorkdirWithinConfiguredRoot(workdirOverride, configuredRoot string) string {
+	overrideExpanded := gitops.ExpandHome(strings.TrimSpace(workdirOverride))
+	rootTrim := strings.TrimSpace(configuredRoot)
+	if rootTrim == "" {
+		return overrideExpanded
+	}
+	rootExpanded := gitops.ExpandHome(rootTrim)
+	if overrideExpanded == "" {
+		return rootExpanded
+	}
+	realRoot, okRoot := resolveRealOrParentPath(rootExpanded)
+	realOver, okOver := resolveRealOrParentPath(overrideExpanded)
+	if !okRoot || !okOver {
+		return rootExpanded
+	}
+	rel, err := filepath.Rel(realRoot, realOver)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return rootExpanded
+	}
+	return overrideExpanded
 }
 
 func strPtr(v string) *string { return &v }
@@ -1557,6 +1691,7 @@ func (e *Engine) CompactChat(ctx context.Context, sid string) (int, string) {
 
 func (e *Engine) StopChat(sessionID string) bool {
 	e.cancelBarriersForParent(sessionID)
+	e.cancelAsyncParentRuns(sessionID)
 	e.releaseFileClaimsForSubagent(sessionID)
 	e.mu.Lock()
 	cancel, ok := e.sessionCancels[sessionID]
@@ -1574,16 +1709,23 @@ func (e *Engine) StopChat(sessionID string) bool {
 		var stoppedChildren []proto.ChatSession
 		for i := range d.Sessions {
 			if d.Sessions[i].ID == sessionID {
-				if d.Sessions[i].IsRunning {
+				hadPendingApproval := false
+				for mi := range d.Sessions[i].Messages {
+					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, true)
+					if d.Sessions[i].Messages[mi].ApprovalCard != nil && d.Sessions[i].Messages[mi].ApprovalCard.Decision == "PENDING" {
+						cpCard := *d.Sessions[i].Messages[mi].ApprovalCard
+						cpCard.Decision = "REJECTED"
+						d.Sessions[i].Messages[mi].ApprovalCard = &cpCard
+						hadPendingApproval = true
+					}
+				}
+				if d.Sessions[i].IsRunning || hadPendingApproval {
 					d.Sessions[i].MessageSeq++
 				}
 				d.Sessions[i].IsRunning = false
 				d.Sessions[i].ActiveMessageID = nil
 				d.Sessions[i].UpdatedAt = "刚刚"
 				d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
-				for mi := range d.Sessions[i].Messages {
-					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, true)
-				}
 				if d.Sessions[i].ParentSessionID != nil && d.Sessions[i].SubagentStatus == "RUNNING" {
 					d.Sessions[i].SubagentStatus = "COMPLETED"
 					lbl := "已停止"
@@ -1600,6 +1742,11 @@ func (e *Engine) StopChat(sessionID string) bool {
 				d.Sessions[i].UpdatedAtMs = time.Now().UnixMilli()
 				for mi := range d.Sessions[i].Messages {
 					d.Sessions[i].Messages[mi].ProcessSteps = settleRunningSteps(d.Sessions[i].Messages[mi].ProcessSteps, true)
+					if d.Sessions[i].Messages[mi].ApprovalCard != nil && d.Sessions[i].Messages[mi].ApprovalCard.Decision == "PENDING" {
+						cpCard := *d.Sessions[i].Messages[mi].ApprovalCard
+						cpCard.Decision = "REJECTED"
+						d.Sessions[i].Messages[mi].ApprovalCard = &cpCard
+					}
 				}
 				d.Sessions[i].SubagentStatus = "COMPLETED"
 				lbl := "已停止"
@@ -4095,6 +4242,8 @@ func (e *Engine) ResolveBotToolContextWithAllowed(botID, convID, workdirOverride
 	wd := strings.TrimSpace(workdirOverride)
 	if wd == "" {
 		wd = botDefaultWD
+	} else if strings.TrimSpace(bot.WorkspacePath) != "" {
+		wd = clampWorkdirWithinConfiguredRoot(wd, botDefaultWD)
 	} else {
 		wd = gitops.ExpandHome(wd)
 	}
@@ -4510,7 +4659,7 @@ func (e *Engine) executeBotTurn(
 		modelPrompt = formatResumedCLIOutOfBandContext(turnPrompt, effectiveQuote, conv, rawScope, uID, bID, leadBot, botByID)
 	}
 	botMCP := e.miloBotMCPConfigWithScope(leadBot, conv, workdir, perm, bID, 0)
-	extMCP := e.externalMCPServersIfEnabled(snapNow.Plugins)
+	extMCP := e.externalMCPServersForPerm(snapNow.Plugins, perm, true)
 	var botAttsMu sync.Mutex
 	var botTurnAttachments []proto.Attachment
 	res := providers.RunTurn(ctx, providers.TurnRequest{
@@ -4837,7 +4986,10 @@ func (e *Engine) executeBotTurn(
 	}
 	// Async semantic LLM memory reflection into MEMORY.md + USER.md (never from Side Chats!)
 	if !inSideChat && !isBotScheduledPrompt(prompt) && leadBot.AutoUpdateMemory && e.isPluginEnabled(snapNow.Plugins, "pl_memory") && status == "REPLIED" && strings.TrimSpace(prompt) != "" {
-		go e.reflectBotTurn(leadBot.ID, prompt, finalText)
+		bIDForReflect, pForReflect, fForReflect := leadBot.ID, prompt, finalText
+		e.spawnBackground(func(_ context.Context) {
+			e.reflectBotTurn(bIDForReflect, pForReflect, fForReflect)
+		})
 	}
 
 	if shouldNotifyUnread {
@@ -5010,7 +5162,6 @@ func (e *Engine) executeGroupTurn(
 		}
 	}
 	turnPrompt := formatPromptWithReplyQuote(groupUserText, groupQuote, conv, scopedRawBubbles, botByID)
-	extMCP := e.externalMCPServersIfEnabled(snapNow.Plugins)
 	modelsSummary := formatCompactEnabledModelsSummary(e.ListOrchestratorModels())
 
 	var groupOutcomeMu sync.Mutex
@@ -5149,7 +5300,7 @@ func (e *Engine) executeGroupTurn(
 			Attachments:        attachments,
 			AllowFallback:      false,
 			MiloMCP:            e.miloBotMCPConfigWithScope(m, conv, workdir, perm, bid, 0),
-			ExternalMCPServers: extMCP,
+			ExternalMCPServers: e.externalMCPServersForPerm(snapNow.Plugins, perm, true),
 			CustomTools:        customTools,
 			ExecuteCustomTool: func(tctx context.Context, name, rawArgs string) (string, proto.BotProcessStep, bool) {
 				return e.ExecuteBotTool(tctx, toolCtx, name, rawArgs)
@@ -5382,7 +5533,10 @@ func (e *Engine) executeGroupTurn(
 			groupOutcomeMu.Unlock()
 		}
 		if status == "REPLIED" && m.AutoUpdateMemory && memEnabled {
-			go e.reflectBotTurn(m.ID, pText, cleanedOut)
+			mIDForReflect, pForReflect, outForReflect := m.ID, pText, cleanedOut
+			e.spawnBackground(func(_ context.Context) {
+				e.reflectBotTurn(mIDForReflect, pForReflect, outForReflect)
+			})
 		}
 		return cleanedOut
 	}
@@ -6440,12 +6594,17 @@ func (e *Engine) PublishAndAttachToChat(sessionID, messageID, workdirOverride, r
 	if sess.IsLocked || sess.IsArchived {
 		return proto.Attachment{}, fmt.Errorf("session not editable: %s", sid)
 	}
+	configuredRoot := strings.TrimSpace(sess.WorktreePath)
+	if configuredRoot == "" {
+		configuredRoot = strings.TrimSpace(projWorkdir)
+	}
 	workdir := strings.TrimSpace(workdirOverride)
 	if workdir == "" {
-		workdir = strings.TrimSpace(sess.WorktreePath)
-	}
-	if workdir == "" {
-		workdir = projWorkdir
+		workdir = configuredRoot
+	} else if configuredRoot != "" {
+		workdir = clampWorkdirWithinConfiguredRoot(workdir, configuredRoot)
+	} else {
+		workdir = gitops.ExpandHome(workdir)
 	}
 	targetMsgID := strings.TrimSpace(messageID)
 	if targetMsgID == "" {
@@ -7377,6 +7536,18 @@ const ChatApprovalTimeout = 10 * time.Minute
 // requestChatApproval shows a PENDING approval card on the assistant message and blocks until the
 // user approves/rejects it (chat.resolveApproval), the turn is stopped, or the request times out.
 func (e *Engine) requestChatApproval(ctx context.Context, sid, aID string, r providers.PermissionRequest) bool {
+	if strings.TrimSpace(sid) == "" || strings.TrimSpace(aID) == "" {
+		return false
+	}
+	releaseGate, ok := e.acquireApprovalGate(ctx, "chat:"+sid+":"+aID)
+	if !ok {
+		return false
+	}
+	defer releaseGate()
+	if ctx.Err() != nil {
+		return false
+	}
+
 	cardID := e.store.NextID("cappr")
 	key := "chat:" + cardID
 	ch := make(chan bool, 1)
@@ -7469,6 +7640,15 @@ func (e *Engine) setChatApprovalCard(sid, aID string, card proto.BotApprovalCard
 			}
 			for mi := range d.Sessions[i].Messages {
 				if d.Sessions[i].Messages[mi].ID == aID {
+					cur := d.Sessions[i].Messages[mi].ApprovalCard
+					if card.Decision != "PENDING" && cur != nil {
+						if cur.ID != card.ID {
+							return proto.DeltaPatch{}
+						}
+						if cur.Decision == card.Decision {
+							return proto.DeltaPatch{}
+						}
+					}
 					c := card
 					d.Sessions[i].Messages[mi].ApprovalCard = &c
 					d.Sessions[i].MessageSeq++

@@ -475,7 +475,9 @@ class LiveBrowserCanvasView(
         val startScale = zoomScale
         val startPanX = panX
         val startPanY = panY
-        if (abs(startScale - 1f) < 0.005f && abs(startPanX) < 0.5f && abs(startPanY) < 0.5f) {
+        if (!ValueAnimator.areAnimatorsEnabled() ||
+            (abs(startScale - 1f) < 0.005f && abs(startPanX) < 0.5f && abs(startPanY) < 0.5f)
+        ) {
             zoomScale = 1f
             panX = 0f
             panY = 0f
@@ -2597,6 +2599,7 @@ object LiveBrowserTakeoverSheet {
                 w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, WindowManager.LayoutParams.MATCH_PARENT)
                 DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, backdrop)
             }
+            com.nexusai.app.core.registerManagedDialog(context = context, dialog = stopDialog)
             stopDialog.show()
         }
 
@@ -2965,18 +2968,33 @@ object LiveBrowserTakeoverSheet {
                 }
             },
         )
-        dialog.setOnDismissListener {
+        fun cleanupFullscreenSession() {
             pendingAttachRunnable?.let { canvasView.removeCallbacks(it) }
             pendingResizeRunnable?.let { canvasView.removeCallbacks(it) }
             noticeHideRunnable?.let { noticeCard.removeCallbacks(it) }
-            hideSoftKeyboard(context, imeInput)
-            hideSoftKeyboard(context, urlInput)
             LiveBrowserManager.detach(subToken)
             subToken = null
             LiveBrowserManager.markFullscreenActive(sid, false)
-            if (bubbleId.isNotBlank()) LiveBrowserManager.touchBubbleInteraction(bubbleId)
-            onSheetDismissed?.invoke()
         }
+        root.addOnAttachStateChangeListener(
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) = Unit
+                override fun onViewDetachedFromWindow(v: View) {
+                    cleanupFullscreenSession()
+                }
+            },
+        )
+        com.nexusai.app.core.registerManagedDialog(
+            context = context,
+            dialog = dialog,
+            onDismiss = {
+                cleanupFullscreenSession()
+                hideSoftKeyboard(context, imeInput)
+                hideSoftKeyboard(context, urlInput)
+                if (bubbleId.isNotBlank()) LiveBrowserManager.touchBubbleInteraction(bubbleId)
+                onSheetDismissed?.invoke()
+            },
+        )
 
         if (!isReduceMotionEnabled(context)) {
             root.alpha = 0f
@@ -3174,6 +3192,7 @@ object LiveBrowserTakeoverSheet {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, backdrop)
         }
+        com.nexusai.app.core.registerManagedDialog(context = context, dialog = dialog)
         if (!isReduceMotionEnabled(context)) {
             sheet.alpha = 0f
             sheet.scaleX = 0.96f
@@ -3371,6 +3390,7 @@ object LiveBrowserTakeoverSheet {
             w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
             DisplayRefreshRateHelper.applyPeakRefreshRate(w, context, backdrop)
         }
+        com.nexusai.app.core.registerManagedDialog(context = context, dialog = dialog)
         if (!isReduceMotionEnabled(context)) {
             sheet.alpha = 0f
             sheet.scaleX = 0.96f
@@ -3395,7 +3415,7 @@ object LiveBrowserTakeoverSheet {
     }
 
     private fun openInLocalCustomTab(context: Context, url: String, toolbarColor: Int) {
-        val uri = runCatching { Uri.parse(url) }.getOrNull() ?: return
+        val uri = com.nexusai.app.core.parseSafeExternalHttpUri(url) ?: return
         runCatching {
             val intent = Intent(Intent.ACTION_VIEW, uri).apply {
                 val extras = android.os.Bundle().apply {

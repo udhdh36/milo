@@ -1067,13 +1067,20 @@ class SettingsView(context: Context) : FrameLayout(context) {
                             setPadding(dp(10f), dp(6f), dp(10f), dp(6f))
                             contentDescription = L("登录内置 Tailscale", "Sign in to built-in Tailscale")
                             setOnClickListener {
-                                runCatching {
-                                    context.startActivity(
-                                        Intent(Intent.ACTION_VIEW, Uri.parse(tsSt.authUrl)).apply {
-                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                        },
-                                    )
-                                }.onFailure {
+                                val safeUri = com.nexusai.app.core.parseSafeExternalHttpUri(tsSt.authUrl)
+                                val launched = if (safeUri != null) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Intent.ACTION_VIEW, safeUri).apply {
+                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            },
+                                        )
+                                        true
+                                    }.getOrDefault(false)
+                                } else {
+                                    false
+                                }
+                                if (!launched) {
                                     MonochromeDialog.showBuiltInTailscaleDialog(
                                         context = context,
                                         onConnectEndpoint = { ep -> connectOfferOrEndpoint(ep) },
@@ -3607,8 +3614,13 @@ class SettingsView(context: Context) : FrameLayout(context) {
                         message = L("宿主机已生成登录链接，可在浏览器打开完成授权，完成后返回点击刷新。", "Host generated a login link. Open in browser to authorize, then refresh."),
                         confirmLabel = L("打开登录页", "Open Link"),
                     ) {
+                        val safeUri = com.nexusai.app.core.parseSafeExternalHttpUri(res.authUrl)
+                        if (safeUri == null) {
+                            MiloToast.show(context, L("登录链接协议不受信任，已拦截", "Blocked untrusted login URL scheme"))
+                            return@showConfirmAction
+                        }
                         runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(res.authUrl)))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, safeUri))
                         }.onFailure {
                             MiloToast.show(context, L("无法打开浏览器", "Unable to open browser"))
                         }

@@ -1,6 +1,7 @@
 package com.nexusai.app
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -31,6 +32,7 @@ import com.nexusai.app.core.AttachmentMediaPreview
 import com.nexusai.app.core.ChoreographerSpringAnimator
 import com.nexusai.app.core.DisplayRefreshRateHelper
 import com.nexusai.app.core.L
+import com.nexusai.app.core.ManagedDialogRegistry
 import com.nexusai.app.core.MiloL10n
 import com.nexusai.app.core.MiloMotion
 import com.nexusai.app.core.NativePhysicsEngine
@@ -499,6 +501,20 @@ class MainActivity : AppCompatActivity() {
             applyBotInnerSettled()
         },
     )
+
+    private fun animateOrSnapSpring(
+        spring: ChoreographerSpringAnimator,
+        startPos: Float,
+        targetPos: Float,
+        enableLayers: (() -> Unit)? = null,
+    ) {
+        if (!ValueAnimator.areAnimatorsEnabled()) {
+            spring.animateTo(targetPos, targetPos)
+        } else {
+            enableLayers?.invoke()
+            spring.animateTo(startPos, targetPos)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         if (AppCompatDelegate.getDefaultNightMode() != AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM) {
@@ -1250,8 +1266,9 @@ class MainActivity : AppCompatActivity() {
                         PredictiveMode.OUTER_EXIT -> {
                             pushedWorkspaceView.isFrozenForExit = false
                             if (AppStore.isPushedWorkspaceDockActive()) {
-                                enableOuterStackLayers()
-                                outerStackSpring.animateTo(outerStackProgress * 1000f, 1000f)
+                                animateOrSnapSpring(outerStackSpring, outerStackProgress * 1000f, 1000f) {
+                                    enableOuterStackLayers()
+                                }
                             } else {
                                 outerStackSpring.stop()
                                 releaseOuterStackLayers()
@@ -1261,8 +1278,9 @@ class MainActivity : AppCompatActivity() {
                         PredictiveMode.PANEL_PREVIEW_EXIT -> {
                             panelPreviewWorkspaceView.isFrozenForExit = false
                             if (AppStore.activeDockId == AppStore.CORE_PANEL_ID && AppStore.previewFeatureTile != null) {
-                                enablePanelPreviewLayers()
-                                panelPreviewSpring.animateTo(panelPreviewProgress * 1000f, 1000f)
+                                animateOrSnapSpring(panelPreviewSpring, panelPreviewProgress * 1000f, 1000f) {
+                                    enablePanelPreviewLayers()
+                                }
                             } else {
                                 panelPreviewSpring.stop()
                                 releasePanelPreviewLayers()
@@ -1272,8 +1290,9 @@ class MainActivity : AppCompatActivity() {
                         PredictiveMode.BOT_INNER_POP -> {
                             botChatDetailView.isFrozenForExit = false
                             if (AppStore.isBotPushedActive) {
-                                enableBotInnerLayers()
-                                botInnerSpring.animateTo(botInnerDepth * 1000f, 1000f)
+                                animateOrSnapSpring(botInnerSpring, botInnerDepth * 1000f, 1000f) {
+                                    enableBotInnerLayers()
+                                }
                             } else {
                                 botInnerSpring.stop()
                                 releaseBotInnerLayers()
@@ -1285,8 +1304,9 @@ class MainActivity : AppCompatActivity() {
                         PredictiveMode.BOT_OUTER_EXIT -> {
                             botChatDetailView.isFrozenForExit = false
                             if (AppStore.isBotPushedActive) {
-                                enableBotOuterLayers()
-                                botOuterSpring.animateTo(botOuterProgress * 1000f, 1000f)
+                                animateOrSnapSpring(botOuterSpring, botOuterProgress * 1000f, 1000f) {
+                                    enableBotOuterLayers()
+                                }
                             } else {
                                 botOuterSpring.stop()
                                 releaseBotOuterLayers()
@@ -2311,9 +2331,10 @@ class MainActivity : AppCompatActivity() {
                 panelPreviewWorkspaceView.isFrozenForExit = false
                 panelPreviewWorkspaceView.bind("dock_${previewTile.targetId}", previewTile.targetId, previewTile.title, previewTile)
                 panelPreviewWorkspaceView.updateBottomAndImeInsets(navDockBottomPx = lastNavBottom, imeBottomPx = 0)
-                enablePanelPreviewLayers()
-                panelPreviewSpring.animateTo(startP * 1000f, 1000f)
                 applyPanelPreviewProgress(startP)
+                animateOrSnapSpring(panelPreviewSpring, startP * 1000f, 1000f) {
+                    enablePanelPreviewLayers()
+                }
             }
             wasPanelPreviewActive && previewTile != null -> {
                 panelPreviewWorkspaceView.isFrozenForExit = false
@@ -2337,9 +2358,10 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         1f
                     }
-                    enablePanelPreviewLayers()
-                    panelPreviewSpring.animateTo(startP * 1000f, 0f)
                     applyPanelPreviewProgress(startP)
+                    animateOrSnapSpring(panelPreviewSpring, startP * 1000f, 0f) {
+                        enablePanelPreviewLayers()
+                    }
                 } else {
                     panelPreviewSpring.stop()
                     releasePanelPreviewLayers()
@@ -2367,9 +2389,10 @@ class MainActivity : AppCompatActivity() {
                     pushedWorkspaceView.prepareForFreshEntry()
                 }
                 pushedWorkspaceView.render()
-                enableOuterStackLayers()
-                outerStackSpring.animateTo(startP * 1000f, 1000f)
                 applyOuterStackProgress(startP)
+                animateOrSnapSpring(outerStackSpring, startP * 1000f, 1000f) {
+                    enableOuterStackLayers()
+                }
             }
             wasPushedActive && nowPushedActive -> {
                 pushedWorkspaceView.isFrozenForExit = false
@@ -2390,9 +2413,10 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         1f
                     }
-                    enableOuterStackLayers()
-                    outerStackSpring.animateTo(startP * 1000f, 0f)
                     applyOuterStackProgress(startP)
+                    animateOrSnapSpring(outerStackSpring, startP * 1000f, 0f) {
+                        enableOuterStackLayers()
+                    }
                 } else {
                     outerStackSpring.stop()
                     releaseOuterStackLayers()
@@ -2443,8 +2467,9 @@ class MainActivity : AppCompatActivity() {
                 releaseBotInnerLayers()
                 applyBotInnerSettled()
                 applyBotOuterProgress(startP)
-                enableBotOuterLayers()
-                botOuterSpring.animateTo(startP * 1000f, 1000f)
+                animateOrSnapSpring(botOuterSpring, startP * 1000f, 1000f) {
+                    enableBotOuterLayers()
+                }
             }
             wasBotPushedActive && nowBotPushedActive -> {
                 if (!botOuterSpring.isRunning && predictiveMode != PredictiveMode.BOT_OUTER_EXIT) {
@@ -2467,8 +2492,9 @@ class MainActivity : AppCompatActivity() {
                         botPushedStage.bringChildToFront(overV)
                         val startD = if (botInnerSpring.isRunning) botInnerDepth else 0f
                         applyBotInnerProgress(startD)
-                        enableBotInnerLayers()
-                        botInnerSpring.animateTo(startD * 1000f, 1000f)
+                        animateOrSnapSpring(botInnerSpring, startD * 1000f, 1000f) {
+                            enableBotInnerLayers()
+                        }
                     }
                     isPop && underV != null && overV != null && underV !== overV -> {
                         if (overV === botChatDetailView) {
@@ -2487,8 +2513,9 @@ class MainActivity : AppCompatActivity() {
                             1f
                         }
                         applyBotInnerProgress(startD)
-                        enableBotInnerLayers()
-                        botInnerSpring.animateTo(startD * 1000f, 0f)
+                        animateOrSnapSpring(botInnerSpring, startD * 1000f, 0f) {
+                            enableBotInnerLayers()
+                        }
                     }
                     else -> {
                         if (!botInnerSpring.isRunning && predictiveMode != PredictiveMode.BOT_INNER_POP) {
@@ -2519,8 +2546,9 @@ class MainActivity : AppCompatActivity() {
                         1f
                     }
                     applyBotOuterProgress(startP)
-                    enableBotOuterLayers()
-                    botOuterSpring.animateTo(startP * 1000f, 0f)
+                    animateOrSnapSpring(botOuterSpring, startP * 1000f, 0f) {
+                        enableBotOuterLayers()
+                    }
                 } else {
                     botOuterSpring.stop()
                     releaseBotOuterLayers()
@@ -2716,13 +2744,18 @@ class MainActivity : AppCompatActivity() {
     override fun onStop() {
         wasStoppedInBackground = true
         com.nexusai.app.state.AppStore.setAppForeground(false)
+        com.nexusai.app.state.AppStore.flushPendingStreamingPersistence()
         com.nexusai.app.state.ChatPersistence.flushNow()
         com.nexusai.app.state.BotPersistence.flushNow()
         super.onStop()
     }
 
     override fun onDestroy() {
-        super.onDestroy()
+        ManagedDialogRegistry.dismissAllForActivity(this)
+        AnchoredPopover.dismissAllImmediate()
+        MonochromeDialog.dismissAllImmediate()
+        HostSwitchProgressOverlay.dismissImmediately()
+        MiloToast.dismissImmediately()
         if (::overlayRoot.isInitialized) {
             overlayRoot.removeCallbacks(imePrepareWatchdog)
             overlayRoot.removeCallbacks(imePostSettleReconcile)
@@ -2742,14 +2775,11 @@ class MainActivity : AppCompatActivity() {
             listOf<View>(rootChatTabView, botTabView, panelTabView, dockedChiefChatView, pinnedWorkspaceView)
                 .forEach(::resetDockTabViewTransform)
         }
-        AnchoredPopover.dismissAllImmediate()
-        MonochromeDialog.dismissAllImmediate()
-        HostSwitchProgressOverlay.dismissImmediately()
-        MiloToast.dismissImmediately()
         unsubscribeStore?.invoke()
         mediaCopyExecutor.shutdownNow()
         if (!com.nexusai.app.state.AppStore.keepBackgroundStreamAlive) {
             com.nexusai.app.runtime.MiloRemoteClient.disconnect()
         }
+        super.onDestroy()
     }
 }

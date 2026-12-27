@@ -194,20 +194,22 @@ object MobileDirectApiClient {
 
     fun loadConfig(context: Context, provider: String): ProviderUserConfig? {
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        val key = getKey(context, provider)
+        val outcome = readKeyOutcome(context, provider)
+        val key = (outcome as? MiloRemoteClient.SecretReadOutcome.Plain)?.value.orEmpty()
+        val hasPersistedKey = key.isNotBlank() || outcome is MiloRemoteClient.SecretReadOutcome.DecryptionFailed
         val base = prefs.getString("base_$provider", "") ?: ""
         val model = prefs.getString("model_$provider", "") ?: ""
         val custom = (prefs.getString("custom_$provider", "") ?: "")
             .split(",")
             .map { it.trim() }
             .filter { it.isNotEmpty() }
-        if (key.isBlank() && base.isBlank() && model.isBlank() && custom.isEmpty()) return null
+        if (!hasPersistedKey && base.isBlank() && model.isBlank() && custom.isEmpty()) return null
         return ProviderUserConfig(
             provider = provider,
             baseUrl = base,
             defaultModel = model,
             customModels = custom,
-            hasApiKey = key.isNotBlank(),
+            hasApiKey = hasPersistedKey,
         )
     }
 
@@ -327,23 +329,32 @@ object MobileDirectApiClient {
         )
     }
 
-    fun getKey(context: Context, provider: String): String {
-        decryptedKeyCache[provider]?.let { return it }
+    internal fun readKeyOutcome(context: Context, provider: String): MiloRemoteClient.SecretReadOutcome {
+        decryptedKeyCache[provider]?.let { cached ->
+            return if (cached.isEmpty()) MiloRemoteClient.SecretReadOutcome.Missing else MiloRemoteClient.SecretReadOutcome.Plain(cached)
+        }
         val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!prefs.contains("key_$provider")) {
+            decryptedKeyCache[provider] = ""
+            return MiloRemoteClient.SecretReadOutcome.Missing
+        }
         val stored = prefs.getString("key_$provider", null)
         if (stored == null) {
             decryptedKeyCache[provider] = ""
-            return ""
+            return MiloRemoteClient.SecretReadOutcome.Missing
         }
-        val plain = decryptSecret(stored) ?: return ""
+        val plain = decryptSecret(stored) ?: return MiloRemoteClient.SecretReadOutcome.DecryptionFailed
         decryptedKeyCache[provider] = plain
         if (!stored.startsWith(ENC_PREF_PREFIX) && plain.isNotBlank()) {
             encryptSecret(plain)?.takeIf { it.startsWith(ENC_PREF_PREFIX) }?.let { enc ->
                 prefs.edit().putString("key_$provider", enc).apply()
             }
         }
-        return plain
+        return MiloRemoteClient.SecretReadOutcome.Plain(plain)
     }
+
+    fun getKey(context: Context, provider: String): String =
+        (readKeyOutcome(context, provider) as? MiloRemoteClient.SecretReadOutcome.Plain)?.value.orEmpty()
 
     fun getBaseUrl(context: Context, provider: String): String {
         baseUrlCache[provider]?.let { return it }

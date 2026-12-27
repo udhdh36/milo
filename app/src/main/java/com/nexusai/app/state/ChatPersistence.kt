@@ -10,6 +10,7 @@ import com.nexusai.app.model.BotDiffFile
 import com.nexusai.app.model.BotProcessStep
 import com.nexusai.app.model.ProcessStepArg
 import com.nexusai.app.model.BotQueuedPrompt
+import com.nexusai.app.model.BotReplyQuote
 import com.nexusai.app.model.BotRunDiffCard
 import com.nexusai.app.model.ChatFontScale
 import com.nexusai.app.model.ChatMessage
@@ -53,7 +54,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object ChatPersistence {
     private const val MAGIC = 0x4D434854 // "MCHT"
-    private const val VERSION = 14
+    private const val VERSION = 15
     private const val FILE_NAME = "chat_workspace_v1.bin"
 
     data class Snapshot(
@@ -136,6 +137,25 @@ object ChatPersistence {
             suppressSave = false
         }
     }
+
+    internal fun <T> withTempTargetFileForTests(file: File, block: () -> T): T {
+        val prev = targetFile
+        val prevDirty = dirty.get()
+        targetFile = file
+        dirty.set(false)
+        return try {
+            block()
+        } finally {
+            synchronized(scheduleLock) {
+                pendingTask?.cancel(false)
+                pendingTask = null
+            }
+            dirty.set(prevDirty)
+            targetFile = prev
+        }
+    }
+
+    internal fun isDirtyForTests(): Boolean = dirty.get()
 
     /**
      * Marks chat state dirty and schedules a single debounced snapshot capture.
@@ -684,7 +704,17 @@ object ChatPersistence {
             dos.writeBoolean(q.isLockedDispatched)
             dos.writeNullableString(q.bubbleId)
             dos.writeNullableString(q.topicId)
+            dos.writeNullableString(q.sideChatId)
             writeAttachmentList(dos, q.attachments)
+            val rq = q.replyQuote
+            if (rq == null) {
+                dos.writeBoolean(false)
+            } else {
+                dos.writeBoolean(true)
+                dos.writeLongString(rq.bubbleId)
+                dos.writeLongString(rq.senderName)
+                dos.writeLongString(rq.excerpt)
+            }
         }
         dos.writeLong(s.updatedAtMs)
         dos.writeNullableString(s.providerSessionId)
@@ -848,14 +878,33 @@ object ChatPersistence {
         val queuedPrompts = if (version >= 2) {
             val qc = dis.readInt().coerceIn(0, 200)
             List(qc) {
+                val qId = dis.readLongString()
+                val qText = dis.readLongString()
+                val qCreated = dis.readLongString()
+                val qLocked = dis.readBoolean()
+                val qBubbleId = dis.readNullableString()
+                val qTopicId = if (version >= 10) dis.readNullableString() else null
+                val qSideChatId = if (version >= 15) dis.readNullableString() else null
+                val qAtts = readAttachmentList(dis, version)
+                val qReplyQuote = if (version >= 15 && dis.readBoolean()) {
+                    BotReplyQuote(
+                        bubbleId = dis.readLongString(),
+                        senderName = dis.readLongString(),
+                        excerpt = dis.readLongString(),
+                    )
+                } else {
+                    null
+                }
                 BotQueuedPrompt(
-                    id = dis.readLongString(),
-                    text = dis.readLongString(),
-                    createdAt = dis.readLongString(),
-                    isLockedDispatched = dis.readBoolean(),
-                    bubbleId = dis.readNullableString(),
-                    topicId = if (version >= 10) dis.readNullableString() else null,
-                    attachments = readAttachmentList(dis, version),
+                    id = qId,
+                    text = qText,
+                    createdAt = qCreated,
+                    isLockedDispatched = qLocked,
+                    bubbleId = qBubbleId,
+                    topicId = qTopicId,
+                    sideChatId = qSideChatId,
+                    attachments = qAtts,
+                    replyQuote = qReplyQuote,
                 )
             }
         } else {

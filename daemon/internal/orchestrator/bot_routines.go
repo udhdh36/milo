@@ -687,7 +687,7 @@ func (e *Engine) executeSilentRoutine(parentCtx context.Context, bot proto.BotCo
 		UploadsDir:         e.store.UploadsDir(),
 		AllowFallback:      false,
 		MiloMCP:            e.miloBotMCPConfig(bot, conv, workdir, perm),
-		ExternalMCPServers: e.externalMCPServersIfEnabled(snap.Plugins),
+		ExternalMCPServers: e.externalMCPServersForPerm(snap.Plugins, perm, false),
 		CustomTools:        customSpecs,
 		ExecuteCustomTool: func(tctx context.Context, name, rawArgs string) (string, proto.BotProcessStep, bool) {
 			return e.ExecuteBotTool(tctx, toolCtx, name, rawArgs)
@@ -747,10 +747,11 @@ func (e *Engine) executeSilentRoutine(parentCtx context.Context, bot proto.BotCo
 			default:
 				list[i].LastStatus = "原会话已失效，未推送"
 			}
+			break
 		}
-		_ = e.saveBotRoutinesLocked(bot.ID, list)
-		e.routineMu.Unlock()
 	}
+	_ = e.saveBotRoutinesLocked(bot.ID, list)
+	e.routineMu.Unlock()
 
 	if !sent {
 		return

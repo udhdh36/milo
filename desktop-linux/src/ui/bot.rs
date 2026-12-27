@@ -2020,36 +2020,9 @@ impl BotWorkspaceView {
                             json!({ "conversationId": cid_q, "bubbleId": bid_q, "option": opt_s }),
                         );
                     } else {
+                        let is_conn = cq.daemon.is_connected();
                         let updated_conv = mutate_live_bot_conv(&cq, &cid_q, |cv| {
-                            if cv.run_state == "QUESTION_PENDING" {
-                                cv.run_state = "IDLE".to_string();
-                            }
-                            cv.message_seq = cv.message_seq.saturating_add(1);
-                            for m in &mut cv.messages {
-                                if m.id == bid_q {
-                                    if let Some(ref mut card) = m.question_card {
-                                        card.selected_option = Some(opt_s.clone());
-                                    }
-                                }
-                            }
-                            for tp in &mut cv.topics {
-                                for m in &mut tp.messages {
-                                    if m.id == bid_q {
-                                        if let Some(ref mut card) = m.question_card {
-                                            card.selected_option = Some(opt_s.clone());
-                                        }
-                                    }
-                                }
-                            }
-                            for sc in &mut cv.side_chats {
-                                for m in &mut sc.messages {
-                                    if m.id == bid_q {
-                                        if let Some(ref mut card) = m.question_card {
-                                            card.selected_option = Some(opt_s.clone());
-                                        }
-                                    }
-                                }
-                            }
+                            apply_legacy_question_selection(cv, &bid_q, &opt_s, is_conn);
                         });
                         let clean_opt = opt_s.trim();
                         if !clean_opt.is_empty() {
@@ -5120,13 +5093,11 @@ fn open_browser_takeover_dialog(
         let c_lo = ctrl.clone();
         local_open_btn.connect_clicked(move |_| {
             let cur = sub_lo.text().trim().to_string();
-            if is_blank_or_init_browser_url(&cur) || !cur.starts_with("http") {
+            if is_blank_or_init_browser_url(&cur) || !crate::ui::is_valid_http_https_url(&cur) {
                 c_lo.show_toast(t("当前还没有打开网页", "No webpage open yet"));
                 return;
             }
-            if gtk4::gio::AppInfo::launch_default_for_uri(&cur, None::<&gtk4::gio::AppLaunchContext>).is_err() {
-                c_lo.show_toast(t("无法启动本机默认浏览器", "Failed to launch local browser"));
-            }
+            c_lo.open_external_uri(&cur);
         });
     }
     top_row.append(&local_open_btn);
@@ -5794,9 +5765,52 @@ pub(crate) fn compute_contained_browser_norm(
     (nx, ny)
 }
 
+pub(crate) fn apply_legacy_question_selection(
+    cv: &mut BotConversation,
+    bubble_id: &str,
+    option: &str,
+    is_connected: bool,
+) {
+    if cv.run_state == "QUESTION_PENDING" {
+        cv.run_state = "IDLE".to_string();
+    }
+    if !is_connected {
+        cv.message_seq = cv.message_seq.saturating_add(1);
+    }
+    for m in &mut cv.messages {
+        if m.id == bubble_id {
+            if let Some(ref mut card) = m.question_card {
+                card.selected_option = Some(option.to_string());
+            }
+        }
+    }
+    for tp in &mut cv.topics {
+        for m in &mut tp.messages {
+            if m.id == bubble_id {
+                if let Some(ref mut card) = m.question_card {
+                    card.selected_option = Some(option.to_string());
+                }
+            }
+        }
+    }
+    for sc in &mut cv.side_chats {
+        for m in &mut sc.messages {
+            if m.id == bubble_id {
+                if let Some(ref mut card) = m.question_card {
+                    card.selected_option = Some(option.to_string());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod browser_url_tests {
-    use super::{can_stop_bot, compute_contained_browser_norm, is_blank_or_init_browser_url};
+    use super::{
+        apply_legacy_question_selection, can_stop_bot, compute_contained_browser_norm,
+        is_blank_or_init_browser_url,
+    };
+    use crate::models::{BotChatBubble, BotConversation, BotQuestionCard};
 
     #[test]
     fn contained_browser_norm_maps_letterboxed_and_pillarboxed_points_accurately() {
@@ -5823,5 +5837,42 @@ mod browser_url_tests {
             "data:text/html,<html><head><title>MILO_X11_TAB_1</title></head><body></body></html>"
         ));
         assert!(!is_blank_or_init_browser_url("https://app.monid.ai/access/api-keys"));
+    }
+
+    #[test]
+    fn legacy_answer_question_only_increments_message_seq_when_offline() {
+        let mut conv = BotConversation {
+            id: "bconv_q".into(),
+            run_state: "QUESTION_PENDING".into(),
+            message_seq: 10,
+            messages: vec![BotChatBubble {
+                id: "bb_q".into(),
+                question_card: Some(BotQuestionCard {
+                    question: "Which mode?".into(),
+                    options: vec!["Fast".into(), "Deep".into()],
+                    selected_option: None,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        // Connected: must NOT pre-bump message_seq ahead of daemon
+        apply_legacy_question_selection(&mut conv, "bb_q", "Fast", true);
+        assert_eq!(conv.run_state, "IDLE");
+        assert_eq!(conv.message_seq, 10);
+        assert_eq!(
+            conv.messages[0].question_card.as_ref().and_then(|q| q.selected_option.as_deref()),
+            Some("Fast")
+        );
+
+        // Offline: increments message_seq so local mutation carries newer seq
+        apply_legacy_question_selection(&mut conv, "bb_q", "Deep", false);
+        assert_eq!(conv.message_seq, 11);
+        assert_eq!(
+            conv.messages[0].question_card.as_ref().and_then(|q| q.selected_option.as_deref()),
+            Some("Deep")
+        );
     }
 }

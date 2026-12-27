@@ -236,7 +236,7 @@ func (e *Engine) AskTeammate(
 		UploadsDir:         e.store.UploadsDir(),
 		AllowFallback:      false,
 		MiloMCP:            e.miloBotMCPConfigWithScope(peer, toolCtx.Conv, peerWorkdir, peerPerm, peerToolCtx.BubbleID, peerToolCtx.Depth),
-		ExternalMCPServers: e.externalMCPServersIfEnabled(snap.Plugins),
+		ExternalMCPServers: e.externalMCPServersForPerm(snap.Plugins, peerPerm, toolCtx.Conv.ID != ""),
 		CustomTools:        peerCustomTools,
 		ExecuteCustomTool: func(tctx context.Context, name, rawArgs string) (string, proto.BotProcessStep, bool) {
 			return e.ExecuteBotTool(tctx, peerToolCtx, name, rawArgs)
@@ -298,7 +298,10 @@ func (e *Engine) AskTeammate(
 	}
 
 	if !inSideChat && status == "DONE" && peer.AutoUpdateMemory && e.isPluginEnabled(snap.Plugins, "pl_memory") {
-		go e.reflectBotTurn(peer.ID, task, outText)
+		peerID := peer.ID
+		e.spawnBackground(func(_ context.Context) {
+			e.reflectBotTurn(peerID, task, outText)
+		})
 	}
 
 	usedModel := model
@@ -400,7 +403,10 @@ func (e *Engine) DispatchTeammatesPipeline(
 }
 
 func normalizeBotPermission(p string) string {
-	switch strings.ToUpper(strings.TrimSpace(p)) {
+	trimmed := strings.ToUpper(strings.TrimSpace(p))
+	switch trimmed {
+	case "":
+		return ""
 	case "READ_ONLY":
 		return "READ_ONLY"
 	case "APPROVAL":
@@ -410,7 +416,7 @@ func normalizeBotPermission(p string) string {
 	case "FULL_ACCESS":
 		return "FULL_ACCESS"
 	default:
-		return strings.ToUpper(strings.TrimSpace(p))
+		return "READ_ONLY"
 	}
 }
 
@@ -425,7 +431,7 @@ func permissionRank(p string) int {
 	case "FULL_ACCESS":
 		return 3
 	default:
-		return 2
+		return 0
 	}
 }
 

@@ -1299,4 +1299,11 @@ class MiniProgramModalSheet(
         )
         bodyCol.addView(card)
     }
+
+    override fun onDetachedFromWindow() {
+        slideSpring.stop()
+        exitAnimator?.cancel()
+        exitAnimator = null
+        super.onDetachedFromWindow()
+    }
 }

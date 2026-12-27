@@ -4494,11 +4494,9 @@ private struct DesktopBrowserTakeoverSheet: View {
                 }
                 Spacer()
 
-                if !pageUrl.isEmpty && pageUrl != "about:blank" && !pageUrl.lowercased().hasPrefix("data:text/html,") {
+                if MiloSafeExternalURL.validatedWebURL(pageUrl) != nil {
                     Button {
-                        if let u = URL(string: pageUrl) {
-                            NSWorkspace.shared.open(u)
-                        }
+                        MiloSafeExternalURL.open(pageUrl)
                     } label: {
                         HStack(spacing: 5) {
                             MiloIconView(.GLOBE, size: 13)

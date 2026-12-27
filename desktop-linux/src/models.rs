@@ -1616,7 +1616,7 @@ pub struct ChatSession {
     #[serde(default, deserialize_with = "de_null_default")]
     pub has_custom_title: bool,
     #[serde(default, deserialize_with = "de_null_default")]
-    pub message_seq: i32,
+    pub message_seq: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub section_name: Option<String>,
     #[serde(default, deserialize_with = "de_null_default")]
@@ -1634,6 +1634,7 @@ pub struct ChatSession {
 }
 
 impl ChatSession {
+    #[allow(dead_code)]
     pub fn can_regenerate_at(&self, index: usize) -> bool {
         if self.is_locked || self.is_archived || index == 0 || index >= self.messages.len() {
             return false;
@@ -2673,6 +2674,23 @@ pub fn build_default_project_path(root_path: &str, project_name: &str) -> String
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedRemoteHost {
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub server_id: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub os_kind: String,
+    #[serde(default, deserialize_with = "de_null_default")]
+    pub ws_url: String,
+    #[serde(default)]
+    pub device_token: Option<String>,
+    #[serde(default)]
+    pub host_pub_key: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopPrefs {
@@ -2694,6 +2712,8 @@ pub struct DesktopPrefs {
     pub remote_device_token: Option<String>,
     pub remote_host_pub_key: Option<String>,
     pub remote_host_name: Option<String>,
+    #[serde(default)]
+    pub saved_remote_hosts: Vec<SavedRemoteHost>,
     pub show_archived: bool,
     pub notify_on_approval: bool,
     pub notify_on_complete: bool,
@@ -2731,6 +2751,7 @@ impl Default for DesktopPrefs {
             remote_device_token: None,
             remote_host_pub_key: None,
             remote_host_name: None,
+            saved_remote_hosts: Vec::new(),
             show_archived: false,
             notify_on_approval: true,
             notify_on_complete: true,

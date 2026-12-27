@@ -1867,7 +1867,7 @@ data class BotConversation(
     var sessionFastModeOverride: Boolean? = null,
     var readSeq: Long = 0L,
     var lastReadBubbleId: String = "",
-    var messageSeq: Int = 0,
+    var messageSeq: Long = 0L,
     var updatedAtMs: Long = 0L,
 ) {
     val isInSideChat: Boolean

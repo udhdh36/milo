@@ -999,9 +999,14 @@ object MonochromeDialog {
             fun openBrowserUrl(url: String) {
                 val clean = url.trim()
                 if (clean.isEmpty()) return
+                val safeUri = com.nexusai.app.core.parseSafeExternalHttpUri(clean)
+                if (safeUri == null) {
+                    MiloToast.show(ctx, L("登录链接协议不受信任，已拦截", "Blocked untrusted login URL scheme"))
+                    return
+                }
                 val launched = runCatching {
                     ctx.startActivity(
-                        Intent(Intent.ACTION_VIEW, Uri.parse(clean)).apply {
+                        Intent(Intent.ACTION_VIEW, safeUri).apply {
                             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                         },
                     )

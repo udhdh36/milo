@@ -46,19 +46,20 @@ fi
 
 # Generate native macOS Light/Dark/Tinted Liquid Glass Assets.car + AppIcon.icns fallback
 if xcrun --find actool >/dev/null 2>&1; then
-    "$BIN_PATH" --export-icon-bundle "$ICON_BUNDLE_DIR"
-    xcrun actool "$ICON_BUNDLE_DIR" \
-        --compile "$BUNDLE_DIR/Contents/Resources" \
-        --output-format human-readable-text \
-        --notices --warnings --errors \
-        --output-partial-info-plist "$PARTIAL_PLIST" \
-        --app-icon AppIcon \
-        --include-all-app-icons \
-        --enable-on-demand-resources NO \
-        --development-region zh_CN \
-        --target-device mac \
-        --minimum-deployment-target 14.0 \
-        --platform macosx
+    if "$BIN_PATH" --export-icon-bundle "$ICON_BUNDLE_DIR"; then
+        xcrun actool "$ICON_BUNDLE_DIR" \
+            --compile "$BUNDLE_DIR/Contents/Resources" \
+            --output-format human-readable-text \
+            --notices --warnings --errors \
+            --output-partial-info-plist "$PARTIAL_PLIST" \
+            --app-icon AppIcon \
+            --include-all-app-icons \
+            --enable-on-demand-resources NO \
+            --development-region zh_CN \
+            --target-device mac \
+            --minimum-deployment-target 14.0 \
+            --platform macosx || true
+    fi
     rm -rf "$ICON_BUNDLE_DIR" "$PARTIAL_PLIST"
 fi
 if [ ! -f "$BUNDLE_DIR/Contents/Resources/AppIcon.icns" ]; then
@@ -89,9 +90,9 @@ cat > "$BUNDLE_DIR/Contents/Info.plist" << 'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.35.21</string>
+    <string>2.35.22</string>
     <key>CFBundleVersion</key>
-    <string>92</string>
+    <string>93</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSLocalNetworkUsageDescription</key>

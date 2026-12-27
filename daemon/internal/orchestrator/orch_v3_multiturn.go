@@ -803,9 +803,15 @@ func (e *Engine) RunDebate(ctx context.Context, req DebateRequest) (DebateResult
 	}
 
 	if !wait {
-		go func() {
-			res, err := runDebateFn(context.Background())
-			if err != nil {
+		started := e.spawnBackground(func(bgCtx context.Context) {
+			asyncCtx, cancel := context.WithCancel(bgCtx)
+			e.registerAsyncParentCancel(parentID, debateID, cancel)
+			defer func() {
+				e.unregisterAsyncParentCancel(parentID, debateID)
+				cancel()
+			}()
+			res, err := runDebateFn(asyncCtx)
+			if err != nil || asyncCtx.Err() != nil {
 				return
 			}
 			if wakeupMode != WakeupNone {
@@ -815,7 +821,10 @@ func (e *Engine) RunDebate(ctx context.Context, req DebateRequest) (DebateResult
 				}
 				e.triggerDirectAsyncWakeup(parentID, "跨模型盲审辩论", res.SummaryMarkdown, allSubs)
 			}
-		}()
+		})
+		if !started {
+			return DebateResult{}, fmt.Errorf("engine is stopping")
+		}
 		return DebateResult{
 			DebateID:        debateID,
 			ParentSessionID: parentID,

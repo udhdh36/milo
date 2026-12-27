@@ -1,6 +1,8 @@
 import AppKit
+import CryptoKit
 import Foundation
 @testable import MiloCore
+import os
 import SwiftUI
 import XCTest
 
@@ -2794,5 +2796,647 @@ final class MiloRegressionFixTests: XCTestCase {
             docView.debugIsUserScrolledAwayFromBottom,
             "Scrolling downward to the bottom must re-enable bottom auto-follow"
         )
+    }
+
+    // MARK: - Code Review Security & Protocol Regression Gates (P0/P1/P2)
+
+    @MainActor
+    private func makeSecurityReviewSnapshot(
+        store: AppStore,
+        rev: UInt64,
+        stateHash: String,
+        serverId: String,
+        hostName: String = "Milo Host",
+        connectedHosts: [WireConnectedHost] = [],
+        bots: [BotContact] = [],
+        botConversations: [BotConversation] = []
+    ) throws -> WireWorkspaceSnapshot {
+        let hostDict: [String: Any] = [
+            "serverId": serverId,
+            "name": hostName,
+            "platform": "macOS",
+            "osKind": "MACOS",
+            "listenAddr": "127.0.0.1",
+            "port": 8787,
+            "endpoints": ["http://127.0.0.1:8787"],
+            "tailscaleEndpoints": []
+        ]
+        let hostData = try JSONSerialization.data(withJSONObject: hostDict)
+        let hostInfo = try JSONDecoder().decode(WireHostInfo.self, from: hostData)
+        let settingsJSON = Data(#"{"defaultWorkspaceIsolation":"LOCAL","defaultProjectsRootPath":"~/Workspace","worktreeLocationMode":"PROJECT_ADJACENT","defaultBranchPrefix":"feat/","autoInitGitOnCreate":true,"autoPullBeforeWorktree":false}"#.utf8)
+        let settings = try JSONDecoder().decode(WireExecutionSettings.self, from: settingsJSON)
+        return WireWorkspaceSnapshot(
+            rev: rev,
+            stateHash: stateHash,
+            hostInfo: hostInfo,
+            projects: [],
+            sessions: [],
+            bots: bots.map { WireBotContact(domain: $0) },
+            botConversations: botConversations.map { WireBotConversation(domain: $0) },
+            scheduledTasks: [],
+            providerSubscriptions: [],
+            modelCatalog: [],
+            quota: store.state.quota,
+            connectedHosts: connectedHosts,
+            settings: settings
+        )
+    }
+
+    func testPreE2EEIncomingFrameGateAndSendTransientRPCFailClosed() throws {
+        let client = MiloDaemonClient()
+        defer { client.invalidate() }
+
+        struct EventCounts: Sendable {
+            var snapshots: Int = 0
+            var deltas: Int = 0
+            var notifies: Int = 0
+        }
+        let counts = OSAllocatedUnfairLock(initialState: EventCounts())
+        client.configure(
+            onSnapshot: { _ in counts.withLock { $0.snapshots += 1 } },
+            onDelta: { _ in counts.withLock { $0.deltas += 1 } },
+            onDeltaBatch: { batch in counts.withLock { $0.deltas += batch.count } },
+            onNotify: { _ in counts.withLock { $0.notifies += 1 } },
+            onConnectionChanged: { _, _ in },
+            seedProvider: { nil }
+        )
+
+        // 1. Pre-E2EE direct WebSocket: reject rogue unencrypted sync.snapshot, sync.delta, sync.delta_batch, notify, and wrong-ID rpc.result
+        client.debugConfigureForUnitTesting(
+            connected: false,
+            e2eeRequired: true,
+            expectedHostPubKey: nil,
+            pendingUpgradeReqID: "rpc_1",
+            nkV2: false,
+            activeWSURL: URL(string: "ws://192.168.1.50:8787/ws")!,
+            recordTransientOutboxOnly: true
+        )
+
+        let rogueFrames = [
+            #"{"type":"sync.snapshot","ok":true,"snapshot":{"rev":9,"stateHash":"rogue"}}"#,
+            #"{"type":"sync.delta","delta":{"rev":2,"kind":"deletedSession","deletedSessionId":"s1"}}"#,
+            #"{"type":"sync.delta_batch","deltas":[{"rev":2,"kind":"deletedSession","deletedSessionId":"s1"}]}"#,
+            #"{"type":"notify","notify":{"kind":"info","title":"MITM","body":"spoof"}}"#,
+            #"{"id":"rpc_999","type":"rpc.result","ok":true}"#
+        ]
+        for frame in rogueFrames {
+            client.handleIncomingPayload(Data(frame.utf8))
+        }
+        XCTAssertEqual(client.debugPreE2EERejectedFrameCount, rogueFrames.count)
+        XCTAssertFalse(client.isConnected)
+        let afterDirectRogue = counts.withLock { $0 }
+        XCTAssertEqual(afterDirectRogue.snapshots, 0)
+        XCTAssertEqual(afterDirectRogue.deltas, 0)
+        XCTAssertEqual(afterDirectRogue.notifies, 0)
+
+        // Matching pending e2ee.upgrade rpc.result ID IS permitted through the pre-E2EE gate.
+        client.handleIncomingPayload(Data(#"{"id":"rpc_1","type":"rpc.result","ok":true}"#.utf8))
+        XCTAssertEqual(client.debugPreE2EERejectedFrameCount, rogueFrames.count)
+
+        // 2. Pre-E2EE Relay WebSocket: reject rogue unencrypted sync.snapshot before relay.ready + nk-v2 setup
+        client.debugConfigureForUnitTesting(
+            connected: false,
+            e2eeRequired: true,
+            nkV2: false,
+            relayMode: true,
+            activeWSURL: URL(string: "wss://relay.milo.dev/v1/relay/client?serverId=srv_1")!,
+            recordTransientOutboxOnly: true
+        )
+        client.handleIncomingPayload(Data(#"{"type":"sync.snapshot","ok":true}"#.utf8))
+        XCTAssertEqual(client.debugPreE2EERejectedFrameCount, 1)
+        XCTAssertFalse(client.isConnected)
+
+        // 3. e2ee.upgrade response validation must fail-closed if MITM strips serverNonce or mismatches pinnedPubKey
+        let hostPubB64 = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        let otherPubB64 = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        XCTAssertNil(
+            MiloDaemonClient.validateE2EEUpgradeFields(
+                protocolName: "nk-v2",
+                hostPubKey: hostPubB64,
+                serverId: "srv_host",
+                serverNonce: nil,
+                pinnedPubKey: hostPubB64,
+                requireNonEmptyServerNonce: true
+            ),
+            "Stripped nil serverNonce must fail closed"
+        )
+        XCTAssertNil(
+            MiloDaemonClient.validateE2EEUpgradeFields(
+                protocolName: "nk-v2",
+                hostPubKey: hostPubB64,
+                serverId: "srv_host",
+                serverNonce: "   ",
+                pinnedPubKey: hostPubB64,
+                requireNonEmptyServerNonce: true
+            ),
+            "Whitespace serverNonce must fail closed"
+        )
+        XCTAssertNil(
+            MiloDaemonClient.validateE2EEUpgradeFields(
+                protocolName: "nk-v2",
+                hostPubKey: otherPubB64,
+                serverId: "srv_host",
+                serverNonce: "srv_nonce_ok",
+                pinnedPubKey: hostPubB64,
+                requireNonEmptyServerNonce: true
+            ),
+            "Mismatched hostPubKey must fail closed"
+        )
+        XCTAssertNotNil(
+            MiloDaemonClient.validateE2EEUpgradeFields(
+                protocolName: "nk-v2",
+                hostPubKey: hostPubB64,
+                serverId: "srv_host",
+                serverNonce: "srv_nonce_ok",
+                pinnedPubKey: hostPubB64,
+                requireNonEmptyServerNonce: true
+            )
+        )
+
+        // 4. sendTransientRPC must drop plaintext before E2EE is established, and seal e2ee2 / relay.msg2 after upgrade
+        struct TransientPayload: Encodable, Sendable {
+            let sessionId: String
+            let action: String
+        }
+        client.debugConfigureForUnitTesting(
+            connected: false,
+            e2eeRequired: true,
+            nkV2: false,
+            activeWSURL: URL(string: "ws://127.0.0.1:8787/ws")!,
+            recordTransientOutboxOnly: true
+        )
+        client.sendTransientRPC(method: "browser.takeover.input", params: TransientPayload(sessionId: "bs_1", action: "move"))
+        XCTAssertTrue(
+            client.debugFlushSendQueueAndDrainTransientOutbox().isEmpty,
+            "sendTransientRPC must drop plaintext when e2eeRequired is true and E2EE keys are not installed"
+        )
+
+        client.debugConfigureForUnitTesting(
+            connected: true,
+            e2eeRequired: false,
+            expectedHostPubKey: hostPubB64,
+            nkV2: false,
+            activeWSURL: URL(string: "ws://127.0.0.1:18787/ws")!,
+            recordTransientOutboxOnly: true
+        )
+        client.sendTransientRPC(method: "browser.takeover.input", params: TransientPayload(sessionId: "bs_1", action: "move"))
+        XCTAssertTrue(
+            client.debugFlushSendQueueAndDrainTransientOutbox().isEmpty,
+            "sendTransientRPC must drop plaintext when expectedHostPubKey is pinned and E2EE keys are not installed"
+        )
+
+        let c2sKey = Data(repeating: 0x41, count: 32)
+        let s2cKey = Data(repeating: 0x52, count: 32)
+        client.debugConfigureForUnitTesting(
+            connected: true,
+            e2eeRequired: true,
+            nkV2: true,
+            c2sKey: c2sKey,
+            s2cKey: s2cKey,
+            relayMode: false,
+            activeWSURL: URL(string: "ws://192.168.1.50:8787/ws")!,
+            recordTransientOutboxOnly: true
+        )
+        client.sendTransientRPC(method: "browser.takeover.input", params: TransientPayload(sessionId: "bs_1", action: "click"))
+        let directFrames = client.debugFlushSendQueueAndDrainTransientOutbox()
+        XCTAssertEqual(directFrames.count, 1)
+        let directBox = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(directFrames[0].utf8)) as? [String: String])
+        let directCipher = try XCTUnwrap(directBox["e2ee2"].flatMap { Data(base64Encoded: $0) })
+        var verifyMax: UInt64 = 0
+        var verifyBitmap: UInt64 = 0
+        let directPlain = try XCTUnwrap(
+            NativeComputeKernel.openSessionCounter(key: c2sKey, direction: 1, maxSeq: &verifyMax, bitmap: &verifyBitmap, packet: directCipher)
+        )
+        let directPlainStr = try XCTUnwrap(String(data: directPlain, encoding: .utf8))
+        XCTAssertTrue(directPlainStr.contains("browser.takeover.input"))
+
+        // 5. Relay v2 outgoing & incoming relay.msg2 framing
+        let relayCliPub = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation
+        client.debugConfigureForUnitTesting(
+            connected: true,
+            e2eeRequired: true,
+            nkV2: true,
+            c2sKey: c2sKey,
+            s2cKey: s2cKey,
+            relayMode: true,
+            relayClientPub: relayCliPub,
+            activeWSURL: URL(string: "wss://relay.milo.dev/v1/relay/client?serverId=srv_host")!,
+            recordTransientOutboxOnly: true
+        )
+        client.sendTransientRPC(method: "browser.takeover.input", params: TransientPayload(sessionId: "bs_relay", action: "scroll"))
+        let relayOutFrames = client.debugFlushSendQueueAndDrainTransientOutbox()
+        XCTAssertEqual(relayOutFrames.count, 1)
+        let relayOutObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(relayOutFrames[0].utf8)) as? [String: String])
+        XCTAssertEqual(relayOutObj["type"], "relay.msg2")
+        let relayOutPkt = try XCTUnwrap(relayOutObj["payload"].flatMap { Data(base64Encoded: $0) })
+        XCTAssertEqual(Data(relayOutPkt.prefix(32)), relayCliPub)
+        var relayVerifyMax: UInt64 = 0
+        var relayVerifyBitmap: UInt64 = 0
+        let relayOutPlain = try XCTUnwrap(
+            NativeComputeKernel.openSessionCounter(
+                key: c2sKey,
+                direction: 1,
+                maxSeq: &relayVerifyMax,
+                bitmap: &relayVerifyBitmap,
+                packet: Data(relayOutPkt.dropFirst(32))
+            )
+        )
+        XCTAssertTrue((String(data: relayOutPlain, encoding: .utf8) ?? "").contains("bs_relay"))
+
+        let incomingPlain = Data(#"{"type":"sync.delta","delta":{"rev":1,"kind":"deletedProject","deletedProjectId":"p_1"}}"#.utf8)
+        let incomingS2CPkt = try XCTUnwrap(
+            NativeComputeKernel.sealSessionCounter(key: s2cKey, direction: 2, seq: 1, plaintext: incomingPlain)
+        )
+        let incomingRelayFrame = #"{"type":"relay.msg2","payload":"\#(incomingS2CPkt.base64EncodedString())"}"#
+        client.handleIncomingPayload(Data(incomingRelayFrame.utf8))
+        XCTAssertEqual(counts.withLock { $0.deltas }, 1)
+    }
+
+    func testBearerTokenPortScopingRelaySuppressionAndPersistentClientIdentityKey() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milo_sec_token_test_\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        try "local_loopback_secret_8787\n".write(
+            to: tempDir.appendingPathComponent("local_auth_token"),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        let client = MiloDaemonClient()
+        defer { client.invalidate() }
+        client.setLocalDataDir(tempDir)
+        client.setLocalSupervisedPort(8787)
+
+        // 1. Local local_auth_token must ONLY attach to supervised loopback port 8787 (never custom SSH forwarded port 18787)
+        XCTAssertEqual(
+            client.effectiveBearerToken(for: URL(string: "http://127.0.0.1:8787/v1/health")!),
+            "local_loopback_secret_8787"
+        )
+        XCTAssertEqual(
+            client.effectiveBearerToken(for: URL(string: "ws://localhost:8787/ws")!),
+            "local_loopback_secret_8787"
+        )
+        XCTAssertNil(
+            client.effectiveBearerToken(for: URL(string: "http://127.0.0.1:18787/v1/health")!),
+            "Must never leak local_auth_token to custom SSH port-forward 127.0.0.1:18787"
+        )
+        XCTAssertNil(
+            client.effectiveBearerToken(for: URL(string: "ws://127.0.0.1:18787/ws")!),
+            "Must never leak local_auth_token to custom loopback WS port"
+        )
+
+        // When expectedHostPubKey is pinned for a remote tunnel on loopback, never use Mac's own local_auth_token
+        client.setExpectedHostPubKey("pinned_remote_host_pk")
+        XCTAssertNil(client.effectiveBearerToken(for: URL(string: "http://127.0.0.1:8787/v1/health")!))
+        client.setExpectedHostPubKey(nil)
+
+        // 2. Device authToken must NEVER be sent in cleartext over non-loopback http:// or ws://, nor to Relay endpoints
+        client.setAuthToken("device_tok_sensitive")
+        XCTAssertNil(
+            client.effectiveBearerToken(for: URL(string: "http://192.168.1.40:8787/v1/pair/offer")!),
+            "Must suppress Authorization: Bearer on cleartext LAN HTTP"
+        )
+        XCTAssertNil(
+            client.effectiveBearerToken(for: URL(string: "ws://100.90.10.2:8787/ws")!),
+            "Must suppress Authorization: Bearer on cleartext Tailscale WS"
+        )
+        let relayWS = URL(string: "wss://relay.milo.dev/v1/relay/client?serverId=srv_remote")!
+        XCTAssertTrue(MiloDaemonClient.isRelayWSURL(relayWS))
+        XCTAssertFalse(MiloDaemonClient.canUseDirectHTTPTransport(relayWS))
+        XCTAssertNil(
+            client.effectiveBearerToken(for: relayWS),
+            "Must suppress Authorization: Bearer on Relay WebSocket URL"
+        )
+        client.debugConfigureForUnitTesting(activeWSURL: relayWS)
+        XCTAssertNil(
+            client.effectiveBearerToken(for: URL(string: "https://relay.milo.dev/v1/pair/offer")!),
+            "Must suppress Authorization: Bearer on HTTP base derived from an active Relay WS URL"
+        )
+
+        // Direct TLS tunnel (non-Relay wss:// / https://) IS allowed to attach Bearer token
+        let tunnelWS = URL(string: "wss://tunnel.example.com/ws")!
+        client.debugConfigureForUnitTesting(activeWSURL: tunnelWS)
+        XCTAssertEqual(client.effectiveBearerToken(for: tunnelWS), "device_tok_sensitive")
+        XCTAssertEqual(
+            client.effectiveBearerToken(for: URL(string: "https://tunnel.example.com/v1/attachments/att_1")!),
+            "device_tok_sensitive"
+        )
+
+        // 3. Relay URL conversion & wall-clock-seeded counter
+        let convertedRelay = try XCTUnwrap(
+            MiloDaemonClient.buildRelayClientWSURL(rawRelayURL: "https://relay.milo.dev/v1/relay/host", serverId: "srv_abc")
+        )
+        XCTAssertEqual(convertedRelay.absoluteString, "wss://relay.milo.dev/v1/relay/client?serverId=srv_abc")
+        XCTAssertTrue(MiloDaemonClient.isRelayWSURL(convertedRelay))
+        XCTAssertEqual(
+            AppStore.normalizeWSURL(from: "https://relay.milo.dev/v1/relay/host")?.absoluteString,
+            "wss://relay.milo.dev/v1/relay/client"
+        )
+        XCTAssertGreaterThan(MiloDaemonClient.wallClockSeededSendSeq(), UInt64(1_700_000_000_000) << 16)
+
+        // 4. Persistent X25519 client identity keypair & 0600 permissions
+        let pub1 = client.clientIdentityPublicKeyBase64()
+        let pub1Bytes = try XCTUnwrap(Data(base64Encoded: pub1))
+        XCTAssertEqual(pub1Bytes.count, 32)
+        let devId1 = client.loadOrCreateClientDeviceId()
+        XCTAssertTrue(devId1.hasPrefix("mac_"))
+
+        let keyFile = tempDir.appendingPathComponent("client_x25519.key")
+        let keyAttrs = try FileManager.default.attributesOfItem(atPath: keyFile.path)
+        let keyMode = (keyAttrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(keyMode & 0o777, 0o600, "Persisted client X25519 private key file must enforce 0600 permissions")
+
+        let client2 = MiloDaemonClient()
+        defer { client2.invalidate() }
+        client2.setLocalDataDir(tempDir)
+        XCTAssertEqual(
+            client2.clientIdentityPublicKeyBase64(),
+            pub1,
+            "Client X25519 identity keypair must persist across MiloDaemonClient instances"
+        )
+        XCTAssertEqual(client2.loadOrCreateClientDeviceId(), devId1)
+    }
+
+    @MainActor
+    func testDeleteBotBubblesMessageSeqAndMultiHostDevicesAndWatermarksIsolation() throws {
+        let store = AppStore(inMemory: true)
+        defer { store.daemonClient.invalidate() }
+
+        let bot = BotContact(
+            id: "bot_chief",
+            name: "首席幕僚长",
+            roleTag: "统筹",
+            category: "核心",
+            model: "Gemini 3.1 Pro",
+            avatarColor: "#EA580C",
+            avatarGlyph: "首",
+            isStarred: true,
+            statusText: "在线",
+            handle: "@chief",
+            hostId: "srv_local",
+            providerName: "Antigravity",
+            fallbackModel: "Claude 4.6 Sonnet",
+            effort: .HIGH,
+            permission: .APPROVAL,
+            roleKind: .CHIEF_OF_STAFF,
+            workspacePath: "/tmp",
+            runState: .IDLE,
+            skills: [],
+            memories: [],
+            avatarStyle: .KITSUNE_FOX,
+            soulPrompt: "",
+            memoryMarkdown: ""
+        )
+        let b1 = BotChatBubble(id: "b_1", isFromUser: true, text: "First", timestamp: "10:00", deliveryStatus: .READ, createdAtMs: 1000)
+        let b2 = BotChatBubble(id: "b_2", isFromUser: false, text: "Second", timestamp: "10:01", deliveryStatus: .REPLIED, createdAtMs: 2000)
+        let b3 = BotChatBubble(id: "b_3", isFromUser: false, text: "Third", timestamp: "10:02", deliveryStatus: .REPLIED, createdAtMs: 3000)
+        var seededConv = BotConversation(
+            botId: bot.id,
+            unreadCount: 1,
+            lastTime: "10:02",
+            messages: [b1, b2, b3],
+            id: "bconv_chief_main",
+            title: bot.name,
+            kind: .DIRECT,
+            memberBotIds: [bot.id],
+            hostId: "srv_local",
+            readSeq: 3,
+            lastReadBubbleId: ""
+        )
+        seededConv.messageSeq = 10
+
+        let localConnectedHost = try JSONDecoder().decode(
+            WireConnectedHost.self,
+            from: Data(#"{"id":"srv_local","name":"My MacBook","platform":"macOS","statusLabel":"本机","isCurrent":true,"osKind":"MACOS"}"#.utf8)
+        )
+        store.selectDockItem(SeedData.coreChatId)
+        store.applyRemoteSnapshot(
+            try makeSecurityReviewSnapshot(
+                store: store,
+                rev: 1,
+                stateHash: "hash_local_1",
+                serverId: "srv_local",
+                hostName: "My MacBook",
+                connectedHosts: [localConnectedHost],
+                bots: [bot],
+                botConversations: [seededConv]
+            )
+        )
+
+        // 1. Offline deleteBotBubbles increments messageSeq once (10 -> 11)
+        store.daemonClient.debugConfigureForUnitTesting(connected: false)
+        XCTAssertEqual(store.deleteBotBubbles("bconv_chief_main", bubbleIds: ["b_1"]), 1)
+        XCTAssertEqual(store.state.botConversations.first { $0.id == "bconv_chief_main" }?.messageSeq, 11)
+
+        // Connected deleteBotBubbles MUST NOT increment messageSeq locally (daemon UpsertBotConversation owns the bump)
+        store.daemonClient.debugConfigureForUnitTesting(connected: true)
+        XCTAssertEqual(store.deleteBotBubbles("bconv_chief_main", bubbleIds: ["b_2"]), 1)
+        XCTAssertEqual(
+            store.state.botConversations.first { $0.id == "bconv_chief_main" }?.messageSeq,
+            11,
+            "deleteBotBubbles must not increment messageSeq locally when connected to daemonClient"
+        )
+        store.daemonClient.debugConfigureForUnitTesting(connected: false)
+
+        // 2. Saved remote hostDevices (both token-paired and SSH/manual endpoint-only) must survive connectedHosts deltas
+        let remotePaired = store.addHostDevice(
+            name: "Linux Workstation",
+            endpoint: "ws://10.0.0.21:8787/ws",
+            osKind: .LINUX,
+            authToken: "tok_linux",
+            hostPubKey: "pk_linux",
+            autoConnect: false,
+            serverId: "srv_linux"
+        )
+        let remoteSSH = store.addHostDevice(
+            name: "SSH Tunnel Server",
+            endpoint: "ws://127.0.0.1:18787/ws",
+            osKind: .LINUX,
+            authToken: nil,
+            autoConnect: false,
+            serverId: "srv_ssh"
+        )
+        XCTAssertEqual(remotePaired.id, "srv_linux")
+        XCTAssertEqual(remoteSSH.id, "srv_ssh")
+
+        XCTAssertTrue(store.selectHostDevice("srv_local"))
+        store.applyRemoteDelta(WireDeltaPatch(rev: 2, kind: "connectedHosts", connectedHosts: [localConnectedHost]))
+        XCTAssertEqual(
+            Set(store.state.connectedDevices.map(\.id)),
+            ["srv_local", "srv_linux", "srv_ssh"],
+            "Local connectedHosts delta must preserve all saved remote hostDevices"
+        )
+
+        // Mark bconv_chief_main as read on srv_local (records watermark b_3 under srv_local)
+        store.openBotConversation("bconv_chief_main")
+        XCTAssertEqual(store.botReadWatermarks["bconv_chief_main"]?.lastReadBubbleId, "b_3")
+
+        // Switch to remote host srv_linux: remote connectedHosts delta must NOT wipe saved devices,
+        // and remote bconv_chief_main with identical conversationId/bubbleId must NOT inherit srv_local's read watermark!
+        store.selectDockItem(SeedData.coreChatId)
+        XCTAssertTrue(store.selectHostDevice("srv_linux"))
+        let remoteConnectedHost = try JSONDecoder().decode(
+            WireConnectedHost.self,
+            from: Data(#"{"id":"srv_linux","name":"Linux Workstation","platform":"Linux","statusLabel":"在线","isCurrent":true,"osKind":"LINUX"}"#.utf8)
+        )
+        var remoteBot = bot
+        remoteBot.hostId = "srv_linux"
+        let remoteConv = BotConversation(
+            botId: remoteBot.id,
+            unreadCount: 1,
+            lastTime: "10:05",
+            messages: [b3],
+            id: "bconv_chief_main",
+            title: remoteBot.name,
+            kind: .DIRECT,
+            memberBotIds: [remoteBot.id],
+            hostId: "srv_linux",
+            readSeq: 3,
+            lastReadBubbleId: ""
+        )
+        store.applyRemoteSnapshot(
+            try makeSecurityReviewSnapshot(
+                store: store,
+                rev: 1,
+                stateHash: "hash_remote_1",
+                serverId: "srv_linux",
+                hostName: "Linux Workstation",
+                connectedHosts: [remoteConnectedHost],
+                bots: [remoteBot],
+                botConversations: [remoteConv]
+            )
+        )
+        store.applyRemoteDelta(WireDeltaPatch(rev: 2, kind: "connectedHosts", connectedHosts: [remoteConnectedHost]))
+        XCTAssertEqual(
+            Set(store.state.connectedDevices.map(\.id)),
+            ["srv_local", "srv_linux", "srv_ssh"],
+            "Remote connectedHosts delta must never wipe locally saved hostDevices"
+        )
+        XCTAssertNil(
+            store.botReadWatermarks["bconv_chief_main"],
+            "botReadWatermarks must be isolated per host serverId"
+        )
+        XCTAssertEqual(
+            store.state.botConversations.first { $0.id == "bconv_chief_main" }?.unreadCount,
+            1,
+            "Unread conversation on remote host must not be suppressed by local host's watermark"
+        )
+    }
+
+    @MainActor
+    func testHelloStateHashResyncValidationAndSecureDaemonLogPermissions() throws {
+        // 1. HelloParams includes stateHash only when lastRev > 0 and stateHash is non-empty
+        let h0 = MiloDaemonClient.buildHelloParams(lastRev: 0, lastStateHash: "sha256_abc")
+        XCTAssertEqual(h0.lastRev, 0)
+        XCTAssertNil(h0.stateHash)
+
+        let hEmpty = MiloDaemonClient.buildHelloParams(lastRev: 7, lastStateHash: "   ")
+        XCTAssertEqual(hEmpty.lastRev, 7)
+        XCTAssertNil(hEmpty.stateHash)
+
+        let hValid = MiloDaemonClient.buildHelloParams(lastRev: 7, lastStateHash: "sha256_state_7")
+        XCTAssertEqual(hValid.lastRev, 7)
+        XCTAssertEqual(hValid.stateHash, "sha256_state_7")
+
+        // 2. sync.snapshot updates client.currentLastStateHash and stop() resets it
+        let store = AppStore(inMemory: true)
+        defer { store.daemonClient.invalidate() }
+        let client = MiloDaemonClient()
+        defer { client.invalidate() }
+        let snap = try makeSecurityReviewSnapshot(
+            store: store,
+            rev: 14,
+            stateHash: "sha256_snap_14",
+            serverId: "srv_test_hash"
+        )
+        struct SnapEnvelope: Encodable {
+            let type: String = "sync.snapshot"
+            let ok: Bool = true
+            let snapshot: WireWorkspaceSnapshot
+        }
+        client.handleDecodedEnvelope(rawData: try JSONEncoder().encode(SnapEnvelope(snapshot: snap)))
+        XCTAssertEqual(client.currentLastStateHash, "sha256_snap_14")
+        client.stop()
+        XCTAssertEqual(client.currentLastStateHash, "")
+
+        // 3. triggerSnapshotResync response validator rejects ok:false and malformed responses
+        XCTAssertFalse(MiloDaemonClient.isValidResyncHelloResponse(Data(#"{"type":"rpc.result","ok":false,"error":"busy"}"#.utf8)))
+        XCTAssertFalse(MiloDaemonClient.isValidResyncHelloResponse(Data(#"{"type":"sync.snapshot","ok":false}"#.utf8)))
+        XCTAssertFalse(MiloDaemonClient.isValidResyncHelloResponse(Data(#"{}"#.utf8)))
+        XCTAssertFalse(MiloDaemonClient.isValidResyncHelloResponse(Data("not-json".utf8)))
+        XCTAssertTrue(MiloDaemonClient.isValidResyncHelloResponse(Data(#"{"type":"sync.snapshot","ok":true}"#.utf8)))
+        XCTAssertTrue(MiloDaemonClient.isValidResyncHelloResponse(Data(#"{"type":"sync.delta_batch","ok":true}"#.utf8)))
+
+        // 4. MiloDaemonSupervisor enforces 0700 on ~/.milo dir and 0600 on milod.log (tightening permissive existing modes too)
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("milo_sup_perm_\(UUID().uuidString)", isDirectory: true)
+        let logDir = tempRoot.appendingPathComponent(".milo", isDirectory: true)
+        try FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        let preLog = logDir.appendingPathComponent("milod.log")
+        _ = FileManager.default.createFile(atPath: preLog.path, contents: Data("old".utf8), attributes: [.posixPermissions: 0o644])
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let preparedLog = MiloDaemonSupervisor.prepareSecureDaemonLogFile(in: logDir)
+        XCTAssertEqual(preparedLog.path, preLog.path)
+        let dirMode = ((try FileManager.default.attributesOfItem(atPath: logDir.path))[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        let fileMode = ((try FileManager.default.attributesOfItem(atPath: preparedLog.path))[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        XCTAssertEqual(dirMode & 0o777, 0o700, "Daemon state/log directory must enforce 0700 permissions")
+        XCTAssertEqual(fileMode & 0o777, 0o600, "milod.log must enforce 0600 permissions")
+    }
+
+    @MainActor
+    func testExternalURLSchemeValidationAndNoRawWorkspaceOpenGate() throws {
+        XCTAssertEqual(
+            MiloSafeExternalURL.validatedWebURL("https://login.tailscale.com/a/12345")?.absoluteString,
+            "https://login.tailscale.com/a/12345"
+        )
+        XCTAssertEqual(
+            MiloSafeExternalURL.validatedWebURL("  HTTP://127.0.0.1:8787/preview  ")?.scheme?.lowercased(),
+            "http"
+        )
+
+        let forbiddenURLs = [
+            "",
+            "   ",
+            "file:///System/Applications/Calculator.app",
+            "javascript:alert(1)",
+            "applescript://com.apple.scripteditor?action=new",
+            "ssh://attacker.example.com",
+            "milo://pair#offer=abc",
+            "data:text/html,<script>alert(1)</script>",
+            "about:blank",
+            "https:///missing-host",
+            "http://"
+        ]
+        for bad in forbiddenURLs {
+            XCTAssertNil(
+                MiloSafeExternalURL.validatedWebURL(bad),
+                "MiloSafeExternalURL must reject non-http/https or hostless URL: \(bad)"
+            )
+        }
+
+        let pkgRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let auditedViews = [
+            "Sources/MiloCore/Views/Bot/BotWorkspaceView.swift",
+            "Sources/MiloCore/Views/Modals/SettingsModalView.swift",
+            "Sources/MiloCore/Views/Modals/ProvidersUsageSettingsView.swift"
+        ]
+        for relPath in auditedViews {
+            let fileURL = pkgRoot.appendingPathComponent(relPath)
+            let src = try String(contentsOf: fileURL, encoding: .utf8)
+            XCTAssertFalse(
+                src.contains("NSWorkspace.shared.open("),
+                "\(relPath) must route external browser launches through MiloSafeExternalURL.open instead of raw NSWorkspace.shared.open"
+            )
+            XCTAssertTrue(
+                src.contains("MiloSafeExternalURL.open("),
+                "\(relPath) must validate external URLs via MiloSafeExternalURL.open"
+            )
+        }
     }
 }

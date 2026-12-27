@@ -1143,6 +1143,7 @@ class AppStoreAndPhysicsTest {
 
         AppStore.connectedDevices.clear()
         AppStore.connectedDevices.addAll(savedHosts)
+        AppStore.clearHostSwitchProgressForTests()
 
         // 3. Appearance, reading, workspace isolation & haptics settings
         AppStore.syncSystemDarkMode(true)

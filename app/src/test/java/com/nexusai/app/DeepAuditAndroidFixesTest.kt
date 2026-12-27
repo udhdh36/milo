@@ -111,7 +111,7 @@ class DeepAuditAndroidFixesTest {
         val decodedConv = MiloWireCodec.decodeBotConversation(convJson)
         assertEquals(BotTicketStatus.FAILED, decodedConv.tickets.single().status)
         assertEquals("topic_alpha", decodedConv.queuedPrompts.single().topicId)
-        assertEquals(17, decodedConv.messageSeq)
+        assertEquals(17L, decodedConv.messageSeq)
 
         val proj = MiloWireCodec.decodeProject(
             JSONObject("""{"id":"p1","name":"Core","branch":"main","sectionName":"后端服务"}"""),
@@ -145,13 +145,13 @@ class DeepAuditAndroidFixesTest {
             ),
             id = "bconv_rx_persist",
             title = bot.name,
-            messageSeq = 9,
+            messageSeq = 9L,
         )
         val bos = ByteArrayOutputStream()
         BotPersistence.saveToStream(bos, listOf(bot), listOf(conv))
         val (_, loadedConvs) = BotPersistence.loadFromStream(ByteArrayInputStream(bos.toByteArray()))!!
         assertEquals(listOf("🔥", "📌"), loadedConvs.single().messages.single().reactions.map { it.emoji })
-        assertEquals(9, loadedConvs.single().messageSeq)
+        assertEquals(9L, loadedConvs.single().messageSeq)
 
         // Replay sanitizer preserves run-local agy_plan / call_0 steps
         val t1Think = "这是一段超过四十个字符的第一轮深度思考推理链内容，用于验证重放清洗结构性证据判断逻辑正确无误。"

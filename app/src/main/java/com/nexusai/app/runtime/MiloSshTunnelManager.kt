@@ -202,7 +202,7 @@ object MiloSshTunnelManager {
     fun clearPinnedHostKey(targetRaw: String) {
         val parsed = parseSshTarget(targetRaw) ?: return
         synchronized(lock) {
-            val map = loadHostKeyMapLocked()
+            val map = runCatching { loadHostKeyMapLocked() }.getOrNull() ?: return
             if (map.remove(parsed.hostPortKey) != null) {
                 saveHostKeyMapLocked(map)
             }
@@ -212,7 +212,15 @@ object MiloSshTunnelManager {
     fun clearAllPinnedHostKeys() {
         synchronized(lock) {
             memHostKeys.clear()
+            hostKeyStoreDecryptionFailed = false
             MiloRemoteClient.writeEncryptedSecret(PREF_SSH_HOST_KEYS, null)
+        }
+    }
+
+    internal fun resetInMemoryHostKeysForTests() {
+        synchronized(lock) {
+            memHostKeys.clear()
+            hostKeyStoreDecryptionFailed = false
         }
     }
 
@@ -369,6 +377,41 @@ object MiloSshTunnelManager {
         }
     }
 
+    internal const val REMOTE_LOCAL_TOKEN_EXEC_CMD =
+        "/bin/sh -c 'cat \"\$HOME/.milo/local_auth_token\" 2>/dev/null'"
+
+    @Volatile
+    private var hostKeyStoreDecryptionFailed: Boolean = false
+
+    internal fun drainExecTokenStream(
+        inp: java.io.InputStream,
+        isChannelClosed: () -> Boolean,
+        timeoutMs: Long = 2500L,
+    ): String {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(256)
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (out.size() < 256 && System.currentTimeMillis() < deadline) {
+            if (inp.available() > 0) {
+                val n = inp.read(buf, 0, minOf(buf.size, 256 - out.size()))
+                if (n <= 0) break
+                out.write(buf, 0, n)
+            } else if (isChannelClosed()) {
+                break
+            } else {
+                Thread.sleep(25L)
+            }
+        }
+        // Final drain so fast 64-byte outputs arriving simultaneously with SSH_MSG_CHANNEL_CLOSE are never missed.
+        while (out.size() < 256) {
+            val n = inp.read(buf, 0, minOf(buf.size, 256 - out.size()))
+            if (n <= 0) break
+            out.write(buf, 0, n)
+        }
+        val tok = String(out.toByteArray(), Charsets.UTF_8).trim()
+        return if (tok.length >= 24 && tok.none { it.isWhitespace() }) tok else ""
+    }
+
     /**
      * Reads ~/.milo/local_auth_token over the already-authenticated SSH session in memory only.
      * Never persists or logs the token; returns empty string if absent (e.g. jump-host/bastion).
@@ -377,25 +420,10 @@ object MiloSshTunnelManager {
         var ch: ChannelExec? = null
         return try {
             ch = (session.openChannel("exec") as? ChannelExec) ?: return ""
-            ch.setCommand("cat ~/.milo/local_auth_token 2>/dev/null")
+            ch.setCommand(REMOTE_LOCAL_TOKEN_EXEC_CMD)
             val inp = ch.inputStream
             ch.connect(2500)
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(256)
-            val deadline = System.currentTimeMillis() + 2500L
-            while (out.size() < 256 && System.currentTimeMillis() < deadline) {
-                if (inp.available() > 0) {
-                    val n = inp.read(buf, 0, minOf(buf.size, 256 - out.size()))
-                    if (n <= 0) break
-                    out.write(buf, 0, n)
-                } else if (ch.isClosed) {
-                    break
-                } else {
-                    Thread.sleep(25L)
-                }
-            }
-            val tok = String(out.toByteArray(), Charsets.UTF_8).trim()
-            if (tok.length >= 24 && tok.none { it.isWhitespace() }) tok else ""
+            drainExecTokenStream(inp, isChannelClosed = { ch.isClosed }, timeoutMs = 2500L)
         } catch (_: Throwable) {
             ""
         } finally {
@@ -419,15 +447,29 @@ object MiloSshTunnelManager {
     private fun loadHostKeyMapLocked(): MutableMap<String, String> {
         val out = LinkedHashMap<String, String>()
         out.putAll(memHostKeys)
-        val stored = MiloRemoteClient.readEncryptedSecret(PREF_SSH_HOST_KEYS)
-        if (!stored.isNullOrBlank()) {
-            runCatching {
-                val obj = JSONObject(stored)
-                val keys = obj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    val v = obj.optString(k, "")
-                    if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+        when (val outcome = MiloRemoteClient.readEncryptedSecretOutcome(PREF_SSH_HOST_KEYS)) {
+            is MiloRemoteClient.SecretReadOutcome.DecryptionFailed -> {
+                hostKeyStoreDecryptionFailed = true
+                if (memHostKeys.isEmpty()) {
+                    throw JSchException("SSH 主机密钥库解密失败，已拒绝连接以防指纹被覆盖")
+                }
+            }
+            is MiloRemoteClient.SecretReadOutcome.Missing -> {
+                hostKeyStoreDecryptionFailed = false
+            }
+            is MiloRemoteClient.SecretReadOutcome.Plain -> {
+                hostKeyStoreDecryptionFailed = false
+                val stored = outcome.value
+                if (stored.isNotBlank()) {
+                    runCatching {
+                        val obj = JSONObject(stored)
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val v = obj.optString(k, "")
+                            if (k.isNotBlank() && v.isNotBlank()) out[k] = v
+                        }
+                    }
                 }
             }
         }
@@ -437,6 +479,10 @@ object MiloSshTunnelManager {
     private fun saveHostKeyMapLocked(map: Map<String, String>) {
         memHostKeys.clear()
         memHostKeys.putAll(map)
+        if (hostKeyStoreDecryptionFailed) {
+            // Never overwrite an unreadable encrypted host-key database on disk.
+            return
+        }
         val obj = JSONObject()
         map.forEach { (k, v) -> obj.put(k, v) }
         MiloRemoteClient.writeEncryptedSecret(PREF_SSH_HOST_KEYS, obj.toString())

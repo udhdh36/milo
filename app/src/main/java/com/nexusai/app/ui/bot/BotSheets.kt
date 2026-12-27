@@ -437,7 +437,12 @@ object BotSheets {
     }
 
     fun showPromptQueueSheet(context: Context, conversationId: String) {
-        showCenteredModalCard(context, hasTextInput = true) { ctx, dialog, body ->
+        var unsubscribeRef: (() -> Unit)? = null
+        showCenteredModalCard(
+            context = context,
+            hasTextInput = true,
+            onDismiss = { unsubscribeRef?.invoke() },
+        ) { ctx, dialog, body ->
             val p = AppStore.palette
             val container = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
             var editingId: String? = null
@@ -595,7 +600,7 @@ object BotSheets {
                     renderQueue()
                 }
             }
-            dialog.setOnDismissListener { unsubscribe() }
+            unsubscribeRef = unsubscribe
         }
     }
 
@@ -1693,12 +1698,20 @@ object BotSheets {
                 }
             },
         )
-        dialog.setOnDismissListener {
-            onRequestSmoothDismiss = null
-            spring.stop()
-            pageContainer.animate().cancel()
-            scrim.animate().cancel()
-        }
+        com.nexusai.app.core.registerManagedDialog(
+            context = activity,
+            dialog = dialog,
+            immediateDismiss = {
+                onRequestSmoothDismiss = null
+                dialog.dismissImmediately()
+            },
+            onDismiss = {
+                onRequestSmoothDismiss = null
+                spring.stop()
+                pageContainer.animate().cancel()
+                scrim.animate().cancel()
+            },
+        )
         dialog.show()
         if (ValueAnimator.areAnimatorsEnabled()) {
             spring.animateTo(screenW, 0f)
@@ -1715,6 +1728,7 @@ object BotSheets {
     private fun showCenteredModalCard(
         context: Context,
         hasTextInput: Boolean,
+        onDismiss: (() -> Unit)? = null,
         contentBuilder: (Context, ComponentDialog, LinearLayout) -> Unit,
     ) {
         val activity = context.findActivity() ?: return
@@ -1860,12 +1874,21 @@ object BotSheets {
                 }
             },
         )
-        dialog.setOnDismissListener {
-            onRequestSmoothDismiss = null
-            spring.stop()
-            card.animate().cancel()
-            scrim.animate().cancel()
-        }
+        com.nexusai.app.core.registerManagedDialog(
+            context = activity,
+            dialog = dialog,
+            immediateDismiss = {
+                onRequestSmoothDismiss = null
+                dialog.dismissImmediately()
+            },
+            onDismiss = {
+                onRequestSmoothDismiss = null
+                spring.stop()
+                card.animate().cancel()
+                scrim.animate().cancel()
+                onDismiss?.invoke()
+            },
+        )
         dialog.show()
         if (ValueAnimator.areAnimatorsEnabled()) {
             card.alpha = 0f

@@ -575,7 +575,9 @@ func (s *Store) hydrateLoadedDiskState(disk DiskState) DiskState {
 			s.botOrderSeq.Store(int64(disk.BotConversations[i].OrderSeq))
 		}
 	}
-	if sanitized && disk.Rev > 0 {
+	// Always advance Rev across daemon restarts so reconnecting clients with the pre-restart rev
+	// receive a fresh sync.snapshot (with rotated PairingOfferURI and reset runtime/tunnel status).
+	if disk.Rev > 0 || sanitized {
 		disk.Rev++
 	}
 	// Migrate away legacy pre-v2.35 demo Quota & hardcoded workspace paths
@@ -1129,7 +1131,7 @@ func (s *Store) refreshHostInfoLocked(port int, relayURL string) {
 		RelayURL:              relayURL,
 		RequireDeviceApproval: s.disk.RequireDeviceApproval,
 		PairedDevices:         append([]proto.PairedDevice(nil), s.disk.PairedDevices...),
-		Version:               "2.35.21",
+		Version:               "2.35.22",
 	}
 	if strings.TrimSpace(s.disk.CustomTunnelURL) != "" {
 		s.hostInfo.TunnelURL = strings.TrimSpace(s.disk.CustomTunnelURL)
@@ -1598,7 +1600,17 @@ const maxPendingDeviceRequests = 8
 func (s *Store) RegisterOrRequestDevice(
 	deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr string,
 ) (proto.PairedDevice, string, bool) {
-	return s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, false, false, false)
+	return s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, false, false, false, false, false)
+}
+
+// RegisterOrRequestDeviceAuthenticated registers or updates a device while indicating whether the
+// caller presented a verified offerToken or cryptographically proved possession of clientPubKey.
+func (s *Store) RegisterOrRequestDeviceAuthenticated(
+	deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr string,
+	authenticatedOffer bool,
+	pubKeyProven bool,
+) (proto.PairedDevice, string, bool) {
+	return s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, false, false, false, authenticatedOffer, pubKeyProven)
 }
 
 // RegisterOrRequestDeviceWithPolicy is RegisterOrRequestDevice with an option to require host approval
@@ -1607,7 +1619,7 @@ func (s *Store) RegisterOrRequestDeviceWithPolicy(
 	deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr string,
 	forceApproval bool,
 ) (proto.PairedDevice, string, bool) {
-	return s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, forceApproval, false, false)
+	return s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, forceApproval, false, false, false, false)
 }
 
 // RegisterOrRequestDeviceAutoApproved immediately approves a device when the caller already proved
@@ -1615,7 +1627,7 @@ func (s *Store) RegisterOrRequestDeviceWithPolicy(
 func (s *Store) RegisterOrRequestDeviceAutoApproved(
 	deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr string,
 ) (proto.PairedDevice, string, bool) {
-	return s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, false, true, false)
+	return s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, false, true, false, true, true)
 }
 
 // RegisterUnauthenticatedApprovalRequest creates a strictly PENDING approval request for a direct
@@ -1624,7 +1636,7 @@ func (s *Store) RegisterOrRequestDeviceAutoApproved(
 func (s *Store) RegisterUnauthenticatedApprovalRequest(
 	deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr string,
 ) proto.PairedDevice {
-	dev, _, _ := s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, true, false, true)
+	dev, _, _ := s.registerDeviceInternal(deviceID, deviceName, platform, osKind, clientPubKey, safetyFP, transport, remoteAddr, true, false, true, false, false)
 	return dev
 }
 
@@ -1633,6 +1645,8 @@ func (s *Store) registerDeviceInternal(
 	forceApproval bool,
 	autoApprove bool,
 	isolateExistingApproved bool,
+	authenticatedOffer bool,
+	pubKeyProven bool,
 ) (proto.PairedDevice, string, bool) {
 	now := time.Now().UnixMilli()
 	cleanID := strings.TrimSpace(deviceID)
@@ -1676,13 +1690,19 @@ func (s *Store) registerDeviceInternal(
 			}
 		}
 
-		// Security: never allow a mismatched or missing ClientPubKey (or an unauthenticated caller)
-		// to hijack an existing device's approval state, overwrite its PENDING/APPROVED slot, or wipe its DeviceToken.
+		// Security: never allow a mismatched or missing ClientPubKey (or an unauthenticated caller
+		// that has not proved offerToken or private-key possession) to hijack an existing device's
+		// approval state, overwrite its PENDING/APPROVED slot, or read back its DeviceToken.
 		if idx >= 0 {
 			existing := d.PairedDevices[idx]
+			unprovenExisting := !autoApprove && !authenticatedOffer && !pubKeyProven &&
+				(existing.Status == "APPROVED" || existing.Status == "PENDING")
 			pubConflict := (existing.ClientPubKey != "" && existing.ClientPubKey != cleanPub) ||
-				(existing.ClientPubKey == "" && cleanPub != "" && existing.Status == "APPROVED" && d.RequireDeviceApproval)
-			if pubConflict || (isolateExistingApproved && (existing.Status == "APPROVED" || existing.Status == "PENDING")) {
+				(existing.ClientPubKey == "" && !autoApprove && (!authenticatedOffer || cleanPub != ""))
+			if pubConflict || unprovenExisting || (isolateExistingApproved && (existing.Status == "APPROVED" || existing.Status == "PENDING")) {
+				if !autoApprove && !authenticatedOffer && !pubKeyProven && cleanPub != "" && existing.ClientPubKey == cleanPub {
+					cleanPub = ""
+				}
 				idx = -1
 				cleanID = s.NextID("mob")
 			} else {

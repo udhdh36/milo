@@ -1119,10 +1119,14 @@ struct ProvidersUsageSettingsView: View {
             authBusyProvider = nil
             if res.ok {
                 if !res.authUrl.isEmpty {
+                    guard MiloSafeExternalURL.validatedWebURL(res.authUrl) != nil else {
+                        store.showToast(L("已拦截不安全的登录链接", "Blocked unsafe login link"))
+                        return
+                    }
                     if let onShowAuthLinkConfirm {
                         onShowAuthLinkConfirm(provider, res.authUrl)
-                    } else if let url = URL(string: res.authUrl) {
-                        NSWorkspace.shared.open(url)
+                    } else {
+                        MiloSafeExternalURL.open(res.authUrl)
                     }
                 } else {
                     let msg = res.message.isEmpty ? L("已在宿主机发起 \(provider) 账户操作", "Started \(provider) auth flow on host") : res.message

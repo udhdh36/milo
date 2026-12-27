@@ -2975,7 +2975,7 @@ func (e *Engine) runProactiveScout(
 			AllowFallback:      true,
 			FallbackModel:      fallbackModel,
 			MiloMCP:            scoutMCP,
-			ExternalMCPServers: e.externalMCPServersIfEnabled(snap.Plugins),
+			ExternalMCPServers: e.externalMCPServersForPerm(snap.Plugins, pPerm, false),
 			CustomTools:        scoutTools,
 			ExecuteCustomTool: func(tctx2 context.Context, name, rawArgs string) (string, proto.BotProcessStep, bool) {
 				return e.ExecuteBotTool(tctx2, toolCtx, name, rawArgs)

@@ -618,6 +618,11 @@ func (e *Engine) RunDAG(ctx context.Context, req DAGRequest) (DAGResult, error) 
 					if dErr != nil {
 						nr.Status = "FAILED"
 						nr.Error = dErr.Error()
+					} else if strings.EqualFold(nr.Status, "FAILED") || strings.EqualFold(nr.Status, "CANCELLED") || strings.EqualFold(nr.Status, "INTERRUPTED") || strings.TrimSpace(nr.Error) != "" {
+						nr.Status = "FAILED"
+						if strings.TrimSpace(nr.Error) == "" {
+							nr.Error = "subagent did not complete"
+						}
 					}
 
 					// Optional verify_cmd gate — strictly gated to FULL_ACCESS (never violates REVIEW_FIXES.md).
@@ -662,18 +667,18 @@ func (e *Engine) RunDAG(ctx context.Context, req DAGRequest) (DAGResult, error) 
 			ordered = append(ordered, nr)
 			if nr.SubagentID != "" {
 				subsForWakeup = append(subsForWakeup, DelegateSubagentResult{
-					SubagentID:     nr.SubagentID,
+					SubagentID:      nr.SubagentID,
 					ParentSessionID: parentID,
-					Title:          nr.Title,
-					Provider:       nr.Provider,
-					Model:          nr.Model,
-					Status:         nr.Status,
-					DurationLabel:  nr.DurationLabel,
-					Output:         nr.Output,
-					Error:          nr.Error,
-					DiffAdded:      nr.DiffAdded,
-					DiffRemoved:    nr.DiffRemoved,
-					WorktreeBranch: nr.WorktreeBranch,
+					Title:           nr.Title,
+					Provider:        nr.Provider,
+					Model:           nr.Model,
+					Status:          nr.Status,
+					DurationLabel:   nr.DurationLabel,
+					Output:          nr.Output,
+					Error:           nr.Error,
+					DiffAdded:       nr.DiffAdded,
+					DiffRemoved:     nr.DiffRemoved,
+					WorktreeBranch:  nr.WorktreeBranch,
 				})
 			}
 		}
@@ -692,14 +697,25 @@ func (e *Engine) RunDAG(ctx context.Context, req DAGRequest) (DAGResult, error) 
 			Nodes:           ordered,
 		}
 		out.SummaryMarkdown = formatDAGSummaryMarkdown(out)
-		if !wait && wakeupMode != WakeupNone {
+		if !wait && wakeupMode != WakeupNone && runCtx.Err() == nil {
 			e.triggerDirectAsyncWakeup(parentID, "DAG 编排 · "+dagName, out.SummaryMarkdown, subsForWakeup)
 		}
 		return out
 	}
 
 	if !wait {
-		go executeDAGFn(context.Background())
+		started := e.spawnBackground(func(bgCtx context.Context) {
+			asyncCtx, cancel := context.WithCancel(bgCtx)
+			e.registerAsyncParentCancel(parentID, dagID, cancel)
+			defer func() {
+				e.unregisterAsyncParentCancel(parentID, dagID)
+				cancel()
+			}()
+			executeDAGFn(asyncCtx)
+		})
+		if !started {
+			return DAGResult{}, fmt.Errorf("engine is stopping")
+		}
 		return DAGResult{
 			DAGID:           dagID,
 			ParentSessionID: parentID,

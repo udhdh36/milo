@@ -55,7 +55,7 @@ import java.util.concurrent.atomic.AtomicBoolean
  */
 object BotPersistence {
     private const val MAGIC = 0x4D424F54 // "MBOT"
-    private const val VERSION = 12
+    private const val VERSION = 13
     private const val FILE_NAME = "bot_workspace_v1.bin"
 
     @Volatile
@@ -100,6 +100,25 @@ object BotPersistence {
             suppressSave = false
         }
     }
+
+    internal fun <T> withTempTargetFileForTests(file: File, block: () -> T): T {
+        val prev = targetFile
+        val prevDirty = dirty.get()
+        targetFile = file
+        dirty.set(false)
+        return try {
+            block()
+        } finally {
+            synchronized(scheduleLock) {
+                pendingTask?.cancel(false)
+                pendingTask = null
+            }
+            dirty.set(prevDirty)
+            targetFile = prev
+        }
+    }
+
+    internal fun isDirtyForTests(): Boolean = dirty.get()
 
     /**
      * Marks bot state dirty and schedules a single debounced snapshot capture.
@@ -910,7 +929,7 @@ object BotPersistence {
         dos.writeByte(when (fastOvr) { null -> 0; true -> 1; false -> 2 })
         dos.writeLong(c.readSeq)
         dos.writeLongString(c.lastReadBubbleId)
-        dos.writeInt(c.messageSeq)
+        dos.writeLong(c.messageSeq)
         dos.writeLong(c.updatedAtMs)
     }
 
@@ -1014,7 +1033,11 @@ object BotPersistence {
         }
         val readSeq = if (version >= 6) dis.readLong() else 0L
         val lastReadBubbleId = if (version >= 6) dis.readLongString() else ""
-        val messageSeq = if (version >= 7) dis.readInt() else 0
+        val messageSeq = when {
+            version >= 13 -> dis.readLong()
+            version >= 7 -> dis.readInt().toLong()
+            else -> 0L
+        }
         val rawUpdatedAtMs = if (version >= 11) dis.readLong() else 0L
 
         val parsedConvRunState = BotRunState.entries.firstOrNull { it.name == runStateName } ?: BotRunState.IDLE

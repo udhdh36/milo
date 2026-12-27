@@ -47,6 +47,9 @@ type Manager struct {
 	findBinary    func() (string, error)
 	ensureInstall func(context.Context) (string, error)
 	runSeq        uint64
+	emitSeq       uint64
+	emitMu        sync.Mutex
+	appliedSeq    uint64
 }
 
 func NewManager(onChange func(TunnelState)) *Manager {
@@ -250,10 +253,20 @@ func (m *Manager) Status() TunnelState {
 }
 
 func (m *Manager) emitLocked() {
+	m.emitSeq++
+	seq := m.emitSeq
 	st := m.state
 	cb := m.onChange
 	if cb != nil {
-		go cb(st)
+		go func(seq uint64, st TunnelState) {
+			m.emitMu.Lock()
+			defer m.emitMu.Unlock()
+			if seq < m.appliedSeq {
+				return
+			}
+			m.appliedSeq = seq
+			cb(st)
+		}(seq, st)
 	}
 }
 

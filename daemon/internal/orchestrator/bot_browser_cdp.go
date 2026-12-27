@@ -2462,11 +2462,39 @@ func (t *liveBrowserTab) nudgeX11StreamFrames(delays ...time.Duration) {
 // adoptX11BlankTargetNavigation intercepts target="_blank" / new-tab window.open navigations in X11 --app mode,
 // navigates the active chromeless --app window directly to targetURL, closes the redundant background tab,
 // and keeps the chromeless --app window staged at (0,0) with zero 85px omnibox chrome.
+func (t *liveBrowserTab) checkTabPublicURL(ctx context.Context, rawURL string) (string, error) {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return "", errors.New("empty url")
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return "", fmt.Errorf("invalid url: %q", rawURL)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("禁止访问非 http/https 协议: %s", parsed.Scheme)
+	}
+	if t != nil && t.hostMgr != nil && t.hostMgr.allowLoopbackForTest && isLoopbackHostname(parsed.Hostname()) {
+		return u, nil
+	}
+	if _, err := providers.ValidatePublicFetchURL(ctx, u); err != nil {
+		return "", err
+	}
+	return u, nil
+}
+
 func (t *liveBrowserTab) adoptX11BlankTargetNavigation(targetURL string) {
 	if t == nil || strings.TrimSpace(targetURL) == "" {
 		return
 	}
-	t.startAsyncNavigate(targetURL)
+	vctx, vcancel := context.WithTimeout(context.Background(), 3*time.Second)
+	safeURL, vErr := t.checkTabPublicURL(vctx, targetURL)
+	vcancel()
+	if vErr != nil {
+		return
+	}
+	t.startAsyncNavigate(safeURL)
 	mgr := t.hostMgr
 	if mgr == nil {
 		return
@@ -3294,6 +3322,16 @@ func (t *liveBrowserTab) extractDOMSnapshot(ctx context.Context) (pageDOMSnapsho
 	var snap pageDOMSnapshot
 	if err := json.Unmarshal([]byte(evalResp.Result.Value), &snap); err != nil {
 		return pageDOMSnapshot{}, err
+	}
+	if !isBlankOrInitBrowserURL(snap.URL) {
+		if _, vErr := t.checkTabPublicURL(ctx, snap.URL); vErr != nil {
+			_, _ = t.cdp.Call(ctx, "Page.navigate", map[string]any{"url": "about:blank"})
+			t.mu.Lock()
+			t.currentURL = "about:blank"
+			t.currentTitle = ""
+			t.mu.Unlock()
+			return pageDOMSnapshot{}, fmt.Errorf("已拦截受限内网/本地重定向地址: %w", vErr)
+		}
 	}
 	t.mu.Lock()
 	if !isBlankOrInitBrowserURL(snap.URL) {

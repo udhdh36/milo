@@ -917,11 +917,9 @@ public struct SettingsModalView: View {
                                         .font(.system(size: MiloTypography.sm, design: .monospaced))
                                         .monospacedDigit()
                                         .foregroundStyle(palette.success)
-                                } else if embTs.enabled && !embTs.authUrl.isEmpty {
+                                } else if embTs.enabled && MiloSafeExternalURL.validatedWebURL(embTs.authUrl) != nil {
                                     MiloPillButton(title: L("去登录", "Sign In")) {
-                                        if let u = URL(string: embTs.authUrl) {
-                                            NSWorkspace.shared.open(u)
-                                        }
+                                        MiloSafeExternalURL.open(embTs.authUrl)
                                     }
                                 } else if embTs.enabled || embeddedTsBusy {
                                     Text(L("连接中…", "Connecting…"))
@@ -953,9 +951,12 @@ public struct SettingsModalView: View {
                                             embeddedTsBusy = false
                                             if let st = res.status, st.running {
                                                 store.showToast(L("内置 Tailscale 已连接 (\(st.selfIp))", "Tailscale connected (\(st.selfIp))"))
-                                            } else if let st = res.status, !st.authUrl.isEmpty, let u = URL(string: st.authUrl) {
-                                                NSWorkspace.shared.open(u)
-                                                store.showToast(L("请在浏览器完成登录授权", "Complete authorization in browser"))
+                                            } else if let st = res.status, !st.authUrl.isEmpty {
+                                                if MiloSafeExternalURL.open(st.authUrl) {
+                                                    store.showToast(L("请在浏览器完成登录授权", "Complete authorization in browser"))
+                                                } else {
+                                                    store.showToast(L("已拦截不安全的登录链接", "Blocked unsafe login link"))
+                                                }
                                             } else if !res.ok {
                                                 store.showToast(res.error.isEmpty ? L("启动失败", "Failed to start") : res.error)
                                             }
@@ -999,8 +1000,10 @@ public struct SettingsModalView: View {
                                             embeddedTsBusy = false
                                             if let st = res.status, st.running {
                                                 store.showToast(L("内置 Tailscale 已连接", "Tailscale connected"))
-                                            } else if let st = res.status, !st.authUrl.isEmpty, let u = URL(string: st.authUrl) {
-                                                NSWorkspace.shared.open(u)
+                                            } else if let st = res.status, !st.authUrl.isEmpty {
+                                                if !MiloSafeExternalURL.open(st.authUrl) {
+                                                    store.showToast(L("已拦截不安全的登录链接", "Blocked unsafe login link"))
+                                                }
                                             } else if !res.ok {
                                                 store.showToast(res.error)
                                             }
@@ -1681,8 +1684,8 @@ public struct SettingsModalView: View {
 
     @ViewBuilder
     private var aboutScreen: some View {
-        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.35.11"
-        let appBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "82"
+        let appVersion = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.35.22"
+        let appBuild = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "93"
         let activeHost = store.hostById(store.currentHostId())
 
         MiloSurfaceCard(padding: 18, radius: 14) {
@@ -2046,9 +2049,7 @@ public struct SettingsModalView: View {
                 onConfirm: {
                     let link = authConfirm.url
                     pendingAuthLinkConfirm = nil
-                    if let url = URL(string: link) {
-                        NSWorkspace.shared.open(url)
-                    } else {
+                    if !MiloSafeExternalURL.open(link) {
                         store.showToast(L("无法打开浏览器", "Unable to open browser"))
                     }
                 },

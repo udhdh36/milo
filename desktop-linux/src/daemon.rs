@@ -307,7 +307,27 @@ pub fn can_use_direct_http_transport(ws_url: &str) -> bool {
     false
 }
 
-pub fn effective_bearer_token(ws_url: &str, remote_token: Option<&str>) -> Option<String> {
+pub const DEFAULT_SUPERVISED_PORT: u16 = 8787;
+
+pub fn is_supervised_local_url(ws_url: &str, supervised_port: u16) -> bool {
+    url::Url::parse(ws_url)
+        .ok()
+        .map(|u| {
+            is_loopback_host(u.host_str())
+                && u.port_or_known_default() == Some(supervised_port)
+        })
+        .unwrap_or(false)
+}
+
+pub(crate) fn resolve_effective_bearer_token<F>(
+    ws_url: &str,
+    remote_token: Option<&str>,
+    supervised_port: u16,
+    read_local: F,
+) -> Option<String>
+where
+    F: FnOnce() -> Option<String>,
+{
     if !can_use_direct_http_transport(ws_url) {
         return None;
     }
@@ -317,14 +337,24 @@ pub fn effective_bearer_token(ws_url: &str, remote_token: Option<&str>) -> Optio
     {
         return Some(tok);
     }
-    if let Ok(u) = url::Url::parse(ws_url) {
-        if is_loopback_host(u.host_str()) {
-            if let Some(local) = read_local_auth_token() {
-                return Some(local);
-            }
+    if is_supervised_local_url(ws_url, supervised_port) {
+        if let Some(local) = read_local() {
+            return Some(local);
         }
     }
     None
+}
+
+pub fn effective_bearer_token_for_port(
+    ws_url: &str,
+    remote_token: Option<&str>,
+    supervised_port: u16,
+) -> Option<String> {
+    resolve_effective_bearer_token(ws_url, remote_token, supervised_port, read_local_auth_token)
+}
+
+pub fn effective_bearer_token(ws_url: &str, remote_token: Option<&str>) -> Option<String> {
+    effective_bearer_token_for_port(ws_url, remote_token, DEFAULT_SUPERVISED_PORT)
 }
 
 fn is_valid_single_label_hostname(host: &str) -> bool {
@@ -632,7 +662,7 @@ pub struct PairOfferInfo {
 }
 
 #[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairExchangeResult {
     #[serde(default, deserialize_with = "de_null_default")]
@@ -798,6 +828,18 @@ impl DaemonClient {
         rx
     }
 
+    pub fn spawn_blocking_io<T, F>(&self, f: F) -> oneshot::Receiver<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let (tx, rx) = oneshot::channel();
+        self.runtime.spawn_blocking(move || {
+            let _ = tx.send(f());
+        });
+        rx
+    }
+
     pub fn fetch_pair_offer_future(&self, rotate: bool) -> oneshot::Receiver<Result<PairOfferInfo, String>> {
         let (tx, rx) = oneshot::channel();
         let cfg = self.current_config();
@@ -805,6 +847,7 @@ impl DaemonClient {
         let http_lb = self.http_loopback.clone();
         let cmd_tx = self.cmd_tx.clone();
         let is_conn = self.is_connected();
+        let sup_port = self.supervisor.current_port();
         self.runtime.spawn(async move {
             // Prefer encrypted WebSocket RPC `pair.offer` whenever connected (works over loopback, LAN, Tailscale, Tunnel & Relay).
             if is_conn {
@@ -845,7 +888,9 @@ impl DaemonClient {
                 client.get(&url)
             }
             .timeout(Duration::from_secs(5));
-            if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
+            if let Some(tok) =
+                effective_bearer_token_for_port(&cfg.ws_url, cfg.device_token.as_deref(), sup_port)
+            {
                 req = req.header(AUTHORIZATION, format!("Bearer {tok}"));
             }
             let res = match req.send().await {
@@ -881,7 +926,7 @@ impl DaemonClient {
         let http_lb = self.http_loopback.clone();
         self.runtime.spawn(async move {
             let trimmed = offer_or_endpoint.trim().to_string();
-            let (candidates, offer_token, pinned_pk) =
+            let (candidates, offer_token, pinned_pk, expected_sid) =
                 if PairingOffer::is_offer_uri(&trimmed) {
                     match PairingOffer::decode_uri(&trimmed, true) {
                         Ok(offer) => {
@@ -898,7 +943,12 @@ impl DaemonClient {
                                 .into()));
                                 return;
                             }
-                            (eps, offer.ot.unwrap_or_default(), Some(offer.pk))
+                            (
+                                eps,
+                                offer.ot.unwrap_or_default(),
+                                Some(offer.pk),
+                                Some(offer.sid),
+                            )
                         }
                         Err(e) => {
                             let _ = tx.send(Err(e));
@@ -906,7 +956,7 @@ impl DaemonClient {
                         }
                     }
                 } else {
-                    (vec![normalize_ws_url(&trimmed)], String::new(), None)
+                    (vec![normalize_ws_url(&trimmed)], String::new(), None, None)
                 };
 
             let client_kp = ClientKeyPair::load_or_generate();
@@ -924,31 +974,6 @@ impl DaemonClient {
             });
 
             let mut last_err = t("无法连接目标主机", "Unable to connect to target host").to_string();
-            let validate_and_finish = |parsed: PairExchangeResult,
-                                       ws_url: String,
-                                       pinned_pk: &Option<String>|
-             -> Result<(PairExchangeResult, String, Option<String>), String> {
-                if let Some(ref pinned) = pinned_pk {
-                    let p_trim = pinned.trim();
-                    if !p_trim.is_empty() {
-                        if let Some(ref got) = parsed.host_pub_key {
-                            let g_trim = got.trim();
-                            if !g_trim.is_empty() && g_trim != p_trim {
-                                return Err(t(
-                                    "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
-                                    "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
-                                )
-                                .into());
-                            }
-                        }
-                    }
-                }
-                let pk = pinned_pk
-                    .clone()
-                    .filter(|s| !s.trim().is_empty())
-                    .or_else(|| parsed.host_pub_key.clone().filter(|s| !s.trim().is_empty()));
-                Ok((parsed, ws_url, pk))
-            };
 
             if candidates.len() <= 1 {
                 if let Some(ws_url) = candidates.into_iter().next() {
@@ -963,7 +988,12 @@ impl DaemonClient {
                     .await
                     {
                         Ok(parsed) => {
-                            let _ = tx.send(validate_and_finish(parsed, ws_url, &pinned_pk));
+                            let _ = tx.send(validate_pair_exchange_response(
+                                parsed,
+                                ws_url,
+                                &pinned_pk,
+                                expected_sid.as_deref(),
+                            ));
                             return;
                         }
                         Err(e) => {
@@ -1010,7 +1040,12 @@ impl DaemonClient {
                         for h in &probe_handles {
                             h.abort();
                         }
-                        let _ = tx.send(validate_and_finish(parsed, ws_url, &pinned_pk));
+                        let _ = tx.send(validate_pair_exchange_response(
+                            parsed,
+                            ws_url,
+                            &pinned_pk,
+                            expected_sid.as_deref(),
+                        ));
                         return;
                     }
                     Err(e) => {
@@ -1043,7 +1078,12 @@ impl DaemonClient {
                 .await
                 {
                     Ok(parsed) => {
-                        let _ = tx.send(validate_and_finish(parsed, ws_url, &pinned_pk));
+                        let _ = tx.send(validate_pair_exchange_response(
+                            parsed,
+                            ws_url,
+                            &pinned_pk,
+                            expected_sid.as_deref(),
+                        ));
                         return;
                     }
                     Err(e) => {
@@ -1066,7 +1106,7 @@ impl DaemonClient {
         pinned_pk: Option<String>,
         device_id: String,
         approval_code: String,
-        device_name: String,
+        _device_name: String,
     ) -> oneshot::Receiver<Result<PairExchangeResult, String>> {
         let (tx, rx) = oneshot::channel();
         let http = self.http.clone();
@@ -1081,23 +1121,24 @@ impl DaemonClient {
                 );
                 let client = pick_http_client(&http, &http_lb, &url);
                 match client.get(&url).timeout(Duration::from_secs(5)).send().await {
-                    Ok(resp) => resp
-                        .json::<PairExchangeResult>()
-                        .await
-                        .map_err(|e| e.to_string()),
+                    Ok(resp) => match resp.json::<PairExchangeResult>().await {
+                        Ok(parsed) => {
+                            finalize_pair_status_response(parsed, pinned_pk.as_deref(), None)
+                        }
+                        Err(e) => Err(e.to_string()),
+                    },
                     Err(e) => Err(e.to_string()),
                 }
             } else {
                 let client_kp = ClientKeyPair::load_or_generate();
-                let body = json!({
-                    "deviceId": device_id,
-                    "deviceName": device_name,
-                    "osKind": "LINUX",
-                    "platform": "Linux",
-                    "clientPubKey": client_kp.pub_b64,
-                });
-                exchange_pair_over_encrypted_ws(&ws_url, pinned_pk.as_deref(), &client_kp, &body)
-                    .await
+                poll_pair_status_over_encrypted_ws(
+                    &ws_url,
+                    pinned_pk.as_deref(),
+                    &client_kp,
+                    &device_id,
+                    &approval_code,
+                )
+                .await
             };
             let _ = tx.send(res);
         });
@@ -1106,10 +1147,7 @@ impl DaemonClient {
 
     pub fn is_loopback_connection(&self) -> bool {
         let cfg = self.current_config();
-        url::Url::parse(&cfg.ws_url)
-            .ok()
-            .map(|u| is_loopback_host(u.host_str()))
-            .unwrap_or(false)
+        is_supervised_local_url(&cfg.ws_url, self.supervisor.current_port())
     }
 
     pub fn current_cache_namespace(&self) -> String {
@@ -1350,9 +1388,12 @@ where
 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
     if is_relay_ws_url(ws_url) {
+        // Active session loop (`relay_client_kp == None`) authenticates via `pair.auth` + `deviceToken`,
+        // so always generate a fresh ephemeral X25519 keypair per Relay connection to guarantee unique
+        // `(c2s_key, s2c_key)` across reconnects and prevent `(key, nonce)` reuse or relay digest drops.
         let kp = relay_client_kp
             .cloned()
-            .unwrap_or_else(ClientKeyPair::load_or_generate);
+            .unwrap_or_else(ClientKeyPair::generate);
         loop {
             let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
@@ -1527,6 +1568,125 @@ where
     }
 }
 
+pub(crate) fn validate_pair_exchange_response(
+    parsed: PairExchangeResult,
+    ws_url: String,
+    pinned_pk: &Option<String>,
+    expected_sid: Option<&str>,
+) -> Result<(PairExchangeResult, String, Option<String>), String> {
+    let has_token = parsed
+        .device_token
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    if let Some(ref pinned) = pinned_pk {
+        let p_trim = pinned.trim();
+        if !p_trim.is_empty() {
+            let got_trim = parsed
+                .host_pub_key
+                .as_deref()
+                .map(|s| s.trim())
+                .unwrap_or("");
+            if got_trim.is_empty() {
+                if parsed.ok || has_token {
+                    return Err(t(
+                        "宿主机响应缺少公钥指纹，已拒绝配对（Fail-Closed）",
+                        "Host response missing public key fingerprint; pairing rejected (Fail-Closed)",
+                    )
+                    .into());
+                }
+            } else if got_trim != p_trim {
+                return Err(t(
+                    "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
+                    "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
+                )
+                .into());
+            }
+        }
+    }
+    if let Some(exp_sid) = expected_sid.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if let Some(got_sid) = parsed
+            .server_id
+            .as_deref()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            if got_sid != exp_sid {
+                return Err(t(
+                    "宿主机实例 ID 不匹配，已拒绝配对（Fail-Closed）",
+                    "Host server ID mismatch; pairing rejected (Fail-Closed)",
+                )
+                .into());
+            }
+        }
+    }
+    let pk = pinned_pk
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| parsed.host_pub_key.clone().filter(|s| !s.trim().is_empty()));
+    Ok((parsed, ws_url, pk))
+}
+
+pub(crate) fn finalize_pair_status_response(
+    mut parsed: PairExchangeResult,
+    pinned_pk: Option<&str>,
+    handshake_host_pub: Option<&str>,
+) -> Result<PairExchangeResult, String> {
+    if parsed
+        .status
+        .as_deref()
+        .map(|s| s.eq_ignore_ascii_case("PENDING"))
+        .unwrap_or(false)
+    {
+        parsed.pending_approval = true;
+    }
+    let has_token = parsed
+        .device_token
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let hs_trim = handshake_host_pub.map(|s| s.trim()).filter(|s| !s.is_empty());
+    if let Some(hs) = hs_trim {
+        let got_trim = parsed
+            .host_pub_key
+            .as_deref()
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if got_trim.is_empty() {
+            parsed.host_pub_key = Some(hs.to_string());
+        } else if got_trim != hs {
+            return Err(t(
+                "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
+                "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
+            )
+            .into());
+        }
+    }
+    if let Some(p_trim) = pinned_pk.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let got_trim = parsed
+            .host_pub_key
+            .as_deref()
+            .map(|s| s.trim())
+            .unwrap_or("");
+        if got_trim.is_empty() {
+            if parsed.ok || has_token {
+                return Err(t(
+                    "宿主机响应缺少公钥指纹，已拒绝配对（Fail-Closed）",
+                    "Host response missing public key fingerprint; pairing rejected (Fail-Closed)",
+                )
+                .into());
+            }
+        } else if got_trim != p_trim {
+            return Err(t(
+                "宿主机公钥指纹不匹配，已拒绝配对（Fail-Closed）",
+                "Host public key fingerprint mismatch; pairing rejected (Fail-Closed)",
+            )
+            .into());
+        }
+    }
+    Ok(parsed)
+}
+
 async fn exchange_pair_over_encrypted_ws(
     ws_url: &str,
     pinned_pk: Option<&str>,
@@ -1554,7 +1714,7 @@ async fn exchange_pair_over_encrypted_ws(
     .map_err(|e| format!("{}: {e}", t("无法连接目标主机", "Unable to connect to target host")))?;
 
     let (mut ws_sink, mut ws_read) = ws_stream.split();
-    let (mut e2ee, _server_id, host_pub) = match perform_ws_e2ee_handshake(
+    let (mut e2ee, hs_server_id, host_pub) = match perform_ws_e2ee_handshake(
         ws_url,
         pinned_pk,
         Some(client_kp),
@@ -1647,10 +1807,12 @@ async fn exchange_pair_over_encrypted_ws(
         if rep_env.ok != Some(true) {
             if let Ok(mut pending) = serde_json::from_value::<PairExchangeResult>(val) {
                 if pending.pending_approval {
-                    if pending.host_pub_key.as_deref().unwrap_or("").trim().is_empty() {
-                        pending.host_pub_key = Some(host_pub.clone());
+                    if pending.server_id.as_deref().unwrap_or("").trim().is_empty()
+                        && !hs_server_id.trim().is_empty()
+                    {
+                        pending.server_id = Some(hs_server_id.trim().to_string());
                     }
-                    break Ok(pending);
+                    break finalize_pair_status_response(pending, pinned_pk, Some(&host_pub));
                 }
             }
             break Err(rep_env
@@ -1663,10 +1825,172 @@ async fn exchange_pair_over_encrypted_ws(
                 t("解析配对结果失败", "Failed to parse pairing result")
             )
         })?;
-        if parsed.host_pub_key.as_deref().unwrap_or("").trim().is_empty() {
-            parsed.host_pub_key = Some(host_pub.clone());
+        if parsed.server_id.as_deref().unwrap_or("").trim().is_empty()
+            && !hs_server_id.trim().is_empty()
+        {
+            parsed.server_id = Some(hs_server_id.trim().to_string());
         }
-        break Ok(parsed);
+        break finalize_pair_status_response(parsed, pinned_pk, Some(&host_pub));
+    };
+    let _ = ws_sink.close().await;
+    reply_res
+}
+
+async fn poll_pair_status_over_encrypted_ws(
+    ws_url: &str,
+    pinned_pk: Option<&str>,
+    client_kp: &ClientKeyPair,
+    device_id: &str,
+    approval_code: &str,
+) -> Result<PairExchangeResult, String> {
+    let dial_url = match url::Url::parse(ws_url) {
+        Ok(mut u) => {
+            if u.path() == "/ws" && !u.query().unwrap_or("").contains("e2ee=") {
+                u.query_pairs_mut().append_pair("e2ee", "1");
+            }
+            u.to_string()
+        }
+        Err(_) => ws_url.to_string(),
+    };
+    let req = dial_url
+        .into_client_request()
+        .map_err(|e| format!("{}: {e}", t("无效配对地址", "Invalid pairing address")))?;
+    let (ws_stream, _) = tokio::time::timeout(
+        Duration::from_secs(6),
+        tokio_tungstenite::connect_async(req),
+    )
+    .await
+    .map_err(|_| t("配对握手超时", "Pairing handshake timed out").to_string())?
+    .map_err(|e| format!("{}: {e}", t("无法连接目标主机", "Unable to connect to target host")))?;
+
+    let (mut ws_sink, mut ws_read) = ws_stream.split();
+    let (mut e2ee, hs_server_id, host_pub) = match perform_ws_e2ee_handshake(
+        ws_url,
+        pinned_pk,
+        Some(client_kp),
+        &mut ws_sink,
+        &mut ws_read,
+        "pair_st_upg_1",
+    )
+    .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = ws_sink.close().await;
+            return Err(e);
+        }
+    };
+
+    let st_params = json!({
+        "deviceId": device_id,
+        "approvalCode": approval_code,
+    });
+    let st_raw = serde_json::to_vec(&OutgoingRpc {
+        id: "pair_st_1",
+        method: "pair.status",
+        params: &st_params,
+    })
+    .unwrap();
+    let sealed = e2ee.seal_frame(&st_raw)?;
+    ws_sink
+        .send(Message::Text(sealed.into()))
+        .await
+        .map_err(|e| {
+            format!(
+                "{}: {e}",
+                t(
+                    "发送加密配对状态查询失败",
+                    "Failed to send encrypted pairing status check"
+                )
+            )
+        })?;
+
+    let reply_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    let reply_res = loop {
+        let rem = reply_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if rem.is_zero() {
+            break Err(t(
+                "等待加密配对状态响应超时",
+                "Timed out waiting for encrypted pairing status response",
+            )
+            .to_string());
+        }
+        let next_msg = tokio::time::timeout(rem, ws_read.next())
+            .await
+            .map_err(|_| {
+                t(
+                    "等待加密配对状态响应超时",
+                    "Timed out waiting for encrypted pairing status response",
+                )
+                .to_string()
+            })?
+            .ok_or_else(|| t("配对通道已关闭", "Pairing channel closed").to_string())?
+            .map_err(|e| {
+                format!(
+                    "{}: {e}",
+                    t(
+                        "读取加密配对状态响应失败",
+                        "Failed to read encrypted pairing status response"
+                    )
+                )
+            })?;
+        let wire = match next_msg {
+            Message::Text(s) => s.to_string(),
+            Message::Binary(b) => String::from_utf8(b.to_vec()).map_err(|_| "invalid utf8")?,
+            Message::Ping(p) => {
+                let _ = ws_sink.send(Message::Pong(p)).await;
+                continue;
+            }
+            Message::Pong(_) => continue,
+            _ => return Err(t("配对通道关闭", "Pairing channel closed").into()),
+        };
+        let plain = e2ee.open_frame(&wire)?;
+        let rep_env: RpcEnvelope = serde_json::from_slice(&plain).map_err(|e| {
+            format!(
+                "{}: {e}",
+                t(
+                    "解析加密配对状态响应失败",
+                    "Failed to parse encrypted pairing status response"
+                )
+            )
+        })?;
+        if rep_env.id.as_deref() != Some("pair_st_1") {
+            continue;
+        }
+        let val = rep_env.result.unwrap_or(Value::Null);
+        if rep_env.ok != Some(true) {
+            if let Ok(mut pending) = serde_json::from_value::<PairExchangeResult>(val) {
+                if pending.pending_approval
+                    || pending
+                        .status
+                        .as_deref()
+                        .map(|s| s.eq_ignore_ascii_case("PENDING"))
+                        .unwrap_or(false)
+                {
+                    if pending.server_id.as_deref().unwrap_or("").trim().is_empty()
+                        && !hs_server_id.trim().is_empty()
+                    {
+                        pending.server_id = Some(hs_server_id.trim().to_string());
+                    }
+                    break finalize_pair_status_response(pending, pinned_pk, Some(&host_pub));
+                }
+            }
+            break Err(rep_env
+                .error
+                .unwrap_or_else(|| t("配对被拒绝", "Pairing rejected").into()));
+        }
+        let mut parsed: PairExchangeResult = serde_json::from_value(val).map_err(|e| {
+            format!(
+                "{}: {e}",
+                t("解析配对结果失败", "Failed to parse pairing result")
+            )
+        })?;
+        if parsed.server_id.as_deref().unwrap_or("").trim().is_empty()
+            && !hs_server_id.trim().is_empty()
+        {
+            parsed.server_id = Some(hs_server_id.trim().to_string());
+        }
+        break finalize_pair_status_response(parsed, pinned_pk, Some(&host_pub));
     };
     let _ = ws_sink.close().await;
     reply_res
@@ -2439,7 +2763,11 @@ async fn run_connection_loop(
             }
         };
 
-        if let Some(tok) = effective_bearer_token(&cfg.ws_url, cfg.device_token.as_deref()) {
+        if let Some(tok) = effective_bearer_token_for_port(
+            &cfg.ws_url,
+            cfg.device_token.as_deref(),
+            supervisor.current_port(),
+        ) {
             if let Ok(hv) = HeaderValue::from_str(&format!("Bearer {tok}")) {
                 request.headers_mut().insert(AUTHORIZATION, hv);
             }
@@ -3450,5 +3778,347 @@ mod tests {
         assert!(should_bypass_system_proxy(Some("192.168.1.10")));
         assert!(!should_bypass_system_proxy(Some("relay.milo.ai")));
         assert!(!should_bypass_system_proxy(Some("fdroid.org")));
+    }
+
+    #[test]
+    fn test_local_auth_token_never_leaks_to_non_supervised_loopback_ports() {
+        let fake_local = || Some("local_root_token_8787".to_string());
+
+        // Default supervised local daemon port 8787 receives local_auth_token when remote_token is None
+        assert_eq!(
+            resolve_effective_bearer_token("ws://127.0.0.1:8787/ws", None, 8787, fake_local),
+            Some("local_root_token_8787".to_string())
+        );
+        assert_eq!(
+            resolve_effective_bearer_token("http://localhost:8787/v1/pair/offer", None, 8787, fake_local),
+            Some("local_root_token_8787".to_string())
+        );
+
+        // Custom SSH port-forwards or non-supervised loopback ports MUST NEVER receive local_auth_token!
+        assert_eq!(
+            resolve_effective_bearer_token("ws://127.0.0.1:18787/ws", None, 8787, fake_local),
+            None
+        );
+        assert_eq!(
+            resolve_effective_bearer_token("ws://localhost:9999/ws", None, 8787, fake_local),
+            None
+        );
+        assert_eq!(
+            resolve_effective_bearer_token("ws://[::1]:28787/ws", None, 8787, fake_local),
+            None
+        );
+        assert_eq!(
+            resolve_effective_bearer_token("ws://127.0.0.1/ws", None, 8787, fake_local),
+            None
+        );
+
+        // Explicit paired remote deviceToken on an SSH port-forward IS still sent
+        assert_eq!(
+            resolve_effective_bearer_token(
+                "ws://127.0.0.1:18787/ws",
+                Some("paired_ssh_device_token"),
+                8787,
+                fake_local
+            ),
+            Some("paired_ssh_device_token".to_string())
+        );
+    }
+
+    #[test]
+    fn test_validate_pair_exchange_response_fail_closed_on_missing_pk_or_sid_mismatch() {
+        let pinned = Some("HOST_PUB_KEY_EXPECTED_B64".to_string());
+
+        // 1. HTTPS response with ok=true / deviceToken present but missing hostPubKey MUST fail closed!
+        let missing_pk_res = PairExchangeResult {
+            ok: true,
+            device_token: Some("tok_123".into()),
+            server_id: Some("srv_expected".into()),
+            host_pub_key: None,
+            ..Default::default()
+        };
+        let err1 = validate_pair_exchange_response(
+            missing_pk_res,
+            "wss://tunnel.example.com/ws".into(),
+            &pinned,
+            Some("srv_expected"),
+        )
+        .unwrap_err();
+        assert!(err1.contains("Fail-Closed"), "Expected Fail-Closed error, got: {err1}");
+
+        // 2. Blank hostPubKey with non-empty deviceToken MUST also fail closed!
+        let blank_pk_res = PairExchangeResult {
+            ok: false,
+            device_token: Some("tok_123".into()),
+            server_id: Some("srv_expected".into()),
+            host_pub_key: Some("   ".into()),
+            ..Default::default()
+        };
+        let err2 = validate_pair_exchange_response(
+            blank_pk_res,
+            "wss://tunnel.example.com/ws".into(),
+            &pinned,
+            Some("srv_expected"),
+        )
+        .unwrap_err();
+        assert!(err2.contains("Fail-Closed"), "Expected Fail-Closed error, got: {err2}");
+
+        // 3. Mismatched offer.sid vs parsed.server_id MUST fail closed!
+        let wrong_sid_res = PairExchangeResult {
+            ok: true,
+            device_token: Some("tok_123".into()),
+            server_id: Some("srv_impostor".into()),
+            host_pub_key: Some("HOST_PUB_KEY_EXPECTED_B64".into()),
+            ..Default::default()
+        };
+        let err3 = validate_pair_exchange_response(
+            wrong_sid_res,
+            "wss://tunnel.example.com/ws".into(),
+            &pinned,
+            Some("srv_expected"),
+        )
+        .unwrap_err();
+        assert!(err3.contains("Fail-Closed"), "Expected Fail-Closed error, got: {err3}");
+
+        // 4. Matching hostPubKey + matching server_id succeeds
+        let valid_res = PairExchangeResult {
+            ok: true,
+            device_token: Some("tok_123".into()),
+            server_id: Some("srv_expected".into()),
+            host_pub_key: Some("HOST_PUB_KEY_EXPECTED_B64".into()),
+            ..Default::default()
+        };
+        let (ok_parsed, _, ok_pk) = validate_pair_exchange_response(
+            valid_res,
+            "wss://tunnel.example.com/ws".into(),
+            &pinned,
+            Some("srv_expected"),
+        )
+        .expect("matching pk and sid succeeds");
+        assert!(ok_parsed.ok);
+        assert_eq!(ok_pk.as_deref(), Some("HOST_PUB_KEY_EXPECTED_B64"));
+    }
+
+    #[test]
+    fn test_relay_handshake_uses_ephemeral_keypair_when_unpinned_client_kp() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let host_kp = ClientKeyPair::generate();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let host_pub_b64 = host_kp.pub_b64.clone();
+
+            let srv = tokio::spawn(async move {
+                for _ in 0..2 {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+                    let ready = json!({
+                        "type": "relay.ready",
+                        "serverId": "srv_relay_ephem",
+                        "pubKey": host_pub_b64,
+                    });
+                    ws.send(Message::Text(ready.to_string().into())).await.unwrap();
+                    let _ = ws.close(None).await;
+                }
+            });
+
+            let relay_url = format!("ws://{addr}/v1/relay/client?serverId=srv_relay_ephem");
+            let mut derived_pubs = Vec::new();
+            let mut derived_c2s = Vec::new();
+            for _ in 0..2 {
+                let (ws_stream, _) = tokio_tungstenite::connect_async(&relay_url).await.unwrap();
+                let (mut sink, mut read) = ws_stream.split();
+                let (sess, sid, hpub) = perform_ws_e2ee_handshake(
+                    &relay_url,
+                    Some(&host_kp.pub_b64),
+                    None,
+                    &mut sink,
+                    &mut read,
+                    "upg_test",
+                )
+                .await
+                .expect("relay handshake ok");
+                assert_eq!(sid, "srv_relay_ephem");
+                assert_eq!(hpub, host_kp.pub_b64);
+                derived_pubs.push(sess.relay_client_pub.expect("relay client pub"));
+                derived_c2s.push(sess.c2s_key);
+            }
+            srv.await.unwrap();
+            assert_ne!(
+                derived_pubs[0], derived_pubs[1],
+                "Active Relay connections must generate a fresh ephemeral X25519 keypair on each reconnect"
+            );
+            assert_ne!(derived_c2s[0], derived_c2s[1]);
+        });
+    }
+
+    #[test]
+    fn test_poll_pair_status_over_encrypted_ws_pending_approved_and_fail_closed() {
+        use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+        use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+        use x25519_dalek::PublicKey;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let host_kp = ClientKeyPair::generate();
+            let client_kp = ClientKeyPair::generate();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let host_kp_srv = host_kp.clone();
+
+            let srv = tokio::spawn(async move {
+                for poll_idx in 0..2 {
+                    let (tcp, _) = listener.accept().await.unwrap();
+                    let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+
+                    // 1. Receive e2ee.upgrade
+                    let upg_msg = ws.next().await.unwrap().unwrap();
+                    let upg_v: Value = serde_json::from_str(&upg_msg.into_text().unwrap()).unwrap();
+                    assert_eq!(upg_v["method"].as_str(), Some("e2ee.upgrade"));
+                    let upg_id = upg_v["id"].as_str().unwrap().to_string();
+                    let cli_pub_b64 = upg_v["params"]["clientPubKey"].as_str().unwrap();
+                    let cli_nonce = upg_v["params"]["clientNonce"].as_str().unwrap();
+                    let srv_nonce = format!("srv_nonce_{poll_idx}");
+
+                    let raw_cli = STANDARD.decode(cli_pub_b64).unwrap();
+                    let mut cli_arr = [0u8; 32];
+                    cli_arr.copy_from_slice(&raw_cli);
+                    let shared = host_kp_srv.secret.diffie_hellman(&PublicKey::from(cli_arr));
+                    let ctx = crate::crypto::session_context("srv_poll_host", cli_nonce, &srv_nonce);
+                    let (c2s, s2c, _) = crate::crypto::derive_directional_keys(
+                        shared.as_bytes(),
+                        &cli_arr,
+                        &host_kp_srv.pub_bytes,
+                        &ctx,
+                    );
+
+                    let upg_resp = json!({
+                        "id": upg_id,
+                        "type": "rpc.result",
+                        "ok": true,
+                        "result": {
+                            "protocol": "nk-v2",
+                            "hostPubKey": host_kp_srv.pub_b64,
+                            "serverId": "srv_poll_host",
+                            "serverNonce": srv_nonce,
+                        }
+                    });
+                    ws.send(Message::Text(upg_resp.to_string().into())).await.unwrap();
+
+                    // 2. Receive encrypted pair.status
+                    let enc_msg = ws.next().await.unwrap().unwrap();
+                    let enc_v: Value = serde_json::from_str(&enc_msg.into_text().unwrap()).unwrap();
+                    let pkt = STANDARD.decode(enc_v["e2ee2"].as_str().unwrap()).unwrap();
+                    let mut seq_le = [0u8; 8];
+                    seq_le.copy_from_slice(&pkt[0..8]);
+                    let mut nonce = [0u8; 12];
+                    nonce[0] = crate::crypto::DIR_CLIENT_TO_SERVER;
+                    nonce[4..12].copy_from_slice(&seq_le);
+                    let mut aad = [0u8; 9];
+                    aad[0] = crate::crypto::DIR_CLIENT_TO_SERVER;
+                    aad[1..9].copy_from_slice(&seq_le);
+                    let c2s_cipher = ChaCha20Poly1305::new(Key::from_slice(&c2s));
+                    let plain = c2s_cipher
+                        .decrypt(Nonce::from_slice(&nonce), Payload { msg: &pkt[8..], aad: &aad })
+                        .unwrap();
+                    let req_v: Value = serde_json::from_slice(&plain).unwrap();
+                    assert_eq!(req_v["id"].as_str(), Some("pair_st_1"));
+                    assert_eq!(req_v["method"].as_str(), Some("pair.status"));
+                    assert_eq!(req_v["params"]["deviceId"].as_str(), Some("linux_dev_1"));
+                    assert_eq!(req_v["params"]["approvalCode"].as_str(), Some("884422"));
+
+                    let body = if poll_idx == 0 {
+                        // Pending response intentionally omits hostPubKey & pendingApproval (matches milod)
+                        json!({
+                            "id": "pair_st_1",
+                            "type": "rpc.result",
+                            "ok": true,
+                            "result": {
+                                "ok": false,
+                                "status": "PENDING"
+                            }
+                        })
+                    } else {
+                        json!({
+                            "id": "pair_st_1",
+                            "type": "rpc.result",
+                            "ok": true,
+                            "result": {
+                                "ok": true,
+                                "status": "APPROVED",
+                                "deviceId": "linux_dev_1",
+                                "deviceToken": "tok_approved_99",
+                                "serverId": "srv_poll_host",
+                                "hostName": "Office Workstation"
+                            }
+                        })
+                    };
+                    let out_seq_le = 1u64.to_le_bytes();
+                    let mut out_nonce = [0u8; 12];
+                    out_nonce[0] = crate::crypto::DIR_SERVER_TO_CLIENT;
+                    out_nonce[4..12].copy_from_slice(&out_seq_le);
+                    let mut out_aad = [0u8; 9];
+                    out_aad[0] = crate::crypto::DIR_SERVER_TO_CLIENT;
+                    out_aad[1..9].copy_from_slice(&out_seq_le);
+                    let s2c_cipher = ChaCha20Poly1305::new(Key::from_slice(&s2c));
+                    let ct = s2c_cipher
+                        .encrypt(
+                            Nonce::from_slice(&out_nonce),
+                            Payload {
+                                msg: &serde_json::to_vec(&body).unwrap(),
+                                aad: &out_aad,
+                            },
+                        )
+                        .unwrap();
+                    let mut out_pkt = Vec::with_capacity(8 + ct.len());
+                    out_pkt.extend_from_slice(&out_seq_le);
+                    out_pkt.extend_from_slice(&ct);
+                    let out_wire = format!("{{\"e2ee2\":\"{}\"}}", STANDARD.encode(&out_pkt));
+                    ws.send(Message::Text(out_wire.into())).await.unwrap();
+                }
+            });
+
+            let ws_url = format!("ws://{addr}/ws");
+            // Poll 1: PENDING -> sets pending_approval = true and backfills host_pub_key from handshake
+            let st1 = poll_pair_status_over_encrypted_ws(
+                &ws_url,
+                Some(&host_kp.pub_b64),
+                &client_kp,
+                "linux_dev_1",
+                "884422",
+            )
+            .await
+            .expect("encrypted pair.status pending");
+            assert!(!st1.ok);
+            assert!(st1.pending_approval);
+            assert_eq!(st1.status.as_deref(), Some("PENDING"));
+            assert_eq!(st1.host_pub_key.as_deref(), Some(host_kp.pub_b64.as_str()));
+
+            // Poll 2: APPROVED -> receives deviceToken
+            let st2 = poll_pair_status_over_encrypted_ws(
+                &ws_url,
+                Some(&host_kp.pub_b64),
+                &client_kp,
+                "linux_dev_1",
+                "884422",
+            )
+            .await
+            .expect("encrypted pair.status approved");
+            assert!(st2.ok);
+            assert_eq!(st2.device_token.as_deref(), Some("tok_approved_99"));
+            assert_eq!(st2.host_pub_key.as_deref(), Some(host_kp.pub_b64.as_str()));
+
+            srv.await.unwrap();
+
+            // Fail-closed check on finalize_pair_status_response when pinned_pk mismatches
+            let wrong_pk = ClientKeyPair::generate().pub_b64;
+            let fc_err = finalize_pair_status_response(st2, Some(&wrong_pk), None).unwrap_err();
+            assert!(fc_err.contains("Fail-Closed"));
+        });
     }
 }

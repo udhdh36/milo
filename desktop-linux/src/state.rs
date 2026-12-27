@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CachedSessionTokens {
     msg_count: usize,
-    message_seq: i32,
+    message_seq: i64,
     last_text_len: usize,
     last_thinking_len: usize,
     raw_tokens: usize,
@@ -103,6 +103,7 @@ pub struct AppState {
     // Persistent bot read watermarks & queued offline markRead RPCs
     pub bot_read_watermarks: HashMap<String, BotReadWatermark>,
     pub pending_bot_mark_reads: HashMap<String, BotMarkReadRequest>,
+    pub pending_bot_mark_read_scope: String,
 
     // Pending UI toast & system theme tracking
     pub is_window_active: bool,
@@ -117,6 +118,7 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(dead_code)]
     pub fn new(system_is_dark: bool) -> Self {
         Self::new_with_system_dark(system_is_dark, true)
     }
@@ -192,6 +194,7 @@ impl AppState {
             #[cfg(test)]
             bot_read_watermarks: HashMap::new(),
             pending_bot_mark_reads: HashMap::new(),
+            pending_bot_mark_read_scope: String::new(),
             is_window_active: true,
             system_is_dark,
             has_synced_system_dark: authoritative,
@@ -499,13 +502,43 @@ impl AppState {
         body.to_string()
     }
 
-    pub fn watermark_storage_key(&self, conv_id: &str) -> String {
+    pub fn current_host_scope(&self) -> String {
         let sid = self.host_info.server_id.trim();
-        if sid.is_empty() {
+        if !sid.is_empty() {
+            return sid.to_string();
+        }
+        let url = self.prefs.daemon_ws_url.trim();
+        if !url.is_empty()
+            && !crate::daemon::is_supervised_local_url(url, crate::daemon::DEFAULT_SUPERVISED_PORT)
+        {
+            return format!("url:{url}");
+        }
+        String::new()
+    }
+
+    pub fn watermark_storage_key(&self, conv_id: &str) -> String {
+        let scope = self.current_host_scope();
+        if scope.is_empty() {
             conv_id.to_string()
         } else {
-            format!("{sid}::{conv_id}")
+            format!("{scope}::{conv_id}")
         }
+    }
+
+    pub fn lookup_bot_read_watermark(&self, conv_id: &str) -> Option<&BotReadWatermark> {
+        let key = self.watermark_storage_key(conv_id);
+        if let Some(wm) = self.bot_read_watermarks.get(&key) {
+            return Some(wm);
+        }
+        if key != conv_id
+            && crate::daemon::is_supervised_local_url(
+                self.prefs.daemon_ws_url.trim(),
+                crate::daemon::DEFAULT_SUPERVISED_PORT,
+            )
+        {
+            return self.bot_read_watermarks.get(conv_id);
+        }
+        None
     }
 
     pub fn record_bot_read_watermark(
@@ -607,9 +640,7 @@ impl AppState {
         if let Some(cid) = self.active_bot_conv_id.clone() {
             if self.is_bot_conv_actively_viewed(&cid) {
                 let existing_wm_bubble = self
-                    .bot_read_watermarks
-                    .get(&self.watermark_storage_key(&cid))
-                    .or_else(|| self.bot_read_watermarks.get(&cid))
+                    .lookup_bot_read_watermark(&cid)
                     .map(|w| w.last_read_bubble_id.clone())
                     .unwrap_or_default();
                 let mut cleared = false;
@@ -709,7 +740,12 @@ impl AppState {
     pub fn clear_bot_read_watermark(&mut self, conv_id: &str) {
         let key = self.watermark_storage_key(conv_id);
         let r1 = self.bot_read_watermarks.remove(&key).is_some();
-        let r2 = if key != conv_id {
+        let r2 = if key != conv_id
+            && crate::daemon::is_supervised_local_url(
+                self.prefs.daemon_ws_url.trim(),
+                crate::daemon::DEFAULT_SUPERVISED_PORT,
+            )
+        {
             self.bot_read_watermarks.remove(conv_id).is_some()
         } else {
             false
@@ -722,6 +758,16 @@ impl AppState {
     }
 
     pub fn queue_bot_mark_read(&mut self, req: BotMarkReadRequest) {
+        let cur_scope = self.current_host_scope();
+        if !self.pending_bot_mark_read_scope.is_empty()
+            && !cur_scope.is_empty()
+            && self.pending_bot_mark_read_scope != cur_scope
+        {
+            self.pending_bot_mark_reads.clear();
+        }
+        if !cur_scope.is_empty() {
+            self.pending_bot_mark_read_scope = cur_scope;
+        }
         if let Some(prev) = self.pending_bot_mark_reads.get_mut(&req.conversation_id) {
             if req.clear_all_scopes {
                 prev.clear_all_scopes = true;
@@ -736,6 +782,52 @@ impl AppState {
             self.pending_bot_mark_reads
                 .insert(req.conversation_id.clone(), req);
         }
+    }
+
+    pub fn take_pending_bot_mark_reads_for_current_host(&mut self) -> Vec<BotMarkReadRequest> {
+        if !self.connected || self.pending_bot_mark_reads.is_empty() {
+            return Vec::new();
+        }
+        let sid = self.host_info.server_id.trim();
+        let url_scope = {
+            let u = self.prefs.daemon_ws_url.trim();
+            if !u.is_empty()
+                && !crate::daemon::is_supervised_local_url(u, crate::daemon::DEFAULT_SUPERVISED_PORT)
+            {
+                format!("url:{u}")
+            } else {
+                String::new()
+            }
+        };
+        if !self.pending_bot_mark_read_scope.is_empty()
+            && !sid.is_empty()
+            && self.pending_bot_mark_read_scope != sid
+            && (url_scope.is_empty() || self.pending_bot_mark_read_scope != url_scope)
+        {
+            self.pending_bot_mark_reads.clear();
+            self.pending_bot_mark_read_scope.clear();
+            return Vec::new();
+        }
+        self.pending_bot_mark_read_scope.clear();
+        self.pending_bot_mark_reads
+            .drain()
+            .map(|(_, req)| req)
+            .collect()
+    }
+
+    pub fn reset_transient_state_for_host_switch(&mut self) {
+        self.git_statuses.clear();
+        self.workspace_scripts.clear();
+        self.pull_requests.clear();
+        self.issues.clear();
+        self.staged_attachments.clear();
+        self.bot_staged_attachments.clear();
+        self.pending_bot_mark_reads.clear();
+        self.pending_bot_mark_read_scope.clear();
+        self.bot_reply_quote = None;
+        self.dismissed_approval_ids.clear();
+        self.viewing_project_id = None;
+        self.viewing_bot_profile_id = None;
     }
 
     fn reconcile_incoming_bot_conv(&mut self, conv: &mut BotConversation) {
@@ -843,11 +935,8 @@ impl AppState {
                 });
                 return;
             } else if !latest_id.is_empty() {
-                let wm_key = self.watermark_storage_key(&conv.id);
                 let prev_bubble = self
-                    .bot_read_watermarks
-                    .get(&wm_key)
-                    .or_else(|| self.bot_read_watermarks.get(&conv.id))
+                    .lookup_bot_read_watermark(&conv.id)
                     .map(|w| w.last_read_bubble_id.as_str())
                     .unwrap_or("");
                 if prev_bubble != latest_id {
@@ -875,11 +964,7 @@ impl AppState {
 
         // 3. Persistent local read watermark blocks stale unread resurrection across reconnects & restarts.
         let wm_key = self.watermark_storage_key(&conv.id);
-        let existing_wm = self
-            .bot_read_watermarks
-            .get(&wm_key)
-            .or_else(|| self.bot_read_watermarks.get(&conv.id))
-            .cloned();
+        let existing_wm = self.lookup_bot_read_watermark(&conv.id).cloned();
         if let Some(wm) = existing_wm {
             let no_new_bubble = latest_id.is_empty() || wm.last_read_bubble_id == latest_id;
             let explicit_unread = conv.unread_count > 0
@@ -937,15 +1022,23 @@ impl AppState {
                     let next_seq = wm.read_seq.max(conv.read_seq);
                     if wm.pending_mark_read || next_seq != wm.read_seq {
                         let target_key = if self.bot_read_watermarks.contains_key(&wm_key) {
-                            wm_key
+                            Some(wm_key)
+                        } else if crate::daemon::is_supervised_local_url(
+                            self.prefs.daemon_ws_url.trim(),
+                            crate::daemon::DEFAULT_SUPERVISED_PORT,
+                        ) && self.bot_read_watermarks.contains_key(&conv.id)
+                        {
+                            Some(conv.id.clone())
                         } else {
-                            conv.id.clone()
+                            None
                         };
-                        if let Some(entry) = self.bot_read_watermarks.get_mut(&target_key) {
-                            entry.read_seq = next_seq;
-                            entry.pending_mark_read = false;
-                            #[cfg(not(test))]
-                            save_bot_read_watermarks(&self.bot_read_watermarks);
+                        if let Some(tk) = target_key {
+                            if let Some(entry) = self.bot_read_watermarks.get_mut(&tk) {
+                                entry.read_seq = next_seq;
+                                entry.pending_mark_read = false;
+                                #[cfg(not(test))]
+                                save_bot_read_watermarks(&self.bot_read_watermarks);
+                            }
                         }
                     }
                 }
@@ -1076,27 +1169,265 @@ impl AppState {
         save_prefs(&self.prefs);
     }
 
+    pub fn remember_remote_host(
+        &mut self,
+        server_id: Option<&str>,
+        name: Option<&str>,
+        os_kind: Option<&str>,
+        ws_url: &str,
+        device_token: Option<&str>,
+        host_pub_key: Option<&str>,
+    ) {
+        let clean_url = ws_url.trim();
+        if clean_url.is_empty()
+            || crate::daemon::is_supervised_local_url(
+                clean_url,
+                crate::daemon::DEFAULT_SUPERVISED_PORT,
+            )
+        {
+            return;
+        }
+        let sid = server_id.map(|s| s.trim()).unwrap_or("");
+        let nm = name.map(|s| s.trim()).unwrap_or("");
+        let os = os_kind.map(|s| s.trim()).unwrap_or("");
+        let tok = device_token.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let pk = host_pub_key.map(|s| s.trim()).filter(|s| !s.is_empty());
+
+        if let Some(existing) = self.prefs.saved_remote_hosts.iter_mut().find(|h| {
+            (!sid.is_empty() && h.server_id == sid) || h.ws_url == clean_url
+        }) {
+            if !sid.is_empty() {
+                existing.server_id = sid.to_string();
+            }
+            if !nm.is_empty() {
+                existing.name = nm.to_string();
+            }
+            if !os.is_empty() {
+                existing.os_kind = os.to_string();
+            }
+            existing.ws_url = clean_url.to_string();
+            if let Some(t) = tok {
+                existing.device_token = Some(t.to_string());
+            }
+            if let Some(p) = pk {
+                existing.host_pub_key = Some(p.to_string());
+            }
+        } else {
+            self.prefs.saved_remote_hosts.push(SavedRemoteHost {
+                server_id: sid.to_string(),
+                name: if !nm.is_empty() {
+                    nm.to_string()
+                } else {
+                    clean_url.to_string()
+                },
+                os_kind: os.to_string(),
+                ws_url: clean_url.to_string(),
+                device_token: tok.map(|s| s.to_string()),
+                host_pub_key: pk.map(|s| s.to_string()),
+            });
+        }
+    }
+
+    pub fn find_saved_remote_host(
+        &self,
+        server_id_or_id: Option<&str>,
+        ws_url: Option<&str>,
+    ) -> Option<&SavedRemoteHost> {
+        let sid = server_id_or_id.map(|s| s.trim()).filter(|s| !s.is_empty());
+        let url = ws_url.map(|s| s.trim()).filter(|s| !s.is_empty());
+        if let Some(s) = sid {
+            if let Some(found) = self
+                .prefs
+                .saved_remote_hosts
+                .iter()
+                .find(|h| !h.server_id.is_empty() && h.server_id == s)
+            {
+                return Some(found);
+            }
+        }
+        if let Some(u) = url {
+            if let Some(found) = self
+                .prefs
+                .saved_remote_hosts
+                .iter()
+                .find(|h| h.ws_url == u)
+            {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    pub fn sync_active_remote_host_metadata(&mut self) {
+        let ws_url = self.prefs.daemon_ws_url.trim().to_string();
+        if ws_url.is_empty()
+            || crate::daemon::is_supervised_local_url(
+                &ws_url,
+                crate::daemon::DEFAULT_SUPERVISED_PORT,
+            )
+        {
+            return;
+        }
+        let sid = self.host_info.server_id.clone();
+        let nm = if !self.host_info.name.trim().is_empty() {
+            Some(self.host_info.name.clone())
+        } else {
+            self.prefs.remote_host_name.clone()
+        };
+        let os = self.host_info.os_kind.clone();
+        let tok = self.prefs.remote_device_token.clone();
+        let pk = self.prefs.remote_host_pub_key.clone();
+        self.remember_remote_host(
+            Some(&sid),
+            nm.as_deref(),
+            Some(&os),
+            &ws_url,
+            tok.as_deref(),
+            pk.as_deref(),
+        );
+    }
+
+    pub fn merge_connected_hosts(&self, incoming: Vec<ConnectedHost>) -> Vec<ConnectedHost> {
+        let active_sid = self.host_info.server_id.trim();
+        let active_ws = self.prefs.daemon_ws_url.trim();
+        let active_is_remote = !active_ws.is_empty()
+            && !crate::daemon::is_supervised_local_url(
+                active_ws,
+                crate::daemon::DEFAULT_SUPERVISED_PORT,
+            );
+        let mut merged = Vec::with_capacity(incoming.len() + self.prefs.saved_remote_hosts.len() + 1);
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_urls: HashSet<String> = HashSet::new();
+
+        for mut h in incoming {
+            let h_sid = h
+                .server_id
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+                .to_string();
+            let is_active = h.is_current
+                || (!active_sid.is_empty() && (h.id == active_sid || h_sid == active_sid));
+            h.is_current = is_active;
+            if is_active && active_is_remote {
+                h.endpoint = Some(active_ws.to_string());
+                seen_urls.insert(active_ws.to_string());
+            }
+            if !h.id.trim().is_empty() {
+                seen_ids.insert(h.id.trim().to_string());
+            }
+            if !h_sid.is_empty() {
+                seen_ids.insert(h_sid);
+            }
+            if let Some(ep) = h
+                .endpoint
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            {
+                if !is_active || !active_is_remote {
+                    seen_urls.insert(ep.to_string());
+                }
+            }
+            merged.push(h);
+        }
+
+        // Preserve all saved remote hosts from DesktopPrefs so delta/snapshot from one host never wipes other saved computers.
+        for rec in &self.prefs.saved_remote_hosts {
+            let url = rec.ws_url.trim();
+            if url.is_empty()
+                || crate::daemon::is_supervised_local_url(url, crate::daemon::DEFAULT_SUPERVISED_PORT)
+            {
+                continue;
+            }
+            let sid = rec.server_id.trim();
+            if (!sid.is_empty() && seen_ids.contains(sid)) || seen_urls.contains(url) {
+                continue;
+            }
+            if !sid.is_empty() {
+                seen_ids.insert(sid.to_string());
+            }
+            seen_urls.insert(url.to_string());
+            merged.push(ConnectedHost {
+                id: if !sid.is_empty() {
+                    sid.to_string()
+                } else {
+                    url.to_string()
+                },
+                name: if !rec.name.trim().is_empty() {
+                    rec.name.trim().to_string()
+                } else {
+                    url.to_string()
+                },
+                platform: String::new(),
+                status_label: String::new(),
+                is_current: false,
+                os_kind: rec.os_kind.clone(),
+                endpoint: Some(url.to_string()),
+                server_id: if sid.is_empty() {
+                    None
+                } else {
+                    Some(sid.to_string())
+                },
+            });
+        }
+
+        // Also preserve any existing standby remote host entries already present in `self.connected_hosts`.
+        for prev in &self.connected_hosts {
+            if prev.is_current {
+                continue;
+            }
+            let Some(ep) = prev
+                .endpoint
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if crate::daemon::is_supervised_local_url(ep, crate::daemon::DEFAULT_SUPERVISED_PORT) {
+                continue;
+            }
+            let psid = prev
+                .server_id
+                .as_deref()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            if (!prev.id.trim().is_empty() && seen_ids.contains(prev.id.trim()))
+                || (!psid.is_empty() && seen_ids.contains(psid))
+                || seen_urls.contains(ep)
+            {
+                continue;
+            }
+            if !prev.id.trim().is_empty() {
+                seen_ids.insert(prev.id.trim().to_string());
+            }
+            if !psid.is_empty() {
+                seen_ids.insert(psid.to_string());
+            }
+            seen_urls.insert(ep.to_string());
+            let mut standby = prev.clone();
+            standby.is_current = false;
+            merged.push(standby);
+        }
+
+        merged
+    }
+
     pub fn apply_snapshot(&mut self, snap: WorkspaceSyncSnapshot) {
         let host_switched = !self.host_info.server_id.is_empty()
             && !snap.host_info.server_id.is_empty()
             && self.host_info.server_id != snap.host_info.server_id;
         if host_switched {
-            self.git_statuses.clear();
-            self.workspace_scripts.clear();
-            self.pull_requests.clear();
-            self.issues.clear();
-            self.staged_attachments.clear();
-            self.bot_staged_attachments.clear();
-            self.pending_bot_mark_reads.clear();
-            self.bot_reply_quote = None;
-            self.dismissed_approval_ids.clear();
-            self.viewing_project_id = None;
-            self.viewing_bot_profile_id = None;
+            self.reset_transient_state_for_host_switch();
         }
 
         self.rev = snap.rev;
         self.session_tokens_cache.borrow_mut().clear();
         self.host_info = snap.host_info;
+        self.sync_active_remote_host_metadata();
         self.projects = snap.projects;
 
         // Always preserve local drafts (including empty strings after deletion/send);
@@ -1127,10 +1458,15 @@ impl AppState {
         }
 
         self.bots = snap.bots;
-        let prev_convs: HashMap<String, BotConversation> = std::mem::take(&mut self.bot_conversations)
-            .into_iter()
-            .map(|c| (c.id.clone(), c))
-            .collect();
+        let prev_convs: HashMap<String, BotConversation> = if host_switched {
+            self.bot_conversations.clear();
+            HashMap::new()
+        } else {
+            std::mem::take(&mut self.bot_conversations)
+                .into_iter()
+                .map(|c| (c.id.clone(), c))
+                .collect()
+        };
         let mut incoming_convs = snap.bot_conversations;
         for c in &mut incoming_convs {
             preserve_bot_conv_drafts(c, prev_convs.get(&c.id));
@@ -1143,7 +1479,7 @@ impl AppState {
             self.model_catalog = sanitize_model_catalog(snap.model_catalog);
         }
         self.quota = snap.quota;
-        self.connected_hosts = snap.connected_hosts;
+        self.connected_hosts = self.merge_connected_hosts(snap.connected_hosts);
         self.settings = snap.settings;
         self.plugins = snap.plugins;
         self.provider_configs = snap.provider_configs;
@@ -1823,7 +2159,7 @@ impl AppState {
             }
         }
         if let Some(hosts) = delta.connected_hosts {
-            self.connected_hosts = hosts;
+            self.connected_hosts = self.merge_connected_hosts(hosts);
             dirty.insert(DirtyFlags::SETTINGS);
         }
         if let Some(q) = delta.quota {
@@ -1836,8 +2172,15 @@ impl AppState {
             }
         }
         if let Some(hi) = delta.host_info {
+            let host_switched = !self.host_info.server_id.is_empty()
+                && !hi.server_id.is_empty()
+                && self.host_info.server_id != hi.server_id;
+            if host_switched {
+                self.reset_transient_state_for_host_switch();
+            }
             let name_changed = self.host_info.name != hi.name;
             self.host_info = hi;
+            self.sync_active_remote_host_metadata();
             dirty.insert(DirtyFlags::HEADER);
             dirty.insert(DirtyFlags::APPROVALS);
             dirty.insert(DirtyFlags::SETTINGS);
@@ -6736,5 +7079,136 @@ mod theme_tests {
             &[step],
             running_sig
         ));
+    }
+
+    #[test]
+    fn test_i64_message_seq_serde_and_token_cache_above_i32_max() {
+        let large_seq: i64 = (i32::MAX as i64) + 123_456_789;
+        let raw = format!(
+            r#"{{"id":"s_large","title":"64-bit seq","messageSeq":{large_seq},"messages":[{{"id":"m1","isUser":true,"text":"hello world"}}]}}"#
+        );
+        let mut sess: ChatSession = serde_json::from_str(&raw).expect("deserialize i64 messageSeq > i32::MAX");
+        assert_eq!(sess.message_seq, large_seq);
+
+        let st = AppState::new(false);
+        let (tok1, _, _) = st.context_usage_fraction(&sess);
+        assert!(tok1 > 0);
+        // Bump message_seq above i32::MAX and replace text of identical byte length -> cache must invalidate cleanly
+        sess.message_seq = large_seq + 1;
+        let (tok2, _, _) = st.context_usage_fraction(&sess);
+        assert_eq!(tok1, tok2);
+        assert_eq!(
+            st.session_tokens_cache.borrow().get("s_large").map(|c| c.message_seq),
+            Some(large_seq + 1)
+        );
+    }
+
+    #[test]
+    fn test_delta_and_snapshot_connected_hosts_preserve_saved_remote_hosts() {
+        let mut st = AppState::new(false);
+        st.host_info.server_id = "srv_local".into();
+        st.remember_remote_host(
+            Some("srv_office"),
+            Some("Office Workstation"),
+            Some("LINUX"),
+            "ws://100.64.10.5:8787/ws",
+            Some("tok_office"),
+            Some("PK_OFFICE"),
+        );
+        st.remember_remote_host(
+            Some("srv_mac"),
+            Some("Mac Studio"),
+            Some("MACOS"),
+            "wss://relay.milo.ai/v1/relay/client?serverId=srv_mac",
+            Some("tok_mac"),
+            Some("PK_MAC"),
+        );
+
+        // Apply delta.connected_hosts from local milod (which only reports itself)
+        let local_only = vec![ConnectedHost {
+            id: "srv_local".into(),
+            name: "Local Ubuntu".into(),
+            is_current: true,
+            os_kind: "LINUX".into(),
+            endpoint: Some("ws://127.0.0.1:8787/ws".into()),
+            server_id: Some("srv_local".into()),
+            ..Default::default()
+        }];
+        st.apply_delta(DeltaPatch {
+            rev: 5,
+            kind: "hostsUpdated".into(),
+            connected_hosts: Some(local_only),
+            ..Default::default()
+        });
+
+        assert_eq!(st.connected_hosts.len(), 3, "Saved remote hosts must be preserved on delta.connected_hosts");
+        assert!(st.connected_hosts.iter().any(|h| h.id == "srv_local" && h.is_current));
+        assert!(st.connected_hosts.iter().any(|h| {
+            h.id == "srv_office"
+                && !h.is_current
+                && h.endpoint.as_deref() == Some("ws://100.64.10.5:8787/ws")
+        }));
+        assert!(st.connected_hosts.iter().any(|h| {
+            h.id == "srv_mac"
+                && !h.is_current
+                && h.endpoint.as_deref() == Some("wss://relay.milo.ai/v1/relay/client?serverId=srv_mac")
+        }));
+    }
+
+    #[test]
+    fn test_cross_host_bot_watermarks_and_pending_mark_reads_stay_isolated() {
+        let mut st = AppState::new(false);
+        st.connected = false;
+        st.host_info.server_id = "srv_host_a".into();
+        // Legacy unscoped watermark from local host must NOT suppress unread on remote host B
+        st.bot_read_watermarks.insert(
+            "bconv_chief".into(),
+            BotReadWatermark {
+                read_seq: 99,
+                last_read_bubble_id: "bb_same".into(),
+                pending_mark_read: true,
+                ..Default::default()
+            },
+        );
+        st.queue_bot_mark_read(BotMarkReadRequest {
+            conversation_id: "bconv_chief".into(),
+            topic_id: None,
+            side_chat_id: None,
+            clear_all_scopes: true,
+        });
+        assert!(st.pending_bot_mark_reads.contains_key("bconv_chief"));
+
+        // Switch to remote Host B before pending markRead could flush
+        st.prefs.daemon_ws_url = "ws://100.64.0.44:8787/ws".into();
+        let mut snap_b = WorkspaceSyncSnapshot::default();
+        snap_b.host_info.server_id = "srv_host_b".into();
+        snap_b.bot_conversations = vec![BotConversation {
+            id: "bconv_chief".into(),
+            bot_id: "bot_chief".into(),
+            kind: "DIRECT".into(),
+            unread_count: 1,
+            read_seq: 1,
+            messages: vec![BotChatBubble {
+                id: "bb_same".into(),
+                is_from_user: false,
+                text: "Hello from Host B".into(),
+                delivery_status: "REPLIED".into(),
+                created_at_ms: 1000,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        st.apply_snapshot(snap_b);
+        st.connected = true;
+
+        assert!(
+            st.pending_bot_mark_reads.is_empty(),
+            "Host A pending markRead must never leak to Host B"
+        );
+        assert!(st.take_pending_bot_mark_reads_for_current_host().is_empty());
+        assert_eq!(
+            st.bot_conversations[0].unread_count, 1,
+            "Host B unread count must not be suppressed by local host's unscoped watermark"
+        );
     }
 }

@@ -34,7 +34,65 @@ type cliWSConn struct {
 	recvWin crypto.ReplayWindow
 }
 
-func dialCLISession(wsAddr, wsPath string, loopback bool, bearerTok string) (*cliWSConn, error) {
+func resolveCLIDataDir(dataDir string) string {
+	dir := strings.TrimSpace(dataDir)
+	if dir == "" {
+		dir = strings.TrimSpace(os.Getenv("MILO_DATA_DIR"))
+	}
+	if dir == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			dir = filepath.Join(home, ".milo")
+		}
+	}
+	return dir
+}
+
+func normalizeKnownHostKey(wsAddr string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(wsAddr))
+	trimmed = strings.TrimPrefix(trimmed, "wss://")
+	trimmed = strings.TrimPrefix(trimmed, "ws://")
+	trimmed = strings.TrimPrefix(trimmed, "https://")
+	trimmed = strings.TrimPrefix(trimmed, "http://")
+	return strings.TrimRight(trimmed, "/")
+}
+
+func verifyOrPinCLIKnownHost(dataDir, wsAddr, gotHostPubKey, explicitExpectedPubKey string) error {
+	got := strings.TrimSpace(gotHostPubKey)
+	if got == "" {
+		return fmt.Errorf("missing hostPubKey from remote daemon")
+	}
+	exp := strings.TrimSpace(explicitExpectedPubKey)
+	if exp != "" {
+		if !crypto.ConstantTimeEqual(got, exp) {
+			return fmt.Errorf("remote hostPubKey mismatch: expected %q, got %q", exp, got)
+		}
+	}
+	hostKey := normalizeKnownHostKey(wsAddr)
+	dir := resolveCLIDataDir(dataDir)
+	if hostKey == "" || dir == "" {
+		return nil
+	}
+	khPath := filepath.Join(dir, "cli_known_hosts.json")
+	known := map[string]string{}
+	if raw, err := os.ReadFile(khPath); err == nil {
+		_ = json.Unmarshal(raw, &known)
+	}
+	if pinned, ok := known[hostKey]; ok && strings.TrimSpace(pinned) != "" && exp == "" {
+		if !crypto.ConstantTimeEqual(got, strings.TrimSpace(pinned)) {
+			return fmt.Errorf("remote hostPubKey for %s changed from pinned key in %s (pass -host-pubkey to re-pin if intentional)", hostKey, khPath)
+		}
+		return nil
+	}
+	known[hostKey] = got
+	if err := os.MkdirAll(dir, 0o700); err == nil {
+		if b, mErr := json.MarshalIndent(known, "", "  "); mErr == nil {
+			_ = os.WriteFile(khPath, b, 0o600)
+		}
+	}
+	return nil
+}
+
+func dialCLISession(wsAddr, wsPath string, loopback bool, bearerTok, expectedHostPubKey, dataDir string) (*cliWSConn, error) {
 	dialPath := wsPath
 	headers := map[string]string{}
 	if loopback {
@@ -63,7 +121,11 @@ func dialCLISession(wsAddr, wsPath string, loopback bool, bearerTok string) (*cl
 			_ = conn.Close()
 			return nil, kErr
 		}
-		cNonce, _ := crypto.GenerateRandomNonceB64(32)
+		cNonce, nErr := crypto.GenerateRandomNonceB64(32)
+		if nErr != nil || strings.TrimSpace(cNonce) == "" {
+			_ = conn.Close()
+			return nil, fmt.Errorf("failed to generate clientNonce")
+		}
 		upgParams, _ := json.Marshal(map[string]any{
 			"clientPubKey": pub,
 			"protocol":     "nk-v2",
@@ -94,9 +156,13 @@ func dialCLISession(wsAddr, wsPath string, loopback bool, bearerTok string) (*cl
 			ServerID    string `json:"serverId"`
 			ServerNonce string `json:"serverNonce"`
 		}
-		if json.Unmarshal(upgEnv.Result, &upgRes) != nil || upgRes.HostPubKey == "" {
+		if json.Unmarshal(upgEnv.Result, &upgRes) != nil || strings.TrimSpace(upgRes.HostPubKey) == "" || strings.TrimSpace(upgRes.ServerNonce) == "" {
 			_ = conn.Close()
-			return nil, fmt.Errorf("invalid e2ee.upgrade response")
+			return nil, fmt.Errorf("invalid e2ee.upgrade response (missing hostPubKey or serverNonce)")
+		}
+		if vErr := verifyOrPinCLIKnownHost(dataDir, wsAddr, upgRes.HostPubKey, expectedHostPubKey); vErr != nil {
+			_ = conn.Close()
+			return nil, vErr
 		}
 		c2s, s2c, _, dErr := crypto.DeriveDirectionalSessionWithNonces(priv, upgRes.HostPubKey, upgRes.ServerID, cNonce, upgRes.ServerNonce)
 		if dErr != nil {
@@ -286,15 +352,7 @@ func isLoopbackURL(raw string) bool {
 }
 
 func loadLocalAuthToken(dataDir string) string {
-	dir := strings.TrimSpace(dataDir)
-	if dir == "" {
-		dir = strings.TrimSpace(os.Getenv("MILO_DATA_DIR"))
-	}
-	if dir == "" {
-		if home, err := os.UserHomeDir(); err == nil && home != "" {
-			dir = filepath.Join(home, ".milo")
-		}
-	}
+	dir := resolveCLIDataDir(dataDir)
 	if dir == "" {
 		return ""
 	}
@@ -308,6 +366,7 @@ func loadLocalAuthToken(dataDir string) string {
 func main() {
 	host := flag.String("host", "127.0.0.1:8787", "milod host:port or http(s)/ws(s) URL")
 	token := flag.String("token", os.Getenv("MILO_TOKEN"), "paired device bearer token")
+	hostPubKey := flag.String("host-pubkey", os.Getenv("MILO_HOST_PUBKEY"), "expected remote daemon X25519 hostPubKey (pins/verifies remote E2EE identity)")
 	dataDir := flag.String("data", "", "milod state directory for local_auth_token (defaults to ~/.milo)")
 	flag.Usage = func() {
 		printUsage()
@@ -362,6 +421,35 @@ func main() {
 			if len(args) >= 3 {
 				offerTok = args[2]
 			}
+			if !isLoopbackURL(httpBase) && strings.HasPrefix(strings.ToLower(httpBase), "http://") {
+				cs, dErr := dialCLISession(wsAddr, wsPath, false, "", *hostPubKey, *dataDir)
+				if dErr != nil {
+					fmt.Fprintf(os.Stderr, "exchange ws error: %v\n", dErr)
+					os.Exit(1)
+				}
+				defer cs.Close()
+				re, cErr := cs.callRPC("cli_pair_ex", "pair.exchange", map[string]string{
+					"offerToken": offerTok,
+					"deviceName": "milo-cli",
+					"platform":   "CLI",
+				})
+				if cErr != nil && len(re.Result) == 0 {
+					fmt.Fprintf(os.Stderr, "exchange rejected: %v\n", cErr)
+					os.Exit(1)
+				}
+				out := strings.TrimSpace(string(re.Result))
+				if out != "" {
+					fmt.Println(out)
+				}
+				var parsed struct {
+					OK              bool `json:"ok"`
+					PendingApproval bool `json:"pendingApproval"`
+				}
+				if json.Unmarshal(re.Result, &parsed) == nil && !parsed.OK && !parsed.PendingApproval {
+					os.Exit(1)
+				}
+				return
+			}
 			body, _ := json.Marshal(map[string]string{
 				"offerToken": offerTok,
 				"deviceName": "milo-cli",
@@ -381,11 +469,20 @@ func main() {
 			}
 			fmt.Println(strings.TrimSpace(string(b)))
 			var parsed struct {
-				OK              bool `json:"ok"`
-				PendingApproval bool `json:"pendingApproval"`
+				OK              bool   `json:"ok"`
+				PendingApproval bool   `json:"pendingApproval"`
+				HostPubKey      string `json:"hostPubKey"`
 			}
-			if json.Unmarshal(b, &parsed) == nil && !parsed.OK && !parsed.PendingApproval {
-				os.Exit(1)
+			if json.Unmarshal(b, &parsed) == nil {
+				if !isLoopbackURL(httpBase) && strings.TrimSpace(parsed.HostPubKey) != "" {
+					if vErr := verifyOrPinCLIKnownHost(*dataDir, wsAddr, parsed.HostPubKey, *hostPubKey); vErr != nil {
+						fmt.Fprintf(os.Stderr, "hostPubKey verification failed: %v\n", vErr)
+						os.Exit(1)
+					}
+				}
+				if !parsed.OK && !parsed.PendingApproval {
+					os.Exit(1)
+				}
 			}
 			return
 		}
@@ -427,7 +524,7 @@ func main() {
 		fmt.Println(string(b))
 
 	case "sessions", "projects", "schedules", "bots", "hosts", "bench", "scripts", "worktrees", "exec", "device", "tunnel":
-		cs, err := dialCLISession(wsAddr, wsPath, isLoopbackURL(httpBase), effectiveTok)
+		cs, err := dialCLISession(wsAddr, wsPath, isLoopbackURL(httpBase), effectiveTok, *hostPubKey, *dataDir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ws connect failed: %v\n", err)
 			os.Exit(1)
@@ -581,7 +678,7 @@ func main() {
 		}
 		sid := args[1]
 		prompt := strings.Join(args[2:], " ")
-		cs, err := dialCLISession(wsAddr, wsPath, isLoopbackURL(httpBase), effectiveTok)
+		cs, err := dialCLISession(wsAddr, wsPath, isLoopbackURL(httpBase), effectiveTok, *hostPubKey, *dataDir)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "ws connect failed: %v\n", err)
 			os.Exit(1)
@@ -722,7 +819,7 @@ func renderPairQRCommand(httpBase string, headers map[string]string, rotate bool
 }
 
 func printUsage() {
-	fmt.Println("Milo CLI — Production Host Orchestration (v2.35.21)")
+	fmt.Println("Milo CLI — Production Host Orchestration (v2.35.22)")
 	fmt.Println("Usage: milo [-host <host:port|url>] [-token <bearer>] <command> [args...]")
 	fmt.Println("  milo status                             Show live milod status & endpoints")
 	fmt.Println("  milo qr [--rotate]                      Display terminal QR code + #offer= link")

@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"fmt"
 	"html"
 	"image"
@@ -413,17 +414,25 @@ func allowedAttachmentRoots(uploadsDirs []string) []string {
 		addRoot(filepath.Join(xdgCache, "milo"))
 	}
 	if xdgData := strings.TrimSpace(os.Getenv("XDG_DATA_HOME")); xdgData != "" {
-		addRoot(filepath.Join(xdgData, "milo-desktop"))
-		addRoot(filepath.Join(xdgData, "milo"))
+		addRoot(filepath.Join(xdgData, "milo-desktop", "cache"))
+		addRoot(filepath.Join(xdgData, "milo-desktop", "uploads"))
+		addRoot(filepath.Join(xdgData, "milo", "cache"))
+		addRoot(filepath.Join(xdgData, "milo", "uploads"))
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		addRoot(filepath.Join(home, ".milo", "uploads"))
 		addRoot(filepath.Join(home, ".cache", "milo-desktop"))
 		addRoot(filepath.Join(home, ".cache", "milo"))
-		addRoot(filepath.Join(home, ".local", "share", "milo-desktop"))
-		addRoot(filepath.Join(home, ".local", "share", "milo"))
+		addRoot(filepath.Join(home, ".local", "share", "milo-desktop", "cache"))
+		addRoot(filepath.Join(home, ".local", "share", "milo-desktop", "uploads"))
+		addRoot(filepath.Join(home, ".local", "share", "milo", "cache"))
+		addRoot(filepath.Join(home, ".local", "share", "milo", "uploads"))
 		addRoot(filepath.Join(home, "Library", "Caches", "Milo"))
-		addRoot(filepath.Join(home, "Library", "Application Support", "Milo"))
+		addRoot(filepath.Join(home, "Library", "Caches", "MiloDesktop"))
+		addRoot(filepath.Join(home, "Library", "Application Support", "Milo", "cache"))
+		addRoot(filepath.Join(home, "Library", "Application Support", "Milo", "uploads"))
+		addRoot(filepath.Join(home, "Library", "Application Support", "MiloDesktop", "cache"))
+		addRoot(filepath.Join(home, "Library", "Application Support", "MiloDesktop", "uploads"))
 	}
 	return roots
 }
@@ -442,6 +451,9 @@ func isPathWithinRoots(candidate string, roots []string) (string, bool) {
 	}
 	st, err := os.Lstat(realPath)
 	if err != nil || !st.Mode().IsRegular() {
+		return "", false
+	}
+	if IsSensitiveAttachmentPath(realPath) {
 		return "", false
 	}
 	for _, root := range roots {
@@ -3298,15 +3310,17 @@ func GenerateImageFromProvider(ctx context.Context, uploadsDir, prompt, style, r
 			endIdx := strings.LastIndex(txt, "</svg>")
 			if startIdx >= 0 && endIdx > startIdx {
 				svgXML := txt[startIdx : endIdx+6]
-				svgPath := filepath.Join(uploadsDir, fmt.Sprintf("milo_art_%d.svg", ts))
-				if os.WriteFile(svgPath, []byte(svgXML), 0o600) == nil {
-					defer os.Remove(svgPath)
-					if rasterizeSVGToPNG(ctx, svgPath, filePath, uploadsDir, wPx, hPx) {
-						prov := turnRes.ProviderUsed
-						if prov == "" {
-							prov = "AI Vector Renderer"
+				if isSafeStandaloneSVG(svgXML) {
+					svgPath := filepath.Join(uploadsDir, fmt.Sprintf("milo_art_%d.svg", ts))
+					if os.WriteFile(svgPath, []byte(svgXML), 0o600) == nil {
+						defer os.Remove(svgPath)
+						if rasterizeSVGToPNG(ctx, svgPath, filePath, uploadsDir, wPx, hPx) {
+							prov := turnRes.ProviderUsed
+							if prov == "" {
+								prov = "AI Vector Renderer"
+							}
+							return filePath, fileName, prov + " (SVG→PNG)", nil
 						}
-						return filePath, fileName, prov + " (SVG→PNG)", nil
 					}
 				}
 			}
@@ -3324,6 +3338,82 @@ func GenerateImageFromProvider(ctx context.Context, uploadsDir, prompt, style, r
 		return "", "", "", err
 	}
 	return filePath, fileName, "Local Raster Synthesizer", nil
+}
+
+// isSafeStandaloneSVG rejects XML directives (<!DOCTYPE / <!ENTITY), scripts, foreignObject,
+// CSS @import, and external URI references (file:, http:, https:, //) before passing SVG to native tools.
+func isSafeStandaloneSVG(rawSVG string) bool {
+	trimmed := strings.TrimSpace(rawSVG)
+	if len(trimmed) == 0 || len(trimmed) > 512*1024 {
+		return false
+	}
+	lowerRaw := strings.ToLower(trimmed)
+	if strings.Contains(lowerRaw, "<!doctype") || strings.Contains(lowerRaw, "<!entity") || strings.Contains(lowerRaw, "@import") {
+		return false
+	}
+	dec := xml.NewDecoder(strings.NewReader(trimmed))
+	dec.Strict = true
+	sawRoot := false
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.Directive:
+			return false
+		case xml.ProcInst:
+			if strings.Contains(strings.ToLower(t.Target), "stylesheet") {
+				return false
+			}
+		case xml.StartElement:
+			tag := strings.ToLower(t.Name.Local)
+			if !sawRoot {
+				if tag != "svg" {
+					return false
+				}
+				sawRoot = true
+			}
+			switch tag {
+			case "script", "foreignobject", "iframe", "embed", "object", "audio", "video":
+				return false
+			}
+			for _, attr := range t.Attr {
+				aName := strings.ToLower(attr.Name.Local)
+				aVal := strings.TrimSpace(attr.Value)
+				aValLower := strings.ToLower(aVal)
+				if strings.HasPrefix(aName, "on") {
+					return false
+				}
+				if aName == "href" || aName == "src" || strings.HasSuffix(aName, ":href") {
+					if aVal != "" && !strings.HasPrefix(aVal, "#") && !strings.HasPrefix(aValLower, "data:image/png;base64,") && !strings.HasPrefix(aValLower, "data:image/jpeg;base64,") {
+						return false
+					}
+				}
+				if strings.Contains(aValLower, "url(") {
+					// Only allow local fragment references url(#gradId)
+					for rem := aValLower; ; {
+						idx := strings.Index(rem, "url(")
+						if idx < 0 {
+							break
+						}
+						inside := strings.TrimLeft(rem[idx+4:], " \t\r\n'\"")
+						if !strings.HasPrefix(inside, "#") {
+							return false
+						}
+						rem = rem[idx+4:]
+					}
+				}
+				if strings.Contains(aValLower, "file:") || strings.Contains(aValLower, "javascript:") {
+					return false
+				}
+			}
+		}
+	}
+	return sawRoot
 }
 
 func hasLocalSVGRasterizer() bool {

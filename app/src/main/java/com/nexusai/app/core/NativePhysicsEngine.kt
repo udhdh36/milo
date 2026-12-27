@@ -425,23 +425,25 @@ object NativePhysicsEngine {
         dampingRatio: Float,
         dtSec: Float,
     ): SpringState {
-        val clampedDt = dtSec.coerceIn(0.0001f, 0.033f)
-        val safeStiffness = max(stiffness, 1f)
-        val safeDamping = max(dampingRatio, 0.05f)
+        val safeTarget = if (targetPos.isFinite()) targetPos else 0f
+        var pos = if (currentPos.isFinite()) currentPos else safeTarget
+        var vel = if (currentVel.isFinite()) currentVel else 0f
+        val safeDtRaw = if (dtSec.isFinite()) dtSec else 0f
+        val clampedDt = safeDtRaw.coerceIn(0.0001f, 0.033f)
+        val safeStiffness = max(if (stiffness.isFinite()) stiffness else 300f, 1f)
+        val safeDamping = max(if (dampingRatio.isFinite()) dampingRatio else 0.85f, 0.05f)
         val dampingCoeff = 2f * safeDamping * sqrt(safeStiffness)
         val subSteps = 4
         val h = clampedDt / subSteps
 
-        var pos = currentPos
-        var vel = currentVel
         repeat(subSteps) {
-            val displacement = pos - targetPos
+            val displacement = pos - safeTarget
             val accel = -safeStiffness * displacement - dampingCoeff * vel
             vel += accel * h
             pos += vel * h
         }
-        if (abs(pos - targetPos) < 0.05f && abs(vel) < 0.5f) {
-            pos = targetPos
+        if (!pos.isFinite() || !vel.isFinite() || (abs(pos - safeTarget) < 0.05f && abs(vel) < 0.5f)) {
+            pos = safeTarget
             vel = 0f
         }
         return SpringState(pos, vel)
@@ -830,8 +832,11 @@ object NativePhysicsEngine {
         return hmacSha256Kotlin(prk, t1)
     }
 
+    internal const val MAX_AEAD_PLAINTEXT_BYTES = 64 * 1024 * 1024
+
     fun chacha20Poly1305Seal(key32: ByteArray, nonce12: ByteArray, aad: ByteArray?, plaintext: ByteArray): ByteArray? {
         if (key32.size != 32 || nonce12.size != 12) return null
+        if (plaintext.size > MAX_AEAD_PLAINTEXT_BYTES || (aad != null && aad.size > MAX_AEAD_PLAINTEXT_BYTES)) return null
         if (isNativeLoaded) {
             return nativeChaCha20Poly1305Seal(key32, nonce12, aad, plaintext)
         }
@@ -1225,7 +1230,7 @@ object NativePhysicsEngine {
         seq: Long,
         plaintext: ByteArray,
     ): ByteArray? {
-        if (key32.size != 32 || seq == 0L) return null
+        if (key32.size != 32 || seq == 0L || plaintext.size > MAX_AEAD_PLAINTEXT_BYTES) return null
         if (isNativeLoaded) {
             nativeSessionSealCounter(key32, direction, seq, plaintext)?.let { return it }
         }
@@ -1666,12 +1671,40 @@ class ChoreographerSpringAnimator(
     private var target = 0f
     private var lastFrameNanos = 0L
     private var running = false
+    private var frameScheduled = false
+
+    internal var frameSchedulerOverrideForTest: ((Choreographer.FrameCallback) -> Unit)? = null
+    internal var frameCancellerOverrideForTest: ((Choreographer.FrameCallback) -> Unit)? = null
 
     val currentPosition: Float get() = position
     val currentVelocity: Float get() = velocity
     val isRunning: Boolean get() = running
+    internal val isFrameScheduledForTest: Boolean get() = frameScheduled
+
+    private fun postNextFrame() {
+        if (frameScheduled) return
+        frameScheduled = true
+        val scheduler = frameSchedulerOverrideForTest
+        if (scheduler != null) {
+            scheduler(this)
+        } else {
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    private fun cancelScheduledFrame() {
+        if (!frameScheduled) return
+        frameScheduled = false
+        val canceller = frameCancellerOverrideForTest
+        if (canceller != null) {
+            canceller(this)
+        } else {
+            Choreographer.getInstance().removeFrameCallback(this)
+        }
+    }
 
     fun snapTo(value: Float) {
+        if (!value.isFinite()) return
         stop()
         position = value
         target = value
@@ -1680,10 +1713,12 @@ class ChoreographerSpringAnimator(
     }
 
     fun animateTo(startPos: Float, targetPos: Float, initialVelocity: Float = 0f) {
+        if (!startPos.isFinite() || !targetPos.isFinite()) return
+        val safeVel = if (initialVelocity.isFinite()) initialVelocity else 0f
         stop()
         position = startPos
         target = targetPos
-        velocity = initialVelocity
+        velocity = safeVel
         if (abs(position - target) < 0.05f && abs(velocity) < 0.5f) {
             position = target
             velocity = 0f
@@ -1693,17 +1728,16 @@ class ChoreographerSpringAnimator(
         }
         running = true
         lastFrameNanos = 0L
-        Choreographer.getInstance().postFrameCallback(this)
+        postNextFrame()
     }
 
     fun stop() {
-        if (running) {
-            running = false
-            Choreographer.getInstance().removeFrameCallback(this)
-        }
+        running = false
+        cancelScheduledFrame()
     }
 
     override fun doFrame(frameTimeNanos: Long) {
+        frameScheduled = false
         if (!running) return
         val dtSec = if (lastFrameNanos == 0L) {
             0.0083f
@@ -1720,15 +1754,22 @@ class ChoreographerSpringAnimator(
             dampingRatio = dampingRatio,
             dtSec = dtSec,
         )
-        position = Float.fromBits((packed ushr 32).toInt())
-        velocity = Float.fromBits((packed and 0xFFFFFFFFL).toInt())
-        onUpdate(position)
-
-        if (position == target && velocity == 0f) {
+        val nextPos = Float.fromBits((packed ushr 32).toInt())
+        val nextVel = Float.fromBits((packed and 0xFFFFFFFFL).toInt())
+        val settled = !nextPos.isFinite() || !nextVel.isFinite() || (nextPos == target && nextVel == 0f)
+        if (settled) {
+            position = target
+            velocity = 0f
             running = false
+            onUpdate(position)
             onSettle?.invoke()
         } else {
-            Choreographer.getInstance().postFrameCallback(this)
+            position = nextPos
+            velocity = nextVel
+            onUpdate(position)
+            if (running && !frameScheduled) {
+                postNextFrame()
+            }
         }
     }
 }

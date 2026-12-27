@@ -650,11 +650,11 @@ class MiloStreamService : Service() {
                 )
                 presentation.targetType == "session" -> renderBadgeAvatarBitmap(
                     label = presentation.conversationTitle,
-                    bgColor = 0xFF1E222B.toInt(),
+                    bgColor = 0xFF171717.toInt(),
                 )
                 presentation.targetType == "device" -> renderBadgeAvatarBitmap(
                     label = presentation.senderName,
-                    bgColor = 0xFF2B3140.toInt(),
+                    bgColor = 0xFF2F2F2F.toInt(),
                 )
                 else -> null
             }
@@ -713,7 +713,7 @@ class MiloStreamService : Service() {
                 for (entry in history) {
                     val personBitmap = entry.avatarStyle?.let { st ->
                         renderBotAvatarBitmap(st, entry.avatarColor ?: st.defaultColor)
-                    } ?: renderBadgeAvatarBitmap(entry.senderName, 0xFF1E222B.toInt())
+                    } ?: renderBadgeAvatarBitmap(entry.senderName, 0xFF171717.toInt())
                     val senderPerson = Person.Builder()
                         .setKey("milo_bot_${entry.senderKey}")
                         .setName(entry.senderName)
@@ -806,7 +806,7 @@ class MiloStreamService : Service() {
 
         private fun computeAvatarCircleBackground(accentColor: Int, isDark: Boolean): Int {
             val opaque = ColorUtils.setAlphaComponent(accentColor, 255)
-            val base = if (isDark) 0xFF1F232B.toInt() else 0xFFF2F4F8.toInt()
+            val base = if (isDark) 0xFF212121.toInt() else 0xFFF4F4F4.toInt()
             return ColorUtils.blendARGB(base, opaque, if (isDark) 0.18f else 0.12f)
         }
 

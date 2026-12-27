@@ -918,6 +918,7 @@ func handleMCPToolCall(ctx context.Context, cfg mcpOrchestratorConfig, rawParams
 			"role":            firstStringArg(params.Arguments, "role"),
 			"description":     firstStringArg(params.Arguments, "description"),
 			"systemHint":      firstStringArg(params.Arguments, "system_hint", "systemHint"),
+			"parentSessionId": cfg.ParentSessionID,
 		}
 		raw, status, err := mcpDaemonRequest(ctx, cfg, http.MethodPost, "/v1/orchestrator/profiles", payload)
 		if err != nil {

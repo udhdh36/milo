@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 )
@@ -733,7 +734,7 @@ var (
 )
 
 // ensureX11NativeBridgeBinary compiles the zero-header XDamage+XShm+TurboJPEG+XTest helper once on Linux
-// and caches the native executable under ~/.cache/milo (or os.TempDir()). Returns "" if unavailable.
+// and caches the native executable under a private 0700 directory. Returns "" if unavailable.
 func ensureX11NativeBridgeBinary() string {
 	if runtime.GOOS != "linux" {
 		return ""
@@ -752,17 +753,49 @@ func ensureX11NativeBridgeBinary() string {
 		if ccBin == "" {
 			return
 		}
-		cacheRoot, err := os.UserCacheDir()
-		if err != nil || cacheRoot == "" {
-			cacheRoot = os.TempDir()
+
+		var binDir string
+		tryPrivateDir := func(dir string) bool {
+			if strings.TrimSpace(dir) == "" {
+				return false
+			}
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return false
+			}
+			_ = os.Chmod(dir, 0o700)
+			st, err := os.Lstat(dir)
+			if err != nil || !st.IsDir() || (st.Mode()&os.ModeSymlink) != 0 || (st.Mode().Perm()&0o077) != 0 {
+				return false
+			}
+			binDir = dir
+			return true
 		}
-		binDir := filepath.Join(cacheRoot, "milo", "bin")
-		if mkErr := os.MkdirAll(binDir, 0o700); mkErr != nil {
-			binDir = os.TempDir()
+
+		if cacheRoot, err := os.UserCacheDir(); err == nil && cacheRoot != "" {
+			_ = tryPrivateDir(filepath.Join(cacheRoot, "milo", "bin"))
 		}
+		if binDir == "" {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				_ = tryPrivateDir(filepath.Join(home, ".milo", "bin"))
+			}
+		}
+		if binDir == "" {
+			// Never fall back to shared /tmp directly; allocate an O_EXCL 0700 temp directory owned by us.
+			if td, err := os.MkdirTemp("", "milo-x11-bin-*"); err == nil {
+				_ = tryPrivateDir(td)
+			}
+		}
+		if binDir == "" {
+			return
+		}
+
 		binName := fmt.Sprintf("milo-x11-bridge-%s-%s-%d", x11NativeBridgeVersion, runtime.GOARCH, len(x11NativeBridgeCSource))
 		finalBin := filepath.Join(binDir, binName)
-		if st, stErr := os.Stat(finalBin); stErr == nil && st.Size() > 4096 && (st.Mode()&0o111) != 0 {
+		if st, stErr := os.Lstat(finalBin); stErr == nil &&
+			st.Mode().IsRegular() &&
+			st.Size() > 4096 &&
+			(st.Mode().Perm()&0o111) != 0 &&
+			(st.Mode().Perm()&0o022) == 0 {
 			x11NativeBridgePath = finalBin
 			return
 		}
@@ -773,6 +806,8 @@ func ensureX11NativeBridgeBinary() string {
 			_ = os.Remove(tmpSrc)
 			_ = os.Remove(tmpBin)
 		}()
+		_ = os.Remove(tmpSrc)
+		_ = os.Remove(tmpBin)
 		if wErr := os.WriteFile(tmpSrc, []byte(x11NativeBridgeCSource), 0o600); wErr != nil {
 			return
 		}

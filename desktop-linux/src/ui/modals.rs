@@ -41,18 +41,31 @@ pub(crate) fn start_pending_pair_approval_poll(
             match rx.await {
                 Ok(Ok(ex)) => {
                     if let Some(tok) = ex.device_token.filter(|s| !s.is_empty()) {
+                        let resolved_pk = pinned_pk
+                            .clone()
+                            .filter(|s| !s.trim().is_empty())
+                            .or_else(|| ex.host_pub_key.clone().filter(|s| !s.trim().is_empty()));
                         {
                             let mut st = ctrl.state.borrow_mut();
+                            st.reset_transient_state_for_host_switch();
                             st.prefs.daemon_ws_url = ws_url.clone();
                             st.prefs.remote_device_token = Some(tok.clone());
-                            st.prefs.remote_host_pub_key = pinned_pk.clone();
+                            st.prefs.remote_host_pub_key = resolved_pk.clone();
                             st.prefs.remote_host_name = ex.host_name.clone();
+                            st.remember_remote_host(
+                                ex.server_id.as_deref(),
+                                ex.host_name.as_deref(),
+                                None,
+                                &ws_url,
+                                Some(&tok),
+                                resolved_pk.as_deref(),
+                            );
                             st.save_prefs();
                         }
                         ctrl.daemon.reconnect(ConnectionConfig {
                             ws_url,
                             device_token: Some(tok),
-                            pinned_host_pub_key: pinned_pk,
+                            pinned_host_pub_key: resolved_pk,
                         });
                         ctrl.show_toast(t(
                             "目标宿主机已批准，已建立加密连接！",
@@ -61,14 +74,35 @@ pub(crate) fn start_pending_pair_approval_poll(
                         ctrl.notify_settings_refresh();
                         return;
                     }
-                    if !ex.pending_approval {
+                    let still_pending = ex.pending_approval
+                        || ex
+                            .status
+                            .as_deref()
+                            .map(|s| s.eq_ignore_ascii_case("PENDING"))
+                            .unwrap_or(false);
+                    if !still_pending {
                         if let Some(err) = ex.error.filter(|e| !e.is_empty()) {
-                            ctrl.show_toast(&format!("{}{err}", t("配对未通过：", "Pairing rejected: ")));
+                            ctrl.show_toast(&format!(
+                                "{}{err}",
+                                t("配对未通过：", "Pairing rejected: ")
+                            ));
+                        } else if ex
+                            .status
+                            .as_deref()
+                            .map(|s| s.eq_ignore_ascii_case("REJECTED"))
+                            .unwrap_or(false)
+                        {
+                            ctrl.show_toast(t("配对请求已被目标宿主机拒绝", "Pairing request denied by host"));
                         }
                         return;
                     }
                 }
-                Ok(Err(_)) => {}
+                Ok(Err(e)) => {
+                    if e.contains("Fail-Closed") {
+                        ctrl.show_toast(&e);
+                        return;
+                    }
+                }
                 Err(_) => return,
             }
         }
@@ -1315,10 +1349,20 @@ pub fn open_pair_confirm_dialog(ctrl: &Rc<AppController>, offer: PairingOffer, r
                     if let Some(tok) = ex.device_token.filter(|s| !s.is_empty()) {
                         {
                             let mut st = c2.state.borrow_mut();
+                            let hname = ex.host_name.clone().or(Some(fh));
+                            st.reset_transient_state_for_host_switch();
                             st.prefs.daemon_ws_url = ws_url.clone();
                             st.prefs.remote_device_token = Some(tok.clone());
                             st.prefs.remote_host_pub_key = pinned_pk.clone();
-                            st.prefs.remote_host_name = ex.host_name.clone().or(Some(fh));
+                            st.prefs.remote_host_name = hname.clone();
+                            st.remember_remote_host(
+                                ex.server_id.as_deref(),
+                                hname.as_deref(),
+                                None,
+                                &ws_url,
+                                Some(&tok),
+                                pinned_pk.as_deref(),
+                            );
                             st.save_prefs();
                         }
                         c2.daemon.reconnect(ConnectionConfig {

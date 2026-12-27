@@ -778,8 +778,9 @@ fn open_rename_session_dialog(ctrl: &Rc<AppController>, session_id: &str) {
                 .find(|s| s.id == sid)
                 .cloned();
             if let Some(mut s) = live {
-                s.title = next_title;
-                c.upsert_session(s);
+                if apply_custom_session_rename(&mut s, &next_title) {
+                    c.upsert_session(s);
+                }
             }
             if let Some(win_up) = w.upgrade() {
                 win_up.close();
@@ -1339,4 +1340,36 @@ fn build_panel_sidebar(ctrl: &Rc<AppController>) -> GtkBox {
 
     root.append(&list);
     root
+}
+
+pub(crate) fn apply_custom_session_rename(sess: &mut ChatSession, raw_title: &str) -> bool {
+    let trimmed = raw_title.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    sess.title = trimmed.to_string();
+    sess.has_custom_title = true;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::apply_custom_session_rename;
+    use crate::models::ChatSession;
+
+    #[test]
+    fn renaming_session_marks_has_custom_title_true() {
+        let mut sess = ChatSession {
+            id: "s_1".into(),
+            title: "新对话".into(),
+            has_custom_title: false,
+            ..Default::default()
+        };
+        assert!(!apply_custom_session_rename(&mut sess, "   "));
+        assert!(!sess.has_custom_title);
+
+        assert!(apply_custom_session_rename(&mut sess, "  Release Audit  "));
+        assert_eq!(sess.title, "Release Audit");
+        assert!(sess.has_custom_title);
+    }
 }

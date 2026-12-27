@@ -323,7 +323,7 @@ impl RightInspectorView {
             git_card.append(&cm_e);
 
             let cm_row = GtkBox::new(Orientation::Horizontal, 6);
-            let commit_btn = Button::with_label("Commit");
+            let commit_btn = Button::with_label(t("提交", "Commit"));
             commit_btn.add_css_class("milo-pill-btn");
             commit_btn.set_hexpand(true);
             let c_cm = ctrl.clone();
@@ -364,7 +364,7 @@ impl RightInspectorView {
                 });
             });
 
-            let push_only_btn = Button::with_label("Push");
+            let push_only_btn = Button::with_label(t("推送", "Push"));
             push_only_btn.add_css_class("milo-chip-btn");
             let c_po = ctrl.clone();
             let pid_po = proj.id.clone();
@@ -377,21 +377,50 @@ impl RightInspectorView {
                     .daemon
                     .call_rpc_future("git.push", json!({ "projectId": pid_po }), 25);
                 glib::MainContext::default().spawn_local(async move {
-                    btn_done.set_sensitive(true);
                     match rx.await {
                         Ok(Ok(_)) => {
+                            btn_done.set_sensitive(true);
                             c2.show_toast(t("已推送至远端仓库", "Pushed to remote"));
                             c2.refresh_project_git_and_scripts(&pid2);
                         }
+                        Ok(Err(e)) if should_fallback_git_push_to_terminal(&e) => {
+                            let fb_rx = c2.daemon.call_rpc_future(
+                                "terminal.exec",
+                                json!({ "command": "git push", "projectId": pid2.clone() }),
+                                25,
+                            );
+                            let fb_res = fb_rx.await;
+                            btn_done.set_sensitive(true);
+                            match fb_res {
+                                Ok(Ok(val)) => match evaluate_terminal_exec_push_result(&val) {
+                                    Ok(()) => {
+                                        c2.show_toast(t("已推送至远端仓库", "Pushed to remote"));
+                                        c2.refresh_project_git_and_scripts(&pid2);
+                                    }
+                                    Err(err_msg) => c2.show_toast(&format!(
+                                        "{}{err_msg}",
+                                        t("推送失败：", "Push failed: ")
+                                    )),
+                                },
+                                Ok(Err(fb_err)) => c2.show_toast(&format!(
+                                    "{}{fb_err}",
+                                    t("推送失败：", "Push failed: ")
+                                )),
+                                Err(_) => {}
+                            }
+                        }
                         Ok(Err(e)) => {
+                            btn_done.set_sensitive(true);
                             c2.show_toast(&format!("{}{e}", t("推送失败：", "Push failed: ")))
                         }
-                        Err(_) => {}
+                        Err(_) => {
+                            btn_done.set_sensitive(true);
+                        }
                     }
                 });
             });
 
-            let push_btn = Button::with_label("Commit & Push");
+            let push_btn = Button::with_label(t("提交并推送", "Commit & Push"));
             push_btn.add_css_class("milo-primary-btn");
             push_btn.set_hexpand(true);
             let c_pu = ctrl.clone();
@@ -832,4 +861,68 @@ pub fn build_colorized_diff_hunk(hunk: &str, max_lines: usize) -> GtkBox {
         box_el.append(&lbl);
     }
     box_el
+}
+
+pub(crate) fn should_fallback_git_push_to_terminal(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("unknown method: git.push")
+}
+
+pub(crate) fn evaluate_terminal_exec_push_result(val: &serde_json::Value) -> Result<(), String> {
+    let exit_code = val.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(0);
+    let err_str = val
+        .get("error")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if exit_code == 0 && err_str.is_empty() {
+        return Ok(());
+    }
+    let out_str = val
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if !out_str.is_empty() {
+        Err(out_str.to_string())
+    } else if !err_str.is_empty() {
+        Err(err_str.to_string())
+    } else {
+        Err(format!("exit code {exit_code}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{evaluate_terminal_exec_push_result, should_fallback_git_push_to_terminal};
+    use serde_json::json;
+
+    #[test]
+    fn git_push_fallback_triggers_only_on_unknown_method() {
+        assert!(should_fallback_git_push_to_terminal("unknown method: git.push"));
+        assert!(should_fallback_git_push_to_terminal(
+            "RPC error: Unknown method: git.push"
+        ));
+        assert!(!should_fallback_git_push_to_terminal(
+            "failed to push some refs to 'origin'"
+        ));
+        assert!(!should_fallback_git_push_to_terminal("RPC request timed out"));
+    }
+
+    #[test]
+    fn terminal_exec_push_result_checks_exit_code_and_output() {
+        assert!(evaluate_terminal_exec_push_result(&json!({
+            "exitCode": 0,
+            "output": "Everything up-to-date\n",
+            "error": ""
+        }))
+        .is_ok());
+
+        let err = evaluate_terminal_exec_push_result(&json!({
+            "exitCode": 1,
+            "output": "fatal: No configured push destination.\n",
+            "error": "exit status 1"
+        }))
+        .unwrap_err();
+        assert!(err.contains("No configured push destination"));
+    }
 }

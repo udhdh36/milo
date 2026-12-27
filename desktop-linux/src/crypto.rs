@@ -209,6 +209,34 @@ pub fn format_safety_code(code: u32) -> String {
     format!("{:03}-{:03}", c / 1000, c % 1000)
 }
 
+/// Generates a strictly advancing non-zero starting `send_seq` for Relay v2 sessions from
+/// `((unix_millis as u64) << 16)` with a static `AtomicU64` floor (+256 guard band per handshake)
+/// so rapid sub-millisecond static-key handshakes never overlap sequence counters.
+pub fn next_relay_send_seq_seed() -> u64 {
+    static LAST_RELAY_SEQ_FLOOR: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(0);
+    const STEP_PER_HANDSHAKE: u64 = 256;
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1)
+        .max(1);
+    let candidate = now_ms << 16;
+    let mut prev = LAST_RELAY_SEQ_FLOOR.load(std::sync::atomic::Ordering::Relaxed);
+    loop {
+        let next = candidate.max(prev.saturating_add(STEP_PER_HANDSHAKE));
+        match LAST_RELAY_SEQ_FLOOR.compare_exchange_weak(
+            prev,
+            next,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::Relaxed,
+        ) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
+}
+
 /// Active fail-closed nk-v2 E2EE directional session state (direct WS or Relay v2).
 #[derive(Clone)]
 pub struct NkV2Session {
@@ -274,6 +302,9 @@ impl NkV2Session {
     }
 
     /// Derives a Relay v2 directional E2EE session (matching daemon `DeriveDirectionalSessionAsHost`).
+    /// Seeds `send_seq` from monotonic wall-clock epoch `((unix_millis as u64) << 16)` with an
+    /// `AtomicU64` floor so even static-identity Relay handshakes (`pair.exchange` / `pair.status`)
+    /// never reuse a ChaCha20-Poly1305 `(key, nonce)` pair across rapid or multi-process calls.
     pub fn from_relay_handshake(
         client_kp: &ClientKeyPair,
         host_pub_b64: &str,
@@ -281,6 +312,7 @@ impl NkV2Session {
     ) -> Result<Self, String> {
         let mut sess = Self::from_handshake(client_kp, host_pub_b64, server_id, "", "")?;
         sess.relay_client_pub = Some(client_kp.pub_bytes);
+        sess.send_seq = next_relay_send_seq_seed();
         Ok(sess)
     }
 
@@ -824,5 +856,49 @@ mod tests {
 
         let wire_in_new = seal_as_host(&new_s2c, 1, b"hello-rekey");
         assert_eq!(sess.open_frame(&wire_in_new).unwrap(), b"hello-rekey");
+    }
+
+    #[test]
+    fn test_relay_handshake_monotonic_epoch_seq_prevents_nonce_reuse() {
+        let static_cli_kp = ClientKeyPair::generate();
+        let host_kp = ClientKeyPair::generate();
+        let mut host_replay_win = ReplayWindow::default();
+
+        let mut sess1 = NkV2Session::from_relay_handshake(
+            &static_cli_kp,
+            &host_kp.pub_b64,
+            "srv_relay_static",
+        )
+        .unwrap();
+        let mut sess2 = NkV2Session::from_relay_handshake(
+            &static_cli_kp,
+            &host_kp.pub_b64,
+            "srv_relay_static",
+        )
+        .unwrap();
+
+        assert!(sess1.send_seq > (1_700_000_000_000u64 << 16));
+        assert!(
+            sess2.send_seq >= sess1.send_seq + 256,
+            "Rapid sub-millisecond Relay handshakes must strictly advance send_seq floor"
+        );
+
+        let f1 = sess1.seal_frame(b"{\"method\":\"pair.status\"}").unwrap();
+        let f2 = sess2.seal_frame(b"{\"method\":\"pair.status\"}").unwrap();
+        assert_ne!(
+            f1, f2,
+            "Identical plaintext across static-key Relay handshakes must never reuse nonce/packet"
+        );
+
+        for wire in [&f1, &f2] {
+            let v: serde_json::Value = serde_json::from_str(wire).unwrap();
+            let pkt = STANDARD.decode(v["payload"].as_str().unwrap()).unwrap();
+            assert_eq!(&pkt[0..32], &static_cli_kp.pub_bytes);
+            let mut seq_le = [0u8; 8];
+            seq_le.copy_from_slice(&pkt[32..40]);
+            let seq = u64::from_le_bytes(seq_le);
+            assert!(host_replay_win.check(seq), "Host ReplayWindow must accept advancing epoch seq");
+            host_replay_win.commit(seq);
+        }
     }
 }

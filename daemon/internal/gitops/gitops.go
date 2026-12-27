@@ -774,6 +774,18 @@ func CommitAll(ctx context.Context, rawDir, message string, push bool) (string, 
 	return out, nil
 }
 
+func PushCurrentBranch(ctx context.Context, rawDir string) (string, error) {
+	dir := ExpandHome(rawDir)
+	if !IsGitRepo(dir) {
+		return "", fmt.Errorf("目录不是 Git 仓库: %s", dir)
+	}
+	curBranch, detached, _ := CurrentBranchStrict(dir)
+	if detached || curBranch == "" {
+		return "", fmt.Errorf("当前处于游离 HEAD 状态，请先切换到具体分支后再推送")
+	}
+	return runGitNet(ctx, dir, nil, "push", "-u", "origin", "--", curBranch)
+}
+
 func runGH(ctx context.Context, dir string, args ...string) (string, error) {
 	ghBin, err := exec.LookPath("gh")
 	if err != nil {

@@ -1723,6 +1723,57 @@ public struct WirePairInfo: Codable, Sendable {
     public var tunnelUrl: String?
     public var relayUrl: String?
     public var expiresAtUnix: Int64?
+
+    enum CodingKeys: String, CodingKey {
+        case serverId, endpoints, pubKey, hostPublicKey, offerUri, pairingOfferUri, tailscaleEndpoints, tunnelUrl, relayUrl, expiresAtUnix
+    }
+
+    public init(
+        serverId: String,
+        endpoints: [String] = [],
+        pubKey: String = "",
+        offerUri: String? = nil,
+        tailscaleEndpoints: [String]? = nil,
+        tunnelUrl: String? = nil,
+        relayUrl: String? = nil,
+        expiresAtUnix: Int64? = nil
+    ) {
+        self.serverId = serverId
+        self.endpoints = endpoints
+        self.pubKey = pubKey
+        self.offerUri = offerUri
+        self.tailscaleEndpoints = tailscaleEndpoints
+        self.tunnelUrl = tunnelUrl
+        self.relayUrl = relayUrl
+        self.expiresAtUnix = expiresAtUnix
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        serverId = (try? c.decodeIfPresent(String.self, forKey: .serverId)) ?? ""
+        endpoints = (try? c.decodeIfPresent([String].self, forKey: .endpoints)) ?? []
+        pubKey = (try? c.decodeIfPresent(String.self, forKey: .pubKey))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .hostPublicKey))
+            ?? ""
+        offerUri = (try? c.decodeIfPresent(String.self, forKey: .offerUri))
+            ?? (try? c.decodeIfPresent(String.self, forKey: .pairingOfferUri))
+        tailscaleEndpoints = try? c.decodeIfPresent([String].self, forKey: .tailscaleEndpoints)
+        tunnelUrl = try? c.decodeIfPresent(String.self, forKey: .tunnelUrl)
+        relayUrl = try? c.decodeIfPresent(String.self, forKey: .relayUrl)
+        expiresAtUnix = try? c.decodeIfPresent(Int64.self, forKey: .expiresAtUnix)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(serverId, forKey: .serverId)
+        try c.encode(endpoints, forKey: .endpoints)
+        try c.encode(pubKey, forKey: .pubKey)
+        try c.encodeIfPresent(offerUri, forKey: .offerUri)
+        try c.encodeIfPresent(tailscaleEndpoints, forKey: .tailscaleEndpoints)
+        try c.encodeIfPresent(tunnelUrl, forKey: .tunnelUrl)
+        try c.encodeIfPresent(relayUrl, forKey: .relayUrl)
+        try c.encodeIfPresent(expiresAtUnix, forKey: .expiresAtUnix)
+    }
 }
 
 public struct WirePairingOfferPayload: Codable, Sendable {
@@ -2002,6 +2053,19 @@ private struct E2EEBox: Codable {
     let e2ee2: String?
 }
 
+internal struct RelayControlEnvelope: Codable, Sendable {
+    let type: String?
+    let serverId: String?
+    let pubKey: String?
+    let payload: String?
+    let error: String?
+}
+
+private struct PreE2EECheckEnvelope: Decodable {
+    let id: String?
+    let type: String?
+}
+
 private struct OKOnlyEnvelope: Decodable {
     let ok: Bool?
     let error: String?
@@ -2092,6 +2156,11 @@ private struct IncomingFrameEnvelope: Decodable {
 
 public final class MiloDaemonClient: @unchecked Sendable {
     public static let shared = MiloDaemonClient()
+    public static let defaultSupervisedPort: Int = 8787
+
+    private static let clientIdentityKeychainService = "com.nexusai.milo.desktop.identity"
+    private static let clientIdentityKeychainAccount = "client_x25519_v1"
+    private static let clientDeviceIdDefaultsKey = "com.nexusai.milo.desktop.clientDeviceId"
 
     private var onSnapshotHandler: (@Sendable (WireWorkspaceSnapshot) -> Void)?
     private var onDeltaHandler: (@Sendable (WireDeltaPatch) -> Void)?
@@ -2115,6 +2184,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let identityKeyLock = NSLock()
     /// Dedicated receive-path locks so ChaCha20-Poly1305 AEAD decrypt and JSON decoding NEVER contend
     /// with `@MainActor` callers querying `isConnected` / `sendRPC` under `self.lock`.
     private let recvCryptoLock = NSLock()
@@ -2132,7 +2202,14 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private var connected = false
     private var reconnectAttempt: Int = 0
     private var lastRev: UInt64 = 0
+    private var lastStateHash: String = ""
     private var reqCounter: UInt64 = 0
+    private var e2eeRequired: Bool = true
+    private var pendingUpgradeReqID: String?
+    private var relayMode = false
+    private var relayClientPub: Data?
+    private var pendingRelayReadyHandler: (@Sendable (Result<RelayControlEnvelope, Error>) -> Void)?
+    private var bufferedRelayReadyResult: Result<RelayControlEnvelope, Error>?
     private var e2eeKey: Data?
     private var nkV2 = false
     private var c2sKey: Data?
@@ -2146,6 +2223,9 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private var cachedLoopbackAuthDir: URL?
     private var expectedHostPubKey: String?
     private var localDataDir: URL?
+    private var localSupervisedPort: Int = 8787
+    private var cachedClientIdentityKey: Curve25519.KeyAgreement.PrivateKey?
+    private var cachedClientDeviceId: String?
     private var hostInfoCache: WireHostInfo?
     private var sessionThinkingChunks: [SessionChunkKey: String] = [:]
     private var sessionThinkingOrder: [SessionChunkKey] = []
@@ -2168,6 +2248,9 @@ public final class MiloDaemonClient: @unchecked Sendable {
     private let downloadSession: URLSession
     private var activeHTTPUploadTasks: [String: URLSessionUploadTask] = [:]
     private var cancelledUploadIDs: Set<String> = []
+    internal private(set) var debugPreE2EERejectedFrameCount: Int = 0
+    private var debugRecordTransientOutboxOnly: Bool = false
+    private var debugRecordedTransientFrames: [String] = []
 
     public func setAuthToken(_ token: String?) {
         lock.withLock {
@@ -2183,11 +2266,28 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
     }
 
+    public func setE2EERequired(_ required: Bool) {
+        lock.withLock {
+            e2eeRequired = required
+        }
+    }
+
+    public func setLocalSupervisedPort(_ port: Int) {
+        guard port > 0 && port <= 65535 else { return }
+        lock.withLock {
+            localSupervisedPort = port
+        }
+    }
+
     public func setLocalDataDir(_ dir: URL?) {
         lock.withLock {
             localDataDir = dir
             cachedLoopbackAuthToken = nil
             cachedLoopbackAuthDir = nil
+        }
+        identityKeyLock.withLock {
+            cachedClientIdentityKey = nil
+            cachedClientDeviceId = nil
         }
     }
 
@@ -2198,12 +2298,66 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
     }
 
-    private static func isLoopbackHost(_ host: String?) -> Bool {
+    public static func isLoopbackHost(_ host: String?) -> Bool {
         guard let raw = host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !raw.isEmpty else {
             return false
         }
         let clean = raw.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         return clean == "127.0.0.1" || clean == "localhost" || clean == "::1"
+    }
+
+    public static func isRelayWSURL(_ url: URL) -> Bool {
+        url.path.lowercased().contains("/v1/relay/")
+    }
+
+    public static func isTLSOrLoopback(_ url: URL) -> Bool {
+        let scheme = url.scheme?.lowercased() ?? ""
+        if scheme == "wss" || scheme == "https" {
+            return true
+        }
+        return isLoopbackHost(url.host)
+    }
+
+    public static func canUseDirectHTTPTransport(_ url: URL) -> Bool {
+        !isRelayWSURL(url) && isTLSOrLoopback(url)
+    }
+
+    public static func buildRelayClientWSURL(rawRelayURL: String, serverId: String) -> URL? {
+        var clean = rawRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanSid = serverId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty else { return nil }
+        let lower = clean.lowercased()
+        if lower.hasPrefix("https://") {
+            clean = "wss://" + clean.dropFirst(8)
+        } else if lower.hasPrefix("http://") {
+            clean = "ws://" + clean.dropFirst(7)
+        } else if !lower.hasPrefix("wss://") && !lower.hasPrefix("ws://") {
+            clean = "wss://" + clean
+        }
+        guard var comps = URLComponents(string: clean), let host = comps.host, !host.isEmpty else {
+            return nil
+        }
+        if comps.path.contains("/v1/relay/host") {
+            comps.path = comps.path.replacingOccurrences(of: "/v1/relay/host", with: "/v1/relay/client")
+        } else if !comps.path.lowercased().contains("/v1/relay/") {
+            var base = comps.path
+            while base.hasSuffix("/") { base.removeLast() }
+            if base.lowercased().hasSuffix("/ws") {
+                base = String(base.dropLast(3))
+            }
+            comps.path = base + "/v1/relay/client"
+        }
+        if !cleanSid.isEmpty {
+            var items = (comps.queryItems ?? []).filter { $0.name != "serverId" }
+            items.append(URLQueryItem(name: "serverId", value: cleanSid))
+            comps.queryItems = items
+        }
+        return comps.url
+    }
+
+    internal static func wallClockSeededSendSeq() -> UInt64 {
+        let nowMs = max(Int64(1), Int64(Date().timeIntervalSince1970 * 1000.0))
+        return UInt64(nowMs) << 16
     }
 
     private func loadLoopbackAuthTokenLocked() -> String? {
@@ -2220,15 +2374,185 @@ public final class MiloDaemonClient: @unchecked Sendable {
         return trimmed
     }
 
-    private func effectiveBearerToken(for url: URL) -> String? {
-        lock.withLock {
+    internal func effectiveBearerToken(for url: URL) -> String? {
+        guard Self.canUseDirectHTTPTransport(url) else {
+            return nil
+        }
+        return lock.withLock {
+            if let ws = activeWSURL, Self.isRelayWSURL(ws) {
+                let wsHost = ws.host?.lowercased() ?? ""
+                let reqHost = url.host?.lowercased() ?? ""
+                let wsDefaultPort = (ws.scheme?.lowercased() == "wss") ? 443 : 80
+                let reqDefaultPort = (url.scheme?.lowercased() == "https") ? 443 : 80
+                if !wsHost.isEmpty && wsHost == reqHost && (ws.port ?? wsDefaultPort) == (url.port ?? reqDefaultPort) {
+                    return nil
+                }
+            }
             if let tok = authToken, !tok.isEmpty {
                 return tok
             }
-            if Self.isLoopbackHost(url.host) {
+            let scheme = url.scheme?.lowercased() ?? ""
+            let isPlainLoopbackScheme = scheme == "http" || scheme == "ws" || scheme.isEmpty
+            if Self.isLoopbackHost(url.host),
+               isPlainLoopbackScheme,
+               (url.port ?? Self.defaultSupervisedPort) == localSupervisedPort,
+               (expectedHostPubKey ?? "").isEmpty {
                 return loadLoopbackAuthTokenLocked()
             }
             return nil
+        }
+    }
+
+    private func canUseActiveDirectHTTP(base: URL) -> Bool {
+        guard Self.canUseDirectHTTPTransport(base) else { return false }
+        let activeWS = lock.withLock { activeWSURL }
+        if let activeWS, Self.isRelayWSURL(activeWS) {
+            return false
+        }
+        return true
+    }
+
+    private static func readKeychainClientIdentityKeyData() -> Data? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: clientIdentityKeychainService,
+            kSecAttrAccount as String: clientIdentityKeychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data, data.count == 32 else { return nil }
+        return data
+    }
+
+    @discardableResult
+    private static func writeKeychainClientIdentityKeyData(_ data: Data) -> Bool {
+        guard data.count == 32 else { return false }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: clientIdentityKeychainService,
+            kSecAttrAccount as String: clientIdentityKeychainAccount
+        ]
+        let attrs: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        if SecItemUpdate(query as CFDictionary, attrs as CFDictionary) == errSecSuccess {
+            return true
+        }
+        var addQuery = query
+        for (k, v) in attrs { addQuery[k] = v }
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    private static func writeSecure0600File(at fileURL: URL, contents: Data) {
+        let fm = FileManager.default
+        let dir = fileURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        let tmp = dir.appendingPathComponent(".\(fileURL.lastPathComponent).\(UUID().uuidString).tmp")
+        _ = fm.createFile(atPath: tmp.path, contents: contents, attributes: [.posixPermissions: 0o600])
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+        if fm.fileExists(atPath: fileURL.path) {
+            _ = try? fm.replaceItemAt(fileURL, withItemAt: tmp)
+        } else {
+            try? fm.moveItem(at: tmp, to: fileURL)
+        }
+        try? fm.removeItem(at: tmp)
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    }
+
+    private static func fallbackIdentityKeyFileURL() -> URL? {
+        guard let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return appSupport
+            .appendingPathComponent("MiloDesktop", isDirectory: true)
+            .appendingPathComponent("client_x25519.key")
+    }
+
+    internal func loadOrCreateClientIdentityKey() -> Curve25519.KeyAgreement.PrivateKey {
+        let overrideDir = lock.withLock { localDataDir }
+        return identityKeyLock.withLock {
+            if let cached = cachedClientIdentityKey {
+                return cached
+            }
+            if let overrideDir {
+                let keyFile = overrideDir.appendingPathComponent("client_x25519.key")
+                if let rawStr = try? String(contentsOf: keyFile, encoding: .utf8),
+                   let rawData = Data(base64Encoded: rawStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+                   rawData.count == 32,
+                   let loaded = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: rawData) {
+                    cachedClientIdentityKey = loaded
+                    return loaded
+                }
+                let fresh = Curve25519.KeyAgreement.PrivateKey()
+                let encoded = Data(fresh.rawRepresentation.base64EncodedString().utf8)
+                Self.writeSecure0600File(at: keyFile, contents: encoded)
+                cachedClientIdentityKey = fresh
+                return fresh
+            }
+
+            if let kcRaw = Self.readKeychainClientIdentityKeyData(),
+               let loaded = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: kcRaw) {
+                cachedClientIdentityKey = loaded
+                return loaded
+            }
+            if let fallbackURL = Self.fallbackIdentityKeyFileURL(),
+               let rawStr = try? String(contentsOf: fallbackURL, encoding: .utf8),
+               let rawData = Data(base64Encoded: rawStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+               rawData.count == 32,
+               let loaded = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: rawData) {
+                if Self.writeKeychainClientIdentityKeyData(rawData) {
+                    try? FileManager.default.removeItem(at: fallbackURL)
+                }
+                cachedClientIdentityKey = loaded
+                return loaded
+            }
+
+            let fresh = Curve25519.KeyAgreement.PrivateKey()
+            let raw32 = fresh.rawRepresentation
+            if !Self.writeKeychainClientIdentityKeyData(raw32),
+               let fallbackURL = Self.fallbackIdentityKeyFileURL() {
+                Self.writeSecure0600File(at: fallbackURL, contents: Data(raw32.base64EncodedString().utf8))
+            }
+            cachedClientIdentityKey = fresh
+            return fresh
+        }
+    }
+
+    public func clientIdentityPublicKeyBase64() -> String {
+        loadOrCreateClientIdentityKey().publicKey.rawRepresentation.base64EncodedString()
+    }
+
+    internal func loadOrCreateClientDeviceId() -> String {
+        let overrideDir = lock.withLock { localDataDir }
+        return identityKeyLock.withLock {
+            if let cached = cachedClientDeviceId, !cached.isEmpty {
+                return cached
+            }
+            if let overrideDir {
+                let idFile = overrideDir.appendingPathComponent("client_device_id")
+                if let existing = (try? String(contentsOf: idFile, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !existing.isEmpty {
+                    cachedClientDeviceId = existing
+                    return existing
+                }
+                let generated = "mac_" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12))
+                Self.writeSecure0600File(at: idFile, contents: Data(generated.utf8))
+                cachedClientDeviceId = generated
+                return generated
+            }
+            if let existing = UserDefaults.standard.string(forKey: Self.clientDeviceIdDefaultsKey)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !existing.isEmpty {
+                cachedClientDeviceId = existing
+                return existing
+            }
+            let generated = "mac_" + String(UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased().prefix(12))
+            UserDefaults.standard.set(generated, forKey: Self.clientDeviceIdDefaultsKey)
+            cachedClientDeviceId = generated
+            return generated
         }
     }
 
@@ -2327,38 +2651,185 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
     }
 
+    internal var currentLastStateHash: String {
+        lock.withLock { lastStateHash }
+    }
+
+    internal struct HelloParams: Encodable, Sendable {
+        let lastRev: UInt64
+        let stateHash: String?
+        let seedImport: WireWorkspaceSnapshot?
+    }
+
+    internal static func buildHelloParams(lastRev: UInt64, lastStateHash: String) -> HelloParams {
+        let cleanHash = lastStateHash.trimmingCharacters(in: .whitespacesAndNewlines)
+        return HelloParams(
+            lastRev: lastRev,
+            stateHash: (lastRev > 0 && !cleanHash.isEmpty) ? cleanHash : nil,
+            seedImport: nil
+        )
+    }
+
+    internal static func validateE2EEUpgradeFields(
+        protocolName: String?,
+        hostPubKey: String?,
+        serverId: String?,
+        serverNonce: String?,
+        pinnedPubKey: String?,
+        requireNonEmptyServerNonce: Bool
+    ) -> (hostPubB64: String, hostPubData: Data, serverId: String, serverNonce: String)? {
+        guard protocolName == "nk-v2" else { return nil }
+        let cleanHostPub = (hostPubKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanServerId = (serverId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanNonce = (serverNonce ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHostPub.isEmpty,
+              let hostPubData = Data(base64Encoded: cleanHostPub),
+              hostPubData.count == 32,
+              !cleanServerId.isEmpty else {
+            return nil
+        }
+        if let pinned = pinnedPubKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !pinned.isEmpty,
+           cleanHostPub != pinned {
+            return nil
+        }
+        if requireNonEmptyServerNonce && cleanNonce.isEmpty {
+            return nil
+        }
+        return (cleanHostPub, hostPubData, cleanServerId, cleanNonce)
+    }
+
+    internal static func sealRelayV2Envelope(
+        c2sKey: Data,
+        clientPub32: Data,
+        seq: UInt64,
+        plaintext: Data
+    ) -> String? {
+        guard clientPub32.count == 32,
+              let pkt = NativeComputeKernel.sealSessionCounter(key: c2sKey, direction: 1, seq: seq, plaintext: plaintext) else {
+            return nil
+        }
+        var relayPkt = Data(capacity: 32 + pkt.count)
+        relayPkt.append(clientPub32)
+        relayPkt.append(pkt)
+        return "{\"type\":\"relay.msg2\",\"payload\":\"" + relayPkt.base64EncodedString() + "\"}"
+    }
+
+    internal func debugConfigureForUnitTesting(
+        connected: Bool = false,
+        e2eeRequired: Bool = true,
+        expectedHostPubKey: String? = nil,
+        pendingUpgradeReqID: String? = nil,
+        nkV2: Bool = false,
+        c2sKey: Data? = nil,
+        s2cKey: Data? = nil,
+        relayMode: Bool = false,
+        relayClientPub: Data? = nil,
+        activeWSURL: URL? = nil,
+        recordTransientOutboxOnly: Bool = false
+    ) {
+        lock.withLock {
+            self.connected = connected
+            self.e2eeRequired = e2eeRequired
+            let trimmedPk = expectedHostPubKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.expectedHostPubKey = (trimmedPk?.isEmpty == false) ? trimmedPk : nil
+            self.pendingUpgradeReqID = pendingUpgradeReqID
+            self.nkV2 = nkV2
+            self.c2sKey = c2sKey
+            self.s2cKey = s2cKey
+            self.e2eeKey = nil
+            self.relayMode = relayMode
+            self.relayClientPub = relayClientPub
+            self.activeWSURL = activeWSURL
+            self.activeHTTPURL = activeWSURL.map { deriveHTTPBase(from: $0) }
+            self.sendSeq = 0
+            self.recvCryptoLock.withLock {
+                self.recvMaxSeq = 0
+                self.recvBitmap = 0
+            }
+            self.debugPreE2EERejectedFrameCount = 0
+            self.debugRecordTransientOutboxOnly = recordTransientOutboxOnly
+            self.debugRecordedTransientFrames.removeAll()
+        }
+    }
+
+    internal func debugFlushSendQueueAndDrainTransientOutbox() -> [String] {
+        sendQueue.sync {}
+        return lock.withLock {
+            let frames = debugRecordedTransientFrames
+            debugRecordedTransientFrames.removeAll()
+            return frames
+        }
+    }
+
     public func start(wsURL: URL) {
-        let (alreadyRunning, dropTimer): (Bool, DispatchSourceTimer?) = lock.withLock {
-            if started && activeWSURL == wsURL { return (true, nil) }
+        let (alreadyRunning, dropTimer, relayCb): (
+            Bool,
+            DispatchSourceTimer?,
+            (@Sendable (Result<RelayControlEnvelope, Error>) -> Void)?
+        ) = lock.withLock {
+            if started && activeWSURL == wsURL { return (true, nil, nil) }
             if activeWSURL != wsURL {
                 lastRev = 0
+                lastStateHash = ""
                 hostInfoCache = nil
             }
             started = true
+            connected = false
             reconnectAttempt = 0
             activeWSURL = wsURL
             activeHTTPURL = deriveHTTPBase(from: wsURL)
+            e2eeKey = nil
+            nkV2 = false
+            c2sKey = nil
+            s2cKey = nil
+            relayMode = Self.isRelayWSURL(wsURL)
+            relayClientPub = nil
+            pendingUpgradeReqID = nil
+            bufferedRelayReadyResult = nil
+            let rcb = pendingRelayReadyHandler
+            pendingRelayReadyHandler = nil
+            sendSeq = 0
+            recvCryptoLock.withLock {
+                recvMaxSeq = 0
+                recvBitmap = 0
+            }
+            safetyCode = nil
             resyncInFlight = false
             resyncFailureCount = 0
             pendingResyncTimer?.cancel()
             pendingResyncTimer = nil
-            return (false, clearChunkBuffersLocked())
+            return (false, clearChunkBuffersLocked(), rcb)
         }
         dropTimer?.cancel()
+        relayCb?(.failure(NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Restarting connection"])))
         if alreadyRunning { return }
         connectOnce(url: wsURL)
     }
 
     public func stop() {
-        let (t, cb, cbs, timer): (URLSessionWebSocketTask?, (@Sendable (Bool, WireHostInfo?) -> Void)?, [String: @Sendable (Result<Data, Error>) -> Void], DispatchSourceTimer?) = lock.withLock {
+        let (t, cb, cbs, relayCb, timer): (
+            URLSessionWebSocketTask?,
+            (@Sendable (Bool, WireHostInfo?) -> Void)?,
+            [String: @Sendable (Result<Data, Error>) -> Void],
+            (@Sendable (Result<RelayControlEnvelope, Error>) -> Void)?,
+            DispatchSourceTimer?
+        ) = lock.withLock {
             started = false
             connected = false
             lastRev = 0
+            lastStateHash = ""
             hostInfoCache = nil
             e2eeKey = nil
             nkV2 = false
             c2sKey = nil
             s2cKey = nil
+            relayMode = false
+            relayClientPub = nil
+            pendingUpgradeReqID = nil
+            bufferedRelayReadyResult = nil
+            let rcb = pendingRelayReadyHandler
+            pendingRelayReadyHandler = nil
             sendSeq = 0
             recvCryptoLock.withLock {
                 recvMaxSeq = 0
@@ -2375,11 +2846,13 @@ public final class MiloDaemonClient: @unchecked Sendable {
             let cb = onConnectionChangedHandler
             let cbs = pendingCallbacks
             pendingCallbacks.removeAll()
-            return (t, cb, cbs, tm)
+            return (t, cb, cbs, rcb, tm)
         }
         timer?.cancel()
         t?.cancel(with: .goingAway, reason: nil)
-        cbs.values.forEach { $0(.failure(NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Disconnected"]))) }
+        let err = NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Disconnected"])
+        relayCb?(.failure(err))
+        cbs.values.forEach { $0(.failure(err)) }
         cb?(false, nil)
     }
 
@@ -2524,13 +2997,26 @@ public final class MiloDaemonClient: @unchecked Sendable {
     }
 
     private func connectOnce(url: URL) {
-        let (shouldContinue, old, timer): (Bool, URLSessionWebSocketTask?, DispatchSourceTimer?) = lock.withLock {
-            guard started, activeWSURL == url else { return (false, nil, nil) }
+        let isRelay = Self.isRelayWSURL(url)
+        let (shouldContinue, old, relayCb, timer): (
+            Bool,
+            URLSessionWebSocketTask?,
+            (@Sendable (Result<RelayControlEnvelope, Error>) -> Void)?,
+            DispatchSourceTimer?
+        ) = lock.withLock {
+            guard started, activeWSURL == url else { return (false, nil, nil, nil) }
             let old = task
+            connected = false
             e2eeKey = nil
             nkV2 = false
             c2sKey = nil
             s2cKey = nil
+            relayMode = isRelay
+            relayClientPub = nil
+            pendingUpgradeReqID = nil
+            bufferedRelayReadyResult = nil
+            let rcb = pendingRelayReadyHandler
+            pendingRelayReadyHandler = nil
             sendSeq = 0
             recvCryptoLock.withLock {
                 recvMaxSeq = 0
@@ -2542,14 +3028,15 @@ public final class MiloDaemonClient: @unchecked Sendable {
             pendingResyncTimer?.cancel()
             pendingResyncTimer = nil
             let tm = clearChunkBuffersLocked()
-            return (true, old, tm)
+            return (true, old, rcb, tm)
         }
         timer?.cancel()
+        relayCb?(.failure(NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: "Reconnecting"])))
         old?.cancel(with: .normalClosure, reason: nil)
         guard shouldContinue else { return }
 
         var dialURL = url
-        if (url.path == "/ws" || url.path.hasSuffix("/ws")) && !(url.query ?? "").contains("e2ee=") {
+        if !isRelay && (url.path == "/ws" || url.path.hasSuffix("/ws")) && !(url.query ?? "").contains("e2ee=") {
             var comp = URLComponents(url: url, resolvingAgainstBaseURL: false)
             var items = comp?.queryItems ?? []
             items.append(URLQueryItem(name: "e2ee", value: "1"))
@@ -2559,13 +3046,13 @@ public final class MiloDaemonClient: @unchecked Sendable {
             }
         }
 
-        let tok = effectiveBearerToken(for: dialURL)
-        let isTLSOrLoopback = (dialURL.scheme?.lowercased() == "wss") || Self.isLoopbackHost(dialURL.host)
+        let useHTTPBearer = Self.canUseDirectHTTPTransport(dialURL)
+        let headerTok = useHTTPBearer ? effectiveBearerToken(for: dialURL) : nil
         var req = URLRequest(url: dialURL)
-        if isTLSOrLoopback, let tok, !tok.isEmpty {
-            req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization")
+        if let headerTok, !headerTok.isEmpty {
+            req.setValue("Bearer \(headerTok)", forHTTPHeaderField: "Authorization")
         }
-        let deferredAuthToken = isTLSOrLoopback ? nil : tok
+        let deferredAuthToken: String? = useHTTPBearer ? nil : lock.withLock { authToken }
         let newTask = session.webSocketTask(with: req)
         newTask.maximumMessageSize = 64 * 1024 * 1024
         let accepted = lock.withLock {
@@ -2579,76 +3066,191 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
         Task.detached { [weak self] in
             guard let self else { return }
-            await self.performHandshakeAndHello(task: newTask, deferredAuthToken: deferredAuthToken)
+            await self.performHandshakeAndHello(task: newTask, url: url, deferredAuthToken: deferredAuthToken)
         }
     }
 
-    private func performHandshakeAndHello(task: URLSessionWebSocketTask, deferredAuthToken: String?) async {
-        // Paseo Noise_NK-inspired directional X25519 + bilateral nonces + ChaCha20-Poly1305 E2EE upgrade (fail-closed).
-        let priv = Curve25519.KeyAgreement.PrivateKey()
-        let cliPubData = priv.publicKey.rawRepresentation
-        let cliPubB64 = cliPubData.base64EncodedString()
-        guard let clientNonce = Self.randomNonceBase64URL(byteCount: 32) else {
-            let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
-            task.cancel(with: .policyViolation, reason: nil)
-            if let wsURLOpt { handleDisconnect(wsTask: task, url: wsURLOpt) }
-            return
-        }
-        struct UpgradeParams: Encodable, Sendable {
-            let clientPubKey: String
-            let protocolName: String
-            let clientNonce: String
-            let binaryFrames: Bool
-            enum CodingKeys: String, CodingKey {
-                case clientPubKey
-                case protocolName = "protocol"
-                case clientNonce
-                case binaryFrames
+    private func waitForRelayReady(on requestedTask: URLSessionWebSocketTask, timeoutSeconds: TimeInterval) async throws -> RelayControlEnvelope {
+        return try await withCheckedThrowingContinuation { cont in
+            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+            let client = self
+            let immediate: Result<RelayControlEnvelope, Error>? = lock.withLock {
+                guard self.task === requestedTask else {
+                    return .failure(NSError(domain: "MiloDaemonClient", code: 503, userInfo: [NSLocalizedDescriptionKey: "Relay WebSocket cancelled"]))
+                }
+                if let buffered = bufferedRelayReadyResult {
+                    bufferedRelayReadyResult = nil
+                    return buffered
+                }
+                pendingRelayReadyHandler = { res in
+                    timer.cancel()
+                    cont.resume(with: res)
+                }
+                return nil
             }
-        }
-        struct UpgradeResult: Decodable {
-            let hostPubKey: String?
-            let serverId: String?
-            let protocolName: String?
-            let serverNonce: String?
-            enum CodingKeys: String, CodingKey {
-                case hostPubKey, serverId, serverNonce
-                case protocolName = "protocol"
+            if let immediate {
+                cont.resume(with: immediate)
+                return
             }
+            timer.schedule(deadline: .now() + timeoutSeconds)
+            timer.setEventHandler {
+                let pending: (@Sendable (Result<RelayControlEnvelope, Error>) -> Void)? = client.lock.withLock {
+                    let cb = client.pendingRelayReadyHandler
+                    client.pendingRelayReadyHandler = nil
+                    return cb
+                }
+                pending?(.failure(NSError(domain: "MiloDaemonClient", code: 408, userInfo: [NSLocalizedDescriptionKey: "Relay handshake timeout"])))
+                timer.cancel()
+            }
+            timer.resume()
         }
-        let pinnedPubKey: String? = lock.withLock { expectedHostPubKey }
+    }
+
+    private func performHandshakeAndHello(task: URLSessionWebSocketTask, url: URL, deferredAuthToken: String?) async {
+        let isRelay = Self.isRelayWSURL(url)
+        let (pinnedPubKey, mustRequireNonce): (String?, Bool) = lock.withLock {
+            (expectedHostPubKey, e2eeRequired || !(expectedHostPubKey ?? "").isEmpty)
+        }
         var upgraded = false
-        if let raw = try? await callRawRPC(method: "e2ee.upgrade", params: UpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce, binaryFrames: true), timeoutSeconds: 2.5, on: task),
-           let env = try? JSONDecoder().decode(TypedRPCEnvelope<UpgradeResult>.self, from: raw),
-           env.ok == true,
-           let res = env.result,
-           let hostPubB64 = res.hostPubKey,
-           let serverId = res.serverId,
-           res.protocolName == "nk-v2",
-           let hostPubData = Data(base64Encoded: hostPubB64),
-           let peerPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: hostPubData),
-           let sharedSecret = try? priv.sharedSecretFromKeyAgreement(with: peerPub) {
-            // Fail-closed Host Public Key Pinning: reject MITM/key substitution immediately.
-            let pinOK: Bool
-            if let pinnedPubKey, !pinnedPubKey.isEmpty {
-                pinOK = (hostPubB64 == pinnedPubKey)
-            } else {
-                pinOK = true
+
+        if isRelay {
+            let expectedQuerySid = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+                .queryItems?
+                .first(where: { $0.name == "serverId" })?
+                .value?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if let ready = try? await waitForRelayReady(on: task, timeoutSeconds: 6.0),
+               ready.type == "relay.ready" {
+                let hostPubB64 = (ready.pubKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let serverId = (ready.serverId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let sidOK = !serverId.isEmpty && (expectedQuerySid.isEmpty || expectedQuerySid == serverId)
+                let pinOK: Bool
+                if let pinned = pinnedPubKey?.trimmingCharacters(in: .whitespacesAndNewlines), !pinned.isEmpty {
+                    pinOK = (hostPubB64 == pinned)
+                } else {
+                    pinOK = true
+                }
+                // Fresh ephemeral keypair per active session when authenticating via `pair.auth { deviceToken }`;
+                // persistent client identity keypair + wall-clock-seeded counter when relying on pubkey identity.
+                let useEphemeral = !(deferredAuthToken ?? "").isEmpty
+                let priv = useEphemeral ? Curve25519.KeyAgreement.PrivateKey() : loadOrCreateClientIdentityKey()
+                let initialSeq: UInt64 = useEphemeral ? 0 : Self.wallClockSeededSendSeq()
+                let cliPubData = priv.publicKey.rawRepresentation
+                if sidOK,
+                   pinOK,
+                   !hostPubB64.isEmpty,
+                   let hostPubData = Data(base64Encoded: hostPubB64),
+                   hostPubData.count == 32,
+                   let peerPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: hostPubData),
+                   let sharedSecret = try? priv.sharedSecretFromKeyAgreement(with: peerPub) {
+                    let ikm = sharedSecret.withUnsafeBytes { Data($0) }
+                    if !ikm.allSatisfy({ $0 == 0 }),
+                       let derived = NativeComputeKernel.deriveDirectionalSession(
+                           rawShared32: ikm,
+                           clientPub32: cliPubData,
+                           hostPub32: hostPubData,
+                           serverId: serverId
+                       ) {
+                        let sStr = String(format: "%03d-%03d", (derived.safetyCode % 1_000_000) / 1000, derived.safetyCode % 1000)
+                        lock.withLock {
+                            if self.task === task {
+                                if let prevSid = self.hostInfoCache?.serverId, !prevSid.isEmpty, prevSid != serverId {
+                                    self.lastRev = 0
+                                    self.lastStateHash = ""
+                                }
+                                self.c2sKey = derived.c2s
+                                self.s2cKey = derived.s2c
+                                self.nkV2 = true
+                                self.relayMode = true
+                                self.relayClientPub = cliPubData
+                                self.sendSeq = initialSeq
+                                self.recvCryptoLock.withLock {
+                                    self.recvMaxSeq = 0
+                                    self.recvBitmap = 0
+                                }
+                                self.safetyCode = sStr
+                                upgraded = true
+                            }
+                        }
+                    }
+                }
             }
-            let serverNonce = (res.serverNonce ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if pinOK && !serverNonce.isEmpty {
+        } else {
+            // Paseo Noise_NK-inspired directional X25519 + bilateral nonces + ChaCha20-Poly1305 E2EE upgrade (fail-closed).
+            let priv = Curve25519.KeyAgreement.PrivateKey()
+            let cliPubData = priv.publicKey.rawRepresentation
+            let cliPubB64 = cliPubData.base64EncodedString()
+            guard let clientNonce = Self.randomNonceBase64URL(byteCount: 32) else {
+                let wsURLOpt: URL? = lock.withLock { self.task === task ? activeWSURL : nil }
+                task.cancel(with: .policyViolation, reason: nil)
+                if let wsURLOpt { handleDisconnect(wsTask: task, url: wsURLOpt) }
+                return
+            }
+            struct UpgradeParams: Encodable, Sendable {
+                let clientPubKey: String
+                let protocolName: String
+                let clientNonce: String
+                let binaryFrames: Bool
+                enum CodingKeys: String, CodingKey {
+                    case clientPubKey
+                    case protocolName = "protocol"
+                    case clientNonce
+                    case binaryFrames
+                }
+            }
+            struct UpgradeResult: Decodable {
+                let hostPubKey: String?
+                let serverId: String?
+                let protocolName: String?
+                let serverNonce: String?
+                enum CodingKeys: String, CodingKey {
+                    case hostPubKey, serverId, serverNonce
+                    case protocolName = "protocol"
+                }
+            }
+            if let raw = try? await callRawRPC(
+                   method: "e2ee.upgrade",
+                   params: UpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce, binaryFrames: true),
+                   timeoutSeconds: 2.5,
+                   on: task
+               ),
+               let env = try? JSONDecoder().decode(TypedRPCEnvelope<UpgradeResult>.self, from: raw),
+               env.ok == true,
+               let res = env.result,
+               let validated = Self.validateE2EEUpgradeFields(
+                   protocolName: res.protocolName,
+                   hostPubKey: res.hostPubKey,
+                   serverId: res.serverId,
+                   serverNonce: res.serverNonce,
+                   pinnedPubKey: pinnedPubKey,
+                   requireNonEmptyServerNonce: true || mustRequireNonce
+               ),
+               let peerPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: validated.hostPubData),
+               let sharedSecret = try? priv.sharedSecretFromKeyAgreement(with: peerPub) {
                 let ikm = sharedSecret.withUnsafeBytes { Data($0) }
-                let sessionCtx = "\(serverId)|\(clientNonce)|\(serverNonce)"
-                if let derived = NativeComputeKernel.deriveDirectionalSession(rawShared32: ikm, clientPub32: cliPubData, hostPub32: hostPubData, serverId: sessionCtx) {
+                let sessionCtx = validated.serverNonce.isEmpty
+                    ? validated.serverId
+                    : "\(validated.serverId)|\(clientNonce)|\(validated.serverNonce)"
+                if !ikm.allSatisfy({ $0 == 0 }),
+                   let derived = NativeComputeKernel.deriveDirectionalSession(
+                       rawShared32: ikm,
+                       clientPub32: cliPubData,
+                       hostPub32: validated.hostPubData,
+                       serverId: sessionCtx
+                   ) {
                     let sStr = String(format: "%03d-%03d", (derived.safetyCode % 1_000_000) / 1000, derived.safetyCode % 1000)
                     lock.withLock {
                         if self.task === task {
-                            if let prevSid = self.hostInfoCache?.serverId, !prevSid.isEmpty, prevSid != serverId {
+                            if let prevSid = self.hostInfoCache?.serverId, !prevSid.isEmpty, prevSid != validated.serverId {
                                 self.lastRev = 0
+                                self.lastStateHash = ""
                             }
                             self.c2sKey = derived.c2s
                             self.s2cKey = derived.s2c
                             self.nkV2 = true
+                            self.relayMode = false
+                            self.relayClientPub = nil
+                            self.pendingUpgradeReqID = nil
                             self.sendSeq = 0
                             self.recvCryptoLock.withLock {
                                 self.recvMaxSeq = 0
@@ -2673,7 +3275,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
         if let deferredAuthToken, !deferredAuthToken.isEmpty {
             struct PairAuthParams: Encodable, Sendable { let deviceToken: String }
-            guard let authRaw = try? await callRawRPC(method: "pair.auth", params: PairAuthParams(deviceToken: deferredAuthToken), timeoutSeconds: 3.0, on: task),
+            guard let authRaw = try? await callRawRPC(method: "pair.auth", params: PairAuthParams(deviceToken: deferredAuthToken), timeoutSeconds: 4.0, on: task),
                   let authEnv = try? JSONDecoder().decode(OKOnlyEnvelope.self, from: authRaw),
                   authEnv.ok == true else {
                 invalidateCachedLoopbackAuthToken()
@@ -2686,14 +3288,10 @@ public final class MiloDaemonClient: @unchecked Sendable {
             }
         }
 
-        let curRev: UInt64 = lock.withLock { lastRev }
-
-        struct HelloParams: Encodable, Sendable {
-            let lastRev: UInt64
-            let seedImport: WireWorkspaceSnapshot?
-        }
+        let (curRev, curHash): (UInt64, String) = lock.withLock { (lastRev, lastStateHash) }
+        let helloParams = Self.buildHelloParams(lastRev: curRev, lastStateHash: curHash)
         do {
-            let raw = try await callRawRPC(method: "hello", params: HelloParams(lastRev: curRev, seedImport: nil), timeoutSeconds: 4.0, on: task)
+            let raw = try await callRawRPC(method: "hello", params: helloParams, timeoutSeconds: 6.0, on: task)
             // receiveLoop already passed this frame through handleDecodedEnvelope (applying snapshot/delta once).
             // Decode ONLY the lightweight `ok` flag instead of re-decoding the entire multi-MB snapshot!
             if let env = try? JSONDecoder().decode(OKOnlyEnvelope.self, from: raw), env.ok == false {
@@ -2736,21 +3334,28 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
     private func handleDisconnect(wsTask: URLSessionWebSocketTask, url: URL) {
         flushBufferedChunksNow()
-        let (matched, stillStarted, attempt, cb, cbs, timer): (
+        let (matched, stillStarted, attempt, cb, cbs, relayCb, timer): (
             Bool,
             Bool,
             Int,
             (@Sendable (Bool, WireHostInfo?) -> Void)?,
             [String: @Sendable (Result<Data, Error>) -> Void],
+            (@Sendable (Result<RelayControlEnvelope, Error>) -> Void)?,
             DispatchSourceTimer?
         ) = lock.withLock {
-            guard self.task === wsTask else { return (false, false, 0, nil, [:], nil) }
+            guard self.task === wsTask else { return (false, false, 0, nil, [:], nil, nil) }
             self.task = nil
             connected = false
             e2eeKey = nil
             nkV2 = false
             c2sKey = nil
             s2cKey = nil
+            relayMode = false
+            relayClientPub = nil
+            pendingUpgradeReqID = nil
+            bufferedRelayReadyResult = nil
+            let rcb = pendingRelayReadyHandler
+            pendingRelayReadyHandler = nil
             sendSeq = 0
             recvCryptoLock.withLock {
                 recvMaxSeq = 0
@@ -2768,11 +3373,12 @@ public final class MiloDaemonClient: @unchecked Sendable {
             let tm = clearChunkBuffersLocked()
             let pending = pendingCallbacks
             pendingCallbacks.removeAll()
-            return (true, started && activeWSURL == url, curAttempt, onConnectionChangedHandler, pending, tm)
+            return (true, started && activeWSURL == url, curAttempt, onConnectionChangedHandler, pending, rcb, tm)
         }
         timer?.cancel()
         guard matched else { return }
         let disconnectErr = NSError(domain: "MiloDaemonClient", code: -1, userInfo: [NSLocalizedDescriptionKey: L("守护进程连接已断开", "Daemon connection lost")])
+        relayCb?(.failure(disconnectErr))
         cbs.values.forEach { $0(.failure(disconnectErr)) }
         cb?(false, nil)
 
@@ -2795,15 +3401,33 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
     }
 
-    private func handleIncomingPayload(_ raw: Data, isBinaryMessage: Bool = false) {
+    internal func handleIncomingPayload(_ raw: Data, isBinaryMessage: Bool = false) {
         var jsonData = raw
-        let (isV2, s2c, v1Key, wsTaskOpt, wsURLOpt): (Bool, Data?, Data?, URLSessionWebSocketTask?, URL?) = lock.withLock {
-            (nkV2, s2cKey, e2eeKey, task, activeWSURL)
+        let (isV2, s2c, v1Key, isRelay, e2eeReq, expPub, pendingUpgId, wsTaskOpt, wsURLOpt): (
+            Bool,
+            Data?,
+            Data?,
+            Bool,
+            Bool,
+            String?,
+            String?,
+            URLSessionWebSocketTask?,
+            URL?
+        ) = lock.withLock {
+            (nkV2, s2cKey, e2eeKey, relayMode, e2eeRequired, expectedHostPubKey, pendingUpgradeReqID, task, activeWSURL)
         }
 
         if isV2, let s2c {
             let b64Data: Data?
-            if isBinaryMessage && raw.count >= 24 && raw.first != 0x7B {
+            if isRelay {
+                if let ctrl = incomingDecodeLock.withLock({ try? incomingDecoder.decode(RelayControlEnvelope.self, from: raw) }),
+                   ctrl.type == "relay.msg2",
+                   let payload = ctrl.payload {
+                    b64Data = Data(base64Encoded: payload)
+                } else {
+                    b64Data = nil
+                }
+            } else if isBinaryMessage && raw.count >= 24 && raw.first != 0x7B {
                 // Direct raw binary NK-v2 frame (e.g. 0xBF zero-Base64 live browser JPEG frame!)
                 b64Data = raw
             } else if raw.count > 12,
@@ -2868,6 +3492,13 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 return
             }
         } else if let key = v1Key {
+            if isRelay {
+                wsTaskOpt?.cancel(with: .policyViolation, reason: nil)
+                if let wsTaskOpt, let wsURLOpt {
+                    handleDisconnect(wsTask: wsTaskOpt, url: wsURLOpt)
+                }
+                return
+            }
             let b64Data: Data?
             // Fast path for canonical {"e2ee":"<base64>"} wire envelope emitted by milod SendBytes
             if raw.count > 11,
@@ -2892,8 +3523,92 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 }
                 return
             }
+        } else {
+            // Pre-E2EE fail-closed gate: before directional keys are installed, NEVER process
+            // unencrypted sync.snapshot, sync.delta, sync.delta_batch, notify, or stray RPC frames.
+            if isRelay {
+                if !isBinaryMessage,
+                   let ctrl = incomingDecodeLock.withLock({ try? incomingDecoder.decode(RelayControlEnvelope.self, from: raw) }),
+                   ctrl.type == "relay.ready" {
+                    let cb: (@Sendable (Result<RelayControlEnvelope, Error>) -> Void)? = lock.withLock {
+                        if let handler = pendingRelayReadyHandler {
+                            pendingRelayReadyHandler = nil
+                            return handler
+                        }
+                        bufferedRelayReadyResult = .success(ctrl)
+                        return nil
+                    }
+                    cb?(.success(ctrl))
+                    return
+                }
+                let errMsg: String
+                if !isBinaryMessage,
+                   let ctrl = incomingDecodeLock.withLock({ try? incomingDecoder.decode(RelayControlEnvelope.self, from: raw) }),
+                   (ctrl.type == "relay.error" || ctrl.type == "relay.peer_offline") {
+                    errMsg = ctrl.error ?? L("宿主机当前离线或中继不可达", "Host offline or relay unreachable")
+                } else {
+                    errMsg = L("中继在加密建立前发送了非法明文帧", "Relay pushed unexpected plaintext frame before E2EE")
+                }
+                let err = NSError(domain: "MiloDaemonClient", code: 403, userInfo: [NSLocalizedDescriptionKey: errMsg])
+                let cb: (@Sendable (Result<RelayControlEnvelope, Error>) -> Void)? = lock.withLock {
+                    debugPreE2EERejectedFrameCount += 1
+                    if let handler = pendingRelayReadyHandler {
+                        pendingRelayReadyHandler = nil
+                        return handler
+                    }
+                    bufferedRelayReadyResult = .failure(err)
+                    return nil
+                }
+                cb?(.failure(err))
+                wsTaskOpt?.cancel(with: .policyViolation, reason: nil)
+                if let wsTaskOpt, let wsURLOpt {
+                    handleDisconnect(wsTask: wsTaskOpt, url: wsURLOpt)
+                }
+                return
+            }
+
+            let isRemoteHost = wsURLOpt.map { !Self.isLoopbackHost($0.host) } ?? false
+            let mustGatePreE2EE = e2eeReq || !(expPub ?? "").isEmpty || isRemoteHost
+            if mustGatePreE2EE {
+                let allowedUpgradeReply: Bool = {
+                    guard !isBinaryMessage,
+                          let upgId = pendingUpgId,
+                          !upgId.isEmpty,
+                          let check = incomingDecodeLock.withLock({ try? incomingDecoder.decode(PreE2EECheckEnvelope.self, from: raw) }) else {
+                        return false
+                    }
+                    return check.type == "rpc.result" && check.id == upgId
+                }()
+                if !allowedUpgradeReply {
+                    lock.withLock {
+                        debugPreE2EERejectedFrameCount += 1
+                    }
+                    wsTaskOpt?.cancel(with: .policyViolation, reason: nil)
+                    if let wsTaskOpt, let wsURLOpt {
+                        handleDisconnect(wsTask: wsTaskOpt, url: wsURLOpt)
+                    }
+                    return
+                }
+            }
         }
         handleDecodedEnvelope(rawData: jsonData)
+    }
+
+    internal static func isValidResyncHelloResponse(_ raw: Data) -> Bool {
+        struct ResyncEnvelopeCheck: Decodable {
+            let ok: Bool?
+            let type: String?
+        }
+        guard let env = try? JSONDecoder().decode(ResyncEnvelopeCheck.self, from: raw) else {
+            return false
+        }
+        if let ok = env.ok, !ok {
+            return false
+        }
+        if let t = env.type, !t.isEmpty {
+            return t == "sync.snapshot" || t == "sync.delta_batch" || env.ok == true
+        }
+        return env.ok == true
     }
 
     private func triggerSnapshotResync() {
@@ -2927,8 +3642,8 @@ public final class MiloDaemonClient: @unchecked Sendable {
             var succeeded = false
             do {
                 // receiveLoop applies the returned sync.snapshot frame once inside handleDecodedEnvelope.
-                _ = try await self.callRawRPC(method: "hello", params: ResyncHello(lastRev: 0), timeoutSeconds: 10.0, on: targetTask)
-                succeeded = true
+                let raw = try await self.callRawRPC(method: "hello", params: ResyncHello(lastRev: 0), timeoutSeconds: 10.0, on: targetTask)
+                succeeded = Self.isValidResyncHelloResponse(raw)
             } catch {
                 succeeded = false
             }
@@ -2982,6 +3697,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
             if let snap = env.snapshot {
                 let (wasConnected, snapCb, connCb, resyncTm): (Bool, (@Sendable (WireWorkspaceSnapshot) -> Void)?, (@Sendable (Bool, WireHostInfo?) -> Void)?, DispatchSourceTimer?) = lock.withLock {
                     lastRev = snap.rev
+                    lastStateHash = snap.stateHash
                     hostInfoCache = snap.hostInfo
                     reconnectAttempt = 0
                     resyncFailureCount = 0
@@ -3232,7 +3948,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
     ) async throws -> Data {
         let reqID: String = lock.withLock {
             reqCounter += 1
-            return "rpc_\(reqCounter)"
+            let id = "rpc_\(reqCounter)"
+            if method == "e2ee.upgrade" {
+                pendingUpgradeReqID = id
+            }
+            return id
         }
         let bodyData = try JSONEncoder().encode(OutgoingRPCRequest(id: reqID, method: method, params: params))
 
@@ -3254,14 +3974,24 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
             // Serialize counter increment + AEAD seal + wsTask.send on sendQueue so counter frames remain strictly monotonic.
             sendQueue.async {
-                let (wsTaskOpt, isV2, c2s, seq, v1Key): (URLSessionWebSocketTask?, Bool, Data?, UInt64, Data?) = client.lock.withLock {
-                    guard let requestedTask, client.task === requestedTask else { return (nil, false, nil, 0, nil) }
+                let (wsTaskOpt, isV2, c2s, seq, v1Key, isRelay, relayCliPub): (
+                    URLSessionWebSocketTask?,
+                    Bool,
+                    Data?,
+                    UInt64,
+                    Data?,
+                    Bool,
+                    Data?
+                ) = client.lock.withLock {
+                    guard let requestedTask, client.task === requestedTask else {
+                        return (nil, false, nil, 0, nil, false, nil)
+                    }
                     var nextSeq: UInt64 = 0
                     if client.nkV2 {
                         client.sendSeq += 1
                         nextSeq = client.sendSeq
                     }
-                    return (client.task, client.nkV2, client.c2sKey, nextSeq, client.e2eeKey)
+                    return (client.task, client.nkV2, client.c2sKey, nextSeq, client.e2eeKey, client.relayMode, client.relayClientPub)
                 }
                 guard let wsTask = wsTaskOpt else {
                     let pending = client.removePendingCallback(reqID)
@@ -3272,15 +4002,31 @@ public final class MiloDaemonClient: @unchecked Sendable {
 
                 let wireText: String
                 if isV2 {
-                    guard let c2s, seq > 0,
-                          let pkt = NativeComputeKernel.sealSessionCounter(key: c2s, direction: 1, seq: seq, plaintext: bodyData) else {
+                    guard let c2s, seq > 0 else {
                         let pending = client.removePendingCallback(reqID)
                         timer.cancel()
                         pending?(.failure(NSError(domain: "MiloDaemonClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "E2EE v2 seal failed"])))
                         return
                     }
-                    wireText = "{\"e2ee2\":\"" + pkt.base64EncodedString() + "\"}"
-                } else if let key = v1Key {
+                    if isRelay {
+                        guard let relayCliPub,
+                              let relayWire = Self.sealRelayV2Envelope(c2sKey: c2s, clientPub32: relayCliPub, seq: seq, plaintext: bodyData) else {
+                            let pending = client.removePendingCallback(reqID)
+                            timer.cancel()
+                            pending?(.failure(NSError(domain: "MiloDaemonClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "Relay E2EE v2 seal failed"])))
+                            return
+                        }
+                        wireText = relayWire
+                    } else {
+                        guard let pkt = NativeComputeKernel.sealSessionCounter(key: c2s, direction: 1, seq: seq, plaintext: bodyData) else {
+                            let pending = client.removePendingCallback(reqID)
+                            timer.cancel()
+                            pending?(.failure(NSError(domain: "MiloDaemonClient", code: 500, userInfo: [NSLocalizedDescriptionKey: "E2EE v2 seal failed"])))
+                            return
+                        }
+                        wireText = "{\"e2ee2\":\"" + pkt.base64EncodedString() + "\"}"
+                    }
+                } else if let key = v1Key, !isRelay {
                     var nonce = Data(count: 12)
                     let rngStatus = nonce.withUnsafeMutableBytes { ptr -> OSStatus in
                         guard let base = ptr.baseAddress else { return errSecParam }
@@ -3295,7 +4041,7 @@ public final class MiloDaemonClient: @unchecked Sendable {
                     }
                     wireText = "{\"e2ee\":\"" + pkt.base64EncodedString() + "\"}"
                 } else {
-                    guard method == "e2ee.upgrade" else {
+                    guard !isRelay && method == "e2ee.upgrade" else {
                         let pending = client.removePendingCallback(reqID)
                         timer.cancel()
                         pending?(.failure(NSError(domain: "MiloDaemonClient", code: 426, userInfo: [NSLocalizedDescriptionKey: "E2EE handshake required before RPC \(method)"])))
@@ -3338,22 +4084,58 @@ public final class MiloDaemonClient: @unchecked Sendable {
         guard let bodyData = try? JSONEncoder().encode(OutgoingRPCRequest(id: "", method: method, params: params)) else { return }
         let client = self
         sendQueue.async {
-            let (wsTaskOpt, isV2, c2s, seq, v1Key, isConn): (URLSessionWebSocketTask?, Bool, Data?, UInt64, Data?, Bool) = client.lock.withLock {
-                guard client.connected, let curTask = client.task else { return (nil, false, nil, 0, nil, false) }
+            let (wsTaskOpt, isV2, c2s, seq, v1Key, isRelay, relayCliPub, mustEncrypt, recordOnly, isConn): (
+                URLSessionWebSocketTask?,
+                Bool,
+                Data?,
+                UInt64,
+                Data?,
+                Bool,
+                Data?,
+                Bool,
+                Bool,
+                Bool
+            ) = client.lock.withLock {
+                let record = client.debugRecordTransientOutboxOnly
+                guard client.connected, (record || client.task != nil) else {
+                    return (nil, false, nil, 0, nil, false, nil, true, false, false)
+                }
+                let mustEnc = client.e2eeRequired || !(client.expectedHostPubKey ?? "").isEmpty || client.relayMode
                 var nextSeq: UInt64 = 0
                 if client.nkV2 {
                     client.sendSeq += 1
                     nextSeq = client.sendSeq
                 }
-                return (curTask, client.nkV2, client.c2sKey, nextSeq, client.e2eeKey, true)
+                return (
+                    client.task,
+                    client.nkV2,
+                    client.c2sKey,
+                    nextSeq,
+                    client.e2eeKey,
+                    client.relayMode,
+                    client.relayClientPub,
+                    mustEnc,
+                    record,
+                    true
+                )
             }
-            guard isConn, let wsTask = wsTaskOpt else { return }
+            guard isConn else { return }
             let wireText: String
             if isV2 {
-                guard let c2s, seq > 0,
-                      let pkt = NativeComputeKernel.sealSessionCounter(key: c2s, direction: 1, seq: seq, plaintext: bodyData) else { return }
-                wireText = "{\"e2ee2\":\"" + pkt.base64EncodedString() + "\"}"
-            } else if let key = v1Key {
+                guard let c2s, seq > 0 else { return }
+                if isRelay {
+                    guard let relayCliPub,
+                          let relayWire = Self.sealRelayV2Envelope(c2sKey: c2s, clientPub32: relayCliPub, seq: seq, plaintext: bodyData) else {
+                        return
+                    }
+                    wireText = relayWire
+                } else {
+                    guard let pkt = NativeComputeKernel.sealSessionCounter(key: c2s, direction: 1, seq: seq, plaintext: bodyData) else {
+                        return
+                    }
+                    wireText = "{\"e2ee2\":\"" + pkt.base64EncodedString() + "\"}"
+                }
+            } else if let key = v1Key, !isRelay {
                 var nonce = Data(count: 12)
                 let rngStatus = nonce.withUnsafeMutableBytes { ptr -> OSStatus in
                     guard let base = ptr.baseAddress else { return errSecParam }
@@ -3363,10 +4145,17 @@ public final class MiloDaemonClient: @unchecked Sendable {
                       let pkt = NativeComputeKernel.sealChaCha20Poly1305(key: key, nonce: nonce, plaintext: bodyData) else { return }
                 wireText = "{\"e2ee\":\"" + pkt.base64EncodedString() + "\"}"
             } else {
+                // Fail-closed: never send transient RPC frames in plaintext when E2EE is required or host key is pinned.
+                if mustEncrypt { return }
                 wireText = String(data: bodyData, encoding: .utf8) ?? ""
             }
-            if !wireText.isEmpty {
-                wsTask.send(.string(wireText)) { _ in }
+            guard !wireText.isEmpty else { return }
+            if recordOnly {
+                client.lock.withLock {
+                    client.debugRecordedTransientFrames.append(wireText)
+                }
+            } else {
+                wsTaskOpt?.send(.string(wireText)) { _ in }
             }
         }
     }
@@ -3573,21 +4362,43 @@ public final class MiloDaemonClient: @unchecked Sendable {
     }
 
     public func fetchPairInfo(rotate: Bool = false) async -> WirePairInfo? {
-        let base = lock.withLock { activeHTTPURL ?? URL(string: "http://127.0.0.1:8787")! }
+        struct PairOfferParams: Encodable, Sendable {
+            let rotate: Bool
+        }
+        if isConnected {
+            if let info = await decodeRPCResult(
+                method: "pair.offer",
+                params: PairOfferParams(rotate: rotate),
+                as: WirePairInfo.self,
+                timeoutSeconds: 6.0
+            ), !info.serverId.isEmpty || !(info.offerUri ?? "").isEmpty {
+                return info
+            }
+        }
+        let (wsOpt, baseOpt, supPort) = lock.withLock { (activeWSURL, activeHTTPURL, localSupervisedPort) }
+        if let wsOpt, !Self.canUseDirectHTTPTransport(wsOpt) {
+            return nil
+        }
+        let base = baseOpt ?? URL(string: "http://127.0.0.1:\(supPort)")!
+        guard canUseActiveDirectHTTP(base: base) else { return nil }
         let tok = effectiveBearerToken(for: base)
         var req = URLRequest(url: base.appendingPathComponent("v1/pair/offer"))
         req.httpMethod = rotate ? "POST" : "GET"
         if let tok, !tok.isEmpty { req.setValue("Bearer \(tok)", forHTTPHeaderField: "Authorization") }
         req.timeoutInterval = 2.5
         guard let (data, resp) = try? await session.data(for: req) else { return nil }
-        if let http = resp as? HTTPURLResponse, http.statusCode == 401 || http.statusCode == 403 {
-            invalidateCachedLoopbackAuthToken()
-            return nil
+        if let http = resp as? HTTPURLResponse {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                invalidateCachedLoopbackAuthToken()
+                return nil
+            }
+            guard (200..<300).contains(http.statusCode) else { return nil }
         }
         return try? JSONDecoder().decode(WirePairInfo.self, from: data)
     }
 
     public func probeHealth(baseHTTP: URL, timeoutSeconds: TimeInterval = 2.0) async -> Bool {
+        guard !Self.isRelayWSURL(baseHTTP) else { return false }
         var req = URLRequest(url: baseHTTP.appendingPathComponent("v1/health"))
         req.httpMethod = "GET"
         req.timeoutInterval = timeoutSeconds
@@ -3664,26 +4475,535 @@ public final class MiloDaemonClient: @unchecked Sendable {
         public let hostPubKey: String?
         public let safetyFingerprint: String?
         public let error: String?
+        public var isSecurityFailure: Bool? = nil
+
+        enum CodingKeys: String, CodingKey {
+            case ok, status, pendingApproval, approvalCode, deviceId, deviceToken, serverId, hostName
+            case osKind, endpoints, tailscaleEndpoints, tunnelUrl, relayUrl, hostPubKey, safetyFingerprint, error
+        }
+
+        public init(
+            ok: Bool? = nil,
+            status: String? = nil,
+            pendingApproval: Bool? = nil,
+            approvalCode: String? = nil,
+            deviceId: String? = nil,
+            deviceToken: String? = nil,
+            serverId: String? = nil,
+            hostName: String? = nil,
+            osKind: String? = nil,
+            endpoints: [String]? = nil,
+            tailscaleEndpoints: [String]? = nil,
+            tunnelUrl: String? = nil,
+            relayUrl: String? = nil,
+            hostPubKey: String? = nil,
+            safetyFingerprint: String? = nil,
+            error: String? = nil,
+            isSecurityFailure: Bool? = nil
+        ) {
+            self.ok = ok
+            self.status = status
+            self.pendingApproval = pendingApproval
+            self.approvalCode = approvalCode
+            self.deviceId = deviceId
+            self.deviceToken = deviceToken
+            self.serverId = serverId
+            self.hostName = hostName
+            self.osKind = osKind
+            self.endpoints = endpoints
+            self.tailscaleEndpoints = tailscaleEndpoints
+            self.tunnelUrl = tunnelUrl
+            self.relayUrl = relayUrl
+            self.hostPubKey = hostPubKey
+            self.safetyFingerprint = safetyFingerprint
+            self.error = error
+            self.isSecurityFailure = isSecurityFailure
+        }
+
+        fileprivate func withFallbackHostFields(hostPubKey fallbackPub: String, serverId fallbackSid: String) -> PairExchangeResult {
+            let resolvedPub = (hostPubKey?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackPub
+            let resolvedSid = (serverId?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? fallbackSid
+            return PairExchangeResult(
+                ok: ok,
+                status: status,
+                pendingApproval: pendingApproval,
+                approvalCode: approvalCode,
+                deviceId: deviceId,
+                deviceToken: deviceToken,
+                serverId: resolvedSid,
+                hostName: hostName,
+                osKind: osKind,
+                endpoints: endpoints,
+                tailscaleEndpoints: tailscaleEndpoints,
+                tunnelUrl: tunnelUrl,
+                relayUrl: relayUrl,
+                hostPubKey: resolvedPub,
+                safetyFingerprint: safetyFingerprint,
+                error: error,
+                isSecurityFailure: isSecurityFailure
+            )
+        }
     }
 
-    public func exchangePairOffer(baseHTTP: URL, offerToken: String = "", deviceName: String) async -> PairExchangeResult? {
-        struct Req: Encodable {
+    private enum TempPairWSOutcome: Sendable {
+        case success(PairExchangeResult)
+        case securityFailure(String)
+        case rpcRejected(String)
+        case transportError(String)
+    }
+
+    private static func deriveWSURL(from baseURL: URL) -> URL {
+        let scheme = baseURL.scheme?.lowercased() ?? ""
+        if scheme == "ws" || scheme == "wss" {
+            return baseURL
+        }
+        var comp = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) ?? URLComponents()
+        comp.scheme = (scheme == "https") ? "wss" : "ws"
+        if comp.path.isEmpty || comp.path == "/" {
+            comp.path = "/ws"
+        }
+        return comp.url ?? baseURL
+    }
+
+    private func performTemporaryEncryptedPairRPC<P: Encodable & Sendable>(
+        wsURL: URL,
+        method: String,
+        params: P,
+        expectedHostPubKey: String?,
+        expectedServerId: String?,
+        timeoutSeconds: TimeInterval
+    ) async -> TempPairWSOutcome {
+        let cleanExpPk = (expectedHostPubKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let querySid = URLComponents(url: wsURL, resolvingAgainstBaseURL: false)?
+            .queryItems?
+            .first(where: { $0.name == "serverId" })?
+            .value?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawExpSid = (expectedServerId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExpSid = !rawExpSid.isEmpty ? rawExpSid : querySid
+        let isRelay = Self.isRelayWSURL(wsURL)
+
+        var dialURL = wsURL
+        if !isRelay && (wsURL.path == "/ws" || wsURL.path.hasSuffix("/ws")) && !(wsURL.query ?? "").contains("e2ee=") {
+            var comp = URLComponents(url: wsURL, resolvingAgainstBaseURL: false)
+            var items = comp?.queryItems ?? []
+            items.append(URLQueryItem(name: "e2ee", value: "1"))
+            comp?.queryItems = items
+            if let u = comp?.url {
+                dialURL = u
+            }
+        }
+
+        // Never attach Authorization: Bearer on pairing/polling WebSockets.
+        let req = URLRequest(url: dialURL)
+        let tempTask = session.webSocketTask(with: req)
+        tempTask.maximumMessageSize = 8 * 1024 * 1024
+
+        let deadlineTimer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        let taskToCancel = tempTask
+        deadlineTimer.schedule(deadline: .now() + timeoutSeconds)
+        deadlineTimer.setEventHandler {
+            taskToCancel.cancel(with: .goingAway, reason: nil)
+        }
+        deadlineTimer.resume()
+        defer {
+            deadlineTimer.cancel()
+            tempTask.cancel(with: .normalClosure, reason: nil)
+        }
+        tempTask.resume()
+
+        func receiveFrame() async throws -> (data: Data, isBinary: Bool) {
+            let msg = try await tempTask.receive()
+            switch msg {
+            case .string(let txt):
+                guard let d = txt.data(using: .utf8) else {
+                    throw NSError(domain: "MiloDaemonClient", code: 422, userInfo: [NSLocalizedDescriptionKey: "Invalid UTF-8 frame"])
+                }
+                return (d, false)
+            case .data(let d):
+                return (d, true)
+            @unknown default:
+                throw NSError(domain: "MiloDaemonClient", code: 422, userInfo: [NSLocalizedDescriptionKey: "Unsupported WS frame"])
+            }
+        }
+
+        let c2sKey: Data
+        let s2cKey: Data
+        let verifiedHostPubB64: String
+        let verifiedServerId: String
+        var sendCounter: UInt64
+        var relayCliPub32: Data? = nil
+
+        do {
+            if isRelay {
+                var readyCtrl: RelayControlEnvelope? = nil
+                for _ in 0..<8 {
+                    let (raw, isBin) = try await receiveFrame()
+                    guard !isBin,
+                          let ctrl = try? JSONDecoder().decode(RelayControlEnvelope.self, from: raw) else {
+                        return .securityFailure(L("中继返回了非法的明文帧（Fail-Closed）", "Relay returned unexpected unencrypted frame (Fail-Closed)"))
+                    }
+                    if ctrl.type == "relay.ready" {
+                        readyCtrl = ctrl
+                        break
+                    }
+                    if ctrl.type == "relay.error" || ctrl.type == "relay.peer_offline" {
+                        return .transportError(ctrl.error ?? L("宿主机当前离线或中继不可达", "Host offline or relay unreachable"))
+                    }
+                    return .securityFailure(L("中继在加密建立前返回了非法控制帧（Fail-Closed）", "Relay returned unexpected control frame before E2EE (Fail-Closed)"))
+                }
+                guard let ready = readyCtrl else {
+                    return .transportError(L("中继握手超时", "Relay handshake timed out"))
+                }
+                let hostPubB64 = (ready.pubKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let srvId = (ready.serverId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !hostPubB64.isEmpty,
+                      let hostPubData = Data(base64Encoded: hostPubB64),
+                      hostPubData.count == 32 else {
+                    return .securityFailure(L("目标电脑未返回有效公钥（Fail-Closed）", "Target computer did not return a valid public key (Fail-Closed)"))
+                }
+                guard !srvId.isEmpty else {
+                    return .securityFailure(L("中继缺少宿主机标识（Fail-Closed）", "Relay missing host serverId (Fail-Closed)"))
+                }
+                if !cleanExpSid.isEmpty && srvId != cleanExpSid {
+                    return .securityFailure(L("目标电脑标识与连接链接不匹配（Fail-Closed）", "Target computer serverId does not match pairing link (Fail-Closed)"))
+                }
+                if !cleanExpPk.isEmpty && hostPubB64 != cleanExpPk {
+                    return .securityFailure(L("目标电脑公钥与连接链接不匹配（Fail-Closed）", "Target computer public key does not match pairing link (Fail-Closed)"))
+                }
+                let idPriv = loadOrCreateClientIdentityKey()
+                let cliPubData = idPriv.publicKey.rawRepresentation
+                guard let peerPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: hostPubData),
+                      let sharedSecret = try? idPriv.sharedSecretFromKeyAgreement(with: peerPub) else {
+                    return .securityFailure(L("密钥协商失败（Fail-Closed）", "Key agreement failed (Fail-Closed)"))
+                }
+                let ikm = sharedSecret.withUnsafeBytes { Data($0) }
+                guard !ikm.allSatisfy({ $0 == 0 }),
+                      let derived = NativeComputeKernel.deriveDirectionalSession(
+                          rawShared32: ikm,
+                          clientPub32: cliPubData,
+                          hostPub32: hostPubData,
+                          serverId: srvId
+                      ) else {
+                    return .securityFailure(L("密钥派生失败（Fail-Closed）", "Key derivation failed (Fail-Closed)"))
+                }
+                c2sKey = derived.c2s
+                s2cKey = derived.s2c
+                verifiedHostPubB64 = hostPubB64
+                verifiedServerId = srvId
+                sendCounter = Self.wallClockSeededSendSeq()
+                relayCliPub32 = cliPubData
+            } else {
+                struct UpgradeParams: Encodable, Sendable {
+                    let clientPubKey: String
+                    let protocolName: String
+                    let clientNonce: String
+                    let binaryFrames: Bool
+                    enum CodingKeys: String, CodingKey {
+                        case clientPubKey
+                        case protocolName = "protocol"
+                        case clientNonce
+                        case binaryFrames
+                    }
+                }
+                struct UpgradeResult: Decodable {
+                    let hostPubKey: String?
+                    let serverId: String?
+                    let protocolName: String?
+                    let serverNonce: String?
+                    enum CodingKeys: String, CodingKey {
+                        case hostPubKey, serverId, serverNonce
+                        case protocolName = "protocol"
+                    }
+                }
+                let idPriv = loadOrCreateClientIdentityKey()
+                let cliPubData = idPriv.publicKey.rawRepresentation
+                let cliPubB64 = cliPubData.base64EncodedString()
+                guard let clientNonce = Self.randomNonceBase64URL(byteCount: 32) else {
+                    return .transportError(L("无法生成随机挑战数", "Failed to generate client nonce"))
+                }
+                let upgId = "pair_upg_1"
+                let upgBytes = try JSONEncoder().encode(
+                    OutgoingRPCRequest(
+                        id: upgId,
+                        method: "e2ee.upgrade",
+                        params: UpgradeParams(clientPubKey: cliPubB64, protocolName: "nk-v2", clientNonce: clientNonce, binaryFrames: true)
+                    )
+                )
+                guard let upgText = String(data: upgBytes, encoding: .utf8) else {
+                    return .transportError(L("序列化握手请求失败", "Failed to encode handshake request"))
+                }
+                try await tempTask.send(.string(upgText))
+
+                let (rawUpg, isBin) = try await receiveFrame()
+                guard !isBin,
+                      let preCheck = try? JSONDecoder().decode(PreE2EECheckEnvelope.self, from: rawUpg),
+                      preCheck.type == "rpc.result",
+                      preCheck.id == upgId else {
+                    return .securityFailure(L("目标电脑在加密握手完成前推送了未加密数据（Fail-Closed）", "Target computer pushed unencrypted frame before E2EE handshake (Fail-Closed)"))
+                }
+                guard let upgEnv = try? JSONDecoder().decode(TypedRPCEnvelope<UpgradeResult>.self, from: rawUpg),
+                      upgEnv.ok == true,
+                      let res = upgEnv.result else {
+                    return .securityFailure(L("目标电脑未启用安全加密通道（Fail-Closed）", "Target computer rejected E2EE upgrade (Fail-Closed)"))
+                }
+                let rawHostPub = (res.hostPubKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let rawSid = (res.serverId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                if !cleanExpPk.isEmpty && rawHostPub != cleanExpPk {
+                    return .securityFailure(L("目标电脑公钥与连接链接不匹配（Fail-Closed）", "Target computer public key does not match pairing link (Fail-Closed)"))
+                }
+                if !cleanExpSid.isEmpty && rawSid != cleanExpSid {
+                    return .securityFailure(L("目标电脑标识与连接链接不匹配（Fail-Closed）", "Target computer serverId does not match pairing link (Fail-Closed)"))
+                }
+                guard let validated = Self.validateE2EEUpgradeFields(
+                    protocolName: res.protocolName,
+                    hostPubKey: res.hostPubKey,
+                    serverId: res.serverId,
+                    serverNonce: res.serverNonce,
+                    pinnedPubKey: cleanExpPk,
+                    requireNonEmptyServerNonce: true
+                ) else {
+                    return .securityFailure(L("目标电脑加密握手参数不完整或缺少 serverNonce（Fail-Closed）", "Incomplete E2EE handshake or missing serverNonce (Fail-Closed)"))
+                }
+                guard let peerPub = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: validated.hostPubData),
+                      let sharedSecret = try? idPriv.sharedSecretFromKeyAgreement(with: peerPub) else {
+                    return .securityFailure(L("密钥协商失败（Fail-Closed）", "Key agreement failed (Fail-Closed)"))
+                }
+                let ikm = sharedSecret.withUnsafeBytes { Data($0) }
+                let sessionCtx = "\(validated.serverId)|\(clientNonce)|\(validated.serverNonce)"
+                guard !ikm.allSatisfy({ $0 == 0 }),
+                      let derived = NativeComputeKernel.deriveDirectionalSession(
+                          rawShared32: ikm,
+                          clientPub32: cliPubData,
+                          hostPub32: validated.hostPubData,
+                          serverId: sessionCtx
+                      ) else {
+                    return .securityFailure(L("密钥派生失败（Fail-Closed）", "Key derivation failed (Fail-Closed)"))
+                }
+                c2sKey = derived.c2s
+                s2cKey = derived.s2c
+                verifiedHostPubB64 = validated.hostPubB64
+                verifiedServerId = validated.serverId
+                sendCounter = 0
+            }
+
+            let reqId = "pair_rpc_1"
+            let reqBytes = try JSONEncoder().encode(OutgoingRPCRequest(id: reqId, method: method, params: params))
+            sendCounter += 1
+            let wireOut: String
+            if isRelay {
+                guard let cliPub32 = relayCliPub32,
+                      let relayWire = Self.sealRelayV2Envelope(c2sKey: c2sKey, clientPub32: cliPub32, seq: sendCounter, plaintext: reqBytes) else {
+                    return .transportError(L("加密配对请求失败", "Failed to encrypt relay pairing request"))
+                }
+                wireOut = relayWire
+            } else {
+                guard let pkt = NativeComputeKernel.sealSessionCounter(key: c2sKey, direction: 1, seq: sendCounter, plaintext: reqBytes) else {
+                    return .transportError(L("加密配对请求失败", "Failed to encrypt pairing request"))
+                }
+                wireOut = "{\"e2ee2\":\"" + pkt.base64EncodedString() + "\"}"
+            }
+            try await tempTask.send(.string(wireOut))
+
+            var recvMax: UInt64 = 0
+            var recvBitmap: UInt64 = 0
+            for _ in 0..<32 {
+                let (rawIn, isBin) = try await receiveFrame()
+                let cipherPkt: Data?
+                if isRelay {
+                    guard !isBin,
+                          let ctrl = try? JSONDecoder().decode(RelayControlEnvelope.self, from: rawIn) else {
+                        return .securityFailure(L("中继返回了非法的响应帧（Fail-Closed）", "Relay returned malformed encrypted response (Fail-Closed)"))
+                    }
+                    if ctrl.type == "relay.error" || ctrl.type == "relay.peer_offline" {
+                        return .transportError(ctrl.error ?? L("宿主机当前离线或中继不可达", "Host offline or relay unreachable"))
+                    }
+                    guard ctrl.type == "relay.msg2", let payload = ctrl.payload else {
+                        return .securityFailure(L("中继返回了未加密响应帧（Fail-Closed）", "Relay returned unencrypted response frame (Fail-Closed)"))
+                    }
+                    cipherPkt = Data(base64Encoded: payload)
+                } else if isBin && rawIn.count >= 24 && rawIn.first != 0x7B {
+                    cipherPkt = rawIn
+                } else if let box = try? JSONDecoder().decode(E2EEBox.self, from: rawIn), let e2 = box.e2ee2 {
+                    cipherPkt = Data(base64Encoded: e2)
+                } else {
+                    cipherPkt = nil
+                }
+
+                guard let pkt = cipherPkt,
+                      let plain = NativeComputeKernel.openSessionCounter(
+                          key: s2cKey,
+                          direction: 2,
+                          maxSeq: &recvMax,
+                          bitmap: &recvBitmap,
+                          packet: pkt
+                      ) else {
+                    return .securityFailure(L("加密响应校验失败（Fail-Closed）", "Encrypted pairing response failed AEAD verification (Fail-Closed)"))
+                }
+                if plain.first == 0xBF {
+                    continue
+                }
+                guard let idCheck = try? JSONDecoder().decode(PreE2EECheckEnvelope.self, from: plain) else {
+                    continue
+                }
+                guard idCheck.id == reqId else {
+                    continue
+                }
+                guard let repEnv = try? JSONDecoder().decode(TypedRPCEnvelope<PairExchangeResult>.self, from: plain) else {
+                    return .transportError(L("解析配对响应失败", "Failed to decode pairing response"))
+                }
+                if repEnv.ok == true, let parsed = repEnv.result {
+                    let enriched = parsed.withFallbackHostFields(hostPubKey: verifiedHostPubB64, serverId: verifiedServerId)
+                    if !cleanExpPk.isEmpty, let gotPk = enriched.hostPubKey, gotPk != cleanExpPk {
+                        return .securityFailure(L("目标电脑公钥与连接链接不匹配（Fail-Closed）", "Target computer public key does not match pairing link (Fail-Closed)"))
+                    }
+                    if !cleanExpSid.isEmpty, let gotSid = enriched.serverId, !gotSid.isEmpty, gotSid != cleanExpSid {
+                        return .securityFailure(L("目标电脑标识与连接链接不匹配（Fail-Closed）", "Target computer serverId does not match pairing link (Fail-Closed)"))
+                    }
+                    return .success(enriched)
+                }
+                if let pending = repEnv.result, pending.pendingApproval == true {
+                    let enriched = pending.withFallbackHostFields(hostPubKey: verifiedHostPubB64, serverId: verifiedServerId)
+                    return .success(enriched)
+                }
+                let errMsg = (repEnv.error ?? repEnv.result?.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                return .rpcRejected(errMsg.isEmpty ? L("连接请求被拒绝", "Pairing request rejected") : errMsg)
+            }
+            return .transportError(L("等待加密配对响应超时", "Timed out waiting for encrypted pairing response"))
+        } catch {
+            return .transportError(error.localizedDescription)
+        }
+    }
+
+    public func exchangePairOffer(
+        baseHTTP: URL,
+        wsURL: URL? = nil,
+        offerToken: String = "",
+        deviceName: String,
+        expectedHostPubKey: String? = nil,
+        expectedServerId: String? = nil
+    ) async -> PairExchangeResult? {
+        struct Req: Encodable, Sendable {
             let offerToken: String
+            let deviceId: String
             let deviceName: String
+            let platform: String
             let osKind: String
             let clientPubKey: String
         }
-        let clientPubKey = Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString()
+        let clientPubKey = clientIdentityPublicKeyBase64()
+        let deviceId = loadOrCreateClientDeviceId()
+        let reqPayload = Req(
+            offerToken: offerToken,
+            deviceId: deviceId,
+            deviceName: deviceName,
+            platform: "macOS",
+            osKind: "MACOS",
+            clientPubKey: clientPubKey
+        )
+        let targetWS = wsURL ?? Self.deriveWSURL(from: baseHTTP)
+        let cleanExpPk = (expectedHostPubKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExpSid = (expectedServerId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let canDirectHTTP = Self.canUseDirectHTTPTransport(targetWS) && Self.canUseDirectHTTPTransport(baseHTTP)
+
+        // Always execute over Noise_NK-v2 encrypted WebSocket on non-loopback ws:// or Relay,
+        // and whenever an offer's hostPubKey is known so we verify hostPubKey BEFORE sending offerToken!
+        if !canDirectHTTP || !cleanExpPk.isEmpty {
+            switch await performTemporaryEncryptedPairRPC(
+                wsURL: targetWS,
+                method: "pair.exchange",
+                params: reqPayload,
+                expectedHostPubKey: cleanExpPk,
+                expectedServerId: cleanExpSid,
+                timeoutSeconds: 8.0
+            ) {
+            case .success(let res):
+                return res
+            case .securityFailure(let msg):
+                return PairExchangeResult(ok: false, error: msg, isSecurityFailure: true)
+            case .rpcRejected(let msg):
+                return PairExchangeResult(ok: false, error: msg)
+            case .transportError:
+                // Never fall back to cleartext HTTP on ws:// or Relay, and never leak a non-empty offerToken without pre-verifying cleanExpPk.
+                if !canDirectHTTP || !offerToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return nil
+                }
+            }
+        }
+
+        guard canDirectHTTP else { return nil }
         var req = URLRequest(url: baseHTTP.appendingPathComponent("v1/pair/exchange"))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 5.0
-        req.httpBody = try? JSONEncoder().encode(Req(offerToken: offerToken, deviceName: deviceName, osKind: "MACOS", clientPubKey: clientPubKey))
-        guard let (data, _) = try? await session.data(for: req) else { return nil }
-        return try? JSONDecoder().decode(PairExchangeResult.self, from: data)
+        req.httpBody = try? JSONEncoder().encode(reqPayload)
+        guard let (data, _) = try? await session.data(for: req),
+              let decoded = try? JSONDecoder().decode(PairExchangeResult.self, from: data) else {
+            return nil
+        }
+        if !cleanExpPk.isEmpty {
+            let gotPk = (decoded.hostPubKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if gotPk.isEmpty || gotPk != cleanExpPk {
+                return PairExchangeResult(
+                    ok: false,
+                    error: L("目标电脑公钥与连接链接不匹配（Fail-Closed）", "Target computer public key does not match pairing link (Fail-Closed)"),
+                    isSecurityFailure: true
+                )
+            }
+        }
+        if !cleanExpSid.isEmpty {
+            let gotSid = (decoded.serverId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !gotSid.isEmpty && gotSid != cleanExpSid {
+                return PairExchangeResult(
+                    ok: false,
+                    error: L("目标电脑标识与连接链接不匹配（Fail-Closed）", "Target computer serverId does not match pairing link (Fail-Closed)"),
+                    isSecurityFailure: true
+                )
+            }
+        }
+        return decoded
     }
 
-    public func pollPairApprovalStatus(baseHTTP: URL, deviceId: String, approvalCode: String) async -> PairExchangeResult? {
+    public func pollPairApprovalStatus(
+        baseHTTP: URL,
+        wsURL: URL? = nil,
+        deviceId: String,
+        approvalCode: String,
+        expectedHostPubKey: String? = nil,
+        expectedServerId: String? = nil
+    ) async -> PairExchangeResult? {
+        struct PairStatusParams: Encodable, Sendable {
+            let deviceId: String
+            let approvalCode: String
+        }
+        let targetWS = wsURL ?? Self.deriveWSURL(from: baseHTTP)
+        let cleanExpPk = (expectedHostPubKey ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanExpSid = (expectedServerId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let canDirectHTTP = Self.canUseDirectHTTPTransport(targetWS) && Self.canUseDirectHTTPTransport(baseHTTP)
+
+        if !canDirectHTTP || !cleanExpPk.isEmpty {
+            switch await performTemporaryEncryptedPairRPC(
+                wsURL: targetWS,
+                method: "pair.status",
+                params: PairStatusParams(deviceId: deviceId, approvalCode: approvalCode),
+                expectedHostPubKey: cleanExpPk,
+                expectedServerId: cleanExpSid,
+                timeoutSeconds: 6.0
+            ) {
+            case .success(let res):
+                return res
+            case .securityFailure(let msg):
+                return PairExchangeResult(ok: false, status: "REJECTED", error: msg, isSecurityFailure: true)
+            case .rpcRejected(let msg):
+                return PairExchangeResult(ok: false, error: msg)
+            case .transportError:
+                if !canDirectHTTP || !cleanExpPk.isEmpty {
+                    return nil
+                }
+            }
+        }
+
+        guard canDirectHTTP else { return nil }
         var comp = URLComponents(url: baseHTTP.appendingPathComponent("v1/pair/status"), resolvingAgainstBaseURL: false)
         comp?.queryItems = [
             URLQueryItem(name: "deviceId", value: deviceId),
@@ -3692,8 +5012,11 @@ public final class MiloDaemonClient: @unchecked Sendable {
         guard let url = comp?.url else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 3.0
-        guard let (data, _) = try? await session.data(for: req) else { return nil }
-        return try? JSONDecoder().decode(PairExchangeResult.self, from: data)
+        guard let (data, _) = try? await session.data(for: req),
+              let decoded = try? JSONDecoder().decode(PairExchangeResult.self, from: data) else {
+            return nil
+        }
+        return decoded
     }
 
     public func approvePairedDevice(idOrCode: String) async -> Bool {
@@ -3968,10 +5291,10 @@ public final class MiloDaemonClient: @unchecked Sendable {
             let mimeType: String?
         }
 
-        let (baseOpt, isWSConnected) = lock.withLock { (activeHTTPURL, connected) }
-        let base = baseOpt ?? URL(string: "http://127.0.0.1:8787")!
-        let tok = effectiveBearerToken(for: base)
-        let allowHTTP = (base.scheme?.lowercased() == "https") || Self.isLoopbackHost(base.host)
+        let (baseOpt, isWSConnected, supPort) = lock.withLock { (activeHTTPURL, connected, localSupervisedPort) }
+        let base = baseOpt ?? URL(string: "http://127.0.0.1:\(supPort)")!
+        let allowHTTP = canUseActiveDirectHTTP(base: base)
+        let tok = allowHTTP ? effectiveBearerToken(for: base) : nil
         var lastError: String? = nil
 
         if allowHTTP, var comp = URLComponents(url: base.appendingPathComponent("v1/attachments"), resolvingAgainstBaseURL: false) {
@@ -4181,10 +5504,10 @@ public final class MiloDaemonClient: @unchecked Sendable {
                 return (data, dur)
             }
 
-            let (baseOpt, isWSConnected) = lock.withLock { (activeHTTPURL, connected) }
-            let base = baseOpt ?? URL(string: "http://127.0.0.1:8787")!
-            let tok = effectiveBearerToken(for: base)
-            let allowHTTP = (base.scheme?.lowercased() == "https") || Self.isLoopbackHost(base.host)
+            let (baseOpt, isWSConnected, supPort) = lock.withLock { (activeHTTPURL, connected, localSupervisedPort) }
+            let base = baseOpt ?? URL(string: "http://127.0.0.1:\(supPort)")!
+            let allowHTTP = canUseActiveDirectHTTP(base: base)
+            let tok = allowHTTP ? effectiveBearerToken(for: base) : nil
             if allowHTTP,
                var comp = URLComponents(
                    url: base.appendingPathComponent("v1").appendingPathComponent("attachments").appendingPathComponent(fileName).appendingPathComponent("thumb"),
@@ -4266,9 +5589,12 @@ public final class MiloDaemonClient: @unchecked Sendable {
         }
 
         let fm = FileManager.default
-        let (baseOpt, isWSConnected) = lock.withLock { (activeHTTPURL, connected) }
-        let base = baseOpt ?? URL(string: "http://127.0.0.1:8787")!
-        let isLocalHostTarget = (baseOpt == nil) || Self.isLoopbackHost(base.host)
+        let (baseOpt, isWSConnected, supPort, hasRemotePin) = lock.withLock {
+            (activeHTTPURL, connected, localSupervisedPort, !(expectedHostPubKey ?? "").isEmpty)
+        }
+        let base = baseOpt ?? URL(string: "http://127.0.0.1:\(supPort)")!
+        let isLocalHostTarget = (baseOpt == nil)
+            || (Self.isLoopbackHost(base.host) && (base.port ?? Self.defaultSupervisedPort) == supPort && !hasRemotePin)
         if isLocalHostTarget {
             let localUploads = fm.homeDirectoryForCurrentUser
                 .appendingPathComponent(".milo", isDirectory: true)
@@ -4296,8 +5622,8 @@ public final class MiloDaemonClient: @unchecked Sendable {
             return cachedURL
         }
 
-        let tok = effectiveBearerToken(for: base)
-        let allowHTTP = (base.scheme?.lowercased() == "https") || Self.isLoopbackHost(base.host)
+        let allowHTTP = canUseActiveDirectHTTP(base: base)
+        let tok = allowHTTP ? effectiveBearerToken(for: base) : nil
         if allowHTTP {
             let httpTarget = base
                 .appendingPathComponent("v1")

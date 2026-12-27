@@ -656,6 +656,11 @@ object AttachmentMediaPreview {
             DisplayRefreshRateHelper.applyPeakRefreshRate(window, activity, card)
             setOnCancelListener { cancelFlag.set(true) }
         }
+        registerManagedDialog(
+            context = activity,
+            dialog = dialog,
+            onDismiss = { cancelFlag.set(true) },
+        )
         dialog.show()
         val appCtx = activity.applicationContext
         networkDownloadExecutor.execute {
@@ -980,6 +985,7 @@ object AttachmentMediaPreview {
                 }
             }
         }
+        registerManagedDialog(context = activity, dialog = dialog)
         dialog.show()
     }
 
@@ -1229,16 +1235,20 @@ object AttachmentMediaPreview {
                 }
             }
         }
-        dialog.setOnDismissListener {
-            closed.set(true)
-            pageCache.evictAll()
-            pdfRenderExecutor.execute {
-                synchronized(renderLock) {
-                    runCatching { renderer.close() }
-                    runCatching { pfd.close() }
+        registerManagedDialog(
+            context = activity,
+            dialog = dialog,
+            onDismiss = {
+                closed.set(true)
+                pageCache.evictAll()
+                pdfRenderExecutor.execute {
+                    synchronized(renderLock) {
+                        runCatching { renderer.close() }
+                        runCatching { pfd.close() }
+                    }
                 }
-            }
-        }
+            },
+        )
         dialog.show()
     }
 
@@ -1465,12 +1475,16 @@ object AttachmentMediaPreview {
             setLayout((activity.resources.displayMetrics.widthPixels * 0.90f).roundToInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
             DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, card)
         }
-        dialog.setOnDismissListener {
-            mainHandler.removeCallbacks(tickRunnable)
-            runCatching { mediaPlayer?.stop() }
-            runCatching { mediaPlayer?.release() }
-            mediaPlayer = null
-        }
+        registerManagedDialog(
+            context = activity,
+            dialog = dialog,
+            onDismiss = {
+                mainHandler.removeCallbacks(tickRunnable)
+                runCatching { mediaPlayer?.stop() }
+                runCatching { mediaPlayer?.release() }
+                mediaPlayer = null
+            },
+        )
         dialog.show()
 
         runCatching {
@@ -1619,6 +1633,7 @@ object AttachmentMediaPreview {
             setLayout((activity.resources.displayMetrics.widthPixels * 0.88f).roundToInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
             DisplayRefreshRateHelper.applyPeakRefreshRate(this, activity, card)
         }
+        registerManagedDialog(context = activity, dialog = dialog)
         dialog.show()
     }
 
@@ -2927,14 +2942,18 @@ object AttachmentMediaPreview {
                 }
             },
         )
-        dialog.setOnDismissListener {
-            mainHandler.removeCallbacks(autoHideChromeRunnable)
-            mainHandler.removeCallbacks(videoProgressTick)
-            enterSpring.stop()
-            pageHolders.values.forEach { it.videoPage?.releasePlayer() }
-            pageHolders.clear()
-            activeVideoPage = null
-        }
+        registerManagedDialog(
+            context = activity,
+            dialog = dialog,
+            onDismiss = {
+                mainHandler.removeCallbacks(autoHideChromeRunnable)
+                mainHandler.removeCallbacks(videoProgressTick)
+                enterSpring.stop()
+                pageHolders.values.forEach { it.videoPage?.releasePlayer() }
+                pageHolders.clear()
+                activeVideoPage = null
+            },
+        )
 
         pager.scrollToPosition(currentIndex)
         dialog.show()

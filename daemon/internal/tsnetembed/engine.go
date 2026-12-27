@@ -84,6 +84,9 @@ type Engine struct {
 	httpSrv     *http.Server
 	tsListener  net.Listener
 	onChange    func(StatusSnapshot)
+	emitSeq     uint64
+	emitMu      sync.Mutex
+	appliedSeq  uint64
 }
 
 func NewEngine(onChange func(StatusSnapshot)) *Engine {
@@ -143,9 +146,22 @@ func normalizeControlURL(raw string) string {
 }
 
 func (e *Engine) emitChange(snap StatusSnapshot) {
-	if e.onChange != nil {
-		go e.onChange(snap)
+	if e.onChange == nil {
+		return
 	}
+	e.mu.Lock()
+	e.emitSeq++
+	seq := e.emitSeq
+	e.mu.Unlock()
+	go func(seq uint64, s StatusSnapshot) {
+		e.emitMu.Lock()
+		defer e.emitMu.Unlock()
+		if seq < e.appliedSeq {
+			return
+		}
+		e.appliedSeq = seq
+		e.onChange(s)
+	}(seq, snap)
 }
 
 // Start initializes or reuses the userspace tsnet node and its authenticated loopback SOCKS5 bridge.
@@ -341,40 +357,8 @@ func (e *Engine) watchLoop(
 	cfg Config,
 ) {
 	defer close(done)
-	var serveOnce sync.Once
 	maybeStartInboundHTTP := func(snap StatusSnapshot) {
-		if !snap.Running || cfg.ListenPort <= 0 || cfg.HTTPHandler == nil {
-			return
-		}
-		serveOnce.Do(func() {
-			ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", cfg.ListenPort))
-			if err != nil {
-				e.mu.Lock()
-				if e.srv == srv {
-					e.lastErr = err.Error()
-				}
-				e.mu.Unlock()
-				return
-			}
-			hs := &http.Server{
-				Handler:           cfg.HTTPHandler,
-				ReadHeaderTimeout: 10 * time.Second,
-				IdleTimeout:       120 * time.Second,
-			}
-			e.mu.Lock()
-			if e.srv != srv {
-				e.mu.Unlock()
-				_ = ln.Close()
-				return
-			}
-			e.tsListener = ln
-			e.httpSrv = hs
-			e.mu.Unlock()
-
-			go func() {
-				_ = hs.Serve(ln)
-			}()
-		})
+		e.ensureInboundHTTP(srv, cfg, snap)
 	}
 
 	for ctx.Err() == nil {
@@ -483,6 +467,51 @@ func cloneStatusSnapshot(in StatusSnapshot) StatusSnapshot {
 	return out
 }
 
+func (e *Engine) ensureInboundHTTP(srv *tsnet.Server, cfg Config, snap StatusSnapshot) bool {
+	if !snap.Running || cfg.ListenPort <= 0 || cfg.HTTPHandler == nil || srv == nil {
+		return false
+	}
+	e.mu.RLock()
+	already := e.tsListener != nil
+	sameSrv := e.srv == srv
+	e.mu.RUnlock()
+	if !sameSrv {
+		return false
+	}
+	if already {
+		return true
+	}
+	ln, err := srv.Listen("tcp", fmt.Sprintf(":%d", cfg.ListenPort))
+	if err != nil {
+		e.mu.Lock()
+		if e.srv == srv {
+			e.lastErr = err.Error()
+		}
+		e.mu.Unlock()
+		return false
+	}
+	hs := &http.Server{
+		Handler:           cfg.HTTPHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	e.mu.Lock()
+	if e.srv != srv || e.tsListener != nil {
+		alreadyNow := e.srv == srv && e.tsListener != nil
+		e.mu.Unlock()
+		_ = ln.Close()
+		return alreadyNow
+	}
+	e.tsListener = ln
+	e.httpSrv = hs
+	e.mu.Unlock()
+
+	go func() {
+		_ = hs.Serve(ln)
+	}()
+	return true
+}
+
 func (e *Engine) refreshStatusNow() StatusSnapshot {
 	e.mu.RLock()
 	srv := e.srv
@@ -505,9 +534,14 @@ func (e *Engine) refreshStatusNow() StatusSnapshot {
 	}
 
 	snap := buildStatusFromIPN(st, cfg, notifiedAuthURL, lastErr)
+	if snap.Running && cfg.ListenPort > 0 && cfg.HTTPHandler != nil {
+		if !e.ensureInboundHTTP(srv, cfg, snap) {
+			snap.Endpoints = nil
+		}
+	}
 	e.mu.Lock()
 	if e.srv == srv {
-		if snap.Running {
+		if snap.Running && (cfg.HTTPHandler == nil || e.tsListener != nil) {
 			e.authURL = ""
 			e.lastErr = ""
 			snap.AuthURL = ""

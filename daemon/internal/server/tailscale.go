@@ -1,10 +1,15 @@
 package server
 
 import (
+	"context"
+	"fmt"
+	"net/url"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"milo.nexusai/daemon/internal/discovery"
+	"milo.nexusai/daemon/internal/providers"
 	"milo.nexusai/daemon/internal/tsnetembed"
 )
 
@@ -17,6 +22,18 @@ func (s *Server) StartEmbeddedTailscale(controlURL, authKey, hostname string, in
 	effControl := strings.TrimSpace(controlURL)
 	if effControl == "" {
 		effControl = savedControl
+	}
+	if effControl != "" {
+		u, err := url.Parse(effControl)
+		if err != nil || !strings.EqualFold(u.Scheme, "https") || strings.TrimSpace(u.Host) == "" {
+			return s.EmbeddedTS.Status(), fmt.Errorf("controlUrl must be a valid https:// URL")
+		}
+		vCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		_, vErr := providers.ValidatePublicFetchURL(vCtx, effControl)
+		cancel()
+		if vErr != nil {
+			return s.EmbeddedTS.Status(), fmt.Errorf("invalid controlUrl: %w", vErr)
+		}
 	}
 	effHost := strings.TrimSpace(hostname)
 	if effHost == "" {

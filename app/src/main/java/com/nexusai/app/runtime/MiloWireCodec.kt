@@ -1226,7 +1226,7 @@ object MiloWireCodec {
             sessionFastModeOverride = if (o.has("sessionFastModeOverride") && !o.isNull("sessionFastModeOverride")) o.optBoolean("sessionFastModeOverride") else null,
             readSeq = o.optLong("readSeq", 0L),
             lastReadBubbleId = o.optString("lastReadBubbleId", ""),
-            messageSeq = o.optInt("messageSeq", 0),
+            messageSeq = o.optLong("messageSeq", 0L),
             updatedAtMs = o.optLong("updatedAtMs", 0L),
         )
     }
@@ -1302,7 +1302,7 @@ object MiloWireCodec {
         if (c.sessionFastModeOverride != null) put("sessionFastModeOverride", c.sessionFastModeOverride)
         if (c.readSeq > 0L) put("readSeq", c.readSeq)
         if (c.lastReadBubbleId.isNotEmpty()) put("lastReadBubbleId", c.lastReadBubbleId)
-        if (c.messageSeq > 0) put("messageSeq", c.messageSeq)
+        if (c.messageSeq > 0L) put("messageSeq", c.messageSeq)
     }
 
     fun decodeScheduledTask(o: JSONObject): ScheduledTaskItem = ScheduledTaskItem(

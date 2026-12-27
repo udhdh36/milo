@@ -248,7 +248,7 @@ public final class AppStore {
     private let inMemory: Bool
     private let storageURLOverride: URL?
     private let liveDaemonURL: URL?
-    private let daemonClient = MiloDaemonClient()
+    internal let daemonClient = MiloDaemonClient()
     private var activeAttachmentUploadTasks: [String: Task<Void, Never>] = [:]
     private var activeAttachmentUploadIDs: [String: String] = [:]
     private var hostEndpoints: [String: String] = [:]
@@ -311,6 +311,11 @@ public final class AppStore {
         self.inMemory = inMemory
         self.storageURLOverride = storageURLOverride
         self.liveDaemonURL = liveDaemonURL
+        if let explicitPort = liveDaemonURL?.port, MiloDaemonClient.isLoopbackHost(liveDaemonURL?.host) {
+            self.daemonClient.setLocalSupervisedPort(explicitPort)
+        } else {
+            self.daemonClient.setLocalSupervisedPort(MiloDaemonSupervisor.shared.currentPort())
+        }
         if let localDataDir {
             self.daemonClient.setLocalDataDir(localDataDir)
         }
@@ -3178,8 +3183,18 @@ public final class AppStore {
         let unreadCount: Int
     }
 
-    internal private(set) var botReadWatermarks: [String: BotConvReadWatermark] = [:]
+    private var botReadWatermarksByHost: [String: [String: BotConvReadWatermark]] = [:]
     private var pendingBotMarkReads: [String: BotMarkReadRPCParams] = [:]
+
+    private var activeWatermarkHostKey: String {
+        let sid = (loadedWorkspaceHostId ?? selectedRemoteHostId ?? localHostId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return sid.isEmpty ? "local" : sid
+    }
+
+    internal var botReadWatermarks: [String: BotConvReadWatermark] {
+        get { botReadWatermarksByHost[activeWatermarkHostKey] ?? [:] }
+        set { botReadWatermarksByHost[activeWatermarkHostKey] = newValue }
+    }
 
     private var botReadWatermarksURL: URL? {
         guard !inMemory, let base = effectiveStorageURL?.deletingLastPathComponent() else { return nil }
@@ -3188,16 +3203,20 @@ public final class AppStore {
 
     private func loadBotReadWatermarks() {
         guard let url = botReadWatermarksURL,
-              let data = try? Data(contentsOf: url),
-              let decoded = try? JSONDecoder().decode([String: BotConvReadWatermark].self, from: data) else {
+              let data = try? Data(contentsOf: url) else {
             return
         }
-        botReadWatermarks = decoded
+        if let multiHost = try? JSONDecoder().decode([String: [String: BotConvReadWatermark]].self, from: data) {
+            botReadWatermarksByHost = multiHost
+        } else if let legacyFlat = try? JSONDecoder().decode([String: BotConvReadWatermark].self, from: data) {
+            let hostKey = (localHostId ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            botReadWatermarksByHost = [hostKey.isEmpty ? "local" : hostKey: legacyFlat]
+        }
     }
 
     private func persistBotReadWatermarks() {
         guard let url = botReadWatermarksURL else { return }
-        let snapshot = botReadWatermarks
+        let snapshot = botReadWatermarksByHost
         Self.persistQueue.async {
             do {
                 try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -4736,7 +4755,7 @@ public final class AppStore {
                 s.sessions[idx].stagedAttachments = []
                 s.sessions[idx].updatedAt = "刚刚"
                 s.sessions[idx].isRunning = true
-                s.sessions[idx].messageSeq += 1
+                if !daemonClient.isConnected { s.sessions[idx].messageSeq += 1 }
             }
         }
 
@@ -4769,6 +4788,7 @@ public final class AppStore {
         attachments: [ComposerAttachment],
         overrideModelName: String?
     ) {
+        guard !daemonClient.isConnected else { return }
         guard let session = state.sessions.first(where: { $0.id == sessionId }) else { return }
         if session.isLocked || session.isArchived {
             commit { s in
@@ -4952,7 +4972,7 @@ public final class AppStore {
                 updated.durationLabel = "已完成"
             }
             updated.messages.append(replyMsg)
-            updated.messageSeq += 1
+            if !daemonClient.isConnected { updated.messageSeq += 1 }
 
             if updated.parentSessionId == nil {
                 let existingChildren = s.sessions.filter { $0.parentSessionId == updated.id }
@@ -5045,7 +5065,7 @@ public final class AppStore {
         commit { s in
             if let si = s.sessions.firstIndex(where: { $0.id == sessionId }) {
                 s.sessions[si].updatedAt = "刚刚"
-                s.sessions[si].messageSeq += 1
+                if !daemonClient.isConnected { s.sessions[si].messageSeq += 1 }
                 s.sessions[si].messages[idx] = fresh
             }
         }
@@ -5093,7 +5113,7 @@ public final class AppStore {
             if let si = s.sessions.firstIndex(where: { $0.id == sessionId }) {
                 s.sessions[si].isRunning = false
                 s.sessions[si].messages = Array(s.sessions[si].messages.prefix(msgIdx))
-                s.sessions[si].messageSeq += 1
+                if !daemonClient.isConnected { s.sessions[si].messageSeq += 1 }
             }
         }
         sendChatMessage(clean, attachments: origAttachments, targetSessionId: sessionId)
@@ -8601,7 +8621,7 @@ public final class AppStore {
             if let i = s.botConversations.firstIndex(where: { $0.id == conversationId }) {
                 s.botConversations[i].queuedPrompts.removeAll { $0.bubbleId != nil && idSet.contains($0.bubbleId!) }
                 s.botConversations[i] = updateActiveMessages(of: s.botConversations[i]) { $0.filter { !idSet.contains($0.id) } }
-                s.botConversations[i].messageSeq += 1
+                if !daemonClient.isConnected { s.botConversations[i].messageSeq += 1 }
                 reconcileBotConversationRunState(in: &s, conversationIndex: i)
             }
         }
@@ -9351,18 +9371,23 @@ public final class AppStore {
                 s.connectedDevices[i].isCurrent = (s.connectedDevices[i].id == deviceId)
             }
         }
+        let isRemoteTarget = hostEndpoints[deviceId] != nil
+            && deviceId != localHostId
+            && deviceId != "dev_macbook_host"
+            && deviceId != "local_host"
+            && !targetDev.statusLabel.contains("本机")
         if !inMemory || liveDaemonURL != nil {
-            if let endpoint = hostEndpoints[deviceId],
-               deviceId != localHostId,
-               deviceId != "dev_macbook_host",
-               deviceId != "local_host",
-               !targetDev.statusLabel.contains("本机"),
+            if isRemoteTarget,
+               let endpoint = hostEndpoints[deviceId],
                let url = Self.normalizeWSURL(from: endpoint) {
                 connectWorkspace(at: url, remoteHostId: deviceId)
             } else {
                 let localURL = liveDaemonURL ?? MiloDaemonSupervisor.shared.baseWSURL()
                 connectWorkspace(at: localURL, remoteHostId: nil)
             }
+        } else {
+            selectedRemoteHostId = isRemoteTarget ? deviceId : nil
+            pendingBotMarkReads.removeAll()
         }
         return true
     }
@@ -9377,6 +9402,7 @@ public final class AppStore {
         configureWorkspaceCallbacks()
         isDaemonConnected = false
         selectedRemoteHostId = remoteHostId
+        pendingBotMarkReads.removeAll()
         pendingInChatSearchQuery = nil
         pendingInChatSearchSessionId = nil
         explicitlyViewingArchivedSessionId = nil
@@ -9439,8 +9465,13 @@ public final class AppStore {
             for i in s.connectedDevices.indices { s.connectedDevices[i].isCurrent = false }
             s.connectedDevices.insert(device, at: 0)
         }
-        if autoConnect && (!inMemory || liveDaemonURL != nil), let normalizedURL, !hasLatency {
-            connectWorkspace(at: normalizedURL, remoteHostId: device.id)
+        if autoConnect, let normalizedURL, !hasLatency {
+            if !inMemory || liveDaemonURL != nil {
+                connectWorkspace(at: normalizedURL, remoteHostId: device.id)
+            } else {
+                selectedRemoteHostId = device.id
+                pendingBotMarkReads.removeAll()
+            }
         }
         return device
     }
@@ -9849,7 +9880,7 @@ public final class AppStore {
         requireDeviceApproval = info.requireDeviceApproval
         livePairedDevices = info.pairedDevices
         liveSafetyCode = daemonClient.currentSafetyCode
-        if selectedRemoteHostId == nil, !info.serverId.isEmpty {
+        if selectedRemoteHostId == nil, !info.serverId.isEmpty, hostEndpoints[info.serverId] == nil {
             localHostId = info.serverId
             if !inMemory {
                 UserDefaults.standard.set(info.serverId, forKey: Self.savedLocalServerIdKey)
@@ -10213,13 +10244,29 @@ public final class AppStore {
         disconnectNoticeTask = nil
         hasNotifiedConnectionFailure = false
         suppressDisconnectToastUntilConnected = false
-        let sameWorkspace = loadedWorkspaceHostId == nil || loadedWorkspaceHostId == snap.hostInfo.serverId
+        let previousWorkspaceHostId = loadedWorkspaceHostId
+        let sameWorkspace = previousWorkspaceHostId == nil || previousWorkspaceHostId == snap.hostInfo.serverId
         if !snap.hostInfo.serverId.isEmpty { loadedWorkspaceHostId = snap.hostInfo.serverId }
         if !sameWorkspace {
             workspaceScripts.removeAll()
             gitStatuses.removeAll()
             pullRequestsByProject.removeAll()
             issuesByProject.removeAll()
+            pendingBotMarkReads.removeAll()
+        }
+        if previousWorkspaceHostId == nil,
+           selectedRemoteHostId == nil,
+           !snap.hostInfo.serverId.isEmpty,
+           snap.hostInfo.serverId != "local",
+           hostEndpoints[snap.hostInfo.serverId] == nil,
+           let localBucket = botReadWatermarksByHost.removeValue(forKey: "local"),
+           !localBucket.isEmpty {
+            var merged = botReadWatermarksByHost[snap.hostInfo.serverId] ?? [:]
+            for (cid, wm) in localBucket where merged[cid] == nil {
+                merged[cid] = wm
+            }
+            botReadWatermarksByHost[snap.hostInfo.serverId] = merged
+            persistBotReadWatermarks()
         }
         applyHostInfo(snap.hostInfo)
         if let cfgs = snap.providerConfigs {
@@ -10351,7 +10398,12 @@ public final class AppStore {
         tryFulfillPendingNotificationTarget()
     }
 
-    private func workspaceDevices(from hosts: [WireConnectedHost], serverId: String) -> [ConnectedDevice]? {
+    private func workspaceDevices(
+        from hosts: [WireConnectedHost],
+        serverId: String,
+        currentDevices: [ConnectedDevice]? = nil
+    ) -> [ConnectedDevice]? {
+        let sourceDevices = currentDevices ?? state.connectedDevices
         if let previousId = selectedRemoteHostId {
             // Older desktop builds used a generated ID when saving a remote computer.
             guard !serverId.isEmpty, previousId != serverId, serverId != localHostId else { return nil }
@@ -10365,8 +10417,16 @@ public final class AppStore {
             if let pk = hostPubKeys.removeValue(forKey: previousId) {
                 hostPubKeys[serverId] = pk
             }
+            if let prevWm = botReadWatermarksByHost.removeValue(forKey: previousId), !prevWm.isEmpty {
+                var merged = botReadWatermarksByHost[serverId] ?? [:]
+                for (cid, wm) in prevWm where merged[cid] == nil {
+                    merged[cid] = wm
+                }
+                botReadWatermarksByHost[serverId] = merged
+                persistBotReadWatermarks()
+            }
             saveHostCredentials()
-            return state.connectedDevices.compactMap { dev in
+            return sourceDevices.compactMap { dev in
                 if dev.id == previousId {
                     var updated = dev
                     updated.id = serverId
@@ -10375,10 +10435,16 @@ public final class AppStore {
                 return dev.id == serverId ? nil : dev
             }
         }
+        guard loadedWorkspaceHostId == nil || localHostId == nil || loadedWorkspaceHostId == localHostId else {
+            return nil
+        }
         guard var local = hosts.first(where: { $0.id == localHostId })?.toDomain() else { return nil }
         local.isCurrent = true
-        return [local] + state.connectedDevices.compactMap { dev in
-            guard dev.id != local.id, hostTokens[dev.id] != nil, hostEndpoints[dev.id] != nil else { return nil }
+        return [local] + sourceDevices.compactMap { dev in
+            guard dev.id != local.id,
+                  (hostEndpoints[dev.id] != nil || hostTokens[dev.id] != nil || hostPubKeys[dev.id] != nil) else {
+                return nil
+            }
             var saved = dev
             saved.isCurrent = false
             return saved
@@ -11061,8 +11127,10 @@ public final class AppStore {
                 if let mc = delta.modelCatalog, !mc.isEmpty {
                     applyLiveModelCatalog(mc.map { $0.toDomain() }, into: &s)
                 }
-                if selectedRemoteHostId == nil, let hosts = delta.connectedHosts,
-                   let devices = workspaceDevices(from: hosts, serverId: "") {
+                if selectedRemoteHostId == nil,
+                   (loadedWorkspaceHostId == nil || localHostId == nil || loadedWorkspaceHostId == localHostId),
+                   let hosts = delta.connectedHosts,
+                   let devices = workspaceDevices(from: hosts, serverId: "", currentDevices: s.connectedDevices) {
                     s.connectedDevices = devices
                 }
                 if let q = delta.quota {
@@ -11543,7 +11611,10 @@ public final class AppStore {
             guard var comps = URLComponents(string: schemePrefix + rest), let host = comps.host, !host.isEmpty else {
                 return nil
             }
-            if comps.scheme == "ws", comps.port == nil, isPrivateOrTailscale(host) {
+            if comps.path.contains("/v1/relay/host") {
+                comps.path = comps.path.replacingOccurrences(of: "/v1/relay/host", with: "/v1/relay/client")
+            }
+            if comps.scheme == "ws", comps.port == nil, !comps.path.lowercased().contains("/v1/relay/"), isPrivateOrTailscale(host) {
                 comps.port = 8787
             }
             if comps.path.isEmpty || comps.path == "/" {
@@ -12121,8 +12192,31 @@ public final class AppStore {
             guard !decoded.isExpired else {
                 return (false, L("连接链接已过期，请在目标电脑刷新二维码", "Pairing link expired. Refresh the QR code on the target computer."))
             }
+            let cleanOt = (decoded.ot ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanPk = (decoded.pk ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !cleanOt.isEmpty && cleanPk.isEmpty {
+                return (false, L("连接链接缺少目标电脑公钥（Fail-Closed）", "Pairing link missing target computer public key (Fail-Closed)"))
+            }
             offer = decoded
-            candidates = (decoded.ep ?? []) + (decoded.ts ?? []) + (decoded.tu.map { [$0] } ?? [])
+            var rawList: [String] = []
+            rawList.append(contentsOf: decoded.ep ?? [])
+            rawList.append(contentsOf: decoded.ts ?? [])
+            if let tu = decoded.tu?.trimmingCharacters(in: .whitespacesAndNewlines), !tu.isEmpty {
+                rawList.append(tu)
+            }
+            if let ru = decoded.ru?.trimmingCharacters(in: .whitespacesAndNewlines), !ru.isEmpty {
+                if let relayClientURL = MiloDaemonClient.buildRelayClientWSURL(rawRelayURL: ru, serverId: decoded.sid ?? "") {
+                    rawList.append(relayClientURL.absoluteString)
+                } else {
+                    rawList.append(ru)
+                }
+            }
+            var seenCandidates = Set<String>()
+            candidates = rawList.filter { item in
+                let key = item.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !key.isEmpty else { return false }
+                return seenCandidates.insert(key).inserted
+            }
         } else {
             offer = nil
             guard Self.normalizeWSURL(from: input) != nil else { return (false, L("无效主机地址", "Invalid host address")) }
@@ -12149,12 +12243,12 @@ public final class AppStore {
         }
 
         // Parallelize candidate reachability probing when multiple endpoints exist (LAN + Tailscale + Tunnel)
-        // so unreachable LAN IPs don't stall pairing for 15–20s sequentially.
+        // so unreachable LAN IPs don't stall pairing for 15–20s sequentially. Skip direct HTTP probes for Relay WS URLs.
         let orderedCandidates: [CandidateEndpoint]
         if parsedCandidates.count > 1 {
             let client = self.daemonClient
             let reachable: [CandidateEndpoint] = await withTaskGroup(of: (CandidateEndpoint, Bool).self) { group in
-                for ep in parsedCandidates {
+                for ep in parsedCandidates where !MiloDaemonClient.isRelayWSURL(ep.wsURL) {
                     group.addTask {
                         let ok = await client.probeHealth(baseHTTP: ep.httpBase, timeoutSeconds: 2.0)
                         return (ep, ok)
@@ -12166,7 +12260,7 @@ public final class AppStore {
                         hits.append(ep)
                     }
                 }
-                return hits
+                return hits.sorted { $0.index < $1.index }
             }
             if !reachable.isEmpty {
                 let hitIndices = Set(reachable.map(\.index))
@@ -12183,15 +12277,32 @@ public final class AppStore {
             let wsURL = ep.wsURL
             let httpBase = ep.httpBase
             guard let exchange = await daemonClient.exchangePairOffer(
-                baseHTTP: httpBase, offerToken: offer?.ot ?? "", deviceName: localName
+                baseHTTP: httpBase,
+                wsURL: wsURL,
+                offerToken: offer?.ot ?? "",
+                deviceName: localName,
+                expectedHostPubKey: offer?.pk,
+                expectedServerId: offer?.sid
             ) else { continue }
+            if exchange.isSecurityFailure == true {
+                return (false, exchange.error ?? L("目标电脑安全校验失败（Fail-Closed）", "Host security verification failed (Fail-Closed)"))
+            }
             var result = exchange
             if exchange.pendingApproval == true {
-                let approval = await waitForHostApproval(exchange, at: httpBase)
+                let approval = await waitForHostApproval(
+                    exchange,
+                    at: httpBase,
+                    wsURL: wsURL,
+                    expectedHostPubKey: offer?.pk ?? exchange.hostPubKey,
+                    expectedServerId: offer?.sid ?? exchange.serverId
+                )
                 guard let approved = approval.result else { return (false, approval.message) }
                 result = approved
             }
             guard !Task.isCancelled else { return (false, L("已取消连接", "Connection cancelled")) }
+            if result.isSecurityFailure == true {
+                return (false, result.error ?? L("目标电脑安全校验失败（Fail-Closed）", "Host security verification failed (Fail-Closed)"))
+            }
             guard result.ok == true else {
                 lastError = result.error ?? lastError
                 continue
@@ -12203,6 +12314,9 @@ public final class AppStore {
             }
             if let expected = offer?.pk, !expected.isEmpty, expected != hostKey {
                 return (false, L("目标电脑公钥与连接链接不匹配", "Target computer public key does not match pairing link"))
+            }
+            if let expectedSid = offer?.sid, !expectedSid.isEmpty, expectedSid != serverId {
+                return (false, L("目标电脑标识与连接链接不匹配", "Target computer serverId does not match pairing link"))
             }
             guard serverId != localHostId else { return (false, L("这是当前 Mac，无需添加", "This is the current Mac — no need to add")) }
             let name = customName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -12220,7 +12334,11 @@ public final class AppStore {
     }
 
     private func waitForHostApproval(
-        _ exchange: MiloDaemonClient.PairExchangeResult, at httpBase: URL
+        _ exchange: MiloDaemonClient.PairExchangeResult,
+        at httpBase: URL,
+        wsURL: URL,
+        expectedHostPubKey: String?,
+        expectedServerId: String?
     ) async -> (result: MiloDaemonClient.PairExchangeResult?, message: String) {
         guard let deviceId = exchange.deviceId, let approvalCode = exchange.approvalCode else {
             return (nil, L("目标电脑未返回审批信息", "Target computer did not return approval details"))
@@ -12234,8 +12352,16 @@ public final class AppStore {
                 return (nil, L("已取消连接", "Connection cancelled"))
             }
             guard let status = await daemonClient.pollPairApprovalStatus(
-                baseHTTP: httpBase, deviceId: deviceId, approvalCode: approvalCode
+                baseHTTP: httpBase,
+                wsURL: wsURL,
+                deviceId: deviceId,
+                approvalCode: approvalCode,
+                expectedHostPubKey: expectedHostPubKey,
+                expectedServerId: expectedServerId
             ) else { continue }
+            if status.isSecurityFailure == true {
+                return (nil, status.error ?? L("目标电脑安全校验失败（Fail-Closed）", "Host security verification failed (Fail-Closed)"))
+            }
             if status.ok == true { return (status, "") }
             if status.status == "REVOKED" || status.status == "REJECTED" || status.status == "NOT_FOUND" {
                 return (nil, L("目标电脑已拒绝或撤销此连接请求", "Connection request declined or revoked by target computer"))

@@ -1091,7 +1091,7 @@ dependencies = [
 
 [[package]]
 name = "milo-desktop"
-version = "2.35.21"
+version = "2.35.22"
 dependencies = [
  "base64 0.22.1",
  "chacha20poly1305",

@@ -374,7 +374,7 @@ private class AnimatedModelListCard(
 
         val shouldAnimate = animate && prevPage != null && startH > 0f && ValueAnimator.areAnimatorsEnabled() && isAttachedToWindow
 
-        if (shouldAnimate && prevPage != null) {
+        if (shouldAnimate) {
             outgoingPage = prevPage
             prevPage.animate().cancel()
             val shiftPx = dpF(10f) * (if (direction == 0) 0 else direction)

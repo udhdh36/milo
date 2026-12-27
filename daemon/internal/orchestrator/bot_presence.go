@@ -465,10 +465,14 @@ func (e *Engine) ToggleBotBubbleReaction(convID, bubbleID, emoji string, topicID
 	})
 
 	if found && added && targetIsBot && !inSideChat && leadBot.ID != "" {
-		go e.RecordProactiveReaction(leadBot.ID, bubbleID, cleanEmoji)
-		if leadBot.AutoUpdateMemory && memEnabled && targetExcerpt != "" {
-			go e.distillReactionPreference(leadBot.ID, cleanEmoji, targetExcerpt)
-		}
+		bID := leadBot.ID
+		autoMem := leadBot.AutoUpdateMemory && memEnabled && targetExcerpt != ""
+		e.spawnBackground(func(_ context.Context) {
+			e.RecordProactiveReaction(bID, bubbleID, cleanEmoji)
+			if autoMem {
+				e.distillReactionPreference(bID, cleanEmoji, targetExcerpt)
+			}
+		})
 	}
 	return outConv, found
 }

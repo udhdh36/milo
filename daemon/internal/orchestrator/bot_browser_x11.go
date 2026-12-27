@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -52,10 +54,14 @@ func canUseLinuxX11GraphicalBrowser(allowLoopbackForTest bool) bool {
 }
 
 func buildX11ChromeEnvForOS(goos string, rawEnv []string, display string) []string {
+	return buildX11ChromeEnvWithAuthForOS(goos, rawEnv, display, "")
+}
+
+func buildX11ChromeEnvWithAuthForOS(goos string, rawEnv []string, display, xauthPath string) []string {
 	if goos != "linux" {
 		return rawEnv
 	}
-	out := make([]string, 0, len(rawEnv)+4)
+	out := make([]string, 0, len(rawEnv)+5)
 	for _, kv := range rawEnv {
 		if strings.HasPrefix(kv, "DISPLAY=") ||
 			strings.HasPrefix(kv, "WAYLAND_DISPLAY=") ||
@@ -77,7 +83,53 @@ func buildX11ChromeEnvForOS(goos string, rawEnv []string, display string) []stri
 		"XDG_SESSION_TYPE=x11",
 		"DBUS_SESSION_BUS_ADDRESS=/dev/null",
 	)
+	if strings.TrimSpace(xauthPath) != "" {
+		out = append(out, "XAUTHORITY="+xauthPath)
+	}
 	return out
+}
+
+// createPrivateXauthorityFile writes a mode-0600 libXau MIT-MAGIC-COOKIE-1 record for displayNum
+// so Xvfb runs with strict cookie access control instead of `-ac` on multi-user Linux hosts.
+func createPrivateXauthorityFile(dispNum int) (string, error) {
+	var cookie [16]byte
+	if _, err := rand.Read(cookie[:]); err != nil {
+		return "", err
+	}
+	dispStr := strconv.Itoa(dispNum)
+	const protoName = "MIT-MAGIC-COOKIE-1"
+	var buf bytes.Buffer
+	writeU16 := func(v uint16) {
+		var b [2]byte
+		binary.BigEndian.PutUint16(b[:], v)
+		_, _ = buf.Write(b[:])
+	}
+	// FamilyWild (0xFFFF) matches local unix socket connections (:<dispNum>) regardless of hostname.
+	writeU16(0xFFFF)
+	writeU16(0) // empty address
+	writeU16(uint16(len(dispStr)))
+	_, _ = buf.WriteString(dispStr)
+	writeU16(uint16(len(protoName)))
+	_, _ = buf.WriteString(protoName)
+	writeU16(uint16(len(cookie)))
+	_, _ = buf.Write(cookie[:])
+
+	f, err := os.CreateTemp("", fmt.Sprintf("milo-xauth-%d-*", dispNum))
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	_ = f.Chmod(0o600)
+	if _, wErr := f.Write(buf.Bytes()); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(path)
+		return "", wErr
+	}
+	if cErr := f.Close(); cErr != nil {
+		_ = os.Remove(path)
+		return "", cErr
+	}
+	return path, nil
 }
 
 // x11DisplayHost manages an isolated off-screen Xvfb X11 server and persistent xdotool command pipe.
@@ -85,6 +137,7 @@ func buildX11ChromeEnvForOS(goos string, rawEnv []string, display string) []stri
 type x11DisplayHost struct {
 	display    string
 	displayNum int
+	xauthPath  string
 
 	mu         sync.Mutex
 	xvfbCmd    *exec.Cmd
@@ -100,6 +153,13 @@ type x11DisplayHost struct {
 	mouseX float64
 	mouseY float64
 	closed bool
+}
+
+func (h *x11DisplayHost) childEnv() []string {
+	if h == nil {
+		return os.Environ()
+	}
+	return buildX11ChromeEnvWithAuthForOS(runtime.GOOS, os.Environ(), h.display, h.xauthPath)
 }
 
 func pickFreeX11DisplayNum() (int, error) {
@@ -128,6 +188,10 @@ func startX11DisplayHost(ctx context.Context) (*x11DisplayHost, error) {
 	}
 	disp := fmt.Sprintf(":%d", dispNum)
 	sockPath := fmt.Sprintf("/tmp/.X11-unix/X%d", dispNum)
+	xauthPath, err := createPrivateXauthorityFile(dispNum)
+	if err != nil {
+		return nil, fmt.Errorf("create xauthority %s: %w", disp, err)
+	}
 
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(
@@ -135,7 +199,7 @@ func startX11DisplayHost(ctx context.Context) (*x11DisplayHost, error) {
 		xvfbBin,
 		disp,
 		"-screen", "0", fmt.Sprintf("%dx%dx24", x11VirtualRootW, x11VirtualRootH),
-		"-ac",
+		"-auth", xauthPath,
 		"-noreset",
 		"-nolisten", "tcp",
 		"-dpi", "96",
@@ -146,6 +210,7 @@ func startX11DisplayHost(ctx context.Context) (*x11DisplayHost, error) {
 	cmd.Stderr = io.Discard
 	if err := cmd.Start(); err != nil {
 		procCancel()
+		_ = os.Remove(xauthPath)
 		return nil, fmt.Errorf("start Xvfb %s: %w", disp, err)
 	}
 
@@ -167,14 +232,17 @@ func startX11DisplayHost(ctx context.Context) (*x11DisplayHost, error) {
 		select {
 		case <-exitCh:
 			procCancel()
+			_ = os.Remove(xauthPath)
 			return nil, fmt.Errorf("Xvfb %s exited prematurely", disp)
 		case <-ctx.Done():
 			terminateExecProcessGroup(cmd.Process)
 			procCancel()
+			_ = os.Remove(xauthPath)
 			return nil, ctx.Err()
 		case <-deadline.C:
 			terminateExecProcessGroup(cmd.Process)
 			procCancel()
+			_ = os.Remove(xauthPath)
 			return nil, fmt.Errorf("Xvfb %s socket timeout", disp)
 		case <-tick.C:
 			if _, stErr := os.Stat(sockPath); stErr == nil {
@@ -186,6 +254,7 @@ func startX11DisplayHost(ctx context.Context) (*x11DisplayHost, error) {
 	h := &x11DisplayHost{
 		display:    disp,
 		displayNum: dispNum,
+		xauthPath:  xauthPath,
 		xvfbCmd:    cmd,
 		xvfbCancel: procCancel,
 		xvfbExited: exited,
@@ -226,8 +295,10 @@ func (h *x11DisplayHost) stop() {
 	xvfbCmd := h.xvfbCmd
 	xvfbCancel := h.xvfbCancel
 	dispNum := h.displayNum
+	xauthPath := h.xauthPath
 	h.xvfbCmd = nil
 	h.xvfbCancel = nil
+	h.xauthPath = ""
 	h.mu.Unlock()
 
 	h.xdoMu.Lock()
@@ -255,6 +326,9 @@ func (h *x11DisplayHost) stop() {
 		_ = os.Remove(fmt.Sprintf("/tmp/.X%d-lock", dispNum))
 		_ = os.Remove(fmt.Sprintf("/tmp/.X11-unix/X%d", dispNum))
 	}
+	if xauthPath != "" {
+		_ = os.Remove(xauthPath)
+	}
 }
 
 func (h *x11DisplayHost) ensureXdotoolPipeLocked() error {
@@ -277,7 +351,7 @@ func (h *x11DisplayHost) ensureXdotoolPipeLocked() error {
 	}
 	pctx, pcancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(pctx, xdoBin, "-")
-	cmd.Env = buildX11ChromeEnvForOS(runtime.GOOS, os.Environ(), h.display)
+	cmd.Env = h.childEnv()
 	configureExecProcAttr(cmd)
 	stdinPipe, err := cmd.StdinPipe()
 	if err != nil {
@@ -336,7 +410,7 @@ func (h *x11DisplayHost) runXdotoolOutput(ctx context.Context, args ...string) (
 		return "", errors.New("xdotool not found")
 	}
 	cmd := exec.CommandContext(ctx, xdoBin, args...)
-	cmd.Env = buildX11ChromeEnvForOS(runtime.GOOS, os.Environ(), h.display)
+	cmd.Env = h.childEnv()
 	out, err := cmd.Output()
 	return strings.TrimSpace(string(out)), err
 }
@@ -540,7 +614,7 @@ func (h *x11DisplayHost) grabSingleFrame(ctx context.Context, w, hPx int, format
 		args = append(args, "-c:v", "mjpeg", "-q:v", strconv.Itoa(qv), "-f", "image2pipe", "-")
 	}
 	cmd := exec.CommandContext(ctx, ffBin, args...)
-	cmd.Env = buildX11ChromeEnvForOS(runtime.GOOS, os.Environ(), h.display)
+	cmd.Env = h.childEnv()
 	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
 		return nil, fmt.Errorf("x11grab single frame: %w", err)
@@ -599,7 +673,7 @@ func startX11MJPEGStream(
 			strconv.Itoa(fps),
 			strconv.Itoa(qual),
 		)
-		cmd.Env = buildX11ChromeEnvForOS(runtime.GOOS, os.Environ(), disp.display)
+		cmd.Env = disp.childEnv()
 		configureExecProcAttr(cmd)
 		stdinPipe, inErr := cmd.StdinPipe()
 		stdoutPipe, outErr := cmd.StdoutPipe()
@@ -703,7 +777,7 @@ func startX11MJPEGStream(
 		"-",
 	)
 	cmd := exec.CommandContext(sctx, ffBin, args...)
-	cmd.Env = buildX11ChromeEnvForOS(runtime.GOOS, os.Environ(), disp.display)
+	cmd.Env = disp.childEnv()
 	configureExecProcAttr(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -987,7 +1061,7 @@ func (m *browserHostManager) launchX11GraphicalChromeProcessLocked(
 
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(procCtx, chromeBin, args...)
-	cmd.Env = buildX11ChromeEnvForOS(runtime.GOOS, os.Environ(), m.x11Host.display)
+	cmd.Env = m.x11Host.childEnv()
 	configureExecProcAttr(cmd)
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
@@ -1195,7 +1269,7 @@ func (m *browserHostManager) openNewX11AppWindowTarget(ctx context.Context, sid,
 			"--test-type",
 			"--disable-dbus",
 		)
-		spawnCmd.Env = buildX11ChromeEnvForOS(runtime.GOOS, os.Environ(), xh.display)
+		spawnCmd.Env = xh.childEnv()
 		spawnCmd.Stdout = io.Discard
 		spawnCmd.Stderr = io.Discard
 		_ = spawnCmd.Run()

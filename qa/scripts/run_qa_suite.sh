@@ -53,6 +53,10 @@ if [ -z "${ANDROID_HOME:-}" ]; then
         export ANDROID_HOME="$HOME/Library/Android/sdk"
     elif [ -d "$HOME/Android/Sdk" ]; then
         export ANDROID_HOME="$HOME/Android/Sdk"
+    elif [ -d "/opt/android-sdk" ]; then
+        export ANDROID_HOME="/opt/android-sdk"
+    elif [ -d "/usr/lib/android-sdk" ]; then
+        export ANDROID_HOME="/usr/lib/android-sdk"
     fi
 fi
 (cd "$ROOT_DIR" && ./gradlew testDebugUnitTest lintDebug)

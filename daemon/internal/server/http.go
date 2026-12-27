@@ -1209,16 +1209,18 @@ func (s *Server) handlePairExchange(w http.ResponseWriter, r *http.Request) {
 			req.ClientPubKey, safetyFP, transport, r.RemoteAddr,
 		)
 	case offerOK:
-		dev, token, approved = s.Store.RegisterOrRequestDevice(
+		dev, token, approved = s.Store.RegisterOrRequestDeviceAuthenticated(
 			req.DeviceID, req.DeviceName, req.Platform, req.OSKind,
 			req.ClientPubKey, safetyFP, transport, r.RemoteAddr,
+			true, false,
 		)
 	case !s.Store.RequireDeviceApproval():
 		// Direct remote connection when host approval gate is off (default): rate-limited, immediate approval.
 		s.notePairFailure(rlKey)
-		dev, token, approved = s.Store.RegisterOrRequestDevice(
+		dev, token, approved = s.Store.RegisterOrRequestDeviceAuthenticated(
 			req.DeviceID, req.DeviceName, req.Platform, req.OSKind,
 			req.ClientPubKey, safetyFP, transport, r.RemoteAddr,
+			false, false,
 		)
 	default:
 		// Host approval gate is explicitly enabled: tokenless requests stay PENDING and isolated from approved devices.
@@ -1331,7 +1333,7 @@ func isAsyncLongRPC(method string) bool {
 		"provider.authAction",
 		"provider.opencodeConfig.get",
 		"provider.opencodeConfig.set",
-		"git.status", "git.branches", "git.checkout", "git.commit",
+		"git.status", "git.branches", "git.checkout", "git.commit", "git.push",
 		"git.pr.list", "git.prs", "git.pr.create",
 		"git.issues.list", "git.issues",
 		"project.create", "project.update", "project.diffRefresh",
@@ -1381,6 +1383,7 @@ type wsRekeySpec struct {
 	binaryEnvelopes bool
 	e2eeKey         [32]byte
 	s2cKey          [32]byte
+	initSendSeq     uint64
 }
 
 type wsOutMsg struct {
@@ -1678,16 +1681,22 @@ func (c *wsClient) enqueueRPC(env proto.RpcEnvelope) {
 			case <-c.done:
 				return
 			default:
-				go c.srv.dispatchRPC(c, env)
+				if env.ID == "" {
+					return
+				}
+				tm := time.NewTimer(2 * time.Second)
+				defer tm.Stop()
+				select {
+				case c.browserCh <- env:
+				case <-c.done:
+				case <-tm.C:
+					c.sendRPCBusyError(env.ID)
+				}
 				return
 			}
 		}
 	}
-	if isBrowserAsyncRPC(env.Method) {
-		go c.srv.dispatchRPC(c, env)
-		return
-	}
-	if isAsyncLongRPC(env.Method) {
+	if isBrowserAsyncRPC(env.Method) || isAsyncLongRPC(env.Method) {
 		go func() {
 			if c.asyncSem != nil {
 				select {
@@ -1709,7 +1718,32 @@ func (c *wsClient) enqueueRPC(env proto.RpcEnvelope) {
 	case c.rpcCh <- env:
 	case <-c.done:
 	default:
-		go c.srv.dispatchRPC(c, env)
+		if env.ID == "" {
+			return
+		}
+		tm := time.NewTimer(2 * time.Second)
+		defer tm.Stop()
+		select {
+		case c.rpcCh <- env:
+		case <-c.done:
+		case <-tm.C:
+			c.sendRPCBusyError(env.ID)
+		}
+	}
+}
+
+func (c *wsClient) sendRPCBusyError(reqID string) {
+	if reqID == "" {
+		return
+	}
+	okFalse := false
+	if raw, err := json.Marshal(proto.RpcEnvelope{
+		ID:    reqID,
+		Type:  proto.EventRpcResult,
+		OK:    &okFalse,
+		Error: "rpc queue busy",
+	}); err == nil {
+		c.SendBytes(raw)
 	}
 }
 
@@ -1831,7 +1865,7 @@ func (c *wsClient) writeLoop() {
 			c.wBinaryEnvelopes = rk.binaryEnvelopes
 			c.wE2EEKey = rk.e2eeKey
 			c.wS2CKey = rk.s2cKey
-			c.wSendSeq = 0
+			c.wSendSeq = rk.initSendSeq
 		}
 		return true
 	}
@@ -2296,27 +2330,21 @@ func (p *relayPeerSubscriber) enqueueRPC(srv *Server, env proto.RpcEnvelope) {
 		case <-p.done:
 			return
 		default:
-			go func() {
-				resEnv := srv.executeRelayPeerRPC(p, env)
-				if env.ID != "" || resEnv.Type != proto.EventRpcResult {
-					resBytes, _ := json.Marshal(resEnv)
-					p.SendBytes(resBytes)
-				}
-			}()
+			if env.ID == "" {
+				return
+			}
+			tm := time.NewTimer(2 * time.Second)
+			defer tm.Stop()
+			select {
+			case p.browserCh <- env:
+			case <-p.done:
+			case <-tm.C:
+				p.sendRPCBusyError(env.ID)
+			}
 			return
 		}
 	}
-	if isBrowserAsyncRPC(env.Method) {
-		go func() {
-			resEnv := srv.executeRelayPeerRPC(p, env)
-			if env.ID != "" || resEnv.Type != proto.EventRpcResult {
-				resBytes, _ := json.Marshal(resEnv)
-				p.SendBytes(resBytes)
-			}
-		}()
-		return
-	}
-	if isAsyncLongRPC(env.Method) {
+	if isBrowserAsyncRPC(env.Method) || isAsyncLongRPC(env.Method) {
 		go func() {
 			if p.asyncSem != nil {
 				select {
@@ -2348,13 +2376,32 @@ func (p *relayPeerSubscriber) enqueueRPC(srv *Server, env proto.RpcEnvelope) {
 	case p.rpcCh <- env:
 	case <-p.done:
 	default:
-		go func() {
-			resEnv := srv.executeRelayPeerRPC(p, env)
-			if env.ID != "" || resEnv.Type != proto.EventRpcResult {
-				resBytes, _ := json.Marshal(resEnv)
-				p.SendBytes(resBytes)
-			}
-		}()
+		if env.ID == "" {
+			return
+		}
+		tm := time.NewTimer(2 * time.Second)
+		defer tm.Stop()
+		select {
+		case p.rpcCh <- env:
+		case <-p.done:
+		case <-tm.C:
+			p.sendRPCBusyError(env.ID)
+		}
+	}
+}
+
+func (p *relayPeerSubscriber) sendRPCBusyError(reqID string) {
+	if reqID == "" {
+		return
+	}
+	okFalse := false
+	if resBytes, err := json.Marshal(proto.RpcEnvelope{
+		ID:    reqID,
+		Type:  proto.EventRpcResult,
+		OK:    &okFalse,
+		Error: "rpc queue busy",
+	}); err == nil {
+		p.SendBytes(resBytes)
 	}
 }
 
@@ -2606,17 +2653,125 @@ func (s *Server) StartRelayClient(ctx context.Context, relayAddr, relayPath stri
 				var cliPub [32]byte
 				copy(cliPub[:], pkt[:32])
 				peer := peers[ctrl.TargetID]
-				if peer == nil || peer.isClosed() || peer.pubKey != cliPub || peer.nkV2 != isV2 {
+				var env proto.RpcEnvelope
+				if peer != nil && !peer.isClosed() && peer.pubKey == cliPub && peer.nkV2 == isV2 {
+					var plain []byte
+					var oErr error
+					if isV2 {
+						plain, oErr = crypto.OpenCounterFrame(peer.c2sKey[:], crypto.DirClientToServer, &peer.recvWin, pkt[32:])
+					} else {
+						plain, oErr = crypto.OpenChaCha20Poly1305(peer.shared[:], nil, pkt[32:])
+					}
+					if oErr != nil {
+						continue
+					}
+					if !s.claimRelayPacketDigest(sha256.Sum256(pkt)) {
+						continue
+					}
+					if json.Unmarshal(plain, &env) != nil {
+						continue
+					}
+				} else {
+					cliPubB64 := base64.StdEncoding.EncodeToString(pkt[:32])
+					var candC2S, candS2C, candShared [32]byte
+					var candRecvWin crypto.ReplayWindow
+					var candSafety string
+					var plain []byte
+					var oErr error
+					if isV2 {
+						c2s, s2c, fp, _, kErr := crypto.DeriveDirectionalSessionAsHost(s.privKey, cliPubB64, info.ServerID)
+						if kErr != nil {
+							continue
+						}
+						candC2S, candS2C = c2s, s2c
+						candSafety = crypto.FormatSafetyCode(fp)
+						plain, oErr = crypto.OpenCounterFrame(candC2S[:], crypto.DirClientToServer, &candRecvWin, pkt[32:])
+					} else {
+						derived, kErr := crypto.DeriveSharedKey(s.privKey, cliPubB64, info.ServerID)
+						if kErr != nil {
+							continue
+						}
+						candShared = derived
+						candSafety = s.computeSafetyFingerprint(cliPubB64, info.ServerID)
+						plain, oErr = crypto.OpenChaCha20Poly1305(candShared[:], nil, pkt[32:])
+					}
+					if oErr != nil {
+						// Forged or corrupted packet header: do NOT close an existing peer or allocate goroutines.
+						continue
+					}
+					if json.Unmarshal(plain, &env) != nil {
+						continue
+					}
+					_, pubAuth := s.Store.VerifyDeviceByPubKey(cliPubB64)
+					isPreAuth := env.Method == "pair.auth" || env.Method == "pair.exchange" || env.Method == "pair.status" || env.Method == "ping"
+					// Never let an unapproved key tear down an active authorized peer on the same targetID.
+					if peer != nil && !peer.isClosed() && peer.authorized.Load() && !pubAuth {
+						continue
+					}
+					if !pubAuth && !isPreAuth {
+						// Reject unauthenticated non-pairing RPCs statelessly (zero goroutines / zero peer map allocation)
+						// while still delivering an encrypted "unauthorized" reply when this targetID has no active peer.
+						if (peer == nil || peer.isClosed()) && env.ID != "" && s.claimRelayPacketDigest(sha256.Sum256(pkt)) {
+							okFalse := false
+							unauthPlain, mErr := json.Marshal(proto.RpcEnvelope{
+								ID:    env.ID,
+								Type:  proto.EventRpcResult,
+								OK:    &okFalse,
+								Error: "unauthorized: pair or approve device first",
+							})
+							if mErr == nil {
+								if isV2 {
+									seq := s.nextRelayS2CSeq(candS2C)
+									if sealed, sErr := crypto.SealCounterFrameAppend(nil, candS2C[:], crypto.DirServerToClient, seq, unauthPlain); sErr == nil {
+										_ = writeRelayMsg("relay.msg2", ctrl.TargetID, sealed)
+									}
+								} else if sealed, sErr := crypto.SealWithRandomNonce(candShared[:], nil, unauthPlain); sErr == nil {
+									_ = writeRelayMsg("relay.msg", ctrl.TargetID, sealed)
+								}
+							}
+						}
+						continue
+					}
+					if peer == nil && len(peers) >= 64 {
+						evicted := false
+						for tid, existingPeer := range peers {
+							if existingPeer == nil || existingPeer.isClosed() {
+								delete(peers, tid)
+								evicted = true
+								break
+							}
+						}
+						if !evicted {
+							for tid, existingPeer := range peers {
+								if !existingPeer.authorized.Load() {
+									existingPeer.close(s)
+									delete(peers, tid)
+									evicted = true
+									break
+								}
+							}
+						}
+						if !evicted && !pubAuth {
+							continue
+						}
+					}
+					if !s.claimRelayPacketDigest(sha256.Sum256(pkt)) {
+						continue
+					}
 					if peer != nil {
 						peer.close(s)
 					}
-					cliPubB64 := base64.StdEncoding.EncodeToString(pkt[:32])
 					peer = &relayPeerSubscriber{
 						targetID:         ctrl.TargetID,
 						srv:              s,
 						pubKey:           cliPub,
 						cliPubB64:        cliPubB64,
 						nkV2:             isV2,
+						c2sKey:           candC2S,
+						s2cKey:           candS2C,
+						shared:           candShared,
+						recvWin:          candRecvWin,
+						safetyCode:       candSafety,
 						resyncCh:         make(chan struct{}, 1),
 						writeFn:          writeRelayMsg,
 						send:             make(chan []byte, 512),
@@ -2626,46 +2781,9 @@ func (s *Server) StartRelayClient(ctx context.Context, relayAddr, relayPath stri
 						asyncSem:         make(chan struct{}, 8),
 						done:             make(chan struct{}),
 					}
-					if isV2 {
-						c2s, s2c, fp, _, kErr := crypto.DeriveDirectionalSessionAsHost(s.privKey, cliPubB64, info.ServerID)
-						if kErr != nil {
-							continue
-						}
-						peer.c2sKey = c2s
-						peer.s2cKey = s2c
-						peer.safetyCode = crypto.FormatSafetyCode(fp)
-					} else {
-						derived, kErr := crypto.DeriveSharedKey(s.privKey, cliPubB64, info.ServerID)
-						if kErr != nil {
-							continue
-						}
-						peer.shared = derived
-						peer.safetyCode = s.computeSafetyFingerprint(cliPubB64, info.ServerID)
-					}
-
 					peers[ctrl.TargetID] = peer
 					s.registerRelayPeer(peer)
 					go peer.run(s)
-				}
-
-				var plain []byte
-				var oErr error
-				if isV2 {
-					plain, oErr = crypto.OpenCounterFrame(peer.c2sKey[:], crypto.DirClientToServer, &peer.recvWin, pkt[32:])
-				} else {
-					plain, oErr = crypto.OpenChaCha20Poly1305(peer.shared[:], nil, pkt[32:])
-				}
-				if oErr != nil {
-					continue
-				}
-				// Cross-session & cross-targetID packet replay defense: even if an untrusted Relay
-				// replays a captured AEAD frame under a fresh targetID, its digest has already been claimed.
-				if !s.claimRelayPacketDigest(sha256.Sum256(pkt)) {
-					continue
-				}
-				var env proto.RpcEnvelope
-				if json.Unmarshal(plain, &env) != nil {
-					continue
 				}
 				// Authorization: only after AEAD succeeds (proving private-key possession) and
 				// excluding pair.status (which consumes ApprovalAckCodes itself on token handoff).
@@ -2716,9 +2834,13 @@ func (s *Server) executeRelayPeerRPC(p *relayPeerSubscriber, env proto.RpcEnvelo
 		if !tokenOK {
 			s.notePairFailure(rlKey)
 		}
-		dev, tok, approved := s.Store.RegisterOrRequestDevice(
+		// Relay AEAD has already cryptographically proved possession of p.cliPubB64's private key:
+		// RegisterOrRequestDeviceAuthenticated isolates any mismatched/empty-pubkey existing slot while
+		// allowing the same verified public key to retrieve its token once approved on the host.
+		dev, tok, approved := s.Store.RegisterOrRequestDeviceAuthenticated(
 			req.DeviceID, req.DeviceName, req.Platform, req.OSKind,
 			p.cliPubB64, p.safetyCode, "RELAY", "relay",
+			tokenOK, true,
 		)
 		info := s.Store.HostInfo()
 		if !approved {
@@ -2925,12 +3047,30 @@ func (s *Server) handleE2EEUpgradeSync(cl *wsClient, env proto.RpcEnvelope) {
 		BinaryEnvelopes bool   `json:"binaryEnvelopes"`
 	}
 	if json.Unmarshal(env.Params, &p) == nil && p.ClientPubKey != "" {
+		cl.e2eeMu.RLock()
+		alreadyE2EE := cl.hasE2EE
+		alreadyNKv2 := cl.nkV2
+		cl.e2eeMu.RUnlock()
+		if alreadyE2EE && alreadyNKv2 {
+			if !strings.EqualFold(strings.TrimSpace(p.Protocol), "nk-v2") {
+				okFalse := false
+				resp, _ := json.Marshal(proto.RpcEnvelope{
+					ID:    env.ID,
+					Type:  proto.EventRpcResult,
+					OK:    &okFalse,
+					Error: "e2ee downgrade from nk-v2 is forbidden",
+				})
+				cl.SendBytes(resp)
+				return
+			}
+		}
 		info := s.Store.HostInfo()
 		if strings.EqualFold(strings.TrimSpace(p.Protocol), "nk-v2") {
 			clientNonce := strings.TrimSpace(p.ClientNonce)
 			serverNonce := ""
 			var c2s, s2c [32]byte
 			var safetyCode uint32
+			var initSendSeq uint64
 			var err error
 			if clientNonce != "" {
 				serverNonce, err = crypto.GenerateRandomNonceB64(32)
@@ -2939,6 +3079,11 @@ func (s *Server) handleE2EEUpgradeSync(cl *wsClient, env proto.RpcEnvelope) {
 				}
 			} else {
 				c2s, s2c, safetyCode, _, err = crypto.DeriveDirectionalSessionAsHost(s.privKey, p.ClientPubKey, info.ServerID)
+				if err == nil {
+					if firstSeq := s.nextRelayS2CSeq(s2c); firstSeq > 0 {
+						initSendSeq = firstSeq - 1
+					}
+				}
 			}
 			if err == nil {
 				ok := true
@@ -2964,7 +3109,7 @@ func (s *Server) handleE2EEUpgradeSync(cl *wsClient, env proto.RpcEnvelope) {
 				})
 				// Enqueue the reply + in-band rekey atomically as a single wsOutMsg so writeLoop
 				// seals and sends the reply under the PRIOR cipher state, then immediately switches
-				// to the new session keys and resets wSendSeq=0 with zero interleaving possible.
+				// to the new session keys and resets wSendSeq with zero interleaving possible.
 				cl.enqueueOut(wsOutMsg{
 					raw: resp,
 					rekeyAfter: &wsRekeySpec{
@@ -2973,6 +3118,7 @@ func (s *Server) handleE2EEUpgradeSync(cl *wsClient, env proto.RpcEnvelope) {
 						binaryFrames:    p.BinaryFrames,
 						binaryEnvelopes: p.BinaryEnvelopes,
 						s2cKey:          s2c,
+						initSendSeq:     initSendSeq,
 					},
 				}, true)
 				cl.e2eeMu.Lock()
@@ -3047,19 +3193,23 @@ func (s *Server) dispatchRPC(cl *wsClient, env proto.RpcEnvelope) {
 	callerKey := cl.getCallerID()
 	if cl.requireAuth && cl.getDeviceID() == "" && cl.remoteRateKey != "" {
 		callerKey = cl.remoteRateKey
-		if env.Method == "pair.exchange" {
-			if pendPub, _ := cl.getPendingPubKey(); pendPub != "" {
-				var rawMap map[string]any
-				if json.Unmarshal(env.Params, &rawMap) == nil {
-					if rawMap == nil {
-						rawMap = map[string]any{}
-					}
-					if cp, _ := rawMap["clientPubKey"].(string); strings.TrimSpace(cp) == "" {
-						rawMap["clientPubKey"] = pendPub
-						env.Params = mustJSON(rawMap)
-					}
-				}
+	}
+	if env.Method == "pair.exchange" {
+		pendPub, _ := cl.getPendingPubKey()
+		var rawMap map[string]any
+		if json.Unmarshal(env.Params, &rawMap) == nil {
+			if rawMap == nil {
+				rawMap = map[string]any{}
 			}
+			if pendPub != "" {
+				if cp, _ := rawMap["clientPubKey"].(string); strings.TrimSpace(cp) == "" {
+					rawMap["clientPubKey"] = pendPub
+				}
+				rawMap["_wsHandshakedPub"] = pendPub
+			} else {
+				delete(rawMap, "_wsHandshakedPub")
+			}
+			env.Params = mustJSON(rawMap)
 		}
 	}
 	resEnv := s.executeSyncRPCForClient(callerKey, cl.streamSubID(), func(devID string) {
@@ -3400,12 +3550,13 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		// Composer drafts are strictly local per-device UI state; never store or echo stale drafts.
 		sess.DraftText = ""
 		store.SanitizeSessionReplayDuplicates(&sess)
-		if prev := s.chatForMutation(sess.ID, false); prev != nil && prev.IsRunning &&
-			(sess.IsArchived || (sess.MessageSeq == prev.MessageSeq && (sess.IsLocked || !strPtrEqual(sess.ProjectID, prev.ProjectID)))) {
-			s.Engine.StopChat(sess.ID)
-			// Stopping advances the message version. Preserve the requested project move.
-			if sess.MessageSeq == prev.MessageSeq {
-				sess.MessageSeq++
+		stoppedByUpsert := false
+		freshBeforeStop := false
+		if prev := s.chatForMutation(sess.ID, false); prev != nil {
+			freshBeforeStop = sess.MessageSeq == prev.MessageSeq
+			if prev.IsRunning && (sess.IsArchived || (freshBeforeStop && (sess.IsLocked || !strPtrEqual(sess.ProjectID, prev.ProjectID)))) {
+				s.Engine.StopChat(sess.ID)
+				stoppedByUpsert = true
 				sess.Messages = nil
 			}
 		}
@@ -3415,7 +3566,7 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 					existing := d.Sessions[i]
 					// Only the daemon advances messageSeq. Even a larger version can be
 					// stale (older clients counted streamed chunks as durable revisions).
-					stale := sess.MessageSeq != existing.MessageSeq
+					stale := sess.MessageSeq != existing.MessageSeq && !(stoppedByUpsert && freshBeforeStop && !existing.IsRunning)
 					sess.MessageSeq = existing.MessageSeq
 					sess.IsRunning = existing.IsRunning
 					sess.ActiveMessageID = existing.ActiveMessageID
@@ -5461,6 +5612,22 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		}
 		return reply(map[string]any{"ok": true, "output": out}, "")
 
+	case "git.push":
+		var p struct {
+			ProjectID string `json:"projectId"`
+			Workdir   string `json:"workdir"`
+		}
+		_ = json.Unmarshal(env.Params, &p)
+		dir := s.resolveProjectWorkdirParam(p.ProjectID, p.Workdir)
+		out, err := gitops.PushCurrentBranch(ctx, dir)
+		if err != nil {
+			return reply(map[string]any{"output": out}, err.Error())
+		}
+		if p.ProjectID != "" {
+			s.Engine.RefreshProjectDiffs(p.ProjectID)
+		}
+		return reply(map[string]any{"ok": true, "output": out}, "")
+
 	case "git.pr.list", "git.prs":
 		var p struct {
 			ProjectID string `json:"projectId"`
@@ -5656,6 +5823,9 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		ttl := store.OfferTTL
 		if p.TTLSec > 0 {
 			ttl = time.Duration(p.TTLSec) * time.Second
+			if ttl > store.OfferTTL {
+				ttl = store.OfferTTL
+			}
 		}
 		offer, uri := s.Store.BuildPairingOffer(ttl)
 		info := s.Store.HostInfo()
@@ -5678,13 +5848,14 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			return reply(nil, "尝试过于频繁，请稍后再试")
 		}
 		var p struct {
-			OfferToken   string `json:"offerToken"`
-			ClientPubKey string `json:"clientPubKey"`
-			DeviceName   string `json:"deviceName"`
-			Platform     string `json:"platform"`
-			OSKind       string `json:"osKind"`
-			DeviceID     string `json:"deviceId"`
-			Transport    string `json:"transport"`
+			OfferToken      string `json:"offerToken"`
+			ClientPubKey    string `json:"clientPubKey"`
+			DeviceName      string `json:"deviceName"`
+			Platform        string `json:"platform"`
+			OSKind          string `json:"osKind"`
+			DeviceID        string `json:"deviceId"`
+			Transport       string `json:"transport"`
+			WSHandshakedPub string `json:"_wsHandshakedPub"`
 		}
 		_ = json.Unmarshal(env.Params, &p)
 		offerTok := strings.TrimSpace(p.OfferToken)
@@ -5695,6 +5866,8 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 		}
 		info := s.Store.HostInfo()
 		safetyFP := s.computeSafetyFingerprint(p.ClientPubKey, info.ServerID)
+		pubKeyProven := strings.TrimSpace(p.WSHandshakedPub) != "" &&
+			strings.TrimSpace(p.ClientPubKey) == strings.TrimSpace(p.WSHandshakedPub)
 		var dev proto.PairedDevice
 		var tok string
 		var approved bool
@@ -5702,9 +5875,10 @@ func (s *Server) executeSyncRPCForClient(callerID, streamSubID string, onDeviceA
 			if !offerOK {
 				s.notePairFailure(rlKey)
 			}
-			dev, tok, approved = s.Store.RegisterOrRequestDevice(
+			dev, tok, approved = s.Store.RegisterOrRequestDeviceAuthenticated(
 				p.DeviceID, p.DeviceName, p.Platform, p.OSKind,
 				p.ClientPubKey, safetyFP, p.Transport, "",
+				offerOK, pubKeyProven,
 			)
 		} else {
 			s.notePairFailure(rlKey)

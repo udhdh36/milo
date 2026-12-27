@@ -161,6 +161,7 @@ func (e *Engine) BuildBotToolSpecs(tctx BotToolContext) ([]providers.CustomToolS
 			add(providers.CustomToolSpec{
 				Name:        "memory_upsert",
 				Description: "Add or update a high-value long-term memory bullet in your MEMORY.md (preferences, decisions, lessons).",
+				IsMutating:  true,
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -174,6 +175,7 @@ func (e *Engine) BuildBotToolSpecs(tctx BotToolContext) ([]providers.CustomToolS
 			add(providers.CustomToolSpec{
 				Name:        "memory_forget",
 				Description: "Delete outdated or incorrect memories matching query from both MEMORY.md and L2 archive.",
+				IsMutating:  true,
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -185,6 +187,7 @@ func (e *Engine) BuildBotToolSpecs(tctx BotToolContext) ([]providers.CustomToolS
 			add(providers.CustomToolSpec{
 				Name:        "user_profile_update",
 				Description: "Update the cross-bot shared user profile (~/.milo/USER.md) when user states a global preference, tech stack, or rule.",
+				IsMutating:  true,
 				Parameters: map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -857,6 +860,9 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 		if !allowWrite {
 			return makeStep("更新长期记忆", "", fmt.Errorf("只读模式禁止修改长期记忆"))
 		}
+		if err := requireMCPApproval("更新长期记忆 MEMORY.md", "修改文件"); err != nil {
+			return makeStep("更新长期记忆", "", err)
+		}
 		content := strArg("content")
 		if content == "" {
 			return makeStep("更新长期记忆", "", fmt.Errorf("content 不能为空"))
@@ -880,6 +886,9 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 		if !allowWrite {
 			return makeStep("清理长期记忆", "", fmt.Errorf("只读模式禁止清理长期记忆"))
 		}
+		if err := requireMCPApproval("清理长期记忆 MEMORY.md", "修改文件"); err != nil {
+			return makeStep("清理长期记忆", "", err)
+		}
 		q := strArg("query")
 		if q == "" {
 			return makeStep("清理长期记忆", "", fmt.Errorf("query 不能为空"))
@@ -893,6 +902,9 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 	case "user_profile_update":
 		if !allowWrite {
 			return makeStep("更新全局用户画像", "", fmt.Errorf("只读模式禁止修改全局用户画像"))
+		}
+		if err := requireMCPApproval("更新全局用户画像 USER.md", "修改文件"); err != nil {
+			return makeStep("更新全局用户画像", "", err)
 		}
 		act := strArg("action")
 		if act == "" {
@@ -1525,7 +1537,13 @@ func (e *Engine) ExecuteBotTool(ctx context.Context, tctx BotToolContext, name, 
 			}
 			return makeStep("列出外部 MCP 工具", "", fmt.Errorf("未发现名为 %q 的外部 MCP 服务器", target))
 		}
-		b, _ := json.MarshalIndent(servers, "", "  ")
+		redacted := cloneExternalMCPServers(servers)
+		for i := range redacted {
+			for k := range redacted[i].Env {
+				redacted[i].Env[k] = "***"
+			}
+		}
+		b, _ := json.MarshalIndent(redacted, "", "  ")
 		return makeStep("发现外部 MCP 服务器", string(b), nil)
 
 	case "external_mcp_call":
@@ -1800,6 +1818,23 @@ func (e *Engine) externalMCPServersIfEnabled(plugins []proto.PluginItem) []provi
 		return nil
 	}
 	return DiscoverExternalMCPServers(e.store.DataDir())
+}
+
+// externalMCPServersForPerm gates external stdio MCP server process attachment to CLI turns:
+// strictly disallowed in READ_ONLY and AUTO_EDIT (per REVIEW_FIXES.md command execution ban),
+// and disallowed in unattended background turns unless FULL_ACCESS.
+func (e *Engine) externalMCPServersForPerm(plugins []proto.PluginItem, perm string, interactive bool) []providers.ExternalMCPServer {
+	switch normalizeBotPermission(perm) {
+	case "FULL_ACCESS":
+		return e.externalMCPServersIfEnabled(plugins)
+	case "APPROVAL":
+		if interactive {
+			return e.externalMCPServersIfEnabled(plugins)
+		}
+		return nil
+	default:
+		return nil
+	}
 }
 
 type externalMCPFileStat struct {

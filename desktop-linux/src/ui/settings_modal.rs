@@ -11,12 +11,12 @@ use gtk4::pango;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, DrawingArea, Entry, EventControllerKey, HeaderBar, Label,
-    Orientation, PasswordEntry, Popover, Scale, ScrolledWindow, Switch, UriLauncher, Window,
+    Orientation, PasswordEntry, Popover, Scale, ScrolledWindow, Switch, Window,
 };
 use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 #[derive(Default)]
@@ -1449,16 +1449,52 @@ fn build_hosts_settings(
                 sw_btn.add_css_class("milo-pill-btn");
                 let c_sw = ctrl.clone();
                 let rm_sw = refresh_modal.clone();
+                let h_sid = h_item
+                    .server_id
+                    .clone()
+                    .unwrap_or_else(|| h_item.id.clone());
+                let h_name = h_item.name.clone();
                 sw_btn.connect_clicked(move |_| {
-                    {
+                    let (tok, pk) = {
                         let mut st = c_sw.state.borrow_mut();
-                        st.prefs.daemon_ws_url = ep.clone();
-                        st.save_prefs();
-                    }
+                        if st.prefs.daemon_ws_url != ep {
+                            st.reset_transient_state_for_host_switch();
+                        }
+                        let is_local = crate::daemon::is_supervised_local_url(
+                            &ep,
+                            crate::daemon::DEFAULT_SUPERVISED_PORT,
+                        );
+                        if is_local {
+                            st.prefs.daemon_ws_url = ep.clone();
+                            st.prefs.remote_device_token = None;
+                            st.prefs.remote_host_pub_key = None;
+                            st.prefs.remote_host_name = None;
+                            st.save_prefs();
+                            (None, None)
+                        } else {
+                            let saved = st
+                                .find_saved_remote_host(Some(&h_sid), Some(&ep))
+                                .cloned();
+                            let next_tok = saved
+                                .as_ref()
+                                .and_then(|r| r.device_token.clone())
+                                .or_else(|| st.prefs.remote_device_token.clone());
+                            let next_pk = saved
+                                .as_ref()
+                                .and_then(|r| r.host_pub_key.clone())
+                                .or_else(|| st.prefs.remote_host_pub_key.clone());
+                            st.prefs.daemon_ws_url = ep.clone();
+                            st.prefs.remote_device_token = next_tok.clone();
+                            st.prefs.remote_host_pub_key = next_pk.clone();
+                            st.prefs.remote_host_name = Some(h_name.clone());
+                            st.save_prefs();
+                            (next_tok, next_pk)
+                        }
+                    };
                     c_sw.daemon.reconnect(ConnectionConfig {
                         ws_url: ep.clone(),
-                        device_token: c_sw.state.borrow().prefs.remote_device_token.clone(),
-                        pinned_host_pub_key: c_sw.state.borrow().prefs.remote_host_pub_key.clone(),
+                        device_token: tok,
+                        pinned_host_pub_key: pk,
                     });
                     rm_sw();
                 });
@@ -1732,15 +1768,18 @@ fn build_hosts_settings(
                                             "内置 Tailscale：待浏览器授权",
                                             "Built-in Tailscale: Waiting for browser sign-in",
                                         ));
-                                        UriLauncher::new(&st.auth_url).launch(
-                                            None::<&Window>,
-                                            None::<&gtk4::gio::Cancellable>,
-                                            |_| {},
-                                        );
-                                        c_done.show_toast(t(
-                                            "已打开浏览器授权页",
-                                            "Opened browser authorization page",
-                                        ));
+                                        if crate::ui::is_valid_http_https_url(&st.auth_url) {
+                                            c_done.open_external_uri(&st.auth_url);
+                                            c_done.show_toast(t(
+                                                "已打开浏览器授权页",
+                                                "Opened browser authorization page",
+                                            ));
+                                        } else {
+                                            c_done.show_toast(t(
+                                                "已拦截非安全外部链接协议",
+                                                "Blocked unsafe external link protocol",
+                                            ));
+                                        }
                                     }
                                 }
                             }
@@ -1859,10 +1898,19 @@ fn build_hosts_settings(
                             if let Some(tok) = ex.device_token.filter(|s| !s.is_empty()) {
                                 {
                                     let mut st = c2.state.borrow_mut();
+                                    st.reset_transient_state_for_host_switch();
                                     st.prefs.daemon_ws_url = ws_url.clone();
                                     st.prefs.remote_device_token = Some(tok.clone());
                                     st.prefs.remote_host_pub_key = pinned_pk.clone();
                                     st.prefs.remote_host_name = ex.host_name.clone();
+                                    st.remember_remote_host(
+                                        ex.server_id.as_deref(),
+                                        ex.host_name.as_deref(),
+                                        None,
+                                        &ws_url,
+                                        Some(&tok),
+                                        pinned_pk.as_deref(),
+                                    );
                                     st.save_prefs();
                                 }
                                 c2.daemon.reconnect(ConnectionConfig {
@@ -1915,6 +1963,7 @@ fn build_hosts_settings(
             local_btn.connect_clicked(move |_| {
                 {
                     let mut st = c_loc.state.borrow_mut();
+                    st.reset_transient_state_for_host_switch();
                     st.prefs.daemon_ws_url = "ws://127.0.0.1:8787/ws".into();
                     st.prefs.remote_device_token = None;
                     st.prefs.remote_host_pub_key = None;
@@ -2725,13 +2774,19 @@ fn build_subscriptions_settings(
                                     .and_then(|x| x.as_str())
                                     .filter(|s| !s.is_empty())
                                 {
-                                    let url_owned = u.to_string();
-                                    if let Some(pw) = w2.upgrade() {
+                                    let url_owned = u.trim().to_string();
+                                    if !crate::ui::is_valid_http_https_url(&url_owned) {
+                                        c2.show_toast(t(
+                                            "已拦截非安全外部链接协议",
+                                            "Blocked unsafe external link protocol",
+                                        ));
+                                    } else if let Some(pw) = w2.upgrade() {
                                         let title = if is_english() {
                                             format!("{pn2} Sign In")
                                         } else {
                                             format!("{pn2} 账户登录")
                                         };
+                                        let c_open = c2.clone();
                                         open_settings_confirm_dialog(
                                             &pw,
                                             &title,
@@ -2742,11 +2797,7 @@ fn build_subscriptions_settings(
                                             t("打开登录页", "Open Link"),
                                             false,
                                             move || {
-                                                UriLauncher::new(&url_owned).launch(
-                                                    None::<&Window>,
-                                                    None::<&gtk4::gio::Cancellable>,
-                                                    |_| {},
-                                                );
+                                                c_open.open_external_uri(&url_owned);
                                             },
                                         );
                                     }
@@ -3995,20 +4046,100 @@ fn build_default_permission_settings(
 // Level-2: DATA_STORAGE -> Level-3: ARCHIVED_SESSIONS -> Level-4: Confirm Delete
 // ============================================================================
 
-fn compute_dir_bytes(path: &Path) -> u64 {
+pub(crate) const MAX_CACHE_SCAN_DEPTH: usize = 16;
+
+pub(crate) fn compute_dir_bytes(path: &Path) -> u64 {
+    compute_dir_bytes_at_depth(path, 0)
+}
+
+fn compute_dir_bytes_at_depth(path: &Path, depth: usize) -> u64 {
+    if depth > MAX_CACHE_SCAN_DEPTH {
+        return 0;
+    }
+    let Ok(root_meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            total = total.saturating_add(compute_dir_bytes(&p));
-        } else if let Ok(meta) = entry.metadata() {
-            total = total.saturating_add(meta.len());
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            if depth < MAX_CACHE_SCAN_DEPTH {
+                total = total.saturating_add(compute_dir_bytes_at_depth(&entry.path(), depth + 1));
+            }
+        } else if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
         }
     }
     total
+}
+
+pub(crate) fn collect_local_cache_dirs(cache_base: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for app_folder in ["milo", "milo-desktop"] {
+        let parent = cache_base.join(app_folder);
+        for sub in ["attachments", "pasted", "pasted_media", "bot_pasted"] {
+            dirs.push(parent.join(sub));
+        }
+    }
+    dirs
+}
+
+pub(crate) fn compute_cache_dirs_bytes(dirs: &[PathBuf]) -> u64 {
+    let mut total = 0u64;
+    for d in dirs {
+        total = total.saturating_add(compute_dir_bytes(d));
+    }
+    total
+}
+
+pub(crate) fn clear_cache_dirs_safely(dirs: &[PathBuf]) -> bool {
+    let mut cleared = false;
+    for dir in dirs {
+        // Safety invariant: NEVER touch daemon's permanent ~/.milo/uploads store or follow symlinks.
+        let dir_str = dir.to_string_lossy();
+        if dir_str.ends_with("/.milo/uploads") || dir_str.contains("/.milo/uploads/") {
+            continue;
+        }
+        let Ok(root_meta) = std::fs::symlink_metadata(dir) else {
+            continue;
+        };
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let p = entry.path();
+            let ok = if ft.is_symlink() || ft.is_file() {
+                std::fs::remove_file(&p).is_ok()
+            } else if ft.is_dir() {
+                std::fs::remove_dir_all(&p).is_ok()
+            } else {
+                false
+            };
+            if ok {
+                cleared = true;
+            }
+        }
+    }
+    cleared
 }
 
 fn format_cache_bytes(bytes: u64) -> String {
@@ -4044,9 +4175,12 @@ fn build_data_storage_settings(
     refresh_modal: Rc<dyn Fn()>,
 ) {
     let archive_count = archived_top_level_sessions(ctrl).len();
-    let cache_dir = ctrl.attachment_cache_dir();
-    let cache_bytes = compute_dir_bytes(&cache_dir);
-    let cache_label = format_cache_bytes(cache_bytes);
+    let cache_base = dirs::cache_dir().unwrap_or_else(std::env::temp_dir);
+    let mut cache_dirs = collect_local_cache_dirs(&cache_base);
+    let active_att_dir = ctrl.attachment_cache_dir();
+    if !cache_dirs.iter().any(|d| active_att_dir.starts_with(d)) {
+        cache_dirs.push(active_att_dir);
+    }
 
     append_section_title(box_el, t("对话归档", "Archive"));
     let archive_card = make_settings_card();
@@ -4093,39 +4227,49 @@ fn build_data_storage_settings(
     ccol.append(&cl1);
     ccol.append(&cl2);
     crow.append(&ccol);
-    let sz_lbl = Label::new(Some(&cache_label));
+    let sz_lbl = Label::new(Some("…"));
     sz_lbl.add_css_class("milo-muted");
     crow.append(&sz_lbl);
     cache_btn.set_child(Some(&crow));
     {
-        let c = ctrl.clone();
-        let dir = cache_dir.clone();
-        let rm = refresh_modal.clone();
-        cache_btn.connect_clicked(move |_| {
-            // Safety invariant: NEVER touch daemon's permanent ~/.milo/uploads store.
-            let dir_str = dir.to_string_lossy();
-            let mut cleared = false;
-            if !dir_str.ends_with("/.milo/uploads") {
-                if let Ok(entries) = std::fs::read_dir(&dir) {
-                    for entry in entries.flatten() {
-                        let p = entry.path();
-                        let ok = if p.is_dir() {
-                            std::fs::remove_dir_all(&p).is_ok()
-                        } else {
-                            std::fs::remove_file(&p).is_ok()
-                        };
-                        if ok {
-                            cleared = true;
-                        }
-                    }
+        let dirs_scan = cache_dirs.clone();
+        let sz_weak = sz_lbl.downgrade();
+        let rx = ctrl
+            .daemon
+            .spawn_blocking_io(move || compute_cache_dirs_bytes(&dirs_scan));
+        glib::MainContext::default().spawn_local(async move {
+            if let Ok(bytes) = rx.await {
+                if let Some(lbl) = sz_weak.upgrade() {
+                    lbl.set_text(&format_cache_bytes(bytes));
                 }
             }
-            c.show_toast(if cleared {
-                t("已清理本地缓存", "Local cache cleared")
-            } else {
-                t("暂无可清理缓存", "No cache to clear")
+        });
+    }
+    {
+        let c = ctrl.clone();
+        let dirs_clear = cache_dirs;
+        let rm = refresh_modal.clone();
+        cache_btn.connect_clicked(move |btn| {
+            btn.set_sensitive(false);
+            let btn_weak = btn.downgrade();
+            let c2 = c.clone();
+            let rm2 = rm.clone();
+            let target_dirs = dirs_clear.clone();
+            let rx = c
+                .daemon
+                .spawn_blocking_io(move || clear_cache_dirs_safely(&target_dirs));
+            glib::MainContext::default().spawn_local(async move {
+                let cleared = rx.await.unwrap_or(false);
+                if let Some(b) = btn_weak.upgrade() {
+                    b.set_sensitive(true);
+                }
+                c2.show_toast(if cleared {
+                    t("已清理本地缓存", "Local cache cleared")
+                } else {
+                    t("暂无可清理缓存", "No cache to clear")
+                });
+                rm2();
             });
-            rm();
         });
     }
     cache_card.append(&cache_btn);
@@ -5185,7 +5329,10 @@ pub(crate) fn format_paired_device_transport<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::format_paired_device_transport;
+    use super::{
+        clear_cache_dirs_safely, collect_local_cache_dirs, compute_cache_dirs_bytes,
+        compute_dir_bytes, format_paired_device_transport, MAX_CACHE_SCAN_DEPTH,
+    };
 
     #[test]
     fn appearance_preview_uses_localized_conversation_copy() {
@@ -5204,5 +5351,58 @@ mod tests {
         assert!(ts_v6.contains("Tailscale"));
         let lan = format_paired_device_transport(Some("LAN"), Some("192.168.1.25:50000"));
         assert!(!lan.contains("Tailscale"));
+    }
+
+    #[test]
+    fn test_compute_and_clear_cache_dirs_ignore_symlink_loops_and_cap_depth() {
+        let tmp = std::env::temp_dir().join(format!(
+            "milo_cache_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let outside = tmp.join("outside_protected");
+        std::fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("keep.bin");
+        std::fs::write(&outside_file, vec![0xABu8; 4096]).unwrap();
+
+        let cache_base = tmp.join("cache_root");
+        let milo_att = cache_base.join("milo").join("attachments");
+        let milo_pm = cache_base.join("milo").join("pasted_media");
+        let milo_bp = cache_base.join("milo").join("bot_pasted");
+        let desk_pasted = cache_base.join("milo-desktop").join("pasted");
+        for d in [&milo_att, &milo_pm, &milo_bp, &desk_pasted] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(milo_att.join("a.bin"), vec![1u8; 100]).unwrap();
+        std::fs::write(milo_pm.join("b.bin"), vec![2u8; 250]).unwrap();
+        std::fs::write(milo_bp.join("c.bin"), vec![3u8; 350]).unwrap();
+        std::fs::write(desk_pasted.join("d.bin"), vec![4u8; 300]).unwrap();
+
+        // Self-referential symlink cycle + symlink to external directory MUST NOT loop or count external bytes!
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&milo_att, milo_att.join("cycle_loop")).unwrap();
+            std::os::unix::fs::symlink(&outside, milo_att.join("ext_dir_link")).unwrap();
+            std::os::unix::fs::symlink(&outside_file, milo_pm.join("ext_file_link")).unwrap();
+        }
+
+        // File nested deeper than MAX_CACHE_SCAN_DEPTH (16) is safely ignored
+        let mut deep = milo_att.clone();
+        for i in 0..=(MAX_CACHE_SCAN_DEPTH + 3) {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("too_deep.bin"), vec![9u8; 9999]).unwrap();
+
+        let dirs = collect_local_cache_dirs(&cache_base);
+        let bytes = compute_cache_dirs_bytes(&dirs);
+        assert_eq!(bytes, 100 + 250 + 350 + 300);
+
+        // Clearing removes cache entries and unlinks symlinks WITHOUT deleting external symlink target!
+        assert!(clear_cache_dirs_safely(&dirs));
+        assert_eq!(compute_cache_dirs_bytes(&dirs), 0);
+        assert_eq!(compute_dir_bytes(&outside), 4096);
+        assert!(outside_file.is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

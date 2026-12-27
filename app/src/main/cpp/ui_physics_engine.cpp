@@ -508,7 +508,9 @@ Java_com_nexusai_app_core_NativePhysicsEngine_nativeProgressiveBlurScrim(
     }
     if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888 ||
         info.width == 0 || info.height == 0 ||
-        info.width > 16384 || info.height > 16384) {
+        info.width > 16384 || info.height > 16384 ||
+        static_cast<uint64_t>(info.width) * static_cast<uint64_t>(info.height) > 16777216ULL ||
+        info.stride < info.width * 4U) {
         return JNI_FALSE;
     }
 
@@ -532,8 +534,10 @@ Java_com_nexusai_app_core_NativePhysicsEngine_nativeProgressiveBlurScrim(
     thread_local std::vector<float> buf_r, buf_g, buf_b, tmp_r, tmp_g, tmp_b;
     thread_local std::vector<float> pref_r, pref_g, pref_b, rad_y, weight_y;
 
+    constexpr size_t kLargeScratchFloatCap = 4U * 1024U * 1024U;
     const auto fit_buffer = [](std::vector<float>& vec, size_t target_len) {
-        if (vec.capacity() > 65536 && vec.capacity() > target_len * 4) {
+        if ((vec.capacity() > kLargeScratchFloatCap && target_len <= kLargeScratchFloatCap) ||
+            (vec.capacity() > 65536U && vec.capacity() > target_len * 4U)) {
             std::vector<float>().swap(vec);
         }
         vec.resize(target_len);
@@ -780,12 +784,16 @@ Java_com_nexusai_app_core_NativePhysicsEngine_nativeChaCha20Poly1305Seal(
 ) {
     if (!key32 || !nonce12 || !plaintext) return nullptr;
     if (env->GetArrayLength(key32) != 32 || env->GetArrayLength(nonce12) != 12) return nullptr;
+    constexpr jsize kMaxSealPlaintextBytes = 64 * 1024 * 1024;
+    const jsize aad_len = aad ? env->GetArrayLength(aad) : 0;
+    const jsize pt_len = env->GetArrayLength(plaintext);
+    if (pt_len < 0 || pt_len > kMaxSealPlaintextBytes || aad_len < 0 || aad_len > kMaxSealPlaintextBytes) {
+        return nullptr;
+    }
     uint8_t key[32], nonce[12];
     env->GetByteArrayRegion(key32, 0, 32, reinterpret_cast<jbyte*>(key));
     env->GetByteArrayRegion(nonce12, 0, 12, reinterpret_cast<jbyte*>(nonce));
     try {
-        const jsize aad_len = aad ? env->GetArrayLength(aad) : 0;
-        const jsize pt_len = env->GetArrayLength(plaintext);
         std::vector<uint8_t> aad_buf(static_cast<size_t>(aad_len));
         std::vector<uint8_t> pt_buf(static_cast<size_t>(pt_len));
         if (aad_len > 0) env->GetByteArrayRegion(aad, 0, aad_len, reinterpret_cast<jbyte*>(aad_buf.data()));
@@ -958,10 +966,12 @@ Java_com_nexusai_app_core_NativePhysicsEngine_nativeSessionSealCounter(
 ) {
     if (!key32 || !plaintext || seq == 0) return nullptr;
     if (env->GetArrayLength(key32) != 32) return nullptr;
+    constexpr jsize kMaxSealPlaintextBytes = 64 * 1024 * 1024;
+    const jsize pt_len = env->GetArrayLength(plaintext);
+    if (pt_len < 0 || pt_len > kMaxSealPlaintextBytes) return nullptr;
     uint8_t key[32];
     env->GetByteArrayRegion(key32, 0, 32, reinterpret_cast<jbyte*>(key));
     try {
-        const jsize pt_len = env->GetArrayLength(plaintext);
         std::vector<uint8_t> pt_buf(static_cast<size_t>(pt_len));
         if (pt_len > 0) {
             env->GetByteArrayRegion(plaintext, 0, pt_len, reinterpret_cast<jbyte*>(pt_buf.data()));

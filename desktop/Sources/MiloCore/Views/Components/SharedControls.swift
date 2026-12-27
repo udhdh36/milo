@@ -4665,3 +4665,26 @@ public enum MiloSafeURLRouter {
         }
     }
 }
+
+public enum MiloSafeExternalURL {
+    public static func validatedWebURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "https" || scheme == "http",
+              let host = url.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
+    @MainActor
+    @discardableResult
+    public static func open(_ raw: String) -> Bool {
+        guard let url = validatedWebURL(raw) else { return false }
+        return NSWorkspace.shared.open(url)
+    }
+}
+

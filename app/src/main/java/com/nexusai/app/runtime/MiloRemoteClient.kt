@@ -1017,6 +1017,9 @@ object MiloRemoteClient {
     ): PairExchangeResult {
         val normalizedWs = MiloHostDiscovery.normalizeWSUrl(localWsUrl)
             ?: return PairExchangeResult(ok = false, error = L("无效的 SSH 本地隧道地址", "Invalid SSH local tunnel address"))
+        if (!isLoopbackWsUrl(normalizedWs)) {
+            return PairExchangeResult(ok = false, error = L("SSH 自动认证仅允许本地回环隧道地址", "SSH auto-auth is restricted to local loopback tunnel URLs"))
+        }
         val cleanTok = remoteLocalAuthToken.trim()
         if (cleanTok.isEmpty()) {
             return PairExchangeResult(ok = false, error = L("未读取到宿主机本机令牌", "Could not read host local auth token"))
@@ -1094,6 +1097,13 @@ object MiloRemoteClient {
         transport: TransportKind = MiloHostDiscovery.classifyTransport(normalizedWs),
         timeoutMs: Long = 60_000L,
     ): PairExchangeResult {
+        if (!canUseDirectHttpTransport(normalizedWs)) {
+            return PairExchangeResult(
+                ok = false,
+                error = L("非加密通道禁止明文轮询配对状态", "Cleartext pairing status polling blocked on unencrypted transport"),
+                transport = transport,
+            )
+        }
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             try {
@@ -1388,8 +1398,15 @@ object MiloRemoteClient {
         extraHeaders: Map<String, String> = emptyMap(),
         onPendingApproval: ((hostName: String) -> Unit)? = null,
     ): PairExchangeResult {
-        if (extraHeaders.isEmpty() && !canUseDirectHttpTransport(normalizedWs)) {
-            exchangePairOverEncryptedWs(
+        if (!canUseDirectHttpTransport(normalizedWs)) {
+            if (extraHeaders.isNotEmpty() || normalizedWs.contains("/v1/relay/", ignoreCase = true)) {
+                return PairExchangeResult(
+                    ok = false,
+                    error = L("非受信直连通道禁止 HTTP 配对", "Direct HTTP pairing is blocked on untrusted transport"),
+                    transport = transport,
+                )
+            }
+            return exchangePairOverEncryptedWs(
                 normalizedWs = normalizedWs,
                 offerToken = offerToken,
                 clientPubB64 = clientPubB64,
@@ -1401,7 +1418,11 @@ object MiloRemoteClient {
                 fallbackHostName = fallbackHostName,
                 pollApprovalMs = pollApprovalMs,
                 onPendingApproval = onPendingApproval,
-            )?.let { return it }
+            ) ?: PairExchangeResult(
+                ok = false,
+                error = L("端到端加密配对通道建立失败，已拒绝降级为明文连接", "Failed to establish E2EE pairing channel; cleartext fallback blocked"),
+                transport = transport,
+            )
         }
         val httpBase = MiloHostDiscovery.toHTTPBase(normalizedWs)
         val body = JSONObject().apply {
@@ -1551,23 +1572,26 @@ object MiloRemoteClient {
 
     fun getSavedPairedHosts(): List<PairedHostRecord> {
         synchronized(memPairedHosts) {
-            if (pairedHostsCacheLoaded || appCtx == null) {
+            if (pairedHostsCacheLoaded || (appCtx == null && testRawSecretStore == null)) {
                 return memPairedHosts.toList()
             }
         }
-        val prefs = appCtx?.getSharedPreferences(PAIRED_PREFS, Context.MODE_PRIVATE)
-        val stored = prefs?.getString(KEY_PAIRED_JSON, null)
-        if (stored == null) {
-            synchronized(memPairedHosts) {
-                pairedHostsCacheLoaded = true
-                return memPairedHosts.toList()
+        val raw = when (val outcome = readEncryptedRemotePrefOutcome(KEY_PAIRED_JSON, prefsName = PAIRED_PREFS, useCache = false)) {
+            is SecretReadOutcome.Missing -> {
+                synchronized(memPairedHosts) {
+                    pairedHostsDecryptionFailed = false
+                    pairedHostsCacheLoaded = true
+                    return memPairedHosts.toList()
+                }
             }
-        }
-        val raw = decryptSecretPref(stored) ?: return emptyList()
-        if (!stored.startsWith(ENC_PREF_PREFIX) && raw.isNotBlank()) {
-            encryptSecretPref(raw)?.takeIf { it.startsWith(ENC_PREF_PREFIX) }?.let { enc ->
-                prefs.edit().putString(KEY_PAIRED_JSON, enc).apply()
+            is SecretReadOutcome.DecryptionFailed -> {
+                synchronized(memPairedHosts) {
+                    pairedHostsDecryptionFailed = true
+                    // Do NOT set pairedHostsCacheLoaded = true or wipe memPairedHosts on transient Keystore failure!
+                    return memPairedHosts.toList()
+                }
             }
+            is SecretReadOutcome.Plain -> outcome.value
         }
         val parsed = runCatching {
             val arr = JSONArray(raw)
@@ -1594,6 +1618,7 @@ object MiloRemoteClient {
             }
         }.getOrDefault(emptyList())
         synchronized(memPairedHosts) {
+            pairedHostsDecryptionFailed = false
             memPairedHosts.clear()
             memPairedHosts.addAll(parsed)
             pairedHostsCacheLoaded = true
@@ -1604,12 +1629,20 @@ object MiloRemoteClient {
     fun hasSavedPairedHosts(): Boolean = getSavedPairedHosts().isNotEmpty()
 
     private fun persistPairedHostsList(updated: List<PairedHostRecord>) {
+        val stillDecryptionFailed = pairedHostsDecryptionFailed &&
+            readEncryptedRemotePrefOutcome(KEY_PAIRED_JSON, prefsName = PAIRED_PREFS, useCache = false) is SecretReadOutcome.DecryptionFailed
         synchronized(memPairedHosts) {
             memPairedHosts.clear()
             memPairedHosts.addAll(updated)
-            pairedHostsCacheLoaded = true
+            if (!stillDecryptionFailed) {
+                pairedHostsDecryptionFailed = false
+                pairedHostsCacheLoaded = true
+            }
         }
-        val ctx = appCtx ?: return
+        if (stillDecryptionFailed) {
+            // Never overwrite an unreadable enc:v1: paired-hosts database on disk with a partial in-memory list.
+            return
+        }
         val arr = JSONArray().apply {
             updated.forEach { r ->
                 put(
@@ -1630,11 +1663,7 @@ object MiloRemoteClient {
                 )
             }
         }
-        val encrypted = encryptSecretPref(arr.toString()) ?: return
-        ctx.getSharedPreferences(PAIRED_PREFS, Context.MODE_PRIVATE)
-            .edit()
-            .putString(KEY_PAIRED_JSON, encrypted)
-            .apply()
+        putEncryptedRemotePref(KEY_PAIRED_JSON, arr.toString(), prefsName = PAIRED_PREFS, useCache = false)
     }
 
     internal fun savePairedHost(record: PairedHostRecord) {
@@ -1664,8 +1693,10 @@ object MiloRemoteClient {
         lastWorkingWsByServer.clear()
         decryptedPrefCache.clear()
         cachedIdentityKeyPair = null
+        ephemeralFallbackIdentityKeyPair = null
         synchronized(memPairedHosts) {
             pairedHostsCacheLoaded = false
+            pairedHostsDecryptionFailed = false
         }
     }
 
@@ -1740,6 +1771,20 @@ object MiloRemoteClient {
         val sid = activeServerId?.trim().orEmpty()
         val url = activeWsUrl?.trim().orEmpty()
         if (!connected.get() || !isNKv2Active || sid.isEmpty() || url.isEmpty() || !ws.isOpen) {
+            e2eeKey?.fill(0)
+            e2eeKey = null
+            synchronized(sendCryptoLock) {
+                c2sKey?.fill(0)
+                c2sKey = null
+                isNKv2Active = false
+                isBinaryEnvelopesActive = false
+                sendSeq.set(0L)
+            }
+            s2cKey?.fill(0)
+            s2cKey = null
+            recvReplayWindow = null
+            relayKeyPair?.priv32?.fill(0)
+            relayKeyPair = null
             ws.close()
             socket = null
             return
@@ -1758,6 +1803,14 @@ object MiloRemoteClient {
         val curS2c = s2cKey
         val curWin = recvReplayWindow
         if (curC2s == null || curS2c == null || curWin == null) {
+            curC2s?.fill(0)
+            curS2c?.fill(0)
+            e2eeKey?.fill(0)
+            e2eeKey = null
+            s2cKey = null
+            recvReplayWindow = null
+            relayKeyPair?.priv32?.fill(0)
+            relayKeyPair = null
             ws.close()
             socket = null
             return
@@ -1821,6 +1874,18 @@ object MiloRemoteClient {
 
     internal fun lastAppliedRev(): Long = lastRev.get()
 
+    internal fun standbyHostLastRev(idOrUrl: String): Long {
+        val clean = idOrUrl.trim()
+        if (clean.isEmpty()) return 0L
+        val target = getSavedPairedHosts().firstOrNull {
+            it.id == clean || it.serverId == clean || it.wsUrl == clean
+        }
+        val sid = target?.serverId?.ifBlank { target.id } ?: clean
+        val st = standbySessions[sid] ?: return 0L
+        if (st.closed || !st.socket.isOpen) return 0L
+        return st.lastRev.get()
+    }
+
     /**
      * Attempts a synchronous < 1ms hot-swap to a pre-warmed E2EE standby connection for [idOrUrl].
      * Returns true iff promoted immediately (caller needs zero network wait); false if cold dial is needed.
@@ -1839,6 +1904,7 @@ object MiloRemoteClient {
         // Already active on this exact host and connected -> instant no-op!
         if (connected.get() && activeServerId == targetSid && socket?.isOpen == true) {
             hostSwitchGeneration.incrementAndGet()
+            deferredResyncPending.set(false)
             preferredServerId = targetSid
             val revMismatch = expectedRev != null && expectedRev > 0L && lastRev.get() != expectedRev
             val effectiveRequireFull = requireFullSnapshot || revMismatch
@@ -1879,6 +1945,7 @@ object MiloRemoteClient {
                 clearChunkBuffers()
                 drainAndFailPendingRpcs()
                 LiveBrowserManager.clearAllSessions()
+                deferredResyncPending.set(false)
 
                 synchronized(sendCryptoLock) {
                     c2sKey = st.c2sKey
@@ -2469,6 +2536,7 @@ object MiloRemoteClient {
 
     fun disconnect() {
         hostSwitchGeneration.incrementAndGet()
+        deferredResyncPending.set(false)
         started.set(false)
         synchronized(socketLock) {
             handshaking.set(false)
@@ -2477,14 +2545,17 @@ object MiloRemoteClient {
             activeServerId = null
             activeRttMs = null
             outboundQueue.clear()
-            e2eeKey = null
             synchronized(sendCryptoLock) {
+                e2eeKey?.fill(0)
+                e2eeKey = null
+                c2sKey?.fill(0)
                 c2sKey = null
+                s2cKey?.fill(0)
+                s2cKey = null
                 isNKv2Active = false
                 isBinaryEnvelopesActive = false
                 sendSeq.set(0L)
             }
-            s2cKey = null
             recvReplayWindow = null
             pendingE2EEUpgradeReqId = null
             pendingSocketAuthToken = ""
@@ -2765,22 +2836,33 @@ object MiloRemoteClient {
                 onDirectConnectDone = null
                 stale(false, IllegalStateException("replaced"))
             }
+            val switchingHost = parkExisting ||
+                (expectedServerId.isNotBlank() && activeServerId != null && activeServerId != expectedServerId)
             if (parkExisting) {
                 parkActiveConnectionLocked()
             } else {
                 socket?.close()
                 relayKeyPair?.priv32?.fill(0)
             }
+            deferredResyncPending.set(false)
             clearChunkBuffers()
             drainAndFailPendingRpcs()
-            e2eeKey = null
+            if (switchingHost) {
+                LiveBrowserManager.clearAllSessions()
+            }
             synchronized(sendCryptoLock) {
+                if (!parkExisting) {
+                    e2eeKey?.fill(0)
+                    c2sKey?.fill(0)
+                    s2cKey?.fill(0)
+                }
+                e2eeKey = null
                 c2sKey = null
+                s2cKey = null
                 isNKv2Active = false
                 isBinaryEnvelopesActive = false
                 sendSeq.set(0L)
             }
-            s2cKey = null
             pendingE2EEUpgradeReqId = null
             recvReplayWindow = null
             activeSafetyCode = ""
@@ -3386,14 +3468,17 @@ object MiloRemoteClient {
                                 if (serverId.isNotBlank() && activeServerId != null && activeServerId != serverId) {
                                     lastRev.set(0L)
                                     purgeOutboundQueueForOtherServers(serverId)
+                                    LiveBrowserManager.clearAllSessions()
                                 }
                                 synchronized(sendCryptoLock) {
+                                    c2sKey?.fill(0)
                                     c2sKey = keys.c2sKey
+                                    s2cKey?.fill(0)
+                                    s2cKey = keys.s2cKey
                                     isNKv2Active = true
                                     isBinaryEnvelopesActive = binEnvelopes
                                     sendSeq.set(0L)
                                 }
-                                s2cKey = keys.s2cKey
                                 recvReplayWindow = CounterReplayWindow()
                                 activeE2EEProtocol = "nk-v2"
                                 activeSafetyCode = keys.safetyLabel
@@ -3574,16 +3659,22 @@ object MiloRemoteClient {
                     var derived = false
                     if (rkp != null && serverId.isNotBlank() && hostPubB64.isNotBlank()) {
                         deriveDirectionalSessionKeys(rkp, hostPubB64, serverId)?.let { keys ->
-                            c2sKey = keys.c2sKey
-                            s2cKey = keys.s2cKey
-                            isNKv2Active = true
-                            sendSeq.set(0L)
-                            recvReplayWindow = CounterReplayWindow()
+                            val nextWin = CounterReplayWindow()
+                            synchronized(sendCryptoLock) {
+                                c2sKey?.fill(0)
+                                c2sKey = keys.c2sKey
+                                s2cKey?.fill(0)
+                                s2cKey = keys.s2cKey
+                                isNKv2Active = true
+                                sendSeq.set(0L)
+                                recvReplayWindow = nextWin
+                            }
                             activeE2EEProtocol = "nk-v2"
                             activeSafetyCode = keys.safetyLabel
                             if (serverId.isNotBlank() && activeServerId != null && activeServerId != serverId) {
                                 lastRev.set(0L)
                                 purgeOutboundQueueForOtherServers(serverId)
+                                LiveBrowserManager.clearAllSessions()
                             }
                             activeServerId = serverId
                             derived = true
@@ -3670,13 +3761,16 @@ object MiloRemoteClient {
                 return
             }
             val pkt = runCatching { Base64.getDecoder().decode(e2ee2B64) }.getOrNull()
-            val plain = if (pkt != null) {
-                NativePhysicsEngine.sessionOpenCounter(
-                    s2c,
-                    NativePhysicsEngine.DIR_SERVER_TO_CLIENT,
-                    recvReplayWindow,
-                    pkt,
-                )
+            val win = recvReplayWindow
+            val plain = if (pkt != null && win != null) {
+                synchronized(win) {
+                    NativePhysicsEngine.sessionOpenCounter(
+                        s2c,
+                        NativePhysicsEngine.DIR_SERVER_TO_CLIENT,
+                        win,
+                        pkt,
+                    )
+                }
             } else null
             val env = if (plain != null) runCatching { JSONObject(String(plain, Charsets.UTF_8)) }.getOrNull() else null
             if (env == null) {
@@ -3823,7 +3917,9 @@ object MiloRemoteClient {
                     bubbleId = tp.optString("bubbleId", ""),
                     timestampMs = env.optLong("timestampMs", 0L).takeIf { it > 0L } ?: System.currentTimeMillis(),
                 )
+                val serverId = activeServerId
                 postMain {
+                    if (serverId != activeServerId) return@postMain
                     listener?.onTurnPhaseReceived(event)
                 }
             }
@@ -3837,12 +3933,19 @@ object MiloRemoteClient {
         val prev = lastResyncRequestMs.get()
         if (now - prev < 1200L) {
             // Throttled: never drop the request (a rev gap would otherwise be skipped permanently);
-            // retry once the throttle window has elapsed.
+            // retry once the throttle window has elapsed, scoped strictly to this connection epoch & serverId.
+            val scheduledEpoch = hostSwitchGeneration.get()
+            val scheduledServerId = activeServerId
             if (deferredResyncPending.compareAndSet(false, true)) {
                 val delay = (1200L - (now - prev)).coerceAtLeast(50L)
                 val retry = Runnable {
+                    if (hostSwitchGeneration.get() != scheduledEpoch || activeServerId != scheduledServerId) {
+                        return@Runnable
+                    }
                     deferredResyncPending.set(false)
-                    if (isConnected) requestSnapshotResync()
+                    if (isConnected && hostSwitchGeneration.get() == scheduledEpoch && activeServerId == scheduledServerId) {
+                        requestSnapshotResync()
+                    }
                 }
                 val h = mainHandler
                 if (h != null) h.postDelayed(retry, delay) else thread(isDaemon = true) { Thread.sleep(delay); retry.run() }
@@ -4313,7 +4416,10 @@ object MiloRemoteClient {
         return MiloHostDiscovery.isLoopbackHost(host)
     }
 
-    private fun canUseDirectHttpTransport(wsUrl: String): Boolean {
+    internal fun canUseDirectHttpTransport(wsUrl: String): Boolean {
+        if (wsUrl.contains("/v1/relay/", ignoreCase = true)) {
+            return false
+        }
         val host = runCatching { URL(MiloHostDiscovery.toHTTPBase(wsUrl)).host }.getOrNull().orEmpty()
         if (host.isNotEmpty() && MiloTailscaleManager.shouldRouteThroughBuiltIn(host)) {
             return false
@@ -4331,7 +4437,71 @@ object MiloRemoteClient {
     }
 
     private const val ENC_PREF_PREFIX = "enc:v1:"
+    private const val TEST_ENC_MARKER = "enc:v1:test:"
     private const val KEYSTORE_ALIAS = "milo_prefs_aes_v1"
+
+    internal sealed interface SecretReadOutcome {
+        data object Missing : SecretReadOutcome
+        data class Plain(val value: String) : SecretReadOutcome
+        data object DecryptionFailed : SecretReadOutcome
+    }
+
+    @Volatile private var testRawSecretStore: MutableMap<String, String>? = null
+    @Volatile private var testForceDecryptFail: Boolean = false
+    @Volatile private var testForceEncryptFail: Boolean = false
+    @Volatile private var pairedHostsDecryptionFailed: Boolean = false
+    @Volatile private var ephemeralFallbackIdentityKeyPair: NativeX25519KeyPair? = null
+
+    private fun testStoreKey(prefsName: String, key: String): String =
+        if (prefsName == PREFS_NAME) key else "$prefsName::$key"
+
+    internal fun <T> withTestSecretStoreForTests(
+        initial: Map<String, String> = emptyMap(),
+        forceDecryptFail: Boolean = false,
+        forceEncryptFail: Boolean = false,
+        block: (MutableMap<String, String>) -> T,
+    ): T {
+        val prevStore = testRawSecretStore
+        val prevDecFail = testForceDecryptFail
+        val prevEncFail = testForceEncryptFail
+        val store = LinkedHashMap<String, String>(initial)
+        decryptedPrefCache.clear()
+        cachedIdentityKeyPair = null
+        ephemeralFallbackIdentityKeyPair = null
+        memClientPrivB64 = null
+        memClientPubB64 = null
+        synchronized(memPairedHosts) {
+            memPairedHosts.clear()
+            pairedHostsCacheLoaded = false
+            pairedHostsDecryptionFailed = false
+        }
+        testRawSecretStore = store
+        testForceDecryptFail = forceDecryptFail
+        testForceEncryptFail = forceEncryptFail
+        return try {
+            block(store)
+        } finally {
+            testRawSecretStore = prevStore
+            testForceDecryptFail = prevDecFail
+            testForceEncryptFail = prevEncFail
+            decryptedPrefCache.clear()
+            cachedIdentityKeyPair = null
+            ephemeralFallbackIdentityKeyPair = null
+            memClientPrivB64 = null
+            memClientPubB64 = null
+            synchronized(memPairedHosts) {
+                memPairedHosts.clear()
+                pairedHostsCacheLoaded = false
+                pairedHostsDecryptionFailed = false
+            }
+        }
+    }
+
+    internal fun setTestCipherFaultsForTests(decryptFail: Boolean, encryptFail: Boolean = false) {
+        testForceDecryptFail = decryptFail
+        testForceEncryptFail = encryptFail
+        decryptedPrefCache.clear()
+    }
 
     private fun getOrCreateKeyStoreAesKey(): SecretKey? {
         if (appCtx == null) return null
@@ -4366,7 +4536,11 @@ object MiloRemoteClient {
 
     /** Fail-closed on Android: returns null instead of plaintext if Keystore encryption fails. */
     private fun encryptSecretPref(plain: String): String? {
+        if (testForceEncryptFail) return null
         if (plain.isEmpty()) return ""
+        if (testRawSecretStore != null && appCtx == null) {
+            return TEST_ENC_MARKER + Base64.getEncoder().encodeToString(plain.toByteArray(Charsets.UTF_8))
+        }
         if (appCtx == null) return plain
         val key = getOrCreateKeyStoreAesKey() ?: return null
         return runCatching {
@@ -4384,6 +4558,12 @@ object MiloRemoteClient {
     private fun decryptSecretPref(stored: String?): String? {
         if (stored == null) return null
         if (!stored.startsWith(ENC_PREF_PREFIX)) return stored
+        if (testForceDecryptFail) return null
+        if (stored.startsWith(TEST_ENC_MARKER) && testRawSecretStore != null && appCtx == null) {
+            return runCatching {
+                String(Base64.getDecoder().decode(stored.removePrefix(TEST_ENC_MARKER)), Charsets.UTF_8)
+            }.getOrNull()
+        }
         val key = getOrCreateKeyStoreAesKey() ?: return null
         return runCatching {
             val combined = Base64.getDecoder().decode(stored.removePrefix(ENC_PREF_PREFIX))
@@ -4394,43 +4574,121 @@ object MiloRemoteClient {
         }.getOrNull()
     }
 
-    private fun getEncryptedRemotePref(key: String): String? {
-        if (appCtx == null) return null
-        decryptedPrefCache[key]?.let { cached ->
-            return if (cached == MISSING_PREF_SENTINEL) null else cached
+    internal fun readEncryptedRemotePrefOutcome(
+        key: String,
+        prefsName: String = PREFS_NAME,
+        useCache: Boolean = (prefsName == PREFS_NAME),
+    ): SecretReadOutcome {
+        testRawSecretStore?.let { store ->
+            if (useCache) {
+                decryptedPrefCache[key]?.let { cached ->
+                    return if (cached == MISSING_PREF_SENTINEL) SecretReadOutcome.Missing else SecretReadOutcome.Plain(cached)
+                }
+            }
+            val sk = testStoreKey(prefsName, key)
+            if (!store.containsKey(sk)) {
+                if (useCache) decryptedPrefCache[key] = MISSING_PREF_SENTINEL
+                return SecretReadOutcome.Missing
+            }
+            val stored = store[sk] ?: run {
+                if (useCache) decryptedPrefCache[key] = MISSING_PREF_SENTINEL
+                return SecretReadOutcome.Missing
+            }
+            val plain = decryptSecretPref(stored) ?: return SecretReadOutcome.DecryptionFailed
+            if (useCache) decryptedPrefCache[key] = plain
+            if (!stored.startsWith(ENC_PREF_PREFIX) && plain.isNotBlank()) {
+                encryptSecretPref(plain)?.takeIf { it.startsWith(ENC_PREF_PREFIX) }?.let { enc ->
+                    store[sk] = enc
+                }
+            }
+            return SecretReadOutcome.Plain(plain)
         }
-        val prefs = appCtx?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE) ?: return null
+
+        val ctx = appCtx ?: return SecretReadOutcome.Missing
+        if (useCache) {
+            decryptedPrefCache[key]?.let { cached ->
+                return if (cached == MISSING_PREF_SENTINEL) SecretReadOutcome.Missing else SecretReadOutcome.Plain(cached)
+            }
+        }
+        val prefs = ctx.getSharedPreferences(prefsName, Context.MODE_PRIVATE) ?: return SecretReadOutcome.Missing
+        if (!prefs.contains(key)) {
+            if (useCache) decryptedPrefCache[key] = MISSING_PREF_SENTINEL
+            return SecretReadOutcome.Missing
+        }
         val stored = prefs.getString(key, null)
         if (stored == null) {
-            decryptedPrefCache[key] = MISSING_PREF_SENTINEL
-            return null
+            if (useCache) decryptedPrefCache[key] = MISSING_PREF_SENTINEL
+            return SecretReadOutcome.Missing
         }
-        val plain = decryptSecretPref(stored) ?: return null
-        decryptedPrefCache[key] = plain
+        val plain = decryptSecretPref(stored) ?: return SecretReadOutcome.DecryptionFailed
+        if (useCache) decryptedPrefCache[key] = plain
         if (!stored.startsWith(ENC_PREF_PREFIX) && plain.isNotBlank()) {
             encryptSecretPref(plain)?.takeIf { it.startsWith(ENC_PREF_PREFIX) }?.let { enc ->
                 prefs.edit().putString(key, enc).apply()
             }
         }
-        return plain
+        return SecretReadOutcome.Plain(plain)
     }
 
-    private fun putEncryptedRemotePref(key: String, value: String?) {
-        val ed = appCtx?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)?.edit() ?: return
+    private fun getEncryptedRemotePref(key: String): String? =
+        (readEncryptedRemotePrefOutcome(key) as? SecretReadOutcome.Plain)?.value
+
+    private fun putEncryptedRemotePref(
+        key: String,
+        value: String?,
+        prefsName: String = PREFS_NAME,
+        useCache: Boolean = (prefsName == PREFS_NAME),
+    ): Boolean {
+        testRawSecretStore?.let { store ->
+            val sk = testStoreKey(prefsName, key)
+            if (value.isNullOrBlank()) {
+                if (useCache) decryptedPrefCache[key] = MISSING_PREF_SENTINEL
+                store.remove(sk)
+                return true
+            }
+            val enc = encryptSecretPref(value) ?: return false
+            if (useCache) decryptedPrefCache[key] = value
+            store[sk] = enc
+            return true
+        }
+        val ed = appCtx?.getSharedPreferences(prefsName, Context.MODE_PRIVATE)?.edit() ?: return false
         if (value.isNullOrBlank()) {
-            decryptedPrefCache[key] = MISSING_PREF_SENTINEL
+            if (useCache) decryptedPrefCache[key] = MISSING_PREF_SENTINEL
             ed.remove(key)
         } else {
-            val enc = encryptSecretPref(value) ?: return
-            decryptedPrefCache[key] = value
+            val enc = encryptSecretPref(value) ?: return false
+            if (useCache) decryptedPrefCache[key] = value
             ed.putString(key, enc)
         }
+        ed.apply()
+        return true
+    }
+
+    private fun readPlainRemotePref(key: String, prefsName: String = PREFS_NAME): String? {
+        testRawSecretStore?.let { store ->
+            return store[testStoreKey(prefsName, key)]
+        }
+        return appCtx?.getSharedPreferences(prefsName, Context.MODE_PRIVATE)?.getString(key, null)
+    }
+
+    private fun writePlainRemotePref(key: String, value: String?, prefsName: String = PREFS_NAME) {
+        testRawSecretStore?.let { store ->
+            val sk = testStoreKey(prefsName, key)
+            if (value == null) store.remove(sk) else store[sk] = value
+            return
+        }
+        val ed = appCtx?.getSharedPreferences(prefsName, Context.MODE_PRIVATE)?.edit() ?: return
+        if (value == null) ed.remove(key) else ed.putString(key, value)
         ed.apply()
     }
 
     internal fun readEncryptedSecret(key: String): String? = getEncryptedRemotePref(key)
 
-    internal fun writeEncryptedSecret(key: String, value: String?) = putEncryptedRemotePref(key, value)
+    internal fun readEncryptedSecretOutcome(key: String): SecretReadOutcome =
+        readEncryptedRemotePrefOutcome(key)
+
+    internal fun writeEncryptedSecret(key: String, value: String?): Boolean =
+        putEncryptedRemotePref(key, value)
 
     private fun currentDeviceToken(): String? =
         getEncryptedRemotePref(KEY_DEVICE_TOKEN) ?: memDeviceToken
@@ -4513,20 +4771,50 @@ object MiloRemoteClient {
         val pub32: ByteArray,
     )
 
+    internal fun getOrCreateClientIdentityPublicKeyB64ForTests(): String? =
+        getOrCreateClientIdentityKeyPair()?.let { Base64.getEncoder().encodeToString(it.pub32) }
+
     private fun getOrCreateClientIdentityKeyPair(): NativeX25519KeyPair? {
         cachedIdentityKeyPair?.let { cached ->
             return NativeX25519KeyPair(cached.priv32.copyOf(), cached.pub32.copyOf())
         }
-        val prefs = appCtx?.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val privB64 = getEncryptedRemotePref(KEY_CLIENT_PRIV_B64) ?: memClientPrivB64
-        val pubB64 = prefs?.getString(KEY_CLIENT_PUB_B64, null) ?: memClientPubB64
-        if (!privB64.isNullOrBlank() && !pubB64.isNullOrBlank()) {
-            val priv = runCatching { Base64.getDecoder().decode(privB64) }.getOrNull()
-            val pub = runCatching { Base64.getDecoder().decode(pubB64) }.getOrNull()
-            if (priv != null && pub != null && priv.size == 32 && pub.size == 32) {
-                val kp = NativeX25519KeyPair(priv, pub)
-                cachedIdentityKeyPair = kp
-                return NativeX25519KeyPair(priv.copyOf(), pub.copyOf())
+        when (val privOutcome = readEncryptedRemotePrefOutcome(KEY_CLIENT_PRIV_B64)) {
+            is SecretReadOutcome.DecryptionFailed -> {
+                // Keystore decryption failed for an existing persisted private key:
+                // NEVER overwrite KEY_CLIENT_PRIV_B64 or KEY_CLIENT_PUB_B64 on disk!
+                val ephem = ephemeralFallbackIdentityKeyPair ?: generateX25519KeyPairOrNull()?.also {
+                    ephemeralFallbackIdentityKeyPair = it
+                } ?: return null
+                return NativeX25519KeyPair(ephem.priv32.copyOf(), ephem.pub32.copyOf())
+            }
+            is SecretReadOutcome.Plain -> {
+                val priv = runCatching { Base64.getDecoder().decode(privOutcome.value) }.getOrNull()
+                if (priv != null && priv.size == 32) {
+                    // Always derive pub32 authoritatively from priv32 — never trust an unverified plaintext KEY_CLIENT_PUB_B64!
+                    val derivedPub = NativePhysicsEngine.x25519PublicKey(priv) ?: return null
+                    val derivedPubB64 = Base64.getEncoder().encodeToString(derivedPub)
+                    if (readPlainRemotePref(KEY_CLIENT_PUB_B64) != derivedPubB64) {
+                        writePlainRemotePref(KEY_CLIENT_PUB_B64, derivedPubB64)
+                    }
+                    val kp = NativeX25519KeyPair(priv, derivedPub)
+                    memClientPrivB64 = privOutcome.value
+                    memClientPubB64 = derivedPubB64
+                    cachedIdentityKeyPair = kp
+                    return NativeX25519KeyPair(priv.copyOf(), derivedPub.copyOf())
+                }
+            }
+            is SecretReadOutcome.Missing -> {
+                val memPriv = memClientPrivB64
+                if (!memPriv.isNullOrBlank()) {
+                    val priv = runCatching { Base64.getDecoder().decode(memPriv) }.getOrNull()
+                    if (priv != null && priv.size == 32) {
+                        val derivedPub = NativePhysicsEngine.x25519PublicKey(priv) ?: return null
+                        val kp = NativeX25519KeyPair(priv, derivedPub)
+                        memClientPubB64 = Base64.getEncoder().encodeToString(derivedPub)
+                        cachedIdentityKeyPair = kp
+                        return NativeX25519KeyPair(priv.copyOf(), derivedPub.copyOf())
+                    }
+                }
             }
         }
         val kp = generateX25519KeyPairOrNull() ?: return null
@@ -4535,8 +4823,9 @@ object MiloRemoteClient {
         memClientPrivB64 = encPriv
         memClientPubB64 = encPub
         cachedIdentityKeyPair = kp
-        putEncryptedRemotePref(KEY_CLIENT_PRIV_B64, encPriv)
-        prefs?.edit()?.putString(KEY_CLIENT_PUB_B64, encPub)?.apply()
+        if (putEncryptedRemotePref(KEY_CLIENT_PRIV_B64, encPriv)) {
+            writePlainRemotePref(KEY_CLIENT_PUB_B64, encPub)
+        }
         return NativeX25519KeyPair(kp.priv32.copyOf(), kp.pub32.copyOf())
     }
 
@@ -4952,9 +5241,9 @@ object MiloRemoteClient {
             if (!resp.optBoolean("ok", false)) return false
             val res = resp.optJSONObject("result") ?: return false
             val b64 = res.optString("dataBase64", "")
-            if (b64.isEmpty()) return false
+            if (b64.isEmpty() || b64.length > 11_500_000) return false
             val bytes = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return false
-            if (bytes.isEmpty()) return false
+            if (bytes.isEmpty() || bytes.size > 8 * 1024 * 1024) return false
             val rpcDurationMs = res.optLong("durationMs", 0L)
             FileOutputStream(partFile).use { out ->
                 out.write(bytes)
@@ -4978,8 +5267,10 @@ object MiloRemoteClient {
         downloadPathOrName: String,
         destFile: File,
         cancelFlag: AtomicBoolean? = null,
+        maxBytes: Long = MAX_ATTACHMENT_BYTES,
         onProgress: ((receivedBytes: Long, totalBytes: Long) -> Unit)? = null,
     ): Boolean {
+        val effectiveCap = maxBytes.coerceAtLeast(1L)
         val trimmed = downloadPathOrName.trim()
         if (trimmed.isEmpty()) return false
         val isExternalHttp = (trimmed.startsWith("http://") || trimmed.startsWith("https://")) && !trimmed.contains("/v1/attachments/")
@@ -4990,12 +5281,14 @@ object MiloRemoteClient {
 
         destFile.parentFile?.mkdirs()
         if (destFile.exists() && destFile.length() > 0L) {
+            if (destFile.length() > effectiveCap) return false
             onProgress?.invoke(destFile.length(), destFile.length())
             return true
         }
         val partFile = File(destFile.parentFile, ".part_${System.nanoTime()}_${fileName.ifBlank { "media" }}")
         try {
             if (isExternalHttp) {
+                val externalCap = minOf(effectiveCap, MAX_EXTERNAL_DOWNLOAD_BYTES)
                 var currentUrl = trimmed
                 var hops = 0
                 while (hops <= MAX_EXTERNAL_REDIRECT_HOPS) {
@@ -5018,14 +5311,18 @@ object MiloRemoteClient {
                             false
                         } else if (code in 200..299) {
                             val totalHint = conn!!.contentLengthLong.takeIf { it > 0L } ?: -1L
-                            streamToPartFile(
-                                conn!!.inputStream,
-                                partFile,
-                                MAX_EXTERNAL_DOWNLOAD_BYTES,
-                                totalHint,
-                                cancelFlag,
-                                onProgress,
-                            )
+                            if (totalHint > externalCap) {
+                                false
+                            } else {
+                                streamToPartFile(
+                                    conn!!.inputStream,
+                                    partFile,
+                                    externalCap,
+                                    totalHint,
+                                    cancelFlag,
+                                    onProgress,
+                                )
+                            }
                         } else false
                     }.getOrDefault(false)
                     conn?.disconnect()
@@ -5041,6 +5338,7 @@ object MiloRemoteClient {
                 return false
             }
 
+            val attachmentCap = minOf(effectiveCap, MAX_ATTACHMENT_BYTES)
             val activeWs = activeWsUrl ?: return false
             if (!isRelayMode && canUseDirectHttpTransport(activeWs)) {
                 val httpBase = MiloHostDiscovery.toHTTPBase(activeWs)
@@ -5056,14 +5354,18 @@ object MiloRemoteClient {
                     }
                     if (conn!!.responseCode in 200..299) {
                         val totalHint = conn!!.contentLengthLong.takeIf { it > 0L } ?: -1L
-                        streamToPartFile(
-                            conn!!.inputStream,
-                            partFile,
-                            MAX_ATTACHMENT_BYTES,
-                            totalHint,
-                            cancelFlag,
-                            onProgress,
-                        )
+                        if (totalHint > attachmentCap) {
+                            false
+                        } else {
+                            streamToPartFile(
+                                conn!!.inputStream,
+                                partFile,
+                                attachmentCap,
+                                totalHint,
+                                cancelFlag,
+                                onProgress,
+                            )
+                        }
                     } else false
                 }.getOrDefault(false)
                 conn?.disconnect()
@@ -5090,13 +5392,15 @@ object MiloRemoteClient {
                     if (!resp.optBoolean("ok", false)) return false
                     val res = resp.optJSONObject("result") ?: return false
                     val b64 = res.optString("dataBase64", "")
+                    if (b64.length > (WS_FETCH_CHUNK_BYTES * 2).coerceAtLeast(4 * 1024 * 1024)) return false
                     val chunk = runCatching { Base64.getDecoder().decode(b64) }.getOrNull() ?: return false
-                    if (offset + chunk.size > MAX_ATTACHMENT_BYTES) return false
+                    if (offset + chunk.size > attachmentCap) return false
                     if (chunk.isNotEmpty()) {
                         fos.write(chunk)
                         offset += chunk.size
                     }
                     val total = res.optLong("totalBytes", 0L)
+                    if (total > attachmentCap) return false
                     onProgress?.invoke(offset, maxOf(total, offset))
                     if (res.optBoolean("eof", false) || (chunk.isEmpty() && total <= offset)) {
                         fos.flush()
@@ -5161,12 +5465,14 @@ object MiloRemoteClient {
         return destFile.exists()
     }
 
+    internal const val MAX_IN_MEMORY_ATTACHMENT_BYTES = 24L * 1024L * 1024L
+
     fun downloadAttachmentBytes(downloadPathOrName: String): ByteArray? {
         val tmp = File.createTempFile("milo_dl_", ".bin")
         return try {
-            if (!downloadAttachmentToFileBlocking(null, downloadPathOrName, tmp)) {
+            if (!downloadAttachmentToFileBlocking(null, downloadPathOrName, tmp, maxBytes = MAX_IN_MEMORY_ATTACHMENT_BYTES)) {
                 null
-            } else if (tmp.length() > 24L * 1024L * 1024L) {
+            } else if (tmp.length() > MAX_IN_MEMORY_ATTACHMENT_BYTES) {
                 null
             } else {
                 tmp.readBytes()

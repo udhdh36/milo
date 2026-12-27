@@ -99,11 +99,7 @@ public final class MiloDaemonSupervisor: @unchecked Sendable {
             process.environment = env
 
             let logDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".milo", isDirectory: true)
-            try? FileManager.default.createDirectory(at: logDir, withIntermediateDirectories: true)
-            let logFile = logDir.appendingPathComponent("milod.log")
-            if !FileManager.default.fileExists(atPath: logFile.path) {
-                FileManager.default.createFile(atPath: logFile.path, contents: nil)
-            }
+            let logFile = Self.prepareSecureDaemonLogFile(in: logDir)
             var openedLogHandle: FileHandle? = nil
             if let handle = try? FileHandle(forWritingTo: logFile) {
                 _ = try? handle.seekToEnd()
@@ -123,6 +119,26 @@ public final class MiloDaemonSupervisor: @unchecked Sendable {
             }
             try? openedLogHandle?.close()
         }
+    }
+
+    internal static func prepareSecureDaemonLogFile(in logDir: URL) -> URL {
+        let fm = FileManager.default
+        try? fm.createDirectory(
+            at: logDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: logDir.path)
+        let logFile = logDir.appendingPathComponent("milod.log")
+        if !fm.fileExists(atPath: logFile.path) {
+            fm.createFile(
+                atPath: logFile.path,
+                contents: nil,
+                attributes: [.posixPermissions: 0o600]
+            )
+        }
+        try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logFile.path)
+        return logFile
     }
 
     private func waitUntilHealthy(port: Int, timeoutSeconds: TimeInterval) async -> Bool {

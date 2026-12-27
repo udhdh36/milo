@@ -1499,7 +1499,11 @@ func (e *Engine) reflectBotTurn(botID, userPrompt, assistantReply string) {
 		return
 	}
 	userMD := e.ReadUserProfileMD()
-	plan, err := e.invokeLLMReflector(context.Background(), bot, userMD, userPrompt, assistantReply, "")
+	rctx := e.engineCtx
+	if rctx == nil {
+		rctx = context.Background()
+	}
+	plan, err := e.invokeLLMReflector(rctx, bot, userMD, userPrompt, assistantReply, "")
 	if err != nil || plan.Noop {
 		return
 	}

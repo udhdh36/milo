@@ -68,11 +68,19 @@ object ForkSessionSheet {
             .take(8)
             .ifEmpty { "nexus" } + "-branch"
 
+        var openSpring: ChoreographerSpringAnimator? = null
         val dialog = Dialog(context).apply {
             requestWindowFeature(Window.FEATURE_NO_TITLE)
             setCanceledOnTouchOutside(true)
-            setOnDismissListener { onDismiss?.invoke() }
         }
+        com.nexusai.app.core.registerManagedDialog(
+            context = context,
+            dialog = dialog,
+            onDismiss = {
+                openSpring?.stop()
+                onDismiss?.invoke()
+            },
+        )
 
         val p = AppStore.palette
         val rootCard = LinearLayout(context).apply {
@@ -92,7 +100,6 @@ object ForkSessionSheet {
         val scrimBg = View(context).apply {
             setBackgroundColor(if (p.isDark) 0x70000000 else 0x44000000)
         }
-        var openSpring: ChoreographerSpringAnimator? = null
         var isDismissing = false
         val dismissSmooth: () -> Unit = {
             if (!isDismissing) {

@@ -301,7 +301,7 @@ func defaultBuiltInProfiles(models []OrchestratorModelInfo) []OrchestratorProfil
 	return out
 }
 
-func (e *Engine) loadCustomProfiles() []OrchestratorProfile {
+func (e *Engine) loadCustomProfilesLocked() []OrchestratorProfile {
 	raw, err := os.ReadFile(e.profilesPath())
 	if err != nil {
 		return nil
@@ -313,22 +313,44 @@ func (e *Engine) loadCustomProfiles() []OrchestratorProfile {
 	return list
 }
 
-func (e *Engine) saveCustomProfiles(list []OrchestratorProfile) error {
+func (e *Engine) saveCustomProfilesLocked(list []OrchestratorProfile) error {
 	raw, err := json.MarshalIndent(list, "", "  ")
 	if err != nil {
 		return err
 	}
-	tmp := e.profilesPath() + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	target := e.profilesPath()
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.Rename(tmp, e.profilesPath())
+	f, err := os.CreateTemp(dir, "orchestrator_profiles.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_ = f.Chmod(0o600)
+	if _, wErr := f.Write(raw); wErr != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return wErr
+	}
+	if cErr := f.Close(); cErr != nil {
+		_ = os.Remove(tmp)
+		return cErr
+	}
+	if rErr := os.Rename(tmp, target); rErr != nil {
+		_ = os.Remove(tmp)
+		return rErr
+	}
+	return nil
 }
 
 // ListProfiles returns merged custom profiles (stored in ~/.milo/orchestrator_profiles.json) + dynamic built-in defaults.
 func (e *Engine) ListProfiles() []OrchestratorProfile {
 	models := e.ListOrchestratorModels()
-	custom := e.loadCustomProfiles()
+	e.profileMu.Lock()
+	custom := e.loadCustomProfilesLocked()
+	e.profileMu.Unlock()
 	builtIn := defaultBuiltInProfiles(models)
 
 	byName := make(map[string]OrchestratorProfile, len(builtIn)+len(custom))
@@ -366,7 +388,9 @@ func (e *Engine) UpsertProfile(p OrchestratorProfile) (OrchestratorProfile, erro
 		return OrchestratorProfile{}, errors.New("profile name and model are required")
 	}
 	p.BuiltIn = false
-	custom := e.loadCustomProfiles()
+	e.profileMu.Lock()
+	defer e.profileMu.Unlock()
+	custom := e.loadCustomProfilesLocked()
 	updated := false
 	for i := range custom {
 		if strings.EqualFold(custom[i].Name, p.Name) {
@@ -378,7 +402,7 @@ func (e *Engine) UpsertProfile(p OrchestratorProfile) (OrchestratorProfile, erro
 	if !updated {
 		custom = append(custom, p)
 	}
-	if err := e.saveCustomProfiles(custom); err != nil {
+	if err := e.saveCustomProfilesLocked(custom); err != nil {
 		return OrchestratorProfile{}, err
 	}
 	return p, nil
@@ -390,7 +414,9 @@ func (e *Engine) DeleteProfile(name string) bool {
 	if target == "" {
 		return false
 	}
-	custom := e.loadCustomProfiles()
+	e.profileMu.Lock()
+	defer e.profileMu.Unlock()
+	custom := e.loadCustomProfilesLocked()
 	filtered := custom[:0]
 	removed := false
 	for _, p := range custom {
@@ -403,7 +429,7 @@ func (e *Engine) DeleteProfile(name string) bool {
 	if !removed {
 		return false
 	}
-	_ = e.saveCustomProfiles(filtered)
+	_ = e.saveCustomProfilesLocked(filtered)
 	return true
 }
 

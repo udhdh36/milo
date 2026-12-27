@@ -263,24 +263,42 @@ object MiloTailscaleManager {
         return if (model.isNotBlank()) "milo-$model" else "milo-android"
     }
 
+    @Volatile
+    private var configDecryptionFailed: Boolean = false
+
+    internal fun resetCachedConfigForTests() {
+        cachedSavedConfig = null
+        configDecryptionFailed = false
+    }
+
     fun loadSavedConfig(): BuiltInTailscaleConfig {
         cachedSavedConfig?.let { return it }
-        val raw = MiloRemoteClient.readEncryptedSecret(PREF_TAILSCALE_CONFIG)
-        val parsed = if (raw == null) {
-            BuiltInTailscaleConfig()
-        } else {
-            runCatching {
-                val obj = JSONObject(raw)
-                BuiltInTailscaleConfig(
-                    enabled = obj.optBoolean("enabled", false),
-                    controlUrl = obj.optString("controlUrl", "").trim(),
-                    authKey = obj.optString("authKey", "").trim(),
-                    hostname = obj.optString("hostname", "").trim(),
-                )
-            }.getOrDefault(BuiltInTailscaleConfig())
+        return when (val outcome = MiloRemoteClient.readEncryptedSecretOutcome(PREF_TAILSCALE_CONFIG)) {
+            is MiloRemoteClient.SecretReadOutcome.DecryptionFailed -> {
+                configDecryptionFailed = true
+                // Do NOT cache an empty config that could clobber the persisted enc:v1: secret on stopAsync()!
+                BuiltInTailscaleConfig()
+            }
+            is MiloRemoteClient.SecretReadOutcome.Missing -> {
+                configDecryptionFailed = false
+                BuiltInTailscaleConfig().also { cachedSavedConfig = it }
+            }
+            is MiloRemoteClient.SecretReadOutcome.Plain -> {
+                configDecryptionFailed = false
+                val raw = outcome.value
+                val parsed = runCatching {
+                    val obj = JSONObject(raw)
+                    BuiltInTailscaleConfig(
+                        enabled = obj.optBoolean("enabled", false),
+                        controlUrl = obj.optString("controlUrl", "").trim(),
+                        authKey = obj.optString("authKey", "").trim(),
+                        hostname = obj.optString("hostname", "").trim(),
+                    )
+                }.getOrDefault(BuiltInTailscaleConfig())
+                cachedSavedConfig = parsed
+                parsed
+            }
         }
-        cachedSavedConfig = parsed
-        return parsed
     }
 
     fun saveConfig(config: BuiltInTailscaleConfig) {
@@ -290,6 +308,7 @@ object MiloTailscaleManager {
             authKey = config.authKey.trim(),
             hostname = config.hostname.trim(),
         )
+        configDecryptionFailed = false
         cachedSavedConfig = normalized
         val serialized = JSONObject().apply {
             put("enabled", normalized.enabled)
@@ -362,7 +381,11 @@ object MiloTailscaleManager {
         onResult: (BuiltInTailscaleStatus) -> Unit = {},
     ) {
         val saved = loadSavedConfig()
-        saveConfig(saved.copy(enabled = false))
+        if (!configDecryptionFailed) {
+            saveConfig(saved.copy(enabled = false))
+        } else {
+            cachedSavedConfig = cachedSavedConfig?.copy(enabled = false)
+        }
         worker.execute {
             val reply = parseBridgeReply(MiloTailscaleBridge.stop())
             localSocksHost = ""

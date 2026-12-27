@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"milo.nexusai/daemon/internal/orchestrator"
+	"milo.nexusai/daemon/internal/store"
 )
 
 type orchTransportCtxKey struct{}
@@ -395,12 +396,30 @@ func (s *Server) handleOrchestratorProfiles(w http.ResponseWriter, r *http.Reque
 			"profiles": s.Engine.ListProfiles(),
 		})
 	case http.MethodPost:
-		var prof orchestrator.OrchestratorProfile
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&prof); err != nil {
+		var body struct {
+			orchestrator.OrchestratorProfile
+			ParentSessionID string `json:"parentSessionId"`
+			SessionID       string `json:"sessionId"`
+		}
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256*1024)).Decode(&body); err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid request body: " + err.Error()})
 			return
 		}
-		saved, err := s.Engine.UpsertProfile(prof)
+		sid := strings.TrimSpace(body.ParentSessionID)
+		if sid == "" {
+			sid = strings.TrimSpace(body.SessionID)
+		}
+		if sid == "" {
+			sid = strings.TrimSpace(r.URL.Query().Get("parentSessionId"))
+		}
+		if sid == "" {
+			sid = strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		}
+		if sid != "" && s.isReadOnlyOrPlanSession(sid) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "READ_ONLY or PlanMode session cannot mutate orchestrator profiles"})
+			return
+		}
+		saved, err := s.Engine.UpsertProfile(body.OrchestratorProfile)
 		if err != nil {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": err.Error()})
 			return
@@ -410,6 +429,14 @@ func (s *Server) handleOrchestratorProfiles(w http.ResponseWriter, r *http.Reque
 			"profile": saved,
 		})
 	case http.MethodDelete:
+		sid := strings.TrimSpace(r.URL.Query().Get("parentSessionId"))
+		if sid == "" {
+			sid = strings.TrimSpace(r.URL.Query().Get("sessionId"))
+		}
+		if sid != "" && s.isReadOnlyOrPlanSession(sid) {
+			writeJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "READ_ONLY or PlanMode session cannot mutate orchestrator profiles"})
+			return
+		}
 		name := strings.TrimSpace(r.URL.Query().Get("name"))
 		removed := s.Engine.DeleteProfile(name)
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -419,6 +446,21 @@ func (s *Server) handleOrchestratorProfiles(w http.ResponseWriter, r *http.Reque
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
 	}
+}
+
+func (s *Server) isReadOnlyOrPlanSession(sessionID string) bool {
+	blocked := false
+	s.Store.Read(func(d *store.DiskState) {
+		for _, sess := range d.Sessions {
+			if sess.ID == sessionID {
+				if sess.PlanMode || strings.EqualFold(strings.TrimSpace(sess.Permission), "READ_ONLY") {
+					blocked = true
+				}
+				return
+			}
+		}
+	})
+	return blocked
 }
 
 func (s *Server) handleOrchestratorHosts(w http.ResponseWriter, r *http.Request) {

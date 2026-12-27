@@ -41,10 +41,13 @@ func IsSensitiveAttachmentPath(rawPath string) bool {
 		}
 	}
 
-	// Block exact credential / key filenames
+	// Block exact credential / key / Milo persisted state filenames
 	switch base {
 	case ".env", ".netrc", ".npmrc", ".pypirc", ".git-credentials",
-		"local_auth_token", "state.json", "secrets.json", "secrets.yaml", "secrets.yml",
+		"local_auth_token", "state.json", "state_v1.json", "secrets.json", "secrets.yaml", "secrets.yml",
+		"workspace_state.json", "workspace_state.json.bak", "provider_secrets.json", "provider_secrets.json.bak",
+		"host_identity.json", "host_credentials.json", "remote_hosts.json", "client_x25519.key",
+		"tailscaled.state", "orch_state.json", "orchestrator_profiles.json", "cli_known_hosts.json",
 		"credentials.json", "service-account.json", "service_account.json",
 		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "authorized_keys", "known_hosts":
 		return true
@@ -52,7 +55,7 @@ func IsSensitiveAttachmentPath(rawPath string) bool {
 	if strings.HasPrefix(base, ".env.") && !strings.HasSuffix(base, ".example") && !strings.HasSuffix(base, ".sample") && !strings.HasSuffix(base, ".template") {
 		return true
 	}
-	if strings.HasPrefix(base, "id_rsa.") || strings.HasPrefix(base, "id_ed25519.") || strings.HasPrefix(base, "e2ee_") {
+	if strings.HasPrefix(base, "id_rsa.") || strings.HasPrefix(base, "id_ed25519.") || strings.HasPrefix(base, "e2ee_") || strings.HasPrefix(base, "tailscaled.") {
 		return true
 	}
 

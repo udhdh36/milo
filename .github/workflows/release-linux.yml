@@ -1,4 +1,4 @@
-name: Release Linux Desktop Packages
+name: Release All Platform Packages
 
 on:
   push:
@@ -7,13 +7,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing GitHub Release tag to attach Linux packages to (e.g. v2.35.11)"
+        description: "GitHub Release tag to build and attach packages to (e.g. v2.35.22)"
         required: true
-        default: "v2.35.11"
+        default: "v2.35.22"
         type: string
 
 permissions:
   contents: write
+
+env:
+  TS_OMIT_TAGS: "ts_omit_aws,ts_omit_bird,ts_omit_completion,ts_omit_dbus,ts_omit_drive,ts_omit_kube,ts_omit_logtail,ts_omit_ssh,ts_omit_synology,ts_omit_systray,ts_omit_taildrop,ts_omit_tpm,ts_omit_wakeonlan,ts_omit_webclient"
 
 jobs:
   linux-desktop-packages:
@@ -49,7 +52,7 @@ jobs:
         working-directory: daemon
         run: |
           mkdir -p ../dist/bin
-          CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/bin/milod ./cmd/milod
+          CGO_ENABLED=0 go build -tags "${TS_OMIT_TAGS}" -trimpath -ldflags="-s -w" -o ../dist/bin/milod ./cmd/milod
           CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/bin/milo ./cmd/milo
 
       - name: Build Linux GTK4 desktop client (milo-desktop)
@@ -65,6 +68,7 @@ jobs:
           VER="${{ steps.meta.outputs.version }}"
           TAG="${{ steps.meta.outputs.tag }}"
 
+          mkdir -p dist/out
           ICON_DIR="dist/icons"
           mkdir -p "$ICON_DIR"
           ./dist/bin/milo-desktop --export-icons "$ICON_DIR"
@@ -81,7 +85,7 @@ jobs:
           if [ -f desktop-linux/README.md ]; then
             cp desktop-linux/README.md "$PORTABLE_DIR/README-linux.md"
           fi
-          tar -C dist -czf "dist/${PORTABLE_NAME}.tar.gz" "${PORTABLE_NAME}"
+          tar -C dist -czf "dist/out/${PORTABLE_NAME}.tar.gz" "${PORTABLE_NAME}"
 
           # 2. Debian/Ubuntu .deb installer
           DEB_NAME="Milo-${TAG}-linux-amd64.deb"
@@ -164,9 +168,6 @@ jobs:
           if command -v update-desktop-database >/dev/null 2>&1; then
             update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
           fi
-          if command -v systemctl >/dev/null 2>&1; then
-            systemctl --global enable milod.service >/dev/null 2>&1 || true
-          fi
           EOF
           sed -i 's/^          //' "$DEB_ROOT/DEBIAN/postinst"
           chmod 0755 "$DEB_ROOT/DEBIAN/postinst"
@@ -184,23 +185,245 @@ jobs:
           sed -i 's/^          //' "$DEB_ROOT/DEBIAN/postrm"
           chmod 0755 "$DEB_ROOT/DEBIAN/postrm"
 
-          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/${DEB_NAME}"
-          ls -lh "dist/${DEB_NAME}" "dist/${PORTABLE_NAME}.tar.gz"
+          dpkg-deb --build --root-owner-group "$DEB_ROOT" "dist/out/${DEB_NAME}"
+          ls -lh dist/out/
 
-      - name: Upload Linux packages to GitHub Release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-desktop
+          path: dist/out/*
+          if-no-files-found: error
+
+  daemon-archives:
+    name: Build Daemon & CLI (Linux & Windows)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: "daemon/go.mod"
+
+      - name: Cross-compile daemon & CLI archives
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          mkdir -p dist/out
+
+          for arch in amd64 arm64; do
+            STAGE="dist/stage-linux-${arch}"
+            mkdir -p "$STAGE"
+            (cd daemon && \
+              CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -tags "${TS_OMIT_TAGS}" -trimpath -ldflags="-s -w" -o "../${STAGE}/milod" ./cmd/milod && \
+              CGO_ENABLED=0 GOOS=linux GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o "../${STAGE}/milo" ./cmd/milo)
+            tar -C "$STAGE" -czf "dist/out/milo-daemon-${TAG}-linux-${arch}.tar.gz" milo milod
+          done
+
+          for arch in amd64 arm64; do
+            STAGE="dist/stage-windows-${arch}"
+            mkdir -p "$STAGE"
+            (cd daemon && \
+              CGO_ENABLED=0 GOOS=windows GOARCH="${arch}" go build -tags "${TS_OMIT_TAGS}" -trimpath -ldflags="-s -w" -o "../${STAGE}/milod.exe" ./cmd/milod && \
+              CGO_ENABLED=0 GOOS=windows GOARCH="${arch}" go build -trimpath -ldflags="-s -w" -o "../${STAGE}/milo.exe" ./cmd/milo)
+            (cd "$STAGE" && zip -q "../out/milo-daemon-${TAG}-windows-${arch}.zip" milo.exe milod.exe)
+          done
+          ls -lh dist/out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-daemon
+          path: dist/out/*
+          if-no-files-found: error
+
+  macos-dmg:
+    name: Build macOS Apple Silicon (.dmg)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version & tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Select Swift 6+ Xcode toolchain
+        run: |
+          if ! swift --version | grep -q "Swift version 6"; then
+            XCODE16="$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -n "$XCODE16" ]; then
+              sudo xcode-select -s "$XCODE16"
+            fi
+          fi
+          swift --version
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: "daemon/go.mod"
+
+      - name: Run macOS Swift test suite
+        working-directory: desktop
+        run: swift test
+
+      - name: Bundle Milo.app and package .dmg
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          ./desktop/scripts/bundle_app.sh
+          test -x desktop/build/Milo.app/Contents/MacOS/MiloMac
+          test -x desktop/build/Milo.app/Contents/MacOS/milod
+
+          mkdir -p dist/dmg-stage dist/out
+          cp -R desktop/build/Milo.app dist/dmg-stage/Milo.app
+          ln -s /Applications dist/dmg-stage/Applications
+          hdiutil create \
+            -volname "Milo" \
+            -srcfolder dist/dmg-stage \
+            -ov \
+            -format UDZO \
+            "dist/out/Milo-${TAG}-macOS-arm64.dmg"
+          ls -lh dist/out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos
+          path: dist/out/*
+          if-no-files-found: error
+
+  android-apk:
+    name: Build Android Release (.apk)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: "daemon/go.mod"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build & sign Release APK
+        env:
+          SECRET_KEYSTORE_B64: ${{ secrets.MILO_KEYSTORE_BASE64 }}
+          SECRET_KEYSTORE_PASS: ${{ secrets.MILO_KEYSTORE_PASSWORD }}
+          SECRET_KEY_ALIAS: ${{ secrets.MILO_KEY_ALIAS }}
+          SECRET_KEY_PASS: ${{ secrets.MILO_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          KS_PATH="${RUNNER_TEMP}/milo-release.p12"
+          trap 'rm -f "$KS_PATH"' EXIT
+
+          if [ -n "${SECRET_KEYSTORE_B64:-}" ] && [ -n "${SECRET_KEYSTORE_PASS:-}" ]; then
+            printf '%s' "$SECRET_KEYSTORE_B64" | base64 -d > "$KS_PATH"
+            KS_PASS="$SECRET_KEYSTORE_PASS"
+            K_ALIAS="${SECRET_KEY_ALIAS:-nexusai}"
+            K_PASS="${SECRET_KEY_PASS:-$KS_PASS}"
+          else
+            KS_PASS="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24)"
+            K_ALIAS="nexusai"
+            K_PASS="$KS_PASS"
+            keytool -genkeypair \
+              -storetype PKCS12 \
+              -keystore "$KS_PATH" \
+              -alias "$K_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$K_PASS" \
+              -dname "CN=Milo Release, OU=Milo, O=NexusAI, L=Local, ST=Local, C=CN"
+          fi
+
+          MILO_KEYSTORE_PATH="$KS_PATH" \
+          MILO_KEYSTORE_PASSWORD="$KS_PASS" \
+          MILO_KEY_ALIAS="$K_ALIAS" \
+          MILO_KEY_PASSWORD="$K_PASS" \
+            ./gradlew :app:assembleRelease --no-daemon
+
+          mkdir -p dist/out
+          APK_SRC="$(ls app/build/outputs/apk/release/*.apk | head -n 1)"
+          cp "$APK_SRC" "dist/out/Milo-${TAG}.apk"
+
+          APKSIGNER="$(ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner | sort -V | tail -n 1)"
+          "$APKSIGNER" verify --verbose "dist/out/Milo-${TAG}.apk"
+          ls -lh dist/out/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: dist/out/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish All Packages & SHA256SUMS to Release
+    runs-on: ubuntu-24.04
+    needs:
+      - linux-desktop-packages
+      - daemon-archives
+      - macos-dmg
+      - android-apk
+    steps:
+      - name: Resolve tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Compute SHA256SUMS & upload to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           TAG="${{ steps.meta.outputs.tag }}"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" \
-              "dist/Milo-${TAG}-linux-amd64.deb" \
-              "dist/Milo-${TAG}-linux-amd64.tar.gz" \
-              --clobber
+          cd release-assets
+          rm -f "Milo-${TAG}-SHA256SUMS.txt"
+          sha256sum * | sort -k2 > "Milo-${TAG}-SHA256SUMS.txt"
+          cat "Milo-${TAG}-SHA256SUMS.txt"
+
+          if gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$TAG" * --clobber -R "${{ github.repository }}"
           else
-            gh release create "$TAG" \
-              "dist/Milo-${TAG}-linux-amd64.deb" \
-              "dist/Milo-${TAG}-linux-amd64.tar.gz" \
+            gh release create "$TAG" * \
               --title "Milo ${TAG}" \
-              --generate-notes
+              --generate-notes \
+              -R "${{ github.repository }}"
           fi
