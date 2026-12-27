@@ -3,6 +3,7 @@ import CryptoKit
 import Foundation
 @testable import MiloCore
 import os
+import QuartzCore
 import SwiftUI
 import XCTest
 
@@ -998,12 +999,14 @@ final class MiloRegressionFixTests: XCTestCase {
             return nil
         }
 
-        func pumpLayout(seconds: TimeInterval = 0.20) {
+        func pumpLayout(seconds: TimeInterval = 0.35) {
             host.layoutSubtreeIfNeeded()
+            CATransaction.flush()
             let end = Date().addingTimeInterval(seconds)
             while Date() < end {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.015))
                 host.layoutSubtreeIfNeeded()
+                CATransaction.flush()
             }
         }
 
@@ -1078,7 +1081,7 @@ final class MiloRegressionFixTests: XCTestCase {
             pumpLayout(seconds: 0.08)
         }
         store.openBotConversation(botConv.id, targetSideChatId: "side_scroll_test", forceScope: true)
-        pumpLayout()
+        pumpLayout(seconds: 0.45)
         try assertAtBottom("Switch Bot DM -> Side-Chat")
     }
 
@@ -1908,7 +1911,11 @@ final class MiloRegressionFixTests: XCTestCase {
         // 2. Sustained disconnect past grace emits ONE failure toast; repeated failures do not spam or postpone
         store.handleDaemonConnectionStateChange(connected: false, hostInfo: nil, allowFailureNoticeInTests: true)
         store.handleDaemonConnectionStateChange(connected: false, hostInfo: nil, allowFailureNoticeInTests: true)
-        try await Task.sleep(nanoseconds: 60_000_000)
+        for _ in 0..<40 {
+            if !store.toasts.isEmpty { break }
+            try await Task.sleep(nanoseconds: 15_000_000)
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
         XCTAssertEqual(store.toasts.count, 1, "Sustained disconnect must show exactly one failure toast")
         let msg = store.toasts.first?.message ?? ""
         XCTAssertTrue(
@@ -1919,7 +1926,7 @@ final class MiloRegressionFixTests: XCTestCase {
         // Additional retry failures in the same episode must stay silent
         store.toasts.removeAll()
         store.handleDaemonConnectionStateChange(connected: false, hostInfo: nil, allowFailureNoticeInTests: true)
-        try await Task.sleep(nanoseconds: 45_000_000)
+        try await Task.sleep(nanoseconds: 60_000_000)
         XCTAssertTrue(store.toasts.isEmpty, "Repeated retry failures must not spam failure toasts")
 
         // 3. Reconnecting resets latch silently
